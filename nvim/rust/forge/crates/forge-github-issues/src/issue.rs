@@ -9,6 +9,7 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_github::{
+    draft::DraftFields,
     model::{GithubRepositoryId, IssueDetail},
     review_mutation::ReviewMutation,
 };
@@ -66,6 +67,22 @@ pub struct IssueFieldState {
 }
 
 #[derive(Serialize, Deserialize)]
+struct IssueDocumentPatch {
+    issue_document: Option<IssueDraft>,
+}
+
+impl IssueDraft {
+    /// Attach the issue identity to the draft before publication.
+    fn payload(self, repository: &GithubRepositoryId, number: u64) -> Result<DraftFields> {
+        let mut fields = DraftFields::new(repository.repository_name(), number);
+        fields.apply(IssueDocumentPatch {
+            issue_document: Some(self),
+        })?;
+        Ok(fields)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IssueDraft {
     version: u32,
@@ -96,10 +113,10 @@ struct IssueDraftSave {
 pub struct PreparedIssueEdit<'document> {
     field: forge_buffer::edit::PreparedRegionEdit<'document>,
     buffer: Box<PreparedLocalEdit<'document>>,
-    payload: serde_json::Value,
+    payload: DraftFields,
 }
 impl PreparedIssueEdit<'_> {
-    pub fn take_draft(&mut self) -> serde_json::Value {
+    pub fn take_draft(&mut self) -> DraftFields {
         std::mem::take(&mut self.payload)
     }
     pub fn commit(self) -> IssueEditResult {
@@ -202,10 +219,8 @@ impl IssueDocument {
             field,
         })
     }
-    pub fn draft_payload(&self) -> Result<serde_json::Value> {
-        Ok(
-            serde_json::json!({"repo":self.repository.repository_name(), "number":self.number, "issue_document":self.draft_state()?}),
-        )
+    pub fn draft_payload(&self) -> Result<DraftFields> {
+        self.draft_state()?.payload(&self.repository, self.number)
     }
     pub fn fresh_required(&self) -> bool {
         self.fresh_required
@@ -214,10 +229,10 @@ impl IssueDocument {
         &self,
         outcome: SaveOutcome,
         fresh_required: bool,
-    ) -> Result<serde_json::Value> {
-        let mut draft = self.settlement_payload(outcome)?;
-        draft["issue_document"]["fresh_required"] = serde_json::Value::Bool(fresh_required);
-        Ok(draft)
+    ) -> Result<DraftFields> {
+        let mut draft = self.settled_draft(outcome)?;
+        draft.fresh_required = fresh_required;
+        draft.payload(&self.repository, self.number)
     }
     pub fn resolve_pending(&mut self, outcome: SaveOutcome, fresh_required: bool) -> Result<()> {
         let mut pending_is_uncertain = true;
@@ -241,7 +256,13 @@ impl IssueDocument {
             .max()
             .unwrap_or(0)
     }
-    pub fn settlement_payload(&self, outcome: SaveOutcome) -> Result<serde_json::Value> {
+    pub fn settlement_payload(&self, outcome: SaveOutcome) -> Result<DraftFields> {
+        self.settled_draft(outcome)?
+            .payload(&self.repository, self.number)
+    }
+
+    /// Advance only the captured fields before persisting a save or recovery outcome.
+    fn settled_draft(&self, outcome: SaveOutcome) -> Result<IssueDraft> {
         let mut draft = self.draft_state()?;
         for pending in &self.pending {
             let field = draft
@@ -259,21 +280,17 @@ impl IssueDocument {
         if outcome != SaveOutcome::Uncertain {
             draft.operation_id = None;
         }
-        Ok(
-            serde_json::json!({"repo":self.repository.repository_name(), "number":self.number, "issue_document":draft}),
-        )
+        Ok(draft)
     }
-    pub fn restore_draft(&mut self, payload: &serde_json::Value) -> Result<()> {
-        let Some(raw) = payload.get("issue_document") else {
+    pub fn restore_draft(&mut self, payload: &DraftFields) -> Result<()> {
+        let Some(draft) = payload.project::<IssueDocumentPatch>()?.issue_document else {
             return Ok(());
         };
         ensure!(
-            payload.get("repo").and_then(serde_json::Value::as_str)
-                == Some(self.repository.repository_name().as_str())
-                && payload.get("number").and_then(serde_json::Value::as_u64) == Some(self.number),
+            payload.repo.as_deref() == Some(self.repository.repository_name().as_str())
+                && payload.number == Some(self.number),
             "issue draft belongs to another resource"
         );
-        let draft: IssueDraft = serde_json::from_value(raw.clone())?;
         ensure!(
             draft.version == 2 && draft.node_id == self.node_id && draft.field.len() == 3,
             "issue draft identity or schema changed"
@@ -484,7 +501,7 @@ impl IssueDocument {
         updated.sequence = snapshot.sequence.0;
         updated.remote = snapshot.remote.map(str::to_owned);
         updated.uncertain = snapshot.uncertain;
-        let payload = serde_json::json!({"repo":self.repository.repository_name(), "number":self.number, "issue_document":draft});
+        let payload = draft.payload(&self.repository, self.number)?;
         Ok(PreparedIssueEdit {
             field,
             buffer: prepared,

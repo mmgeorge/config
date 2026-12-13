@@ -118,12 +118,7 @@ impl InputJournal {
                             Some(draft) => draft.clone(),
                             None => PromptDraft {
                                 text: message.text.clone(),
-                                attachments: message
-                                    .attachments
-                                    .iter()
-                                    .cloned()
-                                    .map(serde_json::from_value)
-                                    .collect::<serde_json::Result<_>>()?,
+                                attachments: message.attachments.clone(),
                             },
                         };
                         let id = authored_insert(transaction, &self.session_id, workspace, &draft)?;

@@ -1,3 +1,4 @@
+use super::requests::{ListSkills, ReadConfig};
 use super::rpc::NativeRpc;
 use forge_provider_api::{
     ProviderError,
@@ -6,9 +7,91 @@ use forge_provider_api::{
     session::{McpLaunch, McpTransport, ResourceSelection},
 };
 use forge_provider_runtime::error::failure;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+struct InheritedResources {
+    #[serde(default)]
+    config: InheritedConfig,
+}
+
+/// Codex sends servers and plugins as objects keyed by user-defined names.
+/// Forge only needs the keys to disable inherited entries. IgnoredAny skips
+/// each configuration without allocating it or collecting a second set of names.
+/// Hooks must retain their values because thread overrides forward them unchanged.
+#[derive(Default, Deserialize)]
+struct InheritedConfig {
+    mcp_servers: Option<BTreeMap<String, IgnoredAny>>,
+    plugins: Option<BTreeMap<String, IgnoredAny>>,
+    hooks: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+/// Configure only the selected resources and suppress inherited native defaults.
+#[derive(Serialize)]
+pub(super) struct ResourceConfig<'a> {
+    mcp_servers: BTreeMap<String, Server<'a>>,
+    plugins: BTreeMap<String, Disabled>,
+    hooks: BTreeMap<String, serde_json::Value>,
+    skills: Skills,
+}
+
+#[derive(Serialize)]
+struct Skills {
+    bundled: Disabled,
+    config: Vec<Skill>,
+}
+
+#[derive(Serialize)]
+struct Skill {
+    path: PathBuf,
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillRoots {
+    extra_roots: Vec<String>,
+}
+
+#[derive(Serialize, Default)]
+struct Disabled {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Server<'a> {
+    Disabled(Disabled),
+    Selected {
+        enabled: bool,
+        #[serde(flatten)]
+        transport: Transport<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enabled_tools: Option<Vec<&'a str>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_timeout_sec: Option<f64>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Transport<'a> {
+    Stdio {
+        command: &'a str,
+        args: &'a [String],
+        env: &'a BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<&'a Path>,
+    },
+    Http {
+        url: &'a str,
+        http_headers: &'a BTreeMap<String, String>,
+    },
+}
 
 /// Own native MCP aliases and Codex resource configuration for one binding.
 pub(super) struct CodexResources {
@@ -64,20 +147,19 @@ impl CodexResources {
         rpc: &NativeRpc,
         workspace: &str,
         retired_aliases: &[String],
-    ) -> Result<Value, ProviderError> {
-        let native = rpc
-            .request(
+    ) -> Result<ResourceConfig<'_>, ProviderError> {
+        let native: InheritedResources = rpc
+            .request_typed(
                 "config/read",
-                json!({"cwd":workspace,"includeLayers":false}),
+                ReadConfig {
+                    cwd: workspace,
+                    include_layers: Some(false),
+                },
                 ProviderOperation::ThreadConfigure,
             )
             .await?;
-        let servers = self.server_configuration(
-            native
-                .pointer("/config/mcp_servers")
-                .and_then(Value::as_object),
-            retired_aliases,
-        )?;
+        let servers =
+            self.server_configuration(native.config.mcp_servers.as_ref(), retired_aliases)?;
         let mut roots = Vec::new();
         for skill in self.selection.skills.iter().filter(|skill| skill.enabled) {
             if skill.path.is_none() {
@@ -97,20 +179,28 @@ impl CodexResources {
         }
         rpc.request(
             "skills/extraRoots/set",
-            json!({"extraRoots":roots}),
+            SkillRoots { extra_roots: roots },
             ProviderOperation::ThreadConfigure,
         )
         .await?;
         let discovered = rpc
-            .request(
+            .request_typed(
                 "skills/list",
-                json!({"cwd":workspace,"forceReload":true}),
+                ListSkills {
+                    cwd: workspace,
+                    force_reload: true,
+                },
                 ProviderOperation::ThreadConfigure,
             )
             .await?;
-        let mut skills = crate::catalog::parse_skill_catalog(&discovered)
+        let mut skills = crate::catalog::parse_skill_catalog(discovered)
             .into_iter()
-            .filter_map(|skill| skill.path.map(|path| json!({"path":path,"enabled":false})))
+            .filter_map(|skill| {
+                skill.path.map(|path| Skill {
+                    path: path.into(),
+                    enabled: false,
+                })
+            })
             .collect::<Vec<_>>();
         skills.extend(
             self.selection
@@ -124,37 +214,40 @@ impl CodexResources {
                         .join("skills")
                         .join(&skill.name)
                         .join(file_name);
-                    Some(json!({"path":path,"enabled":true}))
+                    Some(Skill {
+                        path,
+                        enabled: true,
+                    })
                 }),
         );
         let plugins = native
-            .pointer("/config/plugins")
-            .and_then(Value::as_object)
-            .map(|plugins| {
-                plugins
-                    .keys()
-                    .map(|name| (name.clone(), json!({"enabled":false})))
-                    .collect::<Map<_, _>>()
-            })
-            .unwrap_or_default();
-        Ok(json!({
-            "mcp_servers":servers,
-            "plugins":plugins,
-            "hooks":native.pointer("/config/hooks").filter(|hooks| hooks.is_object()).cloned().unwrap_or_else(|| json!({})),
-            "skills":{"bundled":{"enabled":false},"config":skills}
-        }))
+            .config
+            .plugins
+            .unwrap_or_default()
+            .into_keys()
+            .map(|name| (name, Disabled::default()))
+            .collect();
+        Ok(ResourceConfig {
+            mcp_servers: servers,
+            plugins,
+            hooks: native.config.hooks.unwrap_or_default(),
+            skills: Skills {
+                bundled: Disabled::default(),
+                config: skills,
+            },
+        })
     }
 
     /// Exclude inherited and retired launches even when no selected server remains.
     fn server_configuration(
         &self,
-        inherited: Option<&Map<String, Value>>,
+        inherited: Option<&BTreeMap<String, IgnoredAny>>,
         retired_aliases: &[String],
-    ) -> Result<Map<String, Value>, ProviderError> {
-        let mut servers = Map::new();
+    ) -> Result<BTreeMap<String, Server<'_>>, ProviderError> {
+        let mut servers = BTreeMap::new();
         if let Some(inherited) = inherited {
             for name in inherited.keys() {
-                servers.insert(name.clone(), json!({"enabled":false}));
+                servers.insert(name.clone(), Server::Disabled(Disabled::default()));
             }
         }
         for resource in &self.selection.mcp {
@@ -176,7 +269,7 @@ impl CodexResources {
         for name in retired_aliases {
             servers
                 .entry(name.clone())
-                .or_insert_with(|| json!({"enabled":false}));
+                .or_insert_with(|| Server::Disabled(Disabled::default()));
         }
         Ok(servers)
     }
@@ -208,13 +301,16 @@ impl CodexResources {
             return Ok(path);
         }
         let catalog = rpc
-            .request(
+            .request_typed(
                 "skills/list",
-                json!({"cwd":workspace,"forceReload":true}),
+                ListSkills {
+                    cwd: workspace,
+                    force_reload: true,
+                },
                 ProviderOperation::ThreadConfigure,
             )
             .await?;
-        crate::catalog::parse_skill_catalog(&catalog)
+        crate::catalog::parse_skill_catalog(catalog)
             .into_iter()
             .find(|skill| skill.name == name && skill.enabled && skill.user_invocable)
             .and_then(|skill| skill.path)
@@ -265,44 +361,44 @@ impl CodexResources {
     }
 }
 
-fn native_server(resource: &McpLaunch) -> Result<Value, ProviderError> {
-    let mut server = Map::new();
-    server.insert("enabled".into(), json!(true));
-    match &resource.transport {
+fn native_server(resource: &McpLaunch) -> Result<Server<'_>, ProviderError> {
+    let transport = match &resource.transport {
         McpTransport::Stdio {
             command,
             arguments,
             environment,
-        } => {
-            server.insert("command".into(), json!(command));
-            server.insert("args".into(), json!(arguments));
-            server.insert("env".into(), json!(environment));
-            if let Some(directory) = &resource.working_directory {
-                server.insert("cwd".into(), json!(directory));
+        } => Transport::Stdio {
+            command,
+            args: arguments,
+            env: environment,
+            cwd: resource.working_directory.as_deref(),
+        },
+        McpTransport::Http { url, headers } | McpTransport::Sse { url, headers } => {
+            Transport::Http {
+                url,
+                http_headers: headers,
             }
         }
-        McpTransport::Http { url, headers } | McpTransport::Sse { url, headers } => {
-            server.insert("url".into(), json!(url));
-            server.insert("http_headers".into(), json!(headers));
+    };
+    let enabled_tools = match &resource.tools {
+        Some(forge_provider_api::session::McpToolSelection::Only(tools)) => {
+            Some(tools.iter().map(|tool| tool.as_str()).collect())
         }
+        _ => None,
+    };
+    let tool_timeout_sec = resource.timeout.map(|timeout| timeout.as_secs_f64());
+    if tool_timeout_sec.is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0) {
+        return Err(failure(
+            ProviderOperation::ThreadConfigure,
+            ProviderFailureKind::Rejected,
+        ));
     }
-    if let Some(forge_provider_api::session::McpToolSelection::Only(tools)) = &resource.tools {
-        server.insert(
-            "enabled_tools".into(),
-            json!(tools.iter().map(|tool| tool.as_str()).collect::<Vec<_>>()),
-        );
-    }
-    if let Some(timeout) = resource.timeout {
-        let seconds = timeout.as_secs_f64();
-        if !seconds.is_finite() || seconds <= 0.0 {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Rejected,
-            ));
-        }
-        server.insert("tool_timeout_sec".into(), json!(seconds));
-    }
-    Ok(Value::Object(server))
+    Ok(Server::Selected {
+        enabled: true,
+        transport,
+        enabled_tools,
+        tool_timeout_sec,
+    })
 }
 
 fn disabled(resource: &McpLaunch) -> McpDefinition {

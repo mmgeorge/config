@@ -2,309 +2,406 @@ use forge_provider_api::ProviderModel;
 use forge_provider_api::catalog::{
     McpDefinition, McpStatus, McpToolDefinition, McpTransportKind, SkillDefinition,
 };
-use serde_json::{Value, json};
-use std::collections::HashSet;
+use forge_provider_api::diagnostic::SanitizedMessage;
+use forge_provider_runtime::error::McpError;
+use serde::{Deserialize, de::IgnoredAny};
+use std::collections::{BTreeMap, HashSet};
 
-fn sanitized_diagnostic(message: &str) -> forge_provider_api::diagnostic::SanitizedMessage {
-    forge_provider_api::diagnostic::SanitizedMessage::new(message)
-        .expect("static diagnostic text is nonempty")
+#[derive(Deserialize)]
+pub(super) struct SkillCatalog {
+    #[serde(default)]
+    data: Vec<Workspace>,
+}
+
+#[derive(Deserialize)]
+struct Workspace {
+    #[serde(default)]
+    skills: Vec<Skill>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Skill {
+    name: Option<String>,
+    description: Option<String>,
+    enabled: Option<bool>,
+    user_invocable: Option<bool>,
+    path: Option<String>,
+    scope: Option<String>,
+    argument_hint: Option<String>,
 }
 
 /// Decode native skill discovery into provider-neutral catalog entries.
-pub fn parse_skill_catalog(result: &Value) -> Vec<SkillDefinition> {
+pub(super) fn parse_skill_catalog(result: SkillCatalog) -> Vec<SkillDefinition> {
     result
-        .get("data")
-        .and_then(Value::as_array)
+        .data
         .into_iter()
-        .flatten()
-        .flat_map(|workspace| {
-            workspace
-                .get("skills")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
+        .flat_map(|workspace| workspace.skills)
         .filter_map(|skill| {
             Some(SkillDefinition {
                 scope: None,
                 resource_id: None,
-                name: skill.get("name")?.as_str()?.to_owned(),
-                description: skill
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                enabled: skill
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                user_invocable: skill
-                    .get("userInvocable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                path: skill.get("path").and_then(Value::as_str).map(str::to_owned),
-                source: skill
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                argument_hint: skill
-                    .get("argumentHint")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                name: skill.name?,
+                description: skill.description.unwrap_or_default(),
+                enabled: skill.enabled.unwrap_or(true),
+                user_invocable: skill.user_invocable.unwrap_or(true),
+                path: skill.path,
+                source: skill.scope,
+                argument_hint: skill.argument_hint,
             })
         })
         .collect()
 }
 
-/// Merge native runtime status with configured MCP servers without losing disabled entries.
-pub fn parse_mcp_catalog(result: &Value, config_result: &Value) -> Vec<McpDefinition> {
-    let mut server_list = result
-        .get("data")
-        .or_else(|| result.get("servers"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|server| (server, true))
-        .collect::<Vec<_>>();
-    let config_map = config_result
-        .pointer("/config/mcp_servers")
-        .or_else(|| config_result.pointer("/config/mcpServers"))
-        .and_then(Value::as_object);
-    let listed_name_set = server_list
-        .iter()
-        .filter_map(|(server, _)| server.get("name").and_then(Value::as_str))
-        .map(str::to_owned)
-        .collect::<HashSet<_>>();
-    if let Some(config_map) = config_map {
-        for name in config_map.keys() {
-            if !listed_name_set.contains(name.as_str()) {
-                server_list.push((json!({ "name": name }), false));
-            }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ServerPage {
+    pub data: Vec<ServerStatus>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ServerStatus {
+    name: Option<String>,
+    server: Option<String>,
+    runtime_status: Option<RuntimeStatus>,
+    status: Option<RuntimeStatus>,
+    auth_status: Option<String>,
+    enabled: Option<bool>,
+    tools_error: Option<McpError>,
+    tool_error: Option<McpError>,
+    error: Option<McpError>,
+    #[serde(default, deserialize_with = "read_tools")]
+    tools: Option<DiscoveredTools>,
+    transport: Option<Transport>,
+    r#type: Option<String>,
+}
+
+impl ServerStatus {
+    /// A string runtimeStatus is the native acknowledgement for this server's live status.
+    pub(super) fn acknowledges(&self, name: &str) -> bool {
+        self.name.as_deref() == Some(name)
+            && matches!(self.runtime_status, Some(RuntimeStatus::Name(_)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RuntimeStatus {
+    Name(String),
+    Detail { status: Option<String> },
+}
+
+impl RuntimeStatus {
+    fn name(self) -> Option<String> {
+        match self {
+            Self::Name(name) => Some(name),
+            Self::Detail { status } => status,
         }
     }
+}
 
-    let mut definition_list = server_list
-        .iter()
-        .filter_map(|(server, reported_status)| {
-            let name = server
-                .get("name")
-                .or_else(|| server.get("server"))
-                .and_then(Value::as_str)?
-                .to_owned();
-            let config = config_map.and_then(|config_map| config_map.get(&name));
-            let status_text = server
-                .get("runtimeStatus")
-                .filter(|status| !status.is_null())
-                .or_else(|| server.get("status"))
-                .and_then(|status| status.as_str().or_else(|| status.get("status")?.as_str()))
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let auth_text = server
-                .get("authStatus")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let enabled = config
-                .and_then(|config| config.get("enabled"))
-                .or_else(|| server.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(!status_text.contains("disabled"));
-            let tool_error = server
-                .get("toolsError")
-                .filter(|error| !error.is_null())
-                .or_else(|| server.get("toolError"))
-                .filter(|error| !error.is_null())
-                .map(|error| {
-                    forge_provider_runtime::error::mcp_error_detail(error).unwrap_or_else(|| {
-                        sanitized_diagnostic("Provider reported an MCP tool discovery error")
-                    })
-                });
-            let error = server
-                .get("error")
-                .filter(|error| !error.is_null())
-                .map(|error| {
-                    forge_provider_runtime::error::mcp_error_detail(error).unwrap_or_else(|| {
-                        sanitized_diagnostic("Provider reported an MCP server error")
-                    })
-                });
-            let tool_value = server.get("tools");
-            let status = if !enabled || status_text.contains("disabled") {
-                McpStatus::Disabled
-            } else if auth_text == "notloggedin"
-                || auth_text.contains("needs")
-                || status_text.contains("auth")
-            {
-                McpStatus::NeedsAuthentication
-            } else if error.is_some()
-                || status_text.contains("fail")
-                || status_text.contains("error")
-            {
-                McpStatus::Failed
-            } else if status_text == "notstarted" || status_text == "cancelled" {
-                McpStatus::Unavailable
-            } else if status_text.contains("start")
-                || status_text.contains("load")
-                || status_text.contains("pending")
-            {
-                McpStatus::Loading
-            } else if status_text.contains("connect")
-                || status_text.contains("ready")
-                || (*reported_status && tool_value.is_some())
-            {
-                McpStatus::Connected
-            } else {
-                McpStatus::Unavailable
-            };
-            let mut tools = Vec::new();
-            if let Some(tool_map) = tool_value.and_then(Value::as_object) {
-                for (name, tool) in tool_map {
-                    tools.push(McpToolDefinition {
-                        name: tool
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or(name)
-                            .to_owned(),
-                        description: tool
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    });
-                }
-            } else if let Some(tool_list) = tool_value.and_then(Value::as_array) {
-                tools.extend(tool_list.iter().filter_map(|tool| {
-                    if let Some(name) = tool.as_str() {
-                        return Some(McpToolDefinition {
-                            name: name.to_owned(),
-                            description: None,
-                        });
-                    }
-                    Some(McpToolDefinition {
-                        name: tool.get("name")?.as_str()?.to_owned(),
-                        description: tool
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    })
-                }));
-            }
-            let token_count = tool_value.map(|tool_value| {
-                serde_json::to_vec(tool_value)
-                    .map(|serialized| serialized.len().div_ceil(4) as u64)
-                    .unwrap_or_default()
-            });
-            let transport = config
-                .and_then(|config| {
-                    if config.get("command").is_some() {
-                        return Some("stdio");
-                    }
-                    if config.get("url").is_some() {
-                        return Some("http");
-                    }
-                    config.get("transport").and_then(|transport| {
-                        transport
-                            .as_str()
-                            .or_else(|| transport.get("type").and_then(Value::as_str))
-                    })
-                })
-                .or_else(|| {
-                    server.get("transport").and_then(|transport| {
-                        transport
-                            .as_str()
-                            .or_else(|| transport.get("type").and_then(Value::as_str))
-                    })
-                })
-                .or_else(|| server.get("type").and_then(Value::as_str))
-                .map(|transport| match transport.to_ascii_lowercase().as_str() {
-                    "stdio" => McpTransportKind::Stdio,
-                    "http" => McpTransportKind::Http,
-                    "sse" => McpTransportKind::Sse,
-                    _ => McpTransportKind::Unknown,
-                })
-                .unwrap_or(McpTransportKind::Unknown);
-            Some(McpDefinition {
-                scope: None,
-                source_path: None,
-                resource_id: None,
-                name,
-                transport,
-                enabled,
-                status,
-                status_detail: error,
-                token_count,
-                token_estimated: token_count.is_some(),
-                tools,
-                tool_error,
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Transport {
+    Name(String),
+    Detail { r#type: String },
+    Unknown(IgnoredAny),
+}
+
+impl Transport {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Name(name) | Self::Detail { r#type: name } => Some(name),
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+fn diagnostic(error: McpError, fallback: &str) -> SanitizedMessage {
+    error.detail().unwrap_or_else(|| {
+        SanitizedMessage::new(fallback).expect("static diagnostic text is nonempty")
+    })
+}
+
+struct DiscoveredTools {
+    definitions: Vec<McpToolDefinition>,
+    token_count: u64,
+}
+
+#[derive(Deserialize)]
+struct Tool {
+    name: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListedTool {
+    Name(String),
+    Definition(Tool),
+    Other(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Tools {
+    ByName(BTreeMap<String, ListedTool>),
+    List(Vec<ListedTool>),
+    Other(IgnoredAny),
+}
+
+fn read_tools<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<DiscoveredTools>, D::Error> {
+    // Count the complete native schemas, including arbitrary JSON Schema extensions.
+    let source = serde_json::Value::deserialize(input)?;
+    let token_count = serde_json::to_vec(&source)
+        .map_err(serde::de::Error::custom)?
+        .len()
+        .div_ceil(4) as u64;
+    let definitions = match Tools::deserialize(source).map_err(serde::de::Error::custom)? {
+        Tools::ByName(tools) => tools
+            .into_iter()
+            .map(|(name, tool)| match tool {
+                ListedTool::Definition(tool) => McpToolDefinition {
+                    name: tool.name.unwrap_or(name),
+                    description: tool.description,
+                },
+                _ => McpToolDefinition {
+                    name,
+                    description: None,
+                },
             })
-        })
-        .collect::<Vec<_>>();
+            .collect(),
+        Tools::List(tools) => tools
+            .into_iter()
+            .filter_map(|tool| match tool {
+                ListedTool::Name(name) => Some(McpToolDefinition {
+                    name,
+                    description: None,
+                }),
+                ListedTool::Definition(tool) => Some(McpToolDefinition {
+                    name: tool.name?,
+                    description: tool.description,
+                }),
+                ListedTool::Other(_) => None,
+            })
+            .collect(),
+        Tools::Other(_) => Vec::new(),
+    };
+    Ok(Some(DiscoveredTools {
+        definitions,
+        token_count,
+    }))
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct ServerConfig {
+    #[serde(default)]
+    config: Config,
+}
+
+#[derive(Default, Deserialize)]
+struct Config {
+    mcp_servers: Option<BTreeMap<String, Server>>,
+    #[serde(rename = "mcpServers")]
+    legacy_servers: Option<BTreeMap<String, Server>>,
+}
+
+#[derive(Deserialize)]
+struct Server {
+    command: Option<IgnoredAny>,
+    url: Option<IgnoredAny>,
+    enabled: Option<bool>,
+    transport: Option<Transport>,
+}
+
+impl Server {
+    fn transport(&self) -> Option<&str> {
+        if self.command.is_some() {
+            Some("stdio")
+        } else if self.url.is_some() {
+            Some("http")
+        } else {
+            self.transport.as_ref().and_then(Transport::name)
+        }
+    }
+}
+
+/// Merge native runtime status with configured MCP servers without losing disabled entries.
+pub(super) fn parse_mcp_catalog(
+    mut rows: Vec<ServerStatus>,
+    native: ServerConfig,
+) -> Vec<McpDefinition> {
+    let config_map = native
+        .config
+        .mcp_servers
+        .or(native.config.legacy_servers)
+        .unwrap_or_default();
+    let listed: HashSet<_> = rows
+        .iter()
+        .filter_map(|server| server.name.clone())
+        .collect();
+    rows.extend(
+        config_map
+            .keys()
+            .filter(|name| !listed.contains(*name))
+            .map(|name| ServerStatus {
+                name: Some(name.clone()),
+                ..Default::default()
+            }),
+    );
+    let mut definition_list =
+        rows.into_iter()
+            .filter_map(|server| {
+                let name = server.name.or(server.server)?;
+                let config = config_map.get(&name);
+                let status_text = server
+                    .runtime_status
+                    .or(server.status)
+                    .and_then(RuntimeStatus::name)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let auth_text = server.auth_status.unwrap_or_default().to_ascii_lowercase();
+                let enabled = config
+                    .and_then(|config| config.enabled)
+                    .or(server.enabled)
+                    .unwrap_or(!status_text.contains("disabled"));
+                let tool_error = server.tools_error.or(server.tool_error).map(|error| {
+                    diagnostic(error, "Provider reported an MCP tool discovery error")
+                });
+                let error = server
+                    .error
+                    .map(|error| diagnostic(error, "Provider reported an MCP server error"));
+                let status = if !enabled || status_text.contains("disabled") {
+                    McpStatus::Disabled
+                } else if auth_text == "notloggedin"
+                    || auth_text.contains("needs")
+                    || status_text.contains("auth")
+                {
+                    McpStatus::NeedsAuthentication
+                } else if error.is_some()
+                    || status_text.contains("fail")
+                    || status_text.contains("error")
+                {
+                    McpStatus::Failed
+                } else if status_text == "notstarted" || status_text == "cancelled" {
+                    McpStatus::Unavailable
+                } else if status_text.contains("start")
+                    || status_text.contains("load")
+                    || status_text.contains("pending")
+                {
+                    McpStatus::Loading
+                } else if status_text.contains("connect")
+                    || status_text.contains("ready")
+                    || server.tools.is_some()
+                {
+                    McpStatus::Connected
+                } else {
+                    McpStatus::Unavailable
+                };
+                let (tools, token_count) = server
+                    .tools
+                    .map(|tools| (tools.definitions, Some(tools.token_count)))
+                    .unwrap_or_default();
+                let transport = config
+                    .and_then(Server::transport)
+                    .or_else(|| server.transport.as_ref().and_then(Transport::name))
+                    .or(server.r#type.as_deref())
+                    .map(|transport| match transport.to_ascii_lowercase().as_str() {
+                        "stdio" => McpTransportKind::Stdio,
+                        "http" => McpTransportKind::Http,
+                        "sse" => McpTransportKind::Sse,
+                        _ => McpTransportKind::Unknown,
+                    })
+                    .unwrap_or(McpTransportKind::Unknown);
+                Some(McpDefinition {
+                    scope: None,
+                    source_path: None,
+                    resource_id: None,
+                    name,
+                    transport,
+                    enabled,
+                    status,
+                    status_detail: error,
+                    token_count,
+                    token_estimated: token_count.is_some(),
+                    tools,
+                    tool_error,
+                })
+            })
+            .collect::<Vec<_>>();
     definition_list.sort_by(|left, right| left.name.cmp(&right.name));
     definition_list
 }
 
+#[derive(Deserialize)]
+pub(super) struct ModelCatalog {
+    #[serde(default)]
+    data: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Model {
+    model: Option<String>,
+    id: Option<String>,
+    display_name: Option<String>,
+    default_reasoning_effort: Option<String>,
+    supported_reasoning_efforts: Option<Vec<Effort>>,
+    service_tiers: Option<Vec<Tier>>,
+    supports_vision: Option<bool>,
+    description: Option<String>,
+    is_default: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Effort {
+    reasoning_effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Tier {
+    id: Option<String>,
+}
+
 /// Decode supported models, reasoning levels, and service tiers.
-pub fn parse_model_catalog(result: &Value) -> Vec<ProviderModel> {
+pub(super) fn parse_model_catalog(result: ModelCatalog) -> Vec<ProviderModel> {
     result
-        .get("data")
-        .and_then(Value::as_array)
+        .data
         .into_iter()
-        .flatten()
         .filter_map(|model| {
-            let id = model
-                .get("model")
-                .or_else(|| model.get("id"))
-                .and_then(Value::as_str)?;
             let effort = model
-                .get("supportedReasoningEfforts")
-                .and_then(Value::as_array)
+                .supported_reasoning_efforts
+                .unwrap_or_default()
                 .into_iter()
-                .flatten()
-                .filter_map(|entry| {
-                    entry
-                        .get("reasoningEffort")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+                .filter_map(|entry| entry.reasoning_effort)
                 .collect();
             Some(ProviderModel {
                 service_tiers: model
-                    .get("serviceTiers")
-                    .and_then(Value::as_array)
+                    .service_tiers
+                    .unwrap_or_default()
                     .into_iter()
-                    .flatten()
-                    .filter_map(|tier| match tier.get("id").and_then(Value::as_str) {
+                    .filter_map(|tier| match tier.id.as_deref() {
                         Some("priority" | "fast") => Some(forge_provider_api::ServiceTier::Fast),
                         Some("ultrafast") => Some(forge_provider_api::ServiceTier::Ultrafast),
                         _ => None,
                     })
                     .collect(),
-                id: id.to_owned(),
-                label: model
-                    .get("displayName")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.trim().is_empty())
-                    .map(str::to_owned),
-                default_reasoning: model
-                    .get("defaultReasoningEffort")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                id: model.model.or(model.id)?,
+                label: model.display_name.filter(|name| !name.trim().is_empty()),
+                default_reasoning: model.default_reasoning_effort,
                 reasoning: ordered_efforts(effort),
                 selected_reasoning: None,
                 context_window: Vec::new(),
                 default_context_window: None,
                 selected_context_window: None,
-                vision: model
-                    .get("supportsVision")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                description: model
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                is_default: model
-                    .get("isDefault")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                vision: model.supports_vision.unwrap_or_default(),
+                description: model.description,
+                is_default: model.is_default.unwrap_or_default(),
             })
         })
         .collect()
@@ -330,14 +427,15 @@ mod tests {
 
     #[test]
     fn mcp_catalog_preserves_native_diagnostics() {
-        let rows = parse_mcp_catalog(
-            &json!({"data": [{
-                "name": "sample",
-                "error": {"message": "handshake closed", "data": {"private": "payload"}},
-                "toolsError": "tools/list timed out"
-            }]}),
-            &json!({}),
-        );
+        let server = ServerStatus {
+            name: Some("sample".into()),
+            error: Some(McpError::Detail {
+                message: "handshake closed".into(),
+            }),
+            tools_error: Some(McpError::Text("tools/list timed out".into())),
+            ..Default::default()
+        };
+        let rows = parse_mcp_catalog(vec![server], ServerConfig::default());
         assert_eq!(
             rows[0].status_detail.as_ref().unwrap().as_str(),
             "handshake closed"

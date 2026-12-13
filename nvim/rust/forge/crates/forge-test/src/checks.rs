@@ -1,12 +1,31 @@
 //! Intercept check commands before the supervisor can start a process.
 use anyhow::{Context, Result};
+use forge_checks::explicit::Definition;
 use forge_harness::checks::{
     CheckCommandExecutor,
     adapter::{AdapterError, AdapterProcesses, ProcessSpec, RunExit},
 };
-use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
+
+#[derive(serde::Serialize)]
+struct CheckFile {
+    checks: Vec<Definition>,
+}
+
+fn definitions(names: &[String]) -> Result<Vec<u8>> {
+    let checks = names
+        .iter()
+        .map(|name| Definition::build(name, vec![name.clone()]))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::to_vec(&CheckFile { checks })?)
+}
+
+/// Configure a workspace without runnable checks.
+pub fn empty_config(root: &tempfile::TempDir) -> Result<()> {
+    std::fs::write(root.path().join(".forge.json"), definitions(&[])?)?;
+    Ok(())
+}
 
 /// Hold only command execution so the real owner admits, collects, and delivers each run.
 struct Commands {
@@ -116,17 +135,10 @@ pub(crate) fn check_service(
     names: Vec<String>,
 ) -> Result<(Arc<forge_harness_service::HarnessService>, Checks)> {
     if !names.is_empty() {
-        let definitions = names
-            .iter()
-            .map(|name| {
-                let selection = json!({"type":"all", "argv":[name]});
-                json!({"name":name, "command":{"type":"build","run":{"select":[selection]}}})
-            })
-            .collect::<Vec<_>>();
         std::fs::create_dir_all(root.path().join(".forge"))?;
         std::fs::write(
             root.path().join(forge_checks::config::CHECK_CONFIG_PATH),
-            serde_json::to_vec(&json!({"checks":definitions}))?,
+            definitions(&names)?,
         )?;
     } else {
         let legacy = root.path().join(".forge.json");
@@ -136,7 +148,7 @@ pub(crate) fn check_service(
                 .join(forge_checks::config::CHECK_CONFIG_PATH)
                 .try_exists()?
         {
-            std::fs::write(legacy, r#"{"checks":[]}"#)?;
+            empty_config(root)?;
         }
     }
     let names: Arc<[String]> = names.into();

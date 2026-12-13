@@ -4,6 +4,116 @@ use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, PermissionTarget};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Task {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    status: &'static str,
+    attachment_mode: &'static str,
+    execution_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'static str>,
+}
+
+impl Task {
+    /// Retain the SDK's chosen terminal identity until the native task is cancelled.
+    fn running(request: &crate::test_peer::Request, description: Option<&'static str>) -> Self {
+        Self {
+            id: Some(request.params::<Execution>().arguments.shell_id),
+            kind: "shell",
+            status: "running",
+            attachment_mode: "attached",
+            execution_mode: "background",
+            command: Some("fixture command"),
+            description,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Tasks<'a> {
+    tasks: &'a [Task],
+}
+#[derive(serde::Serialize)]
+struct Servers {
+    servers: [Server; 1],
+}
+#[derive(serde::Serialize)]
+struct Server {
+    name: &'static str,
+    enabled: bool,
+    source: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// Encode the runtime's independent display and error text.
+fn shell_output(text_result_for_llm: &str, result_type: &str, error: Option<&str>) -> Value {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Output<'a> {
+        text_result_for_llm: &'a str,
+        result_type: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a str>,
+    }
+    test_peer::encode(Output {
+        text_result_for_llm,
+        result_type,
+        error,
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Create {
+    disabled_mcp_servers: Vec<String>,
+    mcp_servers: std::collections::HashMap<String, serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Options {
+    included_builtin_skills: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Execution {
+    tool_call_id: String,
+    name: String,
+    arguments: ShellArguments,
+}
+
+#[derive(serde::Deserialize)]
+struct ShellArguments {
+    #[serde(rename = "shellId")]
+    shell_id: String,
+    mode: Option<String>,
+    initial_wait: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct PermissionReply {
+    result: Decision,
+}
+
+#[derive(serde::Deserialize)]
+struct Decision {
+    kind: String,
+    feedback: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Cancel {
+    id: String,
+}
+
 struct Callbacks {
     cancelled: AtomicBool,
     decision: PermissionResponse,
@@ -72,7 +182,7 @@ struct Fixture {
     client: CopilotClient,
     peer: test_peer::SdkPeer,
     callbacks: Arc<Callbacks>,
-    tasks: Arc<std::sync::Mutex<Vec<Value>>>,
+    tasks: Arc<std::sync::Mutex<Vec<Task>>>,
     events: forge_provider_api::events::ProviderEventStream,
 }
 
@@ -90,96 +200,159 @@ impl Fixture {
         defer_create: bool,
     ) -> Self {
         let mut pending_create = None;
-        let tasks = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let tasks = Arc::new(std::sync::Mutex::new(Vec::<Task>::new()));
         let native_tasks = tasks.clone();
         let mut pending = None;
         let (native, peer) = crate::test_client::client(move |request| {
             let mut tasks = native_tasks.lock().unwrap();
-            let method = request["method"].as_str().unwrap();
+            let method = request.method.as_str();
             let result = match method {
-                "mcp.discover" => json!({"servers":[{
-                    "name":"inherited-fixture","enabled":true,"source":"user","type":"stdio"
-                }]}),
+                "mcp.discover" => test_peer::encode(Servers {
+                    servers: [Server {
+                        name: "inherited-fixture",
+                        enabled: true,
+                        source: "user",
+                        kind: "stdio",
+                    }],
+                }),
                 "session.create" => {
                     assert_eq!(
-                        request["params"]["disabledMcpServers"],
-                        json!(["inherited-fixture"])
+                        request.params::<Create>().disabled_mcp_servers,
+                        ["inherited-fixture"]
                     );
-                    assert_eq!(request["params"]["mcpServers"], json!({}));
+                    assert!(request.params::<Create>().mcp_servers.is_empty());
                     if defer_create {
                         pending_create = Some(request.clone());
                         return Vec::new();
                     }
-                    json!({"sessionId":request["params"]["sessionId"]})
+                    crate::test_peer::opened(request, None)
                 }
                 "fixture.releaseCreate" => {
                     let pending = pending_create.take().unwrap();
                     return vec![
-                        test_peer::response(
-                            &pending,
-                            json!({"sessionId":pending["params"]["sessionId"]}),
-                        ),
-                        test_peer::response(request, json!({})),
+                        test_peer::response(&pending, test_peer::opened(&pending, None)),
+                        test_peer::response(request, serde_json::Value::Object(Default::default())),
                     ];
                 }
                 "session.options.update" => {
-                    assert_eq!(request["params"]["includedBuiltinSkills"], json!([]));
-                    json!({"success":true})
+                    assert!(
+                        request
+                            .params::<Options>()
+                            .included_builtin_skills
+                            .is_empty()
+                    );
+                    crate::test_peer::success()
                 }
-                "session.delete" => json!({"success":true}),
-                "session.detach" => json!({"success":true}),
+                "session.delete" => crate::test_peer::success(),
+                "session.detach" => crate::test_peer::success(),
                 "session.queue.setDrainPaused" => {
-                    assert_eq!(request["params"]["paused"], true);
+                    assert!(
+                        request
+                            .params::<github_copilot_sdk::rpc::QueueSetDrainPausedRequest>()
+                            .paused
+                    );
                     if fail_pause {
-                        return vec![
-                            json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"fixture pause failure"}}),
-                        ];
+                        return vec![test_peer::failure(
+                            request,
+                            -32603,
+                            "fixture pause failure",
+                            None,
+                        )];
                     }
-                    json!({})
+                    serde_json::Value::Object(Default::default())
                 }
                 "session.tools.execute" => {
-                    assert_eq!(request["params"]["toolCallId"], "outer-call");
-                    if request["params"]["name"] == command_tool().name() {
-                        assert_eq!(request["params"]["arguments"]["mode"], "async");
-                        assert!(request["params"]["arguments"].get("initial_wait").is_none());
+                    let execution = request.params::<Execution>();
+                    assert_eq!(execution.tool_call_id, "outer-call");
+                    if execution.name == command_tool().name() {
+                        assert_eq!(execution.arguments.mode.as_deref(), Some("async"));
+                        assert!(execution.arguments.initial_wait.is_none());
                         if permissions {
                             pending = Some(request.clone());
-                            return vec![
-                                json!({"jsonrpc":"2.0","method":"session.event","params":{
-                                    "sessionId":request["params"]["sessionId"],"event":{
-                                        "id":"permission-event","timestamp":"2026-11-04T00:00:00Z","type":"permission.requested",
-                                        "data":{"requestId":"permission-id","permissionRequest":{"kind":"shell","toolCallId":"outer-call","fullCommandText":"fixture command"}}
+                            return vec![test_peer::notification(
+                                request.session_id(),
+                                "permission-event",
+                                Value::Null,
+                                "permission.requested",
+                                {
+                                    #[derive(serde::Serialize)]
+                                    #[serde(rename_all = "camelCase")]
+                                    struct Request<'a> {
+                                        kind: &'a str,
+                                        tool_call_id: &'a str,
+                                        full_command_text: &'a str,
                                     }
-                                }}),
-                            ];
+                                    #[derive(serde::Serialize)]
+                                    #[serde(rename_all = "camelCase")]
+                                    struct Permission<'a> {
+                                        request_id: &'a str,
+                                        permission_request: Request<'a>,
+                                    }
+                                    crate::test_peer::encode(Permission {
+                                        request_id: "permission-id",
+                                        permission_request: Request {
+                                            kind: "shell",
+                                            tool_call_id: "outer-call",
+                                            full_command_text: "fixture command",
+                                        },
+                                    })
+                                },
+                            )];
                         }
-                        tasks.push(json!({"id":request["params"]["arguments"]["shellId"],"type":"shell","status":"running","attachmentMode":"attached","executionMode":"background","command":"fixture command","description":"fixture"}));
+                        tasks.push(Task::running(request, Some("fixture")));
                     }
-                    json!({"textResultForLlm":"fixture output","resultType":"success"})
+                    shell_output("fixture output", "success", None)
                 }
                 "session.permissions.handlePendingPermissionRequest" => {
                     let pending = pending.take().unwrap();
-                    let decision = &request["params"]["result"];
-                    let outcome = if decision["kind"] == "approve-once" {
-                        tasks.push(json!({"id":pending["params"]["arguments"]["shellId"],"type":"shell","status":"running","attachmentMode":"attached","executionMode":"background","command":"fixture command"}));
-                        json!({"textResultForLlm":"permission outcome","resultType":"success"})
+                    let decision = request.params::<PermissionReply>().result;
+                    let outcome = if decision.kind == "approve-once" {
+                        tasks.push(Task::running(&pending, None));
+                        shell_output("permission outcome", "success", None)
                     } else {
-                        native_rejection(decision["feedback"].as_str())
+                        native_rejection(decision.feedback.as_deref())
                     };
                     return vec![
-                        test_peer::response(request, json!({})),
+                        test_peer::response(request, serde_json::Value::Object(Default::default())),
                         test_peer::response(&pending, outcome),
                     ];
                 }
-                "session.tasks.list" => json!({"tasks":*tasks}),
+                "session.tasks.list" => test_peer::encode(Tasks { tasks: &tasks }),
                 // No process has this id, so the captured command tree is empty and the fixture
                 // observes only the request order.
                 "session.tasks.getProgress" => {
-                    json!({"progress":{"type":"shell","pid":u32::MAX - 1,"recentOutput":""}})
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Shell<'a> {
+                        #[serde(rename = "type")]
+                        kind: &'a str,
+                        pid: u32,
+                        recent_output: &'a str,
+                    }
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Progress<'a> {
+                        progress: Shell<'a>,
+                    }
+                    crate::test_peer::encode(Progress {
+                        progress: Shell {
+                            kind: "shell",
+                            pid: u32::MAX - 1,
+                            recent_output: "",
+                        },
+                    })
                 }
                 "session.tasks.cancel" => {
-                    tasks.retain(|task| task["id"] != request["params"]["id"]);
-                    json!({"cancelled":true})
+                    let id = request.params::<Cancel>().id;
+                    tasks.retain(|task| task.id.as_ref() != Some(&id));
+                    {
+                        #[derive(serde::Serialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct Cancellation {
+                            cancelled: bool,
+                        }
+                        crate::test_peer::encode(Cancellation { cancelled: true })
+                    }
                 }
                 other => panic!("unexpected shell fixture RPC: {other}"),
             };
@@ -243,17 +416,26 @@ impl Fixture {
         let shell = self.shell.clone();
         tokio::spawn(async move {
             shell
-                .execute(
-                    "outer-call",
-                    command_tool(),
-                    json!({"command":"fixture command","description":"fixture","initial_wait":30}),
-                )
+                .execute("outer-call", command_tool(), {
+                    #[derive(serde::Serialize)]
+
+                    struct Command<'a> {
+                        command: &'a str,
+                        description: &'a str,
+                        initial_wait: u64,
+                    }
+                    crate::test_peer::encode(Command {
+                        command: "fixture command",
+                        description: "fixture",
+                        initial_wait: 30,
+                    })
+                })
                 .await
         })
     }
 
     /// Collect private history before releasing the native transport.
-    async fn finish(self) -> Vec<Value> {
+    async fn finish(self) -> Vec<test_peer::Request> {
         self.shell.close().await.unwrap();
         self.client.stop().await.unwrap();
         self.peer.collected().await
@@ -262,11 +444,20 @@ impl Fixture {
 
 async fn launch_background(shell: &Arc<ShellSession>) -> NativeToolResult {
     shell
-        .execute(
-            "outer-call",
-            command_tool(),
-            json!({"command":"fixture command","description":"fixture","mode":"async"}),
-        )
+        .execute("outer-call", command_tool(), {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Command<'a> {
+                command: &'a str,
+                description: &'a str,
+                mode: &'a str,
+            }
+            crate::test_peer::encode(Command {
+                command: "fixture command",
+                description: "fixture",
+                mode: "async",
+            })
+        })
         .await
         .unwrap()
 }
@@ -280,12 +471,13 @@ fn native_rejection(feedback: Option<&str>) -> Value {
     match feedback {
         Some(feedback) => {
             let text = format!("The user rejected this tool call. User feedback: {feedback}");
-            json!({"textResultForLlm":text,"resultType":"denied","error":text})
+            shell_output(&text, "denied", Some(&text))
         }
-        None => json!({
-            "textResultForLlm":"The user rejected this tool call.","resultType":"rejected",
-            "error":"The user rejected this tool call."
-        }),
+        None => shell_output(
+            "The user rejected this tool call.",
+            "rejected",
+            Some("The user rejected this tool call."),
+        ),
     }
 }
 
@@ -296,25 +488,25 @@ async fn cleanup_does_not_require_command_metadata() {
     launch_background(&fixture.shell).await;
     let task_id = {
         let mut tasks = fixture.tasks.lock().unwrap();
-        tasks[0].as_object_mut().unwrap().remove("command");
-        tasks[0]["id"].clone()
+        tasks[0].command = None;
+        tasks[0].id.clone().unwrap()
     };
     let requests = fixture.finish().await;
     let cancellation = requests
         .iter()
         .position(|request| {
-            request["method"] == "session.tasks.cancel" && request["params"]["id"] == task_id
+            request.method == "session.tasks.cancel" && request.params::<Cancel>().id == task_id
         })
         .unwrap();
     let detach = requests
         .iter()
-        .position(|request| request["method"] == "session.detach")
+        .position(|request| request.method == "session.detach")
         .unwrap();
     assert!(cancellation < detach);
     assert!(
         requests[cancellation + 1..detach]
             .iter()
-            .any(|request| request["method"] == "session.tasks.list"),
+            .any(|request| request.method == "session.tasks.list"),
         "collection must reobserve task absence before detaching"
     );
 }
@@ -328,17 +520,13 @@ async fn cleanup_reports_missing_identity_and_can_retry() {
     ] {
         let fixture = Fixture::new(PermissionResponse::Allow, false, false).await;
         launch_background(&fixture.shell).await;
-        let task_id = fixture.tasks.lock().unwrap()[0]
-            .as_object_mut()
-            .unwrap()
-            .remove("id")
-            .unwrap();
-        if let Some(identity) = identity {
-            fixture.tasks.lock().unwrap()[0]["id"] = json!(identity);
-        }
+        let task_id = std::mem::replace(
+            &mut fixture.tasks.lock().unwrap()[0].id,
+            identity.map(str::to_owned),
+        );
         let error = fixture.shell.close().await.unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
-        fixture.tasks.lock().unwrap()[0]["id"] = task_id;
+        fixture.tasks.lock().unwrap()[0].id = task_id;
         fixture.finish().await;
     }
 }
@@ -395,9 +583,11 @@ async fn rejected_launch_keeps_later_launches_available() {
     ] {
         let fixture = Fixture::new(decision, false, true).await;
         let rejected = launch_background(&fixture.shell).await;
-        let delivered = serde_json::to_value(rejected.into_sdk()).unwrap();
-        assert_eq!(delivered["resultType"], kind);
-        let text = delivered["textResultForLlm"].as_str().unwrap();
+        let github_copilot_sdk::ToolResult::Expanded(delivered) = rejected.into_sdk() else {
+            panic!("missing rejection detail")
+        };
+        assert_eq!(delivered.result_type, kind);
+        let text = delivered.text_result_for_llm.as_str();
         assert!(
             text.starts_with("The user rejected this tool call."),
             "{text}"
@@ -408,7 +598,7 @@ async fn rejected_launch_keeps_later_launches_available() {
                 "the model must receive the denial reason: {text}"
             );
         }
-        assert_eq!(delivered["error"], delivered["textResultForLlm"]);
+        assert_eq!(delivered.error.as_deref(), Some(text));
         launch_background(&fixture.shell).await;
         assert_eq!(
             fixture.callbacks.permissions.lock().unwrap().len(),
@@ -447,9 +637,9 @@ async fn paused_shell_cancel_during_permission_rejects_late_approval() {
     let requests = fixture.finish().await;
     let decision = requests
         .iter()
-        .find(|request| request["method"] == "session.permissions.handlePendingPermissionRequest")
+        .find(|request| request.method == "session.permissions.handlePendingPermissionRequest")
         .unwrap();
-    assert_eq!(decision["params"]["result"]["kind"], "reject");
+    assert_eq!(decision.params::<PermissionReply>().result.kind, "reject");
 }
 
 /// Stop the native task of a launch whose foreground wait the interrupted turn still owns.
@@ -475,8 +665,8 @@ async fn interrupted_foreground_launch_cancels_its_native_task() {
         let requests = fixture.finish().await;
         assert!(
             !requests.iter().any(|request| {
-                request["method"] == "session.tools.execute"
-                    && request["params"]["name"] == command_tool().read_name()
+                request.method == "session.tools.execute"
+                    && request.params::<Execution>().name == command_tool().read_name()
             }),
             "an interrupted launch must not read output for the stopped model turn"
         );
@@ -484,7 +674,7 @@ async fn interrupted_foreground_launch_cancels_its_native_task() {
         let position = |method: &str| {
             requests
                 .iter()
-                .position(|request| request["method"] == method)
+                .position(|request| request.method == method)
                 .unwrap_or_else(|| panic!("the interrupted launch never sent {method}"))
         };
         assert!(position("session.tasks.getProgress") < position("session.tasks.cancel"));
@@ -508,7 +698,7 @@ async fn steering_wake_keeps_foreground_launch_running() {
     assert!(
         !requests
             .iter()
-            .any(|request| request["method"] == "session.tasks.getProgress"),
+            .any(|request| request.method == "session.tasks.getProgress"),
         "steering must leave the running command's processes alone"
     );
 }

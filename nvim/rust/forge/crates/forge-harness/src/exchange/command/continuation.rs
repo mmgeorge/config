@@ -26,7 +26,7 @@ pub(crate) struct WorkflowContinuationRequest {
 #[serde(tag = "owner", content = "selection", rename_all = "snake_case")]
 pub(crate) enum WorkflowContinuationTarget {
     /// Reuse the captured execution approval gate for a submitted plan.
-    Plan(PlanExecutionSelection),
+    Plan(Box<PlanExecutionSelection>),
     /// Advance only the captured completed exchange and its current task.
     Exchange(ExchangeContinuationSelection),
     /// Revalidate the question-set revision before advancing its workflow.

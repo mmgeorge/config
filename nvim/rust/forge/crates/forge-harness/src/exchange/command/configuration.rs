@@ -1,5 +1,6 @@
 //! Validate local configuration intent before durable owner admission.
 
+use crate::protocol::settings::ConfigureTimeouts;
 use crate::session::InputTimeout;
 use serde::{Deserialize, Serialize};
 
@@ -207,7 +208,7 @@ struct StoredCheckOverrides {
 
 /// Retain at least one validated timeout change; omitted fields preserve inherited policy.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "TimeoutFields")]
+#[serde(try_from = "ConfigureTimeouts")]
 pub(crate) struct InputTimeoutConfiguration {
     #[serde(skip_serializing_if = "Option::is_none")]
     approval_timeout: Option<InputTimeout>,
@@ -227,12 +228,12 @@ impl InputTimeoutConfiguration {
     }
 }
 
-impl TryFrom<TimeoutFields> for InputTimeoutConfiguration {
+impl TryFrom<ConfigureTimeouts> for InputTimeoutConfiguration {
     type Error = TimeoutConfigurationError;
 
     /// Validate the complete patch before any setting or timer can change.
-    fn try_from(fields: TimeoutFields) -> Result<Self, Self::Error> {
-        let TimeoutFields {
+    fn try_from(fields: ConfigureTimeouts) -> Result<Self, Self::Error> {
+        let ConfigureTimeouts {
             approval_timeout,
             tool_timeout,
         } = fields;
@@ -452,12 +453,4 @@ struct CheckPreferenceFields {
     check_timing: Option<crate::checks::CheckTiming>,
     automatic_checks: Option<bool>,
     overrides: Option<ScopedCheckOverrides>,
-}
-
-/// Decode only supported timeout fields before constructing a valid patch.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TimeoutFields {
-    approval_timeout: Option<InputTimeout>,
-    tool_timeout: Option<InputTimeout>,
 }

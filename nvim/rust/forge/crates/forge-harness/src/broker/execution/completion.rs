@@ -59,8 +59,11 @@ impl HarnessBroker {
                     .settle_interaction_question(&candidate, None, now)?;
                 events.push(self.event(
                     "question_answered",
-                    json!({"exchange_id":candidate.id,
-                    "question":elicitation.question_set,"answer":elicitation.answer}),
+                    QuestionAnswered {
+                        exchange_id: &candidate.id,
+                        question: &elicitation.question_set,
+                        answer: &elicitation.answer,
+                    },
                 )?);
                 *interaction = candidate;
                 (
@@ -162,7 +165,10 @@ impl HarnessBroker {
                             };
                             let event = self.event(
                                 "plan_question_answered",
-                                json!({"plan":plan,"lifecycle":lifecycle}),
+                                PlanLifecycle {
+                                    plan: Some(&plan),
+                                    lifecycle: Some(&lifecycle),
+                                },
                             )?;
                             self.task_controller.apply_with_plan_document(
                                 &mut self.store,

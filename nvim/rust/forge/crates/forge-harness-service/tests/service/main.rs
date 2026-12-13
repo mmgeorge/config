@@ -20,6 +20,5 @@ mod workflows;
 
 use forge_test::client::Client;
 use forge_test::{
-    descriptor, initialize, provider::MockProvider, response_for, service, service_with, settled,
-    with_models,
+    descriptor, initialize, provider::MockProvider, service, service_with, settled, with_models,
 };

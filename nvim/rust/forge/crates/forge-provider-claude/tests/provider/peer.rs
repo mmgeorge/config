@@ -11,19 +11,20 @@
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
 use forge_provider_claude::{ClaudeCommand, ClaudeLauncher, ProcessIo};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use uuid::Uuid;
 
 /// Answer one inbound frame with the frames the CLI prints, or `None` to use the default answer.
-pub(super) type PeerHandler = Box<dyn FnMut(&Value) -> Option<Vec<Value>> + Send>;
+pub(super) type PeerHandler = Box<dyn FnMut(&Frame) -> Option<Vec<Reply>> + Send>;
 
 /// Record every launch and inbound frame for assertions.
 #[derive(Default)]
 pub(super) struct PeerRecord {
     pub launches: Vec<Vec<String>>,
-    pub frames: Vec<Value>,
+    pub frames: Vec<Frame>,
 }
 
 /// Build the handler of one launch from its CLI arguments, or the reason the CLI would print
@@ -63,13 +64,13 @@ impl PeerLauncher {
     }
 
     /// Get every inbound frame of one `type`, in order.
-    pub(super) fn frames(&self, kind: &str) -> Vec<Value> {
+    pub(super) fn frames(&self, kind: &str) -> Vec<Frame> {
         self.record
             .lock()
             .unwrap()
             .frames
             .iter()
-            .filter(|frame| frame["type"] == kind)
+            .filter(|frame| frame.kind == kind)
             .cloned()
             .collect()
     }
@@ -113,7 +114,7 @@ impl ClaudeLauncher for PeerLauncher {
             };
             let mut lines = BufReader::new(peer_stdin).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let frame: Value = serde_json::from_str(&line).expect("Forge writes JSON lines");
+                let frame: Frame = serde_json::from_str(&line).expect("Forge writes JSON lines");
                 record.lock().unwrap().frames.push(frame.clone());
                 let replies = handler(&frame).unwrap_or_else(|| default_reply(&frame));
                 for reply in replies {
@@ -137,95 +138,731 @@ impl ClaudeLauncher for PeerLauncher {
 pub(super) const LAUNCH_REFUSAL: &str =
     "Error: resuming would discard entries not attributable to the declared turn";
 
-/// Build the error `result` the CLI prints in stream-json mode before it exits at startup.
-fn launch_refusal(reason: &str) -> Value {
-    json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
-        "duration_ms": 0, "num_turns": 0, "errors": [reason],
-        "uuid": uuid::Uuid::new_v4().to_string()})
+/// Decode the fields the CLI peer observes independently of the adapter's encoder.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Frame {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub request_id: String,
+    pub request: Request,
+    pub response: Answer,
+    pub uuid: String,
+    pub client_composed: Option<bool>,
+    #[serde(rename = "shouldQuery")]
+    pub should_query: Option<bool>,
+    pub origin: Origin,
+    pub message: Prompt,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Request {
+    pub subtype: String,
+    pub target_message_uuid: String,
+    pub last_seen_user_message_uuid: String,
+    pub title: String,
+    pub source: String,
+    pub cancel_queued: bool,
+    #[serde(rename = "sdkMcpServers")]
+    pub sdk_mcp_servers: Option<Vec<String>>,
+    #[serde(rename = "systemPrompt")]
+    pub system_prompt: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Answer {
+    pub request_id: String,
+    pub response: Decision,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Decision {
+    pub behavior: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct Origin {
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct Prompt {
+    pub content: Vec<PromptBlock>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum PromptBlock {
+    Text { text: String },
+    Image { source: Image },
+}
+
+impl PromptBlock {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Text { text } => text,
+            Self::Image { .. } => panic!("expected text"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Image {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub media_type: String,
+    pub data: String,
+}
+
+/// Encode native replies independently from Forge's decoder.
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum Reply {
+    ControlResponse {
+        response: Control,
+    },
+    ControlRequest {
+        request_id: &'static str,
+        request: Hook,
+    },
+    CommandLifecycle {
+        command_uuid: String,
+        state: &'static str,
+        uuid: Uuid,
+    },
+    StreamEvent {
+        event: Event,
+        parent_tool_use_id: (),
+        uuid: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        api_message_id: Option<String>,
+    },
+    Assistant {
+        message: Message,
+        parent_tool_use_id: (),
+        uuid: Uuid,
+    },
+    Result(TurnResult),
+    System {
+        uuid: Uuid,
+        #[serde(flatten)]
+        update: System,
+    },
+    User {
+        message: ToolResultMessage,
+        parent_tool_use_id: (),
+        uuid: Uuid,
+    },
+}
+
+impl Reply {
+    pub(super) fn assistant_id(&self) -> Option<String> {
+        if let Self::Assistant { uuid, .. } = self {
+            Some(uuid.to_string())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn turn_result(&mut self) -> &mut TurnResult {
+        let Self::Result(result) = self else {
+            panic!("expected terminal result")
+        };
+        result
+    }
+
+    pub(super) fn tool_start() -> Self {
+        Message::start("msg-1", Some(Usage::basic(2))).assistant(Block::ToolUse {
+            id: "toolu_1",
+            name: "Bash",
+            input: ShellCommand {
+                command: "sleep 60",
+            },
+        })
+    }
+
+    pub(super) fn tool_interrupted() -> Self {
+        Self::User {
+            message: ToolResultMessage {
+                role: "user",
+                content: [Block::ToolResult {
+                    tool_use_id: "toolu_1",
+                    is_error: true,
+                    content: "[Request interrupted by user for tool use]",
+                }],
+            },
+            parent_tool_use_id: (),
+            uuid: Uuid::new_v4(),
+        }
+    }
+
+    pub(super) fn permission() -> Self {
+        Self::ControlRequest {
+            request_id: "cli-1",
+            request: Hook::CanUseTool {
+                tool_name: "Bash",
+                input: ShellCommand {
+                    command: "rm -rf build",
+                },
+                tool_use_id: "toolu_1",
+            },
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+pub(super) enum System {
+    ApiRetry {
+        attempt: u64,
+        max_retries: u64,
+        error: &'static str,
+    },
+    Status {
+        status: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compact_result: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compact_error: Option<String>,
+    },
+    CompactBoundary {
+        compact_metadata: Compaction,
+    },
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Compaction {
+    pub trigger: String,
+    pub pre_tokens: u64,
+    pub post_tokens: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+pub(super) enum Control {
+    Success {
+        request_id: String,
+        response: ControlResult,
+    },
+    Error {
+        request_id: String,
+        error: String,
+        data: &'static str,
+    },
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+pub(super) enum Hook {
+    HookCallback {
+        callback_id: &'static str,
+        input: Instructions,
+    },
+    CanUseTool {
+        tool_name: &'static str,
+        input: ShellCommand,
+        tool_use_id: &'static str,
+    },
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct ShellCommand {
+    command: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct ToolResultMessage {
+    role: &'static str,
+    content: [Block; 1],
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Instructions {
+    pub hook_event_name: &'static str,
+    pub file_path: PathBuf,
+    pub prompt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_reason: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(super) enum ControlResult {
+    Acknowledged {},
+    #[serde(rename_all = "camelCase")]
+    Context {
+        total_tokens: u64,
+        max_tokens: u64,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        memory_files: Vec<MemoryFile>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Rewound {
+        rewound: bool,
+        target_message_uuid: String,
+    },
+    Refused {
+        rewound: bool,
+        reason: &'static str,
+        error: &'static str,
+    },
+    Cancelled {
+        still_queued: [String; 0],
+        cancelled: [String; 1],
+    },
+    Catalog {
+        models: Vec<Model>,
+        commands: [String; 0],
+        claude_code_version: &'static str,
+    },
+    #[serde(rename_all = "camelCase")]
+    Servers {
+        mcp_servers: Vec<Server>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Breakdown {
+        total_tokens: u64,
+        max_tokens: u64,
+        memory_files: Vec<MemoryFile>,
+        categories: Vec<Category>,
+        skills: Skills,
+        mcp_tools: Vec<ContextTool>,
+    },
+}
+
+impl ControlResult {
+    pub(super) fn servers(status: &'static str) -> Self {
+        Self::Servers {
+            mcp_servers: vec![
+                Server {
+                    name: "sample",
+                    status,
+                    tools: Some([Tool { name: "search" }]),
+                },
+                Server {
+                    name: "inherited",
+                    status: "connected",
+                    tools: None,
+                },
+            ],
+        }
+    }
+
+    pub(super) fn context_breakdown() -> Self {
+        Self::Breakdown {
+            total_tokens: 174,
+            max_tokens: 1000,
+            memory_files: vec![MemoryFile {
+                path: "CLAUDE.md".into(),
+                kind: "Project",
+                tokens: 25,
+            }],
+            categories: vec![
+                Category {
+                    id: Some("messages"),
+                    name: "Localized messages",
+                    tokens: 120,
+                    kind: Some("used"),
+                },
+                Category {
+                    id: None,
+                    name: "Memory files",
+                    tokens: 25,
+                    kind: None,
+                },
+                Category {
+                    id: Some("skills"),
+                    name: "Skills",
+                    tokens: 9,
+                    kind: Some("used"),
+                },
+                Category {
+                    id: Some("mcp_tools"),
+                    name: "MCP tools",
+                    tokens: 20,
+                    kind: Some("used"),
+                },
+                Category {
+                    id: Some("mcp_tools_deferred"),
+                    name: "Deferred MCP tools",
+                    tokens: 81,
+                    kind: Some("deferred"),
+                },
+            ],
+            skills: Skills {
+                skill_frontmatter: [Category {
+                    id: None,
+                    name: "review",
+                    tokens: 9,
+                    kind: None,
+                }],
+            },
+            mcp_tools: vec![
+                ContextTool {
+                    name: "read",
+                    server_name: "files",
+                    tokens: 7,
+                    is_loaded: true,
+                },
+                ContextTool {
+                    name: "list",
+                    server_name: "files",
+                    tokens: 13,
+                    is_loaded: true,
+                },
+                ContextTool {
+                    name: "search",
+                    server_name: "files",
+                    tokens: 81,
+                    is_loaded: false,
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Model {
+    value: &'static str,
+    display_name: &'static str,
+    supported_effort_levels: [&'static str; 2],
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Server {
+    name: &'static str,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<[Tool; 1]>,
+}
+
+#[derive(Clone, Serialize)]
+struct Tool {
+    name: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Category {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'static str>,
+    name: &'static str,
+    tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Skills {
+    skill_frontmatter: [Category; 1],
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ContextTool {
+    name: &'static str,
+    server_name: &'static str,
+    tokens: u64,
+    is_loaded: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct MemoryFile {
+    pub path: PathBuf,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct TurnResult {
+    pub subtype: &'static str,
+    pub is_error: bool,
+    pub uuid: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_turns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_command: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(super) enum Diagnostic {
+    Text(String),
+    Structured { data: &'static str },
+}
+
+impl From<&str> for Diagnostic {
+    fn from(text: &str) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(super) struct Usage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn basic(output_tokens: u64) -> Self {
+        Self {
+            input_tokens: Some(1),
+            output_tokens,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Message {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<&'static str>,
+    pub content: Vec<Block>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<Option<&'static str>>,
+}
+
+impl Message {
+    pub(super) fn start(id: &str, usage: Option<Usage>) -> Self {
+        Self {
+            id: id.into(),
+            kind: "message",
+            role: "assistant",
+            model: Some("claude-haiku-5-5"),
+            content: Vec::new(),
+            usage,
+            stop_reason: None,
+        }
+    }
+
+    pub(super) fn assistant(mut self, block: Block) -> Reply {
+        self.content.push(block);
+        Reply::Assistant {
+            message: self,
+            parent_tool_use_id: (),
+            uuid: Uuid::new_v4(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum Block {
+    ToolUse {
+        id: &'static str,
+        name: &'static str,
+        input: ShellCommand,
+    },
+    ToolResult {
+        tool_use_id: &'static str,
+        is_error: bool,
+        content: &'static str,
+    },
+    Text {
+        text: String,
+    },
+    Thinking {
+        thinking: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<&'static str>,
+    },
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum Event {
+    MessageStart { message: Message },
+    ContentBlockStart { index: u64, content_block: Block },
+    ContentBlockDelta { index: u64, delta: Delta },
+    ContentBlockStop { index: u64 },
+    MessageDelta { delta: Stop, usage: Usage },
+    MessageStop,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Stop {
+    pub stop_reason: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum Delta {
+    #[serde(rename = "text_delta")]
+    Text { text: String },
+    #[serde(rename = "thinking_delta")]
+    Thinking { thinking: &'static str },
+}
+
+pub(super) fn stream_event(event: Event, message_id: Option<&str>) -> Reply {
+    Reply::StreamEvent {
+        event,
+        parent_tool_use_id: (),
+        uuid: Uuid::new_v4(),
+        api_message_id: message_id.map(str::to_owned),
+    }
+}
+
+fn launch_refusal(reason: &str) -> Reply {
+    let mut reply = result_interrupted();
+    let result = reply.turn_result();
+    result.duration_ms = Some(0);
+    result.num_turns = Some(0);
+    result.terminal_reason = None;
+    result.errors.push(reason.into());
+    reply
 }
 
 /// Answer configuration controls with success and the initialize request with a model catalog.
-pub(super) fn default_reply(frame: &Value) -> Vec<Value> {
-    if frame["type"] != "control_request" {
+pub(super) fn default_reply(frame: &Frame) -> Vec<Reply> {
+    if frame.kind != "control_request" {
         return Vec::new();
     }
-    let request_id = frame["request_id"].clone();
-    let response = match frame["request"]["subtype"].as_str() {
-        Some("initialize") => json!({
-            "models": [
-                {"value": "default", "displayName": "Default", "supportedEffortLevels": ["low", "high"]},
-                {"value": "haiku", "displayName": "Haiku", "supportedEffortLevels": ["low", "high"]},
-            ],
-            "commands": [],
-            "claude_code_version": "2.1.317",
-        }),
-        Some("get_context_usage") => json!({"totalTokens": 1200, "maxTokens": 200000}),
-        Some("rewind_conversation") => json!({
-            "rewound": false,
-            "reason": "target_not_found",
-            "error": "target not found",
-        }),
-        _ => json!({}),
+    let response = match frame.request.subtype.as_str() {
+        "initialize" => ControlResult::Catalog {
+            models: [("default", "Default"), ("haiku", "Haiku")]
+                .into_iter()
+                .map(|(value, display_name)| Model {
+                    value,
+                    display_name,
+                    supported_effort_levels: ["low", "high"],
+                })
+                .collect(),
+            commands: [],
+            claude_code_version: "2.1.317",
+        },
+        "get_context_usage" => ControlResult::Context {
+            total_tokens: 1200,
+            max_tokens: 200000,
+            memory_files: Vec::new(),
+        },
+        "rewind_conversation" => ControlResult::Refused {
+            rewound: false,
+            reason: "target_not_found",
+            error: "target not found",
+        },
+        _ => ControlResult::Acknowledged {},
     };
-    vec![success(request_id, response)]
+    vec![success(frame.request_id.clone(), response)]
 }
 
 /// Build a successful control response.
-pub(super) fn success(request_id: Value, response: Value) -> Value {
-    json!({"type": "control_response", "response": {
-        "subtype": "success", "request_id": request_id, "response": response,
-    }})
+pub(super) fn success(request_id: String, response: ControlResult) -> Reply {
+    Reply::ControlResponse {
+        response: Control::Success {
+            request_id,
+            response,
+        },
+    }
 }
 
 /// Build a `command_lifecycle` frame for one input uuid.
-pub(super) fn lifecycle(uuid: &Value, state: &str) -> Value {
-    json!({"type": "command_lifecycle", "command_uuid": uuid, "state": state, "uuid": uuid::Uuid::new_v4().to_string()})
+pub(super) fn lifecycle(uuid: &str, state: &'static str) -> Reply {
+    Reply::CommandLifecycle {
+        command_uuid: uuid.into(),
+        state,
+        uuid: Uuid::new_v4(),
+    }
 }
 
 /// Build the streamed frames of one complete text answer from one API message.
-pub(super) fn text_message(message_id: &str, chunks: &[&str]) -> Vec<Value> {
-    let event = |event: Value| {
-        json!({"type": "stream_event", "event": event, "parent_tool_use_id": null,
-            "uuid": uuid::Uuid::new_v4().to_string(), "api_message_id": message_id})
-    };
+pub(super) fn text_message(message_id: &str, chunks: &[&str]) -> Vec<Reply> {
+    let event = |event| stream_event(event, Some(message_id));
     let mut frames = vec![
-        event(
-            json!({"type": "message_start", "message": {"id": message_id, "model": "claude-haiku-5-5",
-            "type": "message", "role": "assistant", "content": [],
-            "usage": {"input_tokens": 1, "output_tokens": 0}}}),
-        ),
-        event(
-            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-        ),
+        event(Event::MessageStart {
+            message: Message::start(message_id, Some(Usage::basic(0))),
+        }),
+        event(Event::ContentBlockStart {
+            index: 0,
+            content_block: Block::Text {
+                text: String::new(),
+            },
+        }),
     ];
     for chunk in chunks {
-        frames.push(event(json!({"type": "content_block_delta", "index": 0,
-            "delta": {"type": "text_delta", "text": chunk}})));
+        frames.push(event(Event::ContentBlockDelta {
+            index: 0,
+            delta: Delta::Text {
+                text: (*chunk).into(),
+            },
+        }));
     }
-    frames.push(json!({"type": "assistant", "message": {"id": message_id, "model": "claude-haiku-5-5",
-        "type": "message", "role": "assistant", "content": [{"type": "text", "text": chunks.concat()}],
-        "usage": {"input_tokens": 1, "output_tokens": 2}},
-        "parent_tool_use_id": null, "uuid": uuid::Uuid::new_v4().to_string()}));
-    frames.push(event(json!({"type": "content_block_stop", "index": 0})));
-    frames.push(event(
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-        "usage": {"input_tokens": 1, "output_tokens": 2}}),
-    ));
-    frames.push(event(json!({"type": "message_stop"})));
+    frames.push(
+        Message::start(message_id, Some(Usage::basic(2))).assistant(Block::Text {
+            text: chunks.concat(),
+        }),
+    );
+    frames.push(event(Event::ContentBlockStop { index: 0 }));
+    frames.push(event(Event::MessageDelta {
+        delta: Stop {
+            stop_reason: Some("end_turn"),
+        },
+        usage: Usage::basic(2),
+    }));
+    frames.push(event(Event::MessageStop));
     frames
 }
 
 /// Build the successful end of one CLI turn.
-pub(super) fn result_success() -> Value {
-    json!({"type": "result", "subtype": "success", "is_error": false, "duration_ms": 10,
-        "num_turns": 1, "result": "", "stop_reason": "end_turn",
-        "usage": {"input_tokens": 1, "output_tokens": 2},
-        "uuid": uuid::Uuid::new_v4().to_string()})
+pub(super) fn result_success() -> Reply {
+    Reply::Result(TurnResult {
+        subtype: "success",
+        is_error: false,
+        uuid: Uuid::new_v4(),
+        duration_ms: Some(10),
+        num_turns: Some(1),
+        result: Some("".into()),
+        stop_reason: Some("end_turn"),
+        usage: Some(Usage::basic(2)),
+        terminal_reason: None,
+        local_command: None,
+        errors: Vec::new(),
+    })
 }
 
 /// Build the end of a CLI turn that the client interrupted.
-pub(super) fn result_interrupted() -> Value {
-    json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
-        "duration_ms": 10, "num_turns": 1, "terminal_reason": "aborted_streaming",
-        "uuid": uuid::Uuid::new_v4().to_string()})
+pub(super) fn result_interrupted() -> Reply {
+    Reply::Result(TurnResult {
+        subtype: "error_during_execution",
+        is_error: true,
+        uuid: Uuid::new_v4(),
+        duration_ms: Some(10),
+        num_turns: Some(1),
+        result: None,
+        stop_reason: None,
+        usage: None,
+        terminal_reason: Some("aborted_streaming"),
+        local_command: None,
+        errors: Vec::new(),
+    })
 }

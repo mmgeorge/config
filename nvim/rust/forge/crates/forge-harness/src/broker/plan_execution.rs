@@ -8,7 +8,73 @@ use crate::plan::implementation_report::ReportStore;
 use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState};
 use crate::timeline::stream::TimelinePatch;
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize)]
+struct ControlReceipt<'a, Status> {
+    #[serde(flatten)]
+    status: Status,
+    #[serde(flatten)]
+    outcome: ControlOutcome<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approved_for_close: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+enum ControlOutcome<'a> {
+    Completed,
+    Reviewed {
+        submitted_revision: u32,
+        plan_state: PlanState,
+        manual_changes: Vec<String>,
+        approval_comments: &'a [String],
+        document: Box<crate::plan::PlanDocument>,
+    },
+}
+
+#[derive(Serialize)]
+struct DiscardedScan<'a> {
+    disposition: ScanDiscard,
+    exchange_id: &'a crate::provider::ExchangeId,
+    turn_id: &'a crate::provider::TurnId,
+    execution_id: &'a str,
+    task_id: &'a crate::task::TaskId,
+    previous_revision: &'a crate::task::TaskRevision,
+    current_revision: Option<&'a crate::task::TaskRevision>,
+    current_task_id: Option<&'a crate::task::TaskId>,
+    success: bool,
+}
+
+#[derive(Serialize)]
+struct CommittedPhase<'a> {
+    operation: &'static str,
+    request_id: &'a str,
+    task_id: &'a crate::task::TaskId,
+    exchange_id: &'a str,
+    execution_id: &'a str,
+    previous_revision: &'a crate::task::TaskRevision,
+    current_revision: Option<&'a crate::task::TaskRevision>,
+    state: &'a PlanExecutionState,
+    generation: u64,
+}
+
+#[derive(Serialize)]
+struct Deviation<'a> {
+    id: &'a str,
+    path: &'a str,
+    changes: &'a [String],
+    internal: &'a [String],
+}
+
+#[derive(Serialize)]
+struct ExplanationRequest<'a> {
+    status: &'static str,
+    reason: String,
+    deviations: Vec<Deviation<'a>>,
+}
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -101,6 +167,7 @@ pub(crate) enum ExecutionControlStage {
 /// Retain the durable result and its compatible append for independent publication.
 pub(crate) struct CommittedExecutionControl {
     pub(super) value: Value,
+    pub(super) review_state: Option<PlanState>,
     pub(super) projection: Option<ExecutionReviewProjection>,
 }
 
@@ -139,7 +206,16 @@ impl PendingExecutionPhase {
 
     /// Acknowledge intent without exposing the proposed successor phase.
     pub(super) fn acknowledgement(&self) -> Value {
-        json!({"result":"requested", "revision":self.proposal.execution.revision})
+        #[derive(Serialize)]
+        struct PhaseReceipt {
+            result: &'static str,
+            revision: u32,
+        }
+        serde_json::to_value(PhaseReceipt {
+            result: "requested",
+            revision: self.proposal.execution.revision,
+        })
+        .expect("phase receipt contains a label and revision")
     }
 }
 
@@ -527,13 +603,11 @@ impl ExecutionScanJob {
 /// with progress in the fingerprint, a phase request that waited for its turn to end was refused
 /// as changed and failed the turn.
 fn control_fence_digest(execution: &PlanExecutionRecord) -> Result<String> {
-    let mut fenced = serde_json::to_value(execution)?;
-    if let Some(record) = fenced.as_object_mut() {
-        record.remove("progress");
-        // Settled turns can refresh these observations without changing the accepted contract.
-        record.remove("observed_source");
-        record.remove("observed_document_version");
-    }
+    // Settled turns refresh these observations independently of the execution contract.
+    let mut fenced = execution.clone();
+    fenced.progress = SemanticProgress::default();
+    fenced.observed_source.clear();
+    fenced.observed_document_version = 0;
     Ok(crate::plan::digest(&serde_json::to_vec(&fenced)?))
 }
 
@@ -664,7 +738,7 @@ impl HarnessBroker {
         scope: &crate::provider::InvocationScope,
         result: ExecutionScanResult,
         hold: Option<ScanDiscard>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<super::publication::PlanProgressUpdate>> {
         let ExecutionScanResult {
             permit,
             execution_id,
@@ -673,12 +747,21 @@ impl HarnessBroker {
         let current = self.task_controller.current()?;
         let scan_ok = progress.is_ok();
         let discarded = |broker: &Self, cause: ScanDiscard, current: Option<&crate::task::Task>| {
-            broker.trace.record_info(&broker.session.id, "execution.scan.discarded", &json!({
-                "disposition": cause, "exchange_id":scope.exchange_id, "turn_id":scope.turn_id,
-                "execution_id":execution_id, "task_id":permit.task_id(),
-                "previous_revision":permit.revision(), "current_revision":current.map(|task| &task.revision),
-                "current_task_id":current.map(|task| &task.id), "success":scan_ok,
-            }));
+            broker.trace.record_info(
+                &broker.session.id,
+                "execution.scan.discarded",
+                &DiscardedScan {
+                    disposition: cause,
+                    exchange_id: &scope.exchange_id,
+                    turn_id: &scope.turn_id,
+                    execution_id: &execution_id,
+                    task_id: permit.task_id(),
+                    previous_revision: permit.revision(),
+                    current_revision: current.map(|task| &task.revision),
+                    current_task_id: current.map(|task| &task.id),
+                    success: scan_ok,
+                },
+            );
         };
         let stale = permit.validate(current.as_ref()).is_err();
         if let Some(cause) = stale
@@ -723,9 +806,11 @@ impl HarnessBroker {
             );
             return Ok(None);
         }
-        Ok(Some(
-            json!({"execution_id":execution.id,"revision":execution.revision,"progress":execution.progress}),
-        ))
+        Ok(Some(super::publication::PlanProgressUpdate {
+            execution_id: execution.id,
+            revision: execution.revision,
+            progress: execution.progress,
+        }))
     }
 
     /// Capture the control authority and all inputs needed by its unlocked evidence job.
@@ -1117,17 +1202,18 @@ impl HarnessBroker {
                 .deviations
                 .iter()
                 .zip(&report.report.file)
-                .map(|(change, file)| {
-                    json!({
-                        "id":change.id, "path":change.path, "changes":file.contract,
-                        "internal":file.internal,
-                    })
+                .map(|(change, file)| Deviation {
+                    id: &change.id,
+                    path: &change.path,
+                    changes: &file.contract,
+                    internal: &file.internal,
                 })
                 .collect::<Vec<_>>();
-            let detail = json!({
-                "status":"explanations_required", "reason":reason.to_string(),
-                "deviations":differences,
-            });
+            let detail = serde_json::to_value(ExplanationRequest {
+                status: "explanations_required",
+                reason: reason.to_string(),
+                deviations: differences,
+            })?;
             execution.findings = vec![detail.to_string()];
             execution.progress = progress.clone();
             self.task_controller.apply(
@@ -1429,13 +1515,21 @@ impl HarnessBroker {
                 current_interaction.append_projected_plan_event(std::sync::Arc::new(event));
             }
             let task = self.task_controller.current()?;
-            self.trace.record_info(&self.session.id, "execution.phase_committed", &json!({
-                "operation":"plan_complete", "request_id":request_id, "task_id":permit.task_id(),
-                "exchange_id":current_interaction.id, "execution_id":execution.id,
-                "previous_revision":permit.revision(), "current_revision":task.as_ref().map(|t| &t.revision),
-                "state":execution.state,
-                "generation":execution.generation,
-            }));
+            self.trace.record_info(
+                &self.session.id,
+                "execution.phase_committed",
+                &CommittedPhase {
+                    operation: "plan_complete",
+                    request_id: &request_id,
+                    task_id: permit.task_id(),
+                    exchange_id: &current_interaction.id,
+                    execution_id: &execution.id,
+                    previous_revision: permit.revision(),
+                    current_revision: task.as_ref().map(|t| &t.revision),
+                    state: &execution.state,
+                    generation: execution.generation,
+                },
+            );
         }
         let projection = if phase_completion {
             None
@@ -1450,23 +1544,34 @@ impl HarnessBroker {
                     lifecycle,
                 })
         };
-        let mut value =
-            if !phase_completion && execution.state == crate::plan::PlanExecutionState::Active {
-                self.revision_review_response(&execution)?
-            } else {
-                let mut response = execution.response();
-                response["result"] = json!("completed");
-                response
-            };
-        if !phase_completion {
-            value["approved_for_close"] =
-                json!(self.task_controller.current()?.is_some_and(|task| {
-                    task.submitted_approval
-                        .as_ref()
-                        .is_some_and(|approval| approval.scope == *proposal_scope)
-                }));
-        }
-        Ok(CommittedExecutionControl { value, projection })
+        let outcome = if !phase_completion && execution.state == PlanExecutionState::Active {
+            self.revision_review_response(&execution)?
+        } else {
+            ControlOutcome::Completed
+        };
+        let approved_for_close = if phase_completion {
+            None
+        } else {
+            Some(self.task_controller.current()?.is_some_and(|task| {
+                task.submitted_approval
+                    .as_ref()
+                    .is_some_and(|approval| approval.scope == *proposal_scope)
+            }))
+        };
+        let review_state = match &outcome {
+            ControlOutcome::Reviewed { plan_state, .. } => Some(*plan_state),
+            ControlOutcome::Completed => None,
+        };
+        let value = serde_json::to_value(ControlReceipt {
+            status: execution.status_response(),
+            outcome,
+            approved_for_close,
+        })?;
+        Ok(CommittedExecutionControl {
+            value,
+            review_state,
+            projection,
+        })
     }
 
     /// Read the execution and accepted plan published under the same task revision.
@@ -1563,29 +1668,30 @@ impl HarnessBroker {
         })
     }
 
-    fn revision_review_response(&self, execution: &PlanExecutionRecord) -> Result<Value> {
+    fn revision_review_response<'a>(
+        &self,
+        execution: &'a PlanExecutionRecord,
+    ) -> Result<ControlOutcome<'a>> {
         let runtime = self.observer.admission.runtime()?;
         let plan = runtime
             .active_plan
             .as_deref()
             .filter(|plan| plan.id == execution.plan_id)
             .context("review plan is missing")?;
-        let mut response = execution.response();
-        response["result"] = json!("reviewed");
-        response["submitted_revision"] = json!(plan.model_revision);
-        response["plan_state"] = serde_json::to_value(plan.state)?;
-        response["manual_changes"] = serde_json::to_value(
-            plan.manual_changes
+        Ok(ControlOutcome::Reviewed {
+            submitted_revision: plan.model_revision,
+            plan_state: plan.state,
+            manual_changes: plan
+                .manual_changes
                 .iter()
                 .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-        )?;
-        response["approval_comments"] = serde_json::to_value(&execution.approval_comments)?;
-        response["document"] = serde_json::to_value(
-            self.plan_file
-                .read_working_document(&self.session.id, &plan.id)?,
-        )?;
-        Ok(response)
+                .collect(),
+            approval_comments: &execution.approval_comments,
+            document: Box::new(
+                self.plan_file
+                    .read_working_document(&self.session.id, &plan.id)?,
+            ),
+        })
     }
 
     /// Build the active execution's phase instructions and accepted design for the task section.

@@ -223,21 +223,25 @@ impl SessionController {
                 controller.trace.record(
                     &session_id,
                     "provider.initialization_failed",
-                    json!({"reason":error.to_string()}),
+                    ServiceFailure {
+                        reason: error.to_string(),
+                    },
                 );
                 // Keep startup collection independent of a disconnected or saturated UI.
                 if let Err(publication) = controller.publications.publish(
                     SessionEvent {
                         session_id: session_id.clone(),
                         event: "provider_event".into(),
-                        payload: json!({"kind":"error", "text":message}),
+                        payload: ProviderNotice::error(message.clone(), None),
                     },
                     Some(&sink),
                 ) {
                     controller.trace.record(
                         &session_id,
                         "provider.initialization_failure_publication_failed",
-                        json!({"reason":publication.to_string()}),
+                        ServiceFailure {
+                            reason: publication.to_string(),
+                        },
                     );
                 }
                 complete.send_replace(Some(Err(message)));
@@ -278,7 +282,9 @@ impl SessionController {
                 self.trace.record(
                     self.observer.session_id(),
                     "provider.previous_observation_collected",
-                    json!({"failure":format!("{error:#}")}),
+                    ObservationCollected {
+                        failure: format!("{error:#}"),
+                    },
                 );
             }
         }
@@ -368,9 +374,23 @@ impl SessionController {
                     observation_failure_trace(error),
                 );
                 // Retain the diagnostic before a nonblocking offer; observer collection never waits on stale UI capacity.
-                controller.publications.publish(SessionEvent { session_id, event: "provider_event".into(),
-                        payload: json!({"kind":"error", "text":format!("Session observation failed: {}", crate::storage::error_message(error))}) }, messages.as_ref())
-                        .context("retain provider observation failure")?;
+                controller
+                    .publications
+                    .publish(
+                        SessionEvent {
+                            session_id,
+                            event: "provider_event".into(),
+                            payload: ProviderNotice::error(
+                                format!(
+                                    "Session observation failed: {}",
+                                    crate::storage::error_message(error)
+                                ),
+                                None,
+                            ),
+                        },
+                        messages.as_ref(),
+                    )
+                    .context("retain provider observation failure")?;
             }
             result
         });
@@ -402,11 +422,24 @@ impl SessionController {
     }
 }
 
+#[derive(serde::Serialize)]
+struct ObservationCollected {
+    failure: String,
+}
+
+#[derive(serde::Serialize)]
+struct ObservationFailureTrace<'a> {
+    error_code: &'static str,
+    #[serde(flatten)]
+    kind: Option<&'a forge_provider_api::lifecycle::ObservationFailure>,
+    reason: String,
+}
+
 /// Describe a provider observation failure through the trace policy's typed fields.
 ///
 /// The trace keeps only allowlisted metadata, so free-form error text never reaches it;
 /// the stage code and normalized observation kind identify the cause instead.
-fn observation_failure_trace(error: &anyhow::Error) -> serde_json::Value {
+fn observation_failure_trace(error: &anyhow::Error) -> ObservationFailureTrace<'_> {
     let error_code = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<crate::exchange::ProviderObservationError>())
@@ -414,10 +447,12 @@ fn observation_failure_trace(error: &anyhow::Error) -> serde_json::Value {
             "observation_intake_failed",
             crate::exchange::ProviderObservationError::code,
         );
-    let kind = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<forge_provider_api::lifecycle::ObservationFailure>())
-        .and_then(|failure| serde_json::to_value(failure).ok())
-        .and_then(|failure| failure.get("kind").cloned());
-    json!({"error_code":error_code, "kind":kind, "reason":format!("{error:#}")})
+    let kind = error.chain().find_map(|cause| {
+        cause.downcast_ref::<forge_provider_api::lifecycle::ObservationFailure>()
+    });
+    ObservationFailureTrace {
+        error_code,
+        kind,
+        reason: format!("{error:#}"),
+    }
 }

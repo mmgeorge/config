@@ -1,15 +1,74 @@
 use crate::ControlToolDefinition;
+use crate::schema::input_schema;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 mod legacy;
-use crate::schema::strict_object_input_schema;
-use crate::schema::string_schema;
 pub use legacy::question_answer_input_schema;
 use serde_json::Value;
-use serde_json::json;
 
 pub const ASK: &str = "question_ask";
 pub const REPLY: &str = "question_reply";
 pub const REVISE: &str = "question_revise";
 pub const WITHDRAW: &str = "question_withdraw";
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct Ask {
+    /// Wait for answers only when an important decision blocks progress. Otherwise return IDs immediately and continue work.
+    #[serde(default)]
+    pub wait: bool,
+    #[schemars(length(min = 1))]
+    pub questions: Vec<Draft>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct Draft {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub allow_freeform: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct QuestionOption {
+    pub label: String,
+    /// Mark the option you recommend, if any. Keep the label free of recommendation markers.
+    #[serde(default)]
+    pub recommended: bool,
+    pub description: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct Reply {
+    pub question_id: String,
+    #[schemars(range(min = 1))]
+    pub revision: u64,
+    pub message_id: String,
+    pub text: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct Revise {
+    pub question_id: String,
+    #[schemars(range(min = 1))]
+    pub revision: u64,
+    pub draft: Draft,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct Withdraw {
+    pub question_id: String,
+    #[schemars(range(min = 1))]
+    pub revision: u64,
+    pub reason: String,
+}
 
 /// List the questions tools in presentation order.
 pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
@@ -38,44 +97,12 @@ fn ask() -> ControlToolDefinition {
         input_schema: plan_question_input_schema(),
     }
 }
+
 /// Build the waiting and asynchronous question input schema.
 pub fn plan_question_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "wait": { "type": "boolean", "default": false, "description": "Wait for answers only when an important decision blocks progress. Otherwise return IDs immediately and continue work." },
-            "questions": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "header": { "type": "string" },
-                        "question": { "type": "string" },
-                        "options": {
-                            "type": "array",
-                                        "items": {
-                                "type": "object",
-                                "properties": {
-                                    "label": { "type": "string" },
-                                    "recommended": { "type": "boolean", "default": false, "description": "Mark the option you recommend, if any. Keep the label free of recommendation markers." },
-                                    "description": { "type": "string" }
-                                },
-                                "required": ["label", "description"],
-                                "additionalProperties": false
-                            }
-                        },
-                        "allow_freeform": { "type": "boolean" }
-                    },
-                    "required": ["header", "question", "options"],
-                    "additionalProperties": false
-                }
-            }
-        },
-        "required": ["questions"],
-        "additionalProperties": false
-    })
+    input_schema::<Ask>()
 }
+
 /// Describe the question_reply tool and its accepted inputs.
 fn reply() -> ControlToolDefinition {
     ControlToolDefinition {
@@ -83,15 +110,7 @@ fn reply() -> ControlToolDefinition {
         description: "Reply to an explicit clarification message on a Harness question using its existing question_id, \
                 revision, and message_id. This explains the question without resolving it. Only the user can \
                 submit an answer.",
-        input_schema: strict_object_input_schema(
-            vec![
-                ("question_id", string_schema()),
-                ("revision", json!({"type":"integer","minimum":1})),
-                ("message_id", string_schema()),
-                ("text", string_schema()),
-            ],
-            &["question_id", "revision", "message_id", "text"],
-        ),
+        input_schema: input_schema::<Reply>(),
     }
 }
 
@@ -102,17 +121,7 @@ fn revise() -> ControlToolDefinition {
         description: "Revise a pending question's wording or choices using its existing question_id and revision. \
                 Preserve its waiting behavior and discussion. Do not revise an answered question or invent a new \
                 ID.",
-        input_schema: strict_object_input_schema(
-            vec![
-                ("question_id", string_schema()),
-                ("revision", json!({"type":"integer","minimum":1})),
-                (
-                    "draft",
-                    plan_question_input_schema()["properties"]["questions"]["items"].clone(),
-                ),
-            ],
-            &["question_id", "revision", "draft"],
-        ),
+        input_schema: input_schema::<Revise>(),
     }
 }
 
@@ -126,14 +135,8 @@ fn withdraw() -> ControlToolDefinition {
         input_schema: question_withdraw_input_schema(),
     }
 }
+
 /// Build the pending-question withdrawal input schema.
 pub fn question_withdraw_input_schema() -> Value {
-    strict_object_input_schema(
-        vec![
-            ("question_id", string_schema()),
-            ("revision", json!({"type":"integer","minimum":1})),
-            ("reason", string_schema()),
-        ],
-        &["question_id", "revision", "reason"],
-    )
+    input_schema::<Withdraw>()
 }

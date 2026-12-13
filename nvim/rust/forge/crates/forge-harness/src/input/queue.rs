@@ -667,12 +667,7 @@ impl SessionInputQueue {
                 } else {
                     crate::attachment::resolve_selections(
                         &self.workspace,
-                        message
-                            .attachments
-                            .iter()
-                            .cloned()
-                            .map(serde_json::from_value)
-                            .collect::<std::result::Result<_, _>>()?,
+                        message.attachments.clone(),
                     )?
                 };
                 rows.push(exchange.prepare_unsent_steer(

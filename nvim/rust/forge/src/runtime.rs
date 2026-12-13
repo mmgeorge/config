@@ -140,9 +140,8 @@ impl ForgeRuntime {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
         self.review.close();
         self.github.close();
-        let (harness, receipts) = tokio::join!(
-            self.harness.sessions.shutdown(SHUTDOWN_DEADLINE),
-            async {
+        let (harness, receipts) =
+            tokio::join!(self.harness.sessions.shutdown(SHUTDOWN_DEADLINE), async {
                 let Some(path) = exit_log else { return Ok(()) };
                 let mut reported = Ok(());
                 for (id, ticket) in tickets {
@@ -161,13 +160,29 @@ impl ForgeRuntime {
                             .iter()
                             .find_map(|t| t.exit_code.filter(|code| *code != 0))
                     });
-                    let line = serde_json::json!({"event":"status.detached.settled","host_pid":std::process::id(),
-                    "operation":id.value(),"success":success,"exit_code":exit_code});
+                    #[derive(serde::Serialize)]
+                    struct DetachedResult {
+                        event: &'static str,
+                        host_pid: u32,
+                        operation: u64,
+                        success: bool,
+                        exit_code: Option<i32>,
+                    }
+                    let result = DetachedResult {
+                        event: "status.detached.settled",
+                        host_pid: std::process::id(),
+                        operation: id.value(),
+                        success,
+                        exit_code,
+                    };
                     // A failed receipt must not skip the remaining accepted writes.
                     let written = std::fs::OpenOptions::new()
                         .append(true)
                         .open(path)
-                        .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+                        .and_then(|mut file| {
+                            serde_json::to_writer(&mut file, &result)?;
+                            file.write_all(b"\n")
+                        });
                     if let Err(error) = written {
                         reported = Err(anyhow::anyhow!("record detached Status result: {error}"));
                     } else if !success && reported.is_ok() {
@@ -178,8 +193,7 @@ impl ForgeRuntime {
                     }
                 }
                 reported
-            }
-        );
+            });
         let remaining = if exit_log.is_some() {
             SHUTDOWN_DEADLINE
         } else {

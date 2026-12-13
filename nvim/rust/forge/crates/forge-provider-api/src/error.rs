@@ -168,6 +168,13 @@ pub struct ProviderFailure {
 }
 
 impl ProviderFailure {
+    /// Retain the original classification and add missing terminal evidence from a replay.
+    pub(crate) fn retain_missing(&mut self, update: Self) {
+        self.terminal_inventory_error = self
+            .terminal_inventory_error
+            .or(update.terminal_inventory_error);
+    }
+
     /// Create a rejection before native effects, with Admission/Unchanged evidence.
     /// Classify every later failure with at_phase; this constructor never proves that a
     /// request already handed to native transport was not consumed.

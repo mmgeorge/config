@@ -123,8 +123,12 @@ impl TraceStore {
     }
 
     /// Enqueue bounded owned diagnostics without waiting for filesystem operations.
-    pub fn record(&self, session_id: &str, event: &str, payload: Value) {
-        self.record_ref(session_id, event, &payload)
+    pub fn record(&self, session_id: &str, event: &str, payload: impl serde::Serialize) {
+        if self.is_enabled()
+            && let Ok(value) = serde_json::to_value(payload)
+        {
+            self.record_ref(session_id, event, &value);
+        }
     }
 
     /// Capture bounded borrowed input and receipt time without filesystem operations.
@@ -139,10 +143,13 @@ impl TraceStore {
     }
 
     /// Enqueue an operational event with the same metadata-only policy as Trace events.
-    pub fn record_info(&self, session_id: &str, event: &str, payload: &Value) {
+    pub fn record_info(&self, session_id: &str, event: &str, payload: &impl serde::Serialize) {
+        let Ok(payload) = serde_json::to_value(payload) else {
+            return;
+        };
         tracing::dispatcher::with_default(&self.dispatch, || {
             tracing::info!(target: "forge::record", session_id, event_name = event,
-                payload = %super::policy::metadata_payload(payload));
+                payload = %super::policy::metadata_payload(&payload));
         });
     }
 

@@ -94,7 +94,7 @@ pub struct DeclarationMismatch {
     pub finding: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Audits revision decisions independently from phase transitions.
 pub struct ExecutionRevision {
     pub revision: u32,
@@ -103,7 +103,7 @@ pub struct ExecutionRevision {
     pub recorded_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 /// Describes a durable execution event for the native timeline.
 pub enum PlanExecutionLifecycleEvent {
@@ -137,7 +137,7 @@ impl PlanExecutionLifecycleEvent {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Positions an execution event within its owning exchange.
 pub struct PlanExecutionLifecycleRecord {
     pub anchor: Option<ExchangeAnchor>,
@@ -147,9 +147,9 @@ pub struct PlanExecutionLifecycleRecord {
     #[serde(flatten)]
     pub event: PlanExecutionLifecycleEvent,
 }
-use serde_json::{Value, json};
+use serde_json::Value;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Owns an accepted design through implementation and settlement.
 pub struct PlanExecutionRecord {
     pub id: String,
@@ -188,8 +188,26 @@ pub struct PlanExecutionRecord {
 impl PlanExecutionRecord {
     /// Describe the committed state and its next legal operation.
     pub fn response(&self) -> Value {
-        json!({"status":self.state,"revision":self.revision,
-            "generation":self.generation,"findings":self.findings,"instructions":self.instructions()})
+        serde_json::to_value(self.status_response()).expect("serialize execution status")
+    }
+
+    /// Embed the committed status in a control receipt without re-encoding it first.
+    pub fn status_response(&self) -> impl serde::Serialize + '_ {
+        #[derive(serde::Serialize)]
+        struct ExecutionStatus<'a> {
+            status: &'a PlanExecutionState,
+            revision: u32,
+            generation: u64,
+            findings: &'a [String],
+            instructions: String,
+        }
+        ExecutionStatus {
+            status: &self.state,
+            revision: self.revision,
+            generation: self.generation,
+            findings: &self.findings,
+            instructions: self.instructions(),
+        }
     }
 
     /// Describe the work bound to the accepted semantic contract.

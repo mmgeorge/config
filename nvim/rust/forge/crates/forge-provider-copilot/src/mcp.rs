@@ -1,10 +1,11 @@
 use super::request::SdkRequest;
 use anyhow::{Context, Result};
+use forge_provider_api::session::McpLaunch;
 use forge_provider_api::{SanitizedMessage, catalog::McpStatus};
 use futures_util::{FutureExt, StreamExt, stream};
 use github_copilot_sdk::rpc::{McpDisableRequest, McpStartServerRequest};
 use github_copilot_sdk::session_events::McpServerStatus;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -37,7 +38,12 @@ impl StatusMap {
             }
             return;
         }
-        let Some(name) = data.get("serverName").and_then(Value::as_str) else {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Server<'a> {
+            server_name: &'a str,
+        }
+        let Ok(Server { server_name: name }) = serde::Deserialize::deserialize(data) else {
             return;
         };
         let (status, error) = match kind {
@@ -178,16 +184,16 @@ pub async fn exclude_unselected<'a>(
 /// and Copilot can queue the first turn behind the in-flight loads.
 pub fn start_selected(
     binding: Arc<super::handle::CopilotSession>,
-    launch: Vec<(String, serde_json::Map<String, Value>)>,
+    launch: Vec<McpLaunch>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let selected = launch
         .iter()
-        .map(|(name, _)| name.clone())
+        .map(|server| server.name.clone())
         .collect::<Vec<_>>();
     let mut startup = launch
         .into_iter()
-        .map(|(name, payload)| {
-            let request = launch_request(name, payload);
+        .map(|server| {
+            let request = launch_request(&server);
             let session = binding.inner.clone();
             let statuses = binding.events.mcp.clone();
             async move {
@@ -302,14 +308,63 @@ pub(super) fn rpc_error_detail(error: &github_copilot_sdk::Error) -> Option<Sani
 }
 
 /// Create one selected server's startup request with an explicit default tool set.
-fn launch_request(
-    name: String,
-    mut payload: serde_json::Map<String, Value>,
-) -> McpStartServerRequest {
-    payload.entry("tools").or_insert_with(|| json!(["*"]));
+fn launch_request(launch: &McpLaunch) -> McpStartServerRequest {
+    use forge_provider_api::session::{McpToolSelection, McpTransport};
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum Transport<'a> {
+        Stdio {
+            command: &'a str,
+            args: &'a [String],
+            env: &'a BTreeMap<String, String>,
+        },
+        Http {
+            url: &'a str,
+            headers: &'a BTreeMap<String, String>,
+        },
+        Sse {
+            url: &'a str,
+            headers: &'a BTreeMap<String, String>,
+        },
+    }
+    #[derive(serde::Serialize)]
+    struct Config<'a> {
+        #[serde(flatten)]
+        transport: Transport<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout: Option<u128>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cwd: Option<&'a std::path::Path>,
+        tools: Vec<&'a str>,
+    }
+    let transport = match &launch.transport {
+        McpTransport::Stdio {
+            command,
+            arguments,
+            environment,
+        } => Transport::Stdio {
+            command,
+            args: arguments,
+            env: environment,
+        },
+        McpTransport::Http { url, headers } => Transport::Http { url, headers },
+        McpTransport::Sse { url, headers } => Transport::Sse { url, headers },
+    };
+    let tools = match &launch.tools {
+        None | Some(McpToolSelection::All) => vec!["*"],
+        Some(McpToolSelection::Only(names)) => names.iter().map(|name| name.as_str()).collect(),
+    };
+    let config = Config {
+        transport,
+        timeout: launch.timeout.map(|timeout| timeout.as_millis()),
+        cwd: launch.working_directory.as_deref(),
+        tools,
+    };
     McpStartServerRequest {
-        server_name: name,
-        config: Some(Value::Object(payload)),
+        server_name: launch.name.clone(),
+        config: Some(serde_json::to_value(config).expect("validated MCP config encodes as JSON")),
     }
 }
 
@@ -319,23 +374,51 @@ mod tests {
 
     #[test]
     fn mcp_status_events_publish_independently_and_win_over_the_seed() {
+        #[derive(serde::Serialize)]
+        struct Server {
+            name: &'static str,
+            status: &'static str,
+        }
+        #[derive(serde::Serialize)]
+        struct Servers {
+            servers: [Server; 2],
+        }
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Status {
+            server_name: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            status: Option<&'static str>,
+        }
         let mut statuses = StatusMap::default();
         statuses.observe(
             "session.mcp_servers_loaded",
-            &json!({"servers":[
-                {"name":"a","status":"pending"}, {"name":"b","status":"pending"}
-            ]}),
+            &crate::test_peer::encode(Servers {
+                servers: ["a", "b"].map(|name| Server {
+                    name,
+                    status: "pending",
+                }),
+            }),
         );
         statuses.observe(
             "session.mcp_server_status_changed",
-            &json!({"serverName":"a","status":"connected"}),
+            &crate::test_peer::encode(Status {
+                server_name: "a",
+                status: Some("connected"),
+            }),
         );
         statuses.seed("a".into(), McpServerStatus::Pending, None);
         assert_eq!(statuses.get("a"), (McpStatus::Connected, None));
         assert_eq!(statuses.get("b"), (McpStatus::Loading, None));
         statuses.start_failed("b", "handshake closed");
         assert_eq!(statuses.get("b").0, McpStatus::Failed);
-        statuses.observe("session.mcp_server_removed", &json!({"serverName":"a"}));
+        statuses.observe(
+            "session.mcp_server_removed",
+            &crate::test_peer::encode(Status {
+                server_name: "a",
+                status: None,
+            }),
+        );
         assert_eq!(statuses.get("a").0, McpStatus::Unavailable);
     }
 
@@ -353,20 +436,32 @@ mod tests {
 
     #[test]
     fn launch_defaults_to_all_tools_and_retains_explicit_tools() {
-        let mut config = serde_json::Map::new();
-        config.insert("command".into(), "server".into());
-        let implicit = launch_request("sample".into(), config.clone());
+        use forge_provider_api::session::{McpToolSelection, McpTransport};
+        #[derive(serde::Deserialize)]
+        struct Config {
+            command: String,
+            tools: Vec<String>,
+        }
+        let mut launch = McpLaunch {
+            name: "sample".into(),
+            transport: McpTransport::Stdio {
+                command: "server".into(),
+                arguments: Vec::new(),
+                environment: Default::default(),
+            },
+            timeout: None,
+            working_directory: None,
+            tools: None,
+        };
+        let implicit = launch_request(&launch);
         assert_eq!(implicit.server_name, "sample");
-        assert_eq!(
-            implicit.config,
-            Some(json!({"command": "server", "tools": ["*"]}))
-        );
+        let config: Config = serde_json::from_value(implicit.config.unwrap()).unwrap();
+        assert_eq!(config.command, "server");
+        assert_eq!(config.tools, ["*"]);
 
-        config.insert("tools".into(), json!(["search"]));
-        let explicit = launch_request("sample".into(), config);
-        assert_eq!(
-            explicit.config,
-            Some(json!({"command": "server", "tools": ["search"]}))
-        );
+        launch.tools = Some(McpToolSelection::from_names(vec!["search".into()]).unwrap());
+        let explicit = launch_request(&launch);
+        let config: Config = serde_json::from_value(explicit.config.unwrap()).unwrap();
+        assert_eq!(config.tools, ["search"]);
     }
 }

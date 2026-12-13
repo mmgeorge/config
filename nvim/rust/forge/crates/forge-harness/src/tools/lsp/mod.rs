@@ -11,6 +11,7 @@ mod references;
 mod rename;
 mod render;
 use forge_tools::lsp::request;
+pub use render::Reply;
 mod service;
 mod source_symbols;
 mod status;

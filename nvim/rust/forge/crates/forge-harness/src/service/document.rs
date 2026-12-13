@@ -1,6 +1,22 @@
 //! Retain the addressed session and admission while a document request is active.
 
 use super::*;
+
+#[derive(serde::Serialize)]
+struct PreviewCount {
+    count: usize,
+}
+
+#[derive(serde::Serialize)]
+struct SavedDocument {
+    saved: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ToolExport {
+    path: PathBuf,
+}
+
 use crate::buffer::session::PresentationRequest;
 use crate::provider::{TextGeneration, terminal_status::BackgroundTerminalStatus};
 
@@ -174,7 +190,7 @@ impl SessionDocument<'_> {
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                         .apply_syntax(document, &job, highlighted)?;
                 }
-                return Ok(json!({}));
+                return Ok(serde_json::to_value(Empty {})?);
             }
             crate::buffer::session::PresentationRequest::PlanOpen {
                 expanded_files,
@@ -282,15 +298,29 @@ impl SessionDocument<'_> {
                     input.action.as_str(),
                     "walkthrough_next" | "walkthrough_previous"
                 ) {
-                    return controller
-                        .plan_review
-                        .walkthrough(input, &self.runtime.syntax)
-                        .await;
+                    return Ok(serde_json::to_value(
+                        controller
+                            .plan_review
+                            .walkthrough(input, &self.runtime.syntax)
+                            .await?,
+                    )?);
                 }
-                let preview_trace = (input.action == "rename_entity").then(|| crate::plan::edit_trace::PlanEditTrace::new(
-                    crate::plan::diagnostics(registry.runtime.trace()), &session_id, "plan.rename.preview",
-                    &json!({"operation_id":format!("preview:{}:{}", input.document.0, input.sequence.0),
-                        "document":input.document,"expected_version":input.revision})));
+                let preview_trace = (input.action == "rename_entity").then(|| {
+                    crate::plan::edit_trace::PlanEditTrace::new(
+                        crate::plan::diagnostics(registry.runtime.trace()),
+                        &session_id,
+                        "plan.rename.preview",
+                        crate::plan::edit_trace::EditSelection {
+                            operation_id: Some(format!(
+                                "preview:{}:{}",
+                                input.document.0, input.sequence.0
+                            )),
+                            document: Some(input.document.0.clone()),
+                            revision: Some(input.revision.0),
+                            plan_id: None,
+                        },
+                    )
+                });
                 let preview = preview_trace
                     .as_ref()
                     .map(|trace| trace.stage("preview.total"));
@@ -311,14 +341,20 @@ impl SessionDocument<'_> {
                     .plan_review
                     .action(input.clone(), selected_blocks.as_deref())?;
                 if let Some(stage) = preview {
-                    stage.complete(json!({"count":result.get("rename").and_then(|rename|rename.get("preview")).and_then(Value::as_array).map_or(0,Vec::len)}));
+                    stage.complete(serde_json::to_value(PreviewCount {
+                        count: result
+                            .get("rename")
+                            .and_then(|rename| rename.get("preview"))
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len),
+                    })?);
                 }
                 if let Some(stage) = stage {
-                    stage.complete(json!({}));
+                    stage.complete(serde_json::to_value(Empty {})?);
                 }
                 let result = serde_json::to_value(result)?;
                 if let Some(stage) = total {
-                    stage.complete(json!({}));
+                    stage.complete(serde_json::to_value(Empty {})?);
                 }
                 return Ok(result);
             }
@@ -339,7 +375,7 @@ impl SessionDocument<'_> {
                     saved_source_digest,
                     annotation.clone(),
                 )?;
-                return Ok(json!({"saved":true}));
+                return Ok(serde_json::to_value(SavedDocument { saved: true })?);
             }
             crate::buffer::session::PresentationRequest::PlanView {
                 document,
@@ -352,7 +388,7 @@ impl SessionDocument<'_> {
             }
             crate::buffer::session::PresentationRequest::PlanClose { document } => {
                 controller.plan_review.close(document).await?;
-                return Ok(json!({}));
+                return Ok(serde_json::to_value(Empty {})?);
             }
             _ => {}
         }
@@ -362,7 +398,7 @@ impl SessionDocument<'_> {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .export_tool(&document, controller.trace.clone(), &session_id)?;
-            return Ok(json!({"path":path}));
+            return Ok(serde_json::to_value(ToolExport { path })?);
         }
         use crate::buffer::session::PresentationRequest;
         let indexed = if matches!(&request, PresentationRequest::Open { .. }) {
@@ -416,7 +452,7 @@ impl SessionDocument<'_> {
                 .flush_document(&mut presentation, true)?;
             if result["syntax_pending"] == true {
                 self.runtime.schedule_syntax(&controller, &mut presentation);
-                result["syntax_pending"] = json!(false);
+                result["syntax_pending"] = Value::Bool(false);
             }
         }
         Ok(result)

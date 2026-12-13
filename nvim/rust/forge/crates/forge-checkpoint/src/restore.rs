@@ -165,12 +165,6 @@ impl RestorePreview {
         Ok(preview)
     }
 
-    pub fn summary(&self, offset: usize) -> serde_json::Value {
-        serde_json::json!({ "preview_id": self.id, "files": self.path.len(), "warning_count": self.warning.len(),
-            "warnings": self.warning.iter().skip(offset).take(50).collect::<Vec<_>>(),
-            "next_offset": (offset + 50 < self.warning.len()).then_some(offset + 50) })
-    }
-
     pub(crate) fn revalidate(&self, objects: &ObjectStore) -> Result<()> {
         let root = Path::new(&self.workspace);
         ensure!(
@@ -272,6 +266,19 @@ pub struct RestoreProgress {
     pub state: RestoreState,
 }
 
+/// Describe the progress of a retained restore without exposing its filesystem journal.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestoreStatus {
+    /// A stopped restore needs recovery.
+    pub pending: bool,
+    /// A live restore still holds its running claim.
+    pub applying: bool,
+    /// Number of files already restored.
+    pub applied: usize,
+    /// Number of files in the complete restore.
+    pub files: usize,
+}
+
 impl RestoreJournal {
     pub(crate) fn begin(objects: &ObjectStore, preview: RestorePreview) -> Result<Self> {
         preview.revalidate(objects)?;
@@ -332,24 +339,18 @@ impl RestoreJournal {
         }))
     }
 
-    /// Describe the retained journal as `{pending, applying, applied, files}`, or null when no
-    /// restore ran. `pending` means the restore stopped part-way and needs recovery; `applying`
-    /// means a restore is still running.
-    ///
-    /// This reads only the journal file, so it needs no execution permit or broker ownership.
-    pub fn status(objects: &ObjectStore, session: &str) -> Result<serde_json::Value> {
+    /// Observe a retained restore without taking an execution permit or broker ownership.
+    pub fn status(objects: &ObjectStore, session: &str) -> Result<Option<RestoreStatus>> {
         let running = RunningRestoreClaim::is_held(objects, session);
-        Ok(Self::progress(objects, session)?
-            .map(|progress| {
-                let incomplete = progress.state != RestoreState::Complete;
-                serde_json::json!({
-                    "pending": incomplete && !running,
-                    "applying": incomplete && running,
-                    "applied": progress.applied,
-                    "files": progress.files,
-                })
-            })
-            .unwrap_or(serde_json::Value::Null))
+        Ok(Self::progress(objects, session)?.map(|progress| {
+            let incomplete = progress.state != RestoreState::Complete;
+            RestoreStatus {
+                pending: incomplete && !running,
+                applying: incomplete && running,
+                applied: progress.applied,
+                files: progress.files,
+            }
+        }))
     }
 
     pub fn load(objects: &ObjectStore, session: &str) -> Result<Option<Self>> {

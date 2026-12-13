@@ -318,9 +318,27 @@ mod tests {
 
     /// Configure the test check `test`, labelled `Vitest`, that case targets may name.
     fn config() -> crate::checks::CheckConfig {
-        serde_json::from_value(serde_json::json!({"test":{"action":{"label":"Vitest",
-            "category":"test","adapter":{"script":{"command":["unused"]}}}}}))
-        .unwrap()
+        use forge_checks::*;
+        CheckConfig {
+            version: 2,
+            definitions: vec![CheckDefinition {
+                id: "test".into(),
+                name: "Vitest".into(),
+                category: CheckCategory::Test,
+                enabled: true,
+                auto: true,
+                area: "tests".into(),
+                trigger: CheckTrigger::AnyChange,
+                scope: CheckScope::All,
+                directory: ".".into(),
+                runner: CheckRunner::Adapter(adapter::AdapterConfig::Script(
+                    adapter::ScriptAdapterConfig {
+                        command: vec!["unused".into()],
+                    },
+                )),
+                depends_on: Vec::new(),
+            }],
+        }
     }
 
     /// Resolve against the fixture configuration.
@@ -354,11 +372,14 @@ mod tests {
     fn planned(entries: &[(&str, &str, PlanTestChange)]) -> Vec<PlanTestFile> {
         entries
             .iter()
-            .map(|(file, name, change)| {
-                serde_json::from_value(serde_json::json!({
-                    "file": file, "cases": [{"name":name,"change":change,"description":"scenario"}]
-                }))
-                .unwrap()
+            .map(|(file, name, change)| PlanTestFile {
+                file: (*file).into(),
+                cases: vec![forge_plan::design::test_selection::PlanTestCase {
+                    name: (*name).into(),
+                    change: *change,
+                    target: None,
+                    description: "scenario".into(),
+                }],
             })
             .collect()
     }

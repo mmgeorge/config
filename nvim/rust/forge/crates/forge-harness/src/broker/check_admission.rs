@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, ensure};
 
+use super::{AutomaticCheckStatus, CheckSettlement};
 use super::{
     Exchange, ExchangeState, HarnessBroker, SessionEvent, TurnCancellationSignal, TurnCancelled,
     publication::SessionUpdateSink,
@@ -13,7 +14,8 @@ use crate::checks::{
     AutomaticChecks, CheckRun, CheckState, CheckSupervisor, PreparedCheckRun, RunRequest,
 };
 use crate::provider::InvocationScope;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::Value;
 
 /// Own the inputs needed to refresh check discovery without borrowing broker state.
 pub(crate) struct AutomaticCheckRefresh {
@@ -81,6 +83,28 @@ pub(crate) enum AutomaticCheckAction {
 }
 
 impl HarnessBroker {
+    /// Distinguish workspaces without checks from a broken configured check set.
+    pub(super) fn automatic_check_configuration_available(&self) -> Result<bool> {
+        if crate::checks::ConfigSnapshot::load(std::path::Path::new(&self.session.workspace))
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        #[derive(Deserialize)]
+        struct Configuration {
+            configured: bool,
+            error: Option<String>,
+        }
+        let configuration: Configuration =
+            serde_json::from_value(self.check_runner.catalog(None)?)?;
+        ensure!(
+            !configuration.configured,
+            "Automatic checks could not load configuration: {}",
+            serde_json::to_string(&configuration.error)?
+        );
+        Ok(false)
+    }
+
     /// Load the explicitly selected saved exchange for standalone check completion.
     pub(super) fn saved_automatic_check_exchange(
         &self,
@@ -169,17 +193,8 @@ impl HarnessBroker {
             self.observer.completion_queue.finish()?;
             return Ok((None, AutomaticCheckAction::Finish(result)));
         }
-        if crate::checks::ConfigSnapshot::load(std::path::Path::new(&self.session.workspace))
-            .is_err()
-        {
-            let catalog = self.check_runner.catalog(None)?;
-            if catalog["configured"] == false {
-                return Ok((None, AutomaticCheckAction::Finish(result)));
-            }
-            anyhow::bail!(
-                "Automatic checks could not load configuration: {}",
-                catalog["error"]
-            );
+        if !self.automatic_check_configuration_available()? {
+            return Ok((None, AutomaticCheckAction::Finish(result)));
         }
         let Some(change_owner) = interaction.check_owner.clone() else {
             return Ok((None, AutomaticCheckAction::Finish(result)));
@@ -192,7 +207,7 @@ impl HarnessBroker {
         {
             automatic.pending = true;
             automatic.save()?;
-            result.0["checks_deferred"] = json!(true);
+            result.0 = CheckSettlement::Deferred.attach(&result.0)?;
             return Ok((None, AutomaticCheckAction::Finish(result)));
         }
         let refresh = self.capture_automatic_check(interaction)?;
@@ -301,7 +316,11 @@ impl HarnessBroker {
         }
         let repair = tx.automatic.observe(&run)?;
         if matches!(run.state, CheckState::Stopped | CheckState::ExecutionError) {
-            tx.result.0["automatic_checks"] = json!({"run_id":run.id,"state":run.state});
+            tx.result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Running {
+                run_id: &run.id,
+                state: run.state,
+            })
+            .attach(&tx.result.0)?;
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
         }
         if let Some(reason) = &tx.automatic.blocked {
@@ -319,7 +338,11 @@ impl HarnessBroker {
                     native_scope: forge_provider_api::WarningScope::Provider,
                 },
             };
-            tx.result.0["automatic_checks"] = json!({"run_id":run.id,"blocked":reason});
+            tx.result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Blocked {
+                run_id: &run.id,
+                blocked: reason,
+            })
+            .attach(&tx.result.0)?;
             if self.event_sink.is_some() {
                 return Ok(AutomaticCheckAction::Publish {
                     update: Box::new(update),
@@ -334,7 +357,11 @@ impl HarnessBroker {
         }
         let Some(prompt) = repair else {
             self.observer.completion_queue.finish()?;
-            tx.result.0["automatic_checks"] = json!({"run_id":run.id,"state":run.state});
+            tx.result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Running {
+                run_id: &run.id,
+                state: run.state,
+            })
+            .attach(&tx.result.0)?;
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
         };
         Ok(AutomaticCheckAction::Repair {
@@ -350,9 +377,18 @@ impl HarnessBroker {
         latest: &Exchange,
         repaired: (Value, Vec<SessionEvent>),
     ) -> Result<AutomaticCheckAction> {
-        let repair_id = repaired.0["exchange"]["id"]
-            .as_str()
-            .context("automatic repair response is missing its exchange")?;
+        #[derive(Deserialize)]
+        struct RepairResponse {
+            exchange: RepairedExchange,
+        }
+        #[derive(Deserialize)]
+        struct RepairedExchange {
+            id: String,
+        }
+        let repair_id = RepairResponse::deserialize(&repaired.0)
+            .context("automatic repair response is missing its exchange")?
+            .exchange
+            .id;
         ensure!(
             latest.id == repair_id && latest.check_owner.as_deref() == Some(&tx.change_owner),
             "automatic repair owner changed"
@@ -620,20 +656,39 @@ mod tests {
     )> {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
+        use forge_checks::explicit::{Command, Definition, Mapping, Mappings, SelectorType};
+        #[derive(serde::Serialize)]
+        struct ProjectChecks {
+            checks: Vec<Definition>,
+        }
+        let check = Mappings {
+            select: vec![
+                Mapping {
+                    selector: SelectorType::All,
+                    description: None,
+                    argv: vec!["unused".into()],
+                },
+                Mapping {
+                    selector: SelectorType::File,
+                    description: None,
+                    argv: vec!["unused".into(), "{path}".into()],
+                },
+            ],
+        };
+        let format = Definition::for_command("format", Command::Format { check, fix: None })?;
         std::fs::write(
             workspace.path().join(".forge.json"),
-            serde_json::to_vec(
-                &json!({"checks":[{"name":"format","command":{"type":"format","check":{
-                    "select":[{"type":"all","argv":["unused"]},{"type":"file","argv":["unused","{path}"]}]
-                }}}]}),
-            )?,
+            serde_json::to_vec(&ProjectChecks {
+                checks: vec![format],
+            })?,
         )?;
         let mut broker = HarnessBroker::initialize(
             forge_test::provider::catalog(),
-            serde_json::from_value(json!({
-                "workspace":workspace.path(),"data_root":data.path(),"client_id":"disabled-checks",
-                "provider":{"kind":"mock","command":[]}
-            }))?,
+            crate::broker::test::initialize_request(
+                workspace.path(),
+                data.path(),
+                "disabled-checks",
+            ),
         )?;
         let mut exchange =
             super::super::test::completed_interaction("read-only", &broker.session.id, Vec::new());
@@ -690,7 +745,7 @@ mod tests {
         }
         let verified = (|| -> Result<()> {
             let (transaction, action) = broker.begin_foreground_automatic_checks(
-                (json!({}), Vec::new()),
+                (Value::Object(Default::default()), Vec::new()),
                 crate::provider::PromptMode::Chat,
                 &exchange,
             )?;

@@ -725,9 +725,28 @@ mod tests {
         (scope, lease, policy)
     }
 
-    /// Stage the exact wire format produced by the editor adapter.
-    fn prepared(value: serde_json::Value) -> Prepared {
-        serde_json::from_value(serde_json::json!({"operations": value})).unwrap()
+    fn edit(path: &str, before: &str, after: &str) -> Operation {
+        Operation::Text {
+            path: path.into(),
+            before: before.into(),
+            after: after.into(),
+            edits: 1,
+        }
+    }
+
+    fn rename(old_path: &str, new_path: &str) -> Operation {
+        Operation::Rename {
+            old_path: old_path.into(),
+            new_path: new_path.into(),
+            overwrite: false,
+            ignore_if_exists: false,
+        }
+    }
+
+    fn single_edit() -> Prepared {
+        Prepared {
+            operations: vec![edit("a", "old", "new")],
+        }
     }
 
     /// Parent revocation prevents a prepared descendant from applying its first disk change.
@@ -744,9 +763,7 @@ mod tests {
             )?;
             let parent = owner.scope();
             let (scope, _lease, policy) = fixture(root.path());
-            let edits = prepared(serde_json::json!([
-                {"kind":"text","path":"a","before":"old","after":"new","edits":1}
-            ]));
+            let edits = single_edit();
             let mut transaction = Transaction::prepare(&scope, &policy, edits, Some(&parent))?;
             let publication = transaction.reservation();
             assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
@@ -794,10 +811,12 @@ mod tests {
         let mut transaction = Transaction::prepare(
             &scope,
             &policy,
-            prepared(serde_json::json!([
-                {"kind":"rename","old_path":"before","new_path":"after"},
-                {"kind":"text","path":"after/nested/a","before":"old\n","after":"new\n","edits":1}
-            ])),
+            Prepared {
+                operations: vec![
+                    rename("before", "after"),
+                    edit("after/nested/a", "old\n", "new\n"),
+                ],
+            },
             None,
         )?;
         let changes = transaction.changes();
@@ -826,18 +845,17 @@ mod tests {
         let result = Transaction::prepare(
             &scope,
             &policy,
-            prepared(serde_json::json!([
-                {"kind":"text","path":"a","before":"old","after":"new","edits":1},
-                {"kind":"rename","old_path":"a","new_path":other.path().join("a")}
-            ])),
+            Prepared {
+                operations: vec![
+                    edit("a", "old", "new"),
+                    rename("a", &other.path().join("a").to_string_lossy()),
+                ],
+            },
             None,
         );
         assert!(matches!(result, Err(MutationError::PathDenied(_))));
         assert_eq!(fs::read(root.path().join("a")).unwrap(), b"old");
-        let edits =
-            serde_json::json!([{"kind":"text","path":"a","before":"old","after":"new","edits":1}]);
-        let mut transaction =
-            Transaction::prepare(&scope, &policy, prepared(edits.clone()), None).unwrap();
+        let mut transaction = Transaction::prepare(&scope, &policy, single_edit(), None).unwrap();
         fs::write(root.path().join("a"), b"user").unwrap();
         assert!(matches!(
             transaction.commit(),
@@ -846,7 +864,7 @@ mod tests {
         assert_eq!(fs::read(root.path().join("a")).unwrap(), b"user");
         policy.access.write_access = crate::session::WriteScope::Off;
         assert!(matches!(
-            Transaction::prepare(&scope, &policy, prepared(edits), None),
+            Transaction::prepare(&scope, &policy, single_edit(), None),
             Err(MutationError::PathDenied(_))
         ));
     }
@@ -859,10 +877,16 @@ mod tests {
         let mut transaction = Transaction::prepare(
             &scope,
             &policy,
-            prepared(serde_json::json!([
-                {"kind":"text","path":"a","before":"old","after":"new","edits":1},
-                {"kind":"create","path":"z"}
-            ])),
+            Prepared {
+                operations: vec![
+                    edit("a", "old", "new"),
+                    Operation::Create {
+                        path: "z".into(),
+                        overwrite: false,
+                        ignore_if_exists: false,
+                    },
+                ],
+            },
             None,
         )
         .unwrap();

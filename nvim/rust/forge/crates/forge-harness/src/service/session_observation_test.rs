@@ -77,7 +77,10 @@ async fn open_root_binding_through_prompt(
         Request {
             id: 1,
             method: "session.active.prompt.submit".into(),
-            params: json!({"operation_id":operation_id,"text":"Open the native binding"}),
+            params: serde_json::to_value(crate::protocol::input::SubmitPrompt::identified(
+                operation_id,
+                "Open the native binding",
+            )?)?,
         },
         message_sink,
     )
@@ -118,10 +121,7 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     let fixture = tempfile::tempdir()?;
     let mut broker = HarnessBroker::initialize(
         forge_test::provider::catalog(),
-        serde_json::from_value(json!({
-            "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-            "client_id":"observation-fixture", "provider":{"kind":"mock","command":[]},
-        }))?,
+        mock_session(fixture.path(), "observation-fixture"),
     )?;
     let session_id = broker.snapshot()?.session.id.clone();
     let owner = ThreadOwner::root(&session_id);
@@ -319,10 +319,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     let data_root = fixture.path().join("data");
     let mut broker = HarnessBroker::initialize(
         forge_test::provider::catalog(),
-        serde_json::from_value(json!({
-            "workspace":fixture.path(), "data_root":data_root,
-            "client_id":"shutdown-observation-fixture", "provider":{"kind":"mock","command":[]},
-        }))?,
+        mock_session(fixture.path(), "shutdown-observation-fixture"),
     )?;
     let session_id = broker.snapshot()?.session.id.clone();
     let recorded = Arc::new(std::sync::Mutex::new(None));
@@ -340,7 +337,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
                         name: "exec".into(),
                         title: "Background command".into(),
                         semantics: ToolSemantics::Other,
-                        arguments: InspectableArguments::new(Value::Null),
+                        arguments: InspectableArguments::absent(),
                     })),
                     ItemEvent::Tool {
                         event: ToolItemEvent::ExecutionStarted,
@@ -531,10 +528,7 @@ impl BackgroundTerminalFixture {
         crate::checks::configure_fixture(workspace.path());
         let mut broker = HarnessBroker::initialize(
             forge_test::provider::catalog(),
-            serde_json::from_value(json!({
-                "workspace": workspace.path(), "data_root": workspace.path().join("data"),
-                "client_id": "background-retention", "provider": {"kind":"mock","command":[]},
-            }))?,
+            mock_session(workspace.path(), "background-retention"),
         )?;
         let first = Arc::new(AtomicBool::new(true));
         let finish_first_turn = Arc::new(Notify::new());
@@ -556,7 +550,7 @@ impl BackgroundTerminalFixture {
                                     name: "exec".into(),
                                     title: id.into(),
                                     semantics: ToolSemantics::Other,
-                                    arguments: InspectableArguments::new(Value::Null),
+                                    arguments: InspectableArguments::absent(),
                                 })),
                                 ItemEvent::Tool {
                                     event: ToolItemEvent::ExecutionStarted,

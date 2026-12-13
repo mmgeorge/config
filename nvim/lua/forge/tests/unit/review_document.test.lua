@@ -253,6 +253,7 @@ end
 
 local function review_host()
   stub_description_markdown()
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.text.service"), "initialize", function() end)
   local adapter = require("forge.review_document")
   local host = { fallback_review = 0, pending = {}, closed = {}, save_count = 0,
     comment_request = {}, action_request = {}, lifecycle_request = {},
@@ -1314,6 +1315,7 @@ end
 T["file expansion preserves the newest multiline draft"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.markdown_preview"), "request", function() end)
+  stub(require("forge.text.service"), "initialize", function() end)
   stub_description_markdown()
   local adapter = require("forge.review_document")
   local editable = require("forge.editable")
@@ -1432,6 +1434,7 @@ T["file expansion preserves the newest multiline draft"] = function()
 end
 
 T["rebind"] = function()
+  local rpc = require("forge.rpc")
   local forge_buffer = require("forge.buffer")
   local comments = require("forge.review_comments")
   local review = require("forge.review_document")
@@ -1533,7 +1536,7 @@ T["rebind"] = function()
   wait_until(function() return not state.saving end, "resumed save did not settle")
   state.host_lost, delayed, recovered = true, nil, nil
   baseline = "Unsaved title"
-  state.pending_operation = { kind = "lifecycle", method = "github.review.document.transition",
+  state.pending_operation = { kind = "lifecycle", operation = rpc.github.review_document_transition,
     params = { document = state.document, desired = "CLOSED" } }
   assert(review.rebind(state, function(value, failure) assert(not failure, failure) recovered = value end))
   wait_until(function() return delayed ~= nil end, "lifecycle rebind did not render the replacement document")
@@ -1695,6 +1698,7 @@ end
 ---@param routes table<string, fun(params: table, reply: fun(result: any, failure: string?))>
 ---@param walkthrough? ForgeReviewWalkthrough
 local function open_walkthrough_review(routes, walkthrough)
+  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({ ["thread.list"] = {} })
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.markdown_preview"), "request", function() end)
   stub_description_markdown()

@@ -7,8 +7,9 @@ use crate::{
     session::{ApprovalMode, CheckShell},
 };
 use anyhow::{Context, Result, ensure};
+use forge_checks::explicit::{Operation, SelectorCapability};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -20,6 +21,116 @@ use std::{
 };
 
 use super::ConfigureChecks;
+#[derive(Deserialize)]
+struct DefinitionQuery<'a> {
+    check: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RunQuery<'a> {
+    run_id: &'a str,
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+type Operations<'a> = BTreeMap<Operation, Vec<SelectorCapability<'a>>>;
+
+#[derive(serde::Serialize)]
+struct DefinitionSummary<'a> {
+    name: &'a str,
+    #[serde(rename = "type")]
+    category: super::CheckCategory,
+    operations: Operations<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serial_group: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ToolResult<'a> {
+    Definitions {
+        revision: String,
+        definitions: Vec<DefinitionSummary<'a>>,
+        builtins: &'static [super::Builtin],
+        check_editing: bool,
+    },
+    Details {
+        revision: String,
+        definition: &'a super::Definition,
+        operations: Operations<'a>,
+    },
+    Edited {
+        revision: String,
+        changed_checks: Vec<String>,
+        changed_helpers: Vec<String>,
+        checks_executed: bool,
+    },
+    Started {
+        run_id: String,
+    },
+    Status(Box<super::response::Summary>),
+    Active(super::response::ActiveRuns),
+    Detail(Box<super::response::Detail>),
+    Cancelled {
+        run_id: &'a str,
+        cancellation_requested: bool,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct ToolResponse<'a> {
+    #[serde(flatten)]
+    result: ToolResult<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_runs: Option<StoppedRuns>,
+}
+
+#[derive(serde::Serialize)]
+struct StoppedRuns {
+    run_ids: Vec<String>,
+    note: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct CatalogDefinition {
+    #[serde(flatten)]
+    definition: super::Definition,
+    ignore: bool,
+}
+
+#[derive(serde::Serialize)]
+struct Catalog<'a> {
+    configured: bool,
+    revision: String,
+    history: Vec<super::CheckRun>,
+    active_run: Option<String>,
+    task_id: Option<&'a str>,
+    overrides: CheckOverrides,
+    #[serde(flatten)]
+    configuration: CatalogConfiguration,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum CatalogConfiguration {
+    Ready {
+        snapshot: ConfigSnapshot,
+        definitions: Vec<CatalogDefinition>,
+        error: (),
+    },
+    Invalid {
+        snapshot: (),
+        error: String,
+        changed_files: (),
+        applicability: [(); 0],
+    },
+}
+
+#[derive(serde::Serialize)]
+struct CheckDocument<'a> {
+    checks: &'a [Value],
+}
+
 enum DefinitionEdit {
     Replace {
         request: ConfigureChecks,
@@ -284,31 +395,29 @@ impl CheckToolScope {
                 .filter(|definition| !ignored.contains(definition.name()))
         };
         let result = match name {
-            "check_definition_list" => {
-                json!({
-                    "revision":crate::plan::digest(&serde_json::to_vec(&document)?),
-                    "definitions":available().map(|definition| {
-                        let mut entry = json!({
-                            "name":definition.name(), "type":definition.category(),
-                            "operations":definition.capabilities()
-                        });
-                        if let Some(group) = definition.serial_group() {
-                            entry["serial_group"] = json!(group);
-                        }
-                        entry
-                    }).collect::<Vec<_>>(),
-                    "builtins":super::explicit::Builtin::ALL, "check_editing":self.editing_enabled()
-                })
-            }
+            "check_definition_list" => ToolResult::Definitions {
+                revision: crate::plan::digest(&serde_json::to_vec(&document)?),
+                definitions: available()
+                    .map(|definition| DefinitionSummary {
+                        name: definition.name(),
+                        category: definition.category(),
+                        operations: definition.capabilities(),
+                        serial_group: definition.serial_group(),
+                    })
+                    .collect(),
+                builtins: &super::Builtin::ALL,
+                check_editing: self.editing_enabled(),
+            },
             "check_definition_details" => {
-                let id = arguments["check"].as_str().context("check is required")?;
+                let id = DefinitionQuery::deserialize(arguments)?.check;
                 let definition = available()
                     .find(|definition| definition.name() == id)
                     .with_context(|| format!("unknown check definition: {id}"))?;
-                json!({
-                    "revision":crate::plan::digest(&serde_json::to_vec(&document)?),
-                    "definition":definition, "operations":definition.capabilities()
-                })
+                ToolResult::Details {
+                    revision: crate::plan::digest(&serde_json::to_vec(&document)?),
+                    definition,
+                    operations: definition.capabilities(),
+                }
             }
             crate::tools::CHECK_DEFINITION_EDIT => {
                 ensure!(
@@ -400,10 +509,15 @@ impl CheckToolScope {
                         self.task_authority.as_ref(),
                     )
                     .await?;
-                json!({
-                    "revision":published["revision"],"changed_checks":changed_checks,
-                    "changed_helpers":changed_helpers,"checks_executed":false
-                })
+                ToolResult::Edited {
+                    revision: published["revision"]
+                        .as_str()
+                        .context("published catalog is missing its revision")?
+                        .to_owned(),
+                    changed_checks,
+                    changed_helpers,
+                    checks_executed: false,
+                }
             }
             "check_run" => {
                 let invocation = super::explicit::Invocation::deserialize(arguments)?;
@@ -444,53 +558,73 @@ impl CheckToolScope {
                     self.agent.active_count() == 0,
                     "an agent started during check resolution"
                 );
-                json!({"run_id":self.runner.owner_sender()?.start(
-                    self.scope.clone(), self.task_authority.clone(), call_id, retained_request, run, delivery.lifecycle, self.cancelled.clone(), launch_hold,
-                ).await?})
+                ToolResult::Started {
+                    run_id: self
+                        .runner
+                        .owner_sender()?
+                        .start(
+                            self.scope.clone(),
+                            self.task_authority.clone(),
+                            call_id,
+                            retained_request,
+                            run,
+                            delivery.lifecycle,
+                            self.cancelled.clone(),
+                            launch_hold,
+                        )
+                        .await?,
+                }
             }
             "check_status" => {
-                let id = arguments["run_id"].as_str().context("run_id is required")?;
-                let wait_ms = arguments["wait_ms"].as_u64().unwrap_or(0);
-                self.runner.status_summary(id, wait_ms).await?
+                let RunQuery {
+                    run_id: id,
+                    wait_ms,
+                } = RunQuery::deserialize(arguments)?;
+                ToolResult::Status(Box::new(self.runner.status_summary(id, wait_ms).await?))
             }
-            "check_list" => self.runner.active_summaries()?,
+            "check_list" => ToolResult::Active(self.runner.active_summaries()?),
             "check_detail" => {
                 let request = super::DetailRequest::deserialize(arguments)?;
                 // A run another session in this workspace saved, such as one a handoff cites, is readable too.
                 let run = self.runner.detail_run(&request.run_id).await?;
-                tokio::task::spawn_blocking(move || super::response::detail(&run, &request))
-                    .await
-                    .context("read completed check details")??
+                ToolResult::Detail(Box::new(
+                    tokio::task::spawn_blocking(move || super::response::detail(&run, &request))
+                        .await
+                        .context("read completed check details")??,
+                ))
             }
             "check_cancel" => {
-                let id = arguments["run_id"].as_str().context("run_id is required")?;
+                let id = RunQuery::deserialize(arguments)?.run_id;
                 self.runner
                     .owner_sender()?
                     .cancel(self.scope.clone(), id.to_owned())
                     .await?;
-                json!({"run_id":id,"cancellation_requested":true})
+                ToolResult::Cancelled {
+                    run_id: id,
+                    cancellation_requested: true,
+                }
             }
             _ => anyhow::bail!("unknown checks tool"),
         };
         if let Some(authority) = &self.task_authority {
             authority.validate_scope()?;
         }
-        let mut result = result;
-        if matches!(name, "check_run" | "check_status" | "check_list")
-            && let Some(reply) = result.as_object_mut()
-        {
-            let retired = self.runner.retired_runs()?;
-            if !retired.is_empty() {
-                reply.insert(
-                    "stopped_runs".into(),
-                    json!({
-                        "run_ids": retired,
-                        "note": "A user interrupt stopped these runs. No check_result will be delivered for them, so do not wait for one. Run a check again when its result is still needed.",
-                    }),
-                );
-            }
-        }
-        Ok(serde_json::to_string(&result)?)
+        let stopped_runs = if matches!(
+            result,
+            ToolResult::Started { .. } | ToolResult::Status(_) | ToolResult::Active(_)
+        ) {
+            let run_ids = self.runner.retired_runs()?;
+            (!run_ids.is_empty()).then_some(StoppedRuns{
+                run_ids,
+                note:"A user interrupt stopped these runs. No check_result will be delivered for them, so do not wait for one. Run a check again when its result is still needed.",
+            })
+        } else {
+            None
+        };
+        Ok(serde_json::to_string(&ToolResponse {
+            result,
+            stopped_runs,
+        })?)
     }
 
     async fn authorize(
@@ -653,9 +787,10 @@ impl ConfigurationEdit for ConfigureChecks {
                 }
             }
         }
-        let checks = Value::Array(replacement);
-        super::explicit::definitions(&json!({"checks":checks}))?;
-        Ok(checks)
+        super::explicit::definitions(&serde_json::to_value(CheckDocument {
+            checks: &replacement,
+        })?)?;
+        Ok(Value::Array(replacement))
     }
 }
 
@@ -709,30 +844,43 @@ impl CheckSupervisor {
             let mut snapshot = ConfigSnapshot::from_definitions(&self.workspace, &definitions)?;
             snapshot.exclude_checks(&ignored);
             let definitions = definitions
-                .iter()
-                .map(|definition| {
-                    let mut row = serde_json::to_value(definition)?;
-                    row["ignore"] = json!(ignored.contains(definition.name()));
-                    Ok(row)
+                .into_iter()
+                .map(|definition| CatalogDefinition {
+                    ignore: ignored.contains(definition.name()),
+                    definition,
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect();
             Ok((snapshot, definitions))
         });
         let configured = document.get("checks").is_some();
-        Ok(match snapshot {
-            Ok((snapshot, definitions)) => json!({
-                "configured":configured, "revision":revision, "snapshot":snapshot,
-                "definitions":definitions, "error":null,
-                "history":self.history()?, "active_run":self.active()?, "task_id":task_id,
-                "overrides":CheckOverrides::default()
-            }),
-            Err(error) => json!({
-                "configured":configured, "revision":revision, "snapshot":null,
-                "error":format!("{error:#}"), "overrides":overrides, "history":self.history()?,
-                "active_run":self.active()?, "task_id":task_id, "changed_files":null,
-                "applicability":[]
-            }),
-        })
+        let (configuration, overrides) = match snapshot {
+            Ok((snapshot, definitions)) => (
+                CatalogConfiguration::Ready {
+                    snapshot,
+                    definitions,
+                    error: (),
+                },
+                CheckOverrides::default(),
+            ),
+            Err(error) => (
+                CatalogConfiguration::Invalid {
+                    snapshot: (),
+                    error: format!("{error:#}"),
+                    changed_files: (),
+                    applicability: [],
+                },
+                overrides,
+            ),
+        };
+        Ok(serde_json::to_value(Catalog {
+            configured,
+            revision,
+            history: self.history()?,
+            active_run: self.active()?,
+            task_id,
+            overrides,
+            configuration,
+        })?)
     }
 
     fn override_path(&self, task_id: Option<&str>) -> PathBuf {
@@ -891,16 +1039,13 @@ impl CheckSupervisor {
     }
 
     /// Apply a check picker toggle without waiting for provider or check execution.
-    pub(crate) fn set_definition_ignore(&self, params: Value) -> Result<Value> {
-        let check_id = params["check_id"]
-            .as_str()
-            .context("check_id must be a string")?;
-        let expected = params["expected_revision"]
-            .as_str()
-            .context("expected_revision must be a string")?;
-        let ignore = params["ignore"]
-            .as_bool()
-            .context("ignore must be a boolean")?;
+    pub(crate) fn set_definition_ignore(
+        &self,
+        params: crate::protocol::settings::SetCheckIgnored,
+    ) -> Result<Value> {
+        let check_id = params.check_id.as_str();
+        let expected = params.expected_revision;
+        let ignore = params.ignore;
         let document = super::config::read_document(&self.workspace)?;
         ensure!(
             crate::plan::digest(&serde_json::to_vec(&document)?) == expected,

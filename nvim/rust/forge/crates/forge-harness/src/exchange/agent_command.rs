@@ -595,12 +595,7 @@ async fn request(
 
 /// Decode one finite child admission at the child-owner adapter boundary.
 fn decode_admission(value: serde_json::Value) -> Result<AgentOutcome, AgentFailure> {
-    #[derive(Deserialize)]
-    struct Admission {
-        agent: crate::agent::Agent,
-        task: crate::agent::AgentTask,
-    }
-    let admission: Admission =
+    let admission: crate::protocol::agent::Admission =
         serde_json::from_value(value).map_err(|_| AgentFailure::InvalidCompletion)?;
     Ok(AgentOutcome::Admitted {
         agent: Box::new(admission.agent),

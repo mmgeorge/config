@@ -3434,7 +3434,10 @@ async fn run_prompt_inner(
                     },
                     name: "read_file".into(),
                     title: format!("Read {path}"),
-                    arguments: InspectableArguments::new(serde_json::json!({"path": path})),
+                    arguments: InspectableArguments::new(
+                        serde_json::to_value(FileArguments { path: &path })
+                            .expect("file arguments serialize"),
+                    ),
                 };
                 sink.send_wait(AdapterActivity::Item {
                     thread_id: turn.thread_id.clone(),
@@ -3640,31 +3643,34 @@ fn planning_steps(request: &PromptRequest, prompt: &str) -> Vec<TestPromptStep> 
     );
     let mut steps = vec![TestPromptStep::ToolCall {
         name: "plan_edit".into(),
-        arguments: serde_json::json!({
-            "plan_id": declaration.plan_id,
-            "expected_version": declaration.version,
-            "patch": overview_patch,
-        }),
+        arguments: serde_json::to_value(PlanEdit {
+            plan_id: &declaration.plan_id,
+            expected_version: declaration.version,
+            patch: &overview_patch,
+        })
+        .expect("plan edit serializes"),
     }];
     let mut submitted_version = declaration.version + 1;
     // A revision already declares the mock file, and adding it again would reject the edit.
     if !declaration.declares_mock_file {
         steps.push(TestPromptStep::ToolCall {
             name: "plan_edit".into(),
-            arguments: serde_json::json!({
-                "plan_id": declaration.plan_id,
-                "expected_version": submitted_version,
-                "patch": MOCK_DECLARATION_PATCH,
-            }),
+            arguments: serde_json::to_value(PlanEdit {
+                plan_id: &declaration.plan_id,
+                expected_version: submitted_version,
+                patch: MOCK_DECLARATION_PATCH,
+            })
+            .expect("plan edit serializes"),
         });
         submitted_version += 1;
     }
     steps.push(TestPromptStep::ToolCall {
         name: "plan_submit".into(),
-        arguments: serde_json::json!({
-            "plan_id": declaration.plan_id,
-            "expected_version": submitted_version,
-        }),
+        arguments: serde_json::to_value(PlanSubmission {
+            plan_id: &declaration.plan_id,
+            expected_version: Some(submitted_version),
+        })
+        .expect("plan submission serializes"),
     });
     steps
 }
@@ -3713,7 +3719,7 @@ fn directory_planning_steps(request: &PromptRequest, prompt: &str) -> Vec<TestPr
         },
         TestPromptStep::ToolCall {
             name: "plan_submit".into(),
-            arguments: serde_json::json!({"plan_id": plan_id}),
+            arguments: serde_json::to_value(PlanSubmission {plan_id,expected_version:None}).expect("plan submission serializes"),
         },
     ]
 }
@@ -3743,7 +3749,10 @@ async fn run_native_subagent(
         semantics: Default::default(),
         name: "search_code_subagent".into(),
         title: format!("Delegate to {name}"),
-        arguments: InspectableArguments::new(serde_json::json!({"query": text})),
+        arguments: InspectableArguments::new(
+            serde_json::to_value(SearchArguments { query: &text })
+                .expect("search arguments serialize"),
+        ),
     };
     sink.send_wait(AdapterActivity::Item {
         thread_id: turn.thread_id.clone(),
@@ -3809,7 +3818,9 @@ async fn run_native_subagent(
         semantics: Default::default(),
         name: "view".into(),
         title: format!("Read {path}"),
-        arguments: InspectableArguments::new(serde_json::json!({"path": path})),
+        arguments: InspectableArguments::new(
+            serde_json::to_value(FileArguments { path: &path }).expect("file arguments serialize"),
+        ),
     };
     writer
         .send_wait(AdapterActivity::Item {
@@ -3941,7 +3952,9 @@ async fn run_file_write(
         semantics: Default::default(),
         name: "write_file".into(),
         title: format!("Write {path}"),
-        arguments: InspectableArguments::new(serde_json::json!({"path": path})),
+        arguments: InspectableArguments::new(
+            serde_json::to_value(FileArguments { path: &path }).expect("file arguments serialize"),
+        ),
     };
     sink.send_wait(AdapterActivity::Item {
         thread_id: turn.thread_id.clone(),
@@ -3991,6 +4004,44 @@ const MOCK_DECLARATION_PATCH: &str = "*** Begin Patch\n*** Add File: src/change.
     +/// Apply the requested behavior.\n+pub fn requested_change();\n+Algorithm\n+  return none\n\
     *** End Patch";
 
+#[derive(serde::Serialize)]
+struct FileArguments<'a> {
+    path: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct SearchArguments<'a> {
+    query: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct PlanEdit<'a> {
+    plan_id: &'a str,
+    expected_version: u64,
+    patch: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct PlanSubmission<'a> {
+    plan_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_version: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct Declaration {
+    plan_id: String,
+    version: u64,
+    request: Option<String>,
+    declaration_files: Option<DeclarationFiles>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeclarationFiles {
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
 /// Identity of the declaration design a planning turn must revise.
 struct DeclarationIdentity {
     plan_id: String,
@@ -4006,30 +4057,15 @@ fn declaration_identity(text: &str) -> Option<DeclarationIdentity> {
     while let Some(offset) = remaining.find("```json\n") {
         let json_start = offset + "```json\n".len();
         let json_end = json_start + remaining[json_start..].find("\n```")?;
-        if let Ok(document) =
-            serde_json::from_str::<serde_json::Value>(&remaining[json_start..json_end])
-            && let (Some(plan_id), Some(version)) = (
-                document.get("plan_id").and_then(serde_json::Value::as_str),
-                document.get("version").and_then(serde_json::Value::as_u64),
-            )
+        if let Ok(document) = serde_json::from_str::<Declaration>(&remaining[json_start..json_end])
         {
-            let request = document
-                .get("request")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            let declares_mock_file = document
-                .pointer("/declaration_files/paths")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|paths| {
-                    paths
-                        .iter()
-                        .any(|path| path.as_str() == Some(MOCK_DECLARATION_PATH))
-                });
             return Some(DeclarationIdentity {
-                plan_id: plan_id.to_owned(),
-                version,
-                request: request.to_owned(),
-                declares_mock_file,
+                plan_id: document.plan_id,
+                version: document.version,
+                request: document.request.unwrap_or_default(),
+                declares_mock_file: document.declaration_files.is_some_and(|files| {
+                    files.paths.iter().any(|path| path == MOCK_DECLARATION_PATH)
+                }),
             });
         }
         remaining = &remaining[json_end + "\n```".len()..];
@@ -4174,47 +4210,63 @@ async fn configure_unset_checks(
     if !requests_setup || !has_check_tools {
         return Ok(());
     }
-    let read = |output: Option<String>| -> Result<serde_json::Value, ProviderError> {
-        output
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
-    };
-    let catalog = read(
-        run_tool_call(
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        configured: Option<bool>,
+        error: Option<String>,
+        revision: String,
+        definitions: Vec<DefinitionSummary>,
+    }
+    #[derive(serde::Deserialize)]
+    struct DefinitionSummary {
+        name: String,
+    }
+    #[derive(serde::Serialize)]
+    struct DefinitionRequest<'a> {
+        check: &'a str,
+    }
+    #[derive(serde::Deserialize)]
+    struct Details {
+        definition: forge_checks::explicit::Definition,
+    }
+    #[derive(serde::Serialize)]
+    struct Edit {
+        expected_revision: String,
+        config: Vec<forge_checks::explicit::Definition>,
+    }
+
+    let protocol = || failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
+    let output = run_tool_call(
+        session,
+        request,
+        sink,
+        turn,
+        "check_definition_list",
+        InspectableArguments::empty().into_value(),
+    )
+    .await?
+    .ok_or_else(protocol)?;
+    let catalog: Catalog = serde_json::from_str(&output).map_err(|_| protocol())?;
+    if catalog.configured != Some(false) && catalog.error.is_none() {
+        return Ok(());
+    }
+    let mut config = Vec::new();
+    for definition in catalog.definitions {
+        let output = run_tool_call(
             session,
             request,
             sink,
             turn,
-            "check_definition_list",
-            serde_json::json!({}),
+            "check_definition_details",
+            serde_json::to_value(DefinitionRequest {
+                check: &definition.name,
+            })
+            .map_err(|_| protocol())?,
         )
-        .await?,
-    )?;
-    let needs_setup =
-        catalog["configured"] == serde_json::Value::Bool(false) || !catalog["error"].is_null();
-    if !needs_setup {
-        return Ok(());
-    }
-    let mut config = serde_json::Map::new();
-    for definition in catalog["definitions"].as_array().into_iter().flatten() {
-        let Some(check_id) = definition["check_id"].as_str() else {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Protocol,
-            ));
-        };
-        let details = read(
-            run_tool_call(
-                session,
-                request,
-                sink,
-                turn,
-                "check_definition_details",
-                serde_json::json!({ "check_id": check_id }),
-            )
-            .await?,
-        )?;
-        config.insert(check_id.to_owned(), details["definition"].clone());
+        .await?
+        .ok_or_else(protocol)?;
+        let details: Details = serde_json::from_str(&output).map_err(|_| protocol())?;
+        config.push(details.definition);
     }
     run_tool_call(
         session,
@@ -4222,7 +4274,11 @@ async fn configure_unset_checks(
         sink,
         turn,
         "check_definition_edit",
-        serde_json::json!({ "expected_revision": catalog["revision"], "config": config }),
+        serde_json::to_value(Edit {
+            expected_revision: catalog.revision,
+            config,
+        })
+        .map_err(|_| protocol())?,
     )
     .await?;
     Ok(())

@@ -344,15 +344,22 @@ pub fn load_preference<T: serde::de::DeserializeOwned>(
     Ok(Some(serde_json::from_value(preference.clone())?))
 }
 
+#[derive(serde::Serialize)]
+struct SavedPreference<'a, Preference> {
+    format_version: u32,
+    preference: &'a Preference,
+}
+
 fn write_preference(
     connection: &Connection,
     workspace: &str,
     provider: &str,
     preference: &impl serde::Serialize,
 ) -> Result<()> {
-    let payload = forge_protocol::codec::to_string(
-        &serde_json::json!({"format_version":PREFERENCE_FORMAT_VERSION,"preference":preference}),
-    )
+    let payload = forge_protocol::codec::to_string(&SavedPreference {
+        format_version: PREFERENCE_FORMAT_VERSION,
+        preference,
+    })
     .context("encode Harness storage payload")?;
     connection.execute(
         "INSERT INTO preference_record(workspace, backend, payload) VALUES(?1, ?2, ?3) \

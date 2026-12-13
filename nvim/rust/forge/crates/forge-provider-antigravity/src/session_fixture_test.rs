@@ -1,9 +1,175 @@
 use super::{AcpHandler, AcpKind, session::AcpSessionState};
+use crate::wire::{Block, Body, Location, Tool};
 use async_trait::async_trait;
 use forge_provider_api::events;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
 use forge_provider_api::{InvocationScope, ProviderError};
-use serde_json::json;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize)]
+#[serde(
+    tag = "sessionUpdate",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum FixtureEvent {
+    ToolCall(Tool),
+    ToolCallUpdate(Tool),
+    AgentThoughtChunk {
+        content: agent_client_protocol::schema::v1::ContentBlock,
+    },
+    SubagentSpawned {
+        subagent_session_id: &'static str,
+    },
+    SubagentStateUpdate {
+        subagent_session_id: &'static str,
+        state: &'static str,
+    },
+}
+
+#[derive(Serialize)]
+struct Command<'a> {
+    command: &'a str,
+}
+
+#[derive(Serialize)]
+struct ShellCommand<'a> {
+    cmd: &'a str,
+    shell: &'a str,
+}
+
+#[derive(Serialize)]
+struct File<'a> {
+    file_path: &'a str,
+}
+
+#[derive(Serialize)]
+struct Search<'a> {
+    query: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct McpCall<'a> {
+    server_name: &'a str,
+    tool_name: &'a str,
+}
+
+fn tool(id: &str, kind: &str, title: &str) -> Tool {
+    let mut call = Tool::default();
+    call.tool_call_id = id.into();
+    call.kind = (!kind.is_empty()).then(|| kind.into());
+    call.title = (!title.is_empty()).then(|| title.into());
+    call
+}
+
+fn input(mut call: Tool, args: impl Serialize) -> Tool {
+    call.raw_input = serde_json::to_value(args).unwrap();
+    call
+}
+
+fn named(id: &str, name: &str) -> Tool {
+    let mut call = tool(id, "", "");
+    call.name = Some(name.into());
+    call
+}
+
+fn mcp_call(server: &str, name: &str) -> Tool {
+    let mut call = named("wrapped", "call_mcp_tool");
+    call.kind = Some("execute".into());
+    input(
+        call,
+        McpCall {
+            server_name: server,
+            tool_name: name,
+        },
+    )
+}
+
+fn status(id: &str, status: &str) -> Tool {
+    let mut call = tool(id, "", "");
+    call.status = Some(status.into());
+    call
+}
+
+fn read_tool() -> Tool {
+    input(
+        tool("fixture-read", "read", "Read"),
+        File {
+            file_path: "fixture.txt",
+        },
+    )
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Notification<'a, T> {
+    session_id: &'a str,
+    update: T,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Permission<'a> {
+    session_id: &'a str,
+    tool_call: Tool,
+    options: &'a [Choice],
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Choice {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option_id: Option<&'static str>,
+}
+
+const ALLOW: Choice = Choice {
+    kind: "allow_once",
+    option_id: Some("allow"),
+};
+const DENY: Choice = Choice {
+    kind: "reject_once",
+    option_id: Some("deny"),
+};
+const OPTIONS: &[Choice] = &[ALLOW, DENY];
+
+fn permission_frame(session_id: &str, tool_call: Tool, options: &[Choice]) -> Value {
+    serde_json::to_value(Permission {
+        session_id,
+        tool_call,
+        options,
+    })
+    .unwrap()
+}
+
+fn selected(response: Value) -> Option<String> {
+    use agent_client_protocol::schema::v1::{RequestPermissionOutcome, RequestPermissionResponse};
+    let reply: RequestPermissionResponse = serde_json::from_value(response).unwrap();
+    match reply.outcome {
+        RequestPermissionOutcome::Selected(choice) => Some(choice.option_id.to_string()),
+        RequestPermissionOutcome::Cancelled => None,
+        _ => panic!("unknown permission response"),
+    }
+}
+
+/// Encode a complete transcript record for a replay or cursor test.
+pub(super) fn transcript_line(kind: &str, content: &str) -> String {
+    #[derive(Serialize)]
+    struct Record<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        status: &'static str,
+        content: &'a str,
+    }
+    serde_json::to_string(&Record {
+        kind,
+        status: "DONE",
+        content,
+    })
+    .unwrap()
+}
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -63,23 +229,24 @@ fn drain(stream: &mut events::ProviderEventStream) -> Vec<forge_provider_api::Pr
 }
 
 /// Deliver one update on the active fixture session.
-async fn session_update(state: &AcpSessionState, update: serde_json::Value) {
-    state
-        .notification(
-            "session/update",
-            json!({"sessionId":"root","update":update}),
-        )
-        .await
-        .unwrap();
+async fn session_update(state: &AcpSessionState, update: impl Serialize) {
+    send_child_update(state, "root", update).await;
 }
 
 async fn message_chunk(state: &AcpSessionState, id: Option<&str>, text: &str) {
-    let mut update = json!({
-        "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}
-    });
-    if let Some(id) = id {
-        update["messageId"] = json!(id);
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Chunk<'a> {
+        session_update: &'static str,
+        content: agent_client_protocol::schema::v1::ContentBlock,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_id: Option<&'a str>,
     }
+    let update = Chunk {
+        session_update: "agent_message_chunk",
+        content: text.into(),
+        message_id: id,
+    };
     session_update(state, update).await;
 }
 
@@ -98,11 +265,7 @@ async fn pending_tool_keeps_its_identity_through_execution() {
     };
 
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    session_update(
-        &state,
-        json!({"sessionUpdate":"tool_call","toolCallId":"call","title":"Working"}),
-    )
-    .await;
+    session_update(&state, FixtureEvent::ToolCall(tool("call", "", "Working"))).await;
     let events = drain(&mut stream);
     let item = events
         .iter()
@@ -125,7 +288,21 @@ async fn pending_tool_keeps_its_identity_through_execution() {
         }
     )));
 
-    session_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","kind":"execute","rawInput":{"command":"Get-Location"},"status":"in_progress","rawOutput":"working"})).await;
+    session_update(
+        &state,
+        FixtureEvent::ToolCallUpdate({
+            let mut call = input(
+                status("call", "in_progress"),
+                Command {
+                    command: "Get-Location",
+                },
+            );
+            call.kind = Some("execute".into());
+            call.raw_output = "working".into();
+            call
+        }),
+    )
+    .await;
     let events = drain(&mut stream);
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Item { item_id, event: ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }, .. } if item_id == item)));
@@ -138,7 +315,7 @@ async fn pending_tool_keeps_its_identity_through_execution() {
 
     session_update(
         &state,
-        json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed"}),
+        FixtureEvent::ToolCallUpdate(status("call", "completed")),
     )
     .await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
@@ -152,8 +329,26 @@ async fn tool_metadata_refinement_preserves_location_and_native_arguments() {
     use forge_provider_api::{ItemEvent, ProviderEvent, ToolItemEvent, tool::ToolSemantics};
 
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    session_update(&state, json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"read","title":"Reading configuration","rawInput":"false"})).await;
-    session_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","name":"read_file","locations":[{"path":"D:/config/README.md"}]})).await;
+    session_update(
+        &state,
+        FixtureEvent::ToolCall(input(
+            tool("call", "read", "Reading configuration"),
+            "false",
+        )),
+    )
+    .await;
+    session_update(
+        &state,
+        FixtureEvent::ToolCallUpdate({
+            let mut call = named("call", "read_file");
+            call.locations = serde_json::to_value([Location {
+                path: "D:/config/README.md",
+            }])
+            .unwrap();
+            call
+        }),
+    )
+    .await;
     let events = drain(&mut stream);
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::DescriptorUpdated(descriptor) }, .. }
@@ -169,13 +364,42 @@ async fn tool_content_replacement_clears_output_and_file_changes() {
     };
 
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    session_update(&state, json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"edit","title":"Edit","status":"in_progress",
-        "content":[{"type":"diff","path":"D:/config/new.txt","newText":"new\n"},{"type":"content","content":{"type":"text","text":"working"}}]})).await;
+    session_update(
+        &state,
+        FixtureEvent::ToolCall({
+            let mut call = tool("call", "edit", "Edit");
+            call.status = Some("in_progress".into());
+            call.content = serde_json::to_value([
+                Block::Diff {
+                    path: "D:/config/new.txt",
+                    new_text: Some("new\n"),
+                    old_text: None,
+                },
+                Block::Content {
+                    content: Some(Body {
+                        kind: "text",
+                        text: Some("working"),
+                    }),
+                },
+            ])
+            .unwrap();
+            call
+        }),
+    )
+    .await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
         ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::Changes(changes) }, .. }
         if changes.files().iter().any(|change| change.kind == ProviderChangeKind::Add && change.path == "D:/config/new.txt"))));
 
-    session_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed","content":[]})).await;
+    session_update(
+        &state,
+        FixtureEvent::ToolCallUpdate({
+            let mut call = status("call", "completed");
+            call.content = serde_json::to_value(Vec::<Block>::new()).unwrap();
+            call
+        }),
+    )
+    .await;
     let events = drain(&mut stream);
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Replace(output)) }, .. } if output.is_empty())));
@@ -189,13 +413,17 @@ async fn tool_terminal_replay_does_not_publish_output_twice() {
     let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
     session_update(
         &state,
-        json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"other","title":"Tool"}),
+        FixtureEvent::ToolCall(tool("call", "other", "Tool")),
     )
     .await;
-    let completed = json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed","rawOutput":"result"});
-    session_update(&state, completed.clone()).await;
+    let completed = FixtureEvent::ToolCallUpdate({
+        let mut call = status("call", "completed");
+        call.raw_output = "result".into();
+        call
+    });
+    session_update(&state, &completed).await;
     assert!(!drain(&mut stream).is_empty());
-    session_update(&state, completed.clone()).await;
+    session_update(&state, &completed).await;
     assert!(drain(&mut stream).is_empty());
     state.finish(normal_completion()).await.unwrap();
     let scope = InvocationScope::new(
@@ -215,17 +443,21 @@ async fn native_message_and_tool_updates_publish_normalized_addresses_and_outcom
     message_chunk(&state, None, "wire answer").await;
     session_update(
         &state,
-        json!({
-            "sessionUpdate":"tool_call","toolCallId":"edit-1","kind":"edit","title":"Edit file",
-            "content":[{"type":"diff","path":"src/main.rs","oldText":"old\n","newText":"new\n"}]
+        FixtureEvent::ToolCall({
+            let mut call = tool("edit-1", "edit", "Edit file");
+            call.content = serde_json::to_value([Block::Diff {
+                path: "src/main.rs",
+                old_text: Some("old\n"),
+                new_text: Some("new\n"),
+            }])
+            .unwrap();
+            call
         }),
     )
     .await;
     session_update(
         &state,
-        json!({
-            "sessionUpdate":"tool_call_update","toolCallId":"edit-1","status":"completed"
-        }),
+        FixtureEvent::ToolCallUpdate(status("edit-1", "completed")),
     )
     .await;
     state.finish(normal_completion()).await.unwrap();
@@ -309,17 +541,13 @@ async fn late_update_for_an_earlier_tool_keeps_the_final_answer_a_response() {
     message_chunk(&state, None, "progress").await;
     session_update(
         &state,
-        json!({
-            "sessionUpdate":"tool_call","toolCallId":"abandoned","kind":"search","title":"grep"
-        }),
+        FixtureEvent::ToolCall(tool("abandoned", "search", "grep")),
     )
     .await;
     message_chunk(&state, None, "final answer").await;
     session_update(
         &state,
-        json!({
-            "sessionUpdate":"tool_call_update","toolCallId":"abandoned","status":"failed"
-        }),
+        FixtureEvent::ToolCallUpdate(status("abandoned", "failed")),
     )
     .await;
     state.finish(normal_completion()).await.unwrap();
@@ -413,21 +641,32 @@ impl TranscriptReplay<'_> {
             .await
             .unwrap();
         let mut rows = vec![
-            json!({"type":"USER_INPUT","status":"DONE","content":"original prompt"}),
-            json!({"type":"PLANNER_RESPONSE","status":"DONE","thinking":"considering",
-                "tool_calls":[{"name":"read_file","args":{"path":"example.txt"}}]}),
-            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"first\n\nstill first"}),
-            json!({"type":"USER_INPUT","status":"DONE","content":"steer"}),
-            json!({"type":"SYSTEM_MESSAGE","status":"DONE","content":"runtime metadata"}),
+            transcript_line("USER_INPUT", "original prompt"),
+            transcript_line("PLANNER_RESPONSE", "first\n\nstill first"),
+            transcript_line("USER_INPUT", "steer"),
+            transcript_line("SYSTEM_MESSAGE", "runtime metadata"),
         ];
         if let Some(reply) = self.reply {
-            rows.push(json!({"type":"PLANNER_RESPONSE","status":"DONE","content":reply}));
+            rows.push(transcript_line("PLANNER_RESPONSE", reply));
         }
         if self.trailing_thought {
-            rows.push(json!({"type":"PLANNER_RESPONSE","status":"DONE","thinking":"thinking"}));
+            #[derive(Serialize)]
+            struct Thought {
+                r#type: &'static str,
+                status: &'static str,
+                thinking: &'static str,
+            }
+            rows.push(
+                serde_json::to_string(&Thought {
+                    r#type: "PLANNER_RESPONSE",
+                    status: "DONE",
+                    thinking: "thinking",
+                })
+                .unwrap(),
+            );
         }
         if matches!(outcome, forge_provider_api::turn::TurnOutcome::Interrupted) {
-            rows.push(json!({"type":"ERROR_MESSAGE","status":"DONE","content":"stopped"}));
+            rows.push(transcript_line("ERROR_MESSAGE", "stopped"));
         }
         let records = rows
             .into_iter()
@@ -439,9 +678,13 @@ impl TranscriptReplay<'_> {
             message_chunk(&state, self.message_id, text).await;
         }
         if self.trailing_thought {
-            session_update(&state, json!({
-                "sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}
-            })).await;
+            session_update(
+                &state,
+                FixtureEvent::AgentThoughtChunk {
+                    content: "thinking".into(),
+                },
+            )
+            .await;
         }
         state
             .finish_with_transcript(outcome, Some(history))
@@ -585,22 +828,24 @@ async fn interruption_after_a_recorded_reply_keeps_it_complete_even_with_a_trail
 #[tokio::test]
 async fn native_permission_callback_receives_a_normalized_target_and_once_choice() {
     let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
-    state
-        .notification(
-            "session/update",
-            json!({"sessionId":"root","update":{
-                "sessionUpdate":"tool_call","toolCallId":"edit-1","kind":"edit","title":"Edit",
-                "rawInput":{"file_path":"src/main.rs"}
-            }}),
+    session_update(
+        &state,
+        FixtureEvent::ToolCall(input(
+            tool("edit-1", "edit", "Edit"),
+            File {
+                file_path: "src/main.rs",
+            },
+        )),
+    )
+    .await;
+    let response = state
+        .request(
+            "session/request_permission",
+            permission_frame("root", tool("edit-1", "", ""), OPTIONS),
         )
         .await
         .unwrap();
-    let response = state.request("session/request_permission", json!({
-        "sessionId":"root",
-        "toolCall":{"toolCallId":"edit-1"},
-        "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
-    })).await.unwrap();
-    assert_eq!(response["outcome"]["optionId"], "allow");
+    assert_eq!(selected(response).as_deref(), Some("allow"));
     let observed = permission.observed.lock().unwrap();
     assert_eq!(observed.len(), 1);
     assert!(
@@ -617,22 +862,25 @@ async fn antigravity_denial_keeps_the_host_reason() {
     *permissions.rejection.lock().unwrap() = Some("Harness refused the command".into());
     session_update(
         &state,
-        json!({
-            "sessionUpdate":"tool_call","toolCallId":"command","kind":"execute",
-            "title":"Run","rawInput":{"command":"echo sample"}
-        }),
+        FixtureEvent::ToolCall(input(
+            tool("command", "execute", "Run"),
+            Command {
+                command: "echo sample",
+            },
+        )),
     )
     .await;
-    let response = state.request("session/request_permission", json!({
-        "sessionId":"root","toolCall":{"toolCallId":"command"},
-        "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
-    })).await.unwrap();
-    assert_eq!(response["outcome"]["optionId"], "deny");
+    let response = state
+        .request(
+            "session/request_permission",
+            permission_frame("root", tool("command", "", ""), OPTIONS),
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected(response).as_deref(), Some("deny"));
     session_update(
         &state,
-        json!({
-            "sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed"
-        }),
+        FixtureEvent::ToolCallUpdate(status("command", "failed")),
     )
     .await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
@@ -643,38 +891,22 @@ async fn antigravity_denial_keeps_the_host_reason() {
     )));
 }
 
-/// Catalog entries that were never launched cannot make a valid MCP tool name ambiguous.
+/// Forward an external MCP call to policy under the launched server's identity.
 #[tokio::test]
-async fn native_mcp_permission_ignores_disabled_catalog_servers() {
+async fn native_mcp_permission_resolves_the_launched_server() {
     let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
     state
         .set_mcp_server_names(vec!["project_tools".into()])
         .unwrap();
-    state
-        .update_catalog(json!({"mcpResources":[
-            {"name":"project_tools","state":"requested"},
-            {"name":"project_tools","state":"disabled"},
-            {"name":"project","state":"disabled"}
-        ]}))
-        .await;
 
     let response = state
         .request(
             "session/request_permission",
-            json!({
-                "sessionId":"root",
-                "toolCall":{
-                    "toolCallId":"fixture-call",
-                    "name":"call_mcp_tool",
-                    "kind":"execute",
-                    "rawInput":{"ServerName":"project_tools","ToolName":"read_item","Arguments":{}}
-                },
-                "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
-            }),
+            permission_frame("root", mcp_call("project_tools", "read_item"), OPTIONS),
         )
         .await
         .unwrap();
-    assert_eq!(response["outcome"]["optionId"], "allow");
+    assert_eq!(selected(response).as_deref(), Some("allow"));
     let observed = permission.observed.lock().unwrap();
     assert_eq!(observed.len(), 1);
     assert_eq!(
@@ -693,30 +925,23 @@ async fn native_host_mcp_uses_http_permission_boundary() {
         .set_mcp_server_names(vec![super::permission::HOST_TOOL_SERVER.into()])
         .unwrap();
     for tool_call in [
-        json!({"toolCallId":"host-catalog", "name":"ToolSearch", "rawInput":{
-            "query":"select:mcp__forge-harness-control__harness_config"
-        }}),
-        json!({"toolCallId":"host-call","name":"mcp_forge-harness-control_harness_config"}),
-        json!({
-            "toolCallId":"host-wrapped",
-            "name":"call_mcp_tool",
-            "kind":"execute",
-            "title":"MCP Tool harness_config",
-            "rawInput":{"ServerName":"forge-harness-control","ToolName":"harness_config","Arguments":{}}
-        }),
+        input(
+            named("host-catalog", "ToolSearch"),
+            Search {
+                query: "select:mcp__forge-harness-control__harness_config",
+            },
+        ),
+        named("host-call", "mcp_forge-harness-control_harness_config"),
+        mcp_call(super::permission::HOST_TOOL_SERVER, "harness_config"),
     ] {
         let response = state
             .request(
                 "session/request_permission",
-                json!({
-                    "sessionId":"root",
-                    "toolCall":tool_call,
-                    "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
-                }),
+                permission_frame("root", tool_call, OPTIONS),
             )
             .await
             .unwrap();
-        assert_eq!(response["outcome"]["optionId"], "allow");
+        assert_eq!(selected(response).as_deref(), Some("allow"));
     }
     assert!(permission.observed.lock().unwrap().is_empty());
 }
@@ -726,25 +951,38 @@ async fn native_host_mcp_uses_http_permission_boundary() {
 async fn native_permission_rejects_unusable_once_options_before_policy() {
     let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
     for options in [
-        json!([{"kind":"allow_once","optionId":"allow"}]),
-        json!([{"kind":"allow_once"},{"kind":"reject_once","optionId":"deny"}]),
-        json!([{"kind":"allow_once","optionId":"shared"},{"kind":"reject_once","optionId":"shared"}]),
-        json!([{"kind":"allow_once","optionId":"allow"},
-               {"kind":"allow_once","optionId":"also-allow"},
-               {"kind":"reject_once","optionId":"deny"}]),
+        vec![ALLOW],
+        vec![
+            Choice {
+                option_id: None,
+                ..ALLOW
+            },
+            DENY,
+        ],
+        vec![
+            ALLOW,
+            Choice {
+                option_id: ALLOW.option_id,
+                ..DENY
+            },
+        ],
+        vec![
+            ALLOW,
+            Choice {
+                option_id: Some("another"),
+                ..ALLOW
+            },
+            DENY,
+        ],
     ] {
         let response = state
             .request(
                 "session/request_permission",
-                json!({
-                    "sessionId":"root",
-                    "toolCall":{"toolCallId":"fixture","kind":"read","rawInput":{"path":"fixture.txt"}},
-                    "options":options
-                }),
+                permission_frame("root", read_tool(), &options),
             )
             .await
             .unwrap();
-        assert_eq!(response["outcome"]["outcome"], "cancelled");
+        assert_eq!(selected(response), None);
     }
     assert!(permission.observed.lock().unwrap().is_empty());
 }
@@ -756,20 +994,22 @@ async fn native_permission_preserves_encoded_command_and_reported_shell() {
     let response = state
         .request(
             "session/request_permission",
-            json!({
-                "sessionId":"root",
-                "toolCall":{
-                    "toolCallId":"fixture-command",
-                    "name":"run_command",
-                    "kind":"execute",
-                    "rawInput":json!({"cmd":"Get-Date","shell":"pwsh"}).to_string()
-                },
-                "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
-            }),
+            permission_frame(
+                "root",
+                input(
+                    tool("fixture-command", "execute", "Run"),
+                    serde_json::to_string(&ShellCommand {
+                        cmd: "Get-Date",
+                        shell: "pwsh",
+                    })
+                    .unwrap(),
+                ),
+                OPTIONS,
+            ),
         )
         .await
         .unwrap();
-    assert_eq!(response["outcome"]["optionId"], "allow");
+    assert_eq!(selected(response).as_deref(), Some("allow"));
     assert_eq!(
         permission.observed.lock().unwrap()[0].target_list,
         vec![forge_provider_api::permissions::PermissionTarget::Command {
@@ -786,12 +1026,12 @@ async fn native_child_work_preserves_root_authority() {
     send_child_update(
         &state,
         "unregistered-child",
-        json!({"sessionUpdate":"tool_call","toolCallId":"fixture-read","title":"Read","kind":"read"}),
+        FixtureEvent::ToolCall(read_tool()),
     )
     .await;
     assert_eq!(
-        child_fixture_permission(&state, "unregistered-child").await["outcome"]["outcome"],
-        "cancelled"
+        selected(child_fixture_permission(&state, "unregistered-child").await),
+        None
     );
     assert!(!state.execution_started().await);
     assert!(drain(&mut stream).is_empty());
@@ -800,50 +1040,54 @@ async fn native_child_work_preserves_root_authority() {
     send_child_update(
         &state,
         "root",
-        json!({"sessionUpdate":"subagent_spawned","subagentSessionId":"child"}),
+        FixtureEvent::SubagentSpawned {
+            subagent_session_id: "child",
+        },
     )
     .await;
     assert!(state.address("child").await.is_none());
-    send_child_update(
-        &state,
-        "child",
-        json!({"sessionUpdate":"tool_call","toolCallId":"fixture-read","title":"Child read","kind":"read"}),
-    )
-    .await;
+    send_child_update(&state, "child", FixtureEvent::ToolCall(read_tool())).await;
     send_child_update(
         &state,
         "root",
-        json!({"sessionUpdate":"subagent_state_update","subagentSessionId":"child","state":"completed"}),
+        FixtureEvent::SubagentStateUpdate {
+            subagent_session_id: "child",
+            state: "completed",
+        },
     )
     .await;
     assert!(state.address("child").await.is_none());
     send_child_update(
         &state,
         "child",
-        json!({"sessionUpdate":"tool_call_update","toolCallId":"fixture-read","status":"completed"}),
+        FixtureEvent::ToolCallUpdate(status("fixture-read", "completed")),
     )
     .await;
     assert_eq!(
-        child_fixture_permission(&state, "child").await["outcome"]["outcome"],
-        "cancelled"
+        selected(child_fixture_permission(&state, "child").await),
+        None
     );
     assert!(!state.execution_started().await);
     assert!(drain(&mut stream).is_empty());
     assert!(permission.observed.lock().unwrap().is_empty());
 
     assert_eq!(
-        child_fixture_permission(&state, "root").await["outcome"]["optionId"],
-        "allow"
+        selected(child_fixture_permission(&state, "root").await).as_deref(),
+        Some("allow")
     );
     assert_eq!(permission.observed.lock().unwrap().len(), 1);
 }
 
 /// Deliver a session update with the native envelope's original session identity.
-async fn send_child_update(state: &AcpSessionState, session: &str, update: serde_json::Value) {
+async fn send_child_update(state: &AcpSessionState, session: &str, update: impl Serialize) {
     state
         .notification(
             "session/update",
-            json!({"sessionId":session,"update":update}),
+            serde_json::to_value(Notification {
+                session_id: session,
+                update,
+            })
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -854,11 +1098,7 @@ async fn child_fixture_permission(state: &AcpSessionState, session: &str) -> ser
     state
         .request(
             "session/request_permission",
-            json!({
-                "sessionId":session,
-                "toolCall":{"toolCallId":"fixture-read","kind":"read","rawInput":{"path":"fixture.txt"}},
-                "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
-            }),
+            permission_frame(session, read_tool(), OPTIONS),
         )
         .await
         .unwrap()

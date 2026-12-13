@@ -11,6 +11,9 @@ use forge_buffer::patch::{BufferPatch, BufferSnapshot};
 use forge_buffer::width::WidthProfile;
 use serde::{Deserialize, Serialize};
 
+#[derive(Serialize)]
+struct EmptyReply {}
+
 use crate::exchange::{ConversationSection, Exchange};
 use crate::session::state_machine::SessionPhase;
 use crate::storage::{
@@ -62,10 +65,10 @@ struct SteeringAvailability {
 }
 
 /// Rendered status rows tagged with their resident exchange.
-#[derive(Serialize)]
-pub(crate) struct InlineThreadStatus {
-    exchange_id: String,
-    block: forge_buffer::block::BufferBlock,
+#[derive(Serialize, serde::Deserialize)]
+pub struct InlineThreadStatus {
+    pub exchange_id: String,
+    pub block: forge_buffer::block::BufferBlock,
 }
 
 struct OpenSession {
@@ -96,6 +99,21 @@ type IndexedHistory = forge_session_view::history::IndexedHistory<DocumentTextBo
 type EntryPresentation =
     forge_session_view::entry::EntryPresentation<super::projection::ActivityHeadings>;
 
+/// Elapsed milestones for opening a new transcript or reusing its existing presentation.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum PresentationStartupTiming {
+    Created {
+        entries_projected_ms: f64,
+        transcript_created_ms: f64,
+        sections_created_ms: f64,
+        snapshot_created_ms: f64,
+    },
+    Reused {
+        reuse_ms: f64,
+    },
+}
+
 #[derive(Serialize)]
 pub struct PresentationOpen {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -106,14 +124,14 @@ pub struct PresentationOpen {
     pub status: BufferSnapshot,
     pub syntax_pending: bool,
     pub transcript: BufferSnapshot,
-    pub startup_timing: std::collections::BTreeMap<&'static str, f64>,
+    pub startup_timing: PresentationStartupTiming,
     /// Milliseconds until a running elapsed label changes, as in `PresentationSync`.
     pub activity_due_in_ms: Option<u64>,
 }
 
-/// Borrow a contiguous set of retained patches until the sync handler serializes it.
+/// Sync handlers borrow retained patches unless the reply outlives the presentation lock.
 #[derive(Serialize)]
-pub struct PresentationSync<'presentation> {
+pub struct PresentationSync<Patch> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_interrupt_steering: bool,
     /// Current exchange throughput, absent until the provider reports complete timing.
@@ -121,14 +139,29 @@ pub struct PresentationSync<'presentation> {
     pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub status: BufferSnapshot,
     pub syntax_pending: bool,
-    pub patch: Vec<&'presentation BufferPatch>,
+    pub patch: Vec<Patch>,
     pub snapshot: Option<BufferSnapshot>,
     /// Milliseconds until a running elapsed label changes, absent while no clock runs. The
     /// editor synchronizes again after this delay, so a silent turn still counts every second.
     pub activity_due_in_ms: Option<u64>,
 }
 
-#[derive(Deserialize)]
+impl PresentationSync<&BufferPatch> {
+    pub(crate) fn into_owned(self) -> PresentationSync<BufferPatch> {
+        PresentationSync {
+            can_interrupt_steering: self.can_interrupt_steering,
+            exchange_speed: self.exchange_speed,
+            diff_view: self.diff_view,
+            status: self.status,
+            syntax_pending: self.syntax_pending,
+            patch: self.patch.into_iter().cloned().collect(),
+            snapshot: self.snapshot,
+            activity_due_in_ms: self.activity_due_in_ms,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum PresentationRequest {
     DiffInput {
@@ -255,6 +288,11 @@ pub enum PresentationRequest {
     ToolExport {
         document: DocumentId,
     },
+}
+
+impl forge_protocol::RpcRequest for PresentationRequest {
+    const METHOD: &'static str = "session.active.document";
+    type Response = serde_json::Value;
 }
 
 impl OpenSession {
@@ -959,7 +997,26 @@ impl SessionPresentation {
     }
 
     pub(crate) fn dispatch(&mut self, request: PresentationRequest) -> Result<serde_json::Value> {
-        use serde_json::{json, to_value};
+        use serde_json::to_value;
+        #[derive(Serialize)]
+        struct ToolOutput {
+            snapshot: BufferSnapshot,
+            more: bool,
+            title: String,
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OpenTarget {
+            Diff,
+        }
+        #[derive(Serialize)]
+        struct Closed {
+            closed: bool,
+        }
+        #[derive(Serialize)]
+        struct Updated {
+            updated: bool,
+        }
         if !matches!(
             &request,
             PresentationRequest::Sync { .. } | PresentationRequest::Close { .. }
@@ -994,7 +1051,7 @@ impl SessionPresentation {
                     &request.node,
                     request.generation,
                 )? {
-                    return Ok(json!({}));
+                    return Ok(to_value(EmptyReply {})?);
                 }
                 let (expanded, more) = match request.action {
                     NodeAction::SetExpansion { expanded } => (expanded, false),
@@ -1065,7 +1122,7 @@ impl SessionPresentation {
                     source_advanced,
                 )?;
                 open.view.apply_projection()?;
-                Ok(json!({}))
+                Ok(to_value(EmptyReply {})?)
             }
             PresentationRequest::Highlight { .. } => {
                 anyhow::bail!("syntax requires the asynchronous service owner")
@@ -1095,7 +1152,7 @@ impl SessionPresentation {
                     )?;
                 }
                 open.view.register(view);
-                Ok(json!({}))
+                Ok(to_value(EmptyReply {})?)
             }
             PresentationRequest::SelectAgent {
                 document,
@@ -1112,7 +1169,7 @@ impl SessionPresentation {
                     "transcript document lifetime changed"
                 );
                 if sequence <= open.view.selection_sequence {
-                    return Ok(json!({}));
+                    return Ok(to_value(EmptyReply {})?);
                 }
                 match (run_id.as_deref(), exchange_id.as_deref()) {
                     (Some(run_id), Some(exchange_id)) => {
@@ -1150,7 +1207,7 @@ impl SessionPresentation {
                     return Err(failure);
                 }
                 open.view.selection_sequence = sequence;
-                Ok(json!({}))
+                Ok(to_value(EmptyReply {})?)
             }
             PresentationRequest::NavigatePrompt { input, previous } => {
                 self.navigate_prompt(input, previous)
@@ -1180,9 +1237,11 @@ impl SessionPresentation {
                 let output = OutputDocument::new(document.clone(), source)?;
                 let snapshot = output.snapshot();
                 open.view.output.insert(document, output);
-                Ok(
-                    json!({"snapshot":snapshot,"more":true,"title":format!("Tool output {call_id}")}),
-                )
+                Ok(to_value(ToolOutput {
+                    snapshot,
+                    more: true,
+                    title: format!("Tool output {call_id}"),
+                })?)
             }
             PresentationRequest::ToolDemand { document, revision } => {
                 let open = self
@@ -1226,12 +1285,12 @@ impl SessionPresentation {
                 TranscriptAction::Diff { .. }
                 | TranscriptAction::CheckpointDiff { .. }
                 | TranscriptAction::ProviderChanges { .. }
-                | TranscriptAction::IndexedPlanPatch { .. } => Ok(json!({"kind":"diff"})),
+                | TranscriptAction::IndexedPlanPatch { .. } => Ok(to_value(OpenTarget::Diff)?),
                 action => Ok(to_value(action)?),
             },
             PresentationRequest::Close { document } => {
                 self.close(&document)?;
-                Ok(json!({"closed":true}))
+                Ok(to_value(Closed { closed: true })?)
             }
             PresentationRequest::Resize {
                 document,
@@ -1248,7 +1307,7 @@ impl SessionPresentation {
                         self.heading_display,
                     )?;
                 }
-                Ok(json!({"updated":true}))
+                Ok(to_value(Updated { updated: true })?)
             }
             PresentationRequest::CloseView { document, view } => {
                 let open = OpenSession::document_mut(&mut self.open, &document)?;
@@ -1261,7 +1320,7 @@ impl SessionPresentation {
                         self.heading_display,
                     )?;
                 }
-                Ok(json!({"closed":true}))
+                Ok(to_value(Closed { closed: true })?)
             }
         }
     }
@@ -2514,7 +2573,6 @@ impl SessionPresentation {
         self.flush_document()?;
         let now_ms = self.clock.now_ms();
         let started = std::time::Instant::now();
-        let mut startup_timing = std::collections::BTreeMap::new();
         document.validate()?;
         if let Some(open) = self.open.as_mut() {
             ensure!(
@@ -2543,10 +2601,9 @@ impl SessionPresentation {
                 status: open.status.snapshot(),
                 syntax_pending: syntax_pending(open),
                 transcript: open.view.sections.document.snapshot()?,
-                startup_timing: std::collections::BTreeMap::from([(
-                    "reuse_ms",
-                    started.elapsed().as_secs_f64() * 1000.0,
-                )]),
+                startup_timing: PresentationStartupTiming::Reused {
+                    reuse_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
                 activity_due_in_ms: self
                     .activity_due_ms
                     .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64),
@@ -2627,10 +2684,7 @@ impl SessionPresentation {
                 .any(|block| block.text.row_count() > 0);
             projected.push(entry);
         }
-        startup_timing.insert(
-            "entries_projected_ms",
-            started.elapsed().as_secs_f64() * 1000.0,
-        );
+        let entries_projected_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut entry = HashMap::new();
         let mut action = HashMap::new();
         let mut syntax = HashMap::new();
@@ -2675,10 +2729,7 @@ impl SessionPresentation {
             view.clone(),
             width.clone(),
         )?;
-        startup_timing.insert(
-            "transcript_created_ms",
-            started.elapsed().as_secs_f64() * 1000.0,
-        );
+        let transcript_created_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut presentation = forge_session_view::presentation::OpenPresentation::new(
             document,
             view,
@@ -2689,15 +2740,9 @@ impl SessionPresentation {
         )?;
         presentation.sections.nodes.tool = tool;
         presentation.entry = entry;
-        startup_timing.insert(
-            "sections_created_ms",
-            started.elapsed().as_secs_f64() * 1000.0,
-        );
+        let sections_created_ms = started.elapsed().as_secs_f64() * 1000.0;
         let snapshot = presentation.sections.document.snapshot()?;
-        startup_timing.insert(
-            "snapshot_created_ms",
-            started.elapsed().as_secs_f64() * 1000.0,
-        );
+        let snapshot_created_ms = started.elapsed().as_secs_f64() * 1000.0;
         let syntax_pending = !syntax.is_empty();
         let mut open = OpenSession {
             diff: diff_view::TimelineDiffStore::default(),
@@ -2740,7 +2785,12 @@ impl SessionPresentation {
             status: open.status.snapshot(),
             syntax_pending,
             transcript: snapshot,
-            startup_timing,
+            startup_timing: PresentationStartupTiming::Created {
+                entries_projected_ms,
+                transcript_created_ms,
+                sections_created_ms,
+                snapshot_created_ms,
+            },
             activity_due_in_ms: self
                 .activity_due_ms
                 .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64),
@@ -2755,7 +2805,7 @@ impl SessionPresentation {
         store: &SqliteStore,
         document: &DocumentId,
         revision: DocumentRevision,
-    ) -> Result<PresentationSync<'_>> {
+    ) -> Result<PresentationSync<&BufferPatch>> {
         let open = OpenSession::document_mut(&mut self.open, document)?;
         open.refresh_saved_history(
             store,
@@ -2791,7 +2841,7 @@ impl SessionPresentation {
         &mut self,
         document: &DocumentId,
         revision: DocumentRevision,
-    ) -> Result<PresentationSync<'_>> {
+    ) -> Result<PresentationSync<&BufferPatch>> {
         if let Some(failure) = &self.document(document)?.view.failure {
             return Err(super::TranscriptProjectionFailure::new(failure.clone()).into());
         }
@@ -3177,7 +3227,9 @@ impl SessionPresentation {
         previous: bool,
     ) -> Result<serde_json::Value> {
         let open = self.validate_input(&input)?;
-        open.view.navigate_prompt(input, previous)
+        Ok(serde_json::to_value(
+            open.view.navigate_prompt(input, previous)?,
+        )?)
     }
     pub fn begin_submission(
         &mut self,
@@ -3195,7 +3247,7 @@ impl SessionPresentation {
         document: &DocumentId,
         token: u64,
         admitted: bool,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<forge_session_view::presentation::SubmissionUpdate>> {
         let Some(open) = self.open.as_mut() else {
             return Ok(None);
         };
@@ -3206,7 +3258,7 @@ impl SessionPresentation {
         &mut self,
         document: &DocumentId,
         token: u64,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<forge_session_view::presentation::SubmissionUpdate>> {
         let Some(open) = self.open.as_mut() else {
             return Ok(None);
         };
@@ -6984,7 +7036,7 @@ mod tests {
                             semantics: Default::default(),
                             name: "edit".into(),
                             title: "edit".into(),
-                            arguments: InspectableArguments::new(serde_json::json!({})),
+                            arguments: InspectableArguments::empty(),
                         }),
                         [
                             ItemEvent::Tool {
@@ -7011,7 +7063,7 @@ mod tests {
                         semantics: Default::default(),
                         name: "edit".into(),
                         title: "edit".into(),
-                        arguments: InspectableArguments::new(serde_json::json!({})),
+                        arguments: InspectableArguments::empty(),
                     })),
                     45,
                 )?;
@@ -7327,7 +7379,7 @@ mod tests {
             let recovered = owner.dispatch(PresentationRequest::Snapshot { document })?;
             assert_eq!(
                 recovered["diff_view"],
-                serde_json::json!({"presentation":"full","visibility":"all"})
+                serde_json::to_value(forge_diff_view::view::DiffViewOptions::default())?
             );
             Ok(())
         }
@@ -7655,7 +7707,7 @@ mod tests {
                 semantics: Default::default(),
                 name: "shell".into(),
                 title: title.into(),
-                arguments: InspectableArguments::new(serde_json::json!({})),
+                arguments: InspectableArguments::empty(),
             })
         };
         let initial_exchange = || -> Result<_> {
@@ -8022,7 +8074,7 @@ mod tests {
                 semantics: Default::default(),
                 title: "Read output".into(),
                 name: "read".into(),
-                arguments: forge_provider_api::InspectableArguments::new(serde_json::json!({})),
+                arguments: forge_provider_api::InspectableArguments::empty(),
             }),
             crate::turn::test_support::tool_updates(
                 &(forge_provider_api::ItemStart::CommandExecution(
@@ -8030,9 +8082,7 @@ mod tests {
                         semantics: Default::default(),
                         title: "Read output".into(),
                         name: "read".into(),
-                        arguments: forge_provider_api::InspectableArguments::new(
-                            serde_json::json!({}),
-                        ),
+                        arguments: forge_provider_api::InspectableArguments::empty(),
                     },
                 )),
                 crate::provider::ToolStatus::Succeeded,

@@ -37,8 +37,9 @@ pub fn recording_path(file_name: &str) -> PathBuf {
 ///
 /// Panics when the recording is missing, unreadable, or different from the output. The new
 /// output is first written under the OS temporary directory, and the message names it.
-pub fn assert_matches_recording(file_name: &str, output: &Value) {
-    let normalized = normalize(output);
+pub fn assert_matches_recording(file_name: &str, output: &impl serde::Serialize) {
+    let output = serde_json::to_value(output).expect("serialize recorded protocol result");
+    let normalized = normalize(&output);
     let recording = recording_path(file_name);
     let recorded = std::fs::read_to_string(&recording)
         .ok()

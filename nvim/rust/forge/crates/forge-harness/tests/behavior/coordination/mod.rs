@@ -1,6 +1,11 @@
 use anyhow::{Context, Result};
-use forge_harness::{agent::AgentProfileStore, settings::SettingsStore};
-use serde_json::{Value, json};
+use forge_harness::{
+    agent::{
+        AgentProfileStore, ModelSettings, ProfileHistory, ProfileMode, ProfileOverride,
+        ProfileScope, ProfileSource, SaveProfile,
+    },
+    settings::SettingsStore,
+};
 use std::fs;
 
 /// Verify the picker and spawn eligibility against the same persisted settings.
@@ -22,50 +27,87 @@ fn profile_overrides_follow_the_root_provider_and_reject_stale_edits() -> Result
             catalog.select(provider)?,
         ))
     };
-    let row = |store: &AgentProfileStore| -> Result<Value> {
-        let snapshot = serde_json::to_value(store.snapshot()?)?;
-        snapshot["sources"]
-            .as_array()
-            .context("missing profiles")?
-            .iter()
-            .find(|source| source["name"] == "audit")
-            .cloned()
+    let row = |store: &AgentProfileStore| -> Result<ProfileSource> {
+        store
+            .snapshot()?
+            .sources
+            .into_iter()
+            .find(|source| source.name == "audit")
             .context("missing audit profile")
     };
     let first = open("copilot")?;
     let other = open("claude")?;
     let original = row(&first)?;
-    let id = &original["id"];
-    assert_eq!(original["effective_provider"], "codex");
-    let change_model = json!({"id":id,"model_provider":"claude","model_override":{"model":"selected","effort":"high"}});
+    let id = original.id;
+    assert_eq!(original.effective_provider.as_str(), "codex");
+    let change_model = SaveProfile::Override(ProfileOverride {
+        id: id.clone(),
+        model_provider: Some("claude".into()),
+        model_override: Some(ModelSettings {
+            model: Some("selected".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let provider = |name: &str| {
+        SaveProfile::Override(ProfileOverride {
+            id: id.clone(),
+            provider: Some(name.into()),
+            ..Default::default()
+        })
+    };
+    let fork = |mode| SaveProfile::History {
+        id: id.clone(),
+        mode,
+        history: ProfileHistory::Fork,
+    };
     assert!(first.save(change_model.clone()).is_err());
-    first.save(json!({"id":id,"provider":"claude"}))?;
+    first.save(provider("claude"))?;
     first.save(change_model.clone())?;
-    first.save(json!({"id":id,"mode":"global","history":"fork"}))?;
+    first.save(fork(ProfileMode::Global))?;
     let shared = row(&other)?;
-    assert_eq!(shared["model_override"]["model"], "selected");
-    assert_eq!(shared["history"], "fork");
-    first.save(json!({"set_mode":"provider"}))?;
+    assert_eq!(
+        shared
+            .model_override
+            .as_ref()
+            .and_then(|settings| settings.model.as_deref()),
+        Some("selected")
+    );
+    assert_eq!(shared.history, ProfileHistory::Fork);
+    first.save(SaveProfile::Mode {
+        set_mode: ProfileMode::Provider,
+    })?;
     assert!(first.save(change_model.clone()).is_err());
-    assert_eq!(row(&first)?["history"], "fresh");
-    first.save(json!({"id":id,"mode":"provider","history":"fork"}))?;
-    other.save(json!({"id":id,"mode":"provider","enabled":false}))?;
+    assert_eq!(row(&first)?.history, ProfileHistory::Fresh);
+    first.save(fork(ProfileMode::Provider))?;
+    other.save(SaveProfile::Override(ProfileOverride {
+        id: id.clone(),
+        mode: ProfileMode::Provider,
+        enabled: Some(false),
+        ..Default::default()
+    }))?;
     assert!(other.require_enabled("audit").is_err());
     first.require_enabled("audit")?;
-    assert_eq!(row(&other)?["history"], "fresh");
-    assert_eq!(row(&open("copilot")?)?["history"], "fork");
-    first.save(json!({"id":id,"mode":"provider","reset_history":true}))?;
-    assert_eq!(row(&first)?["history"], "fresh");
-
-    other.save(json!({"set_mode":"global"}))?;
+    assert_eq!(row(&other)?.history, ProfileHistory::Fresh);
+    assert_eq!(row(&open("copilot")?)?.history, ProfileHistory::Fork);
+    first.save(SaveProfile::ResetHistory {
+        id: id.clone(),
+        mode: ProfileMode::Provider,
+        reset_history: true,
+    })?;
+    assert_eq!(row(&first)?.history, ProfileHistory::Fresh);
+    other.save(SaveProfile::Mode {
+        set_mode: ProfileMode::Global,
+    })?;
     assert_eq!(row(&first)?, shared);
-    first.save(json!({"id":id,"provider":"inherit"}))?;
+    first.save(provider("inherit"))?;
     assert!(first.save(change_model).is_err());
     let inherited = row(&first)?;
-    assert_eq!(inherited["effective_provider"], "copilot");
-    assert!(inherited["model_override"].is_null());
-    first.save(json!({"id":id,"provider":"default"}))?;
-    assert_eq!(row(&first)?["effective_provider"], "codex");
+    assert_eq!(inherited.effective_provider.as_str(), "copilot");
+    assert!(inherited.model_override.is_none());
+    first.save(provider("default"))?;
+    assert_eq!(row(&first)?.effective_provider.as_str(), "codex");
     assert_eq!(fs::read_to_string(path)?, definition);
     Ok(())
 }
@@ -99,30 +141,34 @@ fn profile_discovery_keeps_sources_independent_and_reserves_builtin_names() -> R
         root.path().into(),
         catalog.select("copilot")?,
     );
-    let initial = serde_json::to_value(profiles.snapshot()?)?;
-    let errors = initial["error"]
-        .as_str()
+    let initial = profiles.snapshot()?;
+    let errors = initial
+        .error
+        .as_deref()
         .context("missing reserved-name errors")?;
+    let disable = |id| {
+        SaveProfile::Override(ProfileOverride {
+            id,
+            enabled: Some(false),
+            ..Default::default()
+        })
+    };
     for name in ["worker", "plan-implementor"] {
         assert!(errors.contains(&format!("reserved for a Forge built-in: {name}")));
-        profiles.save(json!({"id":format!("builtin:{name}"),"enabled":false}))?;
+        profiles.save(disable(format!("builtin:{name}")))?;
         assert!(profiles.require_enabled(name).is_err());
     }
     assert_eq!(
-        initial["document"]["profiles"]["explore"]["description"],
+        initial.document.profiles["explore"].description,
         "workspace"
     );
-    let local = initial["sources"]
-        .as_array()
-        .context("missing profile sources")?
-        .iter()
-        .find(|row| row["scope"] == "workspace" && row["name"] == "explore")
+    let local = initial
+        .sources
+        .into_iter()
+        .find(|row| row.scope == ProfileScope::Workspace && row.name == "explore")
         .context("missing local profile")?;
-    let fallback = serde_json::to_value(profiles.save(json!({"id":local["id"],"enabled":false}))?)?;
-    assert_eq!(
-        fallback["document"]["profiles"]["explore"]["description"],
-        "user"
-    );
+    let fallback = profiles.save(disable(local.id))?;
+    assert_eq!(fallback.document.profiles["explore"].description, "user");
     profiles.require_enabled("explore")?;
     Ok(())
 }

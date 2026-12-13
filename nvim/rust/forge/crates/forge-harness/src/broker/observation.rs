@@ -82,7 +82,7 @@ pub(super) struct OpeningProjection {
     ask_model: crate::settings::AskModel,
     access_preference: Option<crate::session::AccessPolicy>,
     artifacts: Vec<ArtifactSummary>,
-    agent_summary: std::collections::HashMap<String, Value>,
+    agent_summary: std::collections::HashMap<String, AgentSummary>,
 }
 
 enum SnapshotSource<'exchange> {
@@ -328,25 +328,29 @@ impl BrokerObserver {
     }
 
     /// Renames the owning session without waiting for the provider turn.
-    pub(super) fn rename_session(&self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let session_id = required_text(&params, "session_id")?;
+    pub(super) fn rename_session(
+        &self,
+        request: crate::protocol::session::RenameSession,
+    ) -> Result<HarnessSession> {
         anyhow::ensure!(
-            session_id == self.session_id,
+            request.session_id == self.session_id,
             "session rename must target the owning broker"
         );
-        let name = required_text(&params, "name")?.trim().to_owned();
         let session = self.session_metadata.rename(
-            &name,
-            params.get("expected_name").and_then(Value::as_str),
+            request.name.trim(),
+            request.expected_name.as_deref(),
             SystemClock.now_ms(),
         )?;
         self.publish_thread_name(None);
-        Ok((serde_json::to_value(session)?, Vec::new()))
+        Ok(session)
     }
 
     /// Deletes an inactive session while retaining its ownership lock through cleanup.
-    pub(super) fn delete_session(&self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let session_id = required_text(&params, "session_id")?;
+    fn delete_session(
+        &self,
+        request: crate::protocol::session::DeleteSession,
+    ) -> Result<crate::protocol::session::DeletedSession> {
+        let session_id = request.session_id;
         anyhow::ensure!(
             session_id != self.session_id,
             "cannot delete the active session"
@@ -355,10 +359,10 @@ impl BrokerObserver {
         let session =
             super::SessionNotFound::require(store.load_session(&session_id)?, &session_id)?;
         store.delete_session_with(&session_id, || self.plan_file.delete_session(&session.id))?;
-        Ok((
-            json!({ "deleted": session_id, "provider_session_preserved": true }),
-            Vec::new(),
-        ))
+        Ok(crate::protocol::session::DeletedSession {
+            deleted: session_id,
+            provider_session_preserved: true,
+        })
     }
 
     /// Persists conversation-scoped check editing without starting or interrupting a turn.
@@ -379,7 +383,13 @@ impl BrokerObserver {
             },
         )?;
         self.check_editing.store(enabled, Ordering::Release);
-        Ok(json!({"check_editing": enabled}))
+        #[derive(Serialize)]
+        struct CheckEditing {
+            check_editing: bool,
+        }
+        Ok(serde_json::to_value(CheckEditing {
+            check_editing: enabled,
+        })?)
     }
 
     /// Reverse the persisted tui-test setting using the session owner's current selection.
@@ -575,7 +585,7 @@ impl BrokerObserver {
         source_session: &HarnessSession,
         metadata: &ObservationMetadata,
         agent_run_list: Vec<Agent>,
-        resident_agent_summary: Option<std::collections::HashMap<String, Value>>,
+        resident_agent_summary: Option<std::collections::HashMap<String, AgentSummary>>,
         revision: u64,
         source: SnapshotSource<'_>,
     ) -> Result<BrokerSnapshot> {
@@ -884,11 +894,17 @@ impl BrokerObserver {
             .hand_off_phase(task, status)?
             .blocked_by(task)
             .preparing_fork(&source_session.provider_fork_state);
-        self.trace.record(
-            &source_session.id,
-            "status_projected",
-            json!({ "session_id": source_session.id, "status": status }),
-        );
+        self.trace.record(&source_session.id, "status_projected", {
+            #[derive(Serialize)]
+            struct StatusProjection<'a> {
+                session_id: &'a str,
+                status: &'a crate::session::state_machine::SessionPhase,
+            }
+            StatusProjection {
+                session_id: &source_session.id,
+                status: &status,
+            }
+        });
 
         let agent_exchange_list = if resident.is_some() {
             Vec::new()
@@ -1061,7 +1077,10 @@ impl BrokerObserver {
                 &store.objects,
                 &source_session.id,
             )?
-            .map(|progress| json!({"applied":progress.applied,"files":progress.files})),
+            .map(|progress| InterruptedRestore {
+                applied: progress.applied,
+                files: progress.files,
+            }),
             active_plan,
             active_elicitation,
             artifact,
@@ -1137,50 +1156,97 @@ impl BrokerObserver {
                 })?;
                 serde_json::to_value(task)?
             }
-            RuntimeMethod::SessionList => self.list_session(params)?.0,
-            RuntimeMethod::SessionRename => self.rename_session(params)?.0,
-            RuntimeMethod::SessionDelete => self.delete_session(params)?.0,
+            RuntimeMethod::SessionList => serde_json::to_value(
+                self.list_session(
+                    serde_json::from_value::<Option<crate::protocol::session::ListSessions>>(
+                        params,
+                    )?
+                    .unwrap_or_default(),
+                )?,
+            )?,
+            RuntimeMethod::SessionRename => {
+                serde_json::to_value(self.rename_session(serde_json::from_value(params)?)?)?
+            }
+            RuntimeMethod::SessionDelete => serde_json::to_value(self.delete_session(
+                serde_json::from_value(params).context("session_id is required")?,
+            )?)?,
             RuntimeMethod::SessionExchangeRollbackPreview => {
                 let store = crate::storage::HistoryReader::current(&self.data_root)?;
-                let id = required_text(&params, "preview_id")?;
-                crate::checkpoint::RestorePreview::load(&store.objects, &self.session_id, &id)?
-                    .summary(params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize)
+                #[derive(Deserialize)]
+                struct PreviewPage {
+                    preview_id: String,
+                    #[serde(default, deserialize_with = "parameter_hint")]
+                    offset: u64,
+                }
+                let PreviewPage {
+                    preview_id: id,
+                    offset,
+                } = serde_json::from_value(params)?;
+                let preview =
+                    crate::checkpoint::RestorePreview::load(&store.objects, &self.session_id, &id)?;
+                let offset = offset as usize;
+                serde_json::to_value(crate::protocol::rollback::RestorePreview::page(
+                    &preview.id,
+                    preview.path.len(),
+                    &preview.warning,
+                    offset,
+                ))?
             }
             // Only the status read is a query; `continue` and `undo` run as owner commands.
             RuntimeMethod::SessionExchangeRecovery => {
-                match params.get("action").and_then(Value::as_str) {
-                    None | Some("status") => crate::checkpoint::RestoreJournal::status(
-                        &crate::storage::HistoryReader::current(&self.data_root)?.objects,
-                        &self.session_id,
-                    )?,
+                #[derive(Default, Deserialize)]
+                struct Recovery {
+                    action: Option<String>,
+                }
+                match Recovery::deserialize(&params)
+                    .unwrap_or_default()
+                    .action
+                    .as_deref()
+                {
+                    None | Some("status") => {
+                        serde_json::to_value(crate::checkpoint::RestoreJournal::status(
+                            &crate::storage::HistoryReader::current(&self.data_root)?.objects,
+                            &self.session_id,
+                        )?)?
+                    }
                     Some("continue" | "undo") => return Ok(None),
                     Some(_) => anyhow::bail!("unknown restore recovery action"),
                 }
             }
-            RuntimeMethod::SessionPromptHistoryRecord => self.record_prompt_history(params)?.0,
-            RuntimeMethod::PermissionsDocumentOpen => self.open_permission_document()?.0,
-            RuntimeMethod::PermissionsDocumentSave => self.save_permission_document(params)?.0,
+            RuntimeMethod::SessionPromptHistoryRecord => {
+                serde_json::to_value(self.record_prompt_history(serde_json::from_value(params)?)?)?
+            }
+            RuntimeMethod::PermissionsDocumentOpen => {
+                serde_json::to_value(self.open_permission_document()?)?
+            }
+            RuntimeMethod::PermissionsDocumentSave => {
+                #[derive(Deserialize)]
+                struct PermissionSource {
+                    source: String,
+                }
+                let PermissionSource { source } = serde_json::from_value(params)?;
+                serde_json::to_value(self.save_permission_document(&source)?)?
+            }
             _ => return Ok(None),
         };
         Ok(Some(result))
     }
 
-    pub(super) fn list_session(&self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+    fn list_session(
+        &self,
+        params: crate::protocol::session::ListSessions,
+    ) -> Result<Vec<crate::storage::ListedSession>> {
         let store = crate::storage::HistoryReader::current(&self.data_root)?;
         let session = store
             .load_session(&self.session_id)?
             .context("observed session is missing")?;
-        let scope = params
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or("repo");
-        let session = if scope == "all" {
+
+        let session = if params.scope == crate::protocol::session::SessionScope::All {
             store.list_user_session(None)?
         } else {
             let workspace = params
-                .get("workspace")
-                .and_then(Value::as_str)
-                .map(Path::new)
+                .workspace
+                .as_deref()
                 .map(crate::workspace::resolve)
                 .transpose()?
                 .map(|kind| match kind {
@@ -1191,39 +1257,39 @@ impl BrokerObserver {
                 .unwrap_or_else(|| session.workspace.clone());
             store.list_user_session(Some(&workspace))?
         };
-        Ok((serde_json::to_value(session)?, Vec::new()))
+        Ok(session)
     }
 
     /// Retain an authored draft and acknowledge it after the history transaction commits.
-    pub(super) fn record_prompt_history(
+    fn record_prompt_history(
         &self,
-        params: Value,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+        crate::protocol::session::RecordPrompt(draft): crate::protocol::session::RecordPrompt,
+    ) -> Result<crate::protocol::session::RecordedPrompt> {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&self.data_root)?;
-        let draft: crate::attachment::PromptDraft = serde_json::from_value(params)?;
         store.record_prompt_history(&self.session_id, self.input.workspace(), &draft)?;
-        let result = { json!({ "recorded": true }) };
-        Ok((result, Vec::new()))
+        Ok(crate::protocol::session::RecordedPrompt { recorded: true })
     }
 
-    pub(super) fn open_permission_document(&self) -> Result<(Value, Vec<SessionEvent>)> {
+    fn open_permission_document(&self) -> Result<crate::protocol::settings::PermissionDocument> {
         let (path, source) = self
             .permission_store
             .read()
             .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
             .open();
-        Ok((json!({ "path": path, "source": source }), Vec::new()))
+        Ok(crate::protocol::settings::PermissionDocument {
+            path: path.into(),
+            source,
+        })
     }
 
-    pub(super) fn save_permission_document(
+    fn save_permission_document(
         &self,
-        params: Value,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
-        let source = required_text(&params, "source")?;
+        source: &str,
+    ) -> Result<crate::protocol::settings::PermissionDocument> {
         self.permission_store
             .write()
             .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
-            .save(&source)?;
+            .save(source)?;
         self.open_permission_document()
     }
 

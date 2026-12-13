@@ -1,8 +1,5 @@
-use crate::{
-    ControlToolDefinition,
-    schema::{strict_object_input_schema, string_schema},
-};
-use serde_json::json;
+use crate::ControlToolDefinition;
+use crate::schema::{choices, strict_object_input_schema, string_schema};
 pub const NAME: &str = "origin_message";
 pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
     vec![ControlToolDefinition {
@@ -16,10 +13,7 @@ pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
         input_schema: strict_object_input_schema(
             vec![
                 ("message", string_schema()),
-                (
-                    "delivery",
-                    json!({ "type": "string", "enum": ["queue", "steer"] }),
-                ),
+                ("delivery", choices(&["queue", "steer"], None)),
             ],
             &["message"],
         ),

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 mod comment;
@@ -9,7 +10,8 @@ mod reviewer;
 pub(crate) use comment::{CommentRequest, CommentSettlement, PreparedComment};
 pub use comment::{ReviewCommentCommand, ReviewCommentSnapshot};
 pub(crate) use draft::{
-    DraftOwner, DraftWrite, OwnedDraftPatch, draft_revision, stored_submission_operation,
+    DraftFields, DraftOwner, DraftWrite, OwnedDraftPatch, clear_submission_capture, draft_revision,
+    stored_submission_operation,
 };
 pub use draft::{
     ReviewDraftApplyDelivery, ReviewDraftApplyOutcome, ReviewDraftComment, ReviewDraftOperation,
@@ -30,8 +32,6 @@ use crate::comments::CommentStore;
 use forge_buffer::edit::{
     EditBudget, EditLimits, EditStore, RegionEdit, SaveOutcome, SaveSubmission,
 };
-
-const REVIEW_PROGRESS_KEY: &str = "review_progress_v2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,7 +58,7 @@ impl ReviewVerdict {
     }
 }
 
-#[derive(Debug, Serialize, serde::Deserialize)]
+#[derive(Debug, Serialize, serde::Deserialize, Eq, PartialEq)]
 pub struct ReviewField {
     pub region: RegionId,
     pub revision: RegionRevision,
@@ -69,7 +69,7 @@ pub struct ReviewField {
     pub uncertain: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Eq, PartialEq)]
 pub struct ReviewSnapshot {
     pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub document: DocumentId,
@@ -78,6 +78,42 @@ pub struct ReviewSnapshot {
     pub summary: Option<ReviewField>,
     pub saving: bool,
     pub uncertain: bool,
+}
+
+#[derive(Serialize, PartialEq)]
+pub(crate) struct StoredReview<'a> {
+    repo: String,
+    number: u64,
+    pr_fields: ReviewSnapshot,
+    pr_pending: Vec<restore::PendingPrField>,
+    pr_operation: Option<String>,
+    native_comments: Vec<StoredComment>,
+    batched: Option<StoredSummary>,
+    review_progress_v2: Option<StoredProgress<'a>>,
+    batched_operation: Option<String>,
+    batched_capture: Option<Cow<'a, ReviewMutation>>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct StoredProgress<'a> {
+    progress: Cow<'a, forge_diff_view::presentation::file_review::ReviewProgress>,
+    comparison: Option<crate::service::ReviewComparisonIdentity>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct StoredSummary {
+    mode: ReviewMode,
+    summary: ReviewField,
+    viewed_file: [String; 0],
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct StoredComment {
+    identity: crate::comments::CommentId,
+    record: crate::comments::CommentRecord,
+    field: ReviewCommentSnapshot,
+    target: Option<forge_github::comment::CommentTarget>,
 }
 
 /// Owns PR fields, comment bodies, and one submitted mutation independently of physical buffer rows.
@@ -155,26 +191,51 @@ pub enum ReviewSubmissionBlock {
 }
 
 impl ReviewDocument {
-    /// Complete stored draft for presentation consistency checks.
-    /// Writers use `owned_patch` so each owner preserves the others' fields.
-    pub(crate) fn draft_payload(&self) -> Result<serde_json::Value> {
+    /// Capture the draft across asynchronous projection without borrowing the live document.
+    pub(crate) fn capture_draft_state(&self) -> Result<StoredReview<'static>> {
+        let draft = self.stored_review()?;
+        Ok(StoredReview {
+            repo: draft.repo,
+            number: draft.number,
+            pr_fields: draft.pr_fields,
+            pr_pending: draft.pr_pending,
+            pr_operation: draft.pr_operation,
+            native_comments: draft.native_comments,
+            batched: draft.batched,
+            review_progress_v2: draft.review_progress_v2.map(|progress| StoredProgress {
+                progress: Cow::Owned(progress.progress.into_owned()),
+                comparison: progress.comparison,
+            }),
+            batched_operation: draft.batched_operation,
+            batched_capture: draft
+                .batched_capture
+                .map(|capture| Cow::Owned(capture.into_owned())),
+        })
+    }
+
+    /// Capture saved field baselines and pending operations before selecting a draft owner.
+    pub(crate) fn stored_review(&self) -> Result<StoredReview<'_>> {
         let comments = self.stored_comment_entries()?;
-        Ok(
-            serde_json::json!({"repo":self.target.repository.repository_name(), "number":self.target.number,
-                "pr_fields":self.snapshot()?, "pr_pending":self.pending_draft(), "pr_operation":self.pending_operation,
-                "native_comments":comments, "batched": self.batched_draft()?,
-                (REVIEW_PROGRESS_KEY): self.has_batched_draft().then(|| serde_json::json!({
-                    "progress": self.viewed_file,
-                    "comparison": self.viewed_comparison,
-                })),
-                "batched_operation": self.batched_operation,
-                "batched_capture": self.batched_capture}),
-        )
+        Ok(StoredReview {
+            repo: self.target.repository.repository_name(),
+            number: self.target.number,
+            pr_fields: self.snapshot()?,
+            pr_pending: self.pending_draft(),
+            pr_operation: self.pending_operation.clone(),
+            native_comments: comments,
+            batched: self.batched_draft()?,
+            review_progress_v2: self.has_batched_draft().then(|| StoredProgress {
+                progress: Cow::Borrowed(&self.viewed_file),
+                comparison: self.viewed_comparison.clone(),
+            }),
+            batched_operation: self.batched_operation.clone(),
+            batched_capture: self.batched_capture.as_ref().map(Cow::Borrowed),
+        })
     }
 
     /// Stored `native_comments` entries in the existing `{identity, record, field, target}` layout.
     /// Draft comments are stored with their saved text, so unsaved editor text never reaches disk.
-    pub(crate) fn stored_comment_entries(&self) -> Result<Vec<serde_json::Value>> {
+    fn stored_comment_entries(&self) -> Result<Vec<StoredComment>> {
         self.comments
             .records()
             .map(|(identity, record)| {
@@ -183,10 +244,12 @@ impl ReviewDocument {
                     field.text = field.baseline.clone();
                     field.dirty = false;
                 }
-                Ok(
-                    serde_json::json!({"identity":identity, "record":record, "field":field,
-                    "target":self.comment_target.get(&identity)}),
-                )
+                Ok(StoredComment {
+                    identity,
+                    record: record.clone(),
+                    field,
+                    target: self.comment_target.get(&identity).cloned(),
+                })
             })
             .collect()
     }
@@ -435,18 +498,18 @@ impl ReviewDocument {
         })
     }
 
-    fn batched_draft(&self) -> Result<Option<serde_json::Value>> {
+    fn batched_draft(&self) -> Result<Option<StoredSummary>> {
         // The v106 summary reader requires an array here. Hunk progress belongs to its own key.
         self.has_batched_draft()
             .then(|| {
                 let mut summary = self.summary_field()?;
                 summary.text = summary.baseline.clone();
                 summary.dirty = false;
-                Ok(serde_json::json!({
-                    "mode": ReviewMode::Batched,
-                    "summary": summary,
-                    "viewed_file": [],
-                }))
+                Ok(StoredSummary {
+                    mode: ReviewMode::Batched,
+                    summary,
+                    viewed_file: [],
+                })
             })
             .transpose()
     }

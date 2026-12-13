@@ -372,11 +372,20 @@ mod tests {
     /// Preserve disabled Whole-suite choices and reject stale keys without mutating the document.
     #[test]
     fn test_scopes_are_review_owned_and_require_test_adapters() -> Result<()> {
-        let checks = serde_json::json!({
-            "tests": {"enabled":false,"trigger":{},"action":{"category":"test","adapter":{"script":{"command":["unused"]}}}},
-            "custom": {"trigger":{},"action":{"category":"custom","command":["unused"]}}
-        });
-        let config: forge_checks::CheckConfig = serde_json::from_value(checks)?;
+        let mut tests =
+            crate::design::review_check("tests", "tests", forge_checks::CheckCategory::Test);
+        tests.enabled = false;
+        let config = forge_checks::CheckConfig {
+            version: 2,
+            definitions: vec![
+                crate::design::review_check(
+                    "custom",
+                    "custom",
+                    forge_checks::CheckCategory::Custom,
+                ),
+                tests,
+            ],
+        };
         let scopes = BTreeMap::from([("tests".into(), PlanTestScope::WholeSuite)]);
         let mut document = DesignDocument::default();
         document.set_checks(&config, &BTreeMap::new(), &scopes)?;
@@ -408,16 +417,16 @@ mod tests {
         let option = design
             .check_options()?
             .into_iter()
-            .find(|option| option["id"] == "tests")
+            .find(|option| option.id == "tests")
             .unwrap();
-        assert_eq!(option["enabled"], true);
+        assert!(option.enabled);
         design.document.disabled_checks.push("tests".into());
         let option = design
             .check_options()?
             .into_iter()
-            .find(|option| option["id"] == "tests")
+            .find(|option| option.id == "tests")
             .unwrap();
-        assert_eq!(option["enabled"], false);
+        assert!(!option.enabled);
         for id in ["custom", "missing"] {
             assert!(
                 document

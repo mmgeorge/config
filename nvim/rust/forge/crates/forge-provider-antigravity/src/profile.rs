@@ -184,8 +184,15 @@ fn write_agent_definition(profile: &Path, skills: &[SkillDefinition]) -> Result<
         .map(|skill| skill.name.as_str())
         .collect::<std::collections::BTreeSet<_>>();
     if !excluded_skill.is_empty() {
-        let exclusions = serde_json::json!({"exclude": excluded_skill});
-        std::fs::write(config.join("skills.json"), exclusions.to_string())?;
+        #[derive(serde::Serialize)]
+        struct SkillExclusions<'a> {
+            exclude: std::collections::BTreeSet<&'a str>,
+        }
+        let exclusions = serde_json::to_vec(&SkillExclusions {
+            exclude: excluded_skill,
+        })
+        .map_err(std::io::Error::other)?;
+        std::fs::write(config.join("skills.json"), exclusions)?;
     }
     std::fs::write(
         agents.join(format!("{agent_name}.md")),
@@ -349,13 +356,17 @@ mod tests {
         );
         assert!(!staged.join("reference.md").exists());
         assert!(!profile.path().join("skills/disabled-skill").exists());
-        let exclusions: serde_json::Value = serde_json::from_slice(
+        #[derive(serde::Deserialize)]
+        struct Exclusions {
+            exclude: Vec<String>,
+        }
+        let exclusions: Exclusions = serde_json::from_slice(
             &std::fs::read(profile.path().join("config/skills.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            exclusions,
-            serde_json::json!({"exclude": ["disabled-skill", "multi-agent", "selected-skill"]})
+            exclusions.exclude,
+            ["disabled-skill", "multi-agent", "selected-skill"]
         );
         drop(profile);
         assert_eq!(std::fs::read_to_string(selected).unwrap(), "selected skill");
@@ -376,24 +387,52 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let source = home.path().join(NATIVE_SETTINGS_PATH);
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-        let settings = serde_json::json!({
-            "gcp": {
-                "project": "fixture-project",
-                "location": "fixture-region",
-                "credentials": "unrelated fixture secret",
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct UserSettings<'a> {
+            gcp: UserCloud<'a>,
+            permissions: UserPermissions<'a>,
+            model_provider: &'a str,
+            enable_terminal_sandbox: bool,
+            tool_permission: &'a str,
+            api_key: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct UserCloud<'a> {
+            #[serde(flatten)]
+            cloud: &'a CloudSettings,
+            credentials: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct UserPermissions<'a> {
+            #[serde(flatten)]
+            restrictions: &'a RestrictivePermissions,
+            allow: [&'a str; 1],
+        }
+        let cloud = CloudSettings {
+            project: Some("fixture-project".into()),
+            location: Some("fixture-region".into()),
+        };
+        let restrictions = RestrictivePermissions {
+            ask: Some(vec!["read_file(fixture)".into()]),
+            deny: Some(vec!["write_file(fixture)".into()]),
+        };
+        let settings = serde_json::to_string(&UserSettings {
+            gcp: UserCloud {
+                cloud: &cloud,
+                credentials: "unrelated fixture secret",
             },
-            "modelProvider": "gemini",
-            "enableTerminalSandbox": true,
-            "permissions": {
-                "allow": ["command(fixture)"],
-                "ask": ["read_file(fixture)"],
-                "deny": ["write_file(fixture)"],
+            permissions: UserPermissions {
+                restrictions: &restrictions,
+                allow: ["command(fixture)"],
             },
-            "toolPermission": "always-proceed",
-            "agentMode": "accept-edits",
-            "apiKey": "unrelated fixture key",
-        });
-        std::fs::write(&source, settings.to_string()).unwrap();
+            model_provider: "gemini",
+            enable_terminal_sandbox: true,
+            tool_permission: "always-proceed",
+            api_key: "unrelated fixture key",
+        })
+        .unwrap();
+        std::fs::write(&source, &settings).unwrap();
         let durable = SessionHistory::Durable { resume: None };
         let first = antigravity(root.path(), &[], &durable).unwrap();
         let second = antigravity(root.path(), &[], &durable).unwrap();
@@ -402,32 +441,28 @@ mod tests {
 
         let first_path = first.path().join(CLI_DATA_DIRECTORY).join("settings.json");
         let second_path = second.path().join(CLI_DATA_DIRECTORY).join("settings.json");
-        let expected = serde_json::json!({
-            "gcp": {"project": "fixture-project", "location": "fixture-region"},
-            "modelProvider": "gemini",
-            "enableTerminalSandbox": true,
-            "permissions": {
-                "ask": ["read_file(fixture)"],
-                "deny": ["write_file(fixture)"],
-            },
-        });
+        let expected = serde_json::to_value(NativeSettings {
+            gcp: Some(cloud),
+            permissions: Some(restrictions),
+            model_provider: Some("gemini".into()),
+            tool_permission: None,
+            enable_terminal_sandbox: Some(true),
+        })
+        .unwrap();
         assert!(!first.path().join(NATIVE_SETTINGS_PATH).exists());
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&std::fs::read(&first_path).unwrap())
                 .unwrap(),
             expected,
         );
-        std::fs::write(first_path, "{}").unwrap();
+        std::fs::write(first_path, []).unwrap();
         drop(first);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&std::fs::read(second_path).unwrap())
                 .unwrap(),
             expected,
         );
-        assert_eq!(
-            std::fs::read_to_string(source).unwrap(),
-            settings.to_string()
-        );
+        assert_eq!(std::fs::read_to_string(source).unwrap(), settings);
     }
 
     /// Report malformed user settings without including a value that the user entered.
@@ -435,8 +470,15 @@ mod tests {
     fn antigravity_reports_invalid_native_settings_without_echoing_values() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("settings.json");
-        let invalid = r#"{"gcp":{"project":["fixture-secret"]}}"#;
-        std::fs::write(&source, invalid).unwrap();
+        #[derive(serde::Serialize)]
+        struct InvalidSettings {
+            gcp: &'static str,
+        }
+        let invalid = serde_json::to_vec(&InvalidSettings {
+            gcp: "fixture-secret",
+        })
+        .unwrap();
+        std::fs::write(&source, &invalid).unwrap();
         let profile = antigravity(root.path(), &[], &SessionHistory::Temporary).unwrap();
 
         let error =
@@ -450,6 +492,6 @@ mod tests {
         );
         assert!(!error.to_string().contains("fixture-secret"));
         assert!(!profile.path().join(CLI_DATA_DIRECTORY).exists());
-        assert_eq!(std::fs::read_to_string(source).unwrap(), invalid);
+        assert_eq!(std::fs::read(source).unwrap(), invalid);
     }
 }

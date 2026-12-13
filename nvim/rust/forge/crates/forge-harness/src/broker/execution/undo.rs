@@ -87,7 +87,8 @@ impl HarnessBroker {
     /// Validate the selection and capture its native rewind before any history or file change.
     pub(in crate::broker) fn prepare_conversation_rewind(
         &mut self,
-        action: &Value,
+        requested: &str,
+        expected_latest: &str,
         recovering: bool,
     ) -> Result<ConversationRewind> {
         anyhow::ensure!(
@@ -97,16 +98,7 @@ impl HarnessBroker {
         if !recovering {
             self.require_restore_recovered()?;
         }
-        let rollback = action
-            .get("rollback")
-            .context("undo requires rollback selection")?;
-        anyhow::ensure!(
-            rollback["scope"] == "conversation",
-            "undo requires conversation rollback scope"
-        );
-        let requested = required_text(rollback, "exchange_id")?;
-        let target = self.store.checkpoint_owner(&self.session.id, &requested)?;
-        let expected_latest = required_text(rollback, "latest_exchange_id")?;
+        let target = self.store.checkpoint_owner(&self.session.id, requested)?;
         let exchanges = self.store.list_exchange(&self.session.id)?;
         anyhow::ensure!(
             exchanges
@@ -136,7 +128,7 @@ impl HarnessBroker {
         let native = self.native_rewind(&exchanges, position)?;
         Ok(ConversationRewind {
             session_id: self.session.id.clone(),
-            expected_latest,
+            expected_latest: expected_latest.to_owned(),
             exchanges: ids,
             expected_task: self.task_controller.current()?,
             provider: self.provider.clone(),

@@ -6,7 +6,9 @@ use crate::{
     provider::MockProvider,
 };
 use anyhow::{Context, Result};
-use forge_harness::{exchange::Exchange, storage::SqliteStore};
+use forge_harness::{
+    exchange::Exchange, protocol::session::NewSessionRequest, storage::SqliteStore,
+};
 use std::{
     future::{Future, IntoFuture},
     pin::Pin,
@@ -144,7 +146,9 @@ impl Test {
 
     /// Wait for the source owner to leave the foreground after durable settlement.
     pub async fn wait_idle(&mut self) -> Result<()> {
-        while self.client.state(&self.session).await?["status"]["kind"] != "idle" {
+        while self.client.state(&self.session).await?.status
+            != forge_harness::protocol::input::SessionStatus::Idle
+        {
             tokio::task::yield_now().await;
         }
         Ok(())
@@ -152,36 +156,31 @@ impl Test {
 
     /// Fork the source conversation while keeping the test client attached to it.
     pub async fn fork_to(&mut self, provider: &str) -> Result<String> {
-        let reply = self
-            .client
-            .call(
-                Some(&self.session),
-                "session.new",
-                serde_json::json!({
-                    "source_session_id": self.session, "provider": provider,
-                    "fork": true, "wait_for_provider": true
-                }),
-            )
-            .await?;
-        let session = &reply["session"];
+        let request = NewSessionRequest {
+            source_session_id: Some(self.session.clone()),
+            provider: Some(provider.to_owned()),
+            fork: true,
+            wait_for_provider: true,
+            ..NewSessionRequest::default()
+        };
+        let session = self.client.rpc(Some(&self.session), request).await?.session;
         anyhow::ensure!(
-            session["provider"] == provider,
-            "unexpected fork provider: {session}"
+            session.provider == provider,
+            "unexpected fork provider: {}",
+            session.provider
         );
-        Ok(session["id"]
-            .as_str()
-            .context("missing fork ID")?
-            .to_owned())
+        Ok(session.id)
     }
 
     pub async fn queue(&mut self, text: &str) -> Result<QueuedInput> {
         let id = uuid::Uuid::new_v4().to_string();
         let snapshot = self.client.queue(&self.session, &id, text).await?;
-        let revision = snapshot["messages"]
-            .as_array()
-            .and_then(|messages| messages.iter().find(|message| message["id"] == id))
-            .and_then(|message| message["revision"].as_u64())
-            .context("missing queued input revision")?;
+        let revision = snapshot
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .context("missing queued input")?
+            .revision;
         Ok(QueuedInput {
             session: self.session.clone(),
             id,
@@ -195,18 +194,23 @@ impl Test {
             input.session == self.session,
             "queued input belongs to another session"
         );
+        use forge_harness::protocol::input::{ApplyInput, InputAction};
         let result = self
             .client
-            .call(
+            .rpc(
                 Some(&self.session),
-                "session.active.input.apply",
-                serde_json::json!({
-                    "id": uuid::Uuid::new_v4().to_string(),
-                    "action": {"kind": "remove", "id": input.id, "revision": input.revision}
-                }),
+                ApplyInput::new(
+                    uuid::Uuid::new_v4().to_string(),
+                    InputAction::Remove {
+                        id: input.id,
+                        revision: input.revision,
+                    },
+                ),
             )
             .await?;
-        anyhow::ensure!(result["error"].is_null(), "{result}");
+        if let Some(error) = result.error {
+            anyhow::bail!("{error}")
+        }
         Ok(())
     }
 

@@ -23,7 +23,6 @@ use forge_provider_api::{
 };
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use forge_provider_runtime::error::{LockUnpoisoned, failure};
-use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -2226,7 +2225,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
                 let reply = super::operation::wait(super::request::call(
                     &client.inner,
                     "session.usage.getMetrics",
-                    Some(json!({ "sessionId": id })),
+                    Some(super::request::SessionRequest { session_id: id }),
                 ))
                 .await?;
                 let metrics = serde_json::from_value(reply.map_err(|error| {
@@ -2880,13 +2879,7 @@ impl CopilotProvider {
         )?)));
         let worker_profile = profile.clone();
         let skills = request.configuration.resources.skills.clone();
-        let mcp = request
-            .configuration
-            .resources
-            .mcp
-            .iter()
-            .map(mcp_config)
-            .collect::<Vec<_>>();
+        let mcp = request.configuration.resources.mcp.clone();
         let profile_path = profile
             .lock()
             .await
@@ -3289,13 +3282,7 @@ impl CopilotProvider {
             Ok((client, reasoning))
         };
         let skills = next_request.configuration.resources.skills.clone();
-        let mcp = next_request
-            .configuration
-            .resources
-            .mcp
-            .iter()
-            .map(mcp_config)
-            .collect::<Vec<_>>();
+        let mcp = next_request.configuration.resources.mcp.clone();
         let selected_mcp = next_request
             .configuration
             .resources
@@ -5080,46 +5067,6 @@ fn resolve_model_selection(
     Ok((selection.model.clone(), reasoning))
 }
 
-fn mcp_config(launch: &forge_provider_api::session::McpLaunch) -> (String, Map<String, Value>) {
-    let mut payload = match &launch.transport {
-        forge_provider_api::session::McpTransport::Stdio {
-            command,
-            arguments,
-            environment,
-        } => json!({
-            "type":"stdio", "command":command, "args":arguments, "env":environment,
-        }),
-        forge_provider_api::session::McpTransport::Http { url, headers } => {
-            json!({"type":"http","url":url,"headers":headers})
-        }
-        forge_provider_api::session::McpTransport::Sse { url, headers } => {
-            json!({"type":"sse","url":url,"headers":headers})
-        }
-    };
-    let object = payload
-        .as_object_mut()
-        .expect("MCP transport encodes as an object");
-    if let Some(timeout) = launch.timeout {
-        object.insert("timeout".into(), json!(timeout.as_millis()));
-    }
-    if let Some(directory) = &launch.working_directory {
-        object.insert("cwd".into(), json!(directory));
-    }
-    if let Some(tools) = &launch.tools {
-        let tools = match tools {
-            forge_provider_api::session::McpToolSelection::All => vec!["*"],
-            forge_provider_api::session::McpToolSelection::Only(names) => {
-                names.iter().map(|name| name.as_str()).collect()
-            }
-        };
-        object.insert("tools".into(), json!(tools));
-    }
-    (
-        launch.name.clone(),
-        payload.as_object().cloned().unwrap_or_default(),
-    )
-}
-
 #[cfg(test)]
 mod callback_tests {
     use super::*;
@@ -5157,14 +5104,26 @@ mod callback_tests {
         github_copilot_sdk::hooks::HookActor,
     ) {
         let session = actor.unwrap_or("root-session");
-        let input = serde_json::from_value(json!({
-            "sessionId": session, "timestamp": 0.0, "cwd": ".",
-            "toolName": "grep_search", "toolArgs": {"query": "InvoiceError"},
-        }))
+        let input = serde_json::from_value(crate::fixture::hook(
+            session,
+            "grep_search",
+            crate::fixture::query("InvoiceError"),
+        ))
         .unwrap();
         let actor = serde_json::from_value(match actor {
-            Some(agent) => json!({"agentId": agent, "agentType": "search-subagent"}),
-            None => json!({}),
+            Some(agent) => {
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Actor<'a> {
+                    agent_id: &'a str,
+                    agent_type: &'a str,
+                }
+                crate::test_peer::encode(Actor {
+                    agent_id: agent,
+                    agent_type: "search-subagent",
+                })
+            }
+            None => serde_json::Value::Object(Default::default()),
         })
         .unwrap();
         (
@@ -5281,9 +5240,20 @@ mod callback_tests {
                 .handle(
                     github_copilot_sdk::SessionId::new("native"),
                     github_copilot_sdk::RequestId::new("permission"),
-                    serde_json::from_value(
-                        json!({"kind": kind, "toolName": name, "toolCallId": "call"}),
-                    )
+                    serde_json::from_value({
+                        #[derive(serde::Serialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct Permission<'a> {
+                            kind: &'a str,
+                            tool_name: &'a str,
+                            tool_call_id: &'a str,
+                        }
+                        crate::test_peer::encode(Permission {
+                            kind,
+                            tool_name: name,
+                            tool_call_id: "call",
+                        })
+                    })
                     .unwrap(),
                 )
                 .await;
@@ -5293,9 +5263,7 @@ mod callback_tests {
             };
             assert_eq!(
                 serde_json::to_value(decision).unwrap(),
-                json!({
-                    "kind": "reject", "feedback": expected,
-                })
+                crate::fixture::decision("reject", Some(expected))
             );
         }
     }
@@ -5417,7 +5385,7 @@ mod retained_recovery_tests {
                     .collected()
                     .await
                     .iter()
-                    .any(|request| request["method"] == "session.abort")
+                    .any(|request| request.method == "session.abort")
             );
         }
         .await;

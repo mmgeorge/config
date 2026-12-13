@@ -7,42 +7,54 @@ async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result
     crate::checks::configure_fixture(root.path());
     let broker = HarnessBroker::initialize(
         forge_test::provider::catalog(),
-        serde_json::from_value(json!({
-            "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"check-results",
-            "provider":{"kind":"mock","command":[]},
-        }))?,
+        mock_session(root.path(), "check-results"),
     )?;
     let session_record = broker.snapshot()?.session;
     let session = session_record.id.clone();
     let mut exchange = crate::storage::test::running_exchange("check-owner");
     exchange.session_id = session.clone();
     exchange.agent_id = session_record.primary_agent_id;
-    let run: crate::checks::CheckRun = serde_json::from_value(json!({
-        "id":"completed-check","owner":{"kind":"session","session_id":session},"revision":0,
-        "shell":"system","executable":null,"workspace":root.path(),"environment_digest":"fixture",
-        "started_at_ms":1,"completed_at_ms":2,"state":"failed",
-        "progress":crate::plan::execution::SemanticProgress::default(),"workspace_identity":null,"workspace_digest":{},
-        "commands":[{"id":"command","command":"fixture","state":"failed","selected":true,
-            "started_at_ms":1,"completed_at_ms":2,"exit_code":1,"error":"fixture failure",
-            "stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,"preview":""}]
-    }))?;
+    let mut run = completed_check_fixture(&session, "completed-check");
+    run.workspace = root.path().display().to_string();
+    run.state = crate::checks::CheckState::Failed;
+    run.commands.push(crate::checks::CommandCheck {
+        id: "command".into(),
+        command: "fixture".into(),
+        selected: true,
+        state: crate::checks::CheckState::Failed,
+        started_at_ms: Some(1),
+        completed_at_ms: Some(2),
+        exit_code: Some(1),
+        error: Some("fixture failure".into()),
+        evidence: None,
+        reused_from: None,
+        context: None,
+        output_bytes: 0,
+        live_output: Default::default(),
+        preview: String::new(),
+        result: None,
+        adapter_progress: None,
+    });
     let mut store = SqliteStore::open(&broker.data_root)?;
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let scope = admit_fixture_turn(&mut store, &broker, &exchange, 1)?;
     retain_completed_check_fixture(&mut store, &broker.data_root, &exchange, &scope, run)?;
     for id in ["second", "third"] {
-        let run = completed_check_fixture(&session, id)?;
+        let run = completed_check_fixture(&session, id);
         retain_completed_check_fixture(&mut store, &broker.data_root, &exchange, &scope, run)?;
     }
     exchange.pause(100);
     drop(store);
     let user_input = &broker.observer().input;
     {
-        let update = user_input.apply(serde_json::from_value(json!({
-            "id":"queued-draft","action":{"kind":"submit","message":{
-                "id":"draft","text":"Keep this unrelated draft paused","intent":"queue"
-            }}
-        }))?)?;
+        let mut draft = crate::protocol::input::ApplyInput::submit(
+            "draft",
+            "Keep this unrelated draft paused",
+            crate::input::InputIntent::Queue,
+        )
+        .operation;
+        draft.id = "queued-draft".into();
+        let update = user_input.apply(draft)?;
         assert!(update.error.is_none());
     }
     user_input.suspend(true, None)?;
@@ -101,7 +113,7 @@ async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result
         Ok::<(), anyhow::Error>(())
     });
     controller.attach_input(&sink).await?;
-    queued_offer_input(&controller, "fresh", "A new request", None)?;
+    queued_offer_input(&controller, "fresh", "A new request")?;
     let hold = held["id"].as_str().context("mock hold identity")?;
     let delivered = mock
         .dispatch(&session, MockResponseCommand::Wait { id: hold.into() })
@@ -147,10 +159,22 @@ fn retain_completed_check_fixture(
     scope: &crate::provider::InvocationScope,
     mut run: crate::checks::CheckRun,
 ) -> Result<()> {
-    let receipt = json!({
-        "scope":scope,"call_id":run.id,"request":crate::checks::RunRequest::default(),
-        "run_id":run.id,"state":"admitted"
-    });
+    #[derive(serde::Serialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    enum Receipt<'a> {
+        Admitted {
+            scope: &'a crate::provider::InvocationScope,
+            call_id: &'a str,
+            request: crate::checks::RunRequest,
+            run_id: &'a str,
+        },
+    }
+    let receipt = Receipt::Admitted {
+        scope,
+        call_id: &run.id,
+        request: Default::default(),
+        run_id: &run.id,
+    };
     *run.owner = crate::timeline::TimelineOwner::exchange(exchange);
     let pending = store
         .event_check_write(&run, Some(&crate::codec::to_vec(&receipt)?))?
@@ -163,14 +187,28 @@ fn retain_completed_check_fixture(
 }
 
 /// Create deterministic successful check evidence without executing a command.
-fn completed_check_fixture(session: &str, id: &str) -> Result<crate::checks::CheckRun> {
-    Ok(serde_json::from_value(json!({
-        "id":id,"owner":{"kind":"session","session_id":session},"revision":0,
-        "shell":"system","executable":null,"workspace":".","environment_digest":"fixture",
-        "started_at_ms":1,"completed_at_ms":2,"state":"passed",
-        "progress":crate::plan::execution::SemanticProgress::default(),
-        "workspace_identity":null,"workspace_digest":{},"commands":[]
-    }))?)
+fn completed_check_fixture(session: &str, id: &str) -> crate::checks::CheckRun {
+    crate::checks::CheckRun {
+        id: id.into(),
+        owner: Box::new(crate::timeline::TimelineOwner::session(session)),
+        revision: 0,
+        context: None,
+        lifecycle: Vec::new(),
+        shell: forge_checks::CheckShell::System,
+        executable: None,
+        workspace: ".".into(),
+        environment_digest: "fixture".into(),
+        started_at_ms: 1,
+        completed_at_ms: Some(2),
+        cancelled_inputs: None,
+        cancelled_run_id: None,
+        state: crate::checks::CheckState::Passed,
+        progress: Default::default(),
+        planned_tests: None,
+        workspace_identity: None,
+        workspace_digest: Default::default(),
+        commands: Vec::new(),
+    }
 }
 
 /// Reopen the same mock session so the real owner recovers its persisted check result.
@@ -178,10 +216,14 @@ async fn receipt_test_controller_with_session(
     root: &std::path::Path,
     session: &str,
 ) -> Result<Arc<SessionController>> {
-    SessionController::new(HarnessBroker::initialize(forge_test::provider::catalog(), serde_json::from_value(json!({
-        "workspace":root,"data_root":root.join("data"),"client_id":"check-results","session_id":session,
-        "provider":{"kind":"mock","command":[]},
-    }))?)?).await
+    SessionController::new(HarnessBroker::initialize(
+        forge_test::provider::catalog(),
+        InitializeRequest {
+            session_id: Some(session.into()),
+            ..mock_session(root, "check-results")
+        },
+    )?)
+    .await
 }
 
 /// Steering remains owner-controlled after its offer waiter drops, and handoff precedes acknowledgment.
@@ -196,7 +238,7 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
         let root = tempfile::tempdir()?;
         let controller = receipt_test_controller(root.path()).await?;
         let input_id = "owned-steering";
-        let input = queued_offer_input(&controller, input_id, "Keep the captured target", None)?;
+        let input = queued_offer_input(&controller, input_id, "Keep the captured target")?;
         let execution = controller.coordinator.execution.acquire().await?;
         let mut steering = SteeringReceiptFixture::start(&controller).await?;
         let ordering = Arc::new(tokio::sync::Semaphore::new(1));
@@ -286,12 +328,7 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
         controller.cancellation.arm();
 
         // Reuse the same captured lane after receipt settlement, rather than recovering a fenced owner.
-        let input = queued_offer_input(
-            &controller,
-            "reused-steering",
-            "Use the same owner again",
-            None,
-        )?;
+        let input = queued_offer_input(&controller, "reused-steering", "Use the same owner again")?;
         assert!(
             controller
                 .exchange_owner
@@ -559,7 +596,7 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
         Ok::<(), anyhow::Error>(())
     });
     controller.attach_input(&sink).await?;
-    queued_offer_input(&controller, "recover", "Owned receipt", None)?;
+    queued_offer_input(&controller, "recover", "Owned receipt")?;
     mock.dispatch(
         &session,
         MockResponseCommand::Wait {
@@ -757,7 +794,7 @@ async fn prepare_indexed_accepted_steer(
     use crate::input::{InputDelivery, InputRoute};
     use crate::provider::submission::SubmissionPolicy;
     let scope = seed_indexed_steering_turn(controller, store, exchange).await?;
-    let input = queued_offer_input(controller, "accepted-steer", "Owned receipt", None)?;
+    let input = queued_offer_input(controller, "accepted-steer", "Owned receipt")?;
     let queue = &controller.coordinator.submissions;
     let message = queue
         .claim(input.id.as_str(), input.revision, InputRoute::Steering)?
@@ -854,11 +891,12 @@ fn queued_offer_input(
     controller: &SessionController,
     id: &str,
     text: &str,
-    config: Option<Value>,
 ) -> Result<crate::exchange::command::InputRevision> {
-    controller.coordinator.submissions.apply(serde_json::from_value(json!({
-        "id":format!("submit-{id}"),"action":{"kind":"submit","message":{"id":id,"text":text,"intent":"auto","config":config}},
-    }))?)?;
+    let mut operation =
+        crate::protocol::input::ApplyInput::submit(id, text, crate::input::InputIntent::Auto)
+            .operation;
+    operation.id = format!("submit-{id}");
+    controller.coordinator.submissions.apply(operation)?;
     let message = controller
         .coordinator
         .submissions
@@ -877,10 +915,7 @@ fn queued_offer_input(
 async fn receipt_test_controller(root: &std::path::Path) -> Result<Arc<SessionController>> {
     SessionController::new(HarnessBroker::initialize(
         forge_test::provider::catalog(),
-        serde_json::from_value(json!({
-            "workspace":root,"data_root":root.join("data"),"client_id":"owner-receipts",
-            "provider":{"kind":"mock","command":[]},
-        }))?,
+        mock_session(root, "owner-receipts"),
     )?)
     .await
 }
@@ -902,10 +937,7 @@ impl DelegatingSession {
         crate::checks::configure_fixture(root.path());
         let controller = SessionController::new(HarnessBroker::initialize(
             forge_test::provider::catalog(),
-            serde_json::from_value(json!({
-                "workspace":root.path(),"data_root":root.path().join("data"),"client_id":client_id,
-                "provider":{"kind":"mock","command":[]},
-            }))?,
+            mock_session(root.path(), client_id),
         )?)
         .await?;
         let session = controller.observer.session_id().to_owned();
@@ -1071,9 +1103,13 @@ impl DelegatingSession {
 
 /// Commit a completed run at the same inbox boundary used by check collection.
 fn submit_check_result(controller: &SessionController, owner: &str, run: &str) -> Result<()> {
-    let result = serde_json::from_value(json!({
-        "run_id":run,"exchange_id":owner,"state":"failed","complete":true,"checks":[]
-    }))?;
+    let result = forge_provider_api::forge::CheckResult {
+        run_id: run.into(),
+        exchange_id: owner.into(),
+        state: forge_provider_api::forge::CheckResultState::Failed,
+        complete: true,
+        checks: Vec::new(),
+    };
     enqueue_check_result(controller, result)
 }
 
@@ -1128,7 +1164,7 @@ async fn failed_stop_keeps_the_parked_exchange_check_delivery() -> Result<()> {
     retain_admitted_fixture_native_turn_start(&mut store, &mut exchange, &address, 1)?;
     let run = "collected-before-stop";
     let checks_root = controller.data_root.clone();
-    let collected = completed_check_fixture(&exchange.session_id, run)?;
+    let collected = completed_check_fixture(&exchange.session_id, run);
     retain_completed_check_fixture(
         &mut store,
         &checks_root,
@@ -1226,7 +1262,10 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     let request = forge_protocol::message::Request {
         id: 2,
         method: "session.active.goal.set".into(),
-        params: json!({"operation_id":"goal-budget","objective":"Review the check result"}),
+        params: serde_json::to_value(GoalFixture {
+            operation_id: "goal-budget",
+            objective: "Review the check result",
+        })?,
     };
     assert!(super::task_state::apply(controller, session, &request, 30, &fixture.sink).await?);
     fixture.wait(&initial).await?;

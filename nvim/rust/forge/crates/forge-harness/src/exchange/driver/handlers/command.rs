@@ -164,10 +164,15 @@ impl ExchangeDriver {
                             ),
                         ) if crate::storage::database::storage_busy(&error) => {
                             // Contention rolled the settings write back, so nothing is unknown.
-                            trace.record(session_id, "exchange.configuration.commit_failed", serde_json::json!({
-                                    "command_id":queued.record.request.id.as_str(),"update_step":step,
-                                    "storage_cause":crate::storage::database::storage_cause(&error),
-                                }));
+                            trace.record(
+                                session_id,
+                                "exchange.configuration.commit_failed",
+                                ExchangeTrace::StorageFailure {
+                                    command_id: queued.record.request.id.as_str(),
+                                    update_step: step,
+                                    storage_cause: crate::storage::database::storage_cause(&error),
+                                },
+                            );
                             self.commands.finish(
                                 queued,
                                 Err(CommandFailure::StorageBusy),
@@ -177,9 +182,15 @@ impl ExchangeDriver {
                             );
                         }
                         Err(error) => {
-                            trace.record(session_id, "exchange.configuration.commit_failed", serde_json::json!({
-                                    "command_id":queued.record.request.id.as_str(),"update_step":step,"reason":error.to_string(),
-                                }));
+                            trace.record(
+                                session_id,
+                                "exchange.configuration.commit_failed",
+                                ExchangeTrace::CommandFailure {
+                                    command_id: queued.record.request.id.as_str(),
+                                    update_step: step,
+                                    reason: error.to_string(),
+                                },
+                            );
                             self.commands.uncommitted(
                                 queued,
                                 CommandJournalError::DomainCommit,
@@ -210,10 +221,12 @@ impl ExchangeDriver {
                         trace.record(
                             session_id,
                             "exchange.command.observation_deadline",
-                            serde_json::json!({
-                                "command_id":id.as_str(),"sequence":run.command.record.sequence,
-                                "source":"agent","update_step":step,
-                            }),
+                            ExchangeTrace::AgentCommand {
+                                command_id: id.as_str(),
+                                sequence: run.command.record.sequence,
+                                source: "agent",
+                                update_step: step,
+                            },
                         );
                         *command = Some(ActiveCommand::Agent(run));
                     }
@@ -227,10 +240,13 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.command.event",
-                    serde_json::json!({
-                        "command_id":id.as_str(),"sequence":run.command.record.sequence,
-                        "source":"rollback","event":event.name(),"update_step":step,
-                    }),
+                    ExchangeTrace::Rollback {
+                        command_id: id.as_str(),
+                        sequence: run.command.record.sequence,
+                        source: "rollback",
+                        event: event.name(),
+                        update_step: step,
+                    },
                 );
                 let (progress, catalog) = {
                     let mut broker = broker.lock().await;
@@ -264,9 +280,15 @@ impl ExchangeDriver {
                         }
                         Err(error) => {
                             self.execution_fail(services);
-                            trace.record(session_id, "exchange.rollback.catalog_failed", serde_json::json!({
-                                    "command_id":id.as_str(),"reason":error.to_string(),"update_step":step,
-                                }));
+                            trace.record(
+                                session_id,
+                                "exchange.rollback.catalog_failed",
+                                ExchangeTrace::CommandFailure {
+                                    command_id: id.as_str(),
+                                    reason: error.to_string(),
+                                    update_step: step,
+                                },
+                            );
                         }
                     }
                 }
@@ -313,9 +335,17 @@ impl ExchangeDriver {
                         );
                     }
                     Err(error) => {
-                        trace.record(session_id, "exchange.command.effect_failed", serde_json::json!({
-                                "command_id":id.as_str(),"code":error.code(),"storage_cause":error.storage_cause(),"reason":error.diagnostic(),"update_step":step,
-                            }));
+                        trace.record(
+                            session_id,
+                            "exchange.command.effect_failed",
+                            ExchangeTrace::EffectFailure {
+                                command_id: id.as_str(),
+                                code: error.code(),
+                                storage_cause: error.storage_cause(),
+                                reason: error.diagnostic(),
+                                update_step: step,
+                            },
+                        );
                         let (queued, recovery) = run.into_recovery();
                         self.execution_stop_begin(services);
                         self.stopped_command_finish(env, step, queued, error);
@@ -330,17 +360,30 @@ impl ExchangeDriver {
                 let id = run.command.record.request.id.clone();
                 let source_plan = run.captured_plan();
                 let task = run.captured_task();
-                trace.record(session_id, "exchange.event.read", serde_json::json!({
-                        "source":"task_command","command_id":id.as_str(),"sequence":run.command.record.sequence,
-                        "task_id":task.map(|task| task.id().as_str()),"task_revision":task.map(|task| task.revision().as_str()),
-                        "source_plan_id":source_plan.as_ref().map(|source| source.id().as_str()),
-                        "prepared_task_id":event.prepared_task().map(|task| task.id.as_str()),
-                        "prepared_plan_id":event.prepared_task().and_then(|task| match &task.workflow {
-                            crate::task::WorkflowSnapshot::Plan { plan } => Some(plan.artifact.id.as_str()),
-                            crate::task::WorkflowSnapshot::Goal { .. } | crate::task::WorkflowSnapshot::Implement { .. } => None,
+                trace.record(
+                    session_id,
+                    "exchange.event.read",
+                    ExchangeTrace::TaskCommand {
+                        source: "task_command",
+                        command_id: id.as_str(),
+                        sequence: run.command.record.sequence,
+                        task_id: task.map(|task| task.id().as_str()),
+                        task_revision: task.map(|task| task.revision().as_str()),
+                        source_plan_id: source_plan.as_ref().map(|source| source.id().as_str()),
+                        prepared_task_id: event.prepared_task().map(|task| task.id.as_str()),
+                        prepared_plan_id: event.prepared_task().and_then(|task| {
+                            match &task.workflow {
+                                crate::task::WorkflowSnapshot::Plan { plan } => {
+                                    Some(plan.artifact.id.as_str())
+                                }
+                                crate::task::WorkflowSnapshot::Goal { .. }
+                                | crate::task::WorkflowSnapshot::Implement { .. } => None,
+                            }
                         }),
-                        "event":event.name(),"update_step":step,
-                    }));
+                        event: event.name(),
+                        update_step: step,
+                    },
+                );
                 let was_preparing = run.preparing();
                 let progress = match self.input_receipts.observe_acceptance(services) {
                     Ok(()) => run.update(
@@ -375,14 +418,22 @@ impl ExchangeDriver {
                     trace.record(
                         session_id,
                         "plan.acceptance_rejection_uncommitted",
-                        serde_json::json!({"reason":error.to_string()}),
+                        ExchangeTrace::Failure {
+                            reason: error.to_string(),
+                        },
                     );
                     self.commands.retention_failed(trace, session_id, step);
                 }
                 if !was_preparing && run.preparing() {
-                    trace.record(session_id, "exchange.command.effect_requested", serde_json::json!({
-                            "command_id":id.as_str(),"effect":"task_creation_preparation","update_step":step,
-                        }));
+                    trace.record(
+                        session_id,
+                        "exchange.command.effect_requested",
+                        ExchangeTrace::Preparation {
+                            command_id: id.as_str(),
+                            effect: "task_creation_preparation",
+                            update_step: step,
+                        },
+                    );
                 }
                 collection_signals_move(foreground.as_mut(), || run.take_collection_signal());
                 match progress {
@@ -428,10 +479,17 @@ impl ExchangeDriver {
                                 step,
                             );
                         }
-                        trace.record(session_id, "exchange.command.effect_requested", serde_json::json!({
-                                "command_id":id.as_str(),"effect":"task_input_delivery","input_id":input.id.as_str(),
-                                "input_revision":input.revision,"update_step":step,
-                            }));
+                        trace.record(
+                            session_id,
+                            "exchange.command.effect_requested",
+                            ExchangeTrace::TaskDelivery {
+                                command_id: id.as_str(),
+                                effect: "task_input_delivery",
+                                input_id: input.id.as_str(),
+                                input_revision: input.revision,
+                                update_step: step,
+                            },
+                        );
                         *command = Some(ActiveCommand::Task(run));
                     }
                     Ok(TaskCommandProgress::SteerInput(start)) => {
@@ -439,10 +497,17 @@ impl ExchangeDriver {
                         let steered = self
                             .steer_task_notice(env, *start, command_messages.clone())
                             .await;
-                        trace.record(session_id, "exchange.command.effect_requested", serde_json::json!({
-                                "command_id":id.as_str(),"effect":"task_change_steer","input_id":input,
-                                "succeeded":steered,"update_step":step,
-                            }));
+                        trace.record(
+                            session_id,
+                            "exchange.command.effect_requested",
+                            ExchangeTrace::Steering {
+                                command_id: id.as_str(),
+                                effect: "task_change_steer",
+                                input_id: &input,
+                                succeeded: steered,
+                                update_step: step,
+                            },
+                        );
                         publish_task_state(env, &id, step).await;
                         *command = Some(ActiveCommand::Task(run));
                     }
@@ -500,13 +565,9 @@ impl ExchangeDriver {
                             })
                         ) {
                             match run.pause_undispatched_task(services) {
-                                Ok(paused) => trace.record(session_id, "exchange.command.task_activation_undone", serde_json::json!({
-                                        "command_id":id.as_str(),"paused":paused,"update_step":step,
-                                    })),
+                                Ok(paused) => trace.record(session_id, "exchange.command.task_activation_undone", ExchangeTrace::ActivationUndone { command_id: id.as_str(), paused, update_step: step }),
                                 Err(error) => {
-                                    trace.record(session_id, "exchange.command.task_activation_undo_failed", serde_json::json!({
-                                            "command_id":id.as_str(),"reason":error.to_string(),"update_step":step,
-                                        }));
+                                    trace.record(session_id, "exchange.command.task_activation_undo_failed", ExchangeTrace::CommandFailure { command_id: id.as_str(), reason: error.to_string(), update_step: step });
                                     self.commands.uncommitted(
                                         run.command,
                                         CommandJournalError::DomainCommit,
@@ -549,7 +610,17 @@ impl ExchangeDriver {
                     }
                     Err(error) => {
                         self.failed_parking_command = Some(id.clone());
-                        trace.record(session_id, "exchange.command.effect_failed", serde_json::json!({"command_id":id.as_str(),"code":error.code(),"storage_cause":error.storage_cause(),"reason":error.diagnostic(),"update_step":step}));
+                        trace.record(
+                            session_id,
+                            "exchange.command.effect_failed",
+                            ExchangeTrace::EffectFailure {
+                                command_id: id.as_str(),
+                                code: error.code(),
+                                storage_cause: error.storage_cause(),
+                                reason: error.diagnostic(),
+                                update_step: step,
+                            },
+                        );
                         let checkpoint = run.checkpoint().cloned();
                         let preparation_overdue =
                             run.preparing() && matches!(&error, OperationFailure::JobDeadline);
@@ -572,9 +643,11 @@ impl ExchangeDriver {
                                 Ok(paused) => trace.record(
                                     session_id,
                                     "exchange.command.task_activation_undone",
-                                    serde_json::json!({
-                                        "command_id":id.as_str(),"paused":paused,"update_step":step,
-                                    }),
+                                    ExchangeTrace::ActivationUndone {
+                                        command_id: id.as_str(),
+                                        paused,
+                                        update_step: step,
+                                    },
                                 ),
                                 Err(error) => {
                                     tracing::error!(session_id, %error, "could not pause a task whose dispatch was lost")
@@ -666,9 +739,17 @@ impl ExchangeDriver {
                 } else {
                     event.name()
                 };
-                trace.record(session_id, "exchange.command.event", serde_json::json!({
-                        "command_id":id.as_str(),"sequence":run.command.record.sequence,"event":event.name(),"update_step":step,"compaction_id":run.compaction_id().map(|id| id.as_str()),
-                    }));
+                trace.record(
+                    session_id,
+                    "exchange.command.event",
+                    ExchangeTrace::CommandEvent {
+                        command_id: id.as_str(),
+                        sequence: run.command.record.sequence,
+                        event: event.name(),
+                        update_step: step,
+                        compaction_id: run.compaction_id().map(|id| id.as_str()),
+                    },
+                );
                 let mut progress = match self.input_receipts.observe_acceptance(services) {
                     Ok(()) => {
                         let mut broker = broker.lock().await;
@@ -771,9 +852,16 @@ impl ExchangeDriver {
                     }
                     Ok(NativeCommandProgress::CompactionUnsuccessful(unsuccessful)) => {
                         // The stopped turn has already been handed back, so execution stays open.
-                        trace.record(session_id, "exchange.compaction.failed", serde_json::json!({
-                                "command_id":id.as_str(),"update_step":step,"code":unsuccessful.failure.code(),"reason":unsuccessful.cause.to_string(),
-                            }));
+                        trace.record(
+                            session_id,
+                            "exchange.compaction.failed",
+                            ExchangeTrace::CommandRejected {
+                                command_id: id.as_str(),
+                                update_step: step,
+                                code: unsuccessful.failure.code(),
+                                reason: unsuccessful.cause.to_string(),
+                            },
+                        );
                         let run = *run;
                         self.commands.finish(
                             run.command,
@@ -785,9 +873,18 @@ impl ExchangeDriver {
                     }
                     Err(error) => {
                         let steering_unsent = matches!(&error, OperationFailure::SteeringUnsent(_));
-                        trace.record(session_id, "exchange.configuration.effect_failed", serde_json::json!({
-                                "command_id":id.as_str(),"stage":stage,"code":error.code(),"storage_cause":error.storage_cause(),"error":format!("{error:#}"),"update_step":step,
-                            }));
+                        trace.record(
+                            session_id,
+                            "exchange.configuration.effect_failed",
+                            ExchangeTrace::CommitError {
+                                command_id: id.as_str(),
+                                stage,
+                                code: error.code(),
+                                storage_cause: error.storage_cause(),
+                                error: format!("{error:#}"),
+                                update_step: step,
+                            },
+                        );
                         if let OperationFailure::Validation(error) = error {
                             if error
                                 .downcast_ref::<crate::provider::ProviderError>()
@@ -820,9 +917,15 @@ impl ExchangeDriver {
                                     )
                                 })
                                 .unwrap_or(ConfigurationRejection::Unavailable);
-                            trace.record(session_id, "exchange.configuration.rejected", serde_json::json!({
-                                "command_id":id.as_str(),"update_step":step,"reason":reason.code(),
-                            }));
+                            trace.record(
+                                session_id,
+                                "exchange.configuration.rejected",
+                                ExchangeTrace::CommandFailure {
+                                    command_id: id.as_str(),
+                                    update_step: step,
+                                    reason: reason.code().to_owned(),
+                                },
+                            );
                             self.commands.finish(
                                 run.command,
                                 Err(CommandFailure::ConfigurationRejected(reason)),
@@ -845,9 +948,16 @@ impl ExchangeDriver {
                             let command_id = queued.record.request.id.clone();
                             match error {
                                 OperationFailure::Compaction { failure, cause } => {
-                                    trace.record(session_id, "exchange.compaction.failed", serde_json::json!({
-                                            "command_id":command_id.as_str(),"update_step":step,"code":failure.code(),"reason":cause.to_string(),
-                                        }));
+                                    trace.record(
+                                        session_id,
+                                        "exchange.compaction.failed",
+                                        ExchangeTrace::CommandRejected {
+                                            command_id: command_id.as_str(),
+                                            update_step: step,
+                                            code: failure.code(),
+                                            reason: cause.to_string(),
+                                        },
+                                    );
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::Compaction(failure)),
@@ -861,9 +971,15 @@ impl ExchangeDriver {
                                         forge_provider_api::ProviderOperation::ThreadConfigure,
                                         &error,
                                     );
-                                    trace.record(session_id, "exchange.configuration.reconciliation_failed", serde_json::json!({
-                                            "command_id":command_id.as_str(),"update_step":step,"kind":diagnostic.kind(),
-                                        }));
+                                    trace.record(
+                                        session_id,
+                                        "exchange.configuration.reconciliation_failed",
+                                        ExchangeTrace::ReconciliationFailure {
+                                            command_id: command_id.as_str(),
+                                            update_step: step,
+                                            kind: diagnostic.kind(),
+                                        },
+                                    );
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::ConfigurationReconcileFailed {
@@ -876,7 +992,15 @@ impl ExchangeDriver {
                                     );
                                 }
                                 OperationFailure::InputObservation(error) => {
-                                    trace.record(session_id, "exchange.input.reconciliation_failed", serde_json::json!({"command_id":command_id.as_str(),"update_step":step,"reason":error.to_string()}));
+                                    trace.record(
+                                        session_id,
+                                        "exchange.input.reconciliation_failed",
+                                        ExchangeTrace::CommandFailure {
+                                            command_id: command_id.as_str(),
+                                            update_step: step,
+                                            reason: error.to_string(),
+                                        },
+                                    );
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::StopFailed),
@@ -900,9 +1024,15 @@ impl ExchangeDriver {
                                     step,
                                 ),
                                 OperationFailure::JobObservationLost(error) => {
-                                    trace.record(session_id, "exchange.configuration.worker_lost", serde_json::json!({
-                                            "command_id":command_id.as_str(),"update_step":step,"reason":error.to_string(),
-                                        }));
+                                    trace.record(
+                                        session_id,
+                                        "exchange.configuration.worker_lost",
+                                        ExchangeTrace::CommandFailure {
+                                            command_id: command_id.as_str(),
+                                            update_step: step,
+                                            reason: error.to_string(),
+                                        },
+                                    );
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::StopFailed),
@@ -976,9 +1106,15 @@ impl ExchangeDriver {
                                     TransitionFailure::Domain(_),
                                 )
                                 | OperationFailure::StorageUncommitted) => {
-                                    trace.record(session_id, "exchange.configuration.commit_failed", serde_json::json!({
-                                            "command_id":command_id.as_str(),"update_step":step,"reason":failure.to_string(),
-                                        }));
+                                    trace.record(
+                                        session_id,
+                                        "exchange.configuration.commit_failed",
+                                        ExchangeTrace::CommandFailure {
+                                            command_id: command_id.as_str(),
+                                            update_step: step,
+                                            reason: failure.to_string(),
+                                        },
+                                    );
                                     self.stopped_command_finish(env, step, queued, failure);
                                 }
                                 OperationFailure::Transition(TransitionFailure::Rejected(_)) => {

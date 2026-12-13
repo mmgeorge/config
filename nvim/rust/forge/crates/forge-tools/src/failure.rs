@@ -1,7 +1,7 @@
 use jsonschema::ValidationError;
 use jsonschema::error::ValidationErrorKind;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fmt;
 #[derive(Clone, Debug, Serialize)]
 pub struct ControlToolViolation {
@@ -129,6 +129,27 @@ fn schema_type_matches(schema: &Value, instance: &Value) -> bool {
     }
 }
 
+/// Describe the part of the schema that rejected a tool invocation.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Expectation<'a> {
+    Required(&'a Value),
+    #[serde(rename = "required")]
+    Missing([&'a Value; 1]),
+    Type(&'a Value),
+    Const(&'a Value),
+    Enum(&'a Value),
+    OneOf(&'a Value),
+    Keyword(&'a str),
+    AllowedFields(Vec<String>),
+}
+
+impl Expectation<'_> {
+    fn into_value(self) -> Value {
+        serde_json::to_value(self).expect("validation expectations contain only schema values")
+    }
+}
+
 fn schema_violation(error: &ValidationError<'_>, schema: &Value) -> ControlToolViolation {
     let path = schema_violation_path(error);
     let path = if path.is_empty() {
@@ -149,35 +170,35 @@ fn schema_violation(error: &ValidationError<'_>, schema: &Value) -> ControlToolV
             "missing_field",
             format!("Required field `{property}` is missing."),
             Some(
-                keyword_shape(error, schema, "required")
-                    .unwrap_or_else(|| json!({ "required": [property] })),
+                keyword_shape(error, schema, Expectation::Required)
+                    .unwrap_or_else(|| Expectation::Missing([property]).into_value()),
             ),
         ),
         ValidationErrorKind::Type { .. } => (
             "type_mismatch",
             error.to_string(),
-            keyword_shape(error, schema, "type"),
+            keyword_shape(error, schema, Expectation::Type),
         ),
         ValidationErrorKind::Constant { expected_value } => (
             "invalid_value",
             error.to_string(),
-            Some(json!({ "const": expected_value })),
+            Some(Expectation::Const(expected_value).into_value()),
         ),
         ValidationErrorKind::Enum { options } => (
             "invalid_value",
             error.to_string(),
-            Some(json!({ "enum": options })),
+            Some(Expectation::Enum(options).into_value()),
         ),
         ValidationErrorKind::OneOfMultipleValid { .. }
         | ValidationErrorKind::OneOfNotValid { .. } => (
             "invalid_union_shape",
             error.to_string(),
-            keyword_shape(error, schema, "one_of"),
+            keyword_shape(error, schema, Expectation::OneOf),
         ),
         _ => (
             "schema_violation",
             error.to_string(),
-            Some(json!({ "keyword": error.kind().keyword() })),
+            Some(Expectation::Keyword(error.kind().keyword()).into_value()),
         ),
     };
     let hint = plan_edit_schema_hint(&path, code, error.kind());
@@ -286,11 +307,14 @@ fn allowed_property_shape(error: &ValidationError<'_>, schema: &Value) -> Option
         .keys()
         .cloned()
         .collect::<Vec<_>>();
-    Some(json!({ "allowed_fields": allowed_field_list }))
+    Some(Expectation::AllowedFields(allowed_field_list).into_value())
 }
 
-fn keyword_shape(error: &ValidationError<'_>, schema: &Value, keyword: &str) -> Option<Value> {
+fn keyword_shape<'a>(
+    error: &ValidationError<'_>,
+    schema: &'a Value,
+    expectation: fn(&'a Value) -> Expectation<'a>,
+) -> Option<Value> {
     let keyword_path = error.schema_path().to_string();
-    let expected_value = schema.pointer(&keyword_path)?.clone();
-    Some(json!({ keyword: expected_value }))
+    Some(expectation(schema.pointer(&keyword_path)?).into_value())
 }

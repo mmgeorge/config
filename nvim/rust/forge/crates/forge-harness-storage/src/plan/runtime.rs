@@ -233,11 +233,11 @@ pub fn write_evidence(
 ) -> Result<()> {
     let key = format!("{}:{}", evidence.kind, evidence.id);
     // Store complete serialized records as values so patching preserves explicit null fields.
-    let patch = serde_json::json!({ (key): codec::to_string(evidence.record)? });
+    let record = codec::to_string(evidence.record)?;
     let changed = connection.execute(
-        "UPDATE plan_execution SET evidence_json = json_patch(evidence_json, ?3)
+        "UPDATE plan_execution SET evidence_json = json_patch(evidence_json, json_object(?3, ?4))
          WHERE id = ?1 AND plan_id = ?2",
-        params![evidence.execution_id, evidence.plan_id, patch.to_string()],
+        params![evidence.execution_id, evidence.plan_id, key, record],
     )?;
     ensure!(changed == 1, "plan evidence has no owned execution");
     Ok(())

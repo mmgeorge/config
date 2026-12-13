@@ -5,6 +5,7 @@ local buffer_support = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 
+local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["composite"] = function()
@@ -18,7 +19,7 @@ T["composite"] = function()
       } or {} } },
     } }
   end
-  package.loaded["forge.client"] = { request = function(request_specification, callback)
+  mock_client.respond({ ["repository.walkthrough.document"] = function(request_specification, callback)
     local params = request_specification.params or {}
 
     if params.operation == "open" then
@@ -26,7 +27,7 @@ T["composite"] = function()
     elseif params.operation == "annotation_source" then
       deferred = callback
     else callback(vim.NIL) end
-  end }
+  end })
   source._set_runner_for_test(function(_, params, callback)
     if params.operation == "change" then
       assert(params.review == true)
@@ -88,7 +89,7 @@ T["panes"] = function()
       { id = "body", text = text, metadata = { decoration = {}, editable_region = {}, target = target or {} } },
     } }
   end
-  package.loaded["forge.client"] = { request = function(request_specification, callback)
+  mock_client.respond({ ["repository.walkthrough.document"] = function(request_specification, callback)
     local params = request_specification.params or {}
 
     if params.operation == "open" then
@@ -105,7 +106,7 @@ T["panes"] = function()
       annotation_width[params.annotation] = nil
       callback(vim.NIL)
     else callback(vim.NIL) end
-  end }
+  end })
   source._set_runner_for_test(function(_, params, callback)
     if params.operation == "change" then
       callback({ title = "source.rs", object = "same-object", revision = "captured", source_row = 0, more = false, review = true,

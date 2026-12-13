@@ -1,5 +1,6 @@
 //! Retain FIFO admission and completion waiters inside the exchange owner.
 
+use crate::exchange::diagnostics::ExchangeTrace;
 use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::oneshot;
@@ -101,7 +102,7 @@ impl CommandQueue {
         trace.record(
             session,
             "exchange.storage.outcome_uncommitted",
-            serde_json::json!({"update_step":step}),
+            ExchangeTrace::Step { update_step: step },
         );
         self.fail_pending(
             ExecuteCommandError::OutcomeUncommitted,
@@ -246,9 +247,16 @@ impl CommandQueue {
                     self.storage_failed(CommandJournalError::NotActive, reply, response_log);
                     return;
                 }
-                trace.record(session, "exchange.command.queued", serde_json::json!({
-                    "command_id":id.as_str(),"sequence":record.sequence,"revision":record.state.revision(),"update_step":step,
-                }));
+                trace.record(
+                    session,
+                    "exchange.command.queued",
+                    ExchangeTrace::CommandQueued {
+                        command_id: id.as_str(),
+                        sequence: record.sequence,
+                        revision: record.state.revision(),
+                        update_step: step,
+                    },
+                );
                 self.order.push_back(id.clone());
                 let id = id.clone();
                 let command = QueuedCommand {
@@ -321,9 +329,17 @@ impl CommandQueue {
         match self.journal.start(&mut command.record) {
             Ok(()) => {
                 command.admitted_at = tokio::time::Instant::now();
-                trace.record(session, "exchange.command.started", serde_json::json!({
-                    "command_id":id.as_str(),"sequence":command.record.sequence,"revision":command.record.state.revision(),"command":command.record.request.command.name(),"update_step":step,
-                }));
+                trace.record(
+                    session,
+                    "exchange.command.started",
+                    ExchangeTrace::CommandStarted {
+                        command_id: id.as_str(),
+                        sequence: command.record.sequence,
+                        revision: command.record.state.revision(),
+                        command: command.record.request.command.name(),
+                        update_step: step,
+                    },
+                );
                 Some(command)
             }
             Err(error) => {
@@ -405,11 +421,28 @@ impl CommandQueue {
         let Some(publications) = &self.publications else {
             return;
         };
-        if let Err(error) = publications.publish_batch(vec![forge_protocol::message::SessionEvent {
-            session_id: session.into(), event: "command_completed".into(),
-            payload: serde_json::json!({"id":record.request.id,"revision":record.state.revision()}),
-        }]) {
-            trace.record(session, "exchange.command.notification_failed", serde_json::json!({"command_id":record.request.id,"update_step":step,"reason":error.to_string()}));
+        if let Err(error) =
+            publications.publish_batch(vec![forge_protocol::message::SessionEvent {
+                session_id: session.into(),
+                event: "command_completed".into(),
+                payload: serde_json::to_value(
+                    crate::exchange::notification::Notification::Command {
+                        id: record.request.id.as_str(),
+                        revision: record.state.revision(),
+                    },
+                )
+                .expect("session notification is serializable"),
+            }])
+        {
+            trace.record(
+                session,
+                "exchange.command.notification_failed",
+                ExchangeTrace::CommandFailure {
+                    command_id: record.request.id.as_str(),
+                    update_step: step,
+                    reason: error.to_string(),
+                },
+            );
         }
     }
 
@@ -422,9 +455,16 @@ impl CommandQueue {
         session: &str,
         step: u64,
     ) {
-        trace.record(session, "exchange.command.uncommitted", serde_json::json!({
-            "command_id":command.record.request.id.as_str(),"sequence":command.record.sequence,"update_step":step,"reason":error.to_string(),
-        }));
+        trace.record(
+            session,
+            "exchange.command.uncommitted",
+            ExchangeTrace::QueuedFailure {
+                command_id: command.record.request.id.as_str(),
+                sequence: command.record.sequence,
+                update_step: step,
+                reason: error.to_string(),
+            },
+        );
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
         command.fail_observers(
@@ -498,9 +538,15 @@ impl CommandQueue {
         reply: CommandReply,
         response_log: CommandResponseLog<'_>,
     ) {
-        response_log.trace.record(response_log.session, "exchange.command.storage_failed", serde_json::json!({
-            "command_id":response_log.id.as_str(),"update_step":response_log.step,"reason":error.to_string(),
-        }));
+        response_log.trace.record(
+            response_log.session,
+            "exchange.command.storage_failed",
+            ExchangeTrace::CommandFailure {
+                command_id: response_log.id.as_str(),
+                update_step: response_log.step,
+                reason: error.to_string(),
+            },
+        );
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
         self.respond(
@@ -588,9 +634,17 @@ impl QueuedCommand {
             self.fail_observers(ExecuteCommandError::ObservationLost, trace, session, step);
             return Err(CommandJournalError::NotActive);
         };
-        trace.record(session, "exchange.command.completed", serde_json::json!({
-            "command_id":record.request.id.as_str(),"sequence":record.sequence,"revision":record.state.revision(),"update_step":step,"succeeded":completion.is_ok(),
-        }));
+        trace.record(
+            session,
+            "exchange.command.completed",
+            ExchangeTrace::CommandCompleted {
+                command_id: record.request.id.as_str(),
+                sequence: record.sequence,
+                revision: record.state.revision(),
+                update_step: step,
+                succeeded: completion.is_ok(),
+            },
+        );
         let log = CommandResponseLog {
             id: &record.request.id,
             trace,
@@ -690,10 +744,14 @@ impl CommandResponseLog<'_> {
         self.trace.record(
             self.session,
             "exchange.command.response",
-            serde_json::json!({
-                "command_id":self.id.as_str(),"sequence":sequence,"revision":revision,
-                "update_step":self.step,"error_code":code,"observed":observed,
-            }),
+            ExchangeTrace::CommandResponse {
+                command_id: self.id.as_str(),
+                sequence,
+                revision,
+                update_step: self.step,
+                error_code: code,
+                observed,
+            },
         );
     }
 }

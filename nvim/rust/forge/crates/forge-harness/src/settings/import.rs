@@ -1,7 +1,7 @@
 use super::catalog::{ResourceCatalog, ServerResource, SkillResource};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Selects the native source format without importing authentication or tuning.
-pub(crate) enum ImportKind {
+pub enum ImportKind {
     /// Reads one native JSON or TOML MCP configuration file.
     Mcp,
     /// Reads a native skill directory and retains its canonical definitions.
@@ -27,7 +27,7 @@ pub(crate) enum ImportedResource {
         id: String,
         name: String,
         source: String,
-        definition: Value,
+        definition: Box<ImportedServer>,
     },
 }
 
@@ -68,7 +68,7 @@ impl ImportedResource {
                 id.clone(),
                 name.clone(),
                 source.clone(),
-                definition.clone(),
+                *definition.clone(),
             )?)),
             Self::Skill { .. } => Ok(None),
         }
@@ -158,51 +158,15 @@ impl NativeImport {
                 ensure!(source.is_file(), "MCP import requires a configuration file");
                 let content = std::fs::read(&source)?;
                 digest.update(&content);
-                let document = document(&source, &content)?;
-                let mut server = BTreeMap::new();
-                for key in ["mcpServers", "mcp_servers"] {
-                    if let Some(definition) = document[key].as_object() {
-                        for (name, definition) in definition {
-                            server.insert(
-                                name,
-                                (definition, format!("/{key}/{}", pointer_key(name))),
-                            );
-                        }
-                    }
-                }
-                let mut project_entry = document["projects"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(path, _)| {
-                        path_identity(path) == path_identity(workspace.to_string_lossy().as_ref())
-                    });
-                if let Some((path, project)) = project_entry.next() {
-                    ensure!(
-                        project_entry.next().is_none(),
-                        "native MCP source contains ambiguous workspace entries"
-                    );
-                    if let Some(definition) = project["mcpServers"].as_object() {
-                        for (name, definition) in definition {
-                            server.insert(
-                                name,
-                                (
-                                    definition,
-                                    format!(
-                                        "/projects/{}/mcpServers/{}",
-                                        pointer_key(path),
-                                        pointer_key(name)
-                                    ),
-                                ),
-                            );
-                        }
-                    }
-                }
-                for (name, (definition, pointer)) in server {
-                    let id = identity(namespace, source.to_string_lossy().as_ref(), name);
-                    let sanitized = sanitize_server(name, definition, &source, &pointer);
+                let native = document(&source, &content)?;
+                let document = NativeDocument::deserialize(&native).map_err(|_| {
+                    anyhow::anyhow!("native source contains no importable resource entries")
+                })?;
+                for (name, (definition, pointer)) in document.definitions(workspace)? {
+                    let id = identity(namespace, source.to_string_lossy().as_ref(), &name);
+                    let sanitized = sanitize_server(&name, definition, &source, &pointer);
                     let (transport, blocked) = match &sanitized {
-                        Ok(definition) => (definition["type"].as_str().map(str::to_owned), None),
+                        Ok(definition) => (Some(definition.transport.name().to_owned()), None),
                         Err(error) => (None, Some(error.to_string())),
                     };
                     imported.candidate.push(ImportCandidate {
@@ -217,9 +181,9 @@ impl NativeImport {
                     if let Ok(definition) = sanitized {
                         imported.resource.push(ImportedResource::Mcp {
                             id,
-                            name: name.clone(),
+                            name,
                             source: source.display().to_string(),
-                            definition,
+                            definition: Box::new(definition),
                         });
                     }
                 }
@@ -283,25 +247,16 @@ impl NativeImport {
 #[derive(Default)]
 /// Resolves native launch references from one file snapshot per server.
 pub(super) struct NativeValues {
+    // Native JSON and TOML documents contain provider-specific sections addressed by JSON pointers.
     source: BTreeMap<PathBuf, Value>,
 }
 
 impl NativeValues {
     /// Reject changed launch structure or newly added native policies before reading credentials.
-    pub(super) fn validate(&mut self, name: &str, definition: &Value) -> Result<()> {
-        let Some(reference) = definition.get("native_definition") else {
-            return Ok(());
-        };
-        let source = PathBuf::from(
-            reference["source"]
-                .as_str()
-                .context("native MCP definition source missing")?,
-        );
-        let pointer = reference["pointer"]
-            .as_str()
-            .context("native MCP definition pointer missing")?;
-        let value = self.value(&source, pointer)?;
-        let current = sanitize_server(name, value, &source, pointer)?;
+    pub(super) fn validate(&mut self, name: &str, definition: &ImportedServer) -> Result<()> {
+        let NativeReference { source, pointer } = &definition.native_definition;
+        let value = self.value(source, pointer)?;
+        let current = sanitize_server(name, NativeField::deserialize(value)?, source, pointer)?;
         ensure!(
             &current == definition,
             "native MCP launch structure changed. Import its definition again"
@@ -310,17 +265,9 @@ impl NativeValues {
     }
 
     /// Read a retained native MCP field without persisting its value.
-    pub(super) fn resolve(&mut self, reference: &Value) -> Result<String> {
-        let source = PathBuf::from(
-            reference["source"]
-                .as_str()
-                .context("native MCP value source missing")?,
-        );
-        let pointer = reference["pointer"]
-            .as_str()
-            .context("native MCP value pointer missing")?;
+    pub(super) fn resolve(&mut self, reference: &NativeReference) -> Result<String> {
         Ok(self
-            .value(&source, pointer)?
+            .value(&reference.source, &reference.pointer)?
             .as_str()
             .context("native MCP referenced value must be text")?
             .into())
@@ -357,7 +304,194 @@ fn path_identity(source: &str) -> String {
     }
 }
 
-fn sanitize_server(name: &str, source: &Value, file: &Path, pointer: &str) -> Result<Value> {
+/// Retain a native field location without copying its credential into settings.
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(super) struct NativeReference {
+    source: PathBuf,
+    pointer: String,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(super) enum ImportedTransport {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        native_args: Vec<NativeReference>,
+    },
+    Http {
+        native_url: NativeReference,
+    },
+    Sse {
+        native_url: NativeReference,
+    },
+}
+
+impl ImportedTransport {
+    /// Get the public transport name shown during import review.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Stdio { .. } => "stdio",
+            Self::Http { .. } => "http",
+            Self::Sse { .. } => "sse",
+        }
+    }
+}
+
+/// Store only reviewed launch options and references to native secrets.
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(crate) struct ImportedServer {
+    #[serde(flatten)]
+    pub(super) transport: ImportedTransport,
+    pub(super) native_definition: NativeReference,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) native_env: Option<BTreeMap<String, NativeReference>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) native_headers: Option<BTreeMap<String, NativeReference>>,
+    #[serde(
+        default,
+        rename = "envVars",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub(super) environment: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bearer_token_env_var: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) env_http_headers: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) targets: Option<Vec<String>>,
+}
+
+/// Treat a malformed option as a blocked candidate without exposing its value or
+/// discarding other valid servers in the same native configuration.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum NativeField<T> {
+    Present(T),
+    Invalid(serde::de::IgnoredAny),
+    #[default]
+    #[serde(skip)]
+    Missing,
+}
+
+impl<T> NativeField<T> {
+    fn optional(self, diagnostic: &'static str) -> Result<Option<T>> {
+        match self {
+            Self::Present(value) => Ok(Some(value)),
+            Self::Missing => Ok(None),
+            Self::Invalid(_) => anyhow::bail!(diagnostic),
+        }
+    }
+
+    fn value(self) -> Option<T> {
+        match self {
+            Self::Present(value) => Some(value),
+            Self::Missing | Self::Invalid(_) => None,
+        }
+    }
+}
+
+type NativeServers<'a> = BTreeMap<String, NativeField<NativeServer<'a>>>;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct NativeDocument<'a> {
+    #[serde(rename = "mcpServers", borrow)]
+    servers: NativeField<NativeServers<'a>>,
+    #[serde(borrow)]
+    mcp_servers: NativeField<NativeServers<'a>>,
+    #[serde(borrow)]
+    projects: NativeField<BTreeMap<String, NativeField<NativeProject<'a>>>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct NativeProject<'a> {
+    #[serde(rename = "mcpServers", borrow)]
+    servers: NativeField<NativeServers<'a>>,
+}
+
+impl<'a> NativeDocument<'a> {
+    fn definitions(
+        self,
+        workspace: &Path,
+    ) -> Result<BTreeMap<String, (NativeField<NativeServer<'a>>, String)>> {
+        let mut servers = BTreeMap::new();
+        for (key, entries) in [
+            ("mcpServers", self.servers),
+            ("mcp_servers", self.mcp_servers),
+        ] {
+            for (name, definition) in entries.value().unwrap_or_default() {
+                let pointer = format!("/{key}/{}", pointer_key(&name));
+                servers.insert(name, (definition, pointer));
+            }
+        }
+        let workspace = path_identity(workspace.to_string_lossy().as_ref());
+        let mut projects = self
+            .projects
+            .value()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(path, _)| path_identity(path) == workspace);
+        if let Some((path, project)) = projects.next() {
+            ensure!(
+                projects.next().is_none(),
+                "native MCP source contains ambiguous workspace entries"
+            );
+            if let Some(entries) = project.value().and_then(|project| project.servers.value()) {
+                for (name, definition) in entries {
+                    let pointer = format!(
+                        "/projects/{}/mcpServers/{}",
+                        pointer_key(&path),
+                        pointer_key(&name)
+                    );
+                    servers.insert(name, (definition, pointer));
+                }
+            }
+        }
+        Ok(servers)
+    }
+}
+
+/// Native values are borrowed only while checking a definition. Persisted settings
+/// refer to their original file locations, including argument and header values.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct NativeServer<'a> {
+    #[serde(rename = "type", borrow)]
+    transport: NativeField<&'a str>,
+    #[serde(borrow)]
+    command: NativeField<&'a str>,
+    #[serde(borrow)]
+    args: NativeField<Vec<&'a str>>,
+    #[serde(borrow)]
+    url: NativeField<&'a str>,
+    #[serde(borrow)]
+    env: NativeField<BTreeMap<String, NativeField<&'a str>>>,
+    #[serde(borrow)]
+    headers: NativeField<BTreeMap<String, NativeField<&'a str>>>,
+    #[serde(borrow)]
+    http_headers: NativeField<BTreeMap<String, NativeField<&'a str>>>,
+    #[serde(rename = "envVars")]
+    environment: NativeField<Vec<NativeField<String>>>,
+    env_vars: NativeField<Vec<NativeField<String>>>,
+    bearer_token_env_var: NativeField<String>,
+    env_http_headers: NativeField<BTreeMap<String, String>>,
+    tools: NativeField<Vec<String>>,
+    targets: NativeField<Vec<String>>,
+    #[serde(flatten)]
+    unsupported: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+/// Validate the provider's native definition before retaining any portable fields.
+fn sanitize_server(
+    name: &str,
+    source: NativeField<NativeServer<'_>>,
+    file: &Path,
+    pointer: &str,
+) -> Result<ImportedServer> {
     ensure!(
         !name.is_empty()
             && name
@@ -369,176 +503,137 @@ fn sanitize_server(name: &str, source: &Value, file: &Path, pointer: &str) -> Re
         name != "forge-harness-control",
         "MCP name is reserved by Forge"
     );
-    let fields = source
-        .as_object()
-        .context("MCP definition must be an object")?;
-    let unsupported = fields
-        .keys()
-        .filter(|key| {
-            !matches!(
-                key.as_str(),
-                "type"
-                    | "command"
-                    | "args"
-                    | "url"
-                    | "env"
-                    | "headers"
-                    | "http_headers"
-                    | "envVars"
-                    | "env_vars"
-                    | "bearer_token_env_var"
-                    | "env_http_headers"
-                    | "tools"
-                    | "targets"
-            )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let source = source.value().context("MCP definition must be an object")?;
     ensure!(
-        unsupported.is_empty(),
+        source.unsupported.is_empty(),
         "MCP options cannot transfer without changing behavior: {}",
-        unsupported.join(", ")
+        source
+            .unsupported
+            .into_keys()
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    if let Some(tools) = source.get("tools") {
-        ensure!(
-            tools.as_array().is_some_and(|tools| tools
-                .iter()
-                .all(|tool| { tool.as_str().is_some_and(|name| !name.trim().is_empty()) })),
-            "MCP tools must be a list of nonempty names"
-        );
-    }
-    if let Some(targets) = source.get("targets") {
-        ensure!(
-            targets
-                .as_array()
-                .is_some_and(|targets| targets.iter().all(Value::is_string)),
-            "MCP targets must be text names"
-        );
-    }
-    let transport = match source["type"]
-        .as_str()
-        .unwrap_or(if source["url"].is_string() {
-            "http"
-        } else {
-            "stdio"
-        }) {
-        "local" => "stdio",
-        "remote" => "http",
-        transport => transport,
-    };
+    let tools = source
+        .tools
+        .optional("MCP tools must be a list of nonempty names")?;
     ensure!(
-        matches!(transport, "stdio" | "http" | "sse"),
-        "MCP transport is not portable"
+        tools.iter().flatten().all(|tool| !tool.trim().is_empty()),
+        "MCP tools must be a list of nonempty names"
     );
-    let mut definition =
-        json!({"type":transport,"native_definition":{"source":file,"pointer":pointer}});
-    if let Some(tools) = source.get("tools") {
-        definition["tools"] = tools.clone();
-    }
-    if transport == "stdio" {
-        let command = source["command"]
-            .as_str()
-            .filter(|command| !command.is_empty())
-            .context("stdio MCP command missing")?;
-        definition["command"] = json!(command);
-        let argument = source.get("args").cloned().unwrap_or(json!([]));
-        ensure!(
-            argument
-                .as_array()
-                .is_some_and(|argument| argument.iter().all(Value::is_string)),
-            "MCP arguments must be text"
-        );
-        definition["args"] = json!([]);
-        definition["native_args"] = json!(
-            argument
-                .as_array()
-                .unwrap()
-                .iter()
+    let targets = source.targets.optional("MCP targets must be text names")?;
+    let url = source.url.value();
+    let transport =
+        source
+            .transport
+            .value()
+            .unwrap_or(if url.is_some() { "http" } else { "stdio" });
+    let reference = |pointer: String| NativeReference {
+        source: file.to_owned(),
+        pointer,
+    };
+    let transport = match transport {
+        "stdio" | "local" => {
+            let command = source
+                .command
+                .value()
+                .filter(|command| !command.is_empty())
+                .context("stdio MCP command missing")?;
+            let native_args = source
+                .args
+                .optional("MCP arguments must be text")?
+                .into_iter()
+                .flatten()
                 .enumerate()
-                .map(
-                    |(index, _)| json!({"source":file,"pointer":format!("{pointer}/args/{index}")})
-                )
-                .collect::<Vec<_>>()
-        );
-    } else {
-        ensure!(
-            source["url"].as_str().is_some_and(|url| !url.is_empty()),
-            "HTTP MCP URL missing"
-        );
-        definition["native_url"] = json!({"source":file,"pointer":format!("{pointer}/url")});
-    }
-    for key in ["env", "headers", "http_headers"] {
-        if let Some(value) = source.get(key) {
-            let values = value
-                .as_object()
-                .context("MCP credential fields must be objects")?;
+                .map(|(index, _)| reference(format!("{pointer}/args/{index}")))
+                .collect();
+            ImportedTransport::Stdio {
+                command: command.into(),
+                args: Vec::new(),
+                native_args,
+            }
+        }
+        "http" | "remote" | "sse" => {
             ensure!(
-                values.values().all(Value::is_string),
+                url.is_some_and(|url| !url.is_empty()),
+                "HTTP MCP URL missing"
+            );
+            let native_url = reference(format!("{pointer}/url"));
+            if transport == "sse" {
+                ImportedTransport::Sse { native_url }
+            } else {
+                ImportedTransport::Http { native_url }
+            }
+        }
+        _ => anyhow::bail!("MCP transport is not portable"),
+    };
+    let mut native_env = None;
+    let mut native_headers = None;
+    for (key, field) in [
+        ("env", source.env),
+        ("headers", source.headers),
+        ("http_headers", source.http_headers),
+    ] {
+        if let Some(values) = field.optional("MCP credential fields must be objects")? {
+            ensure!(
+                values
+                    .values()
+                    .all(|value| matches!(value, NativeField::Present(_))),
                 "MCP environment and header values must be text"
             );
-            let references = values
-                .keys()
-                .map(|name| {
-                    (
-                        name.clone(),
-                        json!({"source":file,
-                "pointer":format!("{pointer}/{key}/{}", pointer_key(name))}),
-                    )
-                })
-                .collect::<serde_json::Map<_, _>>();
-            let field = if key == "env" {
-                "native_env"
+            let destination = if key == "env" {
+                &mut native_env
             } else {
-                "native_headers"
+                &mut native_headers
             };
-            let target = definition
-                .as_object_mut()
-                .unwrap()
-                .entry(field)
-                .or_insert(json!({}))
-                .as_object_mut()
-                .unwrap();
-            target.extend(references);
+            destination
+                .get_or_insert_with(BTreeMap::new)
+                .extend(values.into_keys().map(|name| {
+                    let field = reference(format!("{pointer}/{key}/{}", pointer_key(&name)));
+                    (name, field)
+                }));
         }
     }
     let mut environment = BTreeSet::new();
-    for key in ["envVars", "env_vars"] {
-        if let Some(value) = source.get(key) {
-            for name in value
-                .as_array()
-                .context("MCP environment references must be a list")?
-            {
-                let name = name
-                    .as_str()
-                    .filter(|name| variable_name(name))
-                    .context("MCP environment reference is invalid")?;
-                environment.insert(name);
-            }
+    for field in [source.environment, source.env_vars] {
+        for name in field
+            .optional("MCP environment references must be a list")?
+            .into_iter()
+            .flatten()
+        {
+            let name = name
+                .value()
+                .filter(|name| variable_name(name))
+                .context("MCP environment reference is invalid")?;
+            environment.insert(name);
         }
     }
-    if !environment.is_empty() {
-        definition["envVars"] = json!(environment);
-    }
-    if let Some(value) = source.get("bearer_token_env_var") {
-        ensure!(
-            value.as_str().is_some_and(variable_name),
-            "MCP bearer token reference is invalid"
-        );
-        definition["bearer_token_env_var"] = value.clone();
-    }
-    if let Some(value) = source.get("env_http_headers") {
-        ensure!(
-            value.as_object().is_some_and(|header| header
-                .values()
-                .all(|value| value.as_str().is_some_and(variable_name))),
-            "MCP header environment reference is invalid"
-        );
-        definition["env_http_headers"] = value.clone();
-    }
-    if let Some(value) = source.get("targets") {
-        definition["targets"] = value.clone();
-    }
-    Ok(definition)
+    let bearer_token_env_var = source
+        .bearer_token_env_var
+        .optional("MCP bearer token reference is invalid")?;
+    ensure!(
+        bearer_token_env_var.as_deref().is_none_or(variable_name),
+        "MCP bearer token reference is invalid"
+    );
+    let env_http_headers = source
+        .env_http_headers
+        .optional("MCP header environment reference is invalid")?;
+    ensure!(
+        env_http_headers
+            .as_ref()
+            .is_none_or(|headers| headers.values().all(|name| variable_name(name))),
+        "MCP header environment reference is invalid"
+    );
+    Ok(ImportedServer {
+        transport,
+        native_definition: reference(pointer.into()),
+        native_env,
+        native_headers,
+        environment,
+        tools,
+        bearer_token_env_var,
+        env_http_headers,
+        targets,
+    })
 }
 
 fn pointer_key(value: &str) -> String {

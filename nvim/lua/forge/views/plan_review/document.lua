@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local buffer = require("forge.buffer")
@@ -86,7 +87,7 @@ function M.attach(options, callback)
       dispatch_next()
     end
     if not alive() then complete(nil) return end
-    client.request({ session_id = options.session_id, method = "session.active.document", params = params }, complete)
+    rpc.active.document(options.session_id, params, complete)
   end
   dispatch_next = function()
     while queued[1] and not loading_body and not owner.closed do
@@ -217,7 +218,7 @@ function M.attach(options, callback)
     if owner.group then vim.api.nvim_del_augroup_by_id(owner.group) end
     for _, view in pairs(owner.views) do input.close(view) end
     buffer.close(owner.replica, { preserve_buffer = true })
-    client.request({ session_id = options.session_id, method = "session.active.document", params = { operation = "plan_close", document = owner.document } }, function(_, failure)
+    rpc.active.document(options.session_id, { operation = "plan_close", document = owner.document }, function(_, failure)
       if failure and options.notice then options.notice(failure) end
     end)
     return true
@@ -285,7 +286,7 @@ function M.attach(options, callback)
     end
     if operation.method then
       owner.submission_pending = true
-      client.request({ session_id = options.session_id, method = operation.method, params = operation.params }, function(result, failure, detail)
+      operation.send(options.session_id, operation.params, function(result, failure, detail)
         if owner.generation ~= client.host_get_generation() or not client.host_is_accepting() then
           complete(nil, "Plan host is unavailable. The local draft remains in its buffer.")
         else complete(result, failure, detail) end
@@ -300,9 +301,9 @@ function M.attach(options, callback)
         table.insert(operation.capture, comments.capture_annotation(operation.feedback))
       end
       owner.saving = true
-      client.request({ session_id = options.session_id, method = "session.active.document", params = {
+      rpc.active.document(options.session_id, {
         operation = "plan_save_annotations", document = owner.document,
-        saved_source_digest = owner.saved_source_digest, annotation = operation.capture } }, function(result, failure)
+        saved_source_digest = owner.saved_source_digest, annotation = operation.capture }, function(result, failure)
         if owner.generation ~= client.host_get_generation() or not client.host_is_accepting() then
           complete(nil, "Plan host is unavailable. The local draft remains in its buffer.")
           return
@@ -311,7 +312,8 @@ function M.attach(options, callback)
       end)
     end
   end
-  function owner.submit(method, params, receive)
+  function owner.submit(send, params, receive)
+    local method = rpc.method_name(send)
     if not owner.attached() then receive(nil, "Plan review is not ready") return false end
     local trace_started = perf.now()
     params = vim.deepcopy(params or {})
@@ -325,7 +327,7 @@ function M.attach(options, callback)
     if not captured then receive(nil, failure) return false end
     ---@cast captured ForgeDocumentInput
     params.review, params.draft_annotation, params.draft_source_digest = captured, capture, owner.saved_source_digest
-    local operation = { method = method, params = params, capture = capture, receive = receive,
+    local operation = { send = send, method = method, params = params, capture = capture, receive = receive,
       trace_started = edit and trace_started or nil }
     if method == "session.active.plan.test.delete" then
       local previewed, settle = pcall(owner.preview_tests, params.tests, params.operation_id)

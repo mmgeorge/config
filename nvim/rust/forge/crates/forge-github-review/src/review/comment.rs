@@ -44,7 +44,7 @@ pub enum ReviewCommentCommand {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ReviewCommentSnapshot {
     pub document: DocumentId,
     pub comment: CommentId,
@@ -158,37 +158,19 @@ impl ReviewDocument {
         comment: CommentId,
         result: &CommentResult,
     ) -> Result<OwnedDraftPatch> {
-        let mut patch = self.owned_patch(super::DraftOwner::Published)?;
-        let draft = patch.fields_mut();
-        let entries = draft
-            .get_mut("native_comments")
-            .and_then(serde_json::Value::as_array_mut)
-            .context("published comment entries are missing")?;
-        if !entries.iter().any(|entry| {
-            entry.get("identity").and_then(serde_json::Value::as_u64) == Some(comment.0)
-        }) {
-            // An unsettled creation from an earlier build is stored like a draft comment.
-            let created = self
-                .stored_comment_entries()?
-                .into_iter()
-                .find(|entry| {
-                    entry.get("identity").and_then(serde_json::Value::as_u64) == Some(comment.0)
-                })
-                .context("captured comment is absent from durable draft")?;
-            entries.push(created);
-        }
+        let mut draft = self.stored_review()?;
+        // An unsettled creation from an earlier build can still look like an authored draft.
+        draft
+            .native_comments
+            .retain(|entry| entry.identity == comment || !entry.authored());
         let entry = draft
-            .get_mut("native_comments")
-            .and_then(serde_json::Value::as_array_mut)
-            .and_then(|entry| {
-                entry.iter_mut().find(|entry| {
-                    entry.get("identity").and_then(serde_json::Value::as_u64) == Some(comment.0)
-                })
-            })
+            .native_comments
+            .iter_mut()
+            .find(|entry| entry.identity == comment)
             .context("captured comment is absent from durable draft")?;
-        let field = &mut entry["field"];
-        field["saving"] = false.into();
-        field["uncertain"] = false.into();
+        let field = &mut entry.field;
+        field.saving = false;
+        field.uncertain = false;
         match result {
             CommentResult::Confirmed { state: Some(state) }
             | CommentResult::Reconciled { state: Some(state) } => {
@@ -199,48 +181,35 @@ impl ReviewDocument {
                     database_id: state.database_id,
                 };
                 state.validate(&target)?;
-                field["baseline"] = state.body.clone().into();
-                field["dirty"] = (field.get("text").and_then(serde_json::Value::as_str)
-                    != Some(state.body.as_str()))
-                .into();
-                field["viewer_did_author"] = state.viewer_did_author.into();
-                field["conflict"] = serde_json::Value::Null;
-                entry["record"]["remote"] = serde_json::to_value(RemoteCommentIdentity {
+                field.baseline = state.body.clone();
+                field.dirty = field.text != state.body;
+                field.viewer_did_author = state.viewer_did_author;
+                field.conflict = None;
+                entry.record.remote = Some(RemoteCommentIdentity {
                     node_id: state.id.clone(),
                     database_id: state.database_id,
                     url: state.url.clone(),
-                })?;
-                entry["record"]["viewer_did_author"] = state.viewer_did_author.into();
-                entry["record"]["reply_to"] = serde_json::Value::Null;
-                entry["target"] = serde_json::to_value(target)?;
+                });
+                entry.record.viewer_did_author = state.viewer_did_author;
+                entry.record.reply_to = None;
+                entry.target = Some(target);
             }
             CommentResult::Confirmed { state: None }
             | CommentResult::Reconciled { state: None } => {
-                field["deleted"] = true.into();
-                entry["record"]["deleted"] = true.into();
+                field.deleted = true;
+                entry.record.deleted = true;
             }
             CommentResult::Rejected { .. } => {}
             CommentResult::OutcomeUnknown { .. } => {
                 anyhow::bail!("unknown comment outcome cannot acknowledge a draft")
             }
         }
-        Ok(patch)
+        draft.into_patch(super::DraftOwner::Published)
     }
 
-    pub(crate) fn restore_comments(&mut self, draft: &serde_json::Value) -> Result<()> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct StoredComment {
-            identity: CommentId,
-            record: crate::comments::CommentRecord,
-            field: ReviewCommentSnapshot,
-            target: Option<CommentTarget>,
-        }
-        let Some(stored) = draft.get("native_comments") else {
-            return Ok(());
-        };
-        let stored: Vec<StoredComment> = serde_json::from_value(stored.clone())?;
-        for stored in stored {
+    pub(crate) fn restore_comments(&mut self, draft: &super::DraftFields) -> Result<()> {
+        let comments = draft.project::<super::draft::Comments>()?;
+        for stored in comments.native_comments {
             ensure!(
                 stored.identity == stored.field.comment,
                 "stored comment field identity differs from its owner"

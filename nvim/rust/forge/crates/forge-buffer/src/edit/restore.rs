@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FieldRestoration {
     pub revision: RegionRevision,
@@ -11,7 +11,7 @@ pub struct FieldRestoration {
     pub pending: Option<SaveRestoration>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveRestoration {
     pub revision: RegionRevision,

@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local status_render = require("forge.status_render")
 local projection = require("forge.node_projection")
@@ -8,6 +9,7 @@ local command = require("forge.command")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
 local client = require("forge.client")
+local input_rpc = require("forge.rpc.input")
 local diff_selection = require("forge.shared.diff_selection")
 local discussions = require("forge.shared.inline_thread")
 
@@ -25,7 +27,7 @@ local namespace = vim.api.nvim_create_namespace("forge.status.diff_questions")
 ---@param write_link? ForgeInlineThreadLink
 local function submit_change(destination, write_link, attempt, draft, context, done)
   local function apply(params)
-    client.request({ session_id = destination, method = "session.active.input.apply", params = params },
+    input_rpc.apply(destination, params,
       function(result, failure, detail)
         attempt.pending = type(detail) == "table" and detail.code == "outcome_unknown" and params or nil
         if not result and not failure then failure = "Harness did not acknowledge the change request" end
@@ -34,10 +36,10 @@ local function submit_change(destination, write_link, attempt, draft, context, d
       end)
   end
   local function read_queue(reopen)
-    client.request({ session_id = destination, method = "session.active.input.get", params = {} },
+    input_rpc.get(destination,
       function(queue, failure, detail)
         if failure and reopen and type(detail) == "table" and detail.code == "session_not_active" then
-          client.request({ session_id = destination, method = "session.resume", params = { session_id = destination } },
+          rpc.session.resume(destination, { session_id = destination },
             function(resumed, resume_failure)
               if resume_failure or not resumed then done(resume_failure or "Could not open the destination session")
               else read_queue(false) end
@@ -52,9 +54,9 @@ local function submit_change(destination, write_link, attempt, draft, context, d
         local link = write_link
         if link then
           attempt.permission_id = attempt.permission_id or command.identity()
-          client.request({ session_id = destination, method = "session.active.permission.set", params = {
+          rpc.active.permission_set(destination, {
             operation_id = attempt.permission_id, change = { kind = "enable_workspace_writes" },
-          } }, function(result, permission_failure, permission_detail)
+          }, function(result, permission_failure, permission_detail)
             if not (result and result.state == "outcome_unknown")
               and not (type(permission_detail) == "table" and permission_detail.code == "outcome_unknown") then
               attempt.permission_id = nil
@@ -70,10 +72,9 @@ local function submit_change(destination, write_link, attempt, draft, context, d
           end)
           return
         end
-        apply({ id = command.identity(), control_revision = queue.control_revision,
-          target = { owner = "status_diff", action = "request_changes", context = context },
-          action = { kind = "submit", message = { id = attempt.input_id, intent = "queue",
-            text = draft.text, attachments = draft.attachments, authored = draft } } })
+        apply(input_rpc.operation(queue, { kind = "submit", message = {
+          id = attempt.input_id, intent = "queue", text = draft.text, attachments = draft.attachments, authored = draft,
+        } }, { owner = "status_diff", action = "request_changes", context = context }))
       end)
   end
   read_queue(true)
@@ -474,7 +475,7 @@ function M.attach(replica)
   local function read_changes(scope, generation, window, ready)
     change_revision = change_revision + 1
     local revision = change_revision
-    client.request({ method = "status.change.list", params = { kind = "status", workspace = scope.workspace, base = scope.base } },
+    rpc.status_change_list({ kind = "status", workspace = scope.workspace, base = scope.base },
       function(changes, failure)
         if closed or revision ~= change_revision or generation ~= host_generation or not matches_scope(scope) then return end
         if failure then notifications.error(failure, "Forge change requests") return end
@@ -560,7 +561,7 @@ function M.attach(replica)
       return
     end
     local source_scope = { kind = "status", workspace = scope.workspace, base = scope.base }
-    client.request({ method = "thread.list", params = source_scope }, function(links, failure)
+    rpc.thread_list(source_scope, function(links, failure)
       if closed or host_generation ~= generation or scope_key ~= key or not matches_scope(scope) then return end
       if failure then notifications.error(failure, "Forge discussions") return end
       if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= buf then

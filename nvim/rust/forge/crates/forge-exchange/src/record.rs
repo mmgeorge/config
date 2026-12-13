@@ -2704,8 +2704,7 @@ impl Exchange {
         let id = event.request_id().as_str();
         if let Some(&position) = self.content_index.approval_resolution.get(id) {
             anyhow::ensure!(
-                serde_json::to_value(&self.approval_resolution[position])?
-                    == serde_json::to_value(event)?,
+                forge_protocol::codec::json_eq(&self.approval_resolution[position], event)?,
                 "permission terminal resolution cannot change"
             );
             return Ok(false);

@@ -182,7 +182,7 @@ fn failed_live_commit_never_publishes_dependent_observations() -> Result<()> {
                 name: "fixture-tool".into(),
                 title: "Fixture tool".into(),
                 semantics: Default::default(),
-                arguments: InspectableArguments::new(serde_json::Value::Null),
+                arguments: InspectableArguments::absent(),
             }),
         )
     };
@@ -491,7 +491,7 @@ async fn historical_read_rows_patch_only_the_original_turn_without_hydration() -
                     name: "read_skill".into(),
                     title: "Read skill".into(),
                     semantics: Default::default(),
-                    arguments: InspectableArguments::new(json!({})),
+                    arguments: InspectableArguments::empty(),
                 })),
             },
             2,
@@ -699,7 +699,7 @@ fn tool_output_stays_resident_until_settlement() -> Result<()> {
             name: "question_ask".into(),
             title: "question_ask".into(),
             semantics: Default::default(),
-            arguments: InspectableArguments::new(serde_json::Value::Null),
+            arguments: InspectableArguments::absent(),
         }))
     };
     let append = |text: &str| ItemEvent::Tool {
@@ -990,7 +990,7 @@ fn background_tool(
             name: "exec".into(),
             title: "Background command".into(),
             semantics: Default::default(),
-            arguments: InspectableArguments::new(Value::Null),
+            arguments: InspectableArguments::absent(),
         })),
         ItemEvent::Tool {
             event: ToolItemEvent::ExecutionStarted,
@@ -1259,12 +1259,18 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
         kind: ProviderChangeKind::Update,
         diff: "recorded native patch".into(),
     }]);
-    let arguments = InspectableArguments::new(serde_json::json!({ "command": "record" }));
+    let arguments = InspectableArguments::new({
+        #[derive(Serialize)]
+        struct Command<'a> {
+            command: &'a str,
+        }
+        serde_json::to_value(Command { command: "record" })?
+    });
     let mut descriptor = ToolDescriptor {
         name: "refined".into(),
         title: "Intermediate title".into(),
         semantics: Default::default(),
-        arguments: InspectableArguments::new(Value::Null),
+        arguments: InspectableArguments::absent(),
     };
     let refined = update(ToolItemEvent::DescriptorUpdated(descriptor.clone()));
     assert!(
@@ -1365,4 +1371,32 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
         })
     ));
     Ok(())
+}
+
+/// Prepare a local mock initialization request for Harness unit tests.
+pub(crate) fn initialize_request(
+    workspace: &std::path::Path,
+    data_root: &std::path::Path,
+    client: &str,
+) -> InitializeRequest {
+    InitializeRequest {
+        background: false,
+        provider_launch_by_provider: Default::default(),
+        config_dir: None,
+        data_root: data_root.to_string_lossy().into_owned(),
+        permission_file: None,
+        workspace: workspace.to_string_lossy().into_owned(),
+        client_id: client.into(),
+        provider: ProviderLaunch {
+            kind: forge_test::provider::catalog()
+                .nonselectable_id()
+                .expect("mock provider"),
+            command: Vec::new(),
+        },
+        model: default_model(),
+        effort: default_effort(),
+        session_id: None,
+        new_session_name: None,
+        goal_max_turns: default_goal_max_turns(),
+    }
 }

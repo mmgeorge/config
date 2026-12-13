@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 pub use forge_exchange::input::{AttachmentSelection, InputAttachment, PromptDraft};
 use forge_provider_api::input::{AttachmentContents, FileAttachment, ImageAttachmentDelivery};
-use serde_json::Value;
+use serde::Deserialize;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -62,14 +62,17 @@ pub(crate) fn format_source_references(attachments: &[InputAttachment]) -> Strin
 }
 
 /// Resolve a direct request's selected paths against its workspace.
-pub(crate) fn resolve_input(workspace: &Path, params: &Value) -> Result<Vec<InputAttachment>> {
-    let selections = params
-        .get("attachments")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    resolve_selections(workspace, selections)
+pub(crate) fn resolve_input(
+    workspace: &Path,
+    params: &serde_json::Value,
+) -> Result<Vec<InputAttachment>> {
+    #[derive(Deserialize, Default)]
+    struct InputSources {
+        #[serde(default)]
+        attachments: Vec<AttachmentSelection>,
+    }
+    let sources = Option::<InputSources>::deserialize(params)?.unwrap_or_default();
+    resolve_selections(workspace, sources.attachments)
 }
 
 fn escape(text: &str) -> String {

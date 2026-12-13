@@ -1,5 +1,6 @@
 use super::{
     normalization::CodexNormalization,
+    requests::{self, History, Model, OpenThread},
     resources::CodexResources,
     rpc::{MethodReply, NativeRpc, PendingRequest, RpcHandle},
     runtime::CodexRuntime,
@@ -26,7 +27,7 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -369,51 +370,25 @@ impl CodexProvider {
         // Codex holds no conversation for such an id, so the open starts a new thread.
         let mut resume = request.history.resume_id().cloned();
         let result = loop {
-            let mut parameters = match resume.as_ref() {
-                Some(thread) => json!({
-                    "threadId":thread.as_str(), "cwd":request.workspace,
-                    "excludeTurns":true, "developerInstructions":request.system_instructions,
-                    "config":{}
-                }),
-                None => json!({
-                    "cwd":request.workspace, "ephemeral":isolated, "historyMode":"paginated",
-                    "experimentalRawEvents":true, "developerInstructions":request.system_instructions,
-                    "dynamicTools":request.tools.iter().map(|tool| json!({
-                        "name":tool.name,"description":tool.description,"inputSchema":tool.input_schema
-                    })).collect::<Vec<_>>(),
-                    "serviceTier":request.configuration.model.service_tier
-                }),
-            };
-            if !resource_config.is_null() {
-                parameters["config"] = resource_config.clone();
-            }
-            super::tool_policy::apply(&mut parameters);
-            parameters["config"]["thread_unload_delay_secs"] = json!(0);
-            if isolated {
-                let config = parameters["config"]
-                    .as_object_mut()
-                    .expect("resource configuration is an object");
-                config.extend(
-                    isolated_config()
-                        .as_object()
-                        .expect("isolation configuration is an object")
-                        .clone(),
-                );
-                parameters["baseInstructions"] = json!(request.system_instructions);
-                parameters["developerInstructions"] = Value::Null;
-            }
-            let _ = apply_model_selection(
+            let model = resolve_model(
                 &rpc,
-                &mut parameters,
                 &request.configuration.model,
                 ProviderOperation::ThreadOpen,
             )
             .await?;
-            security.apply_thread(&mut parameters, &request.workspace);
-            if isolated {
-                parameters["approvalPolicy"] = json!("never");
-                parameters["sandbox"] = json!("read-only");
-            }
+            let parameters = OpenThread::new(
+                &request.workspace,
+                History::open(
+                    resume.as_ref().map(|id| id.as_str()),
+                    &request.tools,
+                    isolated,
+                ),
+                &request.system_instructions,
+                &model,
+                &security,
+                Some(&resource_config),
+                isolated,
+            );
             let method = if resume.is_some() {
                 "thread/resume"
             } else {
@@ -431,11 +406,14 @@ impl CodexProvider {
                 result => break result?,
             }
         };
+        let result = ThreadReply::deserialize(&result)
+            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
         let thread_id = result
-            .pointer("/thread/id")
-            .or_else(|| result.get("threadId"))
-            .or_else(|| result.get("thread_id"))
-            .and_then(Value::as_str)
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.id)
+            .or(result.thread_id)
+            .or(result.legacy_id)
             .map(str::to_owned)
             .or_else(|| resume.as_ref().map(|id| id.as_str().to_owned()))
             .ok_or_else(|| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
@@ -453,11 +431,12 @@ impl CodexProvider {
         let mut normalization = CodexNormalization::default();
         normalization.instructions.initialize(
             result
-                .get("instructionSources")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|path| path.as_str().map(str::to_owned))
+                .instruction_sources
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .map(str::to_owned)
                 .collect(),
             Vec::new(),
             &request.workspace,
@@ -480,12 +459,7 @@ impl CodexProvider {
             workspace: request.workspace,
             model: Mutex::new(request.configuration.model.clone()),
             native_confirmation: Mutex::new(native_model_confirmation(&result)?),
-            native_model_provider: Mutex::new(
-                result
-                    .get("modelProvider")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            ),
+            native_model_provider: Mutex::new(result.model_provider.map(str::to_owned)),
             runtime: Mutex::new(runtime),
             rpc: RpcHandle::from_shared(rpc),
             sink,
@@ -653,7 +627,10 @@ impl CodexProvider {
                     resources.skill_path(&rpc, &session.workspace, name),
                 )
                 .await?;
-                native_input.push(json!({"type":"skill","name":name,"path":path}));
+                native_input.push(super::attachments::Input::Skill {
+                    name: name.to_owned(),
+                    path,
+                });
             }
         }
         if let Some(PromptInput::Skill { name, .. }) = request.input.user_input() {
@@ -664,22 +641,19 @@ impl CodexProvider {
                 resources.skill_path(&rpc, &session.workspace, name),
             )
             .await?;
-            native_input.push(json!({"type":"skill","name":name,"path":path}));
+            native_input.push(super::attachments::Input::Skill {
+                name: name.to_owned(),
+                path,
+            });
         }
-        let model = request.configuration.model.clone();
-        let mut params = json!({
-            "threadId":session.history_id().as_str(),
-            "input":native_input.clone(),
-            "clientUserMessageId":native_input_id(&request.submission_id, &request.attempt_id),
-            "serviceTier":model.service_tier,
-            // The status preview needs summaries even when the model catalog defaults omit them.
-            "summary":"concise",
-            "config":{}
-        });
         let rpc = session.rpc.lock().await;
-        let effort = unless_cancelled(
+        let model = unless_cancelled(
             pending,
-            apply_model_selection(&rpc, &mut params, &model, ProviderOperation::TurnStart),
+            resolve_model(
+                &rpc,
+                &request.configuration.model,
+                ProviderOperation::TurnStart,
+            ),
         )
         .await?;
         drop(rpc);
@@ -689,26 +663,6 @@ impl CodexProvider {
             .filter(|block| !block.is_empty())
             .into_iter()
             .collect::<Vec<_>>();
-        // Codex prefers its catalog's mode text over per-turn mode instructions, so this slot
-        // carries only the static open-time text and per-turn context travels as history items.
-        params["collaborationMode"] = json!({
-            "mode":"default",
-            "settings":{
-                "model":params["model"].clone(),
-                "reasoning_effort":effort.clone(),
-                "developer_instructions":session.system_instructions.clone()
-            }
-        });
-        security.apply_turn(&mut params, &session.workspace);
-        super::tool_policy::apply(&mut params);
-        if session.isolated {
-            params["approvalPolicy"] = json!("never");
-            params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
-        } else if session.background {
-            // Harness rejects every Background approval request; the read-only sandbox without
-            // network keeps commands Codex runs unprompted from changing anything.
-            params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
-        }
         let thread_id = session.history_id();
         let rpc = session.rpc.lock().await;
         let mut turn_context = session.turn_context.lock().await;
@@ -725,18 +679,27 @@ impl CodexProvider {
         drop(rpc);
         if !injected {
             // Without developer injection, the instruction block starts the user input instead.
-            if let Some(input) = params["input"].as_array_mut() {
-                input.insert(0, json!({"type":"text","text":developer.concat()}));
-            }
+            native_input.insert(
+                0,
+                super::attachments::Input::Text {
+                    text: developer.concat(),
+                },
+            );
         }
+        let params = requests::StartTurn::new(
+            thread_id.as_str(),
+            native_input,
+            native_input_id(&request.submission_id, &request.attempt_id),
+            &model,
+            &session.system_instructions,
+            security.turn(&session.workspace, session.isolated, session.background),
+        );
         let native_confirmation = session
             .native_confirmation
             .lock()
             .await
             .as_ref()
-            .filter(|model| {
-                Some(model.model_id.as_str()) == params.get("model").and_then(Value::as_str)
-            })
+            .filter(|confirmation| confirmation.model_id.as_str() == model.model)
             .cloned();
         let token = delivery_token(
             &session,
@@ -959,7 +922,6 @@ impl CodexProvider {
         let next_resources =
             CodexResources::new(resources.clone(), next_profile.path().to_path_buf());
         // Validate read-only native defaults and surviving resources while the existing reader remains authoritative.
-        let mut model_parameters = json!({"config":{}});
         let current_rpc = session.rpc.lock().await;
         let prepared = async {
             let thread = session.history_id();
@@ -977,31 +939,32 @@ impl CodexProvider {
                     ProviderFailureKind::ResourceConflict,
                 ));
             }
-            apply_model_selection(
+            resolve_model(
                 &current_rpc,
-                &mut model_parameters,
                 &configuration.model,
                 ProviderOperation::ThreadConfigure,
             )
-            .await?;
-            Ok::<_, ProviderError>(())
+            .await
         }
         .await;
-        if let Err(error) = prepared {
-            let primary = configuration_preflight_error(error);
-            return Err(match next_profile.close() {
-                Ok(()) => primary,
-                Err(error) => {
-                    session.retired_profiles.lock().await.push(next_profile);
-                    combine_primary(
-                        primary,
-                        configuration_preflight_error(
-                            error.into_provider_error(ProviderOperation::ThreadConfigure),
-                        ),
-                    )
-                }
-            });
-        }
+        let model_parameters = match prepared {
+            Ok(model) => model,
+            Err(error) => {
+                let primary = configuration_preflight_error(error);
+                return Err(match next_profile.close() {
+                    Ok(()) => primary,
+                    Err(error) => {
+                        session.retired_profiles.lock().await.push(next_profile);
+                        combine_primary(
+                            primary,
+                            configuration_preflight_error(
+                                error.into_provider_error(ProviderOperation::ThreadConfigure),
+                            ),
+                        )
+                    }
+                });
+            }
+        };
         session.retired_profiles.lock().await.push(next_profile);
         super::operations::mark_changed();
         super::operations::check()?;
@@ -1033,7 +996,8 @@ impl CodexProvider {
         let next_rpc = Arc::new(NativeRpc::new(connection));
         session.retired_rpcs.lock().await.push(next_rpc.clone());
         let resumed = async {
-            initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure).await?;
+            initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)
+                .await?;
             let config = next_resources
                 .configure(&next_rpc, &session.workspace, &retired_aliases)
                 .await?;
@@ -1041,35 +1005,70 @@ impl CodexProvider {
             let model = configuration.model.clone();
             let access = configuration.access.clone();
             let approval = configuration.approval;
-            let mut parameters = match &history {
-                NativeHistory::Virgin(_) => json!({"cwd":session.workspace,"ephemeral":false,"historyMode":"paginated","experimentalRawEvents":true,"developerInstructions":session.system_instructions,"dynamicTools":session.native_tools.iter().map(|tool| json!({"name":tool.name,"description":tool.description,"inputSchema":tool.input_schema})).collect::<Vec<_>>(),"config":{}}),
-                NativeHistory::Established(_) => json!({"threadId":thread_id.as_str(),"cwd":session.workspace,"excludeTurns":true,"developerInstructions":session.system_instructions,"config":{}}),
-            };
-            if !config.is_null() {
-                parameters["config"] = config;
-            }
-            super::tool_policy::apply(&mut parameters);
-            parameters["config"]["thread_unload_delay_secs"] = json!(0);
-            parameters["model"] = model_parameters["model"].clone();
-            parameters["serviceTier"] = model_parameters["serviceTier"].clone();
-            parameters["config"]["model_reasoning_effort"] =
-                model_parameters["config"]["model_reasoning_effort"].clone();
-            security.apply_thread(&mut parameters, &session.workspace);
+            let resume =
+                matches!(&history, NativeHistory::Established(_)).then_some(thread_id.as_str());
+            let parameters = OpenThread::new(
+                &session.workspace,
+                History::open(resume, &session.native_tools, false),
+                &session.system_instructions,
+                &model_parameters,
+                &security,
+                Some(&config),
+                false,
+            );
             // Loaded native threads ignore resume overrides; virgin threads have no
             // rollout at all. Collect the old writer before applying complete settings.
-            release_native_thread_writer(&current_rpc, &thread_id, ProviderOperation::ThreadConfigure).await?;
-            let method = match &history { NativeHistory::Virgin(_) => "thread/start", NativeHistory::Established(_) => "thread/resume" };
-            let applied = next_rpc.request(
-                    method,
-                    parameters,
-                    ProviderOperation::ThreadConfigure,
-                )
+            release_native_thread_writer(
+                &current_rpc,
+                &thread_id,
+                ProviderOperation::ThreadConfigure,
+            )
+            .await?;
+            let method = match &history {
+                NativeHistory::Virgin(_) => "thread/start",
+                NativeHistory::Established(_) => "thread/resume",
+            };
+            let applied = next_rpc
+                .request(method, parameters, ProviderOperation::ThreadConfigure)
                 .await?;
-            let next_id = applied.pointer("/thread/id").and_then(Value::as_str).ok_or_else(|| failure(ProviderOperation::ThreadConfigure, ProviderFailureKind::Protocol))?;
-            let next_id = forge_provider_api::ProviderSessionId::try_from(next_id.to_owned()).map_err(|_| failure(ProviderOperation::ThreadConfigure, ProviderFailureKind::Protocol))?;
-            if matches!(&history, NativeHistory::Established(_)) && next_id != thread_id { return Err(failure(ProviderOperation::ThreadConfigure, ProviderFailureKind::HistoryConflict)); }
-            let model_provider = applied.get("modelProvider").and_then(Value::as_str).map(str::to_owned);
-            Ok::<_, ProviderError>((model, access, approval, next_id, native_model_confirmation(&applied)?, model_provider))
+            let applied = ThreadReply::deserialize(&applied).map_err(|_| {
+                failure(
+                    ProviderOperation::ThreadConfigure,
+                    ProviderFailureKind::Protocol,
+                )
+            })?;
+            let next_id = applied
+                .thread
+                .as_ref()
+                .and_then(|thread| thread.id)
+                .ok_or_else(|| {
+                    failure(
+                        ProviderOperation::ThreadConfigure,
+                        ProviderFailureKind::Protocol,
+                    )
+                })?;
+            let next_id = forge_provider_api::ProviderSessionId::try_from(next_id.to_owned())
+                .map_err(|_| {
+                    failure(
+                        ProviderOperation::ThreadConfigure,
+                        ProviderFailureKind::Protocol,
+                    )
+                })?;
+            if matches!(&history, NativeHistory::Established(_)) && next_id != thread_id {
+                return Err(failure(
+                    ProviderOperation::ThreadConfigure,
+                    ProviderFailureKind::HistoryConflict,
+                ));
+            }
+            let model_provider = applied.model_provider.map(str::to_owned);
+            Ok::<_, ProviderError>((
+                model,
+                access,
+                approval,
+                next_id,
+                native_model_confirmation(&applied)?,
+                model_provider,
+            ))
         }
         .await;
         let (model, access, approval, next_history, native_confirmation, model_provider) =
@@ -1194,13 +1193,13 @@ impl CodexProvider {
         let thread_id = session.history_id().as_str().to_owned();
         let rpc = session.rpc.lock().await;
         let turn_ids = |history: &Value| {
-            history
-                .pointer("/thread/turns")
-                .and_then(Value::as_array)
+            ThreadHistory::deserialize(history)
+                .ok()
+                .map(|read| read.thread.turns)
                 .map(|turns| {
                     turns
                         .iter()
-                        .filter_map(|turn| turn.get("id").and_then(Value::as_str))
+                        .filter_map(|turn| turn.id)
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
                 })
@@ -1208,7 +1207,10 @@ impl CodexProvider {
         let history = rpc
             .request(
                 "thread/read",
-                json!({"threadId":thread_id,"includeTurns":true}),
+                requests::ReadThread {
+                    thread_id: &thread_id,
+                    include_turns: true,
+                },
                 OPERATION,
             )
             .await?;
@@ -1236,14 +1238,20 @@ impl CodexProvider {
         *session.rollback.lock().await = None;
         rpc.request(
             "thread/revert",
-            json!({"threadId":thread_id,"beforeTurnId":first_removed}),
+            requests::Revert {
+                thread_id: &thread_id,
+                before_turn_id: first_removed,
+            },
             OPERATION,
         )
         .await?;
         let history = rpc
             .request(
                 "thread/read",
-                json!({"threadId":thread_id,"includeTurns":true}),
+                requests::ReadThread {
+                    thread_id: &thread_id,
+                    include_turns: true,
+                },
                 OPERATION,
             )
             .await?;
@@ -1322,11 +1330,17 @@ impl CodexProvider {
         let history = rpc
             .request(
                 "thread/read",
-                json!({"threadId":authorization.thread_id,"includeTurns":true}),
+                requests::ReadThread {
+                    thread_id: &authorization.thread_id,
+                    include_turns: true,
+                },
                 ProviderOperation::InputRetract,
             )
             .await?;
-        let Some(turns) = history.pointer("/thread/turns").and_then(Value::as_array) else {
+        let Some(turns) = ThreadHistory::deserialize(&history)
+            .ok()
+            .map(|read| read.thread.turns)
+        else {
             return Ok(Outcome::Unknown);
         };
         let Some(turn) = turns.last() else {
@@ -1339,8 +1353,7 @@ impl CodexProvider {
             .iter()
             .rev()
             .nth(1)
-            .and_then(|turn| turn.get("id"))
-            .and_then(Value::as_str)
+            .and_then(|turn| turn.id)
             .map(str::to_owned);
         // Record uncertainty before native mutation; a lost response never authorizes a second rollback.
         super::operations::mark_changed();
@@ -1349,7 +1362,10 @@ impl CodexProvider {
         if let Err(error) = rpc
             .request(
                 "thread/revert",
-                json!({"threadId":authorization.thread_id,"beforeTurnId":authorization.turn_id.as_str()}),
+                requests::Revert {
+                    thread_id: &authorization.thread_id,
+                    before_turn_id: authorization.turn_id.as_str(),
+                },
                 ProviderOperation::InputRetract,
             )
             .await
@@ -1372,7 +1388,10 @@ impl CodexProvider {
         let history = match rpc
             .request(
                 "thread/read",
-                json!({"threadId":authorization.thread_id,"includeTurns":true}),
+                requests::ReadThread {
+                    thread_id: &authorization.thread_id,
+                    include_turns: true,
+                },
                 ProviderOperation::InputRetract,
             )
             .await
@@ -1383,17 +1402,14 @@ impl CodexProvider {
                 return Ok(Outcome::Unknown);
             }
         };
-        let checked = history
-            .pointer("/thread/turns")
-            .and_then(Value::as_array)
+        let checked = ThreadHistory::deserialize(&history)
+            .ok()
+            .map(|read| read.thread.turns)
             .is_some_and(|turns| {
-                !turns.iter().any(|turn| {
-                    turn.get("id").and_then(Value::as_str) == Some(request.boundary.as_str())
-                }) && turns
-                    .last()
-                    .and_then(|turn| turn.get("id"))
-                    .and_then(Value::as_str)
-                    == previous.as_deref()
+                !turns
+                    .iter()
+                    .any(|turn| turn.id == Some(request.boundary.as_str()))
+                    && turns.last().and_then(|turn| turn.id) == previous.as_deref()
             });
         if !checked {
             invalidate_retraction(
@@ -1504,20 +1520,21 @@ impl CodexProvider {
             .as_ref()
             .map(|execution| execution.native_turn_id.clone())
             .unwrap_or_else(|| initial_turn.clone());
-        let mut params = json!({
-            "threadId":session.history_id().as_str(),
-            "expectedTurnId":expected_turn_id,
-            "input":super::attachments::input(prompt, request.attachments.iter())
-        });
-        if let Some(submission_id) = &submission_id {
-            params["clientUserMessageId"] = json!(native_input_id(
-                submission_id,
-                covered_input
-                    .as_ref()
-                    .expect("tracked steering retained its checked attempt")
-                    .attempt_id()
-            ));
-        }
+        let thread_id = session.history_id();
+        let params = requests::Steer {
+            thread_id: thread_id.as_str(),
+            expected_turn_id: &expected_turn_id,
+            input: super::attachments::input(prompt, request.attachments.iter()),
+            client_user_message_id: submission_id.as_ref().map(|id| {
+                native_input_id(
+                    id,
+                    covered_input
+                        .as_ref()
+                        .expect("tracked steering retained its checked attempt")
+                        .attempt_id(),
+                )
+            }),
+        };
         let result = session
             .rpc
             .lock()
@@ -1705,13 +1722,17 @@ impl CodexProvider {
             .await
             .request(
                 "thread/backgroundTerminals/terminate",
-                json!(
-                    {"threadId":thread_id,"processId":terminal_id}
-                ),
+                requests::Terminate {
+                    thread_id: thread_id.as_str(),
+                    process_id: &terminal_id,
+                },
                 ProviderOperation::TerminalTerminate,
             )
             .await?;
-        if result.get("terminated").and_then(Value::as_bool) != Some(true) {
+        if !matches!(
+            TerminalTermination::deserialize(&result),
+            Ok(TerminalTermination { terminated: true })
+        ) {
             return Err(failure(
                 ProviderOperation::TerminalTerminate,
                 ProviderFailureKind::Rejected,
@@ -1955,26 +1976,32 @@ impl CodexProvider {
             Some(session) => session.rpc.lock().await.shared(),
             None => self.catalog_connection().await?,
         };
-        let mut parameters = json!({"threadId":thread_id.as_str(),"cwd":request.target.workspace,"excludeTurns":true,"developerInstructions":request.target.system_instructions,"config":{"thread_unload_delay_secs":0}});
-        super::tool_policy::apply(&mut parameters);
-        if let Some(checkpoint) = checkpoint {
-            parameters["lastTurnId"] = json!(checkpoint.as_str());
-        }
-        apply_model_selection(
+        let model = resolve_model(
             &rpc,
-            &mut parameters,
             &request.target.configuration.model,
             ProviderOperation::ThreadFork,
         )
         .await?;
-        security.apply_thread(&mut parameters, &request.target.workspace);
+        let parameters = OpenThread::new(
+            &request.target.workspace,
+            History::Existing {
+                thread_id: thread_id.as_str(),
+                exclude_turns: true,
+                last_turn_id: checkpoint.as_ref().map(|id| id.as_str()),
+            },
+            &request.target.system_instructions,
+            &model,
+            &security,
+            None,
+            false,
+        );
         let result = async {
             let value = rpc
                 .request("thread/fork", parameters, ProviderOperation::ThreadFork)
                 .await?;
-            let id = value
-                .pointer("/thread/id")
-                .and_then(Value::as_str)
+            let id = ThreadReply::deserialize(&value)
+                .ok()
+                .and_then(|reply| reply.thread?.id)
                 .ok_or_else(|| {
                     failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
                 })?;
@@ -2226,7 +2253,9 @@ impl CodexProvider {
                 estimate_rpc
                     .method_request(
                         "account/usage/read",
-                        json!({"threadId":thread.as_str()}),
+                        requests::Thread {
+                            thread_id: thread.as_str(),
+                        },
                         operation,
                     )
                     .await
@@ -2241,7 +2270,15 @@ impl CodexProvider {
             let cleanup = estimate_rpc.close().await;
             match (reply, cleanup) {
                 (Some(MethodReply::Answered(reply)), Ok(())) => {
-                    decode_codex_session_usage(&reply, thread.as_str(), now_ms() / 1000)
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct UsageReply {
+                        thread_usage: CodexThreadUsage,
+                    }
+                    let usage = UsageReply::deserialize(&reply)
+                        .ok()
+                        .map(|reply| reply.thread_usage);
+                    decode_codex_session_usage(usage.as_ref(), thread.as_str(), now_ms() / 1000)
                 }
                 _ => Vec::new(),
             }
@@ -2309,13 +2346,16 @@ impl CodexProvider {
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
         let (rpc, workspace, _) = self.query_connection(context).await?;
         let catalog = rpc
-            .request(
+            .request_typed(
                 "skills/list",
-                json!({"cwd":workspace,"forceReload":false}),
+                requests::ListSkills {
+                    cwd: &workspace,
+                    force_reload: false,
+                },
                 ProviderOperation::SkillList,
             )
             .await?;
-        Ok(crate::catalog::parse_skill_catalog(&catalog))
+        Ok(crate::catalog::parse_skill_catalog(catalog))
     }
 
     /// Read configured definitions or observe readiness without applying resource configuration.
@@ -2351,9 +2391,12 @@ impl CodexProvider {
             None
         };
         let config = rpc
-            .request(
+            .request_typed(
                 "config/read",
-                json!({"cwd":workspace,"includeLayers":false}),
+                requests::ReadConfig {
+                    cwd: &workspace,
+                    include_layers: Some(false),
+                },
                 ProviderOperation::McpList,
             )
             .await?;
@@ -2365,19 +2408,17 @@ impl CodexProvider {
             let mut cursor = None::<String>;
             let mut seen = std::collections::HashSet::new();
             loop {
-                let params = json!({"detail":"toolsAndAuthOnly","cursor":cursor,"serverName":native_name,"threadId":thread.as_str()});
-                let page = rpc
-                    .request("mcpServerStatus/list", params, ProviderOperation::McpList)
+                let params = requests::ServerStatus {
+                    detail: "toolsAndAuthOnly",
+                    cursor: cursor.as_deref(),
+                    server_name: &native_name,
+                    thread_id: thread.as_str(),
+                };
+                let page: crate::catalog::ServerPage = rpc
+                    .request_typed("mcpServerStatus/list", params, ProviderOperation::McpList)
                     .await?;
-                rows.extend(
-                    page.get("data")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .ok_or_else(|| {
-                            failure(ProviderOperation::McpList, ProviderFailureKind::Protocol)
-                        })?,
-                );
-                let Some(next) = page.get("nextCursor").and_then(Value::as_str) else {
+                rows.extend(page.data);
+                let Some(next) = page.next_cursor else {
                     break;
                 };
                 if !seen.insert(next.to_owned()) {
@@ -2386,16 +2427,13 @@ impl CodexProvider {
                         ProviderFailureKind::Protocol,
                     ));
                 }
-                cursor = Some(next.to_owned());
+                cursor = Some(next);
             }
-            if rows
-                .iter()
-                .any(|row| row["name"] == native_name && row["runtimeStatus"].is_string())
-            {
+            if rows.iter().any(|row| row.acknowledges(&native_name)) {
                 reconcile = Some((thread, before, native_name));
             }
         }
-        let parsed = crate::catalog::parse_mcp_catalog(&json!({"data":rows}), &config);
+        let parsed = crate::catalog::parse_mcp_catalog(rows, config);
         if let Some((thread, before, name)) = reconcile
             && let Some(row) = parsed.iter().find(|row| row.name == name)
         {
@@ -3558,23 +3596,27 @@ async fn read_codex_quota(
         // Old parsers can silently ignore threadId. Require proof that the selector is parsed
         // before trusting limits on a thread whose account differs from the server default.
         let probe = rpc
-            .method_request(method, json!({"threadId":"invalid"}), operation)
+            .method_request(
+                method,
+                requests::Thread {
+                    thread_id: "invalid",
+                },
+                operation,
+            )
             .await?;
         if !matches!(probe, MethodReply::InvalidUsageThread) {
             return Ok(None);
         }
     }
-    let params = if known_legacy {
-        Value::Null
-    } else {
-        json!({"threadId":thread})
-    };
+    let params = (!known_legacy).then_some(requests::Thread { thread_id: thread });
     let mut reply = rpc.method_request(method, params, operation).await?;
     if !known_legacy && account_scope && matches!(reply, MethodReply::LegacyUsageParameters) {
-        reply = rpc.method_request(method, Value::Null, operation).await?;
+        reply = rpc.method_request(method, (), operation).await?;
     }
     match reply {
-        MethodReply::Answered(reply) => decode_codex_usage(reply),
+        MethodReply::Answered(reply) => serde_json::from_value(reply)
+            .map(decode_codex_usage)
+            .map_err(|_| failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol)),
         MethodReply::UnknownMethod | MethodReply::UsageUnavailable => Ok(None),
         MethodReply::LegacyUsageParameters | MethodReply::InvalidUsageThread => {
             Err(failure(operation, ProviderFailureKind::Protocol))
@@ -3584,36 +3626,78 @@ async fn read_codex_quota(
 
 async fn same_codex_account(rpc: &NativeRpc, workspace: &str) -> Result<bool, ProviderError> {
     let operation = ProviderOperation::UsageRead;
-    let defaults = rpc.request("config/read", json!({}), operation).await?;
-    let project = rpc
-        .request("config/read", json!({"cwd":workspace}), operation)
+    let defaults = rpc
+        .request("config/read", requests::Empty {}, operation)
         .await?;
+    let project = rpc
+        .request(
+            "config/read",
+            requests::ReadConfig {
+                cwd: workspace,
+                include_layers: None,
+            },
+            operation,
+        )
+        .await?;
+    let (Ok(defaults), Ok(project)) = (
+        AccountScope::deserialize(defaults),
+        AccountScope::deserialize(project),
+    ) else {
+        return Ok(false);
+    };
     Ok(codex_account_scope_matches(&defaults, &project))
 }
 
-fn codex_account_scope_matches(defaults: &Value, project: &Value) -> bool {
-    let configs = [defaults.get("config"), project.get("config")];
-    configs.iter().all(|config| {
-        config.is_some_and(|config| {
-            let provider = config.get("model_provider");
-            // Codex can include its default backend URL in the effective config.
-            let chatgpt_base = config.get("chatgpt_base_url");
-            (matches!(provider, Some(Value::Null))
-                || provider.and_then(Value::as_str) == Some("openai"))
-                && config.get("openai_base_url").is_none_or(Value::is_null)
-                && (chatgpt_base.is_none_or(Value::is_null)
-                    || matches!(
-                        chatgpt_base.and_then(Value::as_str),
-                        Some(
-                            "https://chatgpt.com/backend-api" | "https://chatgpt.com/backend-api/"
-                        )
-                    ))
+#[derive(Deserialize)]
+struct AccountScope {
+    config: AccountConfig,
+}
+
+#[derive(Deserialize)]
+struct AccountConfig {
+    // Missing provider metadata cannot establish that Codex selected the default account.
+    #[serde(deserialize_with = "Option::deserialize")]
+    model_provider: Option<String>,
+    openai_base_url: Option<serde::de::IgnoredAny>,
+    chatgpt_base_url: Option<String>,
+    model_providers: Option<ModelProviders>,
+    #[serde(default)]
+    forced_chatgpt_workspace_id: WorkspaceScope,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(untagged)]
+enum WorkspaceScope {
+    #[default]
+    #[serde(skip)]
+    Unspecified,
+    Cleared(()),
+    Selected(String),
+}
+
+#[derive(Deserialize)]
+struct ModelProviders {
+    openai: Option<serde::de::IgnoredAny>,
+}
+
+fn codex_account_scope_matches(defaults: &AccountScope, project: &AccountScope) -> bool {
+    [&defaults.config, &project.config]
+        .into_iter()
+        .all(|config| {
+            matches!(config.model_provider.as_deref(), None | Some("openai"))
+                && config.openai_base_url.is_none()
+                && matches!(
+                    config.chatgpt_base_url.as_deref(),
+                    None | Some(
+                        "https://chatgpt.com/backend-api" | "https://chatgpt.com/backend-api/"
+                    )
+                )
                 && config
-                    .pointer("/model_providers/openai")
-                    .is_none_or(Value::is_null)
+                    .model_providers
+                    .as_ref()
+                    .is_none_or(|providers| providers.openai.is_none())
         })
-    }) && defaults.pointer("/config/forced_chatgpt_workspace_id")
-        == project.pointer("/config/forced_chatgpt_workspace_id")
+        && defaults.config.forced_chatgpt_workspace_id == project.config.forced_chatgpt_workspace_id
 }
 
 #[derive(serde::Deserialize)]
@@ -3708,9 +3792,7 @@ enum CodexResetStatus {
     Other,
 }
 
-fn decode_codex_usage(reply: Value) -> Result<Option<ProviderUsage>, ProviderError> {
-    let reply: CodexQuotaReply = serde_json::from_value(reply)
-        .map_err(|_| failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol))?;
+fn decode_codex_usage(reply: CodexQuotaReply) -> Option<ProviderUsage> {
     let observed_at = now_ms() / 1000;
     let primary_id = reply
         .rate_limits
@@ -3756,9 +3838,9 @@ fn decode_codex_usage(reply: Value) -> Result<Option<ProviderUsage>, ProviderErr
         }),
     });
     if groups.is_empty() && earned_resets.is_none() && plan.is_none() {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(ProviderUsage {
+    Some(ProviderUsage {
         plan: plan
             .as_deref()
             .filter(|plan| !plan.is_empty())
@@ -3768,7 +3850,7 @@ fn decode_codex_usage(reply: Value) -> Result<Option<ProviderUsage>, ProviderErr
         observed_at: Some(observed_at),
         groups,
         earned_resets,
-    }))
+    })
 }
 
 fn codex_plan_name(plan: &str) -> String {
@@ -3942,15 +4024,11 @@ struct CodexThreadUsage {
 }
 
 fn decode_codex_session_usage(
-    reply: &Value,
+    reply: Option<&CodexThreadUsage>,
     thread_id: &str,
     observed_at: i64,
 ) -> Vec<SessionUsageAmount> {
-    let Some(usage) = reply
-        .get("threadUsage")
-        .and_then(|usage| CodexThreadUsage::deserialize(usage).ok())
-        .filter(|usage| usage.thread_id == thread_id)
-    else {
+    let Some(usage) = reply.filter(|usage| usage.thread_id == thread_id) else {
         return Vec::new();
     };
     [
@@ -3985,26 +4063,70 @@ fn decode_codex_session_usage(
     .collect()
 }
 
-/// Preserve a model positively reported by native startup rather than inferring a configured default.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadReply<'a> {
+    #[serde(borrow)]
+    thread: Option<NativeIdentity<'a>>,
+    thread_id: Option<&'a str>,
+    #[serde(rename = "thread_id")]
+    legacy_id: Option<&'a str>,
+    model_provider: Option<&'a str>,
+    #[serde(default, deserialize_with = "reported_model")]
+    model: Option<Option<&'a str>>,
+    #[serde(borrow)]
+    instruction_sources: Option<Vec<&'a str>>,
+}
+
+#[derive(Deserialize)]
+struct NativeIdentity<'a> {
+    id: Option<&'a str>,
+    #[serde(default, deserialize_with = "reported_model")]
+    model: Option<Option<&'a str>>,
+}
+
+// An explicit null overrides any model reported at the other level.
+fn reported_model<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<&'de str>>, D::Error> {
+    Option::<&str>::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnReply<'a> {
+    turn_id: Option<&'a str>,
+    #[serde(borrow)]
+    turn: Option<NativeIdentity<'a>>,
+    #[serde(default, deserialize_with = "reported_model")]
+    model: Option<Option<&'a str>>,
+}
+
 fn native_model_confirmation(
-    snapshot: &Value,
+    snapshot: &ThreadReply<'_>,
 ) -> Result<Option<forge_provider_api::ResolvedModel>, ProviderError> {
-    let model = snapshot
-        .get("model")
-        .or_else(|| snapshot.pointer("/thread/model"));
-    match model {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(model)) => Ok(Some(forge_provider_api::ResolvedModel {
-            model_id: forge_provider_api::ModelId::new(model).map_err(|_| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
-            })?,
-            observed_at_ms: now_ms(),
-        })),
-        Some(_) => Err(failure(
-            ProviderOperation::ThreadOpen,
-            ProviderFailureKind::Protocol,
-        )),
-    }
+    resolve_native_model(
+        snapshot
+            .model
+            .or_else(|| snapshot.thread.as_ref()?.model)
+            .flatten(),
+        ProviderOperation::ThreadOpen,
+    )
+}
+
+fn resolve_native_model(
+    model: Option<&str>,
+    operation: ProviderOperation,
+) -> Result<Option<forge_provider_api::ResolvedModel>, ProviderError> {
+    model
+        .map(|model| {
+            Ok(forge_provider_api::ResolvedModel {
+                model_id: forge_provider_api::ModelId::new(model)
+                    .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?,
+                observed_at_ms: now_ms(),
+            })
+        })
+        .transpose()
 }
 
 /// Keep a validated native turn identifier private to the Codex transport boundary.
@@ -4297,21 +4419,21 @@ impl CodexBinding {
             .await
             .request(
                 "thread/read",
-                json!({"threadId":history.as_str(),"includeTurns":true}),
+                requests::ReadThread {
+                    thread_id: history.as_str(),
+                    include_turns: true,
+                },
                 operation,
             )
             .await?;
-        Ok(
-            reply.pointer("/thread/id").and_then(Value::as_str) == Some(history.as_str())
-                && reply
-                    .pointer("/thread/turns")
-                    .and_then(Value::as_array)
-                    .is_some_and(|turns| {
-                        turns.iter().any(|turn| {
-                            turn.get("id").and_then(Value::as_str) == Some(checkpoint.as_str())
-                        })
-                    }),
-        )
+        Ok(ThreadHistory::deserialize(&reply).is_ok_and(|read| {
+            read.thread.id == Some(history.as_str())
+                && read
+                    .thread
+                    .turns
+                    .iter()
+                    .any(|turn| turn.id == Some(checkpoint.as_str()))
+        }))
     }
 
     /// Preserve the exact reason new input cannot use a revoked generation.
@@ -4749,7 +4871,10 @@ async fn interrupt_native(
             .await
             .request(
                 "turn/interrupt",
-                json!({"threadId":thread_id,"turnId":turn_id.as_str()}),
+                requests::Interrupt {
+                    thread_id,
+                    turn_id: turn_id.as_str(),
+                },
                 ProviderOperation::TurnInterrupt,
             )
             .await
@@ -4768,7 +4893,10 @@ async fn interrupt_native(
                 .await
                 .request(
                     "turn/interrupt",
-                    json!({"threadId":thread_id,"turnId":turn_id.as_str()}),
+                    requests::Interrupt {
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                    },
                     ProviderOperation::TurnInterrupt,
                 )
                 .await
@@ -4817,18 +4945,16 @@ async fn initialize_connection(
         provider = "codex", phase = "initialize");
     let result = async {
         let initialized = rpc
-        .request(
-            "initialize",
-            json!({
-                "clientInfo":{"name":"forge","title":"Forge","version":env!("CARGO_PKG_VERSION")},
-                "capabilities":{"experimentalApi":true}
-            }),
-            operation,
-        )
-        .await?;
-        let reported = initialized
-            .get("userAgent")
-            .and_then(Value::as_str)
+            .request("initialize", requests::Initialize::FORGE, operation)
+            .await?;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Initialization<'a> {
+            user_agent: &'a str,
+        }
+        let reported = Initialization::deserialize(&initialized)
+            .ok()
+            .map(|reply| reply.user_agent)
             .and_then(|agent| agent.split_whitespace().next())
             .and_then(|product| product.split_once('/').map(|(_, version)| version));
         let requirement = forge_provider_api::version::RuntimeRequirement::new(
@@ -4840,7 +4966,7 @@ async fn initialize_connection(
             semver::Version::new(0, 164, 0),
         );
         let validated = requirement.validate(reported)?;
-        rpc.notify("initialized", Value::Null).await?;
+        rpc.notify("initialized", ()).await?;
         Ok(validated)
     }
     .await;
@@ -4866,22 +4992,126 @@ fn negotiated_capabilities(
     capabilities
 }
 
+#[derive(Deserialize, Default)]
+struct NativeNotice<'a> {
+    method: Option<&'a str>,
+    #[serde(default, deserialize_with = "callback_id")]
+    id: Option<Value>,
+    #[serde(borrow)]
+    params: Option<NoticeParameters<'a>>,
+}
+
+fn callback_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct NoticeParameters<'a> {
+    thread_id: Option<&'a str>,
+    turn_id: Option<&'a str>,
+    item_id: Option<&'a str>,
+    #[serde(borrow)]
+    turn: Option<NoticeTurn<'a>>,
+}
+
+#[derive(Deserialize)]
+struct NoticeTurn<'a> {
+    id: Option<&'a str>,
+}
+
+impl<'a> NoticeParameters<'a> {
+    fn turn_id(&self) -> Option<&'a str> {
+        self.turn.as_ref().and_then(|turn| turn.id).or(self.turn_id)
+    }
+}
+
+#[derive(Deserialize)]
+struct CompletionNotice<'a> {
+    #[serde(borrow)]
+    params: CompletionParameters<'a>,
+}
+
+#[derive(Deserialize)]
+struct CompletionParameters<'a> {
+    #[serde(borrow)]
+    turn: Option<TurnCompletion<'a>>,
+    #[serde(borrow)]
+    error: Option<crate::retry::Failure<'a>>,
+}
+
+#[derive(Deserialize)]
+struct TurnCompletion<'a> {
+    #[serde(borrow)]
+    error: Option<crate::retry::Failure<'a>>,
+}
+
+#[derive(Default)]
+struct Completion {
+    message: Option<String>,
+    category: Option<forge_provider_api::retry::RetryCategory>,
+}
+
+impl CompletionNotice<'_> {
+    fn into_completion(self) -> Completion {
+        let error = self
+            .params
+            .turn
+            .map_or(self.params.error, |turn| turn.error);
+        Completion {
+            message: error
+                .as_ref()
+                .and_then(|error| error.message)
+                .map(str::to_owned),
+            category: error.as_ref().and_then(crate::retry::transient_category),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ThreadHistory<'a> {
+    #[serde(borrow)]
+    thread: LoggedThread<'a>,
+}
+
+#[derive(Deserialize)]
+struct LoggedThread<'a> {
+    id: Option<&'a str>,
+    #[serde(borrow)]
+    turns: Vec<LoggedTurn<'a>>,
+}
+
+#[derive(Deserialize)]
+struct LoggedTurn<'a> {
+    id: Option<&'a str>,
+    status: Option<&'a str>,
+    #[serde(borrow)]
+    items: Option<Vec<LoggedItem<'a>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoggedItem<'a> {
+    r#type: Option<&'a str>,
+    client_id: Option<&'a str>,
+}
+
 /// Check that a whole-turn rollback removes exactly one identified cancelled host input.
-fn retractable_turn(turn: &Value, request: &forge_provider_api::InputRetractRequest) -> bool {
-    if turn.get("id").and_then(Value::as_str) != Some(request.boundary.as_str())
-        || !matches!(
-            turn.get("status").and_then(Value::as_str),
-            Some("interrupted" | "cancelled")
-        )
+fn retractable_turn(
+    turn: &LoggedTurn<'_>,
+    request: &forge_provider_api::InputRetractRequest,
+) -> bool {
+    if turn.id != Some(request.boundary.as_str())
+        || !matches!(turn.status, Some("interrupted" | "cancelled"))
     {
         return false;
     }
-    let Some(items) = turn.get("items").and_then(Value::as_array) else {
+    let Some(items) = &turn.items else {
         return false;
     };
     let inputs = items
         .iter()
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"))
+        .filter(|item| item.r#type == Some("userMessage"))
         .collect::<Vec<_>>();
     // Codex records the user message only once the turn begins sampling, so an interrupt
     // before then leaves the turn without one. The rollback authorization already proved that
@@ -4890,7 +5120,7 @@ fn retractable_turn(turn: &Value, request: &forge_provider_api::InputRetractRequ
     match inputs.as_slice() {
         [] => true,
         [input] => {
-            input.get("clientId").and_then(Value::as_str)
+            input.client_id
                 == Some(native_input_id(&request.submission_id, &request.attempt_id).as_str())
         }
         _ => false,
@@ -4913,6 +5143,51 @@ async fn collect_settled_execution(session: &Arc<CodexBinding>) -> Result<(), Pr
         collect_invocation(session.clone(), scope, task).await?;
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct TerminalTermination {
+    terminated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalPage {
+    data: Vec<TerminalEntry>,
+    #[serde(default, deserialize_with = "terminal_field")]
+    next_cursor: Option<String>,
+}
+
+// A malformed entry still occupies its place in the inventory. Display reports its
+// missing identity, while cleanup only acts on rows with a known tool item.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct TerminalEntry(#[serde(deserialize_with = "terminal_field")] Option<CodexTerminal>);
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CodexTerminal {
+    #[serde(deserialize_with = "terminal_field")]
+    item_id: Option<String>,
+    #[serde(deserialize_with = "terminal_field")]
+    process_id: Option<String>,
+    #[serde(deserialize_with = "terminal_field")]
+    command: Option<String>,
+}
+
+// The RPC response is an in-memory value, so one invalid field cannot consume a sibling.
+fn terminal_field<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    Ok(T::deserialize(input).ok())
+}
+
+impl TerminalPage {
+    fn rows(self) -> impl Iterator<Item = CodexTerminal> {
+        self.data
+            .into_iter()
+            .map(|entry| entry.0.unwrap_or_default())
+    }
 }
 
 /// Read one binding inventory under the same admission guard used by configuration changes.
@@ -4954,31 +5229,40 @@ async fn read_binding_terminals(
                 .await
                 .request(
                     "thread/backgroundTerminals/list",
-                    json!(
-                        {"threadId":thread_id,"limit":100,"cursor":cursor}
-                    ),
+                    requests::Terminals {
+                        thread_id: thread_id.as_str(),
+                        limit: 100,
+                        cursor: cursor.as_deref(),
+                    },
                     ProviderOperation::TerminalList,
                 )
                 .await?;
-            let mut background = page.clone();
-            if let Some(rows) = background.get_mut("data").and_then(Value::as_array_mut) {
-                rows.retain(|row| {
-                    !row.get("itemId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|item| waited.contains(item))
-                });
-            }
-            let parsed = forge_provider_runtime::terminal::parse_snapshot(
-                background.get("data"),
-                "processId",
-                |_| true,
-            )
-            .map_err(|error| {
+            let page = TerminalPage::deserialize(&page).map_err(|_| {
                 forge_provider_api::ProviderFailure::terminal_inventory(
                     ProviderOperation::TerminalList,
-                    error,
+                    forge_provider_api::terminal::TerminalInventoryError::MissingInventory,
                 )
             })?;
+            let rows = page.data.iter().filter_map(|entry| {
+                let row = entry.0.as_ref();
+                if row
+                    .and_then(|row| row.item_id.as_ref())
+                    .is_some_and(|item| waited.contains(item))
+                {
+                    return None;
+                }
+                Some(forge_provider_runtime::terminal::TerminalRow {
+                    id: row.and_then(|row| row.process_id.as_deref()),
+                    command: row.and_then(|row| row.command.as_deref()),
+                })
+            });
+            let parsed =
+                forge_provider_runtime::terminal::parse_snapshot(rows).map_err(|error| {
+                    forge_provider_api::ProviderFailure::terminal_inventory(
+                        ProviderOperation::TerminalList,
+                        error,
+                    )
+                })?;
             for mut row in parsed.terminal {
                 row.id = forge_provider_api::terminal::TerminalId::new(
                     serde_json::to_string(&[session.binding.id.as_str(), row.id.as_str()])
@@ -4991,7 +5275,7 @@ async fn read_binding_terminals(
                 )?;
                 terminal.push(row);
             }
-            let Some(next) = page.get("nextCursor").and_then(Value::as_str) else {
+            let Some(next) = page.next_cursor.as_deref() else {
                 break;
             };
             if !seen.insert(next.to_owned()) {
@@ -5122,12 +5406,20 @@ async fn release_native_thread_writer(
         let response = rpc
             .request(
                 "thread/unsubscribe",
-                json!({"threadId":target.as_str()}),
+                requests::Thread {
+                    thread_id: target.as_str(),
+                },
                 operation,
             )
             .await?;
+        #[derive(Deserialize)]
+        struct UnsubscribeReply<'a> {
+            status: &'a str,
+        }
         if !matches!(
-            response.get("status").and_then(Value::as_str),
+            UnsubscribeReply::deserialize(&response)
+                .ok()
+                .map(|reply| reply.status),
             Some("unsubscribed" | "notSubscribed" | "notLoaded")
         ) {
             return Err(uncertain(ProviderFailureKind::Protocol));
@@ -5138,26 +5430,29 @@ async fn release_native_thread_writer(
             let page = rpc
                 .request(
                     "thread/loaded/list",
-                    json!({"limit":100,"cursor":cursor}),
+                    requests::Page {
+                        limit: 100,
+                        cursor: cursor.as_deref(),
+                    },
                     operation,
                 )
                 .await?;
-            let rows = page
-                .get("data")
-                .and_then(Value::as_array)
-                .ok_or_else(|| uncertain(ProviderFailureKind::Protocol))?;
-            if rows.iter().any(|row| row.as_str().is_none()) {
-                return Err(uncertain(ProviderFailureKind::Protocol));
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct LoadedThreads<'a> {
+                #[serde(borrow)]
+                data: Vec<&'a str>,
+                next_cursor: Option<&'a str>,
             }
-            if rows.iter().any(|row| row.as_str() == Some(target.as_str())) {
+            let page = LoadedThreads::deserialize(&page)
+                .map_err(|_| uncertain(ProviderFailureKind::Protocol))?;
+            if page.data.contains(&target.as_str()) {
                 break true;
             }
-            let next = match page.get("nextCursor") {
-                None | Some(Value::Null) => break false,
-                Some(Value::String(next)) if !next.is_empty() => next,
-                Some(_) => return Err(uncertain(ProviderFailureKind::Protocol)),
+            let Some(next) = page.next_cursor else {
+                break false;
             };
-            if !seen.insert(next.to_owned()) {
+            if next.is_empty() || !seen.insert(next.to_owned()) {
                 return Err(uncertain(ProviderFailureKind::Protocol));
             }
             cursor = Some(next.to_owned());
@@ -5222,7 +5517,9 @@ async fn observe_compaction(
         .await
         .request(
             "thread/compact/start",
-            json!({"threadId":thread_id}),
+            requests::Thread {
+                thread_id: thread_id.as_str(),
+            },
             ProviderOperation::ThreadCompact,
         )
         .await?;
@@ -5342,9 +5639,10 @@ async fn fence_unobserved_acceptance(
             .await
             .request(
                 "turn/interrupt",
-                json!({
-                    "threadId":thread_id,"turnId":turn_id
-                }),
+                requests::Interrupt {
+                    thread_id: thread_id.as_str(),
+                    turn_id,
+                },
                 ProviderOperation::TurnInterrupt,
             )
             .await
@@ -5409,7 +5707,7 @@ async fn observe_execution(
     let mut native_cleanup_failed = false;
     let mut cleanup_errors = Vec::new();
     let mut descendants = super::descendants::DescendantTracker::default();
-    let mut parent_terminal = None::<Value>;
+    let mut parent_terminal = None::<Completion>;
     let mut root_completion = None;
     let mut active_parent_turn = Some(native_address.turn_id.clone());
     let mut queued = std::mem::take(&mut *session.pending_messages.lock().await);
@@ -5447,11 +5745,10 @@ async fn observe_execution(
             }
         };
         session.mcp_context.lock().await.normalize(&mut message);
-        let params = message.get("params").unwrap_or(&Value::Null);
-        if message["method"]
-            .as_str()
-            .is_some_and(|method| method.eq_ignore_ascii_case("error"))
-        {
+        let NativeNotice { method, id, params } =
+            NativeNotice::deserialize(&message).unwrap_or_default();
+        let params = params.unwrap_or_default();
+        if method.is_some_and(|method| method.eq_ignore_ascii_case("error")) {
             let result = async {
                 let events = session
                     .normalization
@@ -5484,27 +5781,29 @@ async fn observe_execution(
         }
         descendants.observe(&message, &native_address.thread_id);
         session.approval_context.observe(&message);
-        if message.get("method").is_some() && message.get("id").is_some() {
+        if method.is_some()
+            && let Some(callback_id) = id
+        {
             if cancelled || session.is_fenced() {
                 session
                     .rpc
                     .lock()
                     .await
-                    .reject_request(message.get("id").unwrap_or(&Value::Null))
+                    .reject_request(&callback_id)
                     .await?;
                 continue;
             }
-            let request_thread = params.get("threadId").and_then(Value::as_str);
+            let request_thread = params.thread_id;
             if request_thread.is_some_and(|thread| thread != native_address.thread_id) {
                 session
                     .rpc
                     .lock()
                     .await
-                    .reject_request(&message["id"])
+                    .reject_request(&callback_id)
                     .await?;
                 continue;
             }
-            let callback_id = message.get("id").cloned().unwrap_or(Value::Null);
+
             let handled = tokio::select! {
                 biased;
                 signal = cancel.recv(), if !cancelled => {
@@ -5532,39 +5831,27 @@ async fn observe_execution(
             }
             continue;
         }
-        let terminal = if params.get("threadId").and_then(Value::as_str)
-            == Some(native_address.thread_id.as_str())
-            && message.get("method").and_then(Value::as_str) == Some("turn/completed")
-            && params
-                .pointer("/turn/id")
-                .or_else(|| params.get("turnId"))
-                .and_then(Value::as_str)
-                .map(NativeTurnId::new)
-                .transpose()?
-                == active_parent_turn
+        let terminal = if params.thread_id == Some(native_address.thread_id.as_str())
+            && method == Some("turn/completed")
+            && params.turn_id().map(NativeTurnId::new).transpose()? == active_parent_turn
         {
             Some(
-                params
-                    .pointer("/turn")
-                    .cloned()
-                    .unwrap_or_else(|| params.clone()),
+                CompletionNotice::deserialize(&message)
+                    .map(CompletionNotice::into_completion)
+                    .unwrap_or_default(),
             )
         } else {
             None
         };
-        let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
+        let Some(thread_id) = params.thread_id else {
             continue;
         };
         if thread_id != native_address.thread_id {
             continue;
         }
-        match message.get("method").and_then(Value::as_str) {
+        match method {
             Some("turn/started") => {
-                if let Some(turn_id) = params
-                    .pointer("/turn/id")
-                    .or_else(|| params.get("turnId"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(turn_id) = params.turn_id() {
                     if turn_id != native_address.turn_id.as_str() {
                         return Err(lose_observation(
                             &session,
@@ -5587,12 +5874,7 @@ async fn observe_execution(
                 }
             }
             Some("turn/completed") => {
-                let completed_id = params
-                    .pointer("/turn/id")
-                    .or_else(|| params.get("turnId"))
-                    .and_then(Value::as_str)
-                    .map(NativeTurnId::new)
-                    .transpose()?;
+                let completed_id = params.turn_id().map(NativeTurnId::new).transpose()?;
                 if active_parent_turn.is_some() && active_parent_turn == completed_id {
                     active_parent_turn = None;
                 }
@@ -5694,9 +5976,7 @@ async fn observe_execution(
     };
     let native_outcome = match native_outcome {
         forge_provider_api::turn::TurnOutcome::Failed { error, retry: _ } => {
-            let category = result
-                .get("error")
-                .and_then(crate::retry::transient_category);
+            let category = result.category;
             let replay_sensitive = session.normalization.lock().await.replay_sensitive;
             let permitted = category.filter(|_| !replay_sensitive);
             let retry = match permitted {
@@ -5743,7 +6023,7 @@ async fn observe_execution(
             )?,
         ),
     )
-    .map(|turn| turn.with_failure_message(result["error"]["message"].as_str().map(str::to_owned)))
+    .map(|turn| turn.with_failure_message(result.message))
     .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
 }
 
@@ -5783,9 +6063,10 @@ async fn lose_observation(
                 .await
                 .request(
                     "turn/interrupt",
-                    json!({
-                        "threadId":thread_id,"turnId":turn_id
-                    }),
+                    requests::Interrupt {
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                    },
                     ProviderOperation::TurnInterrupt,
                 )
                 .await
@@ -5887,13 +6168,13 @@ async fn start_background_reader(
                 }
             };
             retained.mcp_context.lock().await.normalize(&mut message);
-            if message.get("method").is_some() && message.get("id").is_some() {
-                retained
-                    .rpc
-                    .lock()
-                    .await
-                    .reject_request(&message["id"])
-                    .await?;
+            if let Ok(NativeNotice {
+                method: Some(_),
+                id: Some(id),
+                ..
+            }) = NativeNotice::deserialize(&message)
+            {
+                retained.rpc.lock().await.reject_request(&id).await?;
                 continue;
             }
             let normalized = {
@@ -5984,32 +6265,30 @@ async fn stop_background_commands(session: &CodexBinding) -> Result<(), Provider
     for (thread_id, item_ids) in &owned {
         let rows = terminal_inventory(session, thread_id).await?;
         for row in rows.into_iter().filter(|row| {
-            row.get("itemId")
-                .and_then(Value::as_str)
+            row.item_id
+                .as_deref()
                 .is_some_and(|id| item_ids.contains(id))
         }) {
-            let process_id = row
-                .get("processId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    failure(
-                        ProviderOperation::ThreadClose,
-                        ProviderFailureKind::Protocol,
-                    )
-                })?;
+            let process_id = row.process_id.as_deref().ok_or_else(|| {
+                failure(
+                    ProviderOperation::ThreadClose,
+                    ProviderFailureKind::Protocol,
+                )
+            })?;
             let result = session
                 .rpc
                 .lock()
                 .await
                 .request(
                     "thread/backgroundTerminals/terminate",
-                    json!({
-                        "threadId":thread_id,"processId":process_id
-                    }),
+                    requests::Terminate {
+                        thread_id,
+                        process_id,
+                    },
                     ProviderOperation::ThreadClose,
                 )
                 .await?;
-            if result.get("terminated").and_then(Value::as_bool).is_none() {
+            if TerminalTermination::deserialize(&result).is_err() {
                 return Err(failure(
                     ProviderOperation::ThreadClose,
                     ProviderFailureKind::Protocol,
@@ -6018,8 +6297,8 @@ async fn stop_background_commands(session: &CodexBinding) -> Result<(), Provider
         }
         let remaining = terminal_inventory(session, thread_id).await?;
         if remaining.iter().any(|row| {
-            row.get("itemId")
-                .and_then(Value::as_str)
+            row.item_id
+                .as_deref()
                 .is_some_and(|id| item_ids.contains(id))
         }) {
             return Err(failure(
@@ -6044,7 +6323,7 @@ async fn stop_background_commands(session: &CodexBinding) -> Result<(), Provider
 async fn terminal_inventory(
     session: &CodexBinding,
     thread_id: &str,
-) -> Result<Vec<Value>, ProviderError> {
+) -> Result<Vec<CodexTerminal>, ProviderError> {
     let mut cursor = None::<String>;
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
@@ -6055,20 +6334,23 @@ async fn terminal_inventory(
             .await
             .request(
                 "thread/backgroundTerminals/list",
-                json!({
-                    "threadId":thread_id,"limit":100,"cursor":cursor
-                }),
+                requests::Terminals {
+                    thread_id,
+                    limit: 100,
+                    cursor: cursor.as_deref(),
+                },
                 ProviderOperation::ThreadClose,
             )
             .await?;
-        let data = page.get("data").and_then(Value::as_array).ok_or_else(|| {
+        let mut page = TerminalPage::deserialize(&page).map_err(|_| {
             failure(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::Protocol,
             )
         })?;
-        rows.extend(data.iter().cloned());
-        let Some(next) = page.get("nextCursor").and_then(Value::as_str) else {
+        let next = page.next_cursor.take();
+        rows.extend(page.rows());
+        let Some(next) = next else {
             break;
         };
         if !seen.insert(next.to_owned()) {
@@ -6077,7 +6359,7 @@ async fn terminal_inventory(
                 ProviderFailureKind::Protocol,
             ));
         }
-        cursor = Some(next.to_owned());
+        cursor = Some(next);
     }
     Ok(rows)
 }
@@ -6105,40 +6387,31 @@ async fn callback_subject(
 async fn handle_native_request(
     session: &CodexBinding,
     request: &Arc<PromptRequest>,
-    mut message: Value,
+    message: Value,
 ) -> Result<(), ProviderError> {
-    if session.is_fenced() || session.isolated {
-        return session
-            .rpc
-            .lock()
-            .await
-            .reject_request(message.get("id").unwrap_or(&Value::Null))
-            .await;
+    #[derive(Deserialize)]
+    struct NativeCallback<'a> {
+        id: Value,
+        method: &'a str,
+        #[serde(default)]
+        params: Value,
     }
-    let id = message
-        .get("id")
-        .cloned()
-        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-    let method = message
-        .get("method")
-        .and_then(Value::as_str)
-        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-    let params = message.get("params").unwrap_or(&Value::Null);
+    let NativeCallback { id, method, params } = NativeCallback::deserialize(&message)
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+    if session.is_fenced() || session.isolated {
+        return session.rpc.lock().await.reject_request(&id).await;
+    }
     if session
         .normalization
         .lock()
         .await
-        .validate_callback(params, &request.scope)
+        .validate_callback(&params, &request.scope)
         .is_err()
     {
         return session.rpc.lock().await.reject_request(&id).await;
     }
     let response = match method {
         "item/tool/call" => {
-            let params = message
-                .get_mut("params")
-                .map(Value::take)
-                .unwrap_or(Value::Null);
             let mut call = super::decode::dynamic_tool_call(params).map_err(|_| {
                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
             })?;
@@ -6211,7 +6484,10 @@ async fn handle_native_request(
         | "item/fileChange/requestApproval"
         | "item/permissions/requestApproval"
         | "mcpServer/elicitation/request" => {
-            let subject = callback_subject(session, request, params["itemId"].as_str()).await;
+            let params = NoticeParameters::deserialize(&params).map_err(|_| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+            })?;
+            let subject = callback_subject(session, request, params.item_id).await;
             let prepared = session
                 .approval_context
                 .prepare(&message, subject)
@@ -6240,7 +6516,7 @@ async fn handle_native_request(
                 PermissionResponse::Allow | PermissionResponse::Deny { reason: None } => None,
             };
             if let Some(refusal) = refusal
-                && let Some(native_item_id) = params["itemId"].as_str()
+                && let Some(native_item_id) = params.item_id
                 && let Some(turn_id) = request.scope.turn_id().ok()
             {
                 session.normalization.lock().await.approval_refusal_record(
@@ -6267,8 +6543,8 @@ async fn handle_native_request(
             if let PermissionResponse::Deny {
                 reason: Some(reason),
             } = &decision
-                && let Some(thread) = params["threadId"]
-                    .as_str()
+                && let Some(thread) = params
+                    .thread_id
                     .and_then(|thread| forge_provider_api::ProviderSessionId::try_from(thread).ok())
             {
                 let rpc = session.rpc.lock().await;
@@ -6337,7 +6613,6 @@ fn validate_model_selection(selection: &ModelSelection) -> Result<(), ProviderEr
     Ok(())
 }
 
-/// Resolve native catalog defaults and encode validated model controls.
 /// Await one turn-start preparation request unless the input's cancellation arrives first.
 ///
 /// Before `turn/start`, preparation asks the runtime for its model list, resolves skill paths,
@@ -6359,14 +6634,13 @@ async fn unless_cancelled<Output>(
     }
 }
 
-async fn apply_model_selection(
+/// Resolve native catalog defaults before encoding the thread or turn.
+async fn resolve_model(
     rpc: &NativeRpc,
-    parameters: &mut Value,
     selection: &ModelSelection,
     operation: ProviderOperation,
-) -> Result<Option<String>, ProviderError> {
+) -> Result<Model, ProviderError> {
     validate_model_selection(selection)?;
-    parameters["serviceTier"] = json!(selection.service_tier);
     let models = rpc.models(operation).await?;
     let selected = match selection.model.as_deref() {
         Some(id) => models.iter().find(|model| model.id == id),
@@ -6377,7 +6651,6 @@ async fn apply_model_selection(
         .service_tier
         .validate_model(selected)
         .map_err(|_| failure(operation, ProviderFailureKind::Policy))?;
-    parameters["model"] = json!(selected.id);
     let reasoning = match &selection.reasoning {
         ReasoningSelection::Default => selected.default_reasoning.clone(),
         ReasoningSelection::Level(level) => {
@@ -6388,11 +6661,11 @@ async fn apply_model_selection(
         }
         ReasoningSelection::Lowest => selected.reasoning.first().cloned(),
     };
-    if !parameters["config"].is_object() {
-        parameters["config"] = json!({});
-    }
-    parameters["config"]["model_reasoning_effort"] = json!(reasoning);
-    Ok(reasoning)
+    Ok(Model {
+        model: selected.id.clone(),
+        service_tier: selection.service_tier,
+        reasoning,
+    })
 }
 
 /// Deliver restricted activity through the writer retained for the exact original object owner.
@@ -6433,25 +6706,22 @@ async fn await_admission(
         tokio::select! {
             result = &mut response => {
                 let result = result?;
-                let turn_id = result.get("turnId").or_else(|| result.pointer("/turn/id")).and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-                let turn_id = turn_id.to_owned();
-                let model = match result.pointer("/turn/model").or_else(|| result.get("model")) {
-                    Some(Value::String(model)) => Some(forge_provider_api::ResolvedModel { model_id: forge_provider_api::ModelId::new(model).map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?, observed_at_ms: now_ms() }),
-                    None | Some(Value::Null) => None,
-                    Some(_) => return Err(failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)),
-                };
+                let result = TurnReply::deserialize(&result).map_err(|_|failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+                let turn_id = result.turn_id.or_else(||result.turn.as_ref()?.id).filter(|id| !id.is_empty()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?.to_owned();
+                let model = resolve_native_model(result.turn.and_then(|turn|turn.model).or(result.model).flatten(),ProviderOperation::TurnStart)?;
                 return Ok(NativeAdmission { turn_id, initial_messages, model, started_at_ms: now_ms() });
             }
             message = rpc.receive() => {
                 let message = message?;
-                if message.get("method").and_then(Value::as_str) == Some("account/chatgptAuthTokens/refresh") && message.get("id").is_some() {
+                let NativeNotice{method,id,params}=NativeNotice::deserialize(&message).unwrap_or_default();
+                if method == Some("account/chatgptAuthTokens/refresh") && id.is_some() {
                     handle_native_request(session, request, message).await?;
                     continue;
                 }
-                let params = message.get("params").unwrap_or(&Value::Null);
-                let turn_id = if message.get("method").and_then(Value::as_str) == Some("turn/started")
-                    && params.get("threadId").and_then(Value::as_str) == Some(thread_id.as_str()) {
-                    params.pointer("/turn/id").or_else(|| params.get("turnId")).and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned)
+                let params = params.unwrap_or_default();
+                let turn_id = if method == Some("turn/started")
+                    && params.thread_id == Some(thread_id.as_str()) {
+                    params.turn_id().filter(|id| !id.is_empty()).map(str::to_owned)
                 } else { None };
                 initial_messages.push(message);
                 if let Some(turn_id) = turn_id {
@@ -6554,60 +6824,107 @@ fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderE
         .into()
 }
 
-/// Apply documented controls for a temporary text conversation.
-fn isolated_config() -> Value {
-    json!({"web_search":"disabled", "project_doc_max_bytes":0})
-}
-
 #[cfg(test)]
 mod quota_tests {
     use super::*;
 
     #[test]
     fn usage_accepts_codex_default_chatgpt_endpoint_for_account_scope() {
-        let defaults = json!({"config":{"model_provider":null}});
-        let mut project = json!({"config":{
-            "model_provider": "openai",
-            "chatgpt_base_url": "https://chatgpt.com/backend-api/",
-            "model_providers": {},
-        }});
+        let account = |model_provider: Option<&str>,
+                       chatgpt_base_url: Option<&str>,
+                       workspace: Option<&str>| AccountScope {
+            config: AccountConfig {
+                model_provider: model_provider.map(str::to_owned),
+                chatgpt_base_url: chatgpt_base_url.map(str::to_owned),
+                forced_chatgpt_workspace_id: workspace
+                    .map(|id| WorkspaceScope::Selected(id.to_owned()))
+                    .unwrap_or_default(),
+                openai_base_url: None,
+                model_providers: None,
+            },
+        };
+        let defaults = account(None, None, None);
+        let project = account(
+            Some("openai"),
+            Some("https://chatgpt.com/backend-api/"),
+            None,
+        );
+        let proxy = account(
+            Some("openai"),
+            Some("https://proxy.example/backend-api/"),
+            None,
+        );
+        let foreign = account(
+            Some("openai"),
+            Some("https://chatgpt.com/backend-api"),
+            Some("different"),
+        );
         assert!(codex_account_scope_matches(&defaults, &project));
-
-        project["config"]["chatgpt_base_url"] = json!("https://proxy.example/backend-api/");
-        assert!(!codex_account_scope_matches(&defaults, &project));
-
-        project["config"]["chatgpt_base_url"] = json!("https://chatgpt.com/backend-api");
-        project["config"]["forced_chatgpt_workspace_id"] = json!("different");
-        assert!(!codex_account_scope_matches(&defaults, &project));
+        assert!(!codex_account_scope_matches(&defaults, &proxy));
+        assert!(!codex_account_scope_matches(&defaults, &foreign));
     }
 
-    fn codex_limits() -> Value {
-        json!({
-            "limitId":"codex",
-            "planType":"pro",
-            "primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1_800_000_000},
-            "secondary":{"usedPercent":35,"windowDurationMins":10080},
-            "credits":{"hasCredits":true,"unlimited":false,"balance":"8.25"}
-        })
+    fn limits() -> CodexQuota {
+        CodexQuota {
+            limit_id: Some("codex".into()),
+            limit_name: None,
+            primary: Some(CodexWindow {
+                used_percent: Some(20.0),
+                window_duration_mins: Some(300),
+                resets_at: Some(1_800_000_000),
+            }),
+            secondary: Some(CodexWindow {
+                used_percent: Some(35.0),
+                window_duration_mins: Some(10080),
+                resets_at: None,
+            }),
+            credits: Some(CodexCredits {
+                has_credits: Some(true),
+                unlimited: Some(false),
+                balance: Some("8.25".into()),
+            }),
+            individual_limit: None,
+            spend_control_reached: None,
+            plan_type: Some("pro".into()),
+            rate_limit_reached_type: None,
+        }
+    }
+
+    fn legacy() -> CodexQuotaReply {
+        CodexQuotaReply {
+            ordinary_usage_allowed: None,
+            rate_limits: Some(limits()),
+            rate_limits_by_limit_id: None,
+            rate_limit_reset_credits: None,
+        }
     }
 
     #[test]
     fn usage_groups_codex_resets_without_counting_legacy_buckets() {
-        let codex = codex_limits();
-        let usage = decode_codex_usage(json!({
-            "ordinaryUsageAllowed":true,
-            "rateLimits":codex,
-            "rateLimitsByLimitId":{
-                "codex":codex,
-                "gateway":{
-                    "limitName":"Gateway",
-                    "individualLimit":{"unit":"usd","limit":"20","used":"4.25","remainingPercent":79},
-                    "spendControlReached":false
-                }
-            },
-        }))
-        .unwrap()
-        .unwrap();
+        let gateway = CodexQuota {
+            limit_id: None,
+            limit_name: Some("Gateway".into()),
+            primary: None,
+            secondary: None,
+            credits: None,
+            individual_limit: Some(CodexSpendCap {
+                unit: Some(CodexSpendUnit::Usd),
+                limit: Some("20".into()),
+                used: Some("4.25".into()),
+                remaining_percent: Some(79.0),
+                resets_at: None,
+            }),
+            spend_control_reached: Some(false),
+            plan_type: None,
+            rate_limit_reached_type: None,
+        };
+        let mut reply = legacy();
+        reply.ordinary_usage_allowed = Some(true);
+        reply.rate_limits_by_limit_id = Some(std::collections::BTreeMap::from([
+            ("codex".into(), limits()),
+            ("gateway".into(), gateway),
+        ]));
+        let usage = decode_codex_usage(reply).unwrap();
         assert_eq!(usage.plan.as_deref(), Some("ChatGPT Pro"));
         assert_eq!(usage.source, UsageSource::Queried);
         assert_eq!(usage.groups.len(), 2);
@@ -6632,20 +6949,21 @@ mod quota_tests {
 
     #[test]
     fn reset_expiries_include_only_available_credits() {
-        let usage = decode_codex_usage(json!({
-            "rateLimits":codex_limits(),
-            "rateLimitResetCredits":{
-                "availableCount":4,
-                "credits":[
-                    {"status":"available","expiresAt":1_800_100_000},
-                    {"status":"available","expiresAt":null},
-                    {"status":"redeemed","expiresAt":1_800_200_000},
-                    {"status":"unknown","expiresAt":1_800_300_000}
-                ]
-            }
-        }))
-        .unwrap()
-        .unwrap();
+        let mut reply = legacy();
+        let credit = |status, expires_at| CodexResetCredit {
+            status: Some(status),
+            expires_at,
+        };
+        reply.rate_limit_reset_credits = Some(CodexResetCredits {
+            available_count: 4,
+            credits: Some(vec![
+                credit(CodexResetStatus::Available, Some(1_800_100_000)),
+                credit(CodexResetStatus::Available, None),
+                credit(CodexResetStatus::Other, Some(1_800_200_000)),
+                credit(CodexResetStatus::Other, Some(1_800_300_000)),
+            ]),
+        });
+        let usage = decode_codex_usage(reply).unwrap();
         assert_eq!(
             usage.earned_resets,
             Some(EarnedResets {
@@ -6657,25 +6975,20 @@ mod quota_tests {
 
     #[test]
     fn legacy_usage_keeps_rolling_windows_and_balance() {
-        let legacy = decode_codex_usage(json!({"rateLimits":codex_limits()}))
-            .unwrap()
-            .unwrap();
+        let legacy = decode_codex_usage(legacy()).unwrap();
         assert_eq!(legacy.groups.len(), 1);
         assert_eq!(legacy.groups[0].windows.len(), 3);
     }
 
     #[test]
     fn usage_accepts_only_exact_codex_thread_estimates() {
-        let reply = json!({
-            "summary":{"lifetimeTokens":999},
-            "threadUsage":{
-                "threadId":"active",
-                "estimatedUsageCreditsMicros":1_234_567,
-                "estimatedUsageUsdMicros":42,
-                "nativeUsageUsdMicros":0
-            }
-        });
-        let amounts = decode_codex_session_usage(&reply, "active", 5);
+        let reply = CodexThreadUsage {
+            thread_id: "active".into(),
+            estimated_usage_credits_micros: Some(1_234_567),
+            estimated_usage_usd_micros: Some(42),
+            native_usage_usd_micros: Some(0),
+        };
+        let amounts = decode_codex_session_usage(Some(&reply), "active", 5);
         assert_eq!(
             amounts,
             vec![
@@ -6699,11 +7012,8 @@ mod quota_tests {
                 },
             ]
         );
-        assert!(decode_codex_session_usage(&reply, "foreign", 5).is_empty());
-        assert!(
-            decode_codex_session_usage(&json!({"summary":{"lifetimeTokens":999}}), "active", 5)
-                .is_empty()
-        );
+        assert!(decode_codex_session_usage(Some(&reply), "foreign", 5).is_empty());
+        assert!(decode_codex_session_usage(None, "active", 5).is_empty());
     }
 }
 
@@ -6738,20 +7048,33 @@ mod tests {
             boundary: forge_provider_api::CheckpointId::new("cancelled").unwrap(),
             authorization: forge_provider_api::RetractionAuthorization::OutputFreeCancellation,
         };
-        let item = json!({"type":"userMessage","clientId":native_input_id(&request.submission_id, &request.attempt_id)});
-        let mut turn = json!({"id":"cancelled","status":"interrupted","items":[item.clone()]});
-        assert!(retractable_turn(&turn, &request));
-        turn["id"] = json!("successor");
-        assert!(!retractable_turn(&turn, &request));
-        turn["id"] = json!("cancelled");
-        turn["items"] = json!([item.clone(), item]);
-        assert!(!retractable_turn(&turn, &request));
-        turn["items"] = json!([{"type":"userMessage","clientId":native_input_id(&request.submission_id, &forge_provider_api::DeliveryAttemptId::new("different").unwrap())}]);
-        assert!(!retractable_turn(&turn, &request));
+        let client_id = native_input_id(&request.submission_id, &request.attempt_id);
+        let other_id = native_input_id(
+            &request.submission_id,
+            &forge_provider_api::DeliveryAttemptId::new("different").unwrap(),
+        );
+        let message = |id| LoggedItem {
+            r#type: Some("userMessage"),
+            client_id: Some(id),
+        };
+        let mut turn = LoggedTurn {
+            id: Some("cancelled"),
+            status: Some("interrupted"),
+            items: Some(vec![message(&client_id)]),
+        };
+        let allowed = |turn: &LoggedTurn<'_>| retractable_turn(turn, &request);
+        assert!(allowed(&turn));
+        turn.id = Some("successor");
+        assert!(!allowed(&turn));
+        turn.id = Some("cancelled");
+        turn.items.as_mut().unwrap().push(message(&client_id));
+        assert!(!allowed(&turn));
+        turn.items = Some(vec![message(&other_id)]);
+        assert!(!allowed(&turn));
         // An interrupt before Codex recorded the prompt leaves the turn empty.
-        turn["items"] = json!([]);
-        assert!(retractable_turn(&turn, &request));
-        turn["status"] = json!("completed");
-        assert!(!retractable_turn(&turn, &request));
+        turn.items.as_mut().unwrap().clear();
+        assert!(allowed(&turn));
+        turn.status = Some("completed");
+        assert!(!allowed(&turn));
     }
 }

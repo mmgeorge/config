@@ -12,6 +12,32 @@ use forge_syntax::syntax::DeclarationOverview;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// A selectable check in a plan review, bound to its captured configuration.
+#[derive(Serialize)]
+pub struct CheckOption<'a> {
+    pub id: &'a str,
+    name: &'a str,
+    pub enabled: bool,
+    available: bool,
+    #[serde(flatten)]
+    selection: CheckSelection<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CheckSelection<'a> {
+    Invocation {
+        stage: forge_checks::explicit::Operation,
+        invocation: forge_protocol::checks::Invocation,
+        reason: String,
+    },
+    Category {
+        stage: forge_checks::CheckCategory,
+        test_scope: Option<super::PlanTestScope>,
+        reason: Option<&'a str>,
+    },
+}
+
 /// Read a captured source or establish that a patch destination is free.
 pub trait DesignSources {
     fn source(&self, path: &str) -> Result<Option<String>>;
@@ -96,6 +122,63 @@ impl DeclarationFile {
 pub struct DesignFileInventory<'a> {
     paths: BTreeSet<&'a String>,
     changed_paths: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum InspectionSide {
+    Workspace,
+    Baseline,
+    Proposed,
+}
+
+#[derive(serde::Serialize)]
+struct FileInspection<'a> {
+    path: &'a str,
+    side: InspectionSide,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_digest: Option<&'a str>,
+}
+
+#[cfg(test)]
+fn review_check(
+    id: &str,
+    name: &str,
+    category: forge_checks::CheckCategory,
+) -> forge_checks::CheckDefinition {
+    use forge_checks::{
+        CheckRunner,
+        adapter::{AdapterConfig, ScriptAdapterConfig},
+    };
+    forge_checks::CheckDefinition {
+        id: id.into(),
+        name: name.into(),
+        category,
+        enabled: true,
+        auto: false,
+        area: ".".into(),
+        trigger: forge_checks::CheckTrigger::AnyChange,
+        scope: match category {
+            forge_checks::CheckCategory::Test => forge_checks::CheckScope::Tests,
+            forge_checks::CheckCategory::Custom => forge_checks::CheckScope::All,
+            _ => forge_checks::CheckScope::Paths,
+        },
+        directory: ".".into(),
+        depends_on: Vec::new(),
+        runner: if category == forge_checks::CheckCategory::Custom {
+            CheckRunner::Command(forge_checks::CheckOperation {
+                prepare: false,
+                command: "unused".into(),
+                args: Some(Vec::new()),
+                inputs: None,
+            })
+        } else {
+            CheckRunner::Adapter(AdapterConfig::Script(ScriptAdapterConfig {
+                command: vec!["unused".into()],
+            }))
+        },
+    }
 }
 
 /// Owns baseline declarations and the agent's proposed file contents.
@@ -488,7 +571,7 @@ impl DeclarationDesign {
     }
 
     /// Projects plan choices independently of repository defaults and trigger applicability.
-    pub fn check_options(&self) -> Result<Vec<serde_json::Value>> {
+    pub fn check_options(&self) -> Result<Vec<CheckOption<'_>>> {
         if let Some(snapshot) = &self.check_configuration
             && let Some(definitions) = &snapshot.explicit
         {
@@ -500,12 +583,17 @@ impl DeclarationDesign {
                     .iter()
                     .find(|item| item.name() == invocation.check)
                     .context("reviewed check is missing its definition")?;
-                rows.push(serde_json::json!({
-                    "id": invocation.check, "name": invocation.check,
-                    "stage": definition.default_operation(), "enabled": enabled,
-                    "available": true, "invocation": invocation,
-                    "reason": serde_json::to_string(&invocation.select)?
-                }));
+                rows.push(CheckOption {
+                    id: definition.name(),
+                    name: definition.name(),
+                    enabled,
+                    available: true,
+                    selection: CheckSelection::Invocation {
+                        stage: definition.default_operation(),
+                        invocation: invocation.clone(),
+                        reason: serde_json::to_string(&invocation.select)?,
+                    },
+                });
                 Ok(())
             };
             for invocation in selected {
@@ -528,16 +616,48 @@ impl DeclarationDesign {
         } else {
             &[]
         };
-        Ok(self.check_configuration.as_ref().map(|snapshot| snapshot.config.definitions.iter().map(|check| {
-            let enabled = check.enabled && !self.document.disabled_checks.contains(&check.id)
-                && (self.document.checks.contains(&check.id)
-                    || self.document.test_scopes.get(&check.id) == Some(&super::PlanTestScope::WholeSuite)
-                    || preview.iter().any(|preview| preview.id == check.id && preview.selected));
-            serde_json::json!({"id":check.id, "name":check.name, "stage":check.category,
-                "enabled":enabled, "available":check.enabled,
-                "test_scope": (check.category == forge_checks::CheckCategory::Test).then(|| self.document.test_scopes.get(&check.id).copied().unwrap_or_default()),
-                "reason":preview.iter().find(|preview| preview.id == check.id).map(|preview| &preview.reason)})
-        }).collect()).unwrap_or_default())
+        Ok(self
+            .check_configuration
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .config
+                    .definitions
+                    .iter()
+                    .map(|check| {
+                        let enabled = check.enabled
+                            && !self.document.disabled_checks.contains(&check.id)
+                            && (self.document.checks.contains(&check.id)
+                                || self.document.test_scopes.get(&check.id)
+                                    == Some(&super::PlanTestScope::WholeSuite)
+                                || preview
+                                    .iter()
+                                    .any(|preview| preview.id == check.id && preview.selected));
+                        CheckOption {
+                            id: &check.id,
+                            name: &check.name,
+                            enabled,
+                            available: check.enabled,
+                            selection: CheckSelection::Category {
+                                stage: check.category,
+                                test_scope: (check.category == forge_checks::CheckCategory::Test)
+                                    .then(|| {
+                                        self.document
+                                            .test_scopes
+                                            .get(&check.id)
+                                            .copied()
+                                            .unwrap_or_default()
+                                    }),
+                                reason: preview
+                                    .iter()
+                                    .find(|preview| preview.id == check.id)
+                                    .map(|preview| preview.reason.as_str()),
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// Rejects cached command previews after selection inputs change.
@@ -592,9 +712,12 @@ impl DeclarationDesign {
     ) -> Result<serde_json::Value> {
         if !self.baseline.contains_key(path) && !self.proposed_source.contains_key(path) {
             let (file, _) = self.source(workspace, path)?;
-            return Ok(
-                serde_json::json!({"path":path,"side":"workspace","text":file.editable_text,"source_digest":file.source_digest}),
-            );
+            return Ok(serde_json::to_value(FileInspection {
+                path,
+                side: InspectionSide::Workspace,
+                text: &file.editable_text,
+                source_digest: Some(&file.source_digest),
+            })?);
         }
         self.read(path, baseline)
     }
@@ -888,9 +1011,16 @@ impl DeclarationDesign {
             self.proposed_source.get(path)
         }
         .with_context(|| format!("declaration file does not exist: {path}"))?;
-        Ok(
-            serde_json::json!({"path":path,"side":if baseline {"baseline"} else {"proposed"},"text":text}),
-        )
+        Ok(serde_json::to_value(FileInspection {
+            path,
+            side: if baseline {
+                InspectionSide::Baseline
+            } else {
+                InspectionSide::Proposed
+            },
+            text,
+            source_digest: None,
+        })?)
     }
 
     /// Withdraw every proposal for one project file, including a move, so it reads from the

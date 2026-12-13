@@ -2,7 +2,17 @@
 
 `forge.client` owns one native host connection. Requests carry their own session context. Changing the active Harness view does not change an admitted request's target.
 
-## `request(spec, callback, progress)`
+## Named operations
+
+Use `require("forge.rpc")` in features. The module groups active-session, session and GitHub operations under `active`, `session` and `github`. Repository and settings operations use names such as `repository_revision_list` and `settings_get`. Each binding declares its parameters and callback result. Pass the session ID first when the contract requires or allows one. Pass nil for an optional session when the operation has no owner.
+
+The binding reads the session policy from `protocol_contract.json` and calls the existing client. The client handles admission and command recovery. `forge.protocol` frames requests and validates inbound envelopes before normalizing JSON nulls. The callback receives a decoded result or a failure. Method-specific LuaLS types describe the result and do not add runtime validation. Initialization, shutdown and transport credits belong to the connection lifecycle.
+
+## Input queue
+
+Use `require("forge.rpc.input")` for queue operations. Call `get(session_id, callback)` to read the queue. Build an operation with `operation(queue, action, target, id)` and submit it with `apply(session_id, operation, callback)`. The operation captures the control revision and copies the action and target. Reuse that operation if delivery is uncertain so a retry preserves its identity.
+
+## Internal transport `request(spec, callback, progress)`
 
 Send one asynchronous operation. Requests without session-command recovery return their transport correlation ID after admission. Validation or admission failure, and session commands managed by recovery, return nil. The function supplies no generic cancellation handle.
 
@@ -33,12 +43,9 @@ Empty parameters encode as `{}`, including an explicitly supplied empty Lua tabl
 Repository operations omit `session_id`. Keep the workspace captured from the initiating action rather than rereading it in a delayed callback.
 
 ```lua
-local client = require("forge.client")
+local rpc = require("forge.rpc")
 local workspace = vim.fn.getcwd()
-client.request({
-  method = "repository.revision.list",
-  params = { workspace = workspace },
-}, function(result, failure)
+rpc.repository_revision_list({ workspace = workspace }, function(result, failure)
   if failure then
     vim.notify(failure, vim.log.levels.ERROR)
     return
@@ -54,13 +61,10 @@ The result is owned by `repository.revision.list`. It is not a session snapshot.
 Capture the ID from the view that owns the action. Session-prefixed names do not by themselves determine context requirements. Creation and discovery explicitly permit calls without an existing ID.
 
 ```lua
-local client = require("forge.client")
+local rpc = require("forge.rpc")
 local owner_session_id = owner.session.id
 vim.schedule(function()
-  client.request({
-    method = "session.active.state.get",
-    session_id = owner_session_id,
-  }, function(snapshot, failure)
+  rpc.active.state_get(owner_session_id, {}, function(snapshot, failure)
     if failure then
       vim.notify(failure, vim.log.levels.ERROR)
       return
@@ -88,7 +92,8 @@ Discovery has no target. Creation returns the new ID. Omitting `source_session_i
 
 ```lua
 local client = require("forge.client")
-client.request({ method = "session.list", params = { scope = "all" } }, function(result, failure)
+local rpc = require("forge.rpc")
+rpc.session.list({ scope = "all" }, function(result, failure)
   if failure then
     vim.notify(failure, vim.log.levels.ERROR)
     return
@@ -100,7 +105,7 @@ client.session_create({ name = "Investigation" }, function(snapshot, failure)
     vim.notify(failure, vim.log.levels.ERROR)
     return
   end
-  client.request({ method = "session.active.state.get", session_id = snapshot.session.id }, vim.print)
+  rpc.active.state_get(snapshot.session.id, {}, vim.print)
 end)
 ```
 

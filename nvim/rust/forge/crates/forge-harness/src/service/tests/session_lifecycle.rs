@@ -2,9 +2,9 @@
 use super::super::prepare_new_session;
 use super::bootstrap::{initialize, service};
 use super::response_for;
+use crate::protocol::session::{DeleteSession, DeletedSession};
 use anyhow::Result;
-use forge_protocol::message::Request;
-use serde_json::json;
+use forge_protocol::RpcRequest;
 use std::time::Duration;
 
 /// A deletion that fails after it stopped the target's input evicts that controller, so the
@@ -25,7 +25,7 @@ async fn failed_deletion_evicts_the_stopping_controller() -> Result<()> {
         "mock",
         false,
         &source,
-        &json!({"name":"deletion target"}),
+        Some("deletion target"),
         0,
     )?
     .id;
@@ -39,13 +39,14 @@ async fn failed_deletion_evicts_the_stopping_controller() -> Result<()> {
     drop(controller);
 
     let (sink, mut output) = forge_protocol::outbound::channel();
-    let delete = |id| Request {
-        id,
-        method: "session.delete".into(),
-        params: json!({"session_id": target}),
+    let delete = |id| {
+        DeleteSession {
+            session_id: target.clone(),
+        }
+        .into_request(id)
     };
     let error = service
-        .dispatch(Some(source.clone()), delete(2), &sink)
+        .dispatch(Some(source.clone()), delete(2)?, &sink)
         .await
         .expect_err("the failed subscription fails deletion");
     assert!(
@@ -58,10 +59,12 @@ async fn failed_deletion_evicts_the_stopping_controller() -> Result<()> {
     );
 
     service
-        .dispatch(Some(source.clone()), delete(3), &sink)
+        .dispatch(Some(source.clone()), delete(3)?, &sink)
         .await?;
-    let deleted = response_for(&mut output, 3).await?;
-    assert_eq!(deleted["result"]["deleted"], target.as_str(), "{deleted}");
+    let reply = response_for(&mut output, 3).await?;
+    let result: DeletedSession =
+        serde::Deserialize::deserialize(reply.result().expect("expected successful deletion"))?;
+    assert_eq!(result.deleted, target);
     service.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }

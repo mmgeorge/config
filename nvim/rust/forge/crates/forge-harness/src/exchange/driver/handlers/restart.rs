@@ -89,7 +89,10 @@ impl ExchangeDriver {
         trace.record(
             session_id,
             "exchange.restart.requested",
-            serde_json::json!({"update_step":step,"kind":cause}),
+            ExchangeTrace::Restart {
+                update_step: step,
+                kind: cause,
+            },
         );
     }
 
@@ -112,7 +115,7 @@ impl ExchangeDriver {
         trace.record(
             session_id,
             "exchange.restart.finished",
-            serde_json::json!({"update_step":step}),
+            ExchangeTrace::Step { update_step: step },
         );
     }
 
@@ -140,7 +143,10 @@ impl ExchangeDriver {
         trace.record(
             session_id,
             "exchange.restart.failed",
-            serde_json::json!({"reason":error.to_string(),"update_step":step}),
+            ExchangeTrace::StepFailure {
+                reason: error.to_string(),
+                update_step: step,
+            },
         );
         services.tasks.mark_configuration_uncertain();
         // Prompts waiting on this recovery, and every later command and prompt, fail with this
@@ -158,17 +164,21 @@ impl ExchangeDriver {
         let event = forge_protocol::message::SessionEvent {
             session_id: session_id.clone(),
             event: "provider_event".into(),
-            payload: serde_json::json!({
-                "kind":"error",
-                "code":"provider_restart_failed",
-                "text":reason,
-            }),
+            payload: serde_json::to_value(crate::exchange::notification::ProviderDiagnostic {
+                code: Some("provider_restart_failed"),
+                text: &reason,
+                data: None,
+            })
+            .expect("provider diagnostic is serializable"),
         };
         if let Err(publish_error) = services.publications.publish(event, None) {
             trace.record(
                 session_id,
                 "exchange.restart.failure_unpublished",
-                serde_json::json!({"reason":publish_error.to_string(),"update_step":step}),
+                ExchangeTrace::StepFailure {
+                    reason: publish_error.to_string(),
+                    update_step: step,
+                },
             );
         }
     }

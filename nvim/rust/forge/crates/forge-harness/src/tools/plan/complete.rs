@@ -36,12 +36,18 @@ pub(super) async fn execute(
     .map_err(anyhow::Error::from)
     .context("implementation.md must be UTF-8")?;
     crate::tools::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
-    let explanations = invocation
-        .arguments
-        .get("explanations")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()?
-        .unwrap_or_default();
+    let input: forge_tools::plan::Complete =
+        crate::tools::invocation::decode_arguments(&invocation)?;
+    let explanations = input
+        .explanations
+        .into_iter()
+        .map(
+            |explanation| crate::plan::implementation_report::Explanation {
+                ids: explanation.ids,
+                reason: explanation.reason,
+            },
+        )
+        .collect();
     let scope = runtime
         .context
         .question_invocation

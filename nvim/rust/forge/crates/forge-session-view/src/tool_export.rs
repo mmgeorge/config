@@ -50,10 +50,16 @@ impl OwnedToolExport {
 impl Drop for OwnedToolExport {
     fn drop(&mut self) {
         if let Err(error) = self.close() {
+            #[derive(serde::Serialize)]
+            struct CleanupFailure {
+                error: String,
+            }
             self.trace.record(
                 &self.session_id,
                 "tool.export_cleanup_failed",
-                serde_json::json!({"error":format!("{error:#}")}),
+                CleanupFailure {
+                    error: format!("{error:#}"),
+                },
             );
         }
     }

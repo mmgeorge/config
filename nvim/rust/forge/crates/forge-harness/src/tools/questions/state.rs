@@ -43,6 +43,8 @@ pub(super) fn current_task(runtime: &ControlToolRuntime) -> Result<Option<crate:
 pub(super) async fn apply(
     runtime: &ControlToolRuntime,
     invocation: ControlToolInvocation,
+    question_id: String,
+    revision: u64,
     action: crate::question::QuestionAction,
 ) -> Result<ControlToolResult> {
     current_task(runtime)?;
@@ -59,14 +61,8 @@ pub(super) async fn apply(
     let command = crate::question::QuestionCommand {
         attachments: Vec::new(),
         operation_id,
-        question_id: invocation.arguments["question_id"]
-            .as_str()
-            .context("question identity required")?
-            .to_owned()
-            .try_into()?,
-        revision: invocation.arguments["revision"]
-            .as_u64()
-            .context("question revision required")?,
+        question_id: question_id.try_into()?,
+        revision,
         action,
     };
     let authority = crate::tools::TaskAuthority::capture(&runtime.context);
@@ -98,4 +94,26 @@ pub(super) async fn apply(
         invocation: None,
         message: serde_json::to_string(&snapshot)?,
     })
+}
+
+impl crate::question::QuestionDraft {
+    pub(super) fn from_input(
+        input: forge_tools::questions::Draft,
+        requirement: crate::question::QuestionRequirement,
+    ) -> Self {
+        Self {
+            header: input.header,
+            question: input.question,
+            requirement,
+            options: input
+                .options
+                .into_iter()
+                .map(|option| crate::plan::PlanQuestionOption {
+                    label: option.label,
+                    description: option.description,
+                    recommended: option.recommended,
+                })
+                .collect(),
+        }
+    }
 }

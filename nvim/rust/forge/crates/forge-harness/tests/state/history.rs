@@ -140,11 +140,9 @@ fn legacy_lease_retains_only_its_version() -> Result<()> {
 
 /// Create a resumable conversation with an existing native thread.
 fn session() -> Result<HarnessSession> {
-    Ok(serde_json::from_value(serde_json::json!({
-        "id": "session", "primary_agent_id": forge_thread_identity::primary_agent_id("session"),
-        "name": "Session", "workspace": "workspace", "provider": "fixture-beta",
-        "provider_session_id": "native-history", "provider_fork_state": {"state": "ready"},
-        "model": "default", "effort": "medium", "approval_mode": "ask",
-        "created_at_ms": 1, "updated_at_ms": 1
-    }))?)
+    let mut session = super::persistence::session("session", "workspace")?;
+    session.name = "Session".into();
+    session.provider = "fixture-beta".into();
+    session.provider_session_id = Some("native-history".into());
+    Ok(session)
 }

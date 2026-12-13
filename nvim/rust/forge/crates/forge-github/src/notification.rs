@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::HashSet;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
@@ -135,7 +134,7 @@ pub struct NotificationPage {
 
 /// Decode complete notification records without treating malformed records as missing results.
 pub fn decode_page(bytes: &[u8], request: &NotificationReadRequest) -> Result<NotificationPage> {
-    let raw: Vec<Value> = serde_json::from_slice(bytes)?;
+    let raw: Vec<Notification> = serde_json::from_slice(bytes)?;
     let mut identity = HashSet::new();
     let mut record = Vec::with_capacity(raw.len());
     for raw in raw {
@@ -164,29 +163,65 @@ pub fn decode_page(bytes: &[u8], request: &NotificationReadRequest) -> Result<No
     })
 }
 
-fn decode_record(raw: Value, hostname: &str) -> Result<NotificationRecord> {
-    let raw_id = raw
-        .get("id")
-        .and_then(Value::as_str)
-        .context("notification identity is invalid")?;
+#[derive(Deserialize)]
+struct Notification {
+    id: String,
+    repository: Repository,
+    subject: Subject,
+    unread: bool,
+    reason: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct Repository {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct Subject {
+    title: String,
+    #[serde(rename = "type")]
+    kind: String,
+    url: Option<String>,
+    latest_comment_url: Option<String>,
+}
+
+fn decode_record(raw: Notification, hostname: &str) -> Result<NotificationRecord> {
     let id = raw
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|id| id.parse::<u64>().ok())
+        .id
+        .parse::<u64>()
+        .ok()
         .filter(|id| *id > 0)
         .context("notification identity is invalid")?;
     ensure!(
-        id.to_string() == raw_id,
+        id.to_string() == raw.id,
         "notification identity is not canonical decimal"
     );
-    let id = raw_id.to_owned();
-    let full_name = text(&raw, "/repository/full_name")?;
+    let id = raw.id;
+    let full_name = raw.repository.full_name;
+    for field in [
+        &full_name,
+        &raw.subject.kind,
+        &raw.subject.title,
+        &raw.reason,
+        &raw.updated_at,
+    ] {
+        ensure!(!field.contains('\0'), "notification text contains NUL");
+    }
     let (owner, name) = full_name
         .split_once('/')
         .context("notification repository omits owner")?;
     let repository = GithubRepositoryId::new(hostname, owner, name).map_err(anyhow::Error::msg)?;
-    let subject_endpoint = endpoint(&raw, "/subject/url", &repository)?;
-    let comment_endpoint = endpoint(&raw, "/subject/latest_comment_url", &repository)?;
+    let subject_endpoint =
+        validate_endpoint(raw.subject.url.as_deref().unwrap_or_default(), &repository)?;
+    let comment_endpoint = validate_endpoint(
+        raw.subject
+            .latest_comment_url
+            .as_deref()
+            .unwrap_or_default(),
+        &repository,
+    )?;
     let number = subject_endpoint.as_ref().and_then(|path| {
         let suffix = path.strip_prefix(&format!("repos/{}/", repository.repository_name()))?;
         let (kind, number) = suffix.split_once('/')?;
@@ -195,7 +230,7 @@ fn decode_record(raw: Value, hostname: &str) -> Result<NotificationRecord> {
         }
         number.parse::<u64>().ok().filter(|number| *number > 0)
     });
-    let kind = text(&raw, "/subject/type")?.to_owned();
+    let kind = raw.subject.kind;
     let browser_url = number
         .map(|number| {
             format!(
@@ -220,14 +255,11 @@ fn decode_record(raw: Value, hostname: &str) -> Result<NotificationRecord> {
     Ok(NotificationRecord {
         id,
         repository,
-        title: text(&raw, "/subject/title")?.to_owned(),
+        title: raw.subject.title,
         kind,
-        unread: raw
-            .get("unread")
-            .and_then(Value::as_bool)
-            .context("notification unread state is missing")?,
-        reason: text(&raw, "/reason")?.to_owned(),
-        updated_at: text(&raw, "/updated_at")?.to_owned(),
+        unread: raw.unread,
+        reason: raw.reason,
+        updated_at: raw.updated_at,
         subject_endpoint,
         comment_endpoint,
         number,
@@ -235,22 +267,8 @@ fn decode_record(raw: Value, hostname: &str) -> Result<NotificationRecord> {
     })
 }
 
-fn text<'value>(value: &'value Value, path: &str) -> Result<&'value str> {
-    let text = value
-        .pointer(path)
-        .and_then(Value::as_str)
-        .with_context(|| format!("notification field {path} is missing"))?;
-    ensure!(!text.contains('\0'), "notification field {path} is invalid");
-    Ok(text)
-}
-
-fn endpoint(value: &Value, path: &str, repository: &GithubRepositoryId) -> Result<Option<String>> {
-    let Some(value) = value.pointer(path).filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let value = value
-        .as_str()
-        .context("notification endpoint is not text")?;
+/// Validate the host and repository before using a notification route.
+fn validate_endpoint(value: &str, repository: &GithubRepositoryId) -> Result<Option<String>> {
     if value.is_empty() {
         return Ok(None);
     }
@@ -298,12 +316,8 @@ impl NotificationDetailRequest {
         };
         let selected = selected.context("notification has no API source")?;
         let prefix = crate::remote::rest_prefix(self.record.repository.hostname());
-        endpoint(
-            &serde_json::json!({"endpoint": format!("{prefix}{selected}")}),
-            "/endpoint",
-            &self.record.repository,
-        )?
-        .context("notification has no API source")
+        validate_endpoint(&format!("{prefix}{selected}"), &self.record.repository)?
+            .context("notification has no API source")
     }
     pub fn is_comment(&self) -> bool {
         self.latest_comment && self.record.comment_endpoint.is_some()
@@ -321,34 +335,28 @@ pub fn decode_detail(
     request: &NotificationDetailRequest,
 ) -> Result<NotificationDetail> {
     request.endpoint()?;
-    let raw: Value = serde_json::from_slice(bytes)?;
-    ensure!(raw.is_object(), "notification detail is not an object");
-    let body = match raw.get("body") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(body)) => body.clone(),
-        _ => anyhow::bail!("notification body is not text"),
-    };
+    #[derive(Deserialize)]
+    struct Detail {
+        body: Option<String>,
+        user: Option<Author>,
+        comments: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct Author {
+        login: Option<String>,
+    }
+    let raw: Detail = serde_json::from_slice(bytes)?;
+    let body = raw.body.unwrap_or_default();
     ensure!(!body.contains('\0'), "notification body contains NUL");
-    let author = raw
-        .pointer("/user/login")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let author = raw.user.and_then(|user| user.login);
     ensure!(
         author.as_ref().is_none_or(|author| !author.contains('\0')),
         "notification author contains NUL"
     );
-    let comments = match raw.get("comments") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .context("notification comment count is invalid")?,
-        ),
-    };
     Ok(NotificationDetail {
         body,
         author,
-        comments,
+        comments: raw.comments,
         comment: request.is_comment(),
     })
 }

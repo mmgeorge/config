@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 
 local client = require("forge.client")
@@ -36,7 +37,7 @@ local function request_candidates(identity, generation, done)
       done(nil, "Forge host generation changed during revision refresh")
       return
     end
-    client.request({ method = "repository.revision.list", params = { workspace = identity, revision = revision, offset = offset, repository = repository, reference_digest = reference_digest } }, function(page, failure)
+    rpc.repository_revision_list({ workspace = identity, revision = revision, offset = offset, repository = repository, reference_digest = reference_digest }, function(page, failure)
       if failure then done(nil, failure) return end
       if type(page) ~= "table" or not counter(page.revision, 9007199254740991) or page.revision == 0
           or not counter(page.total_bytes, 9007199254740991) or not counter(page.count, 9007199254740991)

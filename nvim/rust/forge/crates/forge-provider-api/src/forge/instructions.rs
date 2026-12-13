@@ -141,13 +141,18 @@ pub(crate) fn for_kind(kind: &TurnKind) -> Option<String> {
                 return None;
             }
             QuestionReplyResponse::Clarification { reply_to, .. } => {
-                let target = serde_json::json!({
-                    "question_id": response.question_id,
-                    "revision": response.revision,
-                    "message_id": response.message_id,
-                    "reply_to": reply_to,
-                });
-                CLARIFICATION.replace("{target}", &target.to_string())
+                #[derive(serde::Serialize)]
+                struct ClarificationTarget<'a> {
+                    message_id:&'a str,
+                    question_id:&'a str,
+                    reply_to:Option<&'a str>,
+                    revision:u64,
+                }
+                let target = serde_json::to_string(&ClarificationTarget {
+                    question_id:&response.question_id,revision:response.revision,
+                    message_id:&response.message_id,reply_to:reply_to.as_deref(),
+                }).expect("clarification target serializes");
+                CLARIFICATION.replace("{target}", &target)
             }
         },
         TurnKind::PlanFeedback { feedback } => match feedback {

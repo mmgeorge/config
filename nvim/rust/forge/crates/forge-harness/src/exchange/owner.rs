@@ -81,11 +81,14 @@ impl CommandIntake {
                 Some(forge_protocol::message::SessionEvent {
                     session_id: self.session_id.clone(),
                     event: "input_received".into(),
-                    payload: serde_json::json!({
-                        "operation_id": request.id.as_str(),
-                        "id": input.id.as_str(),
-                        "sequence": admission.sequence,
-                    }),
+                    payload: serde_json::to_value(
+                        crate::exchange::notification::Notification::Input {
+                            operation_id: request.id.as_str(),
+                            id: input.id.as_str(),
+                            sequence: admission.sequence,
+                        },
+                    )
+                    .expect("session notification is serializable"),
                 })
             }
             _ => None,

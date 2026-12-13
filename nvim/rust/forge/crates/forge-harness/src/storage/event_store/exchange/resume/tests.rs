@@ -31,7 +31,7 @@ fn parked_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()>
         id: "queued-steering".into(),
         text: draft.text.clone(),
         purpose: InputPurpose::User,
-        attachments: vec![serde_json::to_value(&selection)?],
+        attachments: vec![selection.clone()],
         config: None,
         intent: InputIntent::Auto,
     });

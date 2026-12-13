@@ -39,6 +39,15 @@ impl std::ops::Deref for ReviewEditResult {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ReviewMaterializationTiming {
+    pub capture_us: u64,
+    pub syntax_us: u64,
+    pub analysis_us: u64,
+    pub publication_us: u64,
+    pub total_us: u64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ReviewMaterialization {
     pub diff_view: forge_diff_view::view::DiffViewOptions,
     /// The base and head of the source rows in this presentation.
@@ -48,7 +57,7 @@ pub struct ReviewMaterialization {
     pub comment: Vec<crate::review::ReviewCommentSnapshot>,
     pub inline_anchor: std::collections::BTreeMap<TargetId, crate::comments::CommentAnchor>,
     /// Durations in microseconds for the current presentation.
-    pub timing: std::collections::BTreeMap<&'static str, u64>,
+    pub timing: ReviewMaterializationTiming,
     pub snapshot: BufferSnapshot,
     pub patch: Option<BufferPatch>,
     /// Authored review steps for the published comparison. Absent when there are none.
@@ -105,7 +114,7 @@ impl ReviewService {
                 owner_width.as_ref().is_none_or(|owner| *owner == width),
                 "review presentation width must follow its oldest live view"
             );
-            let captured = document.draft_payload()?;
+            let captured = document.capture_draft_state()?;
             let snapshot = document.snapshot()?;
             let mut region: Vec<_> = snapshot
                 .field
@@ -783,7 +792,7 @@ impl ReviewService {
         let _publication = owner.publication.lock().await;
         let mut document = owner.document.lock().expect("review document poisoned");
         ensure!(
-            document.draft_payload()? == captured
+            document.stored_review()? == captured
                 && document.section_revision == section_revision
                 && document.views.profile() == owner_width.as_ref(),
             "review projection capture was superseded"
@@ -823,19 +832,13 @@ impl ReviewService {
                 .map(|(identity, _)| document.comment_snapshot(identity))
                 .collect::<Result<Vec<_>>>()?,
             draft: document.draft_state_cached()?,
-            timing: std::collections::BTreeMap::from([
-                (
-                    "capture_us",
-                    syntax_started.duration_since(started).as_micros() as u64,
-                ),
-                ("syntax_us", syntax_us),
-                ("analysis_us", analysis_us),
-                (
-                    "publication_us",
-                    publication_started.elapsed().as_micros() as u64,
-                ),
-                ("total_us", started.elapsed().as_micros() as u64),
-            ]),
+            timing: ReviewMaterializationTiming {
+                capture_us: syntax_started.duration_since(started).as_micros() as u64,
+                syntax_us,
+                analysis_us,
+                publication_us: publication_started.elapsed().as_micros() as u64,
+                total_us: started.elapsed().as_micros() as u64,
+            },
             snapshot: document
                 .projection
                 .as_ref()

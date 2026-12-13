@@ -165,17 +165,23 @@ impl HarnessBroker {
         let result = match method {
             RuntimeMethod::SessionCheckList => self.check_runner.catalog(task_id.as_deref())?,
             RuntimeMethod::SessionCheckStatus => {
-                let wait_for_completion = params["wait_for_completion"].as_bool().unwrap_or(false);
-                let wait_ms = params["wait_ms"]
-                    .as_u64()
-                    .unwrap_or(if wait_for_completion { 60000 } else { 0 });
+                #[derive(Deserialize)]
+                struct CheckStatus {
+                    run_id: String,
+                    #[serde(default, deserialize_with = "parameter_hint")]
+                    wait_for_completion: bool,
+                    #[serde(default, deserialize_with = "parameter_hint")]
+                    wait_ms: Option<u64>,
+                }
+                let CheckStatus {
+                    run_id,
+                    wait_for_completion,
+                    wait_ms,
+                } = serde_json::from_value(params)?;
+                let wait_ms = wait_ms.unwrap_or(if wait_for_completion { 60000 } else { 0 });
                 serde_json::to_value(
                     self.check_runner
-                        .status(
-                            &required_text(&params, "run_id")?,
-                            wait_ms,
-                            wait_for_completion,
-                        )
+                        .status(&run_id, wait_ms, wait_for_completion)
                         .await?,
                 )?
             }
@@ -189,11 +195,12 @@ impl HarnessBroker {
         &mut self,
         params: Value,
     ) -> Result<(Value, Vec<SessionEvent>)> {
+        let request: crate::protocol::settings::DeleteCheck = serde_json::from_value(params)?;
         let result = self
             .check_runner
             .edit_definition(
-                required_text(&params, "check_id")?,
-                required_text(&params, "expected_revision")?,
+                request.check_id,
+                request.expected_revision,
                 crate::checks::UserDefinitionChange::Delete,
                 self.event_sink.as_ref(),
             )

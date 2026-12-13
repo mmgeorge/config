@@ -35,7 +35,7 @@ impl HarnessBroker {
                 Request {
                     id: request_id,
                     method: "session.active.prompt.submit".into(),
-                    params: json!({"text":label}),
+                    params: serde_json::to_value(PromptParameters { text: &label })?,
                 },
                 sink,
             )?;

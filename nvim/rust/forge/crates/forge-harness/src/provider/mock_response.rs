@@ -8,15 +8,15 @@ use anyhow::Result;
 use forge_provider_api::testing::{
     ProviderTestControl, TestControlCommand, TestControlResult, TestHoldId, TestPromptScript,
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::PromptMode;
 
 /// Test-only operations accepted by `provider.mock_response` for the selected mock session.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum MockResponseCommand {
+pub enum MockResponseCommand {
     /// Hold the next matching prompt. An omitted mode matches any prompt mode.
     Hold {
         mode: Option<PromptMode>,
@@ -48,6 +48,42 @@ pub(crate) enum MockResponseCommand {
     ExpireApproval,
     /// Decline the session's next native compaction in the given words.
     DeclineCompaction { explanation: String },
+}
+
+impl forge_protocol::RpcRequest for MockResponseCommand {
+    const METHOD: &'static str = "session.active.provider.mock_response";
+    type Response = MockReply;
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MockReply {
+    Pending {
+        id: String,
+        session_id: String,
+        mode: forge_provider_api::ExecutionMode,
+        prompt: String,
+    },
+    Released {
+        id: String,
+        released: bool,
+        cancelled: bool,
+    },
+    Held {
+        id: String,
+    },
+    OwnerCancelled {
+        cancelled: bool,
+    },
+    Scripted {
+        scripted: bool,
+    },
+    Configured {
+        configured: bool,
+    },
+    History {
+        checkpoints: Vec<String>,
+    },
 }
 
 /// Preserve the existing Harness RPC surface while routing holds through a normalized provider API.
@@ -126,24 +162,31 @@ impl MockResponseControl {
             .dispatch(&owner.thread_id(), command)
             .await
             .map_err(|error| anyhow::Error::msg(error.to_string()))?;
-        match result {
-            TestControlResult::Held { id } => Ok(json!({"id": id.as_str()})),
-            TestControlResult::Pending { response } => Ok(json!({
-                "id": response.id.as_str(),
-                "session_id": response.owner().runtime_key(),
-                "mode": response.mode,
-                "prompt": response.prompt,
-            })),
-            TestControlResult::Released { id } => {
-                Ok(json!({"id": id.as_str(), "released": true, "cancelled": false}))
-            }
-            TestControlResult::Cancelled { id } => {
-                Ok(json!({"id": id.as_str(), "released": false, "cancelled": true}))
-            }
-            TestControlResult::OwnerCancelled => Ok(json!({"cancelled": true})),
-            TestControlResult::Scripted => Ok(json!({"scripted": true})),
-            TestControlResult::Configured => Ok(json!({"configured": true})),
-            TestControlResult::History { checkpoints } => Ok(json!({"checkpoints": checkpoints})),
-        }
+        let reply = match result {
+            TestControlResult::Held { id } => MockReply::Held {
+                id: id.as_str().into(),
+            },
+            TestControlResult::Pending { response } => MockReply::Pending {
+                id: response.id.as_str().into(),
+                session_id: response.owner().runtime_key().to_owned(),
+                mode: response.mode,
+                prompt: response.prompt,
+            },
+            TestControlResult::Released { id } => MockReply::Released {
+                id: id.as_str().into(),
+                released: true,
+                cancelled: false,
+            },
+            TestControlResult::Cancelled { id } => MockReply::Released {
+                id: id.as_str().into(),
+                released: false,
+                cancelled: true,
+            },
+            TestControlResult::OwnerCancelled => MockReply::OwnerCancelled { cancelled: true },
+            TestControlResult::Scripted => MockReply::Scripted { scripted: true },
+            TestControlResult::Configured => MockReply::Configured { configured: true },
+            TestControlResult::History { checkpoints } => MockReply::History { checkpoints },
+        };
+        Ok(serde_json::to_value(reply)?)
     }
 }

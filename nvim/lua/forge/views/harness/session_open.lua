@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local width = require("forge.width")
@@ -82,10 +83,10 @@ function M.open(attempt, initialize)
     if attempt.startup then attempt.startup.mark("lease_conflict") end
     local render_window = attempt.render_window
     if not render_window or not vim.api.nvim_win_is_valid(render_window) then render_window = destination.window end
-    client.request({ session_id = target, method = "session.transcript.get", params = {
+    rpc.session.transcript_get(target, {
       width = width.capture(render_window),
       focus = attempt.saved_focus,
-    } }, function(saved, read_failure)
+    }, function(saved, read_failure)
       if not current() then return end
       if read_failure then
         finish(attempt.failed, read_failure)
@@ -100,7 +101,7 @@ function M.open(attempt, initialize)
     client.session_initialize(receive, attempt.expected_id and { session_id = attempt.expected_id } or nil, attempt.startup)
   else
     local id = assert(attempt.expected_id)
-    client.request({ method = "session.resume", session_id = id, params = { session_id = id } }, receive)
+    rpc.session.resume(id, { session_id = id }, receive)
   end
 end
 

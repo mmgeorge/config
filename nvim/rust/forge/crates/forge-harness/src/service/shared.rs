@@ -1,14 +1,12 @@
 use super::*;
 use crate::broker::observation::saved;
+use crate::protocol::thread::{GetThreadStatus, OpenThread, OpenedThread};
 use forge_provider_api::capability::CapabilityId;
 
-/// Describe saved history together with its live ownership in this host.
-#[derive(serde::Serialize)]
-pub struct SessionListEntry {
-    #[serde(flatten)]
-    listed: crate::storage::ListedSession,
-    active: bool,
-}
+use crate::protocol::session::{
+    ArchiveSession, ForkSession, ListSessions, PinSession, SessionArchive, SessionListEntry,
+    SessionPin, SessionScope,
+};
 
 /// Results of shared operations, projected before releasing admission or recording command completion.
 pub enum SharedReport {
@@ -18,7 +16,7 @@ pub enum SharedReport {
     Performance(Vec<forge_harness_storage::performance::ModelPerformance>),
     ProviderFeatures {
         revision: u64,
-        features: Value,
+        features: Vec<crate::protocol::settings::ProviderFeature>,
     },
     SavedSettings {
         revision: u64,
@@ -73,12 +71,7 @@ pub(super) async fn dispatch(
         return Box::pin(open_thread(registry, session_id, request, message_sink)).await;
     }
     if method == RuntimeMethod::ThreadStatusGet {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct StatusRequest {
-            width: forge_buffer::width::WidthProfile,
-        }
-        let params: StatusRequest = serde_json::from_value(request.params)?;
+        let params: GetThreadStatus = serde_json::from_value(request.params)?;
         let id = session_id.context("discussion status requires a fork ID")?;
         let controller = registry.controller_by_id.read().await.get(&id).cloned();
         let status = match controller {
@@ -86,10 +79,7 @@ pub(super) async fn dispatch(
             None => None,
         };
         message_sink
-            .send_response(Response::success(
-                request.id,
-                serde_json::to_value(status)?,
-            )?)
+            .send_response(Response::success(request.id, status)?)
             .await?;
         return Ok(());
     }
@@ -175,9 +165,9 @@ pub(super) async fn dispatch(
         RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
             let root = PathBuf::from(&registry.initialize.data_root);
             let entries = tokio::task::spawn_blocking(move || {
-                let provider = request.params["provider"]
-                    .as_str()
-                    .context("model jumplist requires provider")?;
+                let ProviderSelection { provider } =
+                    ProviderSelection::deserialize(&request.params)
+                        .context("model jumplist requires provider")?;
                 let list = crate::storage::model_jumplist::ModelJumplist::new(&root, provider)?;
                 if method == RuntimeMethod::ProviderModelJumplistGet {
                     list.load()
@@ -227,31 +217,19 @@ pub(super) async fn dispatch(
 
             let root = PathBuf::from(&registry.initialize.data_root);
             let result = tokio::task::spawn_blocking(move || {
-                #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct PinRequest {
-                    session_id: String,
-                    pinned: bool,
-                }
-                #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct ArchiveRequest {
-                    session_id: String,
-                    archived: bool,
-                }
                 let (preference, session_id, included, operation, response) = if method
                     == RuntimeMethod::SessionPinSet
                 {
-                    let PinRequest { session_id, pinned } = serde_json::from_value(request.params)?;
+                    let PinSession { session_id, pinned } = serde_json::from_value(request.params)?;
                     (
                         SessionListPreference::Pinned,
                         session_id,
                         pinned,
                         "pin",
-                        json!({ "pinned": pinned }),
+                        serde_json::to_value(SessionPin { pinned })?,
                     )
                 } else {
-                    let ArchiveRequest {
+                    let ArchiveSession {
                         session_id,
                         archived,
                     } = serde_json::from_value(request.params)?;
@@ -260,7 +238,7 @@ pub(super) async fn dispatch(
                         session_id,
                         archived,
                         "archive",
-                        json!({ "archived": archived }),
+                        serde_json::to_value(SessionArchive { archived })?,
                     )
                 };
                 let store = crate::storage::HistoryReader::current(&root)?;
@@ -295,15 +273,7 @@ async fn open_thread(
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Opening {
-        fork_session_id: uuid::Uuid,
-        source_label: String,
-        reservation: crate::storage::thread::Reservation,
-    }
-
-    let opening: Opening = serde_json::from_value(request.params)?;
+    let opening: OpenThread = serde_json::from_value(request.params)?;
     ensure!(
         !opening.source_label.trim().is_empty(),
         "missing discussion source label"
@@ -339,7 +309,10 @@ async fn open_thread(
         let (_, gate) = super::start_session_fork(
             Arc::clone(&registry),
             origin_session_id,
-            json!({"name": opening.source_label}),
+            ForkSession {
+                name: Some(opening.source_label),
+                ..ForkSession::default()
+            },
             None,
             crate::broker::ForkTarget::InlineDiscussion {
                 id: opening.fork_session_id,
@@ -390,12 +363,30 @@ async fn open_thread(
     message_sink
         .send_response(Response::success(
             request.id,
-            json!({
-                "fork_session_id": fork_session_id,
-            }),
+            OpenedThread { fork_session_id },
         )?)
         .await?;
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct CatalogResponse<'a> {
+    #[serde(flatten)]
+    settings: crate::settings::SettingsSnapshot,
+    selected_provider: &'a str,
+    catalog: Resources,
+    layers: crate::protocol::settings::Layers,
+    application: crate::settings::SettingsApplication,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_catalog: Option<crate::protocol::settings::ModelCatalog>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill_catalog: Option<Vec<crate::provider::SkillDefinition>>,
+}
+
+#[derive(serde::Serialize)]
+struct Resources {
+    mcp: Vec<crate::settings::ServerResource>,
+    skill: Vec<crate::settings::SkillResource>,
 }
 
 async fn settings(
@@ -405,6 +396,18 @@ async fn settings(
     message_sink: &MessageSender,
     report: ReportResponse,
 ) -> Result<()> {
+    use crate::protocol::settings::{
+        ApplyImport, Change, GetSettings, Layers, PreviewImport, ResourceSelection, UpdateSettings,
+    };
+    use crate::settings::SettingScope;
+    use serde::Deserialize;
+
+    enum Edit {
+        Portable(Box<crate::settings::PortableSettings>),
+        Resource(ResourceSelection),
+        Import(ApplyImport),
+    }
+    let query = GetSettings::deserialize(&request.params).unwrap_or_default();
     let method = RuntimeMethod::decode(&request.method)?;
     let controller = match &session_id {
         Some(id) => Some(registry.owner(id).await?),
@@ -413,12 +416,12 @@ async fn settings(
     let workspace = if let Some(controller) = &controller {
         controller.catalog_request.read().await.workspace.clone()
     } else {
-        let path = request
-            .params
-            .get("workspace")
-            .and_then(Value::as_str)
-            .unwrap_or(&registry.initialize.workspace);
-        match crate::workspace::resolve(std::path::Path::new(path))? {
+        let path = query
+            .target
+            .workspace
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&registry.initialize.workspace));
+        match crate::workspace::resolve(path)? {
             crate::workspace::WorkspaceKind::Git(path)
             | crate::workspace::WorkspaceKind::Untracked(path) => {
                 path.to_string_lossy().into_owned()
@@ -430,10 +433,10 @@ async fn settings(
     let session_provider = controller
         .as_ref()
         .map(|controller| controller.provider_handle().descriptor().kind.clone());
-    let provider = request
-        .params
-        .get("provider")
-        .and_then(Value::as_str)
+    let provider = query
+        .target
+        .provider
+        .as_deref()
         .or_else(|| session_provider.as_ref().map(|provider| provider.as_str()))
         .unwrap_or(registry.initialize.provider.kind.as_str());
     registry.runtime.providers.select(provider)?;
@@ -441,7 +444,7 @@ async fn settings(
         PathBuf::from(&registry.initialize.data_root).as_path(),
     )?;
     if method == RuntimeMethod::SettingsGet {
-        if request.params["provider_features_only"] == true {
+        if query.provider_features_only {
             let (revision, saved) = settings.provider_features()?;
             let features = saved.rows(
                 registry.runtime.providers,
@@ -450,141 +453,154 @@ async fn settings(
             message_sink
                 .send_response(report(
                     request.id,
-                    SharedReport::ProviderFeatures {
-                        revision,
-                        features: serde_json::to_value(features)?,
-                    },
+                    SharedReport::ProviderFeatures { revision, features },
                 )?)
                 .await?;
             return Ok(());
         }
         let snapshot = settings.catalog(&workspace, session_key, provider)?;
-        let mut value = serde_json::to_value(snapshot.settings)?;
-        value["selected_provider"] = json!(provider);
-        value["catalog"] = json!({"mcp":snapshot.server,"skill":snapshot.skill});
-        value["layers"] = json!({
-            "global":settings.layer_settings(crate::settings::SettingScope::Global,&workspace,session_key)?,
-            "workspace":settings.layer_settings(crate::settings::SettingScope::Workspace,&workspace,session_key)?,
-            "session":settings.layer_settings(crate::settings::SettingScope::Session,&workspace,session_key)?,
-        });
-        value["application"] = serde_json::to_value(settings.application(session_key)?)?;
-        if request.params["include_models"] == true {
+        let mut value = CatalogResponse {
+            settings: snapshot.settings,
+            selected_provider: provider,
+            catalog: Resources {
+                mcp: snapshot.server,
+                skill: snapshot.skill,
+            },
+            layers: Layers {
+                global: settings.layer_settings(SettingScope::Global, &workspace, session_key)?,
+                workspace: settings.layer_settings(
+                    SettingScope::Workspace,
+                    &workspace,
+                    session_key,
+                )?,
+                session: settings.layer_settings(SettingScope::Session, &workspace, session_key)?,
+            },
+            application: settings.application(session_key)?,
+            model_catalog: None,
+            skill_catalog: None,
+        };
+        if query.include_models {
             ensure!(
                 session_id.is_none(),
                 "defaults catalog does not accept a session"
             );
-            value["model_catalog"] =
-                settings_defaults::catalog(&registry, provider, &workspace).await?;
+            value.model_catalog =
+                Some(settings_defaults::catalog(&registry, provider, &workspace).await?);
         }
-        if request.params["include_skills"] == true {
+        if query.include_skills {
             ensure!(
                 session_id.is_none(),
                 "workspace skill catalog does not accept a session"
             );
-            value["skill_catalog"] =
-                settings_defaults::skills(&registry, provider, &workspace).await?;
+            value.skill_catalog =
+                Some(settings_defaults::skills(&registry, provider, &workspace).await?);
         }
         message_sink
             .send_response(Response::success(request.id, value)?)
             .await?;
         return Ok(());
     }
-    if method == RuntimeMethod::SettingsUpdate && request.params.get("provider_settings").is_some()
-    {
-        ensure!(
-            session_id.is_none(),
-            "provider defaults do not accept a session"
-        );
-        ensure!(
-            request.params.get("desired").is_none(),
-            "provider and portable defaults require separate updates"
-        );
-        ensure!(
-            request
-                .params
-                .get("scope")
-                .is_none_or(|scope| scope == "global"),
-            "provider defaults require global scope"
-        );
-        let revision = request.params["expected_revision"]
-            .as_u64()
-            .context("settings require expected_revision")?;
-        settings_defaults::save(
-            registry.runtime.providers,
-            &mut settings,
-            revision,
-            provider,
-            &request.params["provider_settings"],
-        )?;
-        let snapshot = settings.get(&workspace, session_key, provider)?;
-        message_sink
-            .send_response(report(
-                request.id,
-                SharedReport::SavedSettings {
-                    revision: snapshot.revision,
-                    operation: None,
-                },
-            )?)
-            .await?;
-        return Ok(());
-    }
-    if method == RuntimeMethod::SettingsImportPreview {
-        let (_, preview) =
-            preview_native_import(settings, &request.params, &workspace, session_key, provider)
+    let (scope, revision, operation_id, edit) = match method {
+        RuntimeMethod::SettingsUpdate => {
+            let update = UpdateSettings::deserialize(&request.params)?;
+            let desired = match update.change {
+                Change::ProviderSettings(defaults) => {
+                    ensure!(
+                        session_id.is_none(),
+                        "provider defaults do not accept a session"
+                    );
+                    ensure!(
+                        matches!(update.scope, SettingScope::Global),
+                        "provider defaults require global scope"
+                    );
+                    settings_defaults::save(
+                        registry.runtime.providers,
+                        &mut settings,
+                        update.expected_revision,
+                        provider,
+                        &defaults,
+                    )?;
+                    let snapshot = settings.get(&workspace, session_key, provider)?;
+                    message_sink
+                        .send_response(report(
+                            request.id,
+                            SharedReport::SavedSettings {
+                                revision: snapshot.revision,
+                                operation: None,
+                            },
+                        )?)
+                        .await?;
+                    return Ok(());
+                }
+                Change::Desired(desired) => desired,
+            };
+            (
+                update.scope,
+                Some(update.expected_revision),
+                update.operation_id,
+                Edit::Portable(Box::new(desired)),
+            )
+        }
+        RuntimeMethod::SettingsImportPreview => {
+            let selection = PreviewImport::deserialize(&request.params)?;
+            let (_, preview) =
+                preview_native_import(settings, selection, &workspace, session_key, provider)
+                    .await?;
+            message_sink
+                .send_response(Response::success(request.id, preview)?)
                 .await?;
-        let result = serde_json::to_value(preview)?;
-        message_sink
-            .send_response(Response::success(request.id, result)?)
-            .await?;
-        return Ok(());
+            return Ok(());
+        }
+        RuntimeMethod::SettingsImportApply => {
+            let mut apply = ApplyImport::deserialize(&request.params)?;
+            (
+                apply.preview.scope,
+                Some(apply.expected_revision),
+                apply.operation_id.take(),
+                Edit::Import(apply),
+            )
+        }
+        RuntimeMethod::SettingsSkillSetEnabled | RuntimeMethod::SettingsMcpSetEnabled => {
+            let mut resource = ResourceSelection::deserialize(&request.params)?;
+            (
+                resource.scope,
+                resource.expected_revision,
+                resource.operation_id.take(),
+                Edit::Resource(resource),
+            )
+        }
+        _ => anyhow::bail!("unsupported settings method"),
+    };
+    let operation_id = operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // Compare the caller's original payload so replay distinguishes omitted fields and explicit defaults.
+    #[derive(serde::Serialize)]
+    struct Receipt {
+        method: String,
+        params: Value,
     }
-    let operation_id = request
-        .params
-        .get("operation_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let receipt = json!({"method":request.method,"params":request.params});
+    let receipt = serde_json::to_value(Receipt {
+        method: request.method,
+        params: request.params,
+    })?;
     let mutation = if let Some(mutation) =
         settings.operation(session_key, &operation_id, &receipt)?
     {
         mutation
     } else {
-        let resource_mutation = matches!(
-            method,
-            RuntimeMethod::SettingsSkillSetEnabled | RuntimeMethod::SettingsMcpSetEnabled
-        );
-        let revision = match request.params["expected_revision"].as_u64() {
+        let revision = match revision {
             Some(revision) => revision,
-            None if resource_mutation => settings.get(&workspace, session_key, provider)?.revision,
-            None => anyhow::bail!("settings require expected_revision"),
+            None => settings.get(&workspace, session_key, provider)?.revision,
         };
-        let default_scope = if method == RuntimeMethod::SettingsImportApply {
-            "workspace"
-        } else {
-            "global"
-        };
-        let scope: crate::settings::SettingScope = serde_json::from_value(
-            request
-                .params
-                .get("scope")
-                .cloned()
-                .unwrap_or(json!(default_scope)),
-        )?;
         ensure!(
             session_id.is_some() || !matches!(scope, crate::settings::SettingScope::Session),
             "session settings require an explicit session_id"
         );
-        if method == RuntimeMethod::SettingsImportApply {
-            let fingerprint = request.params["fingerprint"]
-                .as_str()
-                .context("native import preview fingerprint is required")?;
-            let selected: Vec<String> = serde_json::from_value(request.params["selected"].clone())?;
+        if let Edit::Import(apply) = edit {
             let (restored, preview) =
-                preview_native_import(settings, &request.params, &workspace, session_key, provider)
+                preview_native_import(settings, apply.preview, &workspace, session_key, provider)
                     .await?;
             settings = restored;
-            let resource = preview.select(fingerprint, &selected)?;
+            let resource = preview.select(&apply.fingerprint, &apply.selected)?;
             commit_resource_settings(
                 controller.as_deref(),
                 resource
@@ -613,48 +629,46 @@ async fn settings(
             .await?
         } else {
             let previous = settings.layer_settings(scope, &workspace, session_key)?;
-            let desired = if resource_mutation {
-                let name = request.params["name"]
-                    .as_str()
-                    .context("resource selection requires name")?;
-                let requested_id = request.params["resource_id"].as_str();
-                let enabled = request.params["enabled"]
-                    .as_bool()
-                    .context("resource selection requires enabled")?;
-                let source = if method == RuntimeMethod::SettingsSkillSetEnabled {
-                    settings
-                        .skills(&workspace)?
+            let desired = match edit {
+                Edit::Resource(selection) => {
+                    let name = selection.name.as_str();
+                    let requested_id = selection.resource_id.as_deref();
+                    let enabled = selection.enabled;
+                    let source = if method == RuntimeMethod::SettingsSkillSetEnabled {
+                        settings
+                            .skills(&workspace)?
+                            .into_iter()
+                            .map(|entry| (entry.id, entry.name))
+                            .collect::<Vec<_>>()
+                    } else {
+                        settings
+                            .servers(&workspace)?
+                            .into_iter()
+                            .map(|entry| (entry.id, entry.name))
+                            .collect::<Vec<_>>()
+                    };
+                    let matching: Vec<_> = source
                         .into_iter()
-                        .map(|entry| (entry.id, entry.name))
-                        .collect::<Vec<_>>()
-                } else {
-                    settings
-                        .servers(&workspace)?
-                        .into_iter()
-                        .map(|entry| (entry.id, entry.name))
-                        .collect::<Vec<_>>()
-                };
-                let matching: Vec<_> = source
-                    .into_iter()
-                    .filter(|(id, candidate)| {
-                        requested_id.map_or(candidate == name, |requested| requested == id)
-                    })
-                    .collect();
-                let [(id, _)] = matching.as_slice() else {
-                    anyhow::bail!(
-                        "Resource selection requires one canonical source. Import native configuration explicitly or select a resource ID"
-                    );
-                };
-                let id = id.clone();
-                let mut desired = previous.clone();
-                if method == RuntimeMethod::SettingsSkillSetEnabled {
-                    desired.skill.insert(id, enabled);
-                } else {
-                    desired.mcp.insert(id, enabled);
+                        .filter(|(id, candidate)| {
+                            requested_id.map_or(candidate == name, |requested| requested == id)
+                        })
+                        .collect();
+                    let [(id, _)] = matching.as_slice() else {
+                        anyhow::bail!(
+                            "Resource selection requires one canonical source. Import native configuration explicitly or select a resource ID"
+                        );
+                    };
+                    let id = id.clone();
+                    let mut desired = previous.clone();
+                    if method == RuntimeMethod::SettingsSkillSetEnabled {
+                        desired.skill.insert(id, enabled);
+                    } else {
+                        desired.mcp.insert(id, enabled);
+                    }
+                    desired
                 }
-                desired
-            } else {
-                serde_json::from_value(request.params["desired"].clone())?
+                Edit::Portable(desired) => *desired,
+                Edit::Import(_) => unreachable!("import handled separately"),
             };
             commit_resource_settings(
                 controller.as_deref(),
@@ -684,10 +698,29 @@ async fn settings(
     };
     drop(settings);
     if let Some(controller) = controller {
+        #[derive(serde::Serialize)]
+        #[serde(tag = "action", rename_all = "snake_case")]
+        enum Command {
+            Configure {
+                operation_id: String,
+                config: SavedChange,
+            },
+        }
+        #[derive(serde::Serialize)]
+        struct SavedChange {
+            settings_revision: u64,
+            setting_fields: Vec<String>,
+        }
         let request = Request {
             id: request.id,
             method: "session.active.command.apply".into(),
-            params: json!({"operation_id":operation_id,"action":"configure","config":{"settings_revision":mutation.revision,"setting_fields":mutation.field}}),
+            params: serde_json::to_value(Command::Configure {
+                operation_id,
+                config: SavedChange {
+                    settings_revision: mutation.revision,
+                    setting_fields: mutation.field,
+                },
+            })?,
         };
         native_settings::apply(&controller, &request, message_sink).await?;
         return Ok(());
@@ -749,7 +782,7 @@ async fn profiles(
         provider,
     );
     let snapshot = if method == RuntimeMethod::AgentProfileSave {
-        profiles.save(request.params)?
+        profiles.save(serde_json::from_value(request.params)?)?
     } else {
         profiles.snapshot()?
     };
@@ -768,22 +801,18 @@ async fn pins(
     let data_root = PathBuf::from(&registry.initialize.data_root);
     let parameter = request.params;
     let identifier_list = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-        let provider = parameter
-            .get("provider")
-            .and_then(Value::as_str)
+        let ProviderSelection { provider } = ProviderSelection::deserialize(&parameter)
             .context("model pin request requires provider")?;
         let mut store = crate::storage::model_pin::ModelPinStore::open(&data_root)?;
         if method == RuntimeMethod::ProviderModelPinList {
             store.load(provider)
         } else {
-            let model = parameter
-                .get("model")
-                .and_then(Value::as_str)
-                .context("provider.model_pin requires model")?;
-            let pinned = parameter
-                .get("pinned")
-                .and_then(Value::as_bool)
-                .context("provider.model_pin requires pinned")?;
+            #[derive(Deserialize)]
+            struct Pin<'a> {
+                model: &'a str,
+                pinned: bool,
+            }
+            let Pin { model, pinned } = Pin::deserialize(&parameter)?;
             store.set(provider, model, pinned)
         }
     })
@@ -805,14 +834,18 @@ async fn trace(
     let trace = registry.runtime.trace();
     match method {
         RuntimeMethod::HostTraceConfigure => {
-            let level = serde_json::from_value(
-                request
-                    .params
-                    .get("level")
-                    .cloned()
-                    .context("logging level is required")?,
-            )?;
-            if request.params.get("default_only").and_then(Value::as_bool) == Some(true) {
+            #[derive(Deserialize)]
+            struct TraceConfiguration {
+                level: forge_trace::LogLevel,
+                #[serde(default, deserialize_with = "advisory")]
+                default_only: bool,
+            }
+            let TraceConfiguration {
+                level,
+                default_only,
+            } = TraceConfiguration::deserialize(&request.params)
+                .context("logging level is required")?;
+            if default_only {
                 trace.configure_default(level)?;
             } else {
                 trace.configure(level)?;
@@ -846,7 +879,7 @@ async fn trace(
 
 async fn preview_native_import(
     settings: crate::settings::SettingsStore,
-    params: &Value,
+    selection: crate::protocol::settings::PreviewImport,
     workspace: &str,
     session_id: &str,
     provider: &str,
@@ -854,13 +887,12 @@ async fn preview_native_import(
     crate::settings::SettingsStore,
     crate::settings::NativeImport,
 )> {
-    let kind = serde_json::from_value(params["kind"].clone())?;
-    let source = PathBuf::from(
-        params["source"]
-            .as_str()
-            .context("native import source is required")?,
-    );
-    let scope = serde_json::from_value(params.get("scope").cloned().unwrap_or(json!("workspace")))?;
+    let crate::protocol::settings::PreviewImport {
+        kind,
+        source,
+        scope,
+        target: _,
+    } = selection;
     let workspace = workspace.to_owned();
     let session_id = session_id.to_owned();
     let provider = provider.to_owned();
@@ -880,8 +912,11 @@ async fn permissions(
 ) -> Result<()> {
     let value = {
         if request.method == "permissions.document.save" {
-            let source = request.params["source"]
-                .as_str()
+            #[derive(Deserialize)]
+            struct PermissionSource<'a> {
+                source: &'a str,
+            }
+            let PermissionSource { source } = PermissionSource::deserialize(&request.params)
                 .context("permission source is required")?;
             registry
                 .runtime
@@ -896,7 +931,10 @@ async fn permissions(
             .read()
             .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
             .open();
-        json!({"path":path,"source":source})
+        crate::protocol::settings::PermissionDocument {
+            path: path.into(),
+            source,
+        }
     };
     message_sink
         .send_response(Response::success(request.id, value)?)
@@ -908,25 +946,18 @@ async fn list_sessions(
     registry: Arc<SessionControllerRegistry>,
     request: Request,
 ) -> Result<Vec<SessionListEntry>> {
-    let workspace = request
-        .params
-        .get("workspace")
-        .and_then(Value::as_str)
-        .unwrap_or(&registry.initialize.workspace);
-    let workspace = crate::workspace::resolve(std::path::Path::new(workspace))?;
+    let params =
+        serde_json::from_value::<Option<ListSessions>>(request.params)?.unwrap_or_default();
+    let workspace = params
+        .workspace
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&registry.initialize.workspace));
+    let workspace = crate::workspace::resolve(workspace)?;
     let workspace = match workspace {
         crate::workspace::WorkspaceKind::Git(path)
         | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy().into_owned(),
     };
-    let scope = request
-        .params
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or("repo");
-    ensure!(
-        matches!(scope, "repo" | "all"),
-        "unknown session list scope"
-    );
+
     let store = crate::storage::HistoryReader::current(
         PathBuf::from(&registry.initialize.data_root).as_path(),
     )?;
@@ -941,7 +972,7 @@ async fn list_sessions(
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let sessions = store
-        .list_user_session((scope != "all").then_some(workspace.as_str()))?
+        .list_user_session((params.scope == SessionScope::Repo).then_some(workspace.as_str()))?
         .into_iter()
         .map(|mut listed| {
             let queued = live_queue_by_session.get(&listed.session.id);
@@ -1009,32 +1040,25 @@ pub(super) async fn create_session(
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    let source = request
-        .params
-        .get("source_session_id")
-        .and_then(Value::as_str);
+    let params = serde_json::from_value::<Option<crate::protocol::session::NewSessionRequest>>(
+        request.params,
+    )?
+    .unwrap_or_default();
+    let source = params.source_session_id.as_deref();
     if let (Some(source), Some(context)) = (source, &session_id) {
         ensure!(source == context, "session source and context disagree");
     }
-    let selected = request
-        .params
-        .get("provider")
-        .map(|provider| provider.as_str().context("provider must be a provider ID"))
-        .transpose()?;
+    let selected = params.provider.as_deref();
     let source = source
         .or(session_id.as_deref())
         .map(|source| registry.saved_root(source))
         .transpose()?;
-    let workspace = request
-        .params
-        .get("workspace")
-        .map(|value| value.as_str().context("workspace must be a path"))
-        .transpose()?;
+    let workspace = params.workspace.as_deref();
     ensure!(
         source.is_none() || workspace.is_none(),
         "an inherited session uses its source workspace"
     );
-    let forking = request.params.get("fork").and_then(Value::as_bool) == Some(true);
+    let forking = params.fork;
     if forking {
         let (Some(source), Some(selected)) = (&source, selected) else {
             anyhow::bail!("forking a chat to another provider requires its source and a provider");
@@ -1068,15 +1092,15 @@ pub(super) async fn create_session(
         | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy(),
     };
     let model =
-        crate::broker::NewSessionModel::resolve(&adapter, &catalog_workspace, &request.params)
-            .await?;
+        crate::broker::NewSessionModel::resolve(&adapter, &catalog_workspace, &params).await?;
     if let Some(source) = inherited {
         return route_new_session(
             registry,
             source.id.clone(),
             &source.provider,
             model,
-            request,
+            request.id,
+            params,
             message_sink,
         )
         .await;
@@ -1093,14 +1117,7 @@ pub(super) async fn create_session(
         initialize.provider = launch;
     }
     initialize.session_id = None;
-    initialize.new_session_name = Some(
-        request
-            .params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-    );
+    initialize.new_session_name = Some(params.name.unwrap_or_default());
     // Hold the source's idle permit through creation so no turn can start in between.
     let idle = match (&source, forking) {
         (Some(source), true) => require_idle_source(&registry, &source.id).await?,
@@ -1121,7 +1138,7 @@ pub(super) async fn create_session(
         .write()
         .await
         .insert(session_id, controller.clone());
-    if request.params["wait_for_provider"] == true {
+    if params.wait_for_provider {
         controller.wait_for_provider(message_sink).await?;
     }
     let snapshot = controller.observer.snapshot()?;

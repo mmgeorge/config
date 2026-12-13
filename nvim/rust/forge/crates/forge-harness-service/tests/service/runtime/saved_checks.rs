@@ -1,13 +1,108 @@
 use super::{super::settled, native::capture};
 use anyhow::{Context, Result};
+use forge_checks::{
+    adapter_result::AdapterResult,
+    request::{DetailCursor, DetailRequest},
+    results::{Diagnostic, DiagnosticResult, Severity, TargetResult, TargetStatus},
+};
 use forge_harness::{
-    checks::{CheckRun, CheckState},
+    checks::{CheckRun, CheckState, CommandCheck},
     session::{HarnessSession, SessionStore},
     storage::SqliteStore,
+    timeline::TimelineOwner,
 };
-use forge_test::provider::call_tool;
-use serde_json::json;
+use forge_provider_api::session::PromptRequest;
+use forge_test::provider::query_tool;
+use serde::Deserialize;
 use std::path::Path;
+
+fn command(id: &str, state: CheckState) -> CommandCheck {
+    CommandCheck {
+        id: id.into(),
+        command: id.into(),
+        selected: true,
+        state,
+        context: None,
+        started_at_ms: None,
+        completed_at_ms: None,
+        exit_code: None,
+        error: None,
+        output_bytes: 0,
+        live_output: Default::default(),
+        preview: String::new(),
+        evidence: None,
+        reused_from: None,
+        result: None,
+        adapter_progress: None,
+    }
+}
+
+fn running_checks(session: &str, ordinal: usize) -> CheckRun {
+    CheckRun {
+        id: session.into(),
+        owner: Box::new(TimelineOwner::Exchange {
+            session_id: session.into(),
+            exchange_id: ordinal.to_string(),
+            node_count: 0,
+        }),
+        revision: 0,
+        context: None,
+        lifecycle: Vec::new(),
+        shell: forge_checks::CheckShell::System,
+        executable: None,
+        workspace: ".".into(),
+        environment_digest: "fixture".into(),
+        started_at_ms: 30,
+        completed_at_ms: None,
+        cancelled_inputs: None,
+        cancelled_run_id: None,
+        state: CheckState::Running,
+        progress: Default::default(),
+        planned_tests: None,
+        workspace_identity: None,
+        workspace_digest: Default::default(),
+        commands: vec![
+            command("prepare", CheckState::Passed),
+            command("lint", CheckState::Running),
+        ],
+    }
+}
+
+/// Exceed both the UTF-8 preview budget and the target page size.
+fn lint_results() -> Result<AdapterResult> {
+    let mut targets = Vec::new();
+    for index in 0..101 {
+        targets.push(TargetResult {
+            id: format!("target-{index}").try_into()?,
+            status: Some(TargetStatus::Passed),
+            duration_ms: None,
+        });
+    }
+    Ok(AdapterResult::Diagnostics(DiagnosticResult {
+        selection: Default::default(),
+        widened: None,
+        targets,
+        diagnostics: vec![Diagnostic {
+            severity: Severity::Error,
+            message: "界".repeat(22_000),
+            path: Some("lib.rs".into()),
+            range: None,
+            code: None,
+            source: None,
+            target: None,
+            rendered: None,
+            fixes: vec![],
+        }],
+        artifacts: vec![("target/app".into(), Some("binary".into()))],
+        truncated: [(Severity::Error, 2)].into(),
+        truncated_bytes: 0,
+        error: None,
+        protocol_error: None,
+        exit: Some(1),
+        cancelled: false,
+        unsupported: false,
+    }))
+}
 
 /// Save check results through the history writer, without executing a check command.
 fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result<()> {
@@ -25,22 +120,9 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
             owner.workspace = elsewhere.display().to_string();
         }
         store.save_session(&owner)?;
-        let mut run: CheckRun = serde_json::from_value(json!({
-            "id":id,"owner":{"kind":"exchange","session_id":id,"exchange_id":ordinal.to_string(),"node_count":0},
-            "revision":0,"shell":"system","workspace":".","environment_digest":"fixture",
-            "started_at_ms":30,"state":"running","workspace_digest":{},
-            "commands":[{"id":"prepare","command":"prepare","selected":true,"state":"passed","output_bytes":0},
-                {"id":"lint","command":"lint","selected":true,"state":"running","output_bytes":0}],
-            "progress":forge_plan::verification::SemanticProgress::default()
-        }))?;
-        let admitted = run.clone();
-        run.commands[1].result = Some(serde_json::from_value(json!({
-            "category":"diagnostics","selection":{"paths":[]},"widened":null,
-            "targets":(0..101).map(|index|json!({"id":format!("target-{index}"),"status":"passed","duration_ms":null})).collect::<Vec<_>>(),
-            "diagnostics":[{"severity":"error","message":"界".repeat(22_000),"path":"lib.rs"}],
-            "artifacts":[["target/app","binary"]],"truncated":{"error":2},"truncated_bytes":0,
-            "error":null,"protocol_error":null,"exit":1,"cancelled":false,"unsupported":false
-        }))?);
+        let admitted = running_checks(id, ordinal);
+        let mut run = admitted.clone();
+        run.commands[1].result = Some(lint_results()?);
         run.commands[1].state = CheckState::Failed;
         run.commands[1].completed_at_ms = Some(40);
         run.completed_at_ms = Some(40);
@@ -49,6 +131,112 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
     }
     forge_test::storage::seed_check_runs(data, &runs)?;
     store.delete_session("deleted")?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Counts {
+    diagnostics: usize,
+}
+
+#[derive(Deserialize)]
+struct DiagnosticPage {
+    command_id: String,
+    results: Vec<Diagnostic>,
+    counts: Counts,
+    preview_omitted_bytes: usize,
+    next_cursor: DetailCursor,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "collection", rename_all = "snake_case")]
+enum Continuation {
+    Targets {
+        targets: Vec<TargetResult>,
+        next_cursor: DetailCursor,
+    },
+    Artifacts {
+        artifacts: Vec<(String, Option<String>)>,
+        next_cursor: Option<DetailCursor>,
+    },
+}
+
+fn results(run_id: &str) -> DetailRequest {
+    DetailRequest {
+        run_id: run_id.into(),
+        results: true,
+        cursor: DetailCursor::default(),
+        stream: Default::default(),
+        case: None,
+    }
+}
+
+async fn detail<T: serde::de::DeserializeOwned>(
+    turn: &PromptRequest,
+    request: &DetailRequest,
+) -> Result<T> {
+    query_tool(turn, "check_detail", request).await
+}
+
+async fn verify_access(turn: &PromptRequest, cursor: &DetailCursor) -> Result<()> {
+    #[derive(Deserialize)]
+    struct SavedRun {
+        run_id: String,
+    }
+    for invalid in [
+        results("foreign"),
+        results("deleted"),
+        DetailRequest {
+            results: false,
+            cursor: cursor.clone(),
+            ..results("same")
+        },
+    ] {
+        if let Ok(run) = detail::<SavedRun>(turn, &invalid).await {
+            anyhow::bail!("invalid request returned details for {}", run.run_id);
+        }
+    }
+    Ok(())
+}
+
+async fn verify_pages(turn: &PromptRequest) -> Result<()> {
+    let mut args = results("same");
+    let first: DiagnosticPage = detail(turn, &args).await?;
+    assert_eq!(first.command_id, "lint");
+    assert_eq!(first.results[0].message.len(), 65_535);
+    assert_eq!(first.preview_omitted_bytes, 465);
+    assert_eq!(first.counts.diagnostics, 3);
+    args.cursor = first.next_cursor;
+    verify_access(turn, &args.cursor).await?;
+    let mut expected = (0..101)
+        .map(|i| format!("target-{i}"))
+        .collect::<std::collections::BTreeSet<_>>();
+    loop {
+        match detail(turn, &args).await? {
+            Continuation::Targets {
+                targets,
+                next_cursor,
+            } => {
+                for target in targets {
+                    assert!(
+                        expected.remove(target.id.as_str()),
+                        "unexpected target {:?}",
+                        target.id
+                    );
+                }
+                args.cursor = next_cursor;
+            }
+            Continuation::Artifacts {
+                artifacts,
+                next_cursor,
+            } => {
+                assert_eq!(artifacts, [("target/app".into(), Some("binary".into()))]);
+                assert!(next_cursor.is_none());
+                break;
+            }
+        }
+    }
+    assert!(expected.is_empty(), "missing targets {expected:?}");
     Ok(())
 }
 
@@ -70,44 +258,7 @@ async fn saved_check_detail_pages_only_runs_owned_by_this_workspace() -> Result<
         .await?;
     let (turn, _, release) = turns.recv().await.context("missing provider callback")?;
     drop(turns);
-    let detail = |args| call_tool(&turn, "check_detail", args);
-    let mut args = json!({"run_id":"same","results":true});
-    let first = detail(args.clone()).await?;
-    assert_eq!(first["command_id"], "lint", "{first}");
-    assert_eq!(
-        first["results"][0]["message"]
-            .as_str()
-            .context("diagnostic missing")?
-            .len(),
-        65_535
-    );
-    assert_eq!(first["preview_omitted_bytes"], 465);
-    assert_eq!(first["counts"]["diagnostics"], 3);
-    let cursor = first["next_cursor"].clone();
-    for invalid in [
-        json!({"run_id":"foreign","results":true}),
-        json!({"run_id":"deleted","results":true}),
-        json!({"run_id":"same","results":false,"cursor":cursor}),
-    ] {
-        if let Ok(result) = detail(invalid).await {
-            assert!(result.get("run_id").is_none(), "{result}");
-        }
-    }
-    args["cursor"] = cursor;
-    let mut seen = std::collections::BTreeSet::new();
-    loop {
-        let page = detail(args.clone()).await?;
-        if page["collection"] == "artifacts" {
-            assert_eq!(page["artifacts"].as_array().map(Vec::len), Some(1));
-            assert!(page["next_cursor"].is_null());
-            break;
-        }
-        for item in page["targets"].as_array().context("expected target page")? {
-            assert!(seen.insert(item["id"].as_str().context("missing target")?.to_owned()));
-        }
-        args["cursor"] = page["next_cursor"].clone();
-    }
-    assert_eq!(seen.len(), 101);
+    verify_pages(&turn).await?;
     let _ = release.send(());
     drop(turn);
     settled(&test.store, &test.session, 1).await?;

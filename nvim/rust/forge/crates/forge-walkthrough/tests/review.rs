@@ -27,15 +27,40 @@ async fn annotated_source_keeps_file_coordinates_in_a_local_excerpt() -> Result<
         "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n",
     )?;
     let commit = stage_and_commit(root, &["src/main.rs"], "Source for review");
-    let artifact = serde_json::json!({
-        "version":12, "root":"repo", "overview":"Inspect a change", "commit":commit.to_string(),
-        "flow":[{"text":"Read the source"}],
-        "tasks":[{"title":"Verify", "subtasks":[{"title":"Read", "changes":[{
-            "action":"Modify","kind":"Function","target":"calculate","note":"Read the result",
-            "file":"./src/main.rs","line":"5",
-            "annotation":{"title":"Result","comment":"Check the returned value"}
-        }]}]}]
+    use forge_walkthrough::walkthrough::schema::{
+        Action, Annotation, Artifact, Change, Flow, Kind, SourceLine, Subtask, Task,
+    };
+    let mut change = Change::new(
+        Action::Modify,
+        Kind::Function,
+        "calculate".into(),
+        "Read the result".into(),
+    );
+    change.file = Some("./src/main.rs".into());
+    change.line = Some(SourceLine::Text("5".into()));
+    change.annotation = Some(Annotation {
+        title: "Result".into(),
+        comment: "Check the returned value".into(),
     });
+    let artifact = Artifact {
+        version: 12,
+        root: "repo".into(),
+        overview: "Inspect a change".into(),
+        commit: commit.to_string(),
+        flow: vec![Flow {
+            text: "Read the source".into(),
+            children: Vec::new(),
+        }],
+        tasks: vec![Task {
+            title: "Verify".into(),
+            justification: None,
+            subtasks: vec![Subtask {
+                title: "Read".into(),
+                justification: None,
+                changes: vec![change],
+            }],
+        }],
+    };
     fs::write(
         root.join(".walkthrough.json"),
         serde_json::to_vec(&artifact)?,

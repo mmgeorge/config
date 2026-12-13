@@ -146,10 +146,23 @@ impl<T: ?Sized> LockUnpoisoned<T> for std::sync::Mutex<T> {
     }
 }
 
-/// Extract MCP display text without including structured error data.
-pub fn mcp_error_detail(error: &serde_json::Value) -> Option<forge_provider_api::SanitizedMessage> {
-    error
-        .as_str()
-        .or_else(|| error.get("message")?.as_str())
-        .and_then(forge_provider_api::SanitizedMessage::mcp_detail)
+/// Native MCP errors can carry display text alongside private structured data.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(untagged)]
+pub enum McpError {
+    Text(String),
+    Detail { message: String },
+    Unknown(serde::de::IgnoredAny),
+}
+
+impl McpError {
+    /// Extract display text without including structured error data.
+    pub fn detail(&self) -> Option<forge_provider_api::SanitizedMessage> {
+        match self {
+            Self::Text(message) | Self::Detail { message } => {
+                forge_provider_api::SanitizedMessage::mcp_detail(message)
+            }
+            Self::Unknown(_) => None,
+        }
+    }
 }

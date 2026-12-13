@@ -40,7 +40,9 @@ async fn observed_child_tools_deny_by_default_without_calling_root() {
                 item_id: None,
                 id: ToolCallId::new("child-call").unwrap(),
                 name: "host_tool".into(),
-                arguments: serde_json::json!({}).into(),
+                arguments: forge_provider_api::InspectableArguments::empty()
+                    .into_value()
+                    .into(),
             },
         )
         .await;

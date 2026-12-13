@@ -1,20 +1,40 @@
 use forge_provider_runtime::request_trace::RequestTrace;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
 #[derive(Clone, Default)]
-struct Records(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+struct Records(Arc<Mutex<Vec<RequestEvent>>>);
+
+#[derive(Default)]
+struct RequestEvent {
+    request_id: Option<u64>,
+    outcome: Option<String>,
+    elapsed_ms: Option<u64>,
+}
+
+impl tracing::field::Visit for RequestEvent {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        match field.name() {
+            "request_id" => self.request_id = Some(value),
+            "elapsed_ms" => self.elapsed_ms = Some(value),
+            _ => {}
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "outcome" {
+            self.outcome = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
 
 impl<S: tracing::Subscriber> Layer<S> for Records {
     /// Retain the emitted fields to verify pairing across out-of-order completions.
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let mut fields = BTreeMap::new();
-        event.record(
-            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                fields.insert(field.name().to_owned(), format!("{value:?}"));
-            },
-        );
+        let mut fields = RequestEvent::default();
+        event.record(&mut fields);
         self.0.lock().unwrap().push(fields);
     }
 }
@@ -40,10 +60,11 @@ fn request_pairs_are_trace_only_and_survive_out_of_order_completion() {
     drop(first);
     let seen = captured.0.lock().unwrap();
     assert_eq!(seen.len(), 4);
-    assert_ne!(seen[0]["request_id"], seen[1]["request_id"]);
-    assert_eq!(seen[1]["request_id"], seen[2]["request_id"]);
-    assert_eq!(seen[0]["request_id"], seen[3]["request_id"]);
-    assert_eq!(seen[2]["outcome"], "\"error\"");
-    assert_eq!(seen[3]["outcome"], "\"abandoned\"");
-    assert!(seen[3].contains_key("elapsed_ms"));
+    assert!(seen.iter().all(|event| event.request_id.is_some()));
+    assert_ne!(seen[0].request_id, seen[1].request_id);
+    assert_eq!(seen[1].request_id, seen[2].request_id);
+    assert_eq!(seen[0].request_id, seen[3].request_id);
+    assert_eq!(seen[2].outcome.as_deref(), Some("error"));
+    assert_eq!(seen[3].outcome.as_deref(), Some("abandoned"));
+    assert!(seen[3].elapsed_ms.is_some());
 }

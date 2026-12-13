@@ -998,30 +998,72 @@ mod tests {
     /// Preserve each selected lifecycle and record the host payload consumed by the editor.
     #[test]
     fn selected_check_tree_matches_editor_recording() -> Result<()> {
-        let mut run: crate::checks::CheckRun = serde_json::from_value(serde_json::json!({
-            "id": "run", "owner": {"kind": "session", "session_id": "session"}, "revision": 0,
-            "shell": "system", "executable": null, "workspace": ".", "environment_digest": "fixture",
-            "started_at_ms": 0, "completed_at_ms": null, "state": "running",
-            "progress": crate::plan::execution::SemanticProgress::default(),
-            "workspace_identity": null, "workspace_digest": {},
-            "commands": [
-                {"id":"format", "command":"format", "state":"passed", "selected":true,
-                 "started_at_ms":0, "completed_at_ms":1000, "exit_code":0, "error":null,
-                 "output_bytes":0},
-                {"id":"lint", "command":"lint", "state":"failed", "selected":true,
-                 "started_at_ms":1000, "completed_at_ms":3000, "exit_code":1, "error":"unknown field",
-                 "output_bytes":0},
-                {"id":"tests", "command":"tests", "state":"running", "selected":true,
-                 "started_at_ms":3000, "completed_at_ms":null, "exit_code":null, "error":null,
-                 "output_bytes":0},
-                {"id":"build", "command":"build", "state":"pending", "selected":true,
-                 "started_at_ms":null, "completed_at_ms":null, "exit_code":null, "error":null,
-                 "output_bytes":0},
-                {"id":"excluded", "command":"excluded", "state":"skipped", "selected":false,
-                 "started_at_ms":null, "completed_at_ms":null, "exit_code":null, "error":null,
-                 "output_bytes":0}
-            ]
-        }))?;
+        use crate::checks::{
+            CheckCategory, CheckPurpose, CheckRun, CheckSelection, CheckState, CommandCheck,
+        };
+        use forge_protocol::checks::{CaseAddress, Invocation, Operation, Selector};
+        let command =
+            |id: &str, state, started_at_ms, completed_at_ms, exit_code, error: Option<&str>| {
+                CommandCheck {
+                    id: id.into(),
+                    command: id.into(),
+                    selected: state != CheckState::Skipped,
+                    state,
+                    started_at_ms,
+                    completed_at_ms,
+                    exit_code,
+                    error: error.map(str::to_owned),
+                    evidence: None,
+                    reused_from: None,
+                    context: None,
+                    output_bytes: 0,
+                    live_output: Default::default(),
+                    preview: String::new(),
+                    result: None,
+                    adapter_progress: None,
+                }
+            };
+        let mut run: CheckRun = CheckRun {
+            id: "run".into(),
+            owner: Box::new(crate::timeline::TimelineOwner::session("session")),
+            revision: 0,
+            context: None,
+            lifecycle: Vec::new(),
+            shell: forge_checks::CheckShell::System,
+            executable: None,
+            workspace: ".".into(),
+            environment_digest: "fixture".into(),
+            started_at_ms: 0,
+            completed_at_ms: None,
+            cancelled_inputs: None,
+            cancelled_run_id: None,
+            state: CheckState::Running,
+            progress: Default::default(),
+            planned_tests: None,
+            workspace_identity: None,
+            workspace_digest: Default::default(),
+            commands: vec![
+                command(
+                    "format",
+                    CheckState::Passed,
+                    Some(0),
+                    Some(1000),
+                    Some(0),
+                    None,
+                ),
+                command(
+                    "lint",
+                    CheckState::Failed,
+                    Some(1000),
+                    Some(3000),
+                    Some(1),
+                    Some("unknown field"),
+                ),
+                command("tests", CheckState::Running, Some(3000), None, None, None),
+                command("build", CheckState::Pending, None, None, None, None),
+                command("excluded", CheckState::Skipped, None, None, None, None),
+            ],
+        };
         run.commands[0].preview = "formatted".into();
         run.commands[2].preview = "Running session tests".into();
         let mut events = TestEventSink::new(TestSelection::default(), Path::new("unused-output"))?;
@@ -1030,14 +1072,14 @@ mod tests {
             message: Some("test targets".into()),
         })?;
         run.commands[2].adapter_progress = Some(AdapterProgress::Tests(events.progress()));
-        run.commands[3].context = Some(serde_json::from_value(serde_json::json!({
-            "purpose":"verify", "definition_id":"lua-host-test", "name":"Lua host tests",
-            "area":"tests", "reason":"explicit selection", "matched_files":[],
-            "category":"test", "directory":".", "depends_on":[], "resolved":null,
-            "selection":{"kind":"explicit", "invocation":{"check":"lua-host-test","operation":"run","select":{"type":"case","ids":[
-                "nvim/lua/forge/tests/integration/views/harness/harness.test.lua::skill_marker_aligns_with_commentary"
-            ]}}}
-        }))?);
+        run.commands[3].context=Some(forge_exchange::checks::model::CheckCommand{
+            outcome:None,purpose:CheckPurpose::Verify,preparation:None,operation:None,invocation:None,definition_id:"lua-host-test".into(),name:"Lua host tests".into(),
+            area:"tests".into(),reason:"explicit selection".into(),matched_files:Vec::new(),category:CheckCategory::Test,directory:".".into(),
+            selection:CheckSelection::Explicit{invocation:Invocation{
+                check:"lua-host-test".into(),operation:Operation::Run,
+                select:Selector::Case(CaseAddress::Ids{ids:vec!["nvim/lua/forge/tests/integration/views/harness/harness.test.lua::skill_marker_aligns_with_commentary".into()]})
+            }},resolved:None,depends_on:Vec::new(),
+        });
         let checks = CheckActivity::from_run(&run).unwrap();
         let status = SessionPhase::Working {
             duration_ms: 0,

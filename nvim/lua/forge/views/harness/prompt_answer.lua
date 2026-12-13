@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local input_state = require("forge.views.harness.input_state")
@@ -65,8 +66,7 @@ function M.observe(state, input_id, changed)
   refresh = function()
     if reading then pending = true return end
     reading = true
-    client.request({ session_id = destination, method = "session.exchange.answer.get",
-      params = { input_id = input_id } }, function(exchange, failure)
+    rpc.session.exchange_answer_get(destination, { input_id = input_id }, function(exchange, failure)
       reading = false
       if stopped then return end
       if failure then finish(nil, failure) return end

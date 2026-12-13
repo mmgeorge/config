@@ -278,7 +278,7 @@ impl InputDeliveryRun {
         let configured = message
             .config
             .clone()
-            .map(QueuedModelSettings::decode)
+            .map(QueuedModelSettings::try_from)
             .transpose()
             .map_err(|error| OperationFailure::Validation(error.into()))
             .and_then(|selection| {
@@ -1140,8 +1140,18 @@ impl InputDeliveryRun {
                     && !(matches!(record.delivery, SendAttemptState::Prepared)
                         && matches!(activity, InputDispatchActivity::Idle))
                 {
-                    events.push(SessionEvent { session_id: services.observer.session_id().into(), event: "provider_event".into(),
-                        payload: serde_json::json!({"kind":"error","code":"input_steering_failed","text":error.to_string()}) });
+                    events.push(SessionEvent {
+                        session_id: services.observer.session_id().into(),
+                        event: "provider_event".into(),
+                        payload: serde_json::to_value(
+                            crate::exchange::notification::ProviderDiagnostic {
+                                code: Some("input_steering_failed"),
+                                text: &error.to_string(),
+                                data: None,
+                            },
+                        )
+                        .expect("provider diagnostic is serializable"),
+                    });
                 }
                 let input = receipts
                     .apply(
@@ -1159,12 +1169,15 @@ impl InputDeliveryRun {
                     events.push(SessionEvent {
                         session_id: services.observer.session_id().into(),
                         event: "session_changed".into(),
-                        payload: serde_json::json!({"snapshot":
-                            services
-                                .observer
-                                .publish_resident(broker)
-                                .map_err(OperationFailure::Domain)?
-                        }),
+                        payload: serde_json::to_value(
+                            crate::exchange::notification::Notification::Session {
+                                snapshot: &services
+                                    .observer
+                                    .publish_resident(broker)
+                                    .map_err(OperationFailure::Domain)?,
+                            },
+                        )
+                        .expect("session notification is serializable"),
                     });
                 }
                 Ok(InputDeliveryProgress::Finished {
@@ -1539,11 +1552,7 @@ impl InputDeliveryRun {
                 let attachments = self.message.attachments.clone();
                 self.stage = DeliveryStage::Attachments {
                     task: tokio::spawn(async move {
-                        let selections = attachments
-                            .into_iter()
-                            .map(serde_json::from_value)
-                            .collect::<serde_json::Result<_>>()?;
-                        crate::attachment::resolve_selections(&workspace, selections)
+                        crate::attachment::resolve_selections(&workspace, attachments)
                     }),
                 };
             }

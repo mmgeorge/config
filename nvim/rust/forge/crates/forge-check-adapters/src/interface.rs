@@ -21,9 +21,6 @@ pub struct AdapterContext<'a> {
 pub trait CheckAdapter: Send + Sync {
     /// Get the configuration key used in the adapter catalog.
     fn kind(&self) -> &'static str;
-
-    /// Get the configured inputs that must participate in evidence invalidation.
-    fn evidence_identity(&self) -> serde_json::Value;
 }
 
 /// Discover and run test cases while leaving process ownership to Harness.

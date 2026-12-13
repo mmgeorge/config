@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     broker::ElicitationOwner,
@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// Represents the user-visible work class rendered by the timeline status.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowActivity {
     Working,
@@ -92,7 +92,7 @@ impl LifecycleAction {
 }
 
 /// A decision that waits for the user while its task is paused.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PausedWait {
     /// A submitted plan revision awaits review.
@@ -171,7 +171,7 @@ impl SessionPhase {
 }
 
 /// Represents the authoritative workflow phase exposed to one session timeline.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Default, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionPhase {
     #[default]
@@ -258,7 +258,7 @@ pub enum SessionPhase {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Retains file comparison evidence independently of the model's reasoning summary.
 pub struct ExecutionStatus {
     /// Execution identity used to preserve detail folds across progress updates.

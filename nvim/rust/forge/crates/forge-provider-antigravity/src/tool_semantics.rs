@@ -1,7 +1,9 @@
-use anyhow::{Context, ensure};
+use super::wire;
+use anyhow::ensure;
 use forge_provider_api::tool::ToolSemantics;
 use forge_provider_api::{InspectableArguments, ToolDescriptor};
 use forge_shell::shell::CommandShell;
+use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -37,20 +39,61 @@ pub(super) fn is_command_name(name: &str) -> bool {
     )
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Command<'a> {
+    #[serde(deserialize_with = "supplied_string")]
+    command: Option<&'a str>,
+    #[serde(rename = "cmd", deserialize_with = "supplied_string")]
+    short: Option<&'a str>,
+    #[serde(rename = "commandLine", deserialize_with = "supplied_string")]
+    command_line: Option<&'a str>,
+    #[serde(rename = "CommandLine", deserialize_with = "supplied_string")]
+    native_command_line: Option<&'a str>,
+}
+
+#[derive(Deserialize, Default)]
+struct Shell<'a> {
+    #[serde(default, deserialize_with = "supplied_string")]
+    shell: Option<&'a str>,
+}
+
+#[derive(Deserialize, Default)]
+struct Directory<'a> {
+    cwd: Option<&'a str>,
+    workdir: Option<&'a str>,
+}
+
+/// Reject explicit null and non-string command fields. Absent fields use the default.
+fn supplied_string<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<&'de str>, D::Error> {
+    <&str>::deserialize(input).map(Some)
+}
+
 /// Resolve one command and its shell from mutually consistent native argument aliases.
 pub(super) fn command_arguments<'input>(
     arguments: &'input Value,
     name: &str,
 ) -> anyhow::Result<Option<(&'input str, Option<CommandShell>)>> {
+    if !arguments.is_object() {
+        return Ok(None);
+    }
+    let fields = Command::deserialize(arguments)?;
     let mut command = None;
-    for field in ["command", "cmd", "commandLine", "CommandLine"] {
-        let Some(value) = arguments.get(field) else {
-            continue;
-        };
-        let text = value
-            .as_str()
-            .filter(|text| !text.trim().is_empty())
-            .context("ACP command argument must be a nonempty string")?;
+    for text in [
+        fields.command,
+        fields.short,
+        fields.command_line,
+        fields.native_command_line,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(
+            !text.trim().is_empty(),
+            "ACP command argument must be a nonempty string"
+        );
         ensure!(
             command.is_none_or(|previous| text == previous),
             "ACP command argument aliases disagree"
@@ -65,14 +108,14 @@ pub(super) fn command_arguments<'input>(
         "powershell" | "pwsh" => Some(CommandShell::PowerShell),
         _ => None,
     };
-    let explicit_shell = arguments
-        .get("shell")
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|shell| !shell.trim().is_empty())
-                .map(CommandShell::from_executable)
-                .context("ACP shell argument must be a nonempty string")
+    let explicit_shell = Shell::deserialize(arguments)?
+        .shell
+        .map(|shell| {
+            ensure!(
+                !shell.trim().is_empty(),
+                "ACP shell argument must be a nonempty string"
+            );
+            Ok::<_, anyhow::Error>(CommandShell::from_executable(shell))
         })
         .transpose()?;
     ensure!(
@@ -84,18 +127,16 @@ pub(super) fn command_arguments<'input>(
 
 /// Derive the initial item category and current descriptor from a merged ACP snapshot.
 pub(super) fn normalize_descriptor(
-    snapshot: &Value,
+    snapshot: &wire::Tool,
     workspace: &str,
 ) -> (ToolKind, ToolDescriptor) {
-    let native_kind = snapshot["kind"].as_str();
-    let title = snapshot["title"].as_str().unwrap_or("Tool");
-    let name = snapshot["name"].as_str().unwrap_or(title);
-    let raw_arguments = &snapshot["rawInput"];
+    let native_kind = snapshot.kind.as_deref();
+    let title = snapshot.title.as_deref().unwrap_or("Tool");
+    let name = snapshot.name.as_deref().unwrap_or(title);
+    let raw_arguments = &snapshot.raw_input;
     let arguments = decode_arguments(raw_arguments);
-    let directory = ["cwd", "workdir"]
-        .into_iter()
-        .find_map(|key| arguments.get(key).and_then(Value::as_str))
-        .map(str::to_owned);
+    let directory = Directory::deserialize(arguments.as_ref()).unwrap_or_default();
+    let directory = directory.cwd.or(directory.workdir).map(str::to_owned);
     let mut descriptor = ToolDescriptor {
         name: name.into(),
         title: title.into(),
@@ -137,11 +178,16 @@ pub(super) fn normalize_descriptor(
         || matches!(native_kind, Some("other") | None)
             && forge_provider_runtime::tool_display::is_read_tool(&tool_name(name))
     {
-        let locations = snapshot["locations"]
+        let locations = snapshot
+            .locations
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|location| location["path"].as_str());
+            .filter_map(|location| {
+                wire::Location::deserialize(location)
+                    .ok()
+                    .map(|location| location.path)
+            });
         let (title, semantics) = forge_provider_runtime::tool_display::read_paths(
             &arguments, locations, directory, workspace,
         );

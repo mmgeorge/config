@@ -1,4 +1,5 @@
 local M = {}
+local json = require("forge.json")
 local contract = require("forge.event_contract")
 M.VERSION = contract.version
 
@@ -19,7 +20,8 @@ end
 function M.decode_message(line, timing)
   local ok, message = pcall(function()
     local started = timing and vim.uv.hrtime() or 0
-    local value = vim.json.decode(line)
+    local value, failure = json.decode(line)
+    if failure then error(failure) end
     if timing then timing.json_us = math.floor((vim.uv.hrtime() - started) / 1000) end
     assert(type(value) == "table", "expected a message object")
     local identity_key, channel
@@ -49,15 +51,8 @@ function M.decode_message(line, timing)
     else
       contract.validate(channel, value.event, value.payload)
     end
-    local function normalize(object)
-      for key, item in pairs(object) do
-        if item == vim.NIL and type(key) ~= "number" then
-          object[key] = nil
-        elseif type(item) == "table" then normalize(item) end
-      end
-    end
     started = timing and vim.uv.hrtime() or 0
-    normalize(value)
+    json.normalize(value)
     if timing then timing.normalize_us = math.floor((vim.uv.hrtime() - started) / 1000) end
     return value
   end)

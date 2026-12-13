@@ -19,6 +19,100 @@ use crate::provider::{
     ProviderRequest, ThreadOwner, TurnId,
 };
 
+#[derive(serde::Serialize)]
+struct ObservedEvent {
+    binding_id: Option<String>,
+    sequence: Option<u64>,
+    category: &'static str,
+    scope: String,
+}
+
+#[derive(serde::Serialize)]
+struct ConsumedEvent {
+    binding_id: forge_provider_api::BindingId,
+    sequence: forge_provider_api::EventSequence,
+    scope: forge_provider_api::EventScope,
+    category: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+struct RejectedReplacement<'a> {
+    scope: &'a InvocationScope,
+    fence_id: &'a forge_provider_api::OperationId,
+    owner_failed: bool,
+    admitted: bool,
+    previous_collected: bool,
+    current_fence: bool,
+    latest_reservation: bool,
+}
+
+#[derive(serde::Serialize)]
+struct CollectedOperation<'a> {
+    operation_id: &'a forge_provider_api::OperationId,
+    operation: forge_provider_api::ProviderOperation,
+    phase: forge_provider_api::ProviderPhase,
+    scope: &'a InvocationScope,
+    success: bool,
+}
+
+#[derive(serde::Serialize)]
+struct CancellationRoute<'a> {
+    kind: &'static str,
+    exchange_id: &'a crate::provider::ExchangeId,
+    turn_id: &'a TurnId,
+}
+
+#[derive(serde::Serialize)]
+struct FinishedCancellation<'a> {
+    #[serde(flatten)]
+    route: CancellationRoute<'a>,
+    success: bool,
+    error: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct LostQueue<'a> {
+    provider: &'a forge_provider_api::ProviderId,
+    stage: &'static str,
+    queued: usize,
+    capacity: usize,
+    queued_bytes: Option<usize>,
+    event_bytes: Option<usize>,
+    source_scope: Option<forge_provider_api::EventScope>,
+    owner: &'a ThreadOwner,
+}
+
+#[derive(serde::Serialize)]
+struct ReleasedExchange<'a> {
+    exchange_id: &'a crate::provider::ExchangeId,
+}
+
+#[derive(serde::Serialize)]
+struct UnprovenExchange<'a> {
+    exchange_id: &'a crate::provider::ExchangeId,
+    turn_id: &'a TurnId,
+    kind: String,
+    state: String,
+}
+
+#[derive(serde::Serialize)]
+struct RefusalFailure<'a> {
+    binding_id: &'a forge_provider_api::BindingId,
+    sequence: &'a forge_provider_api::EventSequence,
+    error: String,
+}
+
+#[derive(serde::Serialize)]
+struct OwnershipConflict {
+    stage: &'static str,
+    site: Option<String>,
+    admitted_owner: String,
+    already_failed: bool,
+    last_observed: Option<String>,
+}
+
 type AdmittedInvocationMap = Arc<Mutex<HashMap<InvocationScope, Arc<[String]>>>>;
 
 /// Preserve native and retained-work failures at the registry boundary.
@@ -1448,7 +1542,7 @@ struct Driver {
     first_failure: Option<ObservationFailure>,
     /// Identifiers of the last native observation this driver began reducing, so an ownership
     /// refusal record names the event even when the refusal surfaces from the receive loop.
-    last_observed: Option<serde_json::Value>,
+    last_observed: Option<ObservedEvent>,
     cleanup_failure: Option<Arc<forge_provider_api::error::ObservationCleanup>>,
     retiring: Option<OwnerCloseReason>,
     idle: SessionObserver,
@@ -2482,20 +2576,22 @@ impl Driver {
     /// Reduce a binding event before acknowledging its stream position to operation waiters.
     async fn native_event(&mut self, envelope: crate::provider::bridge::ProviderObservation) {
         let crate::provider::bridge::ProviderObservation { event, native } = envelope;
-        self.last_observed = Some(serde_json::json!({
-            "binding_id": native.as_ref().map(|(binding, _)| binding.as_str().to_owned()),
-            "sequence": native.as_ref().map(|(_, sequence)| sequence.get()),
-            "category": match &event {
+        self.last_observed = Some(ObservedEvent {
+            binding_id: native
+                .as_ref()
+                .map(|(binding, _)| binding.as_str().to_owned()),
+            sequence: native.as_ref().map(|(_, sequence)| sequence.get()),
+            category: match &event {
                 OwnerObservation::Event(event) => event_category(event),
                 OwnerObservation::HostFileChange { .. } => "host_file_change",
                 OwnerObservation::InputAcceptance { .. } => "input_acceptance",
             },
-            "scope": match &event {
+            scope: match &event {
                 OwnerObservation::Event(event) => format!("{:?}", event.scope()),
                 OwnerObservation::HostFileChange { scope, .. }
                 | OwnerObservation::InputAcceptance { scope, .. } => format!("{scope:?}"),
             },
-        }));
+        });
         let event = match event {
             OwnerObservation::Event(event) => event,
             OwnerObservation::HostFileChange {
@@ -2653,12 +2749,13 @@ impl Driver {
                 );
                 return;
             } else {
-                let mut consumed = serde_json::json!({
-                    "binding_id":binding, "sequence":sequence, "scope":scope, "category":category,
-                });
-                if let Some(bytes) = output_bytes {
-                    consumed["bytes"] = bytes.into();
-                }
+                let consumed = ConsumedEvent {
+                    binding_id: binding,
+                    sequence,
+                    scope,
+                    category,
+                    bytes: output_bytes,
+                };
                 self.trace.record(
                     self.owner.session_id().as_str(),
                     "provider.event.consumed",
@@ -2856,11 +2953,19 @@ impl Driver {
                     || !current_fence
                     || !latest
                 {
-                    self.trace.record(self.owner.session_id().as_str(), "provider.replacement.rejected", serde_json::json!({
-                        "scope":scope, "fence_id":collection.fence_id, "owner_failed":self.failed,
-                        "admitted":admitted, "previous_collected":previous_collected,
-                        "current_fence":current_fence, "latest_reservation":latest,
-                    }));
+                    self.trace.record(
+                        self.owner.session_id().as_str(),
+                        "provider.replacement.rejected",
+                        RejectedReplacement {
+                            scope: &scope,
+                            fence_id: &collection.fence_id,
+                            owner_failed: self.failed,
+                            admitted,
+                            previous_collected,
+                            current_fence,
+                            latest_reservation: latest,
+                        },
+                    );
                     let _ = reply.send(Err(ProviderError::failure(
                         forge_provider_api::ProviderOperation::ThreadConfigure,
                         forge_provider_api::ProviderFailureKind::WrongInvocation,
@@ -2950,10 +3055,17 @@ impl Driver {
                 operation_id,
                 result,
             } => {
-                self.trace.record(self.owner.session_id().as_str(), "provider.operation.completed", serde_json::json!({
-                    "operation_id":operation_id, "operation":forge_provider_api::ProviderOperation::TurnStart,
-                    "phase":forge_provider_api::ProviderPhase::Collection, "scope":scope, "success":result.is_ok(),
-                }));
+                self.trace.record(
+                    self.owner.session_id().as_str(),
+                    "provider.operation.completed",
+                    CollectedOperation {
+                        operation_id: &operation_id,
+                        operation: forge_provider_api::ProviderOperation::TurnStart,
+                        phase: forge_provider_api::ProviderPhase::Collection,
+                        scope: &scope,
+                        success: result.is_ok(),
+                    },
+                );
                 let Some(invocation) =
                     self.invocations
                         .get_mut(&scope.turn_id)
@@ -3114,16 +3226,18 @@ impl Driver {
                 self.trace.record(
                     self.owner.session_id().as_str(),
                     "provider.cancel.finished",
-                    serde_json::json!({
-                        "kind":match &outcome {
-                            CancellationKind::Prevented(_) => "send_prevented",
-                            CancellationKind::Native => "native_interrupt",
+                    FinishedCancellation {
+                        route: CancellationRoute {
+                            kind: match &outcome {
+                                CancellationKind::Prevented(_) => "send_prevented",
+                                CancellationKind::Native => "native_interrupt",
+                            },
+                            exchange_id: &scope.exchange_id,
+                            turn_id: &scope.turn_id,
                         },
-                        "exchange_id":scope.exchange_id,
-                        "turn_id":scope.turn_id,
-                        "success":result.is_ok(),
-                        "error":result.as_ref().err().map(ToString::to_string),
-                    }),
+                        success: result.is_ok(),
+                        error: result.as_ref().err().map(ToString::to_string),
+                    },
                 );
                 if result.is_ok() && matches!(outcome, CancellationKind::Native) {
                     match self.state.cancel_unstarted(&scope) {
@@ -4371,11 +4485,20 @@ impl Driver {
                     None,
                 ),
             };
-            self.trace.record(self.owner.session_id().as_str(), "provider.observation_queue_lost", serde_json::json!({
-                "provider":self.provider.descriptor().kind, "stage":stage,
-                "queued":self.pending_delivery.len(), "capacity":forge_protocol::MAX_PENDING_FRAMES,
-                "queued_bytes":null, "event_bytes":event_bytes, "source_scope":source_scope, "owner":self.owner,
-            }));
+            self.trace.record(
+                self.owner.session_id().as_str(),
+                "provider.observation_queue_lost",
+                LostQueue {
+                    provider: &self.provider.descriptor().kind,
+                    stage,
+                    queued: self.pending_delivery.len(),
+                    capacity: forge_protocol::MAX_PENDING_FRAMES,
+                    queued_bytes: None,
+                    event_bytes,
+                    source_scope,
+                    owner: &self.owner,
+                },
+            );
         }
         delivery.fail(ObservationFailure::Overflow);
         false
@@ -4387,11 +4510,11 @@ impl Driver {
         self.trace.record(
             self.owner.session_id().as_str(),
             "provider.cancel.route",
-            serde_json::json!({
-                "kind":kind,
-                "exchange_id":scope.exchange_id,
-                "turn_id":scope.turn_id,
-            }),
+            CancellationRoute {
+                kind,
+                exchange_id: &scope.exchange_id,
+                turn_id: &scope.turn_id,
+            },
         );
     }
 
@@ -4412,7 +4535,9 @@ impl Driver {
             self.trace.record(
                 self.owner.session_id().as_str(),
                 "provider.abandon.released",
-                serde_json::json!({"exchange_id":exchange}),
+                ReleasedExchange {
+                    exchange_id: exchange,
+                },
             );
             let _ = reply.send(Ok(()));
         }
@@ -4456,12 +4581,18 @@ impl Driver {
                     self.trace.record(
                         self.owner.session_id().as_str(),
                         "provider.abandon.unproven",
-                        serde_json::json!({
-                            "exchange_id":invocation.scope.exchange_id,
-                            "turn_id":invocation.scope.turn_id,
-                            "kind":format!("{failure:?}"),
-                            "state":format!("{:?}", invocation.terminal.as_ref().map(|terminal| terminal.as_ref().map(drop))),
-                        }),
+                        UnprovenExchange {
+                            exchange_id: &invocation.scope.exchange_id,
+                            turn_id: &invocation.scope.turn_id,
+                            kind: format!("{failure:?}"),
+                            state: format!(
+                                "{:?}",
+                                invocation
+                                    .terminal
+                                    .as_ref()
+                                    .map(|terminal| terminal.as_ref().map(drop))
+                            ),
+                        },
                     );
                     let _ = reply.send(Err(ProviderError::Observation(failure)));
                 }
@@ -4727,9 +4858,11 @@ impl Driver {
             self.trace.record(
                 self.owner.session_id().as_str(),
                 "provider.event.refusal_unrecorded",
-                serde_json::json!({
-                    "binding_id": binding, "sequence": sequence, "error": error.to_string(),
-                }),
+                RefusalFailure {
+                    binding_id: binding,
+                    sequence,
+                    error: error.to_string(),
+                },
             );
         }
     }
@@ -4743,13 +4876,16 @@ impl Driver {
             self.trace.record(
                 self.owner.session_id().as_str(),
                 "provider.ownership_conflict",
-                serde_json::json!({
-                    "stage": "session_execution",
-                    "site": forge_provider_api::lifecycle::take_ownership_conflict_site(),
-                    "admitted_owner": self.owner.thread_id().to_string(),
-                    "already_failed": self.failed,
-                    "last_observed": self.last_observed.as_ref().map(ToString::to_string),
-                }),
+                OwnershipConflict {
+                    stage: "session_execution",
+                    site: forge_provider_api::lifecycle::take_ownership_conflict_site(),
+                    admitted_owner: self.owner.thread_id().to_string(),
+                    already_failed: self.failed,
+                    last_observed: self
+                        .last_observed
+                        .as_ref()
+                        .and_then(|event| serde_json::to_string(event).ok()),
+                },
             );
         }
         if self.failed {

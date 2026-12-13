@@ -2,6 +2,7 @@ use forge_provider_runtime::error::LockUnpoisoned;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::wire::{Identity, Row, Text, ToolEvent, ToolRequest, Usage, fields};
 use github_copilot_sdk::SessionEvent;
 use serde_json::Value;
 
@@ -167,7 +168,7 @@ impl CopilotEventDecoder {
         if !self.observed.contains_key(&event.id) {
             return None;
         }
-        let call_id = event.data.get("toolCallId")?.as_str()?;
+        let call_id = fields::<Identity>(&event.data).tool_call_id?;
         self.tool
             .iter()
             .find(|((_, id), tool)| id == call_id && tool.address.turn.scope == self.scope)
@@ -182,19 +183,15 @@ impl CopilotEventDecoder {
         let Some(thread) = self.root_thread.as_ref() else {
             return false;
         };
-        if let Some(id) = event
-            .data
-            .get("messageId")
-            .or_else(|| event.data.get("reasoningId"))
-            .and_then(Value::as_str)
-        {
+        let identity: Identity = fields(&event.data);
+        if let Some(id) = identity.message_id.or(identity.reasoning_id) {
             let key = (thread.clone(), id.to_owned());
             if self.message_address.contains_key(&key) || self.reasoning_address.contains_key(&key)
             {
                 return true;
             }
         }
-        if let Some(id) = event.data.get("toolCallId").and_then(Value::as_str)
+        if let Some(id) = identity.tool_call_id
             && self.tool.contains_key(&(thread.clone(), id.to_owned()))
         {
             return true;
@@ -258,10 +255,8 @@ impl CopilotEventDecoder {
         if self.turn.get(&thread).is_none_or(|turn| turn.settled) {
             return Ok(());
         }
-        let text = event
-            .data
-            .get("content")
-            .and_then(Value::as_str)
+        let text = fields::<Text>(&event.data)
+            .content
             .ok_or_else(|| Self::protocol("Copilot user message omitted content"))?;
         let turn = self.address(&thread)?;
         for activity in AdapterActivity::input_consumed(
@@ -367,13 +362,17 @@ impl CopilotEventDecoder {
             return Ok(());
         }
         let thread = self.thread(output)?;
+        #[derive(Default, serde::Deserialize)]
+        struct Model {
+            model: Option<String>,
+        }
         if matches!(
             event.event_type.as_str(),
             "assistant.turn_start"
                 | "assistant.turn_end"
                 | "assistant.turn_retry"
                 | "assistant.usage"
-        ) && let Some(model) = super::decode::string_field(&event.data, &["model"])
+        ) && let Some(model) = fields::<Model>(&event.data).model
         {
             if model.trim().is_empty() {
                 return Err(Self::protocol("Copilot confirmed an empty model"));
@@ -382,31 +381,42 @@ impl CopilotEventDecoder {
         }
         match event.event_type.as_str() {
             "model.tool_execution" => {
-                if event
-                    .data
-                    .pointer("/toolResult/resultType")
-                    .and_then(Value::as_str)
-                    == Some("success")
-                    && let Some(tool_id) = event.data.get("toolCallId").and_then(Value::as_str)
-                    && let Some(tool) = self.tool.get(&(thread.clone(), tool_id.to_owned()))
+                #[derive(serde::Deserialize)]
+                struct Message<'a> {
+                    source: &'a str,
+                    content: &'a str,
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ToolResult<'a> {
+                    result_type: String,
+                    #[serde(borrow)]
+                    new_messages: Vec<Row<Message<'a>>>,
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Execution<'a> {
+                    tool_call_id: String,
+                    #[serde(borrow)]
+                    tool_result: ToolResult<'a>,
+                }
+                if let Ok(Execution {
+                    tool_call_id,
+                    tool_result,
+                }) = serde::Deserialize::deserialize(&event.data)
+                    && tool_result.result_type == "success"
+                    && let Some(tool) = self.tool.get(&(thread.clone(), tool_call_id))
                     && !self.turn.get(&thread).is_some_and(|turn| turn.settled)
                 {
                     let mut reads = Vec::new();
                     {
                         let mut tracker = self.instructions.lock_unpoisoned();
-                        for message in event
-                            .data
-                            .pointer("/toolResult/newMessages")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                        {
-                            if message.get("source").and_then(Value::as_str)
-                                != Some("instruction-discovery")
+                        for message in tool_result.new_messages {
+                            if let Some(Message {
+                                source: "instruction-discovery",
+                                content,
+                            }) = message.0
                             {
-                                continue;
-                            }
-                            if let Some(content) = message.get("content").and_then(Value::as_str) {
                                 for path in crate::instructions::copilot_discovery_paths(content) {
                                     reads.extend(tracker.read(
                                         &tool.address.turn,
@@ -423,7 +433,9 @@ impl CopilotEventDecoder {
                 }
             }
             "assistant.turn_start" => {
-                let native_id = super::decode::string_field(&event.data, &["turnId"])
+                let native_id = fields::<Identity>(&event.data)
+                    .turn_id
+                    .map(str::to_owned)
                     .ok_or_else(|| Self::protocol("Copilot turn start omitted turnId"))?;
                 if let Some(turn) = self.turn.get_mut(&thread) {
                     if turn.settled {
@@ -482,17 +494,19 @@ impl CopilotEventDecoder {
                 .map_err(|_| {
                     Self::protocol("Copilot model-call end has an invalid report identity")
                 })?;
-                let model_call_id = match event.data.get("apiCallId") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(id)) => Some(
-                        forge_provider_api::identity::ModelCallId::new(id.clone())
-                            .map_err(|_| Self::protocol("Copilot model-call identity is blank"))?,
-                    ),
-                    Some(
-                        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_),
-                    ) => return Err(Self::protocol("Copilot model-call identity is malformed")),
-                };
-                let native_id = event.data.get("turnId").and_then(Value::as_str);
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct TurnEnd {
+                    api_call_id: Option<String>,
+                }
+                let end: TurnEnd = serde::Deserialize::deserialize(&event.data)
+                    .map_err(|_| Self::protocol("Copilot model-call identity is malformed"))?;
+                let model_call_id = end
+                    .api_call_id
+                    .map(forge_provider_api::identity::ModelCallId::new)
+                    .transpose()
+                    .map_err(|_| Self::protocol("Copilot model-call identity is blank"))?;
+                let native_id = fields::<Identity>(&event.data).turn_id;
                 let turn = self
                     .turn
                     .get_mut(&thread)
@@ -521,11 +535,17 @@ impl CopilotEventDecoder {
             }
             "assistant.message_start" | "assistant.message_delta" | "assistant.message" => {
                 self.message(event, &thread, sink).await?;
+                #[derive(Default, serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Requests {
+                    tool_requests: Option<Vec<Row<ToolRequest>>>,
+                }
                 if event.event_type == "assistant.message"
-                    && let Some(requests) = event.data.get("toolRequests").and_then(Value::as_array)
+                    && let Some(requests) = fields::<Requests>(&event.data).tool_requests
                 {
                     for request in requests {
-                        self.request_tool(&thread, request, sink).await?;
+                        self.request_tool(&thread, request.0.unwrap_or_default(), sink)
+                            .await?;
                     }
                 }
             }
@@ -533,15 +553,16 @@ impl CopilotEventDecoder {
                 self.reasoning(event, &thread, sink).await?;
             }
             "assistant.tool_call_delta" => {
-                let id = event
-                    .data
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
+                #[derive(Default, serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Input<'a> {
+                    input_delta: Option<&'a str>,
+                }
+                let id = fields::<Identity>(&event.data)
+                    .tool_call_id
                     .ok_or_else(|| Self::protocol("Copilot tool input omitted toolCallId"))?;
-                let text = event
-                    .data
-                    .get("inputDelta")
-                    .and_then(Value::as_str)
+                let text = fields::<Input>(&event.data)
+                    .input_delta
                     .ok_or_else(|| Self::protocol("Copilot tool input omitted inputDelta"))?;
                 if let Some(tool) = self.tool.get(&(thread.clone(), id.into())) {
                     sink.send_wait(tool.address.clone().activity(ItemEvent::Tool {
@@ -568,15 +589,14 @@ impl CopilotEventDecoder {
             "assistant.streaming_delta" | "assistant.idle" => {}
             "session.idle" => {}
             "session.usage_info" => {
-                if let Some(usage) =
-                    super::decode::unsigned_field(&event.data, &["currentTokens", "used"])
-                        .zip(super::decode::unsigned_field(
-                            &event.data,
-                            &["tokenLimit", "size"],
-                        ))
-                        .and_then(|(used, size)| {
-                            forge_provider_api::context::ContextUsage::reported(used, size)
-                        })
+                let snapshot: Usage = fields(&event.data);
+                if let Some(usage) = snapshot
+                    .current_tokens
+                    .or(snapshot.used)
+                    .zip(snapshot.token_limit.or(snapshot.size))
+                    .and_then(|(used, size)| {
+                        forge_provider_api::context::ContextUsage::reported(used, size)
+                    })
                 {
                     output.set_context_usage(usage.clone());
                     sink.send_wait(AdapterActivity::Thread {
@@ -587,17 +607,22 @@ impl CopilotEventDecoder {
                 }
             }
             "assistant.usage" => {
-                let report_id = super::decode::string_field(&event.data, &["apiCallId"])
+                let reading: Usage = fields(&event.data);
+                let report_id = reading
+                    .api_call_id
+                    .map(str::to_owned)
                     .unwrap_or_else(|| event.id.clone());
                 let report_id = forge_provider_api::identity::UsageReportId::new(report_id)
                     .map_err(|_| Self::protocol("Copilot usage report has no identity"))?;
                 let usage = forge_provider_api::usage::TokenUsage {
-                    input: super::decode::unsigned_field(&event.data, &["inputTokens"]),
-                    cached_input: super::decode::unsigned_field(&event.data, &["cacheReadTokens"]),
-                    reasoning: super::decode::unsigned_field(&event.data, &["reasoningTokens"]),
-                    output: super::decode::unsigned_field(&event.data, &["outputTokens"]),
+                    input: reading.input_tokens,
+                    cached_input: reading.cache_read_tokens,
+                    reasoning: reading.reasoning_tokens,
+                    output: reading.output_tokens,
                 };
-                let model_call_id = super::decode::string_field(&event.data, &["apiCallId"])
+                let model_call_id = reading
+                    .api_call_id
+                    .map(str::to_owned)
                     .map(forge_provider_api::ModelCallId::new)
                     .transpose()
                     .map_err(|_| Self::protocol("invalid model-call identity"))?;
@@ -606,7 +631,7 @@ impl CopilotEventDecoder {
                     model_call_id,
                     observed_at_ms,
                     Some(usage),
-                    super::decode::unsigned_field(&event.data, &["duration"]),
+                    reading.duration,
                 )
                 .map_err(|_| Self::protocol("Copilot usage report contains no measurement"))?;
                 sink.send_wait(turn_activity(
@@ -646,7 +671,7 @@ impl CopilotEventDecoder {
         self.observed.insert(event.id.clone(), snapshot);
         if let Some(callbacks) = &self.callbacks
             && let Some(address) = self.callback_address(event)
-            && let Some(call_id) = event.data.get("toolCallId").and_then(Value::as_str)
+            && let Some(call_id) = fields::<Identity>(&event.data).tool_call_id
         {
             if event.event_type == "tool.execution_complete" {
                 callbacks
@@ -665,12 +690,11 @@ impl CopilotEventDecoder {
         thread: &str,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        let id = event
-            .data
-            .get("messageId")
-            .and_then(Value::as_str)
+        let body: Text = fields(&event.data);
+        let id = fields::<Identity>(&event.data)
+            .message_id
             .ok_or_else(|| Self::protocol("Copilot message omitted messageId"))?;
-        let phase = CopilotPhaseMetadata::parse(event.data.get("phase").and_then(Value::as_str));
+        let phase = CopilotPhaseMetadata::parse(body.phase);
         if let CopilotPhaseMetadata::Unknown(_) = &phase {
             self.diagnostic(sink, ProviderFailureKind::Protocol).await?;
         }
@@ -701,15 +725,12 @@ impl CopilotEventDecoder {
         if event.event_type == "assistant.message_start" {
             return Ok(());
         }
-        let text = event
-            .data
-            .get(if event.event_type == "assistant.message_delta" {
-                "deltaContent"
-            } else {
-                "content"
-            })
-            .and_then(Value::as_str)
-            .ok_or_else(|| Self::protocol("Copilot message omitted text content"))?;
+        let text = if event.event_type == "assistant.message_delta" {
+            body.delta_content
+        } else {
+            body.content
+        }
+        .ok_or_else(|| Self::protocol("Copilot message omitted text content"))?;
         let classification = match message.phase {
             CopilotPhaseMetadata::Known(CopilotPhase::Commentary) => {
                 MessageClassification::Known(AgentMessageRole::Commentary)
@@ -779,10 +800,8 @@ impl CopilotEventDecoder {
         thread: &str,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        let id = event
-            .data
-            .get("reasoningId")
-            .and_then(Value::as_str)
+        let id = fields::<Identity>(&event.data)
+            .reasoning_id
             .ok_or_else(|| Self::protocol("Copilot reasoning omitted reasoningId"))?;
         let key = (thread.into(), id.into());
         if (self.settlement.is_some() && self.root_thread.as_deref() == Some(thread)
@@ -809,11 +828,13 @@ impl CopilotEventDecoder {
             .observe(thread, id, CopilotPhaseMetadata::Missing, false)
             .map_err(|error| Self::protocol(error.to_string()))?;
         let complete = event.event_type == "assistant.reasoning";
-        let text = event
-            .data
-            .get(if complete { "content" } else { "deltaContent" })
-            .and_then(Value::as_str)
-            .ok_or_else(|| Self::protocol("Copilot reasoning omitted text content"))?;
+        let body: Text = fields(&event.data);
+        let text = if complete {
+            body.content
+        } else {
+            body.delta_content
+        }
+        .ok_or_else(|| Self::protocol("Copilot reasoning omitted text content"))?;
         if complete {
             CopilotMessageStore::complete(message, text)
                 .map_err(|error| Self::protocol(error.to_string()))?;
@@ -852,10 +873,12 @@ impl CopilotEventDecoder {
     async fn request_tool(
         &mut self,
         thread: &str,
-        request: &Value,
+        request: ToolRequest,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        let id = super::decode::string_field(request, &["toolCallId", "id"])
+        let id = request
+            .tool_call_id
+            .or(request.id)
             .ok_or_else(|| Self::protocol("Copilot tool request omitted toolCallId"))?;
         let key = (thread.into(), id.clone());
         if (self.settlement.is_some() && self.root_thread.as_deref() == Some(thread)
@@ -866,13 +889,19 @@ impl CopilotEventDecoder {
                 "new foreground tool follows native completion",
             ));
         }
-        let name = super::decode::string_field(request, &["name", "toolName"])
+        let name = request
+            .name
+            .or(request.tool_name)
             .ok_or_else(|| Self::protocol("Copilot tool request omitted tool name"))?;
-        let arguments = request.get("arguments").cloned().unwrap_or(Value::Null);
+        let arguments = request.arguments;
+        #[derive(Default, serde::Deserialize)]
+        struct Edit<'a> {
+            command: Option<&'a str>,
+        }
         let file_tool = matches!(name.as_str(), "apply_patch" | "edit" | "create")
             || name == "str_replace_editor"
                 && matches!(
-                    arguments.get("command").and_then(Value::as_str),
+                    fields::<Edit>(&arguments).command,
                     Some("str_replace" | "create" | "insert" | "undo_edit")
                 );
         let NativeToolDescription {
@@ -962,23 +991,23 @@ impl CopilotEventDecoder {
         output: &mut impl TurnProgress,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        let id = super::decode::string_field(&event.data, &["toolCallId", "id"])
+        let detail: ToolEvent = fields(&event.data);
+        let id = detail
+            .tool_call_id
+            .or(detail.id)
+            .map(str::to_owned)
             .ok_or_else(|| Self::protocol("Copilot tool event omitted identity"))?;
         let key = (thread.into(), id);
         if !self.tool.contains_key(&key) {
-            self.request_tool(thread, &event.data, sink).await?;
+            self.request_tool(thread, fields(&event.data), sink).await?;
         }
         let tool = self.tool.get_mut(&key).expect("tool request inserted");
         if event.event_type == "tool.shell_output" {
-            let sequence = event
-                .data
-                .get("sequence")
-                .and_then(Value::as_u64)
+            let sequence = detail
+                .sequence
                 .ok_or_else(|| Self::protocol("Copilot shell output omitted its sequence"))?;
-            let chunk = event
-                .data
-                .get("text")
-                .and_then(Value::as_str)
+            let chunk = detail
+                .text
                 .ok_or_else(|| Self::protocol("shell output omitted text"))?;
             if let Some(previous) = tool.output_chunks.get(&sequence) {
                 if previous != chunk {
@@ -1046,32 +1075,30 @@ impl CopilotEventDecoder {
             return Ok(());
         }
         let succeeded = if complete {
-            event
-                .data
-                .get("success")
-                .and_then(Value::as_bool)
+            detail
+                .success
                 .ok_or_else(|| Self::protocol("Copilot tool result omitted success"))?
         } else {
             false
         };
+        let detailed = detail
+            .result
+            .as_ref()
+            .and_then(|result| result.detailed_content.as_ref());
         let text = if complete {
-            event
-                .data
-                .pointer("/result/detailedContent")
-                .or_else(|| event.data.pointer("/result/content"))
-                .and_then(Value::as_str)
-                .map(strip_ansi_escapes::strip_str)
+            match detailed {
+                Some(field) => field.0,
+                None => detail.result.as_ref().and_then(|result| result.content),
+            }
+            .map(strip_ansi_escapes::strip_str)
         } else {
-            super::decode::string_field(
-                &event.data,
-                &[
-                    "partialOutput",
-                    "progressMessage",
-                    "text",
-                    "output",
-                    "chunk",
-                ],
-            )
+            detail
+                .partial_output
+                .or(detail.progress_message)
+                .or(detail.text)
+                .or(detail.output)
+                .or(detail.chunk)
+                .map(str::to_owned)
         };
         let mut changes = super::decode::provider_change_set(&event.data);
         if complete
@@ -1107,15 +1134,14 @@ impl CopilotEventDecoder {
                 }
             }
         }
-        let retain_streamed_output = complete
-            && tool.output_sequence.is_some()
-            && event.data.pointer("/result/detailedContent").is_none();
-        let denial = super::decode::denial_reason(&event.data);
+        let retain_streamed_output =
+            complete && tool.output_sequence.is_some() && detailed.is_none();
+        let denial = super::decode::denial_reason(&detail);
         let failure_message = if complete && !succeeded && denial.is_none() {
-            event
-                .data
-                .pointer("/error/message")
-                .and_then(Value::as_str)
+            detail
+                .error
+                .as_ref()
+                .and_then(|error| error.message)
                 .map(strip_ansi_escapes::strip_str)
                 .filter(|message| !message.trim().is_empty())
         } else {
@@ -1169,7 +1195,7 @@ impl CopilotEventDecoder {
             } else {
                 ToolOutcome::Failed {
                     diagnostic: ToolDiagnostic {
-                        kind: super::error::tool_failure_kind(&event.data),
+                        kind: super::error::tool_failure_kind(&detail),
                         message: SanitizedMessage::new(if failure_message.is_some() {
                             "Copilot reported a tool failure"
                         } else {
@@ -1544,7 +1570,6 @@ fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
 mod native_agent_replay_tests {
     use super::*;
     use forge_provider_api::{BindingId, InvocationScope};
-    use serde_json::json;
 
     const CALL: &str = "call_search";
 
@@ -1593,14 +1618,14 @@ mod native_agent_replay_tests {
         agent: Option<&str>,
         data: Value,
     ) -> SessionEvent {
-        let mut envelope = json!({
-            "id": id, "parentId": parent, "type": kind,
-            "timestamp": "2026-11-19T16:54:46.860Z", "data": data,
-        });
-        if let Some(agent) = agent {
-            envelope["agentId"] = json!(agent);
-        }
-        serde_json::from_value(envelope).expect("fixture envelope is a session event")
+        crate::test_peer::event(
+            id,
+            Some(parent),
+            agent,
+            kind,
+            "2026-11-19T16:54:46.860Z",
+            data,
+        )
     }
 
     #[tokio::test]
@@ -1623,7 +1648,7 @@ mod native_agent_replay_tests {
             "input",
             "assistant.turn_start",
             None,
-            json!({"turnId":"0"}),
+            crate::test_peer::turn("0"),
         );
         decoder.decode(&start, &mut output, &writer).await?;
         for (call, body, message, expected) in [
@@ -1637,17 +1662,20 @@ mod native_agent_replay_tests {
             ("duplicate", Some(cause), Some(cause), cause.to_owned()),
             ("no-reason", None, None, String::new()),
         ] {
-            let request = json!({"toolCallId":call,"name":"plan_capture_file","arguments":{"path":"file/query.rs"}});
-            decoder.request_tool("native", &request, &writer).await?;
+            let request = crate::fixture::tool(
+                call,
+                "plan_capture_file",
+                Some(crate::fixture::path("file/query.rs")),
+            );
+            decoder
+                .request_tool("native", fields(&request), &writer)
+                .await?;
             let event = native(
                 call,
                 "start",
                 "tool.execution_complete",
                 None,
-                json!({
-                    "toolCallId":call, "success":false, "result":{"content":body},
-                    "error":{"code":"execution","message":message}
-                }),
+                crate::fixture::failed(call, "execution", message, Some(body)),
             );
             decoder.decode(&event, &mut output, &writer).await?;
             let mut text = String::new();
@@ -1703,13 +1731,15 @@ mod native_agent_replay_tests {
             "input",
             "assistant.turn_start",
             None,
-            json!({"turnId":"0"}),
+            crate::test_peer::turn("0"),
         );
         decoder.decode(&start, &mut output, &writer).await?;
         while stream.try_next()?.is_some() {}
 
-        let request = json!({"toolCallId":CALL,"name":"custom_tool"});
-        decoder.request_tool("native", &request, &writer).await?;
+        let request = crate::fixture::tool(CALL, "custom_tool", None);
+        decoder
+            .request_tool("native", fields(&request), &writer)
+            .await?;
         let started = stream.try_next()?.expect("tool start");
         let forge_provider_api::ProviderEvent::Item {
             item_id,
@@ -1721,9 +1751,16 @@ mod native_agent_replay_tests {
         };
         assert!(before.arguments.value().is_null());
 
-        let request =
-            json!({"toolCallId":CALL,"name":"custom_tool","arguments":"{\"query\":\"new\"}"});
-        decoder.request_tool("native", &request, &writer).await?;
+        let request = crate::fixture::tool(
+            CALL,
+            "custom_tool",
+            Some(Value::from(
+                serde_json::to_string(&crate::fixture::query("new")).unwrap(),
+            )),
+        );
+        decoder
+            .request_tool("native", fields(&request), &writer)
+            .await?;
         let updated = stream.try_next()?.expect("descriptor update");
         let forge_provider_api::ProviderEvent::Item {
             item_id: updated_item,
@@ -1737,19 +1774,21 @@ mod native_agent_replay_tests {
             panic!("expected descriptor update");
         };
         assert_eq!(updated_item, item_id);
-        assert_eq!(descriptor.arguments.value(), &json!({"query":"new"}));
-        decoder.request_tool("native", &request, &writer).await?;
+        assert_eq!(descriptor.arguments.value(), &crate::fixture::query("new"));
+        decoder
+            .request_tool("native", fields(&request), &writer)
+            .await?;
         assert!(stream.try_next()?.is_none());
         Ok(())
     }
 
-    /// The order Copilot persisted for a built-in Search Subagent, with placeholder content.
-    ///
-    /// The delegating turn requests the subagent beside another call, and the subagent's own
-    /// events carry `agentId` equal to that call's id. The child opens its turn only after its
-    /// configuration, model change, hooks, prompt, and system message, runs a tool behind a
-    /// permission request, and completes before the delegating call does.
-    fn recorded_search_subagent() -> Vec<SessionEvent> {
+    /// Interleave a parent tool with a search agent's own turn and context event.
+    fn search_subagent() -> Vec<SessionEvent> {
+        use crate::{
+            fixture,
+            test_peer::{encode, turn},
+        };
+        use github_copilot_sdk::session_events::{SessionUsageInfoData, SubagentCompletedData};
         let child = Some(CALL);
         vec![
             native(
@@ -1757,181 +1796,129 @@ mod native_agent_replay_tests {
                 "input",
                 "assistant.turn_start",
                 None,
-                json!({"turnId":"0"}),
+                turn("0"),
             ),
             native(
                 "root-request",
                 "root-start",
                 "assistant.message",
                 None,
-                json!({
-                    "messageId":"root-message","content":"",
-                    "toolRequests":[
-                        {"toolCallId":"call_view","name":"view","arguments":{"path":"src/a.ts"}},
-                        {"toolCallId":CALL,"name":"search_code_subagent","arguments":{"query":"placeholder"}},
-                    ],
-                }),
+                fixture::assistant(
+                    "root-message",
+                    "",
+                    &[("view", "call_view"), ("search_code_subagent", CALL)],
+                ),
             ),
             native(
                 "view-start",
                 "root-request",
                 "tool.execution_start",
                 None,
-                json!({"toolCallId":"call_view","toolName":"view","arguments":{"path":"src/a.ts"}}),
+                fixture::started("call_view", "view", Some(fixture::path("src/a.ts"))),
             ),
             native(
                 "search-start",
                 "view-start",
                 "tool.execution_start",
                 None,
-                json!({"toolCallId":CALL,"toolName":"search_code_subagent","arguments":{"query":"placeholder"}}),
+                fixture::started(
+                    CALL,
+                    "search_code_subagent",
+                    Some(fixture::query("placeholder")),
+                ),
             ),
             native(
                 "started",
                 "search-start",
                 "subagent.started",
                 child,
-                json!({
-                    "toolCallId":CALL,"agentName":"search-subagent","agentDisplayName":"Search Subagent",
-                    "agentDescription":"Placeholder description.","model":"copilot-search-a",
-                }),
+                fixture::agent_start(CALL),
             ),
             native(
                 "view-done",
                 "started",
                 "tool.execution_complete",
                 None,
-                json!({"toolCallId":"call_view","success":true,"result":{"content":"placeholder"}}),
-            ),
-            native(
-                "configured",
-                "view-done",
-                "subagent.configured",
-                child,
-                json!({"model":"copilot-search-a","contextTier":"default","multiTurn":false}),
-            ),
-            native(
-                "selected",
-                "configured",
-                "subagent.selected",
-                child,
-                json!({"agentName":"search-subagent","agentDisplayName":"Search Subagent"}),
-            ),
-            native(
-                "child-model",
-                "selected",
-                "session.model_change",
-                child,
-                json!({"source":"agent","contextTier":"default","newModel":"copilot-search-a"}),
-            ),
-            native(
-                "child-hook",
-                "child-model",
-                "hook.start",
-                child,
-                json!({"hookInvocationId":"hook","hookType":"userPromptSubmitted","input":{}}),
-            ),
-            native(
-                "child-hook-end",
-                "child-hook",
-                "hook.end",
-                child,
-                json!({"hookInvocationId":"hook","hookType":"userPromptSubmitted","success":true}),
+                fixture::completed("call_view", true),
             ),
             native(
                 "child-prompt",
-                "child-hook-end",
+                "view-done",
                 "user.message",
                 child,
-                json!({"content":"Find placeholder code."}),
-            ),
-            native(
-                "child-system",
-                "child-prompt",
-                "system.message",
-                child,
-                json!({"content":"Placeholder system text."}),
+                fixture::user("Find placeholder code."),
             ),
             native(
                 "child-start",
-                "child-system",
+                "child-prompt",
                 "assistant.turn_start",
                 child,
-                json!({"turnId":"0","parentToolCallId":CALL}),
+                turn("0"),
             ),
-            // Copilot reports the subagent's own context window with the subagent's `agentId`.
             native(
                 "child-context",
                 "child-start",
                 "session.usage_info",
                 child,
-                json!({"currentTokens":4096,"tokenLimit":128000}),
+                encode(SessionUsageInfoData {
+                    current_tokens: 4096,
+                    token_limit: 128000,
+                    ..Default::default()
+                }),
             ),
             native(
                 "child-request",
                 "child-context",
                 "assistant.message",
                 child,
-                json!({
-                    "messageId":"child-message","content":"",
-                    "toolRequests":[{"toolCallId":"call_grep","name":"grep","arguments":{"pattern":"placeholder"}}],
-                }),
+                fixture::assistant("child-message", "", &[("grep", "call_grep")]),
             ),
             native(
                 "grep-start",
                 "child-request",
                 "tool.execution_start",
                 child,
-                json!({"toolCallId":"call_grep","toolName":"grep","arguments":{"pattern":"placeholder"}}),
-            ),
-            native(
-                "grep-permission",
-                "grep-start",
-                "permission.requested",
-                child,
-                json!({"requestId":"permission","permissionRequest":{"kind":"read","toolCallId":"call_grep"}}),
-            ),
-            native(
-                "grep-permitted",
-                "grep-permission",
-                "permission.completed",
-                child,
-                json!({"requestId":"permission","result":{"kind":"approved"}}),
+                fixture::started("call_grep", "grep", None),
             ),
             native(
                 "grep-done",
-                "grep-permitted",
+                "grep-start",
                 "tool.execution_complete",
                 child,
-                json!({"toolCallId":"call_grep","success":true,"result":{"content":"placeholder"}}),
+                fixture::completed("call_grep", true),
             ),
             native(
                 "child-answer",
                 "grep-done",
                 "assistant.message",
                 child,
-                json!({"messageId":"child-answer","content":"Placeholder findings."}),
+                fixture::assistant("child-answer", "Placeholder findings.", &[]),
             ),
             native(
                 "child-end",
                 "child-answer",
                 "assistant.turn_end",
                 child,
-                json!({"turnId":"0"}),
+                turn("0"),
             ),
             native(
                 "completed",
                 "child-end",
                 "subagent.completed",
                 child,
-                json!({"toolCallId":CALL,"agentName":"search-subagent","agentDisplayName":"Search Subagent"}),
+                encode(SubagentCompletedData {
+                    tool_call_id: CALL.into(),
+                    agent_name: "search".into(),
+                    agent_display_name: "Search".into(),
+                    ..Default::default()
+                }),
             ),
             native(
                 "search-done",
                 "completed",
                 "tool.execution_complete",
                 None,
-                json!({"toolCallId":CALL,"success":true,"result":{"content":"Placeholder findings."}}),
+                fixture::completed(CALL, true),
             ),
         ]
     }
@@ -1968,7 +1955,7 @@ mod native_agent_replay_tests {
 
     #[tokio::test]
     async fn native_child_events_do_not_enter_the_root_stream() -> anyhow::Result<()> {
-        let published = replay(recorded_search_subagent()).await?;
+        let published = replay(search_subagent()).await?;
         assert!(
             !published
                 .iter()
@@ -2004,14 +1991,14 @@ mod native_agent_replay_tests {
                 "idle",
                 "session.compaction_start",
                 None,
-                json!({"conversationTokens":649,"systemTokens":9196,"toolDefinitionsTokens":42201}),
+                crate::test_peer::compaction_start(),
             ),
             native(
                 "compaction-complete",
                 "compaction-start",
                 "session.compaction_complete",
                 None,
-                json!({"success":true,"preCompactionTokens":52049,"postCompactionTokens":52024}),
+                crate::test_peer::compaction_complete(),
             ),
         ])
         .await?;

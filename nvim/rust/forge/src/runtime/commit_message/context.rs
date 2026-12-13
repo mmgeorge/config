@@ -13,7 +13,7 @@ use forge_syntax::syntax::SourceAnalysis;
 use forge_syntax::workers::WorkPriority;
 
 use super::excerpt::ChangedFile;
-use super::{Comparison, GenerationRequest, excerpt};
+use super::{Comparison, GenerationInput, excerpt};
 
 pub struct CommitContext {
     pub prompt: Option<String>,
@@ -29,7 +29,7 @@ pub async fn collect(
     store: &RepositoryStore,
     diff: &Arc<DiffEngine>,
     syntax: &Arc<SourceAnalysis>,
-    request: &GenerationRequest,
+    request: &GenerationInput,
 ) -> Result<CommitContext> {
     let background =
         forge_harness::generation::BackgroundContext::read(store, &request.workspace).await?;
@@ -393,8 +393,7 @@ mod tests {
         let store = RepositoryStore::default();
         let diff = DiffEngine::with_cache(Arc::clone(&store.analysis), 4);
         let syntax = SourceAnalysis::new(diff.analysis_pool());
-        let mut request = GenerationRequest {
-            operation: "generate".into(),
+        let mut request = GenerationInput {
             workspace: root.to_string_lossy().into_owned(),
             comparison: Comparison::Status,
             ignored_paths: vec!["excluded.txt".into()],

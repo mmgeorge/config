@@ -50,17 +50,17 @@ pub enum RecoveryOperation {
     NotificationDone,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryCapture {
     pub operation_id: String,
     pub actor: String,
     pub operation: RecoveryOperation,
     pub edit_sequence: Option<u64>,
-    pub submitted: Value,
+    pub submitted: crate::review_mutation::ReviewMutationRequest,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryPhase {
     Prepared,
@@ -72,7 +72,7 @@ pub enum RecoveryPhase {
     UserClosedUnknown { diagnostic: String },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryRecord {
     pub version: u32,
@@ -513,7 +513,7 @@ fn read_record(path: &Path) -> Result<RecoveryRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::review_mutation::{ReviewMutation, ReviewMutationRequest};
 
     fn store(directory: &tempfile::TempDir) -> RecoveryStore {
         RecoveryStore::new(directory.path().join("forge/recovery/github/v1")).unwrap()
@@ -527,13 +527,23 @@ mod tests {
         }
     }
 
-    fn capture(id: &str) -> RecoveryCapture {
+    fn capture(number: u64, id: &str) -> RecoveryCapture {
         RecoveryCapture {
             operation_id: id.into(),
             actor: "viewer".into(),
             operation: RecoveryOperation::ConversationCreate,
             edit_sequence: Some(42),
-            submitted: json!({"body":"captured raw text\r\n", "parent":"PR_1"}),
+            submitted: ReviewMutationRequest {
+                parent_node_id: Some("PR_1".into()),
+                resource: resource(number),
+                operation_id: id.into(),
+                actor_node_id: "viewer".into(),
+                edit_sequence: Some(42),
+                draft_target: Some("native-comment:1".into()),
+                mutation: ReviewMutation::ConversationCreate {
+                    body: "captured raw text\r\n".into(),
+                },
+            },
         }
     }
 
@@ -541,12 +551,18 @@ mod tests {
     fn prepared_and_possible_dispatch_survive_owner_drop_and_block_new_attempts() {
         let directory = tempfile::tempdir().unwrap();
         let store = store(&directory);
-        let mut lease = store.prepare(resource(1), capture("operation-1")).unwrap();
+        let mut lease = store
+            .prepare(resource(1), capture(1, "operation-1"))
+            .unwrap();
         assert!(matches!(
             store.inspect(&resource(1)).unwrap().unwrap().state,
             RecoveryPhase::Prepared
         ));
-        assert!(store.prepare(resource(1), capture("operation-2")).is_err());
+        assert!(
+            store
+                .prepare(resource(1), capture(1, "operation-2"))
+                .is_err()
+        );
         lease.dispatch_possible().unwrap();
         drop(lease);
         let restarted = RecoveryStore::new(store.directory.clone()).unwrap();
@@ -556,7 +572,7 @@ mod tests {
         ));
         assert!(
             restarted
-                .prepare(resource(1), capture("operation-2"))
+                .prepare(resource(1), capture(1, "operation-2"))
                 .is_err()
         );
         assert!(
@@ -572,14 +588,22 @@ mod tests {
     fn malformed_and_future_version_records_are_preserved_and_block_resource_writes() {
         let directory = tempfile::tempdir().unwrap();
         let store = store(&directory);
-        drop(store.prepare(resource(1), capture("operation-1")).unwrap());
+        drop(
+            store
+                .prepare(resource(1), capture(1, "operation-1"))
+                .unwrap(),
+        );
         let path = store.path(&resource(1));
         fs::write(&path, b"{broken").unwrap();
         assert!(store.inspect(&resource(1)).is_err());
-        assert!(store.prepare(resource(1), capture("operation-2")).is_err());
+        assert!(
+            store
+                .prepare(resource(1), capture(1, "operation-2"))
+                .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), b"{broken");
         let mut future = store
-            .prepare(resource(2), capture("operation-2"))
+            .prepare(resource(2), capture(2, "operation-2"))
             .unwrap()
             .record()
             .clone();
@@ -588,7 +612,11 @@ mod tests {
         let future_path = store.path(&resource(2));
         fs::write(&future_path, &future_bytes).unwrap();
         assert!(store.inspect(&resource(2)).is_err());
-        assert!(store.prepare(resource(2), capture("operation-3")).is_err());
+        assert!(
+            store
+                .prepare(resource(2), capture(2, "operation-3"))
+                .is_err()
+        );
         assert_eq!(fs::read(&future_path).unwrap(), future_bytes);
     }
 }

@@ -490,10 +490,16 @@ impl SqliteStore {
         request_id: &str,
         disposition: &crate::storage::TerminalDisposition,
     ) -> Result<Option<SessionEventKind>> {
+        #[derive(serde::Deserialize)]
+        struct AcceptanceNotice {
+            execution_started: Option<bool>,
+        }
         let detail = match disposition {
             crate::storage::TerminalDisposition::Committed { result }
                 if request_id.starts_with("plan_acceptance:")
-                    && result["execution_started"] == false =>
+                    && <AcceptanceNotice as serde::Deserialize>::deserialize(result)?
+                        .execution_started
+                        == Some(false) =>
             {
                 None
             }

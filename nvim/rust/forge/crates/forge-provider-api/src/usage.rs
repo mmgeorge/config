@@ -97,7 +97,7 @@ pub struct NativeUsageBreakdown {
 }
 
 /// Reported AI credits and their coverage.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct CreditSubtotal {
     /// Reported numeric subtotal in AI credits.
     pub amount: Option<f64>,

@@ -1,32 +1,13 @@
 use super::*;
-use serde::{Deserialize, Serialize};
-
-/// Provider-local defaults accepted without opening or mutating a conversation.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderDefaults {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    context_window: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    service_tier: Option<crate::provider::ServiceTier>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ask_model: Option<crate::settings::AskModel>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    features: Option<std::collections::BTreeMap<String, bool>>,
-}
+use crate::protocol::settings::{ModelCatalog, ProviderDefaults};
 
 pub(super) fn save(
     providers: forge_provider_api::registry::ProviderCatalog,
     settings: &mut crate::settings::SettingsStore,
     revision: u64,
     provider: &str,
-    value: &Value,
+    patch: &ProviderDefaults,
 ) -> Result<()> {
-    let patch: ProviderDefaults = serde_json::from_value(value.clone())?;
     if let Some(features) = &patch.features {
         for key in features.keys() {
             ensure!(
@@ -92,7 +73,7 @@ pub(super) async fn catalog(
     registry: &SessionControllerRegistry,
     provider: &str,
     workspace: &str,
-) -> Result<Value> {
+) -> Result<ModelCatalog> {
     let adapter = workspace_adapter(registry, provider)?;
     let mut capability = adapter.descriptor().capability.clone();
     let result = tokio::time::timeout(
@@ -107,7 +88,7 @@ pub(super) async fn catalog(
     let models = result??;
     cleanup??;
     capability.effort_selection &= models.iter().any(|model| !model.reasoning.is_empty());
-    Ok(json!({"models":models,"capability":capability}))
+    Ok(ModelCatalog { models, capability })
 }
 
 /// Query available skills for the workspace and provider of an unsent prompt.
@@ -115,7 +96,7 @@ pub(super) async fn skills(
     registry: &SessionControllerRegistry,
     provider: &str,
     workspace: &str,
-) -> Result<Value> {
+) -> Result<Vec<crate::provider::SkillDefinition>> {
     let id = registry.runtime.providers.select(provider)?;
     let descriptor = registry.runtime.providers.descriptor(&id)?;
     if let Some(target) = descriptor.capability.integration.resource_target.as_deref() {
@@ -129,7 +110,7 @@ pub(super) async fn skills(
             provider,
             target,
         )?;
-        return Ok(serde_json::to_value(configured.skill)?);
+        return Ok(configured.skill);
     }
     let adapter = workspace_adapter(registry, provider)?;
     let result = tokio::time::timeout(
@@ -143,5 +124,5 @@ pub(super) async fn skills(
         .context("workspace skill catalog cleanup exceeded 30 seconds");
     let skills = result??;
     cleanup??;
-    Ok(serde_json::to_value(skills)?)
+    Ok(skills)
 }

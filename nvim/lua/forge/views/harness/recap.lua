@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
@@ -24,9 +25,9 @@ function M.request(state, render)
   local request = { loading = true, render = render }
   state.recap = request
   render()
-  client.request({ session_id = session_id, method = "session.active.document", params = {
+  rpc.active.document(session_id, {
     operation = "recap", model = state.session.model or "default",
-  } }, function(result, failure)
+  }, function(result, failure)
     if state.recap ~= request or not state.session or state.session.id ~= session_id
       or client.host_get_generation() ~= generation then return end
     if failure then

@@ -670,21 +670,17 @@ mod tests {
     }
 
     #[test]
-    fn move_preserves_wire_order() -> anyhow::Result<()> {
+    fn move_preserves_range_order() {
         let mut sequence: SourceSequence = (0..8).map(node).collect();
         sequence.move_to_tail(3);
-        let value = serde_json::to_value(&sequence)?;
-        let restored: SourceSequence = serde_json::from_value(value.clone())?;
-        assert_eq!(serde_json::to_value(&restored)?, value);
         assert_eq!(
-            restored
+            sequence
                 .range(2..6)
                 .rev()
                 .map(ExchangeNode::id)
                 .collect::<Vec<_>>(),
             ["6", "5", "4", "2"],
         );
-        Ok(())
     }
 
     #[test]

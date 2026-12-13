@@ -2,17 +2,23 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use forge_protocol::message::Request;
 
-#[derive(Clone, Debug)]
-pub(crate) struct SessionCommand {
-    pub operation_id: String,
-    pub action: SessionAction,
-    pub response: CommandResponse,
-    pub display_text: Option<String>,
-    pub metadata: BTreeMap<String, Value>,
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionCommand {
+    pub(crate) operation_id: String,
+    #[serde(flatten)]
+    pub(crate) action: SessionAction,
+    #[serde(rename = "_command_response")]
+    pub(crate) response: CommandResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) display_text: Option<String>,
+    #[serde(rename = "_command", skip_serializing_if = "Option::is_none")]
+    pub(crate) command: Option<crate::command::CommandIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) attachments: Option<Vec<crate::attachment::AttachmentSelection>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -75,8 +81,40 @@ pub(crate) enum SessionAction {
     },
 }
 
+/// Carry the editor's open review through command normalization until the service
+/// captures its immutable plan selection and saves any draft annotations.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct ExecuteSelection {
+pub struct ReviewMetadata {
+    #[serde(
+        default,
+        deserialize_with = "specified",
+        skip_serializing_if = "Option::is_none"
+    )]
+    review: Option<Box<forge_buffer::input::DocumentInput>>,
+    #[serde(
+        default,
+        deserialize_with = "specified",
+        skip_serializing_if = "Option::is_none"
+    )]
+    draft_annotation: Option<Vec<crate::plan::ReviewAnnotation>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_source_digest: Option<String>,
+    // Execution retries compare caller extensions exactly. Review admission rejects them.
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+
+impl ReviewMetadata {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.review.is_none()
+            && self.draft_annotation.is_none()
+            && self.draft_source_digest.is_none()
+            && self.extensions.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ExecuteSelection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,12 +135,13 @@ pub(crate) struct ExecuteSelection {
     /// Retain inline review feedback for revision before execution admission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<crate::plan::PlanAnnotationInput>,
+    /// Keep caller extensions in the execution intent for exact comparison on retry.
     #[serde(flatten)]
-    pub metadata: BTreeMap<String, Value>,
+    pub metadata: ReviewMetadata,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub(crate) struct PlanReviewRequest {
+pub struct PlanReviewRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,8 +157,9 @@ pub(crate) struct PlanReviewRequest {
     pub attachments: Vec<crate::attachment::AttachmentSelection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<crate::plan::PlanAnnotationInput>,
+    /// Unknown fields invalidate the selection during admission.
     #[serde(flatten)]
-    pub metadata: BTreeMap<String, Value>,
+    pub metadata: ReviewMetadata,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -130,11 +170,126 @@ pub(crate) struct ResumeRequest {
     pub lifecycle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
+    /// Unsupported resume fields must survive ingress for admission to reject them.
     #[serde(flatten)]
     pub metadata: BTreeMap<String, Value>,
 }
 
+/// A committed command can still report that its interrupted invocation failed to resume.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CommandCompletionState {
+    Completed,
+    Failed { error: String, error_code: String },
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaskReceipt {
+    pub id: String,
+    #[serde(flatten)]
+    pub state: CommandCompletionState,
+}
+
+impl forge_protocol::RpcRequest for SessionCommand {
+    const METHOD: &'static str = "session.active.command.apply";
+    type Response = TaskReceipt;
+}
+
+#[derive(Deserialize, Default)]
+struct CommandParameters<T> {
+    operation_id: Option<String>,
+    #[serde(rename = "_command")]
+    command: Option<crate::command::CommandIdentity>,
+    #[serde(default, rename = "_command_response", deserialize_with = "specified")]
+    response: Option<CommandResponse>,
+    display_text: Option<String>,
+    #[serde(rename = "action")]
+    _action: Option<serde::de::IgnoredAny>,
+    #[serde(flatten)]
+    payload: T,
+}
+
+impl<T: serde::de::DeserializeOwned + Default> CommandParameters<T> {
+    fn parse(params: &Value) -> Result<Self> {
+        Ok(Option::<Self>::deserialize(params)?.unwrap_or_default())
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct TaskObjective {
+    text: Option<String>,
+    objective: Option<String>,
+    #[serde(default, deserialize_with = "specified")]
+    attachments: Option<Vec<crate::attachment::AttachmentSelection>>,
+}
+
+// Only omission selects a default. Explicit null is an invalid command option.
+fn specified<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
 impl SessionCommand {
+    fn new(operation_id: impl Into<String>, action: SessionAction) -> Self {
+        Self {
+            operation_id: operation_id.into(),
+            action,
+            response: CommandResponse::Receipt,
+            display_text: None,
+            command: None,
+            attachments: None,
+        }
+    }
+
+    pub fn goal(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::new(id, SessionAction::NewGoal { text: text.into() })
+    }
+
+    pub fn plan(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::new(id, SessionAction::NewPlan { text: text.into() })
+    }
+
+    pub fn pause(id: impl Into<String>) -> Self {
+        Self::new(id, SessionAction::Pause)
+    }
+
+    pub fn resume(id: impl Into<String>) -> Self {
+        Self::new(
+            id,
+            SessionAction::Resume {
+                request: ResumeRequest::default(),
+            },
+        )
+    }
+
+    pub fn clear(id: impl Into<String>) -> Self {
+        Self::new(id, SessionAction::Clear)
+    }
+
+    pub fn automatic_acceptance(id: impl Into<String>, enabled: bool) -> Self {
+        Self::new(id, SessionAction::PlanAccept { enabled })
+    }
+
+    pub fn fork(id: impl Into<String>, plan_id: impl Into<String>) -> Self {
+        Self::new(
+            id,
+            SessionAction::Fork {
+                plan_id: plan_id.into(),
+            },
+        )
+    }
+
+    pub fn execute(id: impl Into<String>, selection: ExecuteSelection) -> Self {
+        Self::new(id, SessionAction::Execute { selection })
+    }
+
+    pub fn request_changes(id: impl Into<String>, review: PlanReviewRequest) -> Self {
+        let mut command = Self::new(id, SessionAction::RequestChanges { review });
+        command.response = CommandResponse::Snapshot;
+        command
+    }
+
     /// Get the acceptance a reviewer already decided for the submission now in review.
     ///
     /// An acceptance recorded while the task was paused, or one that first sent saved comments
@@ -170,16 +325,23 @@ impl SessionCommand {
             },
             response: CommandResponse::Snapshot,
             display_text: None,
-            metadata: BTreeMap::new(),
+            command: None,
+            attachments: None,
         })
     }
 
     /// Decode a task operation from its structured RPC parameters.
     pub(crate) fn parse_request(request: &Request) -> Result<Option<Self>> {
+        #[derive(Deserialize)]
+        struct ActionName<'a> {
+            action: &'a str,
+        }
         let action = match request.method.as_str() {
-            "session.active.command.apply" => request.params["action"]
-                .as_str()
-                .context("task action is required")?,
+            "session.active.command.apply" => {
+                ActionName::deserialize(&request.params)
+                    .context("task action is required")?
+                    .action
+            }
             "session.active.goal.set" => "goal",
             "session.active.goal.pause" => "pause",
             "session.active.goal.resume" => "resume",
@@ -189,108 +351,98 @@ impl SessionCommand {
             "session.active.plan.cancel" => "cancel_plan",
             _ => return Ok(None),
         };
-        if !matches!(
-            action,
-            "goal"
-                | "plan"
-                | "plan_accept"
-                | "execute"
-                | "attach_plan"
-                | "fork"
-                | "replan"
-                | "pause"
-                | "resume"
-                | "clear"
-                | "continue"
-                | "request_changes"
-                | "cancel_plan"
-        ) {
-            return Ok(None);
-        }
-        let mut params = if request.params.is_null() {
-            serde_json::Map::new()
+        let default_response = if request.method == "session.active.plan.accept"
+            || matches!(action, "request_changes" | "cancel_plan")
+        {
+            CommandResponse::Snapshot
         } else {
-            request
-                .params
-                .as_object()
-                .cloned()
-                .context("session command parameters must be an object")?
+            CommandResponse::Receipt
         };
-        let id = operation_id(&request.params)
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let display_text = params
-            .remove("display_text")
-            .and_then(|value| value.as_str().map(str::to_owned));
-        let response = params
-            .remove("_command_response")
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or(
-                if request.method == "session.active.plan.accept"
-                    || matches!(action, "request_changes" | "cancel_plan")
-                {
-                    CommandResponse::Snapshot
-                } else {
-                    CommandResponse::Receipt
-                },
-            );
-        params.remove("operation_id");
-        params.insert("action".into(), json!(action));
-        if action == "goal"
-            && !params.contains_key("text")
-            && let Some(objective) = params.remove("objective")
-        {
-            params.insert("text".into(), objective);
-        }
-        if action == "execute" && params.get("plan_id").and_then(Value::as_str) == Some("last") {
-            params.remove("plan_id");
-        }
-        let mut metadata = params
-            .remove("_command")
-            .map(|value| BTreeMap::from([("_command".into(), value)]))
-            .unwrap_or_default();
-        if matches!(action, "goal" | "plan")
-            && let Some(attachments) = params.remove("attachments")
-        {
-            metadata.insert("attachments".into(), attachments);
-        }
-        let action: SessionAction = serde_json::from_value(Value::Object(params))?;
-        action.validate()?;
-        Ok(Some(Self {
-            operation_id: id,
-            action,
-            response,
-            display_text,
-            metadata,
-        }))
+        let params = &request.params;
+        let command = match action {
+            "execute" => {
+                let fields = CommandParameters::<ExecuteSelection>::parse(params)?;
+                fields.into_command(default_response, |mut selection| {
+                    if selection.plan_id.as_deref() == Some("last") {
+                        selection.plan_id = None;
+                    }
+                    SessionAction::Execute { selection }
+                })
+            }
+            "request_changes" | "cancel_plan" => {
+                let fields = CommandParameters::<PlanReviewRequest>::parse(params)?;
+                fields.into_command(default_response, |review| {
+                    if action == "request_changes" {
+                        SessionAction::RequestChanges { review }
+                    } else {
+                        SessionAction::CancelPlan { review }
+                    }
+                })
+            }
+            "resume" => CommandParameters::<ResumeRequest>::parse(params)?
+                .into_command(default_response, |request| SessionAction::Resume {
+                    request,
+                }),
+            "goal" | "plan" => {
+                let mut fields = CommandParameters::<TaskObjective>::parse(params)?;
+                let attachments = fields.payload.attachments.take();
+                let mut command = fields.into_command(default_response, |payload| {
+                    if action == "goal" {
+                        SessionAction::NewGoal {
+                            text: payload.text.or(payload.objective).unwrap_or_default(),
+                        }
+                    } else {
+                        SessionAction::NewPlan {
+                            text: payload.text.unwrap_or_default(),
+                        }
+                    }
+                });
+                command.attachments = attachments;
+                command
+            }
+            "pause" | "clear" | "plan_accept" | "attach_plan" | "fork" | "replan" | "continue" => {
+                #[derive(Deserialize, Default)]
+                struct Empty {}
+                let fields = CommandParameters::<Empty>::parse(params)?;
+                let action = match action {
+                    "pause" => SessionAction::Pause,
+                    "clear" => SessionAction::Clear,
+                    _ => SessionAction::deserialize(params)?,
+                };
+                fields.into_command(default_response, |_| action)
+            }
+            _ => return Ok(None),
+        };
+        command.action.validate()?;
+        Ok(Some(command))
     }
 
     pub(crate) fn to_request(&self, request_id: u64) -> Result<Request> {
-        let mut params = self.action.to_params()?;
-        let object = params
-            .as_object_mut()
-            .context("session command is not an object")?;
-        object.extend(self.metadata.clone());
-        object.insert("operation_id".into(), json!(self.operation_id));
-        object.insert(
-            "_command_response".into(),
-            serde_json::to_value(self.response)?,
-        );
-        if let Some(display_text) = &self.display_text {
-            object.insert("display_text".into(), json!(display_text));
-        }
         Ok(Request {
             id: request_id,
             method: self.action.method().into(),
-            params,
+            params: serde_json::to_value(self)?,
         })
     }
 }
 
 impl SessionAction {
-    pub(crate) fn to_params(&self) -> Result<Value> {
-        Ok(serde_json::to_value(self)?)
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::NewGoal { .. } => "goal",
+            Self::NewPlan { .. } => "plan",
+            Self::PlanAccept { .. } => "plan_accept",
+            Self::Execute { .. } => "execute",
+            Self::Attach { .. } => "attach_plan",
+            Self::Fork { .. } => "fork",
+            Self::Replan { .. } => "replan",
+            Self::Pause => "pause",
+            Self::Resume { .. } => "resume",
+            Self::Clear => "clear",
+            Self::ReserveContinuation { .. } => "continue",
+            Self::RequestChanges { .. } => "request_changes",
+            Self::CancelPlan { .. } => "cancel_plan",
+        }
     }
 
     /// Report the committed review outcome rather than the requested acceptance action.
@@ -335,9 +487,24 @@ impl SessionAction {
     }
 }
 
-fn operation_id(params: &Value) -> Option<&str> {
-    params["operation_id"]
-        .as_str()
-        .or_else(|| params.pointer("/_command/id").and_then(Value::as_str))
-        .filter(|id| !id.is_empty())
+impl<T> CommandParameters<T> {
+    fn into_command(
+        self,
+        default_response: CommandResponse,
+        action: impl FnOnce(T) -> SessionAction,
+    ) -> SessionCommand {
+        let operation_id = self
+            .operation_id
+            .or_else(|| self.command.as_ref().map(|command| command.id.clone()))
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        SessionCommand {
+            operation_id,
+            action: action(self.payload),
+            response: self.response.unwrap_or(default_response),
+            display_text: self.display_text,
+            command: self.command,
+            attachments: None,
+        }
+    }
 }

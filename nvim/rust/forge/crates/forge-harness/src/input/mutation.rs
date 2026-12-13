@@ -1,4 +1,4 @@
-use serde_json::Value;
+use forge_exchange::input::{AttachmentSelection, InputConfig};
 
 use super::{InputMessage, InputSnapshot, InputUpdate};
 use forge_exchange::input::{ContentUndo, DeliveryUndo};
@@ -81,8 +81,8 @@ impl<'queue> QueueMutation<'queue> {
         &mut self,
         index: usize,
         text: String,
-        attachments: Vec<Value>,
-        config: Option<Value>,
+        attachments: Vec<AttachmentSelection>,
+        config: Option<InputConfig>,
     ) {
         let prior = self.snapshot.messages[index].replace_content(text, attachments, config);
         self.undo.push(Undo::Content(index, Box::new(prior)));

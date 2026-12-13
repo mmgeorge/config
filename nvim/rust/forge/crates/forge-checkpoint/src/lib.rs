@@ -19,7 +19,8 @@ pub use objects::{
     source_stamp, verify_immutable_file,
 };
 pub use restore::{
-    RestoreJournal, RestorePath, RestorePreview, RestoreProgress, RestoreState, RunningRestoreClaim,
+    RestoreJournal, RestorePath, RestorePreview, RestoreProgress, RestoreState, RestoreStatus,
+    RunningRestoreClaim,
 };
 
 /// Keep manifest, cache and restoration keys in the same format as object identities.

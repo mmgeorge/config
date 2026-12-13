@@ -1,7 +1,25 @@
-use super::{Client, initialize, response_for, service};
+use super::{Client, initialize, service};
 use anyhow::{Context, Result};
-use forge_protocol::message::Request;
-use serde_json::json;
+use forge_harness::protocol::configuration::ConfigureSession;
+use forge_harness::protocol::history::{
+    ListExchanges, ListPlans, SessionPerformance, TranscriptRequest, UsageBreakdown, UsageView,
+};
+use forge_harness::{
+    attachment::PromptDraft,
+    protocol::session::{
+        DeleteSession, ListSessions, NewSessionRequest, RecallPrompt, RecordPrompt,
+        SessionPreviewRequest,
+    },
+};
+use forge_harness::{
+    command::CommandIdentity,
+    protocol::{
+        session::SessionSnapshot,
+        settings::{GetTask, ListProviders, OpenPermissions},
+    },
+};
+use forge_protocol::RpcRequest;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Read saved projections and reports after reopening only workspace services.
@@ -10,68 +28,29 @@ async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
     let opened = host.open_session(1, initialize(&fixture)?).await?;
-    let id = opened.result().context("session did not open")?["session"]["id"]
-        .as_str()
-        .context("missing session ID")?
-        .to_owned();
+    let snapshot: SessionSnapshot =
+        serde_json::from_value(opened.result().context("session did not open")?.clone())?;
+    let id = snapshot.session.id;
     host.sessions.shutdown(Duration::from_secs(2)).await?;
     let reader = service();
     let initialized = reader.initialize_services(2, initialize(&fixture)?).await?;
     assert!(initialized.error().is_none(), "{:?}", initialized.error());
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    reader
-        .dispatch(
-            None,
-            Request {
-                id: 3,
-                method: "session.preview".into(),
-                params: json!({"session_id":id}),
+    let mut client = Client::new(&reader);
+    client.rpc(None, SessionPreviewRequest::new(&id)).await?;
+    let session = Some(id.as_str());
+    let transcript = client.rpc(session, TranscriptRequest::default()).await?;
+    assert_eq!(transcript.session.id, id);
+    let usage = client
+        .rpc(
+            session,
+            UsageBreakdown {
+                view: UsageView::Overview,
             },
-            &sink,
         )
         .await?;
-    let preview = response_for(&mut output, 3).await?;
-    serde_json::from_value::<forge_buffer::patch::BufferSnapshot>(preview["result"].clone())?;
-    reader
-        .dispatch(
-            Some(id.clone()),
-            Request {
-                id: 4,
-                method: "session.transcript.get".into(),
-                params: json!({}),
-            },
-            &sink,
-        )
-        .await?;
-    let transcript = response_for(&mut output, 4).await?;
-    assert_eq!(transcript["result"]["session"]["id"], id, "{transcript}");
-    reader
-        .dispatch(
-            Some(id.clone()),
-            Request {
-                id: 5,
-                method: "session.usage.breakdown.get".into(),
-                params: json!({"view":"overview"}),
-            },
-            &sink,
-        )
-        .await?;
-    let usage = response_for(&mut output, 5).await?;
-    assert_eq!(usage["result"]["total"]["name"], "Total", "{usage}");
-    assert_eq!(usage["result"]["notices"], json!([]));
-    reader
-        .dispatch(
-            Some(id),
-            Request {
-                id: 6,
-                method: "session.performance.get".into(),
-                params: json!({}),
-            },
-            &sink,
-        )
-        .await?;
-    let performance = response_for(&mut output, 6).await?;
-    assert!(performance["result"].is_array(), "{performance}");
+    assert_eq!(usage.total.name, "Total");
+    assert!(usage.notices.is_empty());
+    client.rpc(session, SessionPerformance {}).await?;
     reader.sessions.shutdown(Duration::from_secs(2)).await?;
     Ok(())
 }
@@ -82,42 +61,45 @@ async fn provider_selection_survives_initialization_and_a_rejected_update() -> R
     let fixture = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    let catalog = client
-        .call(None, "provider.registry.list", json!({}))
-        .await?;
+    let catalog = client.rpc(None, ListProviders {}).await?;
     let provider = host.sessions.providers.default_id();
-    assert_eq!(catalog["default_provider"], json!(provider));
-    assert_eq!(
-        catalog["providers"],
-        json!(host.sessions.providers.descriptors())
+    assert_eq!(catalog.default_provider, provider);
+    let expected = host.sessions.providers.descriptors();
+    assert!(
+        catalog
+            .providers
+            .iter()
+            .map(|p| (&p.id, p.label.as_str(), p.selectable))
+            .eq(expected.iter().map(|p| (&p.id, p.label, p.selectable)))
     );
     assert!(!host.sessions.initialized().await);
-    let select = "settings.provider.set";
+    use forge_harness::protocol::settings::{GetProvider, SetProvider};
     let selected = client
-        .call(
+        .rpc(
             None,
-            select,
-            json!({
-                "data_root":fixture.path().join("data"), "provider":provider
-            }),
+            SetProvider {
+                data_root: Some(fixture.path().join("data")),
+                provider: provider.as_str().into(),
+            },
         )
         .await?;
-    assert_eq!(selected, json!({"provider":provider}));
+    assert_eq!(selected.provider.as_deref(), Some(provider.as_str()));
     assert!(!host.sessions.initialized().await);
     let initialized = host.initialize_services(2, initialize(&fixture)?).await?;
     assert!(initialized.error().is_none(), "{:?}", initialized.error());
     assert!(
         client
-            .request(None, select, json!({"provider":"missing-provider"}))
+            .rpc_response(
+                None,
+                SetProvider {
+                    data_root: None,
+                    provider: "missing-provider".into()
+                }
+            )
             .await
             .is_err()
     );
-    assert_eq!(
-        client
-            .call(None, "settings.provider.get", json!({}))
-            .await?,
-        selected
-    );
+    assert_eq!(client.rpc(None, GetProvider::default()).await?, selected);
     host.sessions.shutdown(Duration::from_secs(2)).await
 }
 
@@ -125,19 +107,38 @@ async fn provider_selection_survives_initialization_and_a_rejected_update() -> R
 #[tokio::test]
 async fn task_alias_reuses_the_command_identity() -> Result<()> {
     let host = service();
-    let mut request = Request {
-        id: 7,
-        method: "session.active.goal.pause".into(),
-        params: json!({"_command":{"id":"pause-task"}}),
-    };
+    #[derive(Serialize)]
+    struct PauseGoal {
+        #[serde(rename = "_command")]
+        command: CommandIdentity,
+    }
+    impl RpcRequest for PauseGoal {
+        const METHOD: &'static str = "session.active.goal.pause";
+        type Response = forge_harness::protocol::TaskReceipt;
+    }
+    #[derive(Deserialize)]
+    struct Normalized {
+        operation_id: String,
+        action: String,
+        #[serde(rename = "_command")]
+        command: CommandIdentity,
+    }
+    let mut request = PauseGoal {
+        command: CommandIdentity {
+            id: "pause-task".into(),
+            runtime_epoch: None,
+        },
+    }
+    .into_request(7)?;
     assert!(host.normalize_request(None, &mut request).await?.is_none());
     assert_eq!(request.method, "session.active.command.apply");
-    assert_eq!(request.params["operation_id"], "pause-task");
-    assert_eq!(request.params["action"], "pause");
     let normalized = request.params.clone();
     host.normalize_request(None, &mut request).await?;
     assert_eq!(request.params, normalized);
-    assert_eq!(request.params["_command"]["id"], "pause-task");
+    let intent: Normalized = serde_json::from_value(normalized)?;
+    assert_eq!(intent.operation_id, "pause-task");
+    assert_eq!(intent.action, "pause");
+    assert_eq!(intent.command.id, "pause-task");
     Ok(())
 }
 
@@ -149,31 +150,26 @@ async fn prompt_recall_and_renaming_stay_available_during_execution() -> Result<
     let id = &test.session;
     let hold = client.hold_turn(id).await?;
     let session = Some(id.as_str());
-    client
-        .call(
-            session,
-            "session.active.prompt.history.record",
-            json!({"text":"recorded during execution"}),
-        )
-        .await?;
-    let recall = client
-        .call(session, "session.prompt.history.recall", json!({}))
-        .await?;
+    let draft = PromptDraft {
+        text: "recorded during execution".into(),
+        attachments: Vec::new(),
+    };
+    client.rpc(session, RecordPrompt(draft.clone())).await?;
+    let recall = client.rpc(session, RecallPrompt::default()).await?;
     assert_eq!(
-        recall["entry"]["draft"],
-        json!({"text":"recorded during execution","attachments":[]})
+        recall.entry.context("missing recorded prompt")?.draft,
+        draft
     );
     client
-        .call(
+        .rpc(
             session,
-            "session.active.rename",
-            json!({"session_id":id,"name":"active rename"}),
+            forge_harness::protocol::session::RenameSession::new(id, "active rename"),
         )
         .await?;
     let state = client.state(id).await?;
-    assert_eq!(state["session"]["name"], "active rename");
-    assert_eq!(state["prompt_recall"], true);
-    assert!(state.get("prompt_history").is_none());
+    assert_eq!(state.session.name, "active rename");
+    assert!(state.prompt_recall);
+    assert!(state.prompt_history.is_none());
     client.release(id, &hold).await?;
     test.shutdown().await
 }
@@ -191,29 +187,27 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
         "mock",
         false,
         id,
-        &json!({"name":"inactive deletion target"}),
+        Some("inactive deletion target"),
         0,
     )?;
     let hold = client.hold_turn(id).await?;
     let session = Some(id.as_str());
-    for (method, params) in [
-        ("session.delete", json!({"session_id":inactive.id})),
-        ("session.plan.list", json!({})),
-        ("session.active.task.get", json!({})),
-        ("session.exchange.list", json!({})),
-        ("session.list", json!({"scope":"all"})),
-        ("session.preview", json!({"session_id":id})),
-        ("permissions.document.open", json!({})),
-    ] {
-        client.call(session, method, params).await?;
-    }
-    let other = client.call(session, "session.new", json!({})).await?;
-    assert_ne!(
-        other["session"]["id"]
-            .as_str()
-            .context("new session missing")?,
-        id
-    );
+    client
+        .rpc(
+            session,
+            DeleteSession {
+                session_id: inactive.id,
+            },
+        )
+        .await?;
+    client.rpc(session, ListPlans {}).await?;
+    client.rpc(session, ListExchanges {}).await?;
+    client.rpc(session, GetTask {}).await?;
+    client.rpc(session, OpenPermissions {}).await?;
+    client.rpc(session, ListSessions::all()).await?;
+    client.rpc(session, SessionPreviewRequest::new(id)).await?;
+    let other = client.rpc(session, NewSessionRequest::default()).await?;
+    assert_ne!(&other.session.id, id);
     client.release(id, &hold).await?;
     test.shutdown().await
 }
@@ -232,65 +226,91 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
     let path = test.state.path().join("source.rs");
     std::fs::write(&path, source)?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"lsp_tools":true}),
+            ConfigureSession::default().lsp_tools(true),
         )
         .await?;
     let prompt = test.submit("Inspect source.rs").await?;
     let turn = turns.recv().await.context("missing LSP turn")?;
+    use forge_harness::protocol::lsp::{Analysis, Analyze, Authorize, Reply, Respond};
+    #[derive(serde::Serialize)]
+    struct ContextPosition {
+        path: &'static str,
+        line: u32,
+        column: u32,
+    }
     let query = call_tool(
         &turn.request,
         "lsp_context",
-        json!({"path":"source.rs","line":1,"column":1}),
+        ContextPosition {
+            path: "source.rs",
+            line: 1,
+            column: 1,
+        },
     );
     let callback = async {
+        #[derive(Deserialize)]
+        #[serde(tag = "event", content = "payload")]
+        enum Callback {
+            #[serde(rename = "lsp.request")]
+            Request { id: String },
+        }
         let event = test
             .client
-            .wait_for_frame(|frame| frame["event"] == "lsp.request")
+            .wait_for_frame(|frame| Callback::deserialize(frame).is_ok())
             .await?;
-        let id = event["payload"]["id"]
-            .as_str()
-            .context("LSP editor identity missing")?;
+        let Callback::Request { id } = serde_json::from_value(event)?;
         let session = Some(test.session.as_str());
-        let authorize = "session.active.lsp.authorize";
-        let paths = json!({"id":id,"paths":[path]});
+        let path = path.to_string_lossy().into_owned();
+        let paths = Authorize {
+            id: id.clone(),
+            paths: vec![path.clone()],
+        };
         assert!(
             test.client
-                .call(Some("unrelated-session"), authorize, paths.clone())
+                .rpc(Some("unrelated-session"), paths.clone())
                 .await
                 .is_err()
         );
-        let authorized = test.client.call(session, authorize, paths).await?;
-        assert_eq!(authorized[path.to_string_lossy().as_ref()], true);
+        let authorized = test.client.rpc(session, paths).await?;
+        assert!(authorized[&path]);
         let analyzed = test
             .client
-            .call(
+            .rpc(
                 session,
-                "session.active.lsp.analyze",
-                json!({"id":id, "path":path, "source":source}),
+                Analyze {
+                    id: id.clone(),
+                    path: path.clone(),
+                    source: source.into(),
+                    source_offset: None,
+                    source_total: None,
+                },
             )
             .await?;
+        let Analysis::Complete { declarations, .. } = analyzed else {
+            anyhow::bail!("complete buffer did not produce declarations");
+        };
         assert!(
-            analyzed["declarations"]
-                .as_array()
-                .context("missing declarations")?
+            declarations
                 .iter()
-                .any(|declaration| declaration["name"] == "callback_source")
+                .any(|declaration| declaration.name == "callback_source")
         );
-        let reply = json!({"id":id,"result":{"rows":[{"path":path,
-            "line":1,"column":8,"text":"pub fn callback_source()","modified":false}],"source":"buffer"}});
-        let respond = "session.active.lsp.respond";
-        assert_eq!(
-            test.client.call(session, respond, reply.clone()).await?["accepted"],
-            true
-        );
-        assert!(test.client.call(session, respond, reply).await.is_err());
+        let reply = Respond {
+            id,
+            result: Reply::buffer_line(path, 1, 8, "pub fn callback_source()"),
+            failure: None,
+        };
+        assert!(test.client.rpc(session, reply.clone()).await?.accepted);
+        assert!(test.client.rpc(session, reply).await.is_err());
         Ok::<_, anyhow::Error>(())
     };
     let (result, ()) = tokio::try_join!(async { Ok::<_, anyhow::Error>(query.await?) }, callback)?;
-    assert!(result.to_string().contains("callback_source"), "{result}");
+    assert!(
+        !result.is_failure() && result.text.contains("callback_source"),
+        "{}",
+        result.text
+    );
     turn.finish(TurnOutcome::Completed {
         stop_reason: TurnCompletionReason::Normal,
     })?;

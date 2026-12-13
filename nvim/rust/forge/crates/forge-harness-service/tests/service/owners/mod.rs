@@ -6,7 +6,6 @@ use forge_test::{
     Test,
     provider::{EventFixtureProvider, HeldTurn, held_provider},
 };
-use serde_json::json;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
@@ -15,6 +14,25 @@ mod dispatch;
 mod permission;
 mod steering;
 mod stop;
+
+#[derive(serde::Deserialize)]
+struct Publication<T> {
+    event: String,
+    payload: T,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ProviderNotice {
+    kind: String,
+    code: Option<String>,
+    text: Option<String>,
+    data: Option<NoticeDetails>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct NoticeDetails {
+    severity: Option<String>,
+}
 
 fn normal_completion() -> forge_provider_api::turn::TurnOutcome {
     use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};

@@ -1,11 +1,28 @@
 //! Verify private submission ordering, native terminal evidence and callback withdrawal.
 
 use super::{AcpConnection, AcpHandler, AcpLaunch, submission::AcpSubmission};
+use crate::support::peer::{Empty, call, reply};
 use crate::support::{FixtureReceipt, InMemoryPeer, wire_peer_handler};
+use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, RequestPermissionOutcome};
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
 use forge_provider_api::submission::InputReceipt;
-use serde_json::{Value, json};
+use serde_json::Value;
+
+fn prompt(text: &str) -> PromptRequest {
+    PromptRequest::new("fixture", vec![text.into()])
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PermissionCallback<'a> {
+    fixture: &'a str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Withdraw<'a> {
+    request_id: &'a str,
+}
 use std::{collections::BTreeMap, sync::Arc};
 
 struct IgnoreCallbacks;
@@ -62,16 +79,16 @@ impl WireFixture {
 
     async fn ready(&self) -> Result<(), ProviderError> {
         self.connection
-            .request(
-                "initialize",
-                json!({"protocolVersion":1,"clientInfo":{"name":"fixture","version":"0"}}),
-            )
+            .request("initialize", super::wire::Initialize::default())
             .await
             .map_err(|error| {
                 crate::native_error::acp(error, forge_provider_api::ProviderOperation::ThreadOpen)
             })?;
         self.connection
-            .request("session/new", json!({"cwd":".","mcpServers":[]}))
+            .request(
+                "session/new",
+                agent_client_protocol::schema::v1::NewSessionRequest::new("."),
+            )
             .await
             .map_err(|error| {
                 crate::native_error::acp(error, forge_provider_api::ProviderOperation::ThreadOpen)
@@ -106,7 +123,7 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
             .connection
             .submit(
                 AcpSubmission::Prompt,
-                super::attachments::prompt_parameters("fixture", prompt),
+                PromptRequest::new("fixture", prompt),
                 Some(receipt.clone()),
                 None,
                 None,
@@ -122,15 +139,18 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
         let requests = fixture.peer.requests();
         let request = requests
             .iter()
-            .find(|request| request["method"] == "session/prompt")
+            .find(|request| request.method == "session/prompt")
             .unwrap();
         assert_eq!(
-            request["params"]["prompt"],
-            json!([
-                {"type":"text","text":"image context"},
-                {"type":"image","mimeType":"image/png","data":"AQID"},
-                {"type":"text","text":"prompt"}
-            ]),
+            request.params.prompt,
+            vec![
+                ContentBlock::from("image context"),
+                ContentBlock::Image(agent_client_protocol::schema::v1::ImageContent::new(
+                    "AQID",
+                    "image/png"
+                )),
+                ContentBlock::from("prompt"),
+            ],
         );
         fixture.connection.shutdown().await.unwrap();
     }
@@ -155,7 +175,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
     );
     let original = fixture.connection.submit(
         AcpSubmission::Prompt,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"original"}]}),
+        prompt("original"),
         Some(original_receipt.clone()),
         None,
         None,
@@ -168,7 +188,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
     fixture.peer.wait_for_request("session/prompt").await;
     let steer = fixture.connection.submit(
         AcpSubmission::Steer,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
+        prompt("steer"),
         Some(steer_receipt.clone()),
         Some(&dispatch),
         None,
@@ -187,7 +207,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
 
     fixture
         .connection
-        .request("fixture/release", json!({}))
+        .request("fixture/release", Empty {})
         .await
         .unwrap();
     steer.await.unwrap();
@@ -202,7 +222,7 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
     fixture.ready().await.unwrap();
     let root = fixture.connection.submit(
         AcpSubmission::Prompt,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"root"}]}),
+        prompt("root"),
         Some(FixtureReceipt::named("root")),
         None,
         None,
@@ -211,7 +231,7 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
     );
     let steer = fixture.connection.submit(
         AcpSubmission::Steer,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
+        prompt("steer"),
         Some(FixtureReceipt::named("steer")),
         None,
         None,
@@ -224,7 +244,7 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
     // The peer replies to the steer first, then releases the root before acknowledging this call.
     fixture
         .connection
-        .request("fixture/release", json!({}))
+        .request("fixture/release", Empty {})
         .await
         .unwrap();
     let root = root.await.unwrap();
@@ -246,7 +266,7 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
     let submit = |kind, text, signal| {
         fixture.connection.submit(
             kind,
-            json!({"sessionId":"fixture","prompt":[{"type":"text","text":text}]}),
+            prompt(text),
             Some(FixtureReceipt::named(text)),
             None,
             Some(&cancellation),
@@ -282,7 +302,7 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
     }
     fixture
         .connection
-        .request("fixture/release", json!({}))
+        .request("fixture/release", Empty {})
         .await
         .unwrap();
     // The final native reply closes admission before its receipt worker resumes.
@@ -308,7 +328,7 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
     assert_eq!(first_end.latest(second_end).usage(), second_end.usage());
     fixture
         .connection
-        .request("fixture/barrier", json!({}))
+        .request("fixture/barrier", Empty {})
         .await
         .unwrap();
     assert!(
@@ -316,14 +336,14 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
             .peer
             .requests()
             .iter()
-            .all(|request| request["method"] != "session/cancel")
+            .all(|request| request.method != "session/cancel")
     );
     assert_eq!(
         fixture
             .peer
             .requests()
             .iter()
-            .filter(|request| request["method"] == "session/prompt")
+            .filter(|request| request.method == "session/prompt")
             .count(),
         3,
     );
@@ -346,7 +366,7 @@ async fn pre_dispatch_cancellation_keeps_prompts_and_steers_off_the_wire() {
             .connection
             .submit(
                 kind,
-                json!({"sessionId":"fixture","prompt":[{"type":"text","text":text}]}),
+                prompt(text),
                 Some(receipt.clone()),
                 None,
                 Some(&cancellation),
@@ -367,7 +387,7 @@ async fn pre_dispatch_cancellation_keeps_prompts_and_steers_off_the_wire() {
             .peer
             .requests()
             .iter()
-            .all(|request| request["method"] != "session/prompt")
+            .all(|request| request.method != "session/prompt")
     );
     fixture.connection.shutdown().await.unwrap();
 }
@@ -382,7 +402,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
     let steer_receipt = FixtureReceipt::named("pending-steer");
     let original = fixture.connection.submit(
         AcpSubmission::Prompt,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"original"}]}),
+        prompt("original"),
         Some(original_receipt.clone()),
         None,
         Some(&cancellation),
@@ -394,7 +414,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
 
     let steer = fixture.connection.submit(
         AcpSubmission::Steer,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"pending steer"}]}),
+        prompt("pending steer"),
         Some(steer_receipt.clone()),
         None,
         Some(&cancellation),
@@ -411,7 +431,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
         .connection
         .submit(
             AcpSubmission::Steer,
-            json!({"sessionId":"fixture","prompt":[{"type":"text","text":"late steer"}]}),
+            prompt("late steer"),
             Some(late_receipt.clone()),
             None,
             Some(&cancellation),
@@ -437,7 +457,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
     let requests = fixture.peer.requests();
     let methods = requests
         .iter()
-        .filter_map(|request| request["method"].as_str())
+        .map(|request| request.method.as_str())
         .collect::<Vec<_>>();
     assert_eq!(
         methods,
@@ -481,17 +501,20 @@ impl AcpHandler for PendingPermissionCallbacks {
         params: Value,
     ) -> Result<Value, super::AcpConnectionError> {
         assert_eq!(method, "session/request_permission");
-        match params["fixture"].as_str() {
-            Some("withdrawn") => {
+        let callback: PermissionCallback = serde::Deserialize::deserialize(&params).unwrap();
+        match callback.fixture {
+            "withdrawn" => {
                 let _drop_notice = CallbackDropNotice(&self.withdrawn_dropped);
                 self.withdrawn_started.notify_one();
                 self.withdrawn_release.notified().await;
-                Ok(json!({"outcome":{"outcome":"selected","optionId":"withdrawn-choice"}}))
+                Ok(super::permission::permission_reply(Some(
+                    "withdrawn-choice",
+                )))
             }
-            Some("unrelated") => {
+            "unrelated" => {
                 self.unrelated_started.notify_one();
                 self.unrelated_release.notified().await;
-                Ok(json!({"outcome":{"outcome":"selected","optionId":"fixture-choice"}}))
+                Ok(super::permission::permission_reply(Some("fixture-choice")))
             }
             _ => panic!("unexpected permission callback"),
         }
@@ -508,21 +531,39 @@ async fn wire_permission_cancellation_drops_only_the_withdrawn_callback() {
         Box::new(move || {
             let reply_sender = reply_sender.clone();
             let mut ordinary_messages = wire_peer_handler("ok".into());
-            Box::new(move |request| match request["method"].as_str() {
-                Some("fixture/inject_permissions") => vec![
-                    json!({"id":request["id"],"result":{}}),
-                    json!({"id":"withdrawn","method":"session/request_permission","params":{"fixture":"withdrawn"}}),
-                    json!({"id":"unrelated","method":"session/request_permission","params":{"fixture":"unrelated"}}),
+            Box::new(move |request| match request.method.as_str() {
+                "fixture/inject_permissions" => vec![
+                    reply(&request.id, Empty {}),
+                    call(
+                        Some("withdrawn"),
+                        "session/request_permission",
+                        PermissionCallback {
+                            fixture: "withdrawn",
+                        },
+                    ),
+                    call(
+                        Some("unrelated"),
+                        "session/request_permission",
+                        PermissionCallback {
+                            fixture: "unrelated",
+                        },
+                    ),
                 ],
-                Some("fixture/withdraw_permission") => vec![
-                    json!({"method":"$/cancel_request","params":{"requestId":"withdrawn"}}),
-                    json!({"id":request["id"],"result":{}}),
+                "fixture/withdraw_permission" => vec![
+                    call(
+                        None,
+                        "$/cancel_request",
+                        Withdraw {
+                            request_id: "withdrawn",
+                        },
+                    ),
+                    reply(&request.id, Empty {}),
                 ],
-                None => {
+                "" => {
                     reply_sender.send(request.clone()).unwrap();
                     Vec::new()
                 }
-                Some(_) => ordinary_messages(request),
+                _ => ordinary_messages(request),
             })
         }),
     );
@@ -542,32 +583,34 @@ async fn wire_permission_cancellation_drops_only_the_withdrawn_callback() {
     .await
     .unwrap();
     connection
-        .request(
-            "initialize",
-            json!({"protocolVersion":1,"clientInfo":{"name":"fixture","version":"0"}}),
-        )
+        .request("initialize", super::wire::Initialize::default())
         .await
         .unwrap();
     connection
-        .request("fixture/inject_permissions", json!({}))
+        .request("fixture/inject_permissions", Empty {})
         .await
         .unwrap();
     callbacks.withdrawn_started.notified().await;
     callbacks.unrelated_started.notified().await;
     connection
-        .request("fixture/withdraw_permission", json!({}))
+        .request("fixture/withdraw_permission", Empty {})
         .await
         .unwrap();
     // The acknowledgement follows the cancellation frame on the same byte stream.
     callbacks.withdrawn_release.notify_one();
     callbacks.withdrawn_dropped.notified().await;
     let withdrawn = replies.recv().await.unwrap();
-    assert_eq!(withdrawn["id"], "withdrawn");
-    assert_eq!(withdrawn["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(withdrawn.id, "withdrawn");
+    assert_eq!(
+        withdrawn.result.unwrap().outcome,
+        RequestPermissionOutcome::Cancelled
+    );
 
     callbacks.unrelated_release.notify_one();
     let unrelated = replies.recv().await.unwrap();
-    assert_eq!(unrelated["id"], "unrelated");
-    assert_eq!(unrelated["result"]["outcome"]["optionId"], "fixture-choice");
+    assert_eq!(unrelated.id, "unrelated");
+    assert!(
+        matches!(unrelated.result.unwrap().outcome, RequestPermissionOutcome::Selected(choice) if choice.option_id.0.as_ref() == "fixture-choice")
+    );
     connection.shutdown().await.unwrap();
 }

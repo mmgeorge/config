@@ -20,10 +20,10 @@ pub(crate) struct PreparedIssueRefresh<'document> {
     next_source_generation: u64,
     incoming: IssueDetail,
     incoming_target: std::collections::HashMap<forge_buffer::identity::TargetId, String>,
-    payload: serde_json::Value,
+    payload: super::DraftFields,
 }
 impl PreparedIssueRefresh<'_> {
-    pub fn take_draft(&mut self) -> serde_json::Value {
+    pub fn take_draft(&mut self) -> super::DraftFields {
         std::mem::take(&mut self.payload)
     }
     pub fn commit(self) -> Option<BufferPatch> {
@@ -87,7 +87,7 @@ impl IssueDocument {
             saved.uncertain = false;
             saved.pending = None;
         }
-        let payload = serde_json::json!({"repo":self.repository.repository_name(),"number":self.number,"issue_document":draft});
+        let payload = draft.payload(&self.repository, self.number)?;
         let edits = refresh_edits(&self.buffer, projection.block)?;
         let replacement = self.buffer.prepare_edits(edits)?;
         Ok(PreparedIssueRefresh {

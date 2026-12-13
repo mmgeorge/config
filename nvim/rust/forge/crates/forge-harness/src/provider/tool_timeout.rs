@@ -894,12 +894,15 @@ mod tests {
         }
     }
 
+    #[derive(serde::Serialize)]
+    struct NoArguments {}
+
     /// Start a command the way Codex does: announced and running before its approval opens.
     fn start_command(watchdog: &ToolWatchdog, command: &ToolAddress) -> Result<()> {
         watchdog.observe(&requested(
             command,
             TestTool::Command,
-            serde_json::json!({}),
+            serde_json::to_value(NoArguments {})?,
         ))?;
         watchdog.observe(&item(
             command,
@@ -914,7 +917,11 @@ mod tests {
     async fn waiting_questions_do_not_expire_but_other_tools_do() -> Result<()> {
         let question = address("question_ask");
         let planning = watchdog()?.for_turn_mode(crate::provider::PromptMode::Plan);
-        planning.observe(&requested(&question, TestTool::Tool, serde_json::json!({})))?;
+        planning.observe(&requested(
+            &question,
+            TestTool::Tool,
+            serde_json::to_value(NoArguments {})?,
+        ))?;
         tokio::time::advance(Duration::from_secs(10)).await;
         let pending = std::pin::pin!(planning.expired());
         assert!(
@@ -922,13 +929,28 @@ mod tests {
             "a waiting planning question expired"
         );
         let chat = watchdog()?;
-        chat.observe(&requested(&question, TestTool::Tool, serde_json::json!({})))?;
+        chat.observe(&requested(
+            &question,
+            TestTool::Tool,
+            serde_json::to_value(NoArguments {})?,
+        ))?;
         tokio::time::advance(Duration::from_secs(2)).await;
         assert_eq!(chat.expired().await?.unwrap().address, question);
         let watchdog = watchdog()?;
+        #[derive(serde::Serialize)]
+        struct Ask {
+            wait: bool,
+        }
+        #[derive(serde::Serialize)]
+        struct Discover<'a> {
+            check: &'a str,
+        }
         for (name, arguments) in [
-            ("question_ask", serde_json::json!({"wait":true})),
-            ("check_discover", serde_json::json!({"check":"unit"})),
+            ("question_ask", serde_json::to_value(Ask { wait: true })?),
+            (
+                "check_discover",
+                serde_json::to_value(Discover { check: "unit" })?,
+            ),
         ] {
             let managed = address(name);
             watchdog.observe(&requested(&managed, TestTool::Tool, arguments))?;

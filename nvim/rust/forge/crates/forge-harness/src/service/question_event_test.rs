@@ -5,10 +5,7 @@ pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<Sessi
     let root = tempfile::tempdir()?;
     let broker = HarnessBroker::initialize(
         forge_test::provider::catalog(),
-        serde_json::from_value(json!({
-            "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"question-owner-events",
-            "provider":{"kind":"mock","command":[]},
-        }))?,
+        mock_session(root.path(), "question-owner-events"),
     )?;
     let controller = SessionController::new(broker).await?;
     Ok((root, controller))

@@ -16,6 +16,24 @@ pub mod snapshot;
 pub mod timeout;
 pub mod transfer;
 
+/// Bind one editor operation to its parameters and successful response.
+/// The transport keeps the request ID available even when decoding parameters fails.
+pub trait RpcRequest: serde::Serialize {
+    const METHOD: &'static str;
+    type Response: serde::de::DeserializeOwned;
+
+    fn into_request(self, id: u64) -> serde_json::Result<message::Request>
+    where
+        Self: Sized,
+    {
+        Ok(message::Request {
+            id,
+            method: Self::METHOD.into(),
+            params: serde_json::to_value(self)?,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Identifies whether a response came from the user or an elapsed deadline.

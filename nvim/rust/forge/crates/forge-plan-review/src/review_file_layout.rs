@@ -221,84 +221,124 @@ pub(super) fn order_files<'path>(
     result
 }
 
+#[derive(serde::Deserialize)]
+struct CargoManifest {
+    package: CargoPackage,
+    lib: Option<CargoTarget>,
+    #[serde(default)]
+    bin: Vec<CargoTarget>,
+    #[serde(default)]
+    example: Vec<CargoTarget>,
+    #[serde(default)]
+    test: Vec<CargoTarget>,
+    #[serde(default)]
+    bench: Vec<CargoTarget>,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoPackage {
+    name: Option<String>,
+    build: Option<BuildScript>,
+    autobins: Option<bool>,
+    autoexamples: Option<bool>,
+    autotests: Option<bool>,
+    autobenches: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum BuildScript {
+    Path(String),
+    Enabled(bool),
+}
+
+#[derive(serde::Deserialize)]
+struct CargoTarget {
+    name: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct NodePackage {
+    name: Option<String>,
+    exports: Option<PackageEntry>,
+    source: Option<PackageEntry>,
+    module: Option<PackageEntry>,
+    main: Option<PackageEntry>,
+    types: Option<PackageEntry>,
+    typings: Option<PackageEntry>,
+    bin: Option<PackageEntry>,
+}
+
+/// Conditional exports and fallback lists can nest. A null target blocks an export.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum PackageEntry {
+    Path(String),
+    Conditions(BTreeMap<String, PackageEntry>),
+    Fallbacks(Vec<PackageEntry>),
+    Blocked(()),
+    Unsupported(serde::de::IgnoredAny),
+}
+
 fn discover_packages(source: &SourceText<'_>) -> BTreeMap<String, Package> {
     let mut result = BTreeMap::new();
     for (&path, &text) in source {
         let directory = parent(path);
         if path.ends_with("Cargo.toml") {
-            let Ok(manifest) = toml::from_str::<toml::Value>(text) else {
+            let Ok(manifest) = toml::from_str::<CargoManifest>(text) else {
                 continue;
             };
-            let Some(package) = manifest.get("package") else {
-                continue;
-            };
-            let name = package
-                .get("name")
-                .and_then(toml::Value::as_str)
-                .unwrap_or(&directory)
-                .to_owned();
+            let package = manifest.package;
+            let name = package.name.unwrap_or_else(|| directory.clone());
             let mut root = Vec::new();
-            if let Some(library) = manifest.get("lib") {
-                let path = library
-                    .get("path")
-                    .and_then(toml::Value::as_str)
-                    .unwrap_or("src/lib.rs");
-                add_root(&mut root, &directory, path, 3, source);
-            } else {
-                add_root(&mut root, &directory, "src/lib.rs", 3, source);
-            }
-            for (key, priority, fallback) in [
-                ("bin", 2, "src/main.rs"),
-                ("example", 1, "examples"),
-                ("test", 4, "tests"),
-                ("bench", 5, "benches"),
+            let library = manifest.lib.and_then(|library| library.path);
+            add_root(
+                &mut root,
+                &directory,
+                library.as_deref().unwrap_or("src/lib.rs"),
+                3,
+                source,
+            );
+            for (targets, automatic, priority, root_directory) in [
+                (manifest.bin, package.autobins, 2, "src/bin"),
+                (manifest.example, package.autoexamples, 1, "examples"),
+                (manifest.test, package.autotests, 4, "tests"),
+                (manifest.bench, package.autobenches, 5, "benches"),
             ] {
-                if let Some(targets) = manifest.get(key).and_then(toml::Value::as_array) {
-                    for target in targets {
-                        if let Some(path) = target.get("path").and_then(toml::Value::as_str) {
-                            add_root(&mut root, &directory, path, priority, source);
-                        } else if let Some(name) = target.get("name").and_then(toml::Value::as_str)
-                        {
-                            let root_directory = if key == "bin" { "src/bin" } else { fallback };
-                            for path in [
-                                format!("{root_directory}/{name}.rs"),
-                                format!("{root_directory}/{name}/main.rs"),
-                            ] {
-                                add_root(&mut root, &directory, &path, priority, source);
-                            }
+                for target in targets {
+                    if let Some(path) = target.path {
+                        add_root(&mut root, &directory, &path, priority, source);
+                    } else if let Some(name) = target.name {
+                        for path in [
+                            format!("{root_directory}/{name}.rs"),
+                            format!("{root_directory}/{name}/main.rs"),
+                        ] {
+                            add_root(&mut root, &directory, &path, priority, source);
                         }
                     }
                 }
-                let auto = format!("auto{key}s");
-                if manifest
-                    .get("package")
-                    .and_then(|package| package.get(&auto))
-                    .and_then(toml::Value::as_bool)
-                    != Some(false)
-                {
-                    if key == "bin" {
-                        add_root(&mut root, &directory, fallback, priority, source);
-                    }
+                if automatic == Some(false) {
+                    continue;
+                }
+                if root_directory == "src/bin" {
+                    add_root(&mut root, &directory, "src/main.rs", priority, source);
+                }
+                let prefix = join(&directory, root_directory);
+                for candidate in source.keys().filter(|candidate| {
+                    candidate.starts_with(&format!("{prefix}/")) && candidate.ends_with(".rs")
+                }) {
+                    if candidate.matches('/').count() <= prefix.matches('/').count() + 1
+                        || candidate.ends_with("/main.rs")
                     {
-                        let prefix =
-                            join(&directory, if key == "bin" { "src/bin" } else { fallback });
-                        for candidate in source.keys().filter(|candidate| {
-                            candidate.starts_with(&format!("{prefix}/"))
-                                && candidate.ends_with(".rs")
-                        }) {
-                            if candidate.matches('/').count() <= prefix.matches('/').count() + 1
-                                || candidate.ends_with("/main.rs")
-                            {
-                                root.push(((*candidate).to_owned(), priority));
-                            }
-                        }
+                        root.push(((*candidate).to_owned(), priority));
                     }
                 }
             }
-            if let Some(build) = package.get("build").and_then(toml::Value::as_str) {
-                add_root(&mut root, &directory, build, 0, source);
-            } else if package.get("build").and_then(toml::Value::as_bool) != Some(false) {
-                add_root(&mut root, &directory, "build.rs", 0, source);
+            match package.build {
+                Some(BuildScript::Path(path)) => add_root(&mut root, &directory, &path, 0, source),
+                Some(BuildScript::Enabled(false)) => {}
+                _ => add_root(&mut root, &directory, "build.rs", 0, source),
             }
             result.insert(
                 path.to_owned(),
@@ -311,27 +351,26 @@ fn discover_packages(source: &SourceText<'_>) -> BTreeMap<String, Package> {
                 },
             );
         } else if path.ends_with("package.json") {
-            let Ok(manifest) = serde_json::from_str::<serde_json::Value>(text) else {
+            let Ok(manifest) = serde_json::from_str::<NodePackage>(text) else {
                 continue;
             };
-            let name = manifest
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&directory)
-                .to_owned();
+            let name = manifest.name.unwrap_or_else(|| directory.clone());
             let mut root = Vec::new();
-            for key in [
-                "exports", "source", "module", "main", "types", "typings", "bin",
-            ] {
-                if let Some(value) = manifest.get(key) {
-                    collect_json_roots(
-                        value,
-                        &directory,
-                        source,
-                        &mut root,
-                        if key == "bin" { 0 } else { 1 },
-                    );
-                }
+            for entry in [
+                manifest.exports,
+                manifest.source,
+                manifest.module,
+                manifest.main,
+                manifest.types,
+                manifest.typings,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                collect_package_roots(&entry, &directory, source, &mut root, 1);
+            }
+            if let Some(bin) = manifest.bin {
+                collect_package_roots(&bin, &directory, source, &mut root, 0);
             }
             result.insert(
                 path.to_owned(),
@@ -348,52 +387,50 @@ fn discover_packages(source: &SourceText<'_>) -> BTreeMap<String, Package> {
     result
 }
 
+#[derive(serde::Deserialize)]
+struct CargoWorkspaceManifest {
+    workspace: CargoWorkspace,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoWorkspace {
+    #[serde(default)]
+    members: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct NodeWorkspaceManifest {
+    workspaces: NodeWorkspaces,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum NodeWorkspaces {
+    Members(Vec<String>),
+    Packages { packages: Vec<String> },
+}
+
 fn discover_workspaces(source: &SourceText<'_>) -> BTreeMap<String, Workspace> {
     let mut result = BTreeMap::new();
     for (&path, &text) in source {
         let directory = parent(path);
         let (language, patterns, excludes) = if path.ends_with("Cargo.toml") {
-            let Some(manifest) = toml::from_str::<toml::Value>(text).ok() else {
+            let Ok(manifest) = toml::from_str::<CargoWorkspaceManifest>(text) else {
                 continue;
             };
-            let Some(workspace) = manifest.get("workspace") else {
-                continue;
-            };
-            let patterns = workspace
-                .get("members")
-                .and_then(toml::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(toml::Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            let excludes = workspace
-                .get("exclude")
-                .and_then(toml::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(toml::Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            (Language::Rust, patterns, excludes)
+            (
+                Language::Rust,
+                manifest.workspace.members,
+                manifest.workspace.exclude,
+            )
         } else if path.ends_with("package.json") {
-            let Some(manifest) = serde_json::from_str::<serde_json::Value>(text).ok() else {
+            let Ok(manifest) = serde_json::from_str::<NodeWorkspaceManifest>(text) else {
                 continue;
             };
-            let Some(workspace) = manifest.get("workspaces") else {
-                continue;
-            };
-            let members = workspace.as_array().or_else(|| {
-                workspace
-                    .get("packages")
-                    .and_then(serde_json::Value::as_array)
-            });
-            let patterns = members
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
+            let (NodeWorkspaces::Members(patterns)
+            | NodeWorkspaces::Packages { packages: patterns }) = manifest.workspaces;
             (Language::Typescript, patterns, Vec::new())
         } else if path.ends_with("pnpm-workspace.yaml") {
             let mut patterns = Vec::new();
@@ -537,25 +574,25 @@ fn add_root(
     }
 }
 
-fn collect_json_roots(
-    value: &serde_json::Value,
+fn collect_package_roots(
+    value: &PackageEntry,
     directory: &str,
     source: &SourceText<'_>,
     root: &mut Vec<(String, u8)>,
     priority: u8,
 ) {
     match value {
-        serde_json::Value::String(path) if !path.contains('*') => {
+        PackageEntry::Path(path) if !path.contains('*') => {
             add_root(root, directory, path, priority, source)
         }
-        serde_json::Value::Object(entry) => {
+        PackageEntry::Conditions(entry) => {
             for value in entry.values() {
-                collect_json_roots(value, directory, source, root, priority);
+                collect_package_roots(value, directory, source, root, priority);
             }
         }
-        serde_json::Value::Array(entry) => {
+        PackageEntry::Fallbacks(entry) => {
             for value in entry {
-                collect_json_roots(value, directory, source, root, priority);
+                collect_package_roots(value, directory, source, root, priority);
             }
         }
         _ => {}
@@ -831,34 +868,42 @@ fn resolve_package_import(
     None
 }
 
+#[derive(serde::Deserialize)]
+struct TypescriptConfig {
+    #[serde(rename = "compilerOptions")]
+    options: CompilerOptions,
+}
+
+#[derive(serde::Deserialize)]
+struct CompilerOptions {
+    #[serde(rename = "baseUrl")]
+    base: Option<String>,
+    paths: BTreeMap<String, Vec<String>>,
+}
+
 fn resolve_typescript_alias(origin: &str, path: &str, source: &SourceText<'_>) -> Option<String> {
     let mut config = parent(path);
     loop {
         let config_path = join(&config, "tsconfig.json");
         if let Some(text) = source.get(config_path.as_str())
-            && let Ok(config_value) = ConfigurationFormat::json_value(text)
+            && let Ok(manifest) = ConfigurationFormat::decode_json::<TypescriptConfig>(text)
         {
-            let options = &config_value["compilerOptions"];
-            let base = options["baseUrl"].as_str().unwrap_or(".");
-            if let Some(aliases) = options["paths"].as_object() {
-                for (pattern, targets) in aliases {
-                    let capture = if let Some((prefix, suffix)) = pattern.split_once('*') {
-                        origin
-                            .strip_prefix(prefix)
-                            .and_then(|tail| tail.strip_suffix(suffix))
-                    } else {
-                        (pattern == origin).then_some("")
-                    };
-                    if let Some(capture) = capture
-                        && let Some(targets) = targets.as_array()
-                    {
-                        for target in targets.iter().filter_map(serde_json::Value::as_str) {
-                            let target = target.replace('*', capture);
-                            if let Some(destination) =
-                                resolve_typescript(&join(&join(&config, base), &target), source)
-                            {
-                                return Some(destination);
-                            }
+            let base = manifest.options.base.as_deref().unwrap_or(".");
+            for (pattern, targets) in manifest.options.paths {
+                let capture = if let Some((prefix, suffix)) = pattern.split_once('*') {
+                    origin
+                        .strip_prefix(prefix)
+                        .and_then(|tail| tail.strip_suffix(suffix))
+                } else {
+                    (pattern == origin).then_some("")
+                };
+                if let Some(capture) = capture {
+                    for target in targets {
+                        let target = target.replace('*', capture);
+                        if let Some(destination) =
+                            resolve_typescript(&join(&join(&config, base), &target), source)
+                        {
+                            return Some(destination);
                         }
                     }
                 }
@@ -933,6 +978,29 @@ fn is_configuration(path: &str) -> bool {
     ) || name.starts_with("tsconfig.") && name.ends_with(".json")
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct CargoDependencies {
+    dependencies: BTreeMap<String, CargoDependency>,
+    dev_dependencies: BTreeMap<String, CargoDependency>,
+    build_dependencies: BTreeMap<String, CargoDependency>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CargoDependency {
+    Local { path: String },
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct NodeDependencies {
+    dependencies: BTreeMap<String, serde::de::IgnoredAny>,
+    dev_dependencies: BTreeMap<String, serde::de::IgnoredAny>,
+    peer_dependencies: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
 fn package_edges(
     packages: &BTreeMap<String, Package>,
     owner: &HashMap<String, String>,
@@ -959,56 +1027,48 @@ fn package_edges(
         let Some(text) = source.get(identity.as_str()) else {
             continue;
         };
+        let mut link = |name: &str, local: Option<String>| {
+            let target = local
+                .filter(|target| packages.contains_key(target) && target != identity)
+                .or_else(|| {
+                    packages
+                        .iter()
+                        .find(|(_, package)| package.name == name)
+                        .map(|(identity, _)| identity.clone())
+                });
+            if let Some(target) = target
+                && target != *identity
+            {
+                result.entry(identity.clone()).or_default().push(target);
+            }
+        };
         match package.language {
             Language::Rust => {
-                if let Ok(manifest) = toml::from_str::<toml::Value>(text) {
-                    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                        if let Some(dependencies) =
-                            manifest.get(section).and_then(toml::Value::as_table)
-                        {
-                            for (name, value) in dependencies {
-                                let Some(path) = value.get("path").and_then(toml::Value::as_str)
-                                else {
-                                    continue;
-                                };
-                                let target = normalized(&join(
-                                    &package.directory,
-                                    &format!("{path}/Cargo.toml"),
-                                ));
-                                if let Some(target) = target
-                                    && packages.contains_key(&target)
-                                    && target != *identity
-                                {
-                                    result.entry(identity.clone()).or_default().push(target);
-                                } else if let Some(target) = packages
-                                    .iter()
-                                    .find(|(_, package)| package.name == *name)
-                                    .map(|(identity, _)| identity.clone())
-                                {
-                                    result.entry(identity.clone()).or_default().push(target);
-                                }
-                            }
-                        }
+                if let Ok(manifest) = toml::from_str::<CargoDependencies>(text) {
+                    for (name, dependency) in manifest
+                        .dependencies
+                        .into_iter()
+                        .chain(manifest.dev_dependencies)
+                        .chain(manifest.build_dependencies)
+                    {
+                        let CargoDependency::Local { path } = dependency else {
+                            continue;
+                        };
+                        let target =
+                            normalized(&join(&package.directory, &format!("{path}/Cargo.toml")));
+                        link(&name, target);
                     }
                 }
             }
             Language::Typescript => {
-                if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(text) {
-                    for section in ["dependencies", "devDependencies", "peerDependencies"] {
-                        if let Some(dependencies) =
-                            manifest.get(section).and_then(serde_json::Value::as_object)
-                        {
-                            for (name, _) in dependencies {
-                                if let Some(target) = packages
-                                    .iter()
-                                    .find(|(_, package)| package.name == *name)
-                                    .map(|(identity, _)| identity.clone())
-                                    && target != *identity
-                                {
-                                    result.entry(identity.clone()).or_default().push(target);
-                                }
-                            }
-                        }
+                if let Ok(manifest) = serde_json::from_str::<NodeDependencies>(text) {
+                    for name in manifest
+                        .dependencies
+                        .keys()
+                        .chain(manifest.dev_dependencies.keys())
+                        .chain(manifest.peer_dependencies.keys())
+                    {
+                        link(name, None);
                     }
                 }
             }

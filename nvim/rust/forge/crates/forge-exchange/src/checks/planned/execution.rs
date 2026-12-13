@@ -570,13 +570,21 @@ impl PlannedTestExecution {
 mod tests {
     use super::*;
     use forge_checks::discovery::{Discovery, TestItem};
-    use serde_json::json;
 
     /// Bind fixture execution to a complete configuration and an empty, owned verification ledger.
     pub(super) fn execution(
         requested: Vec<PlanTestFile>,
         scopes: BTreeMap<String, forge_plan::PlanTestScope>,
     ) -> Result<PlannedTestExecution> {
+        let (execution, _) = prepared_run(requested, scopes)?;
+        Ok(execution)
+    }
+
+    /// Capture the same task and discovery settings for both the run and its planned tests.
+    fn prepared_run(
+        requested: Vec<PlanTestFile>,
+        scopes: BTreeMap<String, forge_plan::PlanTestScope>,
+    ) -> Result<(PlannedTestExecution, crate::checks::PreparedCheckRun)> {
         use forge_checks::*;
         let config = CheckConfig {
             version: 2,
@@ -615,23 +623,64 @@ mod tests {
             changed_files: Vec::new(),
         };
         let mut execution = PlannedTestExecution::new(requested, scopes.clone())?;
-        execution.bind_inputs(serde_json::from_value(json!({
-            "source_snapshot":"snapshot", "context":context, "test_scopes":scopes,
-            "discovery":{"snapshot":context.snapshot,"task_id":context.task_id,"overrides":context.task_overrides},
-            "verification":{"source_identity":"source", "record":{"version":crate::state::VERSION,"session_id":"session","workspace":std::env::temp_dir().join("forge-planned-tests"),"generation":0,"requirements":{}}}
-        }))?)?;
-        Ok(execution)
+        let discovery = DiscoveryInputs {
+            snapshot: context.snapshot.clone(),
+            task_id: context.task_id.clone(),
+            overrides: context.task_overrides.clone(),
+        };
+        let workspace = std::env::temp_dir().canonicalize()?;
+        let run = crate::checks::PreparedCheckRun {
+            id: "snapshot".into(),
+            owner: Box::new(crate::timeline::TimelineOwner::session("session")),
+            revision: 0,
+            context,
+            lifecycle: Vec::new(),
+            shell: Default::default(),
+            executable: None,
+            workspace: workspace.to_string_lossy().into_owned(),
+            environment_digest: String::new(),
+            started_at_ms: 1,
+            completed_at_ms: None,
+            cancelled_inputs: None,
+            cancelled_run_id: None,
+            state: CheckState::Running,
+            progress: Default::default(),
+            planned_tests: None,
+            workspace_identity: Some("snapshot".into()),
+            workspace_digest: Default::default(),
+            commands: Vec::new(),
+        };
+        execution.bind_inputs(super::super::inputs::ResolutionInputs::capture(
+            "session", &workspace, &run, discovery, scopes,
+        )?)?;
+        Ok((execution, run))
     }
 
     /// Build a validated authored inventory containing each coverage obligation.
     pub(super) fn requested() -> Vec<PlanTestFile> {
-        serde_json::from_value(json!([{"file":"tests.rs","cases":[
-            {"name":"new_case","change":"new","description":"new coverage"},
-            {"name":"modified_case","change":"modified","description":"changed coverage"},
-            {"name":"reused_case","change":"reused","description":"regression coverage"},
-            {"name":"removed_case","change":"removed","description":"obsolete coverage"}
-        ]}]))
-        .unwrap()
+        vec![PlanTestFile {
+            file: "tests.rs".into(),
+            cases: [
+                ("new_case", PlanTestChange::New, "new coverage"),
+                (
+                    "modified_case",
+                    PlanTestChange::Modified,
+                    "changed coverage",
+                ),
+                ("reused_case", PlanTestChange::Reused, "regression coverage"),
+                ("removed_case", PlanTestChange::Removed, "obsolete coverage"),
+            ]
+            .into_iter()
+            .map(
+                |(name, change, description)| forge_plan::design::test_selection::PlanTestCase {
+                    name: name.into(),
+                    change,
+                    description: description.into(),
+                    target: None,
+                },
+            )
+            .collect(),
+        }]
     }
 
     /// Supply exact discovered cases with opaque identity and known source ownership.
@@ -670,87 +719,73 @@ mod tests {
     fn command(
         status: Option<CaseStatus>,
     ) -> crate::checks::CommandCheck<crate::checks::model::CheckCommand> {
-        let cases = ["new_case", "modified_case", "reused_case"].into_iter().map(|id| json!({
-            "id":id,"status":status,"duration_ms":0,"failures":[],"item":null,"output":null,"output_truncated_bytes":0
-        })).collect::<Vec<_>>();
-        let command: crate::checks::CommandCheck = serde_json::from_value(json!({
-            "selected":true,"id":"run:0","command":"tests","state":"passed",
-            "started_at_ms":1,"completed_at_ms":2,"exit_code":0,"error":null,
-            "stdout":"stdout","stderr":"stderr","output":"output","output_bytes":0,"preview":"",
-            "context":{"purpose":"verify","definition_id":"tests","name":"tests","area":"tests",
-                "reason":"planned","matched_files":[],"category":"test","directory":".",
-                "selection":{"kind":"all"},"resolved":null,"depends_on":[]},
-            "result":{"category":"tests","selection":{"ids":[],"affected":[]},"items":[],"widened":null,
-                "cases":cases,
-                "not_found":[],"error":null,"protocol_error":null,"exit":0,"cancelled":false,"unsupported":false,"output_truncated_bytes":0}
-        })).unwrap();
-        crate::checks::CommandCheck {
-            selected: command.selected,
-            evidence: command.evidence,
-            reused_from: command.reused_from,
-            id: command.id,
-            command: command.command,
-            context: command.context.unwrap(),
-            state: command.state,
-            started_at_ms: command.started_at_ms,
-            completed_at_ms: command.completed_at_ms,
-            exit_code: command.exit_code,
-            error: command.error,
-            output_bytes: command.output_bytes,
-            live_output: command.live_output,
-
-            preview: command.preview,
-            result: command.result,
-            adapter_progress: command.adapter_progress,
-        }
-    }
-
-    /// Restore a complete run so cross-field validation uses the production history boundary.
-    #[cfg(test)]
-    fn run_record(
-        execution: PlannedTestExecution,
-        commands: Vec<crate::checks::CommandCheck<crate::checks::model::CheckCommand>>,
-    ) -> serde_json::Value {
-        let context = serde_json::from_value(
-            serde_json::to_value(&execution).unwrap()["inputs"]["context"].clone(),
-        )
-        .unwrap();
-        let run: crate::checks::CheckRun = crate::checks::CheckRun {
-            id: "run".into(),
-            owner: Box::new(crate::timeline::TimelineOwner::session("session")),
-            revision: 0,
-            context: Some(context),
-            lifecycle: Vec::new(),
-            shell: Default::default(),
-            executable: None,
-            workspace: std::env::temp_dir()
-                .join("forge-planned-tests")
-                .to_string_lossy()
-                .into_owned(),
-            environment_digest: String::new(),
-            started_at_ms: 1,
-            completed_at_ms: Some(2),
-            cancelled_inputs: None,
-            cancelled_run_id: None,
-            state: crate::checks::CheckState::Passed,
-            progress: Default::default(),
-            planned_tests: Some(execution),
-            workspace_identity: Some("snapshot".into()),
-            workspace_digest: Default::default(),
-            commands: commands
-                .into_iter()
-                .map(crate::checks::CommandCheck::into_record)
-                .collect(),
+        use forge_checks::{
+            adapter_result::AdapterResult,
+            results::{TestRunResult, pending_case},
         };
-        serde_json::to_value(run).unwrap()
+        let cases = ["new_case", "modified_case", "reused_case"]
+            .into_iter()
+            .map(|id| {
+                let mut case = pending_case(id.to_owned().try_into().unwrap(), None).unwrap();
+                case.status = status;
+                case.duration_ms = Some(0);
+                case
+            })
+            .collect();
+        crate::checks::CommandCheck {
+            selected: true,
+            evidence: None,
+            reused_from: None,
+            id: "run:0".into(),
+            command: "tests".into(),
+            context: crate::checks::model::CheckCommand {
+                outcome: None,
+                purpose: forge_checks::CheckPurpose::Verify,
+                preparation: None,
+                operation: None,
+                invocation: None,
+                definition_id: "tests".into(),
+                name: "tests".into(),
+                area: "tests".into(),
+                reason: "planned".into(),
+                matched_files: Vec::new(),
+                category: forge_checks::CheckCategory::Test,
+                directory: ".".into(),
+                selection: forge_checks::CheckSelection::All,
+                resolved: None,
+                depends_on: Vec::new(),
+            },
+            state: forge_checks::CheckState::Passed,
+            started_at_ms: Some(1),
+            completed_at_ms: Some(2),
+            exit_code: Some(0),
+            error: None,
+            output_bytes: 0,
+            live_output: Default::default(),
+            preview: String::new(),
+            result: Some(AdapterResult::Tests(TestRunResult {
+                selection: Default::default(),
+                items: Vec::new(),
+                widened: None,
+                cases,
+                not_found: Vec::new(),
+                error: None,
+                protocol_error: None,
+                exit: Some(0),
+                cancelled: false,
+                unsupported: false,
+                output_truncated_bytes: 0,
+            })),
+            adapter_progress: None,
+        }
     }
 
     /// Saved passes must reference this attempt's selected verification result for the same case.
     #[cfg(test)]
     fn saved_run(
         commands: Vec<crate::checks::CommandCheck<crate::checks::model::CheckCommand>>,
-    ) -> serde_json::Value {
-        let mut execution = execution(requested(), Default::default()).unwrap();
+    ) -> crate::checks::CheckRun {
+        let (mut execution, mut run) = prepared_run(requested(), Default::default()).unwrap();
         execution.resolve(
             "snapshot".into(),
             &[inventory()],
@@ -760,157 +795,172 @@ mod tests {
             },
         );
         execution.record_results(&commands);
-        run_record(execution, commands)
+        run.id = "run".into();
+        run.completed_at_ms = Some(2);
+        run.state = crate::checks::CheckState::Passed;
+        run.planned_tests = Some(execution);
+        run.commands = commands;
+        run.into_record()
     }
 
     #[cfg(test)]
-    fn retried_run() -> serde_json::Value {
+    fn retried_run() -> crate::checks::CheckRun {
         let first = command(Some(CaseStatus::Failed));
         let mut last = command(Some(CaseStatus::Passed));
         last.id = "run:1".into();
         saved_run(vec![first, last])
     }
 
+    /// Reopen through the history decoder so both command and context checks run.
     #[cfg(test)]
-    fn reject_mutations(source: &serde_json::Value, mutations: &[(&str, serde_json::Value)]) {
-        for (path, value) in mutations {
-            let mut invalid = source.clone();
-            *invalid.pointer_mut(path).unwrap() = value.clone();
-            assert!(
-                serde_json::from_value::<crate::checks::CheckRun>(invalid).is_err(),
-                "accepted changed {path}"
-            );
-        }
+    fn restore(run: &crate::checks::CheckRun) -> serde_json::Result<crate::checks::CheckRun> {
+        serde_json::from_slice(&serde_json::to_vec(run)?)
     }
 
+    /// Access the saved evidence to model corruption that the live reducer prevents.
+    #[cfg(test)]
+    fn resolved(
+        execution: &mut PlannedTestExecution,
+    ) -> (&mut Vec<ResolvedTest>, &mut Vec<PlannedInventory>) {
+        let ResolutionState::Resolved {
+            entries,
+            inventories,
+            ..
+        } = &mut execution.state
+        else {
+            panic!("fixture has no resolved evidence")
+        };
+        (entries, inventories)
+    }
+
+    /// Require the final verification attempt to own every accepted pass.
     #[test]
     fn restored_run_rejects_detached_planned_results() {
         let source = retried_run();
-        let restored: crate::checks::CheckRun = serde_json::from_value(source.clone()).unwrap();
+        let restored = restore(&source).unwrap();
         assert_eq!(
             restored.status(),
             forge_plan::verification::VerificationStatus::Passed
         );
-        assert_eq!(
-            source["planned_tests"]["state"]["entries"][0]["result"]["command_id"],
-            "run:1"
-        );
+        let result = restored.planned_tests.as_ref().unwrap().entries()[0]
+            .result
+            .as_ref()
+            .unwrap();
+        assert_eq!(result.command_id, "run:1");
+        for command_id in ["run:0", ""] {
+            let mut invalid = source.clone();
+            let (entries, _) = resolved(invalid.planned_tests.as_mut().unwrap());
+            entries[0].result.as_mut().unwrap().command_id = command_id.into();
+            assert!(restore(&invalid).is_err());
+        }
+        let mut changed = source.clone();
+        let (entries, _) = resolved(changed.planned_tests.as_mut().unwrap());
+        entries[0].result.as_mut().unwrap().status = CaseStatus::Failed;
+        assert!(restore(&changed).is_err());
+        let mut missing = source;
+        missing.commands.pop();
+        assert!(restore(&missing).is_err());
+    }
 
-        let mutations = [
-            (
-                "/planned_tests/state/entries/0/result/status",
-                json!("failed"),
-            ),
-            (
-                "/planned_tests/state/entries/0/result/command_id",
-                json!("run:0"),
-            ),
-            (
-                "/planned_tests/state/entries/0/result/command_id",
-                json!(""),
-            ),
-            ("/planned_tests/state/entries/0/result", json!("passed")),
-            ("/commands/1/id", json!("different-command")),
-            ("/commands/1/id", json!("run:0")),
-            ("/commands/1/selected", json!(false)),
-            ("/commands/1/state", json!("skipped")),
-            ("/commands/1/state", json!("pending")),
-            ("/commands/1/started_at_ms", json!(null)),
-            ("/commands/1/context", json!(null)),
-            ("/commands/1/context/purpose", json!("prepare")),
-            ("/commands/1/context/category", json!("custom")),
-            ("/commands/1/context/definition_id", json!("other")),
-            (
-                "/commands/1/reused_from",
-                json!(["older-run", "older-command"]),
-            ),
-            ("/commands/1/result", json!(null)),
-            ("/commands/1/result/cases/0/status", json!("skipped")),
-            ("/commands/1/result/cases/0/id", json!("other-case")),
-        ];
-        reject_mutations(&source, &mutations);
-        let mut missing = source.clone();
-        missing["commands"].as_array_mut().unwrap().pop();
-        assert!(serde_json::from_value::<crate::checks::CheckRun>(missing).is_err());
-        let mut duplicate = source.clone();
-        let case = duplicate["commands"][1]["result"]["cases"][0].clone();
-        duplicate["commands"][1]["result"]["cases"]
-            .as_array_mut()
-            .unwrap()
-            .push(case);
-        assert!(serde_json::from_value::<crate::checks::CheckRun>(duplicate).is_err());
+    /// Reject stale, unselected, or unrelated attempts even if they report passing cases.
+    #[test]
+    fn restored_pass_requires_a_started_verification_command() {
+        use forge_checks::{CheckCategory, CheckPurpose, CheckState};
+        let source = retried_run();
+        let reject = |edit: fn(&mut crate::checks::CommandCheck)| {
+            let mut invalid = source.clone();
+            edit(&mut invalid.commands[1]);
+            assert!(restore(&invalid).is_err());
+        };
+        reject(|command| command.id = "different-command".into());
+        reject(|command| command.id = "run:0".into());
+        reject(|command| command.selected = false);
+        reject(|command| command.state = CheckState::Skipped);
+        reject(|command| command.state = CheckState::Pending);
+        reject(|command| command.started_at_ms = None);
+        reject(|command| command.context = None);
+        reject(|command| command.context.as_mut().unwrap().purpose = CheckPurpose::Prepare);
+        reject(|command| command.context.as_mut().unwrap().category = CheckCategory::Custom);
+        reject(|command| command.context.as_mut().unwrap().definition_id = "other".into());
+        reject(|command| command.reused_from = Some(("older-run".into(), "older-command".into())));
+        reject(|command| command.result = None);
+    }
+
+    /// Prevent duplicated or substituted case results from satisfying the planned gate.
+    #[test]
+    fn restored_pass_requires_the_reported_case() {
+        let source = retried_run();
+        let reject = |edit: fn(&mut Vec<forge_checks::results::CaseResult>)| {
+            let mut invalid = source.clone();
+            let Some(forge_checks::adapter_result::AdapterResult::Tests(result)) =
+                &mut invalid.commands[1].result
+            else {
+                panic!("fixture has no test result")
+            };
+            edit(&mut result.cases);
+            assert!(restore(&invalid).is_err());
+        };
+        reject(|cases| cases[0].status = Some(CaseStatus::Skipped));
+        reject(|cases| cases[0].id = "other-case".to_owned().try_into().unwrap());
+        reject(|cases| cases.push(cases[0].clone()));
     }
 
     #[test]
     fn invalidated_and_unfinished_results_never_restore_a_passing_gate() {
-        let source = retried_run();
-        let mut invalidated = source.clone();
-        invalidated["planned_tests"]["state"]["state"] = json!("invalidated");
-        invalidated["planned_tests"]["state"]["reason"] = json!("source changed");
-        let restored: crate::checks::CheckRun =
-            serde_json::from_value(invalidated.clone()).unwrap();
+        let mut invalidated = retried_run();
+        invalidated
+            .planned_tests
+            .as_mut()
+            .unwrap()
+            .invalidate("source changed".into());
         assert_eq!(
-            restored.status(),
+            restore(&invalidated).unwrap().status(),
             forge_plan::verification::VerificationStatus::Failed
         );
-        invalidated["commands"][1]["result"] = json!(null);
-        assert!(serde_json::from_value::<crate::checks::CheckRun>(invalidated).is_err());
+        invalidated.commands[1].result = None;
+        assert!(restore(&invalidated).is_err());
 
-        let mut unfinished = source;
-        unfinished["planned_tests"]["state"]["entries"][0]["result"] = json!(null);
-        let restored: crate::checks::CheckRun = serde_json::from_value(unfinished).unwrap();
+        let mut unfinished = retried_run();
+        let (entries, _) = resolved(unfinished.planned_tests.as_mut().unwrap());
+        entries[0].result = None;
         assert_eq!(
-            restored.status(),
+            restore(&unfinished).unwrap().status(),
             forge_plan::verification::VerificationStatus::Failed
         );
     }
 
-    /// Reject partial inventories and inputs attributed to another task, revision, or configuration.
+    /// Reject evidence attributed to another task, owner or reviewer choice.
     #[test]
     fn restored_run_requires_complete_consistent_resolution_inputs() {
         let source = saved_run(vec![command(Some(CaseStatus::Passed))]);
-        let mutations = [
-            ("/planned_tests/inputs", json!(null)),
-            (
-                "/planned_tests/inputs/source_snapshot",
-                json!("other-source"),
-            ),
-            ("/planned_tests/inputs/context/task_id", json!("other-task")),
-            (
-                "/planned_tests/inputs/context/overrides",
-                json!({"tests":false}),
-            ),
-            (
-                "/planned_tests/inputs/discovery/task_id",
-                json!("other-task"),
-            ),
-            (
-                "/planned_tests/inputs/discovery/snapshot/digest",
-                json!("wrong"),
-            ),
-            (
-                "/planned_tests/inputs/test_scopes",
-                json!({"tests":"whole_suite"}),
-            ),
-            (
-                "/planned_tests/inputs/verification/record/session_id",
-                json!("other-session"),
-            ),
-            (
-                "/planned_tests/inputs/verification/record/version",
-                json!(0),
-            ),
-            ("/planned_tests/state/inventories", json!([])),
-            ("/context/task_id", json!("other-task")),
-            ("/context/task_overrides/enabled", json!({"tests":false})),
-        ];
-        reject_mutations(&source, &mutations);
-        let mut missing = source;
-        missing["planned_tests"]["inputs"]
-            .as_object_mut()
-            .unwrap()
-            .remove("verification");
-        assert!(serde_json::from_value::<crate::checks::CheckRun>(missing).is_err());
+        let reject = |edit: fn(&mut crate::checks::CheckRun)| {
+            let mut invalid = source.clone();
+            edit(&mut invalid);
+            assert!(restore(&invalid).is_err());
+        };
+        reject(|run| run.planned_tests.as_mut().unwrap().inputs = None);
+        reject(|run| run.context.as_mut().unwrap().task_id = Some("other-task".into()));
+        reject(|run| {
+            run.context.as_mut().unwrap().overrides = BTreeMap::from([("tests".into(), false)])
+        });
+        reject(|run| {
+            run.context.as_mut().unwrap().task_overrides.enabled =
+                BTreeMap::from([("tests".into(), false)])
+        });
+        reject(|run| {
+            run.planned_tests.as_mut().unwrap().test_scopes =
+                BTreeMap::from([("tests".into(), forge_plan::PlanTestScope::WholeSuite)])
+        });
+        reject(|run| *run.owner = crate::timeline::TimelineOwner::session("other-session"));
+        reject(|run| run.workspace = "other-workspace".into());
+        reject(|run| {
+            let ResolutionState::Resolved { snapshot, .. } =
+                &mut run.planned_tests.as_mut().unwrap().state
+            else {
+                panic!("expected resolved evidence")
+            };
+            *snapshot = "other-source".into();
+        });
     }
 
     /// A passing enclosing check never substitutes for each planned case's passing result.
@@ -943,9 +993,6 @@ mod tests {
         execution.record_results(&[command(Some(CaseStatus::Passed))]);
         assert!(execution.satisfied());
         assert!(execution.findings().is_empty());
-        let restored: PlannedTestExecution =
-            serde_json::from_value(serde_json::to_value(&execution).unwrap()).unwrap();
-        assert!(restored.satisfied());
 
         execution.invalidate("source changed".into());
         assert!(!execution.satisfied());
@@ -1034,13 +1081,17 @@ mod tests {
             },
         );
         execution.record_results(&[command(Some(CaseStatus::Passed))]);
-        let restored: PlannedTestExecution =
-            serde_json::from_slice(&serde_json::to_vec(&execution).unwrap()).unwrap();
+        let restored = validate_execution(execution.clone()).unwrap();
         assert!(restored.satisfied());
-        let mut invalid = serde_json::to_value(&execution).unwrap();
-        invalid["state"]["inventories"][0]["supplementary"]["Available"]["items"][0]["line"] =
-            json!(8);
-        assert!(serde_json::from_value::<PlannedTestExecution>(invalid).is_err());
+        let (entries, _) = resolved(&mut execution);
+        let Outcome::Resolved(candidate) = &mut entries[0].resolution.outcome else {
+            panic!("expected a resolved case")
+        };
+        candidate.source = super::super::inventory::SourceLocation::Static {
+            path: "tests.rs".into(),
+            line: Some(8),
+        };
+        assert!(validate_execution(execution).is_err());
     }
 
     /// Empty inventories need no tests, while removal requires a participating exact inventory.
@@ -1083,67 +1134,82 @@ mod tests {
         assert!(removed.selections().is_empty());
     }
 
-    /// Restore rejects changed identities, fabricated absence, missing entries, and duplicate coverage.
+    /// Run the saved evidence validator on a typed record with altered discovery facts.
+    #[cfg(test)]
+    fn validate_execution(execution: PlannedTestExecution) -> Result<PlannedTestExecution> {
+        let PlannedTestExecution {
+            requested,
+            test_scopes,
+            inputs,
+            state,
+        } = execution;
+        RawExecution {
+            requested,
+            test_scopes,
+            inputs,
+            state,
+        }
+        .try_into()
+    }
+
+    /// Reject changed identities, fabricated absence, missing entries and duplicate coverage.
     #[test]
     fn restored_resolution_validates_its_authored_inventory() {
         let mut pending = execution(requested(), Default::default()).unwrap();
         pending.invalidate("source changed before discovery".into());
-        let pending: PlannedTestExecution =
-            serde_json::from_value(serde_json::to_value(pending).unwrap()).unwrap();
-        assert!(!pending.satisfied());
-        let mut execution = execution(requested(), Default::default()).unwrap();
-        execution.resolve(
-            "snapshot".into(),
-            &[inventory()],
-            &crate::checks::CheckConfig {
-                version: 2,
-                definitions: Vec::new(),
-            },
-        );
-        let source = serde_json::to_value(execution).unwrap();
-        let mut missing_scopes = source.clone();
-        missing_scopes
-            .as_object_mut()
-            .unwrap()
-            .remove("test_scopes");
-        assert!(serde_json::from_value::<PlannedTestExecution>(missing_scopes).is_err());
-        let mut missing = source.clone();
-        missing["state"]["entries"].as_array_mut().unwrap().pop();
-        assert!(serde_json::from_value::<PlannedTestExecution>(missing).is_err());
-        let mut absent = source.clone();
-        absent["state"]["entries"][0]["resolution"]["outcome"] = json!("Absent");
-        assert!(serde_json::from_value::<PlannedTestExecution>(absent).is_err());
-        let mut duplicate = source.clone();
-        duplicate["state"]["entries"][1]["resolution"]["outcome"] =
-            source["state"]["entries"][0]["resolution"]["outcome"].clone();
-        assert!(serde_json::from_value::<PlannedTestExecution>(duplicate).is_err());
-        let mut missing_inventories = source.clone();
-        missing_inventories["state"]
-            .as_object_mut()
-            .unwrap()
-            .remove("inventories");
-        assert!(serde_json::from_value::<PlannedTestExecution>(missing_inventories).is_err());
-        let mut duplicate_inventory = source.clone();
-        let inventory = duplicate_inventory["state"]["inventories"][0].clone();
-        duplicate_inventory["state"]["inventories"]
-            .as_array_mut()
-            .unwrap()
-            .push(inventory);
-        assert!(serde_json::from_value::<PlannedTestExecution>(duplicate_inventory).is_err());
-        let mut changed_location = source.clone();
-        changed_location["state"]["entries"][0]["resolution"]["outcome"]["Resolved"]["source"]["Exact"]
-            ["path"] = json!("wrong.rs");
-        assert!(serde_json::from_value::<PlannedTestExecution>(changed_location).is_err());
-        let mut static_primary = source.clone();
-        static_primary["state"]["inventories"][0]["discovery"]["Available"]["mode"] =
-            json!("static");
-        assert!(serde_json::from_value::<PlannedTestExecution>(static_primary).is_err());
-        let mut removed_exists = source.clone();
-        removed_exists["state"]["inventories"][0]["discovery"]["Available"]["items"].as_array_mut().unwrap().push(json!({"id":"removed_case","name":"removed_case","label":"removed","case":true,"path":"tests.rs","line":1}));
-        assert!(serde_json::from_value::<PlannedTestExecution>(removed_exists).is_err());
-        let mut identity = source;
-        identity["state"]["entries"][0]["resolution"]["name"] = json!("other");
-        assert!(serde_json::from_value::<PlannedTestExecution>(identity).is_err());
+        assert!(!validate_execution(pending).unwrap().satisfied());
+        let source =
+            PlannedTestExecution::resolved_fixture(&["new_case", "modified_case", "reused_case"]);
+        let reject = |edit: fn(&mut Vec<ResolvedTest>)| {
+            let mut invalid = source.clone();
+            edit(resolved(&mut invalid).0);
+            assert!(validate_execution(invalid).is_err());
+        };
+        reject(|entries| {
+            entries.pop();
+        });
+        reject(|entries| entries[0].resolution.outcome = Outcome::Absent);
+        reject(|entries| entries[1].resolution.outcome = entries[0].resolution.outcome.clone());
+        reject(|entries| entries[0].resolution.name = "other".into());
+        reject(|entries| {
+            let Outcome::Resolved(candidate) = &mut entries[0].resolution.outcome else {
+                panic!("expected a resolved case")
+            };
+            candidate.source = super::super::inventory::SourceLocation::Exact {
+                path: "wrong.rs".into(),
+                line: Some(1),
+            };
+        });
+    }
+
+    /// Only a complete, exact discovery may certify that a removed case is absent.
+    #[test]
+    fn restored_absence_requires_the_original_exact_discovery() {
+        let source =
+            PlannedTestExecution::resolved_fixture(&["new_case", "modified_case", "reused_case"]);
+        let InventoryResult::Available(primary) = source.inventories()[0].discovery() else {
+            panic!("expected a successful discovery")
+        };
+        let approximate = PlannedInventory::new(
+            "tests".into(),
+            Ok(Discovery::new(primary.items().to_vec(), DiscoverMode::Static).unwrap()),
+        )
+        .unwrap();
+        for inventories in [
+            Vec::new(),
+            vec![inventory(), inventory()],
+            vec![approximate],
+            vec![inventory_of(&[
+                "new_case",
+                "modified_case",
+                "reused_case",
+                "removed_case",
+            ])],
+        ] {
+            let mut invalid = source.clone();
+            *resolved(&mut invalid).1 = inventories;
+            assert!(validate_execution(invalid).is_err());
+        }
     }
 
     /// Whole-suite choices survive restoration and cannot excuse a skipped planned case.
@@ -1168,8 +1234,7 @@ mod tests {
         assert!(!execution.satisfied());
         execution.record_results(&[command(Some(CaseStatus::Passed))]);
         assert!(execution.satisfied());
-        let restored: PlannedTestExecution =
-            serde_json::from_value(serde_json::to_value(execution).unwrap()).unwrap();
+        let restored: PlannedTestExecution = validate_execution(execution).unwrap();
         assert_eq!(restored.test_scopes(), &scopes);
         assert!(restored.satisfied());
     }

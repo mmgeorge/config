@@ -64,8 +64,15 @@ fn fenced_response() -> [TestPromptStep; 8] {
     ]
 }
 
-async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<Value> {
-    Box::pin(test.client.service.document(
+#[derive(serde::Deserialize)]
+struct TranscriptSync {
+    syntax_pending: bool,
+    snapshot: Option<BufferSnapshot>,
+    patch: Vec<forge_buffer::patch::BufferPatch>,
+}
+
+async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<TranscriptSync> {
+    let reply = Box::pin(test.client.service.document(
         Some(test.session.clone()),
         PresentationRequest::Sync {
             document: snapshot.document.clone(),
@@ -73,7 +80,8 @@ async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<Value
         },
         &test.client.sink,
     ))
-    .await
+    .await?;
+    Ok(serde_json::from_value(reply)?)
 }
 
 fn code_block(snapshot: &BufferSnapshot) -> Option<&forge_buffer::block::BufferBlock> {
@@ -98,7 +106,7 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
     test.client.wait(&test.session, "code").await?;
     let initial = matching(&test, &document, "More").await?;
     let sync = sync_transcript(&test, &initial).await?;
-    assert_eq!(sync["syntax_pending"], false);
+    assert!(!sync.syntax_pending);
     let before = loop {
         let snapshot = matching(&test, &document, "fn stable").await?;
         if code_block(&snapshot).is_some_and(|block| !block.metadata.visible_decoration.is_empty())
@@ -120,21 +128,37 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
     );
     assert_eq!(current.text, fence.text);
     let sync = sync_transcript(&test, &before).await?;
-    assert!(sync["snapshot"].is_null());
-    let patch = sync["patch"].to_string();
-    assert!(patch.contains("prose"), "{patch}");
+    assert!(sync.snapshot.is_none());
+    let edits = sync
+        .patch
+        .iter()
+        .flat_map(|patch| &patch.text_edit)
+        .flat_map(|edit| edit.text.rows())
+        .collect::<Vec<_>>();
+    assert!(edits.iter().any(|row| row.contains("prose")), "{edits:?}");
     assert!(
-        !patch.contains("fn stable") && !patch.contains("@keyword"),
-        "{patch}"
+        !edits.iter().any(|row| row.contains("fn stable")),
+        "{edits:?}"
     );
+    for edit in sync.patch.iter().flat_map(|patch| &patch.metadata_edit) {
+        let metadata = &edit.metadata;
+        assert!(
+            !metadata
+                .visible_decoration
+                .iter()
+                .chain(&metadata.decoration)
+                .chain(&metadata.source_highlight)
+                .any(|decoration| decoration.capture.contains("@keyword")),
+            "{edit:?}"
+        );
+    }
     test.client.release(&test.session, "prose").await?;
     test.shutdown().await
 }
 
 async fn matching(test: &Test, document: &DocumentId, text: &str) -> Result<BufferSnapshot> {
     loop {
-        let snapshot: BufferSnapshot =
-            serde_json::from_value(transcript_snapshot(test, document).await?)?;
+        let snapshot = transcript_snapshot(test, document).await?;
         if snapshot
             .block
             .iter()

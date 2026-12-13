@@ -1,20 +1,40 @@
-use serde_json::{Value, json};
+use serde::Serialize;
 
-/// Suppress native workflows whose state belongs to Harness on every thread boundary.
-pub(super) fn apply(parameters: &mut Value) {
-    if !parameters["config"].is_object() {
-        parameters["config"] = json!({});
-    }
-    let config = &mut parameters["config"];
-    config["memories.use_memories"] = json!(false);
-    config["memories.generate_memories"] = json!(false);
-    config["tools.experimental_request_user_input.enabled"] = json!(false);
-    config["tools.update_plan.enabled"] = json!(false);
-    config["features.goals"] = json!(false);
-    config["features.multi_agent"] = json!(false);
-    config["features.multi_agent_v2.disable_native_tools"] = json!(true);
-    // Avoid competing delegation guidance. The shared catalog supplies the required skill.
-    config["features.multi_agent_v2.multi_agent_mode_hint_text"] = json!("");
-    // Catalog-advertised messaging bypasses this flag in Codex; it is not a complete opt-out.
-    config["features.send_message_to_user_async"] = json!(false);
+/// Suppress native workflows whose state belongs to Harness on every thread and turn.
+#[derive(Serialize)]
+pub(super) struct ToolPolicy {
+    #[serde(rename = "memories.use_memories")]
+    use_memories: bool,
+    #[serde(rename = "memories.generate_memories")]
+    generate_memories: bool,
+    #[serde(rename = "tools.experimental_request_user_input.enabled")]
+    request_input: bool,
+    #[serde(rename = "tools.update_plan.enabled")]
+    update_plan: bool,
+    #[serde(rename = "features.goals")]
+    goals: bool,
+    #[serde(rename = "features.multi_agent")]
+    multi_agent: bool,
+    #[serde(rename = "features.multi_agent_v2.disable_native_tools")]
+    disable_native_tools: bool,
+    #[serde(rename = "features.multi_agent_v2.multi_agent_mode_hint_text")]
+    hint: &'static str,
+    #[serde(rename = "features.send_message_to_user_async")]
+    send_message: bool,
+}
+
+impl ToolPolicy {
+    /// Keep delegation guidance and control tools under Harness ownership.
+    pub(super) const HARNESS: Self = Self {
+        use_memories: false,
+        generate_memories: false,
+        request_input: false,
+        update_plan: false,
+        goals: false,
+        multi_agent: false,
+        disable_native_tools: true,
+        hint: "",
+        // Catalog-advertised messaging can bypass this flag.
+        send_message: false,
+    };
 }

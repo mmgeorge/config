@@ -1,5 +1,5 @@
+local rpc = require("forge.rpc")
 local M = {}
-local client = require("forge.client")
 local config = require("forge.infra.config")
 local picker = require("forge.views.picker")
 local notifications = require("forge.infra.notifications")
@@ -28,7 +28,7 @@ function M.open(host)
     return revision == sequence and vim.api.nvim_win_is_valid(host.control_win)
       and vim.api.nvim_win_get_tabpage(host.control_win) == vim.api.nvim_get_current_tabpage()
   end
-  client.request({ method = "settings.get", params = { provider = provider, workspace = workspace } },
+  rpc.settings_get(nil, { provider = provider, workspace = workspace },
     function(snapshot, failure)
       if not current() then return end
       if failure then notifications.error(failure, "ForgeConfig") return end
@@ -56,7 +56,7 @@ function M.open(host)
       local target = { current = current }
       target.models = function(callback)
         if catalog then callback(catalog.models) return end
-        client.request({ method = "settings.get", params = { provider = provider, workspace = workspace, include_models = true } },
+        rpc.settings_get(nil, { provider = provider, workspace = workspace, include_models = true },
           function(result, catalog_failure)
             if not current() then return end
             if catalog_failure then callback(nil, catalog_failure) return end
@@ -66,7 +66,7 @@ function M.open(host)
           end)
       end
       target.configure = function(params, completed)
-        client.request({ method = "settings.get", params = { provider = provider, workspace = workspace } },
+        rpc.settings_get(nil, { provider = provider, workspace = workspace },
           function(latest, read_failure)
           if not current() then return end
           if read_failure then
@@ -85,7 +85,7 @@ function M.open(host)
             assert(not next(portable), "configuration update mixed provider and portable defaults")
             patch.provider_settings = provider_patch
           else patch.desired = vim.tbl_deep_extend("force", global, portable) end
-          client.request({ method = "settings.update", params = patch }, function(result, save_failure)
+          rpc.settings_update(nil, patch, function(result, save_failure)
             if not current() then return end
             if save_failure then notifications.error(save_failure, "ForgeConfig")
             else

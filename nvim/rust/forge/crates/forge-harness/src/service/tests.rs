@@ -42,7 +42,10 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
                 SessionEvent {
                     session_id: session.to_owned(),
                     event: "document_changed".into(),
-                    payload: json!({"session_id": session, "revision": revision}),
+                    payload: serde_json::to_value(DocumentChange {
+                        session_id: session,
+                        revision,
+                    })?,
                 },
                 &sink,
             )
@@ -188,32 +191,54 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
         )
     };
 
-    query(2, json!({"kind":"snapshot"})).await?;
+    query(2, serde_json::to_value(context::ContextRequest::Snapshot)?).await?;
+    #[derive(serde::Deserialize)]
+    struct ContextReport {
+        catalog: context::ContextCatalogTarget,
+        resources: Vec<Resource>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Resource {
+        label: String,
+        can_list_tools: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct ServerDetails {
+        name: String,
+        tools: Vec<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        estimated_schema_tokens: Option<u64>,
+    }
+    use serde::Deserialize;
     let report = response_for(&mut output, 2).await?;
-    let catalog = &report["result"]["catalog"];
-    assert!(catalog.is_object(), "{report}");
+    let report = ContextReport::deserialize(report.result().context("context snapshot missing")?)?;
+    let catalog = &report.catalog;
     assert!(
-        report["result"]["resources"]
-            .as_array()
-            .context("resource rows missing")?
+        report
+            .resources
             .iter()
-            .any(|row| row["label"] == "fixture-server" && row["can_list_tools"] == true),
-        "{report}"
+            .any(|row| row.label == "fixture-server" && row.can_list_tools),
+        "fixture server cannot list tools"
     );
 
-    let expansion =
-        |target: &Value, name: &str| json!({"kind":"mcp_server","target":target,"name":name});
+    let expansion = |target: &context::ContextCatalogTarget, name: &str| {
+        serde_json::to_value(context::ContextRequest::McpServer {
+            target: target.clone(),
+            name: name.into(),
+        })
+        .unwrap()
+    };
     query(3, expansion(catalog, "fixture-server")).await?;
     let details = response_for(&mut output, 3).await?;
-    assert_eq!(details["result"]["name"], "fixture-server");
-    assert_eq!(details["result"]["tools"], json!(["search"]));
-    assert_eq!(details["result"]["estimated_schema_tokens"], 7000);
+    let details = ServerDetails::deserialize(details.result().context("missing server details")?)?;
+    assert_eq!(details.name, "fixture-server");
+    assert_eq!(details.tools, ["search"]);
+    assert_eq!(details.estimated_schema_tokens, Some(7000));
     query(7, expansion(catalog, "fixture-server")).await?;
     let reported = response_for(&mut output, 7).await?;
-    assert_eq!(
-        reported["result"].get("estimated_schema_tokens"),
-        Some(&Value::Null)
-    );
+    let reported =
+        ServerDetails::deserialize(reported.result().context("missing server details")?)?;
+    assert_eq!(reported.estimated_schema_tokens, None);
     let unselected = query(4, expansion(catalog, "unselected-server"))
         .await
         .unwrap_err();
@@ -223,7 +248,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
     );
 
     let mut stale_catalog = catalog.clone();
-    stale_catalog["binding"] = json!("retired-fixture-binding");
+    stale_catalog.binding = forge_provider_api::BindingId::new("retired-fixture-binding")?;
     let stale = query(5, expansion(&stale_catalog, "fixture-server"))
         .await
         .unwrap_err();

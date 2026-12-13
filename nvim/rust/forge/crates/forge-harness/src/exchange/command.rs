@@ -23,7 +23,8 @@ pub(crate) use configuration::{
     CheckPreferencesUpdate, ConfigurationChange, ConfigurationOutcome, ConfigurationRejection,
     InputTimeoutConfiguration, InvocationDisposition, PermissionChange,
 };
-pub(crate) use settings::SessionConfigurationPatch;
+pub use settings::ConfigureSession;
+pub(crate) use settings::{SessionConfigurationPatch, SettingsFields, SettingsPatchError};
 pub(crate) use task::{
     NewGoal, NewPlan, TaskCommand, TaskCommandCheckpoint, TaskCommandFailure, TaskCommandOutcome,
     TaskSelection, TaskSynchronizationFailure,
@@ -39,6 +40,7 @@ use crate::attachment::AttachmentSelection;
 use crate::input::{
     InputAction, InputEdit, InputIntent, InputMessage, InputOperation, InputPurpose, InputRejection,
 };
+use forge_exchange::input::{InputChoice, InputConfig};
 
 pub(crate) use forge_exchange::input::{
     ApprovalQuestionSetId, CommandId, ContextCompactionId, InputEditId, InputId,
@@ -259,68 +261,53 @@ impl QueuedModelSettings {
             && self.service_tier.is_none()
             && matches!(self.context_window, SelectionChange::Keep)
     }
-    /// Decode the legacy configuration object once at the transport boundary.
-    pub(crate) fn decode(value: serde_json::Value) -> Result<Self, CommandDecodeError> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            model: Option<String>,
-            effort: Option<String>,
-            service_tier: Option<crate::provider::ServiceTier>,
-            context_window: Option<String>,
-        }
-        let context_present = value.get("context_window").is_some();
-        let Fields {
+}
+
+impl TryFrom<InputConfig> for QueuedModelSettings {
+    type Error = CommandDecodeError;
+
+    /// Reject blank catalog choices before recording the normalized command.
+    fn try_from(config: InputConfig) -> Result<Self, Self::Error> {
+        let InputConfig {
             model,
             effort,
             service_tier,
             context_window,
-        } = serde_json::from_value(value)?;
+        } = config;
+        let model = model.into_selection();
+        let effort = effort.into_selection();
         if model.as_ref().is_some_and(|value| value.trim().is_empty())
             || effort.as_ref().is_some_and(|value| value.trim().is_empty())
-            || context_window
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
+            || matches!(&context_window,InputChoice::Set(value) if value.trim().is_empty())
         {
             return Err(CommandDecodeError::EmptyModelChoice);
         }
         Ok(Self {
             model,
             effort,
-            service_tier,
+            service_tier: service_tier.into_selection(),
             context_window: match context_window {
-                Some(value) => SelectionChange::Set(value),
-                None if context_present => SelectionChange::Clear,
-                None => SelectionChange::Keep,
+                InputChoice::Omitted => SelectionChange::Keep,
+                InputChoice::Clear => SelectionChange::Clear,
+                InputChoice::Set(value) => SelectionChange::Set(value),
             },
         })
     }
+}
 
-    /// Encode the existing queue journal representation without changing its meaning.
-    pub(crate) fn encode(&self) -> serde_json::Value {
-        let mut fields = serde_json::Map::new();
-        if let Some(model) = &self.model {
-            fields.insert("model".into(), model.clone().into());
+impl From<&QueuedModelSettings> for InputConfig {
+    /// Keep the queue journal's nullable window separate from tagged durable command changes.
+    fn from(settings: &QueuedModelSettings) -> Self {
+        Self {
+            model: settings.model.clone().into(),
+            effort: settings.effort.clone().into(),
+            service_tier: settings.service_tier.into(),
+            context_window: match &settings.context_window {
+                SelectionChange::Keep => InputChoice::Omitted,
+                SelectionChange::Clear => InputChoice::Clear,
+                SelectionChange::Set(value) => InputChoice::Set(value.clone()),
+            },
         }
-        if let Some(effort) = &self.effort {
-            fields.insert("effort".into(), effort.clone().into());
-        }
-        if let Some(tier) = self.service_tier {
-            fields.insert(
-                "service_tier".into(),
-                serde_json::to_value(tier).expect("service tier has a fixed wire representation"),
-            );
-        }
-        match &self.context_window {
-            SelectionChange::Keep => {}
-            SelectionChange::Clear => {
-                fields.insert("context_window".into(), serde_json::Value::Null);
-            }
-            SelectionChange::Set(value) => {
-                fields.insert("context_window".into(), value.clone().into());
-            }
-        }
-        fields.into()
     }
 }
 
@@ -439,27 +426,39 @@ impl CommandRequest {
     /// Normalize legacy steering into durable session input without promising native delivery.
     pub(crate) fn from_steering(params: serde_json::Value) -> Result<Self, CommandDecodeError> {
         #[derive(Deserialize)]
+        struct SteeringIdentity {
+            #[serde(default, deserialize_with = "supplied_id")]
+            id: Option<CommandId>,
+        }
+        fn supplied_id<'de, D: serde::Deserializer<'de>>(
+            input: D,
+        ) -> Result<Option<CommandId>, D::Error> {
+            CommandId::deserialize(input).map(Some)
+        }
+        #[derive(Deserialize)]
         struct SteeringFields {
+            #[serde(default, deserialize_with = "supplied_id")]
+            operation_id: Option<CommandId>,
+            #[serde(rename = "_command")]
+            command: Option<SteeringIdentity>,
             text: String,
             #[serde(default)]
             attachments: Vec<AttachmentSelection>,
             input_id: Option<InputId>,
         }
-        let id = params
-            .get("operation_id")
-            .or_else(|| params.pointer("/_command/id"))
-            .cloned()
-            .map(serde_json::from_value::<CommandId>)
-            .transpose()?
-            .unwrap_or_else(|| {
-                CommandId::new(uuid::Uuid::new_v4().to_string())
-                    .expect("generated command UUID is nonempty")
-            });
         let SteeringFields {
+            operation_id,
+            command,
             text,
             attachments,
             input_id,
         } = serde_json::from_value(params)?;
+        let id = operation_id
+            .or_else(|| command.and_then(|command| command.id))
+            .unwrap_or_else(|| {
+                CommandId::new(uuid::Uuid::new_v4().to_string())
+                    .expect("generated command UUID is nonempty")
+            });
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(CommandDecodeError::EmptyInput);
         }
@@ -549,12 +548,9 @@ impl CommandRequest {
                     target: InputSubmissionTarget::Conversation,
                     id: InputId::new(id)?,
                     text,
-                    attachments: attachments
-                        .into_iter()
-                        .map(serde_json::from_value)
-                        .collect::<Result<_, _>>()?,
+                    attachments,
                     authored,
-                    config: config.map(QueuedModelSettings::decode).transpose()?,
+                    config: config.map(QueuedModelSettings::try_from).transpose()?,
                     intent,
                     turn: None,
                 })
@@ -595,11 +591,8 @@ impl CommandRequest {
                                     revision,
                                 },
                                 text,
-                                attachments: attachments
-                                    .into_iter()
-                                    .map(serde_json::from_value)
-                                    .collect::<Result<_, _>>()?,
-                                config: config.map(QueuedModelSettings::decode).transpose()?,
+                                attachments,
+                                config: config.map(QueuedModelSettings::try_from).transpose()?,
                             })
                         })
                         .collect::<Result<_, CommandDecodeError>>()?,
@@ -631,11 +624,8 @@ impl CommandRequest {
         })
     }
 
-    /// Encode a normalized input operation for the existing input domain store.
-    pub(crate) fn input_operation(
-        &self,
-        snapshot: &crate::input::InputSnapshot,
-    ) -> Result<InputOperation, serde_json::Error> {
+    /// Rebuild the queue operation from an admitted command and the current control policy.
+    pub(crate) fn input_operation(&self, snapshot: &crate::input::InputSnapshot) -> InputOperation {
         let command = match &self.command {
             Command::Input(command) => command,
             Command::CancelExchange(_)
@@ -654,12 +644,8 @@ impl CommandRequest {
                     id: input.id.as_str().into(),
                     text: input.text.clone(),
                     purpose: InputPurpose::User,
-                    attachments: input
-                        .attachments
-                        .iter()
-                        .map(serde_json::to_value)
-                        .collect::<Result<_, _>>()?,
-                    config: input.config.as_ref().map(QueuedModelSettings::encode),
+                    attachments: input.attachments.clone(),
+                    config: input.config.as_ref().map(InputConfig::from),
                     intent: input.intent.clone(),
                 })
                 .with_authored_draft(input.authored.clone());
@@ -698,20 +684,14 @@ impl CommandRequest {
                 edits: request
                     .edits
                     .iter()
-                    .map(|edit| {
-                        Ok(InputEdit {
-                            id: edit.input.id.as_str().into(),
-                            revision: edit.input.revision,
-                            text: edit.text.clone(),
-                            attachments: edit
-                                .attachments
-                                .iter()
-                                .map(serde_json::to_value)
-                                .collect::<Result<_, _>>()?,
-                            config: edit.config.as_ref().map(QueuedModelSettings::encode),
-                        })
+                    .map(|edit| InputEdit {
+                        id: edit.input.id.as_str().into(),
+                        revision: edit.input.revision,
+                        text: edit.text.clone(),
+                        attachments: edit.attachments.clone(),
+                        config: edit.config.as_ref().map(InputConfig::from),
                     })
-                    .collect::<Result<_, serde_json::Error>>()?,
+                    .collect(),
             },
             InputCommand::CancelEdit(edit) => InputAction::Release {
                 reservation: edit.as_str().into(),
@@ -735,12 +715,12 @@ impl CommandRequest {
                 snapshot.control_operation_id.clone(),
             ),
         };
-        Ok(InputOperation {
+        InputOperation {
             id: self.id.as_str().into(),
             control_revision,
             after_control,
             action,
-        })
+        }
     }
 }
 

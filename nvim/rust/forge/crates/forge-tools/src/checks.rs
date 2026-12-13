@@ -1,7 +1,5 @@
 use crate::ControlToolDefinition;
-use crate::schema::strict_object_input_schema;
-use crate::schema::string_schema;
-use serde_json::json;
+use crate::schema::{integer, strict_object_input_schema, string_schema};
 
 pub const CANCEL: &str = "check_cancel";
 pub const DEFINITION_DETAILS: &str = "check_definition_details";
@@ -162,10 +160,7 @@ fn status() -> ControlToolDefinition {
         input_schema: strict_object_input_schema(
             vec![
                 ("run_id", string_schema()),
-                (
-                    "wait_ms",
-                    json!({"type":"integer", "minimum":0,"maximum":60000}),
-                ),
+                ("wait_ms", integer(Some(0), Some(60000), None)),
             ],
             &["run_id"],
         ),

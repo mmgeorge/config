@@ -35,7 +35,7 @@ impl<SubscriberType: tracing::Subscriber> Layer<SubscriberType> for CapturedErro
 }
 
 async fn catalog_peer(
-    handler: impl FnMut(&serde_json::Value) -> Vec<serde_json::Value> + Send + 'static,
+    handler: impl FnMut(&test_peer::Request) -> Vec<serde_json::Value> + Send + 'static,
 ) -> (
     CopilotProvider,
     QueryContext,
@@ -46,11 +46,8 @@ async fn catalog_peer(
     let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
     let mut handler = handler;
     let (reader, writer, peer) = test_peer::streams(move |request| {
-        if request["method"] == "status.get" {
-            return vec![test_peer::response(
-                request,
-                serde_json::json!({"version":"1.0.103"}),
-            )];
+        if request.method == "status.get" {
+            return vec![test_peer::response(request, test_peer::status())];
         }
         handler(request)
     });
@@ -67,42 +64,8 @@ async fn catalog_peer(
 #[tokio::test]
 async fn model_list_distinguishes_single_tier_and_incomplete_tier_limits() {
     let (provider, query, _root, peer) = catalog_peer(|request| {
-        assert_eq!(request["method"], "models.list");
-        let catalog = serde_json::json!({"models": [{
-            "id": "tiered",
-            "name": "Tiered",
-            "capabilities": {"limits": {
-                "max_context_window_tokens": 1100000,
-                "max_output_tokens": 128000
-            }},
-            "billing": {"tokenPrices": {
-                "maxPromptTokens": 272000,
-                "longContext": {"maxPromptTokens": 1068000}
-            }}
-        }, {
-            "id": "single",
-            "name": "Single",
-            "capabilities": {"limits": {"max_context_window_tokens": 272000}}
-        }, {
-            "id": "partially-sized",
-            "name": "Partially Sized",
-            "capabilities": {"limits": {
-                "max_context_window_tokens": 1100000,
-                "max_output_tokens": 32000
-            }},
-            "billing": {"tokenPrices": {
-                "contextMax": 168000,
-                "longContext": {"inputPrice": 1.0}
-            }}
-        }, {
-            "id": "missing-output",
-            "name": "Missing Output",
-            "capabilities": {"limits": {"max_context_window_tokens": 1100000}},
-            "billing": {"tokenPrices": {
-                "maxPromptTokens": 168000,
-                "longContext": {"maxPromptTokens": 1068000}
-            }}
-        }]});
+        assert_eq!(request.method, "models.list");
+        let catalog = crate::replies::limits();
         vec![test_peer::response(request, catalog)]
     })
     .await;
@@ -146,12 +109,13 @@ async fn model_list_failure_logs_native_cause_before_normalization() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::Registry::default().with(CapturedError(captured.clone()));
     let (provider, query, _root, peer) = catalog_peer(|request| {
-        assert_eq!(request["method"], "models.list");
-        vec![
-            serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{
-                "code":-32603,"message":"native-catalog-cause","data":{"token":"private-rpc-data"}
-            }}),
-        ]
+        assert_eq!(request.method, "models.list");
+        vec![test_peer::failure(
+            request,
+            -32603,
+            "native-catalog-cause",
+            Some("private-rpc-data"),
+        )]
     })
     .await;
     let error = provider

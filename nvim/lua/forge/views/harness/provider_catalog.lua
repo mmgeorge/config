@@ -1,4 +1,4 @@
-local client = require("forge.client")
+local rpc = require("forge.rpc")
 local session = require("forge.session")
 
 local M = {}
@@ -31,7 +31,7 @@ local function cache_key(harness)
 end
 
 ---@param cache table<string, ForgeProviderCatalogEntry>
----@param method string
+---@param method function
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
 ---@param owner? ForgeHarnessPresentationState
@@ -50,7 +50,7 @@ local function request_catalog(cache, method, force, callback, owner)
   end
   entry.callback_list[#entry.callback_list + 1] = callback
   if #entry.callback_list > 1 then return end
-  client.request({ session_id = owner_session_id, method = method, params = {} }, function(value, request_error)
+  method(owner_session_id, {}, function(value, request_error)
     local callback_list = entry.callback_list
     entry.callback_list = {}
     if not request_error then entry.value = type(value) == "table" and value or {} end
@@ -64,24 +64,20 @@ end
 ---@param callback fun(value: table[]?, error: string?)
 ---@param owner? ForgeHarnessPresentationState
 function M.skills(force, callback, owner)
-  request_catalog(skill_cache, "session.active.provider.skill.list", force, callback, owner)
+  request_catalog(skill_cache, rpc.active.provider_skill_list, force, callback, owner)
 end
 
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
 function M.mcp(force, callback, owner)
-  request_catalog(mcp_cache, "session.active.provider.mcp.list", force, callback, owner)
+  request_catalog(mcp_cache, rpc.active.provider_mcp_list, force, callback, owner)
 end
 
 ---@param name string
 ---@param callback fun(rows: table[]?, error: string?)
 function M.mcp_details(name, callback, owner)
   local active = (owner or session.harness).session
-  client.request({
-    session_id = active and active.id,
-    method = "session.active.provider.mcp.list",
-    params = { details = name },
-  }, callback)
+  rpc.active.provider_mcp_list(active and active.id, { details = name }, callback)
 end
 
 ---@param force boolean?
@@ -134,7 +130,7 @@ function M.models(force, callback, owner)
     refresh_winbar()
   end
   local key = cache_key(state)
-  request_catalog(model_cache, "session.active.provider.model.list", force, function(value, failure)
+  request_catalog(model_cache, rpc.active.provider_model_list, force, function(value, failure)
     if (not owner and state ~= session.harness) or key ~= cache_key(state) then return end
     if revision ~= state.model_catalog_revision then
       M.models(false, callback, owner)
@@ -163,8 +159,7 @@ local function mutate(method, cache, name, enabled, callback, resource_id, scope
   local active = (owner or session.harness).session
   local owner_session_id = active and active.id
   local key = cache_key(owner)
-  client.request({ session_id = owner_session_id, method = method,
-    params = { name = name, enabled = enabled, resource_id = resource_id, scope = scope } }, function(result, failure)
+  method(owner_session_id, { name = name, enabled = enabled, resource_id = resource_id, scope = scope }, function(result, failure)
     cache[key] = nil
     callback(result, failure)
   end)
@@ -176,7 +171,7 @@ end
 ---@param resource_id string?
 ---@param scope ForgeResourceScope?
 function M.set_skill_enabled(name, enabled, callback, resource_id, scope, owner)
-  mutate("settings.skill.set_enabled", skill_cache, name, enabled, callback, resource_id, scope, owner)
+  mutate(rpc.settings_skill_set_enabled, skill_cache, name, enabled, callback, resource_id, scope, owner)
 end
 
 ---@param name string
@@ -185,7 +180,7 @@ end
 ---@param resource_id string?
 ---@param scope ForgeResourceScope?
 function M.set_mcp_enabled(name, enabled, callback, resource_id, scope, owner)
-  mutate("settings.mcp.set_enabled", mcp_cache, name, enabled, callback, resource_id, scope, owner)
+  mutate(rpc.settings_mcp_set_enabled, mcp_cache, name, enabled, callback, resource_id, scope, owner)
 end
 
 ---Edit the next binding's settings without addressing the current provider session.
@@ -195,10 +190,11 @@ end
 ---@param enabled boolean
 ---@param callback fun(result: table?, error: string?)
 function M.set_resource_default(kind, workspace, resource, enabled, callback)
-  client.request({ method = "settings." .. kind .. ".set_enabled", params = {
+  local set_enabled = kind == "skill" and rpc.settings_skill_set_enabled or rpc.settings_mcp_set_enabled
+  set_enabled(nil, {
     workspace = workspace, name = resource.name, enabled = enabled, resource_id = resource.resource_id,
     scope = resource.scope,
-  } }, callback)
+  }, callback)
 end
 
 function M.clear()

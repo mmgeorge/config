@@ -344,13 +344,7 @@ function M.repo_from_pr_url(url)
   return nil
 end
 
----@param text string
----@return table?
-local function decode_json(text)
-  local ok, decoded = pcall(vim.json.decode, tostring(text or ""))
-  if ok and type(decoded) == "table" then return decoded end
-  return nil
-end
+local json = require("forge.json")
 
 ---@param raw table
 ---@param fallback? string[]
@@ -578,8 +572,8 @@ function M.current_pr_async(cwd, cb)
       return
     end
 
-    local ok, decoded = pcall(vim.json.decode, result.stdout or "")
-    if not ok or type(decoded) ~= "table" then
+    local decoded = json.decode_table(result.stdout or "")
+    if not decoded then
       cb({ ok = false, message = "gh pr view returned invalid JSON", code = result.code })
       return
     end
@@ -626,8 +620,8 @@ function M.prs_for_branch_async(cwd, branch, repo, cb)
       return
     end
 
-    local ok, decoded = pcall(vim.json.decode, result.stdout or "")
-    if not ok or type(decoded) ~= "table" then
+    local decoded = json.decode_table(result.stdout or "")
+    if not decoded then
       cb({ ok = false, message = "gh pr list returned invalid JSON", code = result.code })
       return
     end
@@ -650,8 +644,8 @@ function M.pr_async(cwd, number, repo, cb)
       return
     end
 
-    local ok, decoded = pcall(vim.json.decode, result.stdout or "")
-    if not ok or type(decoded) ~= "table" then
+    local decoded = json.decode_table(result.stdout or "")
+    if not decoded then
       cb({ ok = false, message = "gh pr view returned invalid JSON", code = result.code })
       return
     end
@@ -751,7 +745,7 @@ function M.request_reviewers_async(cwd, number, repo, reviewers, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. tostring(result.code)), code = result.code })
       return
     end
-    cb({ ok = true, reviewers = normalize_requested_reviewers(decode_json(result.stdout) or {}, reviewers) })
+    cb({ ok = true, reviewers = normalize_requested_reviewers(json.decode_table(result.stdout) or {}, reviewers) })
   end)
 end
 
@@ -767,7 +761,7 @@ function M.remove_reviewers_async(cwd, number, repo, reviewers, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. tostring(result.code)), code = result.code })
       return
     end
-    cb({ ok = true, reviewers = normalize_requested_reviewers(decode_json(result.stdout) or {}) })
+    cb({ ok = true, reviewers = normalize_requested_reviewers(json.decode_table(result.stdout) or {}) })
   end)
 end
 
@@ -781,7 +775,7 @@ function M.repo_milestones_async(cwd, repo, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. tostring(result.code)), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     if not decoded then
       cb({ ok = false, message = "gh api returned invalid milestones JSON", code = result.code })
       return
@@ -800,7 +794,7 @@ function M.create_milestone_async(cwd, repo, title, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. tostring(result.code)), code = result.code })
       return
     end
-    local milestone = normalize_milestone(decode_json(result.stdout))
+    local milestone = normalize_milestone(json.decode_table(result.stdout))
     if not milestone then
       cb({ ok = false, message = "gh api returned invalid milestone JSON", code = result.code })
       return
@@ -821,7 +815,7 @@ function M.set_pr_milestone_async(cwd, number, repo, milestone_number, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. tostring(result.code)), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     cb({ ok = true, milestone = normalize_milestone(decoded and decoded.milestone) })
   end)
 end
@@ -855,7 +849,7 @@ function M.resolve_users_async(cwd, logins, cb)
       return
     end
     system_text_async({ "gh", "api", "/users/" .. login }, nil, cwd, function(result)
-      local decoded = result.code == 0 and decode_json(result.stdout) or nil
+      local decoded = result.code == 0 and json.decode_table(result.stdout) or nil
       users[login:lower()] = {
         login = decoded and decoded.login or login,
         name = decoded and decoded.name or nil,
@@ -874,7 +868,7 @@ function M.current_repo_async(cwd, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. tostring(result.code)), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     local repo = decoded and decoded.nameWithOwner or nil
     if type(repo) ~= "string" or repo == "" then
       cb({ ok = false, message = "gh repo view returned no nameWithOwner", code = result.code })
@@ -1119,7 +1113,7 @@ function M.pr_checks_async(cwd, number, repo, cb)
       return
     end
 
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     if not decoded then
       cb({ ok = false, message = "gh api returned invalid PR checks JSON", code = result.code })
       return
@@ -1196,7 +1190,7 @@ function M.pr_comments_async(cwd, number, repo, cb)
       return
     end
 
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     local pull_request = decoded
       and decoded.data
       and decoded.data.repository
@@ -1291,7 +1285,7 @@ function M.pending_review_async(cwd, number, repo, cb)
       return
     end
 
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     local pull_request = decoded
       and decoded.data
       and decoded.data.repository
@@ -1343,7 +1337,7 @@ function M.create_pending_review_async(cwd, number, repo, opts, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. result.code), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     if not decoded then
       cb({ ok = false, message = "gh api returned invalid pending review JSON", code = result.code })
       return
@@ -1380,7 +1374,7 @@ function M.add_pending_review_comment_async(cwd, review_node_id, opts, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. result.code), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     local comment = decoded
       and decoded.data
       and decoded.data.addPullRequestReviewComment
@@ -1419,7 +1413,7 @@ function M.create_pr_review_comment_async(cwd, number, repo, opts, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. result.code), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     if not decoded then
       cb({ ok = false, message = "gh api returned invalid standalone review comment JSON", code = result.code })
       return
@@ -1450,7 +1444,7 @@ function M.create_review_comment_reply_async(cwd, number, repo, comment_id, body
         cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. result.code), code = result.code })
         return
       end
-      local decoded = decode_json(result.stdout)
+      local decoded = json.decode_table(result.stdout)
       if not decoded then
         cb({ ok = false, message = "gh api returned invalid review reply JSON", code = result.code })
         return
@@ -1471,7 +1465,7 @@ function M.create_issue_comment_async(cwd, number, repo, body, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. result.code), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     if not decoded then
       cb({ ok = false, message = "gh api returned invalid issue comment JSON", code = result.code })
       return
@@ -1491,7 +1485,7 @@ function M.update_issue_comment_async(cwd, repo, comment_id, body, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. result.code), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     if not decoded then
       cb({ ok = false, message = "gh api returned invalid issue comment JSON", code = result.code })
       return
@@ -1517,7 +1511,7 @@ function M.update_review_comment_async(cwd, comment_node_id, body, cb)
       cb({ ok = false, message = result.output ~= "" and result.output or ("gh exited " .. result.code), code = result.code })
       return
     end
-    local decoded = decode_json(result.stdout)
+    local decoded = json.decode_table(result.stdout)
     local comment = decoded
       and decoded.data
       and decoded.data.updatePullRequestReviewComment

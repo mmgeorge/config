@@ -154,13 +154,23 @@ impl PlanAnalysisCache {
         if let Some((trace, session)) = &self.trace
             && trace.is_enabled()
         {
+            #[derive(serde::Serialize)]
+            struct Lookup<'a> {
+                kind: &'a str,
+                stage_item: &'a str,
+                cached: bool,
+                duration_ms: f64,
+            }
             trace.record_ref(
                 session,
                 "plan.cache.lookup",
-                &serde_json::json!({
-                    "kind": kind, "stage_item": path, "cached": hit,
-                    "duration_ms": started.elapsed().as_secs_f64() * 1000.0,
-                }),
+                &serde_json::to_value(Lookup {
+                    kind,
+                    stage_item: path,
+                    cached: hit,
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                })
+                .expect("serialize cache lookup"),
             );
         }
     }
@@ -379,7 +389,7 @@ fn project<T>(
     result.map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 /// Resident plan entries across live session controllers.
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub struct PlanCacheCounts {
     pub presentations: usize,
     pub resolvers: usize,

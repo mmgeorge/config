@@ -252,7 +252,8 @@ impl HarnessBroker {
             RollbackCommand::Apply(PreparedRollbackToken::Conversation { selection }) => {
                 rewind = Some(
                     self.prepare_conversation_rewind(
-                        &json!({"rollback":{"scope":"conversation","exchange_id":selection.exchange_id,"latest_exchange_id":selection.latest_exchange_id}}),
+                        &selection.exchange_id,
+                        &selection.latest_exchange_id,
                         false,
                     )
                     .map_err(|error| RollbackFailure::Unsupported {
@@ -394,13 +395,10 @@ impl HarnessBroker {
             .ok_or(RollbackFailure::StaleAuthority)?
             .id
             .clone();
-        self.prepare_conversation_rewind(
-            &json!({"rollback":{"scope":"conversation","exchange_id":first,"latest_exchange_id":latest}}),
-            true,
-        )
-        .map(Some)
-        .map_err(|error| RollbackFailure::Unsupported {
-            reason: format!("{error:#}"),
-        })
+        self.prepare_conversation_rewind(first, &latest, true)
+            .map(Some)
+            .map_err(|error| RollbackFailure::Unsupported {
+                reason: format!("{error:#}"),
+            })
     }
 }

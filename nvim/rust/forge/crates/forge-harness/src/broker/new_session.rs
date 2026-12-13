@@ -1,8 +1,8 @@
+use crate::protocol::session::NewSessionRequest;
 use crate::provider::{Provider, ServiceTier};
 use crate::session::{ApprovalMode, HarnessSession, ProviderForkState, SessionStore};
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::{QueryContext, WorkspaceContext};
-use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 use uuid::Uuid;
@@ -22,20 +22,14 @@ impl NewSessionModel {
     pub(crate) async fn resolve(
         provider: &Provider,
         workspace: &str,
-        params: &Value,
+        params: &NewSessionRequest,
     ) -> Result<Option<Self>> {
-        let effort = params
-            .get("reasoning_effort")
-            .map(|value| value.as_str().context("reasoning_effort must be a string"))
-            .transpose()?;
-        let Some(model) = params.get("model") else {
+        let effort = params.reasoning_effort.as_deref();
+        let Some(id) = params.model.as_deref() else {
             ensure!(effort.is_none(), "reasoning_effort requires a model");
             return Ok(None);
         };
-        let id = model
-            .as_str()
-            .filter(|id| !id.trim().is_empty())
-            .context("model must be a nonempty model ID")?;
+        ensure!(!id.trim().is_empty(), "model must be a nonempty model ID");
         ensure!(
             id != "default",
             "model must be an exact provider catalog ID"
@@ -92,7 +86,7 @@ pub fn prepare_new_session(
     configured_provider: &str,
     native_compact: bool,
     source_session_id: &str,
-    params: &Value,
+    name: Option<&str>,
     now_ms: i64,
 ) -> Result<HarnessSession> {
     prepare_new_session_with_model(
@@ -102,7 +96,7 @@ pub fn prepare_new_session(
         configured_provider,
         native_compact,
         source_session_id,
-        params,
+        name,
         now_ms,
         None,
     )
@@ -120,7 +114,7 @@ pub(crate) fn prepare_new_session_with_model(
     configured_provider: &str,
     native_compact: bool,
     source_session_id: &str,
-    params: &Value,
+    name: Option<&str>,
     now_ms: i64,
     model: Option<NewSessionModel>,
 ) -> Result<HarnessSession> {
@@ -153,9 +147,7 @@ pub(crate) fn prepare_new_session_with_model(
         purpose: crate::session::SessionPurpose::Conversation,
         primary_agent_id: forge_thread_identity::primary_agent_id(&session_id),
         id: session_id,
-        name: params
-            .get("name")
-            .and_then(Value::as_str)
+        name: name
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .unwrap_or_default()

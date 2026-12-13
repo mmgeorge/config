@@ -7,7 +7,6 @@ use super::test_support::{
     fixture_broker, repository,
 };
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Only the owner connection can reject redundant SQL updates. Replay the exact host
@@ -124,7 +123,7 @@ async fn child_approval_preserves_native_turn_and_deduplicates_delayed_cancellat
         .context("stopped child missing")?;
     assert_eq!(
         serde_json::to_value(retained.approval_resolution)?,
-        json!([terminal])
+        serde_json::to_value([terminal])?
     );
     events.clear();
     broker
@@ -530,7 +529,9 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
         forge_protocol::message::Request {
             id: 9,
             method: "session.active.prompt.submit".into(),
-            params: json!({"text":"Inspect the sources"}),
+            params: serde_json::to_value(crate::broker::PromptParameters {
+                text: "Inspect the sources",
+            })?,
         },
         sink,
     )?
@@ -774,7 +775,7 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
                         name: "edit".into(),
                         title: "Native edit".into(),
                         semantics: Default::default(),
-                        arguments: InspectableArguments::new(Value::Null),
+                        arguments: InspectableArguments::absent(),
                     })),
                 },
             ],

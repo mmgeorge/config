@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 mod attachment;
+mod config;
 mod content;
 mod continuation;
 mod message;
@@ -11,6 +12,7 @@ mod question;
 mod target;
 
 pub use attachment::{AttachmentSelection, InputAttachment, PromptDraft};
+pub use config::{InputChoice, InputConfig};
 pub use content::{QuestionReplyContent, UserInputContent};
 pub use continuation::{ExchangeContinuationSelection, SelectedTask};
 pub use message::{ContentUndo, DeliveryUndo, InputDraft, InputMessage, InputMessageError};

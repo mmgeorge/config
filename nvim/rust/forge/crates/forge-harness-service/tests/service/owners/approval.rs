@@ -1,10 +1,10 @@
 //! Deadlines and policy choices must reach both the provider and the editor.
 use super::{
-    Client, Context, Duration, EventFixtureProvider, Result, descriptor, json, normal_completion,
-    settled,
+    Client, Context, Duration, EventFixtureProvider, Result, descriptor, normal_completion, settled,
 };
 use anyhow::ensure;
 use forge_harness::exchange::{Exchange, ExchangeState};
+use forge_harness::protocol::configuration::{PermissionChange, PermissionCommand};
 use forge_harness::provider::{
     ApprovalDecisionSource, ApprovalScope, PermissionApprovalEvent, PermissionApprovalResolution,
     PermissionDecision,
@@ -105,10 +105,14 @@ async fn start_command(
         InspectableArguments, ItemEvent, ItemStart, ToolDescriptor, ToolItemEvent,
     };
     let command = ToolDescriptor {
-        semantics: Default::default(),
+        semantics: forge_provider_api::tool::ToolSemantics::Command {
+            text: "fixture".into(),
+            shell: None,
+            directory: None,
+        },
         name: "shell".into(),
         title: "Approval-gated fixture command".into(),
-        arguments: InspectableArguments::new(json!({"command":"fixture"})),
+        arguments: InspectableArguments::empty(),
     };
     for event in [
         ItemEvent::Started(ItemStart::CommandExecution(command)),
@@ -168,10 +172,23 @@ fn finished_turn(
 }
 
 async fn wait_for_approval(client: &mut Client) -> Result<()> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct ApprovalEvent {
+        event: String,
+        payload: Option<ApprovalUpdate>,
+    }
+    #[derive(Deserialize)]
+    struct ApprovalUpdate {
+        kind: Option<String>,
+    }
     client
         .wait_for_frame(|frame| {
-            frame["payload"]["kind"] == "approval_requested"
-                || frame["event"] == "approval_requested"
+            ApprovalEvent::deserialize(frame).is_ok_and(|frame| {
+                frame.event == "approval_requested"
+                    || frame.payload.and_then(|payload| payload.kind).as_deref()
+                        == Some("approval_requested")
+            })
         })
         .await?;
     Ok(())
@@ -273,13 +290,13 @@ async fn interrupted_turn_continues_with_guidance_that_forbids_other_routes() ->
 
 #[tokio::test(start_paused = true)]
 async fn steering_preserves_pending_approval_until_the_selected_mode_decides_it() -> Result<()> {
-    let (response, _) = resolve_pending("allow").await?;
+    let (response, _) = resolve_pending(forge_harness::session::ApprovalMode::Allow).await?;
     assert!(
         matches!(response, PermissionResponse::Allow),
         "{response:?}"
     );
 
-    let (response, exchange) = resolve_pending("deny").await?;
+    let (response, exchange) = resolve_pending(forge_harness::session::ApprovalMode::Deny).await?;
     let PermissionResponse::Deny {
         reason: Some(reason),
     } = &response
@@ -308,7 +325,9 @@ async fn steering_preserves_pending_approval_until_the_selected_mode_decides_it(
     Ok(())
 }
 
-async fn resolve_pending(mode: &str) -> Result<(PermissionResponse, Exchange)> {
+async fn resolve_pending(
+    mode: forge_harness::session::ApprovalMode,
+) -> Result<(PermissionResponse, Exchange)> {
     let providers = crate::MockProvider::default();
     let (decided, mut decisions) = tokio::sync::mpsc::unbounded_channel();
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -376,9 +395,12 @@ async fn resolve_pending(mode: &str) -> Result<(PermissionResponse, Exchange)> {
         decisions.try_recv().is_err(),
         "steering cleared the approval"
     );
-    client.call(Some(session), "session.active.command.apply", json!({
-        "operation_id":"mode", "action":"permission","change":{"kind":"set_approval","mode":mode}
-    })).await?;
+    client
+        .rpc(
+            Some(session),
+            PermissionCommand::identified("mode", PermissionChange::SetApproval { mode }),
+        )
+        .await?;
     let response = decisions.recv().await.context("no approval answer")?;
     let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(runs.load(Ordering::Acquire), 1);
@@ -423,21 +445,33 @@ async fn tool_watchdog_reports_one_timeout_and_returns_to_idle() -> Result<()> {
 }
 
 async fn timeout_notices_before_idle(client: &mut Client) -> Result<usize> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct ActivityUpdate {
+        activity: Activity,
+    }
+    #[derive(Deserialize)]
+    struct Activity {
+        phase: String,
+    }
     let mut notices = 0;
     loop {
         let frame = client.frame().await?;
-        let payload = &frame["payload"];
-        if frame["event"] == "provider_event"
-            && payload["kind"] == "error"
-            && payload["text"]
-                .as_str()
+        if let Ok(notice) = super::Publication::<super::ProviderNotice>::deserialize(&frame)
+            && notice.event == "provider_event"
+            && notice.payload.kind == "error"
+            && notice
+                .payload
+                .text
+                .as_deref()
                 .is_some_and(|text| text.contains("exceeded its"))
         {
             notices += 1;
         }
         if notices > 0
-            && frame["event"] == "activity_changed"
-            && payload["activity"]["phase"] == "idle"
+            && let Ok(update) = super::Publication::<ActivityUpdate>::deserialize(&frame)
+            && update.event == "activity_changed"
+            && update.payload.activity.phase == "idle"
         {
             break;
         }
@@ -571,7 +605,7 @@ async fn antigravity_denial_explains_policy_without_replaying_the_request() -> R
         let sent = sent.clone();
         async move {
             start.observed(1).await?;
-            let _ = sent.send(serde_json::to_string(&request.input).unwrap());
+            let _ = sent.send(request.input.clone());
             run_command_requesting(
                 &request,
                 &sink,
@@ -589,17 +623,27 @@ async fn antigravity_denial_explains_policy_without_replaying_the_request() -> R
     providers.session(crate::with_models(native)?);
     let service = crate::service_with(&providers);
     let mut client = Client::new(&service);
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&root)?;
     let (session, _store) = client.open_with(options).await?;
     client.submit(&session, "denial", "Write the notes").await?;
     tokio::time::sleep(Duration::from_secs(60)).await;
     let original = received.try_recv()?;
     let feedback = received.try_recv().context("missing denial continuation")?;
-    ensure!(original.contains("Write the notes"));
-    ensure!(
-        !feedback.contains("Write the notes")
-            && feedback.contains("writes files through the shell"),
-        "{feedback}"
+    assert_eq!(
+        original
+            .user_input()
+            .context("missing original input")?
+            .display_text(),
+        "Write the notes"
+    );
+    assert!(feedback.user_input().is_none());
+    assert!(
+        feedback.notices().iter().any(|notice| matches!(
+            notice,
+            forge_provider_api::forge::Notice::PermissionDenied { reason }
+                if reason.contains("writes files through the shell")
+        )),
+        "{feedback:?}"
     );
     ensure!(received.try_recv().is_err(), "a repeated denial looped");
     let text = client.transcript(&session).await?;

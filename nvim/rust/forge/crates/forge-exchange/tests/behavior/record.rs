@@ -14,7 +14,7 @@ fn descriptor() -> ToolDescriptor {
         semantics: Default::default(),
         name: "probe".into(),
         title: "Probe".into(),
-        arguments: InspectableArguments::new(serde_json::json!({})),
+        arguments: InspectableArguments::empty(),
     }
 }
 
@@ -76,7 +76,7 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> anyhow::Result<()> {
     exchange.stop_unrecorded_provider_work = true;
     let address = test_support::address(&exchange, "first");
     let start = forge_provider_api::turn::TurnStarted::new(2);
-    let before = serde_json::to_value(&exchange)?;
+    let before = exchange.clone();
     for result in [
         Ok((false, false)),
         Err(anyhow::anyhow!("start write failed")),
@@ -97,7 +97,7 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> anyhow::Result<()> {
         assert!(exchange.turn_by_address(&address).is_none());
         assert!(exchange.cancellation_requested);
         assert!(exchange.stop_unrecorded_provider_work);
-        assert_eq!(serde_json::to_value(&exchange)?, before);
+        assert!(exchange.projected_json_eq(&before)?);
     }
     let mut edit = exchange.edit(&address.scope)?;
     assert!(matches!(
@@ -325,7 +325,7 @@ fn pending_checks_keep_steering_with_the_request_until_the_complete_results() ->
         "Complete results".into(),
         8,
     )?;
-    let reopened: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
+    let reopened: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
     assert_eq!(reopened.response().unwrap().1.text(), "Completed work");
     Ok(())
 }
@@ -420,7 +420,7 @@ fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> anyhow::R
     assert_eq!(read_last(&exchange).as_deref(), Some("First answer"));
     respond(&mut exchange, "last-answer", "Final answer", 9)?;
     assert_eq!(read_last(&exchange).as_deref(), Some("Final answer"));
-    let reopened: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
+    let reopened: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
     assert_eq!(read_last(&reopened).as_deref(), Some("Final answer"));
     Ok(())
 }
@@ -687,7 +687,7 @@ fn rejected_first_tool_event_leaves_the_item_unadmitted() -> anyhow::Result<()> 
             title: "Run command".into(),
             name: "shell".into(),
             semantics: Default::default(),
-            arguments: forge_provider_api::InspectableArguments::new(serde_json::json!({})),
+            arguments: forge_provider_api::InspectableArguments::empty(),
         })),
     );
     let output = item_event(
@@ -697,9 +697,9 @@ fn rejected_first_tool_event_leaves_the_item_unadmitted() -> anyhow::Result<()> 
             event: ToolItemEvent::Output(TextUpdate::Append("output".into())),
         },
     );
-    let before = serde_json::to_value(&exchange)?;
+    let before = exchange.clone();
     assert!(exchange.observe_event(&output, 2).is_err());
-    assert_eq!(serde_json::to_value(&exchange)?, before);
+    assert!(exchange.projected_json_eq(&before)?);
     assert!(exchange.observe_event(&start, 3)?);
     assert!(!exchange.observe_event(&start, 4)?);
     assert!(exchange.observe_event(&output, 5)?);
@@ -733,7 +733,7 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> anyhow::Result
             changes: Default::default(),
         })),
     ] {
-        let before = serde_json::to_value(&exchange)?;
+        let before = exchange.clone();
         let label = exchange.running_tool_label();
         let counters = exchange.tool_counter;
         let rejected = exchange
@@ -743,7 +743,7 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> anyhow::Result
                 anyhow::bail!("rejected tool write")
             });
         assert_eq!(rejected.unwrap_err().to_string(), "rejected tool write");
-        assert_eq!(serde_json::to_value(&exchange)?, before);
+        assert!(exchange.projected_json_eq(&before)?);
         assert_eq!(exchange.running_tool_label(), label);
         assert_eq!(exchange.tool_counter.total, counters.total);
         assert_eq!(exchange.tool_counter.completed, counters.completed);
@@ -804,7 +804,7 @@ fn running_tool_index_preserves_ties_and_detached_owners_after_reload() -> anyho
         5,
     )?;
     assert_eq!(exchange.running_tool_label().as_deref(), Some("Earlier"));
-    let mut restored: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
+    let mut restored: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
     assert_eq!(restored.running_tool_label().as_deref(), Some("Earlier"));
     restored.observe_event(
         &item_event(
@@ -854,10 +854,10 @@ fn compaction_projection_updates_one_retained_source_row() -> anyhow::Result<()>
         Some(false)
     );
     assert_eq!(projected.source_node_count(), 1);
-    assert_eq!(
-        serde_json::to_value(&projected.node_list)?,
-        serde_json::to_value(&source.node_list)?
-    );
+    assert!(forge_protocol::codec::json_eq(
+        &projected.node_list,
+        &source.node_list
+    )?);
     Ok(())
 }
 
@@ -880,7 +880,7 @@ fn unacknowledged_echo_preserves_order_after_reload() -> anyhow::Result<()> {
     let first = submission("first-steer");
     let second = submission("second-steer");
     observe(&mut exchange, &echo(&address, "first-echo", &first), 4);
-    let mut exchange: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
+    let mut exchange: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
     observe(&mut exchange, &echo(&address, "second-echo", &second), 5);
     let second_input = acknowledge(&mut exchange, &address, &second, 6);
     let first_input = acknowledge(&mut exchange, &address, &first, 7);
@@ -921,7 +921,7 @@ fn early_echo_anchors_acknowledgement_before_later_output() {
     );
     // The retained anchor survives serialization with its turn and submission identity.
     let mut exchange: Exchange =
-        serde_json::from_value(serde_json::to_value(&exchange).unwrap()).unwrap();
+        serde_json::from_slice(&serde_json::to_vec(&exchange).unwrap()).unwrap();
     let messages_before = exchange.turn[0].messages().len();
     let prompt = acknowledge(&mut exchange, &address, &steer, 5);
     assert_eq!(prompt.consumption, InputConsumption::Consumed);
@@ -959,7 +959,7 @@ fn rejected_question_feedback_restores_the_input_tail() -> anyhow::Result<()> {
         answer: Vec::new(),
     };
     let prompt = format!("{}:input:1", exchange.id);
-    let previous = serde_json::to_value(&exchange)?;
+    let previous = exchange.clone();
     let error = exchange
         .commit_question_feedback("feedback".into(), question.clone(), 2, |staged| {
             assert!(staged.has_input_node(&prompt));
@@ -967,7 +967,7 @@ fn rejected_question_feedback_restores_the_input_tail() -> anyhow::Result<()> {
         })
         .unwrap_err();
     assert_eq!(error.to_string(), "feedback rejected");
-    assert_eq!(serde_json::to_value(&exchange)?, previous);
+    assert!(exchange.projected_json_eq(&previous)?);
     assert!(!exchange.has_input_node(&prompt));
     assert_eq!(exchange.input_nodes().count(), 0);
 
@@ -1003,7 +1003,7 @@ fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
         4,
     )?;
     exchange.cancellation_requested = true;
-    let before = serde_json::to_value(&exchange)?;
+    let before = exchange.clone();
     let error = exchange.commit_stop(5, |stopped, edits| {
         assert_eq!(stopped.state(), ExchangeState::Cancelled);
         let mut turns = edits.interrupted_turns();
@@ -1016,7 +1016,7 @@ fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
         Err::<(), _>(anyhow::anyhow!("Stop write refused"))
     });
     assert_eq!(error.unwrap_err().to_string(), "Stop write refused");
-    assert_eq!(serde_json::to_value(&exchange)?, before);
+    assert!(exchange.projected_json_eq(&before)?);
     Ok(())
 }
 
@@ -1049,7 +1049,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::R
         Ok(exchange)
     };
     let mut exchange = running()?;
-    let before = serde_json::to_value(&exchange)?;
+    let before = exchange.clone();
     let tool_duration = exchange.tool_duration(8);
     let failure = exchange.commit_finish(ExchangeOutcome::Failed, 9, |staged, receipt| {
         assert!(receipt.is_none());
@@ -1064,7 +1064,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::R
         Err::<(), _>(anyhow::anyhow!("checkpoint write refused"))
     });
     assert_eq!(failure.unwrap_err().to_string(), "checkpoint write refused");
-    assert_eq!(serde_json::to_value(&exchange)?, before);
+    assert!(exchange.projected_json_eq(&before)?);
     assert_eq!(exchange.tool_duration(8), tool_duration);
     assert_eq!(exchange.running_tools().count(), 1);
     assert_eq!(exchange.turn[0].streaming_message_ids().count(), 1);
@@ -1074,10 +1074,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::R
     let mut expected = running()?;
     expected.finish(ExchangeOutcome::Failed, 9)?;
     exchange.commit_finish(ExchangeOutcome::Failed, 9, |_, _| Ok(()))?;
-    assert_eq!(
-        serde_json::to_value(&exchange)?,
-        serde_json::to_value(&expected)?
-    );
+    assert!(exchange.projected_json_eq(&expected)?);
     assert_eq!(exchange.tool_duration(9), expected.tool_duration(9));
     Ok(())
 }
@@ -1159,7 +1156,7 @@ fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> anyhow::Resu
         path: "D:/work/AGENTS.md".into(),
         file_name: "AGENTS.md".into(),
     };
-    let before = serde_json::to_value(&exchange)?;
+    let before = exchange.clone();
     let source_start = exchange.source_node_count();
     let rejected = exchange.edit(&address.scope)?.apply_read(
         &address,
@@ -1168,7 +1165,7 @@ fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> anyhow::Resu
         |_, _| Ok(false),
     );
     assert!(rejected.is_err());
-    assert_eq!(serde_json::to_value(&exchange)?, before);
+    assert!(exchange.projected_json_eq(&before)?);
     let mut edit = exchange.edit(&address.scope)?;
     let change = edit.apply_read(&address, ReadEvidence::Instruction(&read), 5, |_, start| {
         assert_eq!(start, source_start);
@@ -1196,7 +1193,7 @@ fn failed_native_echo_admission_restores_steering_and_source_order() -> anyhow::
         &test_support::message(&address, "later", None, "Later content"),
         3,
     )?;
-    let before = serde_json::to_value(&exchange)?;
+    let before = exchange.clone();
     let early = submission("early");
     for submission in [&pending, &early] {
         let owner = MessageAddress::new(
@@ -1220,7 +1217,7 @@ fn failed_native_echo_admission_restores_steering_and_source_order() -> anyhow::
             },
         );
         assert_eq!(rejected.unwrap_err().to_string(), "rejected native input");
-        assert_eq!(serde_json::to_value(&exchange)?, before);
+        assert!(exchange.projected_json_eq(&before)?);
         assert_eq!(
             exchange
                 .awaiting_inputs()
@@ -1257,7 +1254,7 @@ fn closed_consumption_settles_late_acknowledgement() {
         InputConsumption::Unconfirmed
     );
     let mut exchange: Exchange =
-        serde_json::from_value(serde_json::to_value(&exchange).unwrap()).unwrap();
+        serde_json::from_slice(&serde_json::to_vec(&exchange).unwrap()).unwrap();
     let late = acknowledge(&mut exchange, &address, &submission("late"), 4);
     assert_eq!(late.consumption, InputConsumption::Unconfirmed);
     assert_eq!(exchange.awaiting_inputs().count(), 0);

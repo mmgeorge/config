@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde::{Deserialize, de::IgnoredAny};
 
 use super::{ApiRequest, GithubClient, remote_result};
 use crate::remote::{RemoteFailure, RemoteFailureKind};
@@ -8,6 +8,84 @@ use crate::review_source::{
 };
 
 const SOURCE_QUERY: &str = "query($owner:String!,$name:String!,$commit:String!,$expression:String!){repository(owner:$owner,name:$name){commit:object(expression:$commit){__typename oid} source:object(expression:$expression){__typename oid ... on Blob{byteSize}}}}";
+
+#[derive(serde::Serialize)]
+struct SourceVariables<'a> {
+    owner: &'a str,
+    name: &'a str,
+    commit: &'a str,
+    expression: String,
+}
+
+#[derive(Deserialize)]
+struct ComparisonResponse {
+    base_commit: Option<CommitIdentity>,
+    merge_base_commit: Option<CommitIdentity>,
+}
+
+#[derive(Deserialize)]
+struct CommitIdentity {
+    sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CommitPage {
+    sha: Option<String>,
+    parents: Option<Vec<CommitIdentity>>,
+    commit: Option<CommitMessage>,
+    files: Option<Vec<CommitFile>>,
+}
+
+#[derive(Deserialize)]
+struct CommitMessage {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CommitFile {
+    filename: Option<String>,
+    previous_filename: Option<String>,
+    status: Option<String>,
+    patch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SourceResponse {
+    errors: Option<Vec<IgnoredAny>>,
+    data: Option<SourceData>,
+}
+
+#[derive(Deserialize)]
+struct SourceData {
+    repository: Option<SourceRepository>,
+}
+
+#[derive(Deserialize)]
+struct SourceRepository {
+    commit: Option<GitObject>,
+    #[serde(default)]
+    source: SourceLookup,
+}
+
+/// GitHub returns null for a missing path. An omitted selection is a broken response.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum SourceLookup {
+    #[default]
+    #[serde(skip)]
+    Omitted,
+    Missing,
+    Found(GitObject),
+}
+
+#[derive(Deserialize)]
+struct GitObject {
+    #[serde(rename = "__typename")]
+    kind: Option<String>,
+    oid: Option<String>,
+    #[serde(rename = "byteSize")]
+    byte_size: Option<u64>,
+}
 
 impl GithubClient {
     pub(super) async fn read_commit_detail_at(
@@ -45,10 +123,15 @@ impl GithubClient {
         let (owner, name) = repository_name
             .split_once('/')
             .ok_or_else(|| invalid("repository omits owner"))?;
-        let payload = json!({"query":SOURCE_QUERY,"variables":{
-            "owner":owner,"name":name,"commit":request.commit,
-            "expression":format!("{}:{}", request.commit, request.path)
-        }});
+        let payload = super::GraphQuery {
+            query: SOURCE_QUERY,
+            variables: SourceVariables {
+                owner,
+                name,
+                commit: &request.commit,
+                expression: format!("{}:{}", request.commit, request.path),
+            },
+        };
         let commit = request.commit.clone();
         let identity = remote_result(
             self.send(
@@ -107,20 +190,20 @@ impl GithubClient {
         );
         remote_result(
             self.send(api_request, move |response| {
-                let value: Value = response.into_json()?;
-                let base = value.pointer("/base_commit/sha").and_then(Value::as_str);
-                let merge_base = value
-                    .pointer("/merge_base_commit/sha")
-                    .and_then(Value::as_str)
+                let comparison: ComparisonResponse = response.into_json()?;
+                let base = comparison.base_commit.and_then(|commit| commit.sha);
+                let merge_base = comparison
+                    .merge_base_commit
+                    .and_then(|commit| commit.sha)
                     .filter(|identity| valid_object_id(identity))
                     .ok_or_else(|| invalid("comparison omitted immutable merge base"))?;
-                if base != Some(request.base.as_str()) {
+                if base.as_deref() != Some(request.base.as_str()) {
                     return Err(invalid("comparison changed captured base commit"));
                 }
                 Ok(ReviewComparison {
                     base: request.base,
                     head: request.head,
-                    merge_base: merge_base.into(),
+                    merge_base,
                 })
             })
             .await,
@@ -129,15 +212,12 @@ impl GithubClient {
 }
 
 fn decode_commit_pages(
-    value: Value,
+    pages: Vec<CommitPage>,
     requested_commit: &str,
 ) -> Result<ReviewCommitDetail, RemoteFailure> {
-    let pages = value
-        .as_array()
-        .ok_or_else(|| invalid("commit detail pages are not a collection"))?;
     let mut detail: Option<ReviewCommitDetail> = None;
     for page in pages {
-        let mut next = decode_commit_detail(page.clone(), requested_commit)?;
+        let mut next = decode_commit_detail(page, requested_commit)?;
         if let Some(previous) = &mut detail {
             if previous.parent != next.parent || previous.subject != next.subject {
                 return Err(invalid("commit detail metadata changed during pagination"));
@@ -151,32 +231,29 @@ fn decode_commit_pages(
 }
 
 fn decode_commit_detail(
-    value: Value,
+    page: CommitPage,
     requested_commit: &str,
 ) -> Result<ReviewCommitDetail, RemoteFailure> {
-    let commit = value
-        .get("sha")
-        .and_then(Value::as_str)
-        .filter(|commit| *commit == requested_commit && valid_object_id(commit))
+    let commit = page
+        .sha
+        .filter(|commit| commit == requested_commit && valid_object_id(commit))
         .ok_or_else(|| invalid("commit detail changed captured commit identity"))?;
-    let parents = value
-        .get("parents")
-        .and_then(Value::as_array)
+    let parents = page
+        .parents
         .ok_or_else(|| invalid("commit detail omitted parent identities"))?;
     let parent = parents
-        .first()
+        .into_iter()
+        .next()
         .map(|parent| {
             parent
-                .get("sha")
-                .and_then(Value::as_str)
+                .sha
                 .filter(|identity| valid_object_id(identity))
-                .map(str::to_owned)
                 .ok_or_else(|| invalid("commit detail contains an invalid parent identity"))
         })
         .transpose()?;
-    let message = value
-        .pointer("/commit/message")
-        .and_then(Value::as_str)
+    let message = page
+        .commit
+        .and_then(|commit| commit.message)
         .ok_or_else(|| invalid("commit detail omitted its message"))?;
     let subject = message
         .lines()
@@ -186,33 +263,27 @@ fn decode_commit_detail(
     if subject.is_empty() {
         return Err(invalid("commit detail has an invalid subject"));
     }
-    let file = value
-        .get("files")
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid("commit detail omitted changed files"))?;
-    let file = file
-        .iter()
+    let file = page
+        .files
+        .ok_or_else(|| invalid("commit detail omitted changed files"))?
+        .into_iter()
         .map(|file| {
             let path = file
-                .get("filename")
-                .and_then(Value::as_str)
+                .filename
                 .filter(|path| valid_path(path))
                 .ok_or_else(|| invalid("commit detail contains an invalid file path"))?;
-            let previous_path = file
-                .get("previous_filename")
-                .and_then(Value::as_str)
-                .map(|path| {
-                    valid_path(path)
-                        .then(|| path.to_owned())
-                        .ok_or_else(|| invalid("commit detail contains an invalid previous path"))
-                })
-                .transpose()?;
+            if file
+                .previous_filename
+                .as_deref()
+                .is_some_and(|path| !valid_path(path))
+            {
+                return Err(invalid("commit detail contains an invalid previous path"));
+            }
             let status = file
-                .get("status")
-                .and_then(Value::as_str)
+                .status
                 .filter(|status| {
                     matches!(
-                        *status,
+                        status.as_str(),
                         "added"
                             | "removed"
                             | "modified"
@@ -223,17 +294,16 @@ fn decode_commit_detail(
                     )
                 })
                 .ok_or_else(|| invalid("commit detail contains an invalid file status"))?;
-            let patch = file.get("patch").and_then(Value::as_str).map(str::to_owned);
             Ok(ReviewCommitFile {
-                path: path.into(),
-                previous_path,
-                status: status.into(),
-                patch,
+                path,
+                previous_path: file.previous_filename,
+                status,
+                patch: file.patch,
             })
         })
         .collect::<Result<Vec<_>, RemoteFailure>>()?;
     Ok(ReviewCommitDetail {
-        commit: commit.into(),
+        commit,
         parent,
         subject: subject.into(),
         file,
@@ -247,48 +317,41 @@ fn valid_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn decode_identity(value: Value, commit: &str) -> Result<Option<(String, usize)>, RemoteFailure> {
-    if value
-        .get("errors")
-        .and_then(Value::as_array)
-        .is_some_and(|errors| !errors.is_empty())
-    {
+fn decode_identity(
+    response: SourceResponse,
+    commit: &str,
+) -> Result<Option<(String, usize)>, RemoteFailure> {
+    if response.errors.is_some_and(|errors| !errors.is_empty()) {
         return Err(invalid("immutable source GraphQL read returned errors"));
     }
-    let repository = value
-        .pointer("/data/repository")
-        .filter(|value| value.is_object())
+    let repository = response
+        .data
+        .and_then(|data| data.repository)
         .ok_or_else(|| invalid("immutable source repository is unavailable"))?;
-    if repository
-        .pointer("/commit/__typename")
-        .and_then(Value::as_str)
-        != Some("Commit")
-        || repository.pointer("/commit/oid").and_then(Value::as_str) != Some(commit)
-    {
+    if !repository.commit.is_some_and(|object| {
+        object.kind.as_deref() == Some("Commit") && object.oid.as_deref() == Some(commit)
+    }) {
         return Err(invalid("immutable source commit is unavailable"));
     }
-    let source = repository
-        .get("source")
-        .ok_or_else(|| invalid("source lookup omitted result"))?;
-    if source.is_null() {
-        return Ok(None);
-    }
-    if source.get("__typename").and_then(Value::as_str) != Some("Blob") {
+    let source = match repository.source {
+        SourceLookup::Omitted => return Err(invalid("source lookup omitted result")),
+        SourceLookup::Missing => return Ok(None),
+        SourceLookup::Found(source) => source,
+    };
+    if source.kind.as_deref() != Some("Blob") {
         return Err(invalid("repository path is not a Git blob"));
     }
     let blob = source
-        .get("oid")
-        .and_then(Value::as_str)
+        .oid
         .filter(|identity| valid_object_id(identity))
         .ok_or_else(|| invalid("source omitted immutable blob identity"))?;
     let size = source
-        .get("byteSize")
-        .and_then(Value::as_u64)
+        .byte_size
         .and_then(|size| usize::try_from(size).ok())
         .ok_or_else(|| {
             invalid("source byteSize is missing or exceeds this platform's addressable size")
         })?;
-    Ok(Some((blob.into(), size)))
+    Ok(Some((blob, size)))
 }
 
 fn invalid(message: impl Into<String>) -> RemoteFailure {

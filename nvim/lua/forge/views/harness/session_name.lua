@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
@@ -29,9 +30,9 @@ function M.rename(state, name, model, refresh)
   end
   local function save(value, generated)
     if not current() then return end
-    client.request({ session_id = session_id, method = "session.active.rename", params = {
+    rpc.active.rename(session_id, {
       session_id = session_id, name = value, expected_name = generated and previous_name or nil,
-    } }, function(result, failure)
+    }, function(result, failure)
       if not current() then return end
       state.rename_status = nil
       if failure then
@@ -47,7 +48,7 @@ function M.rename(state, name, model, refresh)
   name = vim.trim(name)
   if name ~= "" then save(name, false) return end
   progress("Generating session name…")
-  client.request({ session_id = session_id, method = "session.active.document", params = { operation = "session_name", model = model } },
+  rpc.active.document(session_id, { operation = "session_name", model = model },
     function(result, failure)
       if not current() then return end
       if failure then

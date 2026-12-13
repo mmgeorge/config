@@ -23,6 +23,18 @@ use tracing::{Instrument, instrument::WithSubscriber};
 
 const CHECK_HISTORY_VERSION: u32 = crate::storage::state::VERSION;
 
+#[derive(serde::Serialize)]
+struct ExecutionFailure<'a> {
+    run_id: &'a str,
+    error: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct SavedRecord<'a> {
+    version: u32,
+    run: &'a CheckRun,
+}
+
 /// Binds check history to one session, workspace, and storage location.
 pub struct CheckSupervisorContext {
     /// Execute workspace-defined commands under this session's cancellation scope.
@@ -559,7 +571,7 @@ impl CheckSupervisor {
             .with_context(|| format!("unknown check run {id}"))
     }
 
-    pub(crate) fn active_summaries(&self) -> Result<serde_json::Value> {
+    pub(super) fn active_summaries(&self) -> Result<super::response::ActiveRuns> {
         let state = self
             .state
             .lock()
@@ -570,10 +582,14 @@ impl CheckSupervisor {
             .filter(|run| matches!(run.state, CheckState::Pending | CheckState::Running))
             .map(|run| super::response::summary(run))
             .collect();
-        Ok(serde_json::json!({"runs":runs}))
+        Ok(super::response::ActiveRuns { runs })
     }
 
-    pub(crate) async fn status_summary(&self, id: &str, wait_ms: u64) -> Result<serde_json::Value> {
+    pub(super) async fn status_summary(
+        &self,
+        id: &str,
+        wait_ms: u64,
+    ) -> Result<super::response::Summary> {
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms.min(60_000));
         loop {
@@ -600,7 +616,7 @@ impl CheckSupervisor {
         }
     }
 
-    fn status_summary_now(&self, id: &str) -> Result<serde_json::Value> {
+    fn status_summary_now(&self, id: &str) -> Result<super::response::Summary> {
         let state = self
             .state
             .lock()
@@ -2943,7 +2959,10 @@ impl CheckSupervisor {
                 supervisor.trace.record(
                     &supervisor.session_id,
                     "checks.execution_failed",
-                    serde_json::json!({"run_id":task_id,"error":error}),
+                    ExecutionFailure {
+                        run_id: &task_id,
+                        error,
+                    },
                 );
             }
             drop(ticket);
@@ -2973,18 +2992,17 @@ pub(super) fn saved_record(path: &Path, directory_name: &str) -> Result<Option<C
 /// The replacement is synced before the rename, so a crash leaves either the previous record or
 /// the complete new one, never a renamed file whose contents had not reached the disk.
 pub(super) fn write_record(path: &Path, run: &CheckRun) -> Result<()> {
-    if path.exists() {
-        let existing: serde_json::Value = crate::codec::from_slice(&std::fs::read(path)?)?;
-        if existing["version"] == CHECK_HISTORY_VERSION {
-            let previous: CheckRun = crate::codec::from_value(existing["run"].clone())?;
-            ensure!(previous.owner == run.owner, "check ownership cannot change");
-        }
+    if path.exists()
+        && let Some(previous) = saved_record(path, &run.id)?
+    {
+        ensure!(previous.owner == run.owner, "check ownership cannot change");
     }
     std::fs::create_dir_all(path.parent().context("check history path has no parent")?)?;
     let temporary = path.with_extension("tmp");
-    let encoded = crate::codec::to_vec(
-        &serde_json::json!({"version":CHECK_HISTORY_VERSION,"run":crate::codec::to_value(run)?}),
-    )?;
+    let encoded = crate::codec::to_vec(&SavedRecord {
+        version: CHECK_HISTORY_VERSION,
+        run,
+    })?;
     let mut file = std::fs::File::create(&temporary)?;
     std::io::Write::write_all(&mut file, &encoded)?;
     file.sync_all()?;
@@ -3086,11 +3104,8 @@ pub(crate) mod test_support {
             },
         )?;
         run.id = run_id.to_owned();
-        let receipt = serde_json::json!({
-            "scope":scope, "call_id":run_id, "request":RunRequest::default(),
-            "run_id":run_id, "state":"admitted"
-        });
-        runner.queue_tool(&run, &crate::codec::to_vec(&receipt)?)?;
+        let receipt = super::super::owner::admitted_receipt(scope, run_id)?;
+        runner.queue_tool(&run, &receipt)?;
         let cancellation = runner
             .state
             .lock()

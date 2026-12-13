@@ -130,7 +130,6 @@ mod tests {
         TextUpdate, ToolCompletion, ToolDescriptor, ToolInputUpdate, ToolItemEvent, ToolOutcome,
         TurnEvent, turn::TurnStarted,
     };
-    use serde_json::Value;
 
     /// Give each fixture a real owned turn before the operation under test.
     fn open_fixture_turn(
@@ -239,7 +238,7 @@ mod tests {
                     name: "exec".into(),
                     title: title.into(),
                     semantics: Default::default(),
-                    arguments: InspectableArguments::new(Value::Null),
+                    arguments: InspectableArguments::absent(),
                 },
             ))),
             at,
@@ -362,10 +361,23 @@ mod tests {
         let saved = store
             .load_exchange(&exchange.id)?
             .context("saved approval owner")?;
-        assert_eq!(
-            serde_json::to_value(&saved.approval_resolution)?,
-            serde_json::to_value(&exchange.approval_resolution)?
-        );
+        assert_eq!(saved.approval_resolution.len(), 2);
+        for (event, (id, at)) in saved
+            .approval_resolution
+            .iter()
+            .zip([("first", 43), ("second", 44)])
+        {
+            let PermissionApprovalEvent::Resolved(resolution) = event else {
+                anyhow::bail!("saved approval was not resolved")
+            };
+            assert_eq!(resolution.request_id.as_str(), id);
+            assert_eq!(resolution.resolved_at_ms, at);
+            assert!(resolution.targets.is_empty());
+            assert!(
+                matches!(&resolution.scope, ApprovalScope::Turn{thread_id,turn_id}
+                if thread_id == &address.thread_id && turn_id == &address.turn_id)
+            );
+        }
         Ok(())
     }
 

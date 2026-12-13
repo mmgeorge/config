@@ -77,4 +77,24 @@ function mock_client.respond(responses, options)
   return requests
 end
 
+---Answer a queue read with an empty initial state or the supplied host snapshot.
+---@param request RecordedRequest
+---@param snapshot? {revision?:integer, suspended?:boolean, messages?:table[], control_revision?:integer}
+function mock_client.input_snapshot(request, snapshot)
+  assert(request.spec.method == "session.active.input.get", "expected an input read")
+  assert(request.callback)(vim.tbl_extend("force", { revision = 0, suspended = false, messages = {} }, snapshot or {}))
+end
+
+---Acknowledge a specific mutation even if newer requests have already arrived.
+---@param request RecordedRequest
+---@param revision integer
+---@param changes? {upsert?:table[], removed?:string[], error?:string, snapshot?:table}
+function mock_client.input_receipt(request, revision, changes)
+  assert(request.spec.method == "session.active.input.apply", "expected an input mutation")
+  local receipt = vim.tbl_extend("force", {
+    revision = revision, operation_id = assert(request.spec.params.id), upsert = {}, removed = {},
+  }, changes or {})
+  assert(request.callback)(receipt)
+end
+
 return mock_client

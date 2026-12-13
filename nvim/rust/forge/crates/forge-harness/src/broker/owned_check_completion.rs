@@ -70,7 +70,11 @@ impl OwnedCheckCompletion {
                     events: vec![SessionEvent {
                         session_id: session_id.to_owned(),
                         event: "provider_event".into(),
-                        payload: json!({"kind":"error","text":format!("Automatic checks failed: {error:#}")}),
+                        payload: serde_json::to_value(ProviderErrorEvent {
+                            kind: "error",
+                            text: format!("Automatic checks failed: {error:#}"),
+                        })
+                        .expect("provider error contains only text"),
                     }],
                 }));
             }

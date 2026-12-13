@@ -1,4 +1,5 @@
 //! Stage authenticated question-tool effects until the owner has applied same-step lifecycle transitions.
+use crate::exchange::diagnostics::ExchangeTrace;
 use crate::provider::ScopeOwner;
 
 use super::{
@@ -166,9 +167,16 @@ fn trace_call(
     session: &str,
     step: u64,
 ) {
-    trace.record(session, "exchange.question.tool_admission", serde_json::json!({
-        "operation_id":operation,"scope":call.map(QuestionToolCall::scope),"call_id":call.map(QuestionToolCall::call_id),"update_step":step,
-    }));
+    trace.record(
+        session,
+        "exchange.question.tool_admission",
+        ExchangeTrace::QuestionTool {
+            operation_id: operation,
+            scope: call.map(QuestionToolCall::scope),
+            call_id: call.map(QuestionToolCall::call_id),
+            update_step: step,
+        },
+    );
 }
 
 /// Retain the original response category in correlated logs even when its observer has disconnected.
@@ -183,6 +191,15 @@ fn respond<T>(
     let changed = result.is_ok();
     let code = result.as_ref().err().map(QuestionEventError::code);
     let observed = reply.send(result).is_ok();
-    trace.record(session, "exchange.question.response", serde_json::json!({"operation_id":operation,"observed":observed,"error_code":code,"update_step":step}));
+    trace.record(
+        session,
+        "exchange.question.response",
+        ExchangeTrace::QuestionResponse {
+            operation_id: operation,
+            observed,
+            error_code: code,
+            update_step: step,
+        },
+    );
     changed
 }

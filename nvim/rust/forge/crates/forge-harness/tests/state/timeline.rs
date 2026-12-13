@@ -195,10 +195,7 @@ fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements()
         entry("last", "last"),
         entry("other", "other"),
     ];
-    let mut replica: Vec<_> = original
-        .iter()
-        .map(|entry| forge_protocol::codec::to_value(entry).unwrap())
-        .collect();
+    let mut replica = original.clone();
     let mut stream = TimelineStream::new("session".into());
     stream.initialize(original).unwrap();
     let next = vec![
@@ -209,12 +206,12 @@ fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements()
     ];
     let patch = stream.reconcile(next.clone()).unwrap();
     let published = |id: &str| {
-        let entry = stream
+        stream
             .entry_list()
             .iter()
             .find(|entry| entry.id() == id)
-            .unwrap();
-        forge_protocol::codec::to_value(entry).unwrap()
+            .unwrap()
+            .clone()
     };
     for operation in patch.operation {
         match operation {
@@ -229,8 +226,8 @@ fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements()
         }
     }
     assert_eq!(
-        serde_json::Value::Array(replica),
-        forge_protocol::codec::to_value(&next).unwrap()
+        serde_json::to_vec(&replica).unwrap(),
+        serde_json::to_vec(&next).unwrap()
     );
     assert!(stream.reconcile(next).unwrap().is_empty());
 }

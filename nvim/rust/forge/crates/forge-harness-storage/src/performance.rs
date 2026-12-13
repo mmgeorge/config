@@ -59,7 +59,7 @@ FROM matched t WHERE used_in_session
 "#;
 
 /// Identify a model group by the configuration recorded with its turns.
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(serde::Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct ModelGroup {
     provider: String,
     model: Option<String>,
@@ -68,11 +68,11 @@ struct ModelGroup {
 }
 
 /// Describe one model group's medians across the selected periods.
-#[derive(Serialize)]
+#[derive(serde::Deserialize, Serialize)]
 pub struct ModelPerformance {
     #[serde(flatten)]
     group: ModelGroup,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_timing_supported: bool,
     session: TurnTiming,
     day: TurnTiming,
@@ -80,7 +80,7 @@ pub struct ModelPerformance {
     month: TurnTiming,
 }
 
-#[derive(Serialize)]
+#[derive(serde::Deserialize, Serialize)]
 struct TurnTiming {
     first_output_ms: Option<i64>,
     first_tool_ms: Option<i64>,

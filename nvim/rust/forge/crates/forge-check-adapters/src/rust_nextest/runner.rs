@@ -294,10 +294,6 @@ impl CheckAdapter for RustNextestAdapter {
     fn kind(&self) -> &'static str {
         "rust_nextest"
     }
-    /// Include all build and execution options in evidence identity.
-    fn evidence_identity(&self) -> serde_json::Value {
-        serde_json::json!({"kind":self.kind(),"options":self.options})
-    }
 }
 
 #[async_trait::async_trait]
@@ -619,23 +615,28 @@ mod tests {
     #[test]
     fn package_scope_uses_metadata_for_both_discovery_and_execution() {
         let adapter = RustNextestAdapter::new(RustNextestOptions::default()).unwrap();
-        let metadata = serde_json::json!({
-            "metadata": {"forge": {"package-scoped-nextest": true}},
-            "workspace_root": "repo",
-            "workspace_members": ["core", "other"],
-            "packages": [
-                {"id":"core","name":"core","manifest_path":"repo/core/Cargo.toml","targets":[
-                    {"kind":["lib"],"name":"custom","src_path":"repo/core/src/lib.rs","test":true},
-                    {"kind":["test"],"name":"behavior","src_path":"repo/core/tests/behavior.rs","test":true}
-                ]},
-                {"id":"other","name":"other","manifest_path":"repo/other/Cargo.toml","targets":[
-                    {"kind":["lib"],"name":"other","src_path":"repo/other/src/lib.rs","test":true}
-                ]}
-            ]
+        let library = |name: &str| workspace::Package {
+            id: name.into(),
+            name: name.into(),
+            directory: format!("repo/{name}").into(),
+            targets: vec![workspace::Target {
+                binary: name.into(),
+                name: name.into(),
+                source: format!("repo/{name}/src/lib.rs").into(),
+            }],
+        };
+        let mut core = library("core");
+        core.targets[0].name = "custom".into();
+        core.targets.push(workspace::Target {
+            binary: "core::behavior".into(),
+            name: "behavior".into(),
+            source: "repo/core/tests/behavior.rs".into(),
         });
-        let mut workspace =
-            WorkspaceModel::parse(&metadata.to_string(), &adapter.build, &|_| unreachable!())
-                .unwrap();
+        let mut workspace = WorkspaceModel {
+            root: "repo".into(),
+            package_scoped_nextest: true,
+            packages: vec![core, library("other")],
+        };
         let selection = |ids: &[&str], workspace: &WorkspaceModel| {
             let selection = TestSelection {
                 ids: ids

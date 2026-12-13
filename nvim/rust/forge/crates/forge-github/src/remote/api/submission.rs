@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{ApiRequest, GithubClient, remote_result};
 use crate::{
@@ -24,6 +23,42 @@ pub struct ReviewSubmissionContext {
     pub pending_comment: Vec<PendingReviewMember>,
 }
 
+#[derive(Deserialize)]
+struct PullRequest {
+    number: u64,
+    head: Head,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct Review {
+    id: u64,
+    state: String,
+    user: Reviewer,
+}
+
+#[derive(Deserialize)]
+struct Reviewer {
+    node_id: String,
+}
+
+#[derive(Deserialize)]
+struct ReviewComment {
+    id: u64,
+    node_id: String,
+    body: String,
+    path: String,
+    commit_id: String,
+    position: Option<u32>,
+    line: Option<u32>,
+    side: Option<String>,
+    in_reply_to_id: Option<u64>,
+}
+
 impl GithubClient {
     pub async fn submission_context(
         &self,
@@ -43,25 +78,21 @@ impl GithubClient {
         }
         let actor = self.read_actor(repository.clone()).await?;
         let prefix = format!("repos/{}/pulls/{number}", repository.repository_name());
-        let parent = self.submission_json_at(&repository, prefix.clone()).await?;
-        if parent.get("number").and_then(Value::as_u64) != Some(number) {
+        let parent: PullRequest = self.submission_json_at(&repository, prefix.clone()).await?;
+        if parent.number != number {
             return Err(invalid("review submission parent identity changed"));
         }
-        let commit_id = parent
-            .pointer("/head/sha")
-            .and_then(Value::as_str)
-            .filter(|identity| valid_object_id(identity))
-            .ok_or_else(|| invalid("PR head identity is unavailable"))?
-            .to_owned();
-        drop(parent);
+        let commit_id = parent.head.sha;
+        if !valid_object_id(&commit_id) {
+            return Err(invalid("PR head identity is unavailable"));
+        }
         let pending_comment = if let Some(review) = pending_review_id {
-            let observed = self
+            let observed: Review = self
                 .submission_json_at(&repository, format!("{prefix}/reviews/{review}"))
                 .await?;
-            if observed.get("id").and_then(Value::as_u64) != Some(review)
-                || observed.get("state").and_then(Value::as_str) != Some("PENDING")
-                || observed.pointer("/user/node_id").and_then(Value::as_str)
-                    != Some(actor.node_id.as_str())
+            if observed.id != review
+                || observed.state != "PENDING"
+                || observed.user.node_id != actor.node_id
             {
                 return Err(invalid("pending review identity, state, or actor changed"));
             }
@@ -91,11 +122,11 @@ impl GithubClient {
 }
 
 impl GithubClient {
-    async fn submission_json_at(
+    async fn submission_json_at<Response: serde::de::DeserializeOwned>(
         &self,
         repository: &GithubRepositoryId,
         endpoint: String,
-    ) -> Result<Value, RemoteFailure> {
+    ) -> Result<Response, RemoteFailure> {
         remote_result(
             self.send(
                 ApiRequest::get(repository.hostname(), endpoint),
@@ -124,12 +155,9 @@ impl GithubClient {
             );
             let members = remote_result(
                 self.send(api_request, |response| {
-                    let value: Value = response.into_json()?;
-                    let record = value
-                        .as_array()
-                        .ok_or_else(|| invalid("pending review comments are not a collection"))?;
-                    record
-                        .iter()
+                    response
+                        .into_json::<Vec<ReviewComment>>()?
+                        .into_iter()
                         .map(decode_member)
                         .collect::<Result<Vec<_>, _>>()
                 })
@@ -156,44 +184,26 @@ impl GithubClient {
     }
 }
 
-fn decode_member(record: &Value) -> Result<PendingReviewMember, RemoteFailure> {
-    let text = |field| {
-        record
-            .get(field)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| invalid(format!("pending review comment omitted {field}")))
-    };
-    let coordinate = |field| match record.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .filter(|value| *value > 0 && *value <= u32::MAX as u64)
-            .map(|value| Some(value as u32))
-            .ok_or_else(|| invalid("invalid pending review coordinate")),
-    };
-    let id = record
-        .get("id")
-        .and_then(Value::as_u64)
-        .filter(|id| *id > 0)
-        .ok_or_else(|| invalid("pending review comment omitted identity"))?;
-    let commit_id = text("commit_id")?;
-    if !valid_object_id(&commit_id) {
+fn decode_member(record: ReviewComment) -> Result<PendingReviewMember, RemoteFailure> {
+    if record.id == 0 {
+        return Err(invalid("pending review comment omitted identity"));
+    }
+    if !valid_object_id(&record.commit_id) {
         return Err(invalid("pending review comment omitted commit identity"));
     }
+    if record.position == Some(0) || record.line == Some(0) {
+        return Err(invalid("invalid pending review coordinate"));
+    }
     Ok(PendingReviewMember {
-        id,
-        node_id: text("node_id")?,
-        body: text("body")?,
-        path: text("path")?,
-        commit_id,
-        position: coordinate("position")?,
-        line: coordinate("line")?,
-        side: record
-            .get("side")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        in_reply_to: record.get("in_reply_to_id").and_then(Value::as_u64),
+        id: record.id,
+        node_id: record.node_id,
+        body: record.body,
+        path: record.path,
+        commit_id: record.commit_id,
+        position: record.position,
+        line: record.line,
+        side: record.side,
+        in_reply_to: record.in_reply_to_id,
     })
 }
 

@@ -2,7 +2,7 @@
 
 pub mod comment;
 mod completion;
-mod draft;
+pub mod draft;
 pub mod issue_store;
 pub mod lease;
 pub mod metadata;

@@ -284,45 +284,43 @@ impl CopilotTerminalMonitor {
                     let Some(session) = session.upgrade() else {
                         return;
                     };
-                    let result =
-                        async {
-                            // Refresh once at attachment; refreshing on each notification would
-                            // manufacture another notification and create a feedback loop.
-                            if first {
-                                session
-                                    .rpc()
-                                    .tasks()
-                                    .refresh()
-                                    .trace_request("session.tasks.refresh")
-                                    .await
-                                    .context("refresh Copilot background terminals")?;
-                            }
-                            let result = session
+                    let result = async {
+                        // Refresh once at attachment; refreshing on each notification would
+                        // manufacture another notification and create a feedback loop.
+                        if first {
+                            session
                                 .rpc()
                                 .tasks()
-                                .list()
-                                .trace_request("session.tasks.list")
+                                .refresh()
+                                .trace_request("session.tasks.refresh")
                                 .await
-                                .context("list Copilot background terminals")?;
-                            Ok(crate::task::parse_snapshot(&serde_json::to_value(result)?)
-                                .map_err(|error| {
-                                    ProviderError::from(
-                                        forge_provider_api::ProviderFailure::terminal_inventory(
-                                            forge_provider_api::ProviderOperation::TerminalList,
-                                            error,
-                                        ),
-                                    )
-                                })?)
+                                .context("refresh Copilot background terminals")?;
                         }
-                        .await
-                        .map_err(|error: anyhow::Error| {
-                            error.downcast::<ProviderError>().unwrap_or_else(|_| {
-                                native_failure(
+                        let result = session
+                            .rpc()
+                            .tasks()
+                            .list()
+                            .trace_request("session.tasks.list")
+                            .await
+                            .context("list Copilot background terminals")?;
+                        Ok(crate::task::parse_snapshot(&result.tasks).map_err(|error| {
+                            ProviderError::from(
+                                forge_provider_api::ProviderFailure::terminal_inventory(
                                     forge_provider_api::ProviderOperation::TerminalList,
-                                    forge_provider_api::ProviderFailureKind::Runtime,
-                                )
-                            })
-                        });
+                                    error,
+                                ),
+                            )
+                        })?)
+                    }
+                    .await
+                    .map_err(|error: anyhow::Error| {
+                        error.downcast::<ProviderError>().unwrap_or_else(|_| {
+                            native_failure(
+                                forge_provider_api::ProviderOperation::TerminalList,
+                                forge_provider_api::ProviderFailureKind::Runtime,
+                            )
+                        })
+                    });
                     first = false;
                     let result = match result {
                         Ok(mut snapshot) => {

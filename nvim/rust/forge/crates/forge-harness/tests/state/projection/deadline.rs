@@ -9,8 +9,18 @@ use std::{
     time::Duration,
 };
 
+#[derive(serde::Deserialize)]
+struct SubmissionStage {
+    plan_id: String,
+    operation_id: String,
+    stage_item: Option<String>,
+    status: String,
+    remaining_ms: f64,
+    duration_ms: f64,
+}
+
 #[derive(Default)]
-struct Stages(Mutex<Vec<serde_json::Value>>);
+struct Stages(Mutex<Vec<SubmissionStage>>);
 
 impl PlanTrace for Stages {
     fn is_enabled(&self) -> bool {
@@ -20,7 +30,10 @@ impl PlanTrace for Stages {
     fn record_ref(&self, session: &str, event: &str, payload: &serde_json::Value) {
         assert_eq!(session, "session");
         if event == "plan.submit.stage" {
-            self.0.lock().unwrap().push(payload.clone());
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde::Deserialize::deserialize(payload).expect("submission stage"));
         }
     }
 }
@@ -55,14 +68,14 @@ async fn submission_handoff_preserves_the_remaining_budget_and_records_the_inter
     assert!(
         stages
             .iter()
-            .all(|row| row["operation_id"] == "call" && row["plan_id"] == "plan")
+            .all(|row| row.operation_id == "call" && row.plan_id == "plan")
     );
-    assert_eq!(stages[0]["stage_item"], "src/lib.rs");
-    assert_eq!(stages[1]["status"], "completed");
-    assert_eq!(stages[2]["status"], "started");
-    assert_eq!(stages[3]["stage_item"], "rust-test");
-    assert_eq!(stages[3]["status"], "interrupted");
-    assert_eq!(stages[3]["remaining_ms"], 0.0);
-    assert_eq!(stages[3]["duration_ms"], 3000.0);
+    assert_eq!(stages[0].stage_item.as_deref(), Some("src/lib.rs"));
+    assert_eq!(stages[1].status, "completed");
+    assert_eq!(stages[2].status, "started");
+    assert_eq!(stages[3].stage_item.as_deref(), Some("rust-test"));
+    assert_eq!(stages[3].status, "interrupted");
+    assert_eq!(stages[3].remaining_ms, 0.0);
+    assert_eq!(stages[3].duration_ms, 3000.0);
     Ok(())
 }

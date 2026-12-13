@@ -24,20 +24,20 @@ impl ConfigurationRoute {
             "session.active.check.editing.set" => Some(Self::CheckEditing),
             "session.active.tui_test.toggle" => Some(Self::TuiTest),
             "session.active.input.timeout.configure" => Some(Self::InputTimeouts),
-            "session.active.configure"
-                if request.params.as_object().is_some_and(|fields| {
-                    fields
-                        .keys()
-                        .any(|key| matches!(key.as_str(), "check_timing" | "automatic_checks"))
-                        && fields.keys().all(|key| {
-                            matches!(
-                                key.as_str(),
-                                "check_timing" | "automatic_checks" | "operation_id"
-                            )
-                        })
-                }) =>
-            {
-                Some(Self::CheckPreferences)
+            "session.active.configure" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct PreferenceKeys {
+                    #[serde(default, deserialize_with = "supplied")]
+                    check_timing: Option<serde::de::IgnoredAny>,
+                    #[serde(default, deserialize_with = "supplied")]
+                    automatic_checks: Option<serde::de::IgnoredAny>,
+                    #[serde(rename = "operation_id")]
+                    _operation_id: Option<serde::de::IgnoredAny>,
+                }
+                let keys = PreferenceKeys::deserialize(&request.params).ok()?;
+                (keys.check_timing.is_some() || keys.automatic_checks.is_some())
+                    .then_some(Self::CheckPreferences)
             }
             _ => None,
         }
@@ -55,15 +55,25 @@ pub(super) async fn apply(
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {
-    let mut fields = request
-        .params
-        .as_object()
-        .cloned()
-        .context("configuration parameters must be an object")?;
-    let id = match fields.remove("operation_id") {
-        Some(value) => CommandId::new(value.as_str().context("operation_id must be a string")?)?,
-        None => CommandId::new(uuid::Uuid::new_v4().to_string())?,
-    };
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PolicyRequest<T> {
+        #[serde(default, rename = "operation_id")]
+        _operation_id: Option<serde::de::IgnoredAny>,
+        #[serde(flatten)]
+        patch: T,
+    }
+    ensure!(
+        request.params.is_object(),
+        "configuration parameters must be an object"
+    );
+    let identity =
+        OperationIdentity::deserialize(&request.params).context("operation_id must be a string")?;
+    let id = CommandId::new(
+        identity
+            .operation_id
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    )?;
     let change = match ConfigurationRoute::decode(request)
         .context("method is not a local configuration command")?
     {
@@ -73,20 +83,28 @@ pub(super) async fn apply(
             struct Selection {
                 enabled: bool,
             }
-            let Selection { enabled } = serde_json::from_value(Value::Object(fields))?;
+            let Selection { enabled } =
+                PolicyRequest::<Selection>::deserialize(&request.params)?.patch;
             ConfigurationChange::Permission(PermissionChange::SetCheckEditing { enabled })
         }
         ConfigurationRoute::TuiTest => {
-            ensure!(fields.is_empty(), "tui-test toggle takes no arguments");
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Toggle {
+                #[serde(rename = "operation_id")]
+                _operation_id: Option<serde::de::IgnoredAny>,
+            }
+            Toggle::deserialize(&request.params).context("tui-test toggle takes no arguments")?;
             ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
         }
         ConfigurationRoute::CheckPreferences => {
-            let patch: CheckPreferencesUpdate = serde_json::from_value(Value::Object(fields))?;
+            let patch =
+                PolicyRequest::<CheckPreferencesUpdate>::deserialize(&request.params)?.patch;
             ConfigurationChange::CheckPreferences(patch)
         }
         ConfigurationRoute::CheckOverrides => {
-            let values: crate::checks::CheckOverrides =
-                serde_json::from_value(Value::Object(fields))?;
+            let values =
+                PolicyRequest::<crate::checks::CheckOverrides>::deserialize(&request.params)?.patch;
             if let Some(previous) = controller.exchange_owner.command_status(id.clone()).await? {
                 let Command::ConfigureSession(ConfigurationChange::CheckPreferences(patch)) =
                     previous.request.command
@@ -114,7 +132,8 @@ pub(super) async fn apply(
             }
         }
         ConfigurationRoute::InputTimeouts => {
-            let patch: InputTimeoutConfiguration = serde_json::from_value(Value::Object(fields))?;
+            let patch =
+                PolicyRequest::<InputTimeoutConfiguration>::deserialize(&request.params)?.patch;
             ConfigurationChange::InputTimeouts(patch)
         }
     };

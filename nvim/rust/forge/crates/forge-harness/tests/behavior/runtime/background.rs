@@ -1,8 +1,12 @@
 use anyhow::{Context, Result};
+use forge_buffer::identity::{DocumentId, ViewId};
 use forge_diff::{cache::CacheLimits, engine::DiffEngine};
 use forge_git::store::RepositoryStore;
-use forge_harness::generation::{BackgroundContext, BackgroundManager, BackgroundRequest};
-use serde_json::json;
+use forge_harness::buffer::session::PresentationRequest;
+use forge_harness::generation::{
+    BackgroundContext, BackgroundManager, BackgroundPresentation, BackgroundRequest,
+    BackgroundTimelineRequest, TextGenerationConfig,
+};
 use std::sync::Arc;
 
 /// Create a mock background request for the fixture repository.
@@ -14,12 +18,22 @@ async fn background_request(
     Ok(BackgroundRequest {
         cancellation: forge_harness::generation::CancellationToken::new(),
         purpose: forge_harness::provider::TextGeneration::CommitMessage,
-        config: serde_json::from_value(json!({
-            "data_root":root.join("data"),
-            "provider":{"kind":"mock","command":[]},
-            "model":"mock-model",
-            "auto_compaction":{"enabled":false,"threshold_tokens":100000}
-        }))?,
+        config: TextGenerationConfig {
+            data_root: root.join("data"),
+            provider: forge_harness::provider::ProviderLaunch {
+                kind: forge_test::provider::catalog()
+                    .nonselectable_id()
+                    .context("missing mock provider")?,
+                command: Vec::new(),
+            },
+            model: "mock-model".into(),
+            reasoning_effort: None,
+            service_tier: Default::default(),
+            auto_compaction: forge_harness::session::AutoCompaction {
+                enabled: false,
+                threshold_tokens: 100000,
+            },
+        },
         context: BackgroundContext::read(repositories, &workspace.to_string_lossy()).await?,
         input: "A test diff".into(),
         delivery: None,
@@ -49,46 +63,50 @@ async fn background_hosts_keep_separate_conversations_and_reopen_each_others_his
     let reader = manager();
     let request = || background_request(root.path(), &workspace, &repositories);
     let first = writer.generate(request().await?).await?;
-    let timeline = |operation| {
-        json!({
-            "data_root":root.path().join("data"), "workspace":workspace,
-            "session_id":first.session_id, "presentation":operation,
-        })
+    let timeline = |operation| BackgroundTimelineRequest {
+        data_root: root.path().join("data"),
+        workspace: workspace.to_string_lossy().into_owned(),
+        session_id: Some(first.session_id.clone()),
+        presentation: Some(operation),
+        ..Default::default()
     };
-    let open = |name: &str| {
-        json!({
-            "operation":"open","document":name,"view":name,
-            "width":forge_buffer::width::WidthProfile::default()
-        })
+    let open = |name: &str| PresentationRequest::Open {
+        document: DocumentId(name.into()),
+        view: ViewId(name.into()),
+        width: Default::default(),
     };
     let opened = writer.timeline(timeline(open("writer"))).await?;
-    let revision = opened["result"]["transcript"]["revision"]
-        .as_u64()
-        .context("missing timeline revision")?;
+    let Some(BackgroundPresentation::Open(opened)) = opened.presentation() else {
+        anyhow::bail!("missing writer transcript");
+    };
+    let revision = opened.transcript.revision;
     let second = reader.generate(request().await?).await?;
     assert_ne!(second.session_id, first.session_id);
     forge_git::test_support::set_head_branch(&workspace, "other");
     let next = writer.generate(request().await?).await?;
     assert_eq!(next.session_id, first.session_id);
     let synced = writer
-        .timeline(timeline(json!({
-            "operation":"sync","document":"writer","revision":revision
-        })))
+        .timeline(timeline(PresentationRequest::Sync {
+            document: DocumentId("writer".into()),
+            revision,
+        }))
         .await?;
-    assert!(
-        synced["result"]["patch"]
-            .as_array()
-            .is_some_and(|patch| !patch.is_empty())
-            || !synced["result"]["snapshot"].is_null(),
-        "{synced}"
-    );
+    let Some(BackgroundPresentation::Sync(synced)) = synced.presentation() else {
+        anyhow::bail!("missing writer sync");
+    };
+    assert!(!synced.patch.is_empty() || synced.snapshot.is_some());
     writer.shutdown().await?;
     let reopened = reader.timeline(timeline(open("reader"))).await?;
+    let Some(BackgroundPresentation::Open(reopened)) = reopened.presentation() else {
+        anyhow::bail!("missing reopened transcript");
+    };
     assert!(
-        reopened["result"]["transcript"]["block"]
-            .to_string()
-            .contains("Current Background task: commit_message"),
-        "{reopened}"
+        reopened
+            .transcript
+            .block
+            .iter()
+            .flat_map(|block| block.text.rows())
+            .any(|row| row.contains("Current Background task: commit_message"))
     );
     reader.shutdown().await
 }

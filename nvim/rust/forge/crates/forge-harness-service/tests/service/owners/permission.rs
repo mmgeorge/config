@@ -1,5 +1,8 @@
-use super::{Client, Context, Duration, Result, descriptor, json, normal_completion, settled};
+use super::{Client, Context, Duration, Result, descriptor, normal_completion, settled};
 use forge_harness::exchange::ExchangeState;
+use forge_harness::protocol::configuration::{
+    ConfigurationState, ConfigureSession, PermissionChange, SetPermission,
+};
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
@@ -45,7 +48,7 @@ async fn assert_write_policy(
 async fn permission_refresh_updates_writes_without_disabling_unrelated_control_tools() -> Result<()>
 {
     let root = tempfile::tempdir()?;
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&root)?;
     let mut initialization = super::super::initialize(&root)?;
     let path = root.path().join("policy.json");
     initialization.permission_file = Some(path.display().to_string());
@@ -56,20 +59,34 @@ async fn permission_refresh_updates_writes_without_disabling_unrelated_control_t
     let mut client = Client::new(&service);
     let (session, _store) = client.open_with(initialization).await?;
 
-    std::fs::write(
-        &path,
-        r#"{"permission":{"edit":{".":"allow","blocked.md":"deny"}}}"#,
-    )?;
+    use forge_harness::permissions::document::{
+        PermissionDecision::{Allow, Deny},
+        PermissionDocument, serialize_permission_document, set_permission_rule,
+    };
+    let mut policy = PermissionDocument {
+        schema: None,
+        permission: Default::default(),
+    };
+    let save = |policy: &PermissionDocument| -> Result<()> {
+        std::fs::write(&path, serialize_permission_document(policy)?)?;
+        Ok(())
+    };
+    set_permission_rule(&mut policy, "edit", ".", Allow)?;
+    set_permission_rule(&mut policy, "edit", "blocked.md", Deny)?;
+    save(&policy)?;
     client.submit(&session, "write", "Write the file").await?;
     let turn = turns.recv().await.context("provider request missing")?;
     let request = &turn.request;
     assert_write_policy(request, "allowed.md", "blocked.md").await;
-    call_tool(request, "check_definition_list", json!({})).await?;
+    call_tool(
+        request,
+        "check_definition_list",
+        forge_test::provider::empty_arguments(),
+    )
+    .await?;
 
-    std::fs::write(
-        &path,
-        r#"{"permission":{"bash":{"git checkout":"deny"},"edit":{".":"allow","blocked.md":"deny"}}}"#,
-    )?;
+    set_permission_rule(&mut policy, "bash", "git checkout", Deny)?;
+    save(&policy)?;
     let read = authorize(
         request,
         "notes",
@@ -79,19 +96,24 @@ async fn permission_refresh_updates_writes_without_disabling_unrelated_control_t
     )
     .await;
     assert!(matches!(read, PermissionResponse::Allow), "{read:?}");
-    call_tool(request, "check_definition_list", json!({})).await?;
+    call_tool(
+        request,
+        "check_definition_list",
+        forge_test::provider::empty_arguments(),
+    )
+    .await?;
 
-    std::fs::write(
-        &path,
-        r#"{"permission":{"edit":{".":"allow","allowed.md":"deny"}}}"#,
-    )?;
+    policy.permission.clear();
+    set_permission_rule(&mut policy, "edit", ".", Allow)?;
+    set_permission_rule(&mut policy, "edit", "allowed.md", Deny)?;
+    save(&policy)?;
     assert_write_policy(request, "blocked.md", "allowed.md").await;
     turn.finish(normal_completion())?;
     service.sessions.shutdown(Duration::from_secs(5)).await
 }
 
-pub(super) fn toggle_write() -> serde_json::Value {
-    json!({"operation_id":"write-scope","change":{"kind":"toggle_write_enabled"}})
+pub(super) fn toggle_write() -> SetPermission {
+    SetPermission::new("write-scope", PermissionChange::ToggleWriteEnabled)
 }
 
 #[tokio::test]
@@ -109,15 +131,9 @@ async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Re
             ),
         )
         .await?;
-    let result = client
-        .call(
-            Some(session),
-            "session.active.permission.set",
-            toggle_write(),
-        )
-        .await?;
-    assert_eq!(result["state"], "failed", "{result}");
-    assert!(result["error_code"].is_string(), "{result}");
+    let result = client.rpc(Some(session), toggle_write()).await?;
+    assert_eq!(result.state, ConfigurationState::Failed, "{result:?}");
+    assert!(result.error_code.is_some(), "{result:?}");
     let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(exchanges[0].turn.len(), 1);
     let next = test.chat("Continue read-only").await?;
@@ -141,10 +157,9 @@ async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> 
     test.client.wait(&test.session, "compacting").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"model":"mock-alternate"}),
+            ConfigureSession::default().model("mock-alternate")?,
         )
         .await?;
     let exchange = test.settled(&prompt).await?;
@@ -179,17 +194,18 @@ async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> R
     client.hold_turn(session).await?;
     client.provider(session).hold_interrupt().await?;
     let mut editor = client.observer();
-    let change = client.request(
-        Some(session),
-        "session.active.permission.set",
-        toggle_write(),
-    );
+    let change = client.rpc_response(Some(session), toggle_write());
     let stop = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         editor.stop(session, "stop-settings").await
     };
     let (change, _) = tokio::try_join!(change, stop)?;
-    assert_ne!(change["result"]["state"], "completed", "{change}");
+    if let Some(result) = change.result() {
+        use forge_harness::protocol::configuration::ConfigurationReceipt;
+        use serde::Deserialize;
+        let receipt = ConfigurationReceipt::deserialize(result)?;
+        assert_ne!(receipt.state, ConfigurationState::Completed, "{change:?}");
+    }
     let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
     assert_eq!(exchanges[0].turn.len(), 1);
@@ -215,7 +231,7 @@ fn running_tool(written: &std::path::Path) -> Result<Vec<TestPromptStep>> {
         name: "fixture_tool".into(),
         title: "Approved operation".into(),
         semantics: Default::default(),
-        arguments: forge_provider_api::InspectableArguments::new(json!({})),
+        arguments: forge_provider_api::InspectableArguments::empty(),
     };
     Ok(vec![
         write_file(written, "first"),
@@ -237,11 +253,7 @@ async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
     let prompt = test.submit("Write before switching to read-only").await?;
     test.client.wait(&test.session, "while-tool-runs").await?;
     let mut editor = test.client.observer();
-    let mut change = Box::pin(editor.call(
-        Some(&test.session),
-        "session.active.permission.set",
-        toggle_write(),
-    ));
+    let mut change = Box::pin(editor.rpc(Some(&test.session), toggle_write()));
     tokio::select! {
         result = &mut change => anyhow::bail!("policy changed before admitted tool settled: {result:?}"),
         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -249,7 +261,7 @@ async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
     test.client
         .release(&test.session, "while-tool-runs")
         .await?;
-    assert_eq!(change.await?["state"], "completed");
+    assert_eq!(change.await?.state, ConfigurationState::Completed);
     let exchange = test.settled(&prompt).await?;
     let scopes: Vec<_> = exchange
         .turn
@@ -276,17 +288,16 @@ async fn write_scope_replay_preserves_the_attachment_and_retires_the_original_re
         .provider(session)
         .turn([response(reply), barrier("original")])
         .await?;
-    client
-        .call(
-            Some(session),
-            "session.active.input.apply",
-            json!({
-                "id":"original", "action":{"kind":"submit","message":{
-                    "id":"original","text":original,"intent":"auto","attachments":[attachment]
-                }}
-            }),
-        )
-        .await?;
+    use forge_harness::{
+        attachment::PromptDraft,
+        protocol::input::{ApplyInput, InputIntent},
+    };
+    let draft = PromptDraft {
+        text: original.into(),
+        attachments: vec![attachment],
+    };
+    let request = ApplyInput::submit_draft("original", "original", InputIntent::Auto, draft, None);
+    client.rpc(Some(session), request).await?;
     client.wait(session, "original").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let provider_id = || -> Result<_> {
@@ -301,18 +312,10 @@ async fn write_scope_replay_preserves_the_attachment_and_retires_the_original_re
         .provider(session)
         .turn([barrier("replacement")])
         .await?;
-    let changed = client
-        .call(
-            Some(session),
-            "session.active.permission.set",
-            toggle_write(),
-        )
-        .await?;
-    assert_eq!(changed["state"], "completed");
+    let changed = client.rpc(Some(session), toggle_write()).await?;
+    assert_eq!(changed.state, ConfigurationState::Completed);
     let replay = client.wait(session, "replacement").await?;
-    let prompt = replay["prompt"]
-        .as_str()
-        .context("replacement prompt missing")?;
+    let prompt = replay;
     assert!(
         prompt.contains(original) && prompt.contains("input.txt"),
         "{prompt}"
@@ -361,13 +364,9 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
     let _original = turns.recv().await.context("original never started")?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let response = client
-        .request(
-            Some(session),
-            "session.active.configure",
-            json!({"effort":"high"}),
-        )
-        .await?;
-    assert!(response["error"].is_object(), "{response}");
+        .rpc(Some(session), ConfigureSession::default().effort("high")?)
+        .await;
+    assert!(response.is_err(), "{response:?}");
     tokio::time::sleep(Duration::from_secs(60)).await;
     let history = test.store.list_exchange(session)?;
     assert_eq!(history[0].state(), ExchangeState::Failed);

@@ -839,63 +839,33 @@ impl PlanDocument {
     /// with LF line endings, because a provider on Windows writes CRLF files that Harness's own
     /// rewrite of the planning directory turns into LF.
     pub fn plans_same_work(&self, reviewed: &Self) -> Result<bool> {
-        let comparable = |document: &Self| -> Result<serde_json::Value> {
-            let mut value = serde_json::to_value(document)?;
-            value["version"] = serde_json::Value::Null;
-            let Some(design) = value
-                .get_mut("design")
-                .and_then(serde_json::Value::as_object_mut)
-            else {
-                return Ok(value);
-            };
-            let selection = design
-                .get("check_preview")
-                .and_then(serde_json::Value::as_array)
-                .map(|checks| {
-                    checks
-                        .iter()
-                        .map(|check| {
-                            serde_json::json!([check["id"], check["scope"], check["selected"]])
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            for field in [
-                "check_preview",
-                "check_preview_source",
-                "authoring_fingerprint",
-            ] {
-                design.remove(field);
-            }
-            design.insert("check_selection".into(), selection.into());
-            if let Some(text) = design
-                .get_mut("artifact_text")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                text.remove(super::PlanArtifact::Checks.path());
-            }
-            for field in ["artifact_text", "proposed_source"] {
-                if let Some(text) = design
-                    .get_mut(field)
-                    .and_then(serde_json::Value::as_object_mut)
+        let comparable = |document: &Self| {
+            let mut plan = document.clone();
+            plan.version = 0;
+            let mut selection = Vec::new();
+            if let Some(design) = &mut plan.design {
+                selection = std::mem::take(&mut design.check_preview)
+                    .into_iter()
+                    .map(|check| (check.id, check.scope, check.selected))
+                    .collect();
+                design.check_preview_source.clear();
+                design.authoring_fingerprint = None;
+                design
+                    .artifact_text
+                    .remove(super::PlanArtifact::Checks.path());
+                for text in design
+                    .artifact_text
+                    .values_mut()
+                    .chain(design.proposed_source.values_mut())
                 {
-                    for value in text.values_mut() {
-                        if let Some(authored) = value.as_str() {
-                            *value = super::design_artifact::lf_line_endings(authored).into();
-                        }
-                    }
+                    *text = super::design_artifact::lf_line_endings(text);
                 }
+                design.document.checks.clear();
+                design.document.disabled_checks.clear();
             }
-            if let Some(plan) = design
-                .get_mut("document")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                plan.remove("checks");
-                plan.remove("disabled_checks");
-            }
-            Ok(value)
+            (plan, selection)
         };
-        Ok(self == reviewed || comparable(self)? == comparable(reviewed)?)
+        Ok(self == reviewed || comparable(self) == comparable(reviewed))
     }
 
     /// Apply one optimistic declaration patch without exposing the immutable baseline to edits.
@@ -1046,16 +1016,37 @@ impl PlanDocument {
 
     /// Include effective reviewer choices alongside the submitted artifacts.
     pub fn execution_json(&self) -> Result<String> {
-        let mut value = self.model_value()?;
+        let value = self.model_value()?;
         if let Some(design) = &self.design {
-            value["accepted_checks"] = serde_json::json!({
-                "enabled": design.document.checks,
-                "disabled": design.document.disabled_checks,
-                "invocations": design.document.check_invocations,
-                "test_scopes": design.document.test_scopes,
-                "planned_cases": design.document.tests,
-                "manual_actions": design.document.manual_checks,
-            });
+            #[derive(serde::Serialize)]
+            struct AcceptedChecks<'a> {
+                enabled: &'a [String],
+                disabled: &'a [String],
+                invocations: &'a [forge_checks::explicit::Invocation],
+                test_scopes: &'a std::collections::BTreeMap<String, crate::PlanTestScope>,
+                planned_cases: &'a [crate::PlanTestFile],
+                manual_actions: &'a [String],
+            }
+            #[derive(serde::Serialize)]
+            struct ExecutionPlan<'a> {
+                #[serde(flatten)]
+                plan: serde_json::Value,
+                accepted_checks: AcceptedChecks<'a>,
+            }
+            let accepted_checks = AcceptedChecks {
+                enabled: &design.document.checks,
+                disabled: &design.document.disabled_checks,
+                invocations: &design.document.check_invocations,
+                test_scopes: &design.document.test_scopes,
+                planned_cases: &design.document.tests,
+                manual_actions: &design.document.manual_checks,
+            };
+            return Ok(super::codec::to_string_pretty(&serde_json::to_value(
+                ExecutionPlan {
+                    plan: value,
+                    accepted_checks,
+                },
+            )?)?);
         }
         Ok(super::codec::to_string_pretty(&value)?)
     }
@@ -1068,13 +1059,27 @@ impl PlanDocument {
     /// document older than the agent's latest edit.
     fn model_value_with(&self, include_verification: bool) -> Result<serde_json::Value> {
         if let Some(design) = &self.design {
-            let mut value = serde_json::json!({"plan_id":self.plan_id,"version":self.version,"title":self.title,"request":self.prompt,"declaration_files":design.file_inventory()});
-            value["artifacts"] = serde_json::to_value(super::design_artifact::model_artifacts(
-                &self.title,
-                design,
-                include_verification,
-            )?)?;
-            return Ok(value);
+            #[derive(serde::Serialize)]
+            struct ModelPlan<'a> {
+                plan_id: &'a str,
+                version: u64,
+                title: &'a str,
+                request: &'a str,
+                declaration_files: crate::design::DesignFileInventory<'a>,
+                artifacts: std::collections::BTreeMap<&'static str, String>,
+            }
+            return Ok(serde_json::to_value(ModelPlan {
+                plan_id: &self.plan_id,
+                version: self.version,
+                title: &self.title,
+                request: &self.prompt,
+                declaration_files: design.file_inventory(),
+                artifacts: super::design_artifact::model_artifacts(
+                    &self.title,
+                    design,
+                    include_verification,
+                )?,
+            })?);
         }
         let mut value = super::codec::to_value(self)?;
         if let Some(object) = value.as_object_mut() {

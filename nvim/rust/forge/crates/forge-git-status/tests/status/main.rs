@@ -1137,10 +1137,27 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
             rows(&body(&service, &snapshot, file(&snapshot, "sample.rs", None)).await).join("\n");
         assert!(text.contains("private_"), "{text}");
     }
-    let fixture = serde_json::json!({
-        "initial": initial, "child_initial": child_initial, "full": [parent_full, child_full],
-        "semantic": semantic, "expanded": expanded, "public": public, "public_full": public_full, "all_full": all_full,
-    });
+    #[derive(serde::Serialize)]
+    struct StatusRecording {
+        initial: forge_git_status::StatusSnapshot,
+        child_initial: forge_git_status::StatusSnapshot,
+        full: [forge_git_status::BodyDelivery; 2],
+        semantic: Vec<forge_git_status::StatusUpdate>,
+        expanded: forge_git_status::BodyDelivery,
+        public: Vec<forge_git_status::StatusUpdate>,
+        public_full: Vec<forge_git_status::StatusUpdate>,
+        all_full: Vec<forge_git_status::StatusUpdate>,
+    }
+    let fixture = StatusRecording {
+        initial,
+        child_initial,
+        full: [parent_full, child_full],
+        semantic,
+        expanded,
+        public,
+        public_full,
+        all_full,
+    };
     forge_test_support::protocol::assert_matches_recording("status-semantic.json", &fixture);
 }
 

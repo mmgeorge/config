@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 /// Defines provider settings for one-shot generation without a conversation lease.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextGenerationConfig {
     #[serde(alias = "backend")]

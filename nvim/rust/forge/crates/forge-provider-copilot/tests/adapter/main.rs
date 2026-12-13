@@ -1,6 +1,7 @@
 //! Exercise Copilot through the public provider and native SDK frames.
 #![recursion_limit = "256"]
 mod catalog;
+mod replies;
 mod support;
 mod test_peer;
 use anyhow::Result;
@@ -12,12 +13,32 @@ use forge_provider_api::{
     session::{ModelSelection, SessionRequest},
 };
 use forge_provider_copilot::{CopilotProvider, SpillDirectory};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 use support::{AcceptedReceipt, NullTrace, configuration, context, queued_request};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Fork<'a> {
+    to_event_id: Option<&'a str>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRead {
+    agent_scope: String,
+    include_ephemeral: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenLimits {
+    prompt_token_limit: u64,
+    output_token_limit: u64,
+}
 
 /// Reject an SDK response without exposing its private payload in the diagnostic.
 #[tokio::test]
@@ -25,9 +46,9 @@ async fn startup_diagnostic_copilot_sdk_rejection() {
     let root = tempfile::tempdir().unwrap();
     let message = "Unfamiliar refusal — δ\nline two";
     let (reader, writer, peer) = test_peer::streams(move |request| {
-        vec![match request["method"].as_str().unwrap() {
+        vec![match request.method.as_str() {
             "session.create" => {
-                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message,"data":{"token":"private-rpc-data"}}})
+                test_peer::failure(request, -32602, message, Some("private-rpc-data"))
             }
             _ => return support::session_reply(request),
         }]
@@ -316,23 +337,21 @@ async fn thread_rename_uses_copilot_session_name() -> Result<()> {
         if let Some(request) = peer
             .requests()
             .into_iter()
-            .find(|r| r["method"] == "session.name.set")
+            .find(|r| r.method == "session.name.set")
         {
             break request;
         }
         tokio::task::yield_now().await;
     };
     let session = opened.binding.provider_session_id.as_ref().unwrap();
+    assert_eq!(request.session_id(), session.as_str());
     assert_eq!(
-        request["params"],
-        json!({"sessionId":session.as_str(),"name":"Release notes"})
+        request
+            .params::<github_copilot_sdk::rpc::NameSetRequest>()
+            .name,
+        "Release notes"
     );
-    assert!(
-        !peer
-            .requests()
-            .iter()
-            .any(|r| r["method"] == "session.send")
-    );
+    assert!(!peer.requests().iter().any(|r| r.method == "session.send"));
     provider.shutdown(context("rename-shutdown")).await?;
     Ok(())
 }
@@ -354,10 +373,10 @@ async fn inspect_context(
     let requests = peer.requests();
     let mut metadata = Vec::new();
     for request in &requests {
-        let method = request["method"].as_str().unwrap();
+        let method = request.method.as_str();
         assert_ne!(method, "session.send");
         if method.starts_with("session.metadata.") {
-            assert_eq!(request["params"]["sessionId"], native.as_str());
+            assert_eq!(request.session_id(), native.as_str());
             metadata.push(method);
         }
     }
@@ -463,7 +482,7 @@ async fn checkpoint_lookup_rejects_foreign_history_and_delegated_events() -> Res
         !peer
             .requests()
             .iter()
-            .any(|request| request["method"] == "session.eventLog.read")
+            .any(|request| request.method == "session.eventLog.read")
     );
     assert!(
         !provider
@@ -478,7 +497,7 @@ async fn checkpoint_lookup_rejects_foreign_history_and_delegated_events() -> Res
     assert_eq!(
         peer.requests()
             .iter()
-            .filter(|row| row["method"] == "session.eventLog.read")
+            .filter(|row| row.method == "session.eventLog.read")
             .count(),
         4
     );
@@ -500,10 +519,10 @@ async fn attach_persisted_history(
     root: &std::path::Path,
 ) -> Result<test_peer::SdkPeer> {
     let (reader, writer, persisted_peer) = test_peer::streams(|request| {
-        let reply = match request["method"].as_str().unwrap() {
-            "status.get" => json!({"version":"1.0.103"}),
-            "sessions.readPersistedEvents" => fork_history_page(&request["params"]["cursor"]),
-            "sessions.fork" => json!({"sessionId":"retried-copilot-history"}),
+        let reply = match request.method.as_str() {
+            "status.get" => test_peer::status(),
+            "sessions.readPersistedEvents" => fork_history_page(request),
+            "sessions.fork" => test_peer::fork("retried-copilot-history"),
             method => panic!("unexpected checkpoint retry request: {method}"),
         };
         vec![test_peer::response(request, reply)]
@@ -608,10 +627,10 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
     let tip_requests = peer.requests();
     let tip_fork = tip_requests
         .iter()
-        .find(|row| row["method"] == "sessions.fork")
+        .find(|row| row.method == "sessions.fork")
         .context("the ready tip was forked through the live binding")?;
-    assert_eq!(tip_fork["params"]["sessionId"], history.as_str());
-    assert!(tip_fork["params"].get("toEventId").is_none());
+    assert_eq!(tip_fork.session_id(), history.as_str());
+    assert!(tip_fork.params::<Fork>().to_event_id.is_none());
     provider
         .thread_close(context("inherited-source-close"), binding)
         .await?;
@@ -624,7 +643,7 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
         persisted_peer
             .requests()
             .iter()
-            .filter(|row| row["method"] == "sessions.fork")
+            .filter(|row| row.method == "sessions.fork")
             .count(),
         0
     );
@@ -632,41 +651,39 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
     Ok(())
 }
 
-fn assert_fork_requests(requests: &[Value], read: &str, history: &str, read_count: usize) {
+fn assert_fork_requests(
+    requests: &[test_peer::Request],
+    read: &str,
+    history: &str,
+    read_count: usize,
+) {
     let fork_index = requests
         .iter()
-        .position(|request| request["method"] == "sessions.fork")
+        .position(|request| request.method == "sessions.fork")
         .expect("the selected provider checkpoint was forked");
-    assert_eq!(requests[fork_index]["params"]["sessionId"], history);
+    assert_eq!(requests[fork_index].session_id(), history);
     assert_eq!(
-        requests[fork_index]["params"]["toEventId"],
-        "first-excluded-event"
+        requests[fork_index].params::<Fork>().to_event_id,
+        Some("first-excluded-event")
     );
     let history_reads: Vec<_> = requests[..fork_index]
         .iter()
-        .filter(|request| request["method"] == read)
+        .filter(|request| request.method == read)
         .collect();
     assert_eq!(history_reads.len(), read_count);
     assert!(
         history_reads
             .iter()
-            .all(|request| request["params"]["sessionId"] == history)
+            .all(|request| request.session_id() == history)
     );
 }
 
-fn fork_history_page(cursor: &Value) -> Value {
-    if cursor.is_null() {
-        return json!({"cursor":"next-page", "cursorStatus":"ok", "hasMore":true, "events":[
-            {"id":"foreign-agent-checkpoint", "type":"assistant.turn_end", "agentId":"foreign-agent", "timestamp":"2026-11-04T00:00:00Z", "data":{}},
-            {"id":"inherited-checkpoint", "type":"assistant.turn_end", "timestamp":"2026-11-04T00:00:01Z", "data":{}}
-        ]});
+fn fork_history_page(request: &test_peer::Request) -> Value {
+    #[derive(serde::Deserialize)]
+    struct Page<'a> {
+        cursor: Option<&'a str>,
     }
-    assert_eq!(cursor, "next-page");
-    json!({"cursor":"at-tip", "cursorStatus":"ok", "hasMore":false, "events":[
-        {"id":"ephemeral-event", "type":"session.idle", "ephemeral":true, "timestamp":"2026-11-04T00:00:02Z", "data":{}},
-        {"id":"first-excluded-event", "type":"assistant.turn_end", "agentId":"foreign-agent", "timestamp":"2026-11-04T00:00:03Z", "data":{}},
-        {"id":"later-prompt", "type":"user.message", "timestamp":"2026-11-04T00:00:04Z", "data":{}}
-    ]})
+    replies::history(request.params::<Page>().cursor)
 }
 
 /// An acknowledged abort without terminal evidence must fence the runtime rather than hang
@@ -766,24 +783,28 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
     );
     // The restarted provider opens the same thread on a replacement client.
     let (reader, writer, _replacement) = test_peer::streams(|request| {
-        let result = match request["method"].as_str().unwrap() {
-            "status.get" => json!({"version":"1.0.103"}),
-            "models.list" => {
-                json!({"models":[{"id":"auto", "name":"Auto", "capabilities":{}}]})
+        let result = match request.method.as_str() {
+            "status.get" => test_peer::status(),
+            "models.list" => test_peer::models(),
+            "mcp.discover" | "session.mcp.listConfigured" => {
+                test_peer::encode(github_copilot_sdk::rpc::McpDiscoverResult::default())
             }
-            "mcp.discover" | "session.mcp.listConfigured" => json!({"servers":[]}),
-            "session.skills.list" => json!({"skills":[]}),
+            "session.skills.list" => {
+                test_peer::encode(github_copilot_sdk::rpc::SessionSkillsListResult::default())
+            }
             "session.create" | "session.resume" => {
-                json!({"sessionId":request["params"]["sessionId"], "workspacePath":std::env::temp_dir()})
+                crate::test_peer::opened(request, Some(std::env::temp_dir()))
             }
             "session.skills.reload"
             | "session.queue.setDrainPaused"
             | "session.tasks.refresh"
-            | "session.delete" => json!({}),
+            | "session.delete" => serde_json::Value::Object(Default::default()),
             "session.options.update" | "session.detach" | "session.abort" => {
-                json!({"success":true})
+                crate::test_peer::success()
             }
-            "session.tasks.list" => json!({"tasks":[]}),
+            "session.tasks.list" => {
+                test_peer::encode(github_copilot_sdk::rpc::SessionTasksListResult::default())
+            }
             method => panic!("unexpected replacement method: {method}"),
         };
         vec![test_peer::response(request, result)]
@@ -834,35 +855,22 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
         .unwrap();
 }
 
-/// Build one native session notification of the deferred-start fixture.
-fn deferred_start_event(
-    session: &Value,
-    id: &str,
-    parent: Value,
-    kind: &str,
-    data: Value,
-) -> Value {
-    json!({"jsonrpc":"2.0","method":"session.event",
-    "params":{"sessionId":session,"event":{"id":id,"parentId":parent,
-        "type":kind,"timestamp":"2026-11-02T00:00:00Z","data":data}}})
-}
-
 /// Build the notifications with which Copilot starts the turn of the accepted message.
-fn deferred_start_frames(session: &Value) -> [Value; 2] {
+fn deferred_start_frames(session: &str) -> [Value; 2] {
     [
-        deferred_start_event(
+        test_peer::notification(
             session,
             "deferred-user",
             Value::Null,
             "user.message",
-            json!({"messageId":"accepted-input","turnId":"0"}),
+            crate::test_peer::message("accepted-input", Some("0")),
         ),
-        deferred_start_event(
+        test_peer::notification(
             session,
             "deferred-start",
-            json!("deferred-user"),
+            serde_json::Value::from("deferred-user"),
             "assistant.turn_start",
-            json!({"turnId":"0"}),
+            crate::test_peer::turn("0"),
         ),
     ]
 }
@@ -881,14 +889,12 @@ async fn stop_before_the_native_start_waits_for_the_start_then_aborts_the_turn()
         opened_fixture(HelperBehavior::DeferredStart(started.clone())).await;
     let binding = opened.binding.id;
     let mut events = opened.events;
-    let session = json!(
-        opened
-            .binding
-            .provider_session_id
-            .as_ref()
-            .unwrap()
-            .as_str()
-    );
+    let session = opened
+        .binding
+        .provider_session_id
+        .as_ref()
+        .unwrap()
+        .as_str();
     let scope =
         forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), "deferred-root");
     let receipt = Arc::new(AcceptedReceipt {
@@ -931,11 +937,11 @@ async fn stop_before_the_native_start_waits_for_the_start_then_aborts_the_turn()
         !peer
             .requests()
             .iter()
-            .any(|request| request["method"] == "session.abort"),
+            .any(|request| request.method == "session.abort"),
         "the stop aborted Copilot before it started the accepted turn: {interrupt_result:?}"
     );
     started.store(true, Ordering::Release);
-    for frame in deferred_start_frames(&session) {
+    for frame in deferred_start_frames(session) {
         peer.notify(&frame).await;
     }
     while start_result.is_none() || interrupt_result.is_none() {
@@ -1028,21 +1034,22 @@ async fn restoring_stop_withdraws_accepted_queued_input() {
     let requests = peer.requests();
     let withdrawn = requests
         .iter()
-        .find(|request| request["method"] == "session.queue.withdrawMessage")
+        .find(|request| request.method == "session.queue.withdrawMessage")
         .unwrap();
     let sent = requests
         .iter()
-        .find(|request| request["method"] == "session.send")
+        .find(|request| request.method == "session.send")
         .unwrap();
-    assert_eq!(withdrawn["params"]["messageId"], "accepted-input");
+    let withdrawn = withdrawn.params::<github_copilot_sdk::rpc::QueueWithdrawMessageRequest>();
+    assert_eq!(withdrawn.message_id, "accepted-input");
     assert_eq!(
-        withdrawn["params"]["expectedPrompt"],
-        sent["params"]["prompt"]
+        withdrawn.expected_prompt,
+        sent.params::<github_copilot_sdk::rpc::SendRequest>().prompt
     );
     assert!(
         !requests
             .iter()
-            .any(|request| request["method"] == "session.abort")
+            .any(|request| request.method == "session.abort")
     );
     provider
         .thread_close(context("withdraw-close"), &binding)
@@ -1080,45 +1087,31 @@ async fn opened_fixture(
     });
 
     support::open(root,spill_directory,move |request| {
-        let result = match request["method"].as_str().unwrap() {
+        let result = match request.method.as_str() {
             "session.metadata.getContextAttribution" => match &helper_behavior {
-                HelperBehavior::NullAttribution => json!({"contextAttribution":null}),
+                HelperBehavior::NullAttribution => {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Attribution { context_attribution: Option<()> }
+crate::test_peer::encode(Attribution { context_attribution: None })
+},
                 HelperBehavior::UnsupportedAttribution => {
-                    return vec![json!({"jsonrpc":"2.0","id":request["id"],
-                    "error":{"code":-32601,"message":"Method not found"}})];
+                    return vec![test_peer::failure(request,-32601,"Method not found",None)];
                 }
-                _ => json!({"contextAttribution": {
-                    "totalTokens":174,"limit":1000,"promptTokenLimit":950,
-                    "bufferTokens":50,"compactionThreshold":850,
-                    "modelId":"auto","modelSource":"selected","compactions":{"count":0},
-                    "categories":{"messages":120,"systemPrompt":21,"customInstructions":14,
-                        "systemTools":9,"mcpTools":10,"freeSpace":776,"buffer":50},
-                    "entries":[
-                        {"id":"skill:review","kind":"skill","label":"Review","tokens":8},
-                        {"id":"mcpServer:files","kind":"mcpServer","label":"Files","tokens":4},
-                        {"id":"plugin:tools","kind":"plugin","label":"Tools plugin","tokens":6},
-                        {"id":"mcpServer:search","kind":"mcpServer","label":"Search","tokens":6,"parentId":"plugin:tools"},
-                        {"id":"mcpTool:search:find","kind":"mcpTool","label":"Find","tokens":3,"parentId":"mcpServer:search"}
-                    ]
-                }}),
+                _ => replies::attribution(),
             },
             "session.metadata.contextInfo" => {
-                assert_eq!(request["params"]["promptTokenLimit"], 0);
-                assert_eq!(request["params"]["outputTokenLimit"], 0);
-                json!({"contextInfo":{
-                    "totalTokens":92,"limit":800,"promptTokenLimit":750,
-                    "bufferTokens":50,"compactionThreshold":700,"modelName":"auto",
-                    "conversationTokens":42,"systemTokens":25,
-                    "toolDefinitionsTokens":25,"mcpToolsTokens":6
-                }})
+                assert_eq!(request.params::<TokenLimits>().prompt_token_limit, 0);
+                assert_eq!(request.params::<TokenLimits>().output_token_limit, 0);
+                replies::context_info()
             }
             "session.queue.withdrawMessage"
                 if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) =>
             {
-                json!({"removed":true,"interrupted":false})
+                test_peer::encode(github_copilot_sdk::rpc::QueueWithdrawMessageResult {removed:true,interrupted:false})
             }
             "session.send" if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) => {
-                json!({"messageId":"accepted-input"})
+                crate::test_peer::message("accepted-input", None)
             }
             "session.send"
                 if matches!(
@@ -1129,9 +1122,7 @@ async fn opened_fixture(
                 send_count += 1;
                 let id = |name: &str| format!("{name}-{send_count}");
                 let notification = |name: &str, parent: Value, kind: &str, data: Value| {
-                    json!({"jsonrpc":"2.0","method":"session.event",
-                    "params":{"sessionId":request["params"]["sessionId"],"event":{"id":id(name),"parentId":parent,
-                        "type":kind,"timestamp":"2026-11-02T00:00:00Z","data":data}}})
+                    test_peer::notification(request.session_id(),&id(name),parent,kind,data)
                 };
                 // Copilot reports a created file with absolute paths and one added row per
                 // newline-separated segment of its content.
@@ -1151,142 +1142,154 @@ async fn opened_fixture(
                 return vec![
                     test_peer::response(
                         request,
-                        json!({"messageId":id("input")}),
+                        crate::test_peer::message(&id("input"), None),
                     ),
                     notification(
                         "user",
                         Value::Null,
                         "user.message",
-                        json!({"messageId":id("input"),"turnId":"0"}),
+                        crate::test_peer::message(&id("input"), Some("0")),
                     ),
                     notification(
                         "start",
-                        json!(id("user")),
+                        serde_json::Value::from(id("user")),
                         "assistant.turn_start",
-                        json!({"turnId":"0"}),
+                        crate::test_peer::turn("0"),
                     ),
                     notification(
                         "warning",
-                        json!(id("start")),
+                        serde_json::Value::from(id("start")),
                         "session.warning",
-                        json!({"warningType":"fixture","message":"fixture warning"}),
+                        {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Warning<'a> { warning_type: &'a str, message: &'a str }
+crate::test_peer::encode(Warning { warning_type: "fixture", message: "fixture warning" })
+},
                     ),
                     notification(
                         "tool-start",
-                        json!(id("warning")),
+                        serde_json::Value::from(id("warning")),
                         "tool.execution_start",
-                        json!({"toolCallId":id("create"),"toolName":"apply_patch","arguments":"*** Begin Patch\n*** Add File: notes/wave.txt\n+wave\n*** End Patch\n"}),
+                        {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolStart<'a> { tool_call_id: String, tool_name: &'a str, arguments: &'a str }
+crate::test_peer::encode(ToolStart { tool_call_id: id("create"), tool_name: "apply_patch", arguments: "*** Begin Patch\n*** Add File: notes/wave.txt\n+wave\n*** End Patch\n" })
+},
                     ),
                     notification(
                         "tool-complete",
-                        json!(id("tool-start")),
+                        serde_json::Value::from(id("tool-start")),
                         "tool.execution_complete",
-                        json!({"toolCallId":id("create"),"success":true,"result":{"content":"Added 1 file(s): notes/wave.txt","detailedContent":diff}}),
+                        {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Output<'a> { content: &'a str, detailed_content: String }
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolCompleted<'a> { tool_call_id: String, success: bool, result: Output<'a> }
+crate::test_peer::encode(ToolCompleted { tool_call_id: id("create"), success: true, result: Output { content: "Added 1 file(s): notes/wave.txt", detailed_content: diff } })
+},
                     ),
                     notification(
                         "answer",
-                        json!(id("tool-complete")),
+                        serde_json::Value::from(id("tool-complete")),
                         "assistant.message",
-                        json!({"messageId":id("answer"),"content":"Created the file","phase":"final_answer"}),
+                        test_peer::answer(&id("answer"),"Created the file"),
                     ),
                     notification(
                         "end",
-                        json!(id("answer")),
+                        serde_json::Value::from(id("answer")),
                         "assistant.turn_end",
-                        json!({"turnId":"0"}),
+                        crate::test_peer::turn("0"),
                     ),
-                    notification("idle", json!(id("end")), "session.idle", json!({})),
+                    notification("idle", serde_json::Value::from(id("end")), "session.idle", serde_json::Value::Object(Default::default())),
                 ];
             }
             "session.send" if matches!(helper_behavior, HelperBehavior::StalledTurn) => {
-                let notification = |id, parent, kind, data| {
-                    json!({"jsonrpc":"2.0","method":"session.event",
-                    "params":{"sessionId":request["params"]["sessionId"],"event":{"id":id,"parentId":parent,
-                        "type":kind,"timestamp":"2026-11-02T00:00:00Z","data":data}}})
+                let notification = |id, parent: Value, kind, data| {
+                    test_peer::notification(request.session_id(),id,parent,kind,data)
                 };
                 let mut frames = vec![
                     test_peer::response(
                         request,
-                        json!({"messageId":"accepted-input"}),
+                        crate::test_peer::message("accepted-input", None),
                     ),
                     notification(
                         "accepted-user",
                         Value::Null,
                         "user.message",
-                        json!({"messageId":"accepted-input","turnId":"0"}),
+                        crate::test_peer::message("accepted-input", Some("0")),
                     ),
                 ];
                     frames.push(notification(
                         "native-start",
-                        json!("accepted-user"),
+                        serde_json::Value::from("accepted-user"),
                         "assistant.turn_start",
-                        json!({"turnId":"0"}),
+                        crate::test_peer::turn("0"),
                     ));
                 return frames;
             }
             "session.eventLog.read"
                 if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
             {
-                assert_eq!(request["params"]["agentScope"], "all");
-                assert_eq!(request["params"]["includeEphemeral"], false);
-                fork_history_page(&request["params"]["cursor"])
+                assert_eq!(request.params::<HistoryRead>().agent_scope, "all");
+                assert!(!request.params::<HistoryRead>().include_ephemeral);
+                fork_history_page(request)
             }
             "sessions.fork"
                 if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
             {
-                json!({"sessionId":"forked-copilot-history"})
+                test_peer::fork("forked-copilot-history")
             }
             // The first manual compaction succeeds with the CLI's notifications; the CLI
             // declines the second because nothing new remains to compact.
             "session.history.compact" => {
                 compaction_count += 1;
                 if compaction_count > 1 {
-                    return vec![json!({"jsonrpc":"2.0","id":request["id"],"error":{
-                        "code":-32603,
-                        "message":"Request session.history.compact failed with message: Nothing to compact."
-                    }})];
+                    return vec![test_peer::failure(request,-32603,"Request session.history.compact failed with message: Nothing to compact.",None)];
                 }
                 let notification = |id: &str, parent: &str, kind: &str, data: Value| {
-                    json!({"jsonrpc":"2.0","method":"session.event",
-                    "params":{"sessionId":request["params"]["sessionId"],"event":{"id":id,"parentId":parent,
-                        "type":kind,"timestamp":"2026-11-02T00:00:00Z","data":data}}})
+                    test_peer::notification(request.session_id(),id,parent.into(),kind,data)
                 };
                 return vec![
                     notification(
                         "compaction-start",
                         "native-idle",
                         "session.compaction_start",
-                        json!({"conversationTokens":649,"systemTokens":9196,"toolDefinitionsTokens":42201}),
+                        test_peer::compaction_start(),
                     ),
                     notification(
                         "compaction-complete",
                         "compaction-start",
                         "session.compaction_complete",
-                        json!({"success":true,"preCompactionTokens":52049,"postCompactionTokens":52024}),
+                        test_peer::compaction_complete(),
                     ),
                     test_peer::response(
                         request,
-                        json!({
-                            "success":true,"tokensRemoved":25,"messagesRemoved":5,
-                            "summaryContent":"Compacted summary",
-                            "contextWindow":{"currentTokens":52024,"tokenLimit":128000,"messagesLength":1}
-                        }),
+                        replies::compaction(),
                     ),
                 ];
             }
             "session.abort" => {
                 if let HelperBehavior::DeferredStart(started) = &helper_behavior {
-                    let session = &request["params"]["sessionId"];
+                    let session = request.session_id();
                     let response =
-                        test_peer::response(request, json!({"success":true}));
+                        test_peer::response(request, crate::test_peer::success());
                     if !started.load(Ordering::Acquire) {
                         let mut frames = vec![
-                            deferred_start_event(
+                            test_peer::notification(
                                 session,
                                 "deferred-abort",
                                 Value::Null,
                                 "abort",
-                                json!({"reason":"user initiated"}),
+                                {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Abort<'a> { reason: &'a str }
+crate::test_peer::encode(Abort { reason: "user initiated" })
+},
                             ),
                             response,
                         ];
@@ -1294,32 +1297,42 @@ async fn opened_fixture(
                         return frames;
                     }
                     return vec![
-                        deferred_start_event(
+                        test_peer::notification(
                             session,
                             "deferred-abort",
-                            json!("deferred-start"),
+                            serde_json::Value::from("deferred-start"),
                             "abort",
-                            json!({"reason":"user initiated"}),
+                            {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Abort<'a> { reason: &'a str }
+crate::test_peer::encode(Abort { reason: "user initiated" })
+},
                         ),
-                        deferred_start_event(
+                        test_peer::notification(
                             session,
                             "deferred-end",
-                            json!("deferred-abort"),
+                            serde_json::Value::from("deferred-abort"),
                             "assistant.turn_end",
-                            json!({"turnId":"0"}),
+                            crate::test_peer::turn("0"),
                         ),
-                        deferred_start_event(
+                        test_peer::notification(
                             session,
                             "deferred-idle",
-                            json!("deferred-end"),
+                            serde_json::Value::from("deferred-end"),
                             "assistant.idle",
-                            json!({"aborted":true}),
+                            {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Idle { aborted: bool }
+crate::test_peer::encode(Idle { aborted: true })
+},
                         ),
                         response,
                     ];
                 }
 
-json!({"success":true})
+crate::test_peer::success()
 }
 _ => return support::session_reply(request),
 };
@@ -1335,21 +1348,23 @@ async fn terminating_a_binding_preserves_the_sibling_client() {
     let mut peers = Vec::new();
     for name in ["stopped", "sibling"] {
         let (reader, writer, peer) = test_peer::streams(|request| {
-            let result = match request["method"].as_str().unwrap() {
-                "status.get" => json!({"version":"1.0.103"}),
-                "models.list" => {
-                    json!({"models":[{"id":"auto","name":"Auto","capabilities":{}}]})
+            let result = match request.method.as_str() {
+                "status.get" => test_peer::status(),
+                "models.list" => test_peer::models(),
+                "mcp.discover" | "session.mcp.listConfigured" => {
+                    test_peer::encode(github_copilot_sdk::rpc::McpDiscoverResult::default())
                 }
-                "mcp.discover" | "session.mcp.listConfigured" => json!({"servers":[]}),
-                "session.skills.list" => json!({"skills":[]}),
-                "session.create" => {
-                    json!({"sessionId":request["params"]["sessionId"],"workspacePath":std::env::temp_dir()})
+                "session.skills.list" => {
+                    test_peer::encode(github_copilot_sdk::rpc::SessionSkillsListResult::default())
                 }
-                "session.tasks.list" => json!({"tasks":[]}),
+                "session.create" => crate::test_peer::opened(request, Some(std::env::temp_dir())),
+                "session.tasks.list" => {
+                    test_peer::encode(github_copilot_sdk::rpc::SessionTasksListResult::default())
+                }
                 "session.skills.reload"
                 | "session.queue.setDrainPaused"
-                | "session.tasks.refresh" => json!({}),
-                "session.detach" | "session.options.update" => json!({"success":true}),
+                | "session.tasks.refresh" => serde_json::Value::Object(Default::default()),
+                "session.detach" | "session.options.update" => crate::test_peer::success(),
                 method => panic!("unexpected binding request: {method}"),
             };
             vec![test_peer::response(request, result)]

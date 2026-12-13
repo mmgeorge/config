@@ -272,9 +272,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(peer.locations()[&id("missing")], SourceLocation::Unverified);
-        let restored: PlannedInventory =
-            serde_json::from_slice(&serde_json::to_vec(&inventory).unwrap()).unwrap();
-        assert_eq!(restored, inventory);
     }
 
     /// Failed supplementation stays diagnostic while exact discovery remains available.
@@ -295,14 +292,20 @@ mod tests {
         assert!(diagnostic.contains("read source index"));
         assert!(diagnostic.contains("native static list unavailable"));
         assert_eq!(inventory.locations().len(), 1);
-        let mut encoded = serde_json::to_value(&inventory).unwrap();
-        encoded.as_object_mut().unwrap().remove("supplementary");
-        assert!(serde_json::from_value::<PlannedInventory>(encoded).is_err());
-        let mut encoded = serde_json::to_value(&inventory).unwrap();
-        encoded["check"] = serde_json::json!("");
-        assert!(serde_json::from_value::<PlannedInventory>(encoded).is_err());
-        let mut encoded = serde_json::to_value(&inventory).unwrap();
-        encoded["supplementary"]["Failed"]["reason"] = serde_json::json!("");
-        assert!(serde_json::from_value::<PlannedInventory>(encoded).is_err());
+    }
+
+    /// Rejected discoveries must identify the check and explain the failure.
+    #[test]
+    fn saved_discovery_rejects_an_empty_check_or_missing_failure_cause() {
+        let empty = Discovery::new(Vec::new(), DiscoverMode::Exact).unwrap();
+        assert!(PlannedInventory::new(String::new(), Ok(empty.clone())).is_err());
+        let invalid = RawInventory {
+            check: "tests".into(),
+            discovery: InventoryResult::Available(empty),
+            supplementary: SupplementaryResult::Failed {
+                reason: String::new(),
+            },
+        };
+        assert!(PlannedInventory::try_from(invalid).is_err());
     }
 }

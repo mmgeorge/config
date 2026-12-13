@@ -191,7 +191,7 @@ mod tests {
                 name: "exec".into(),
                 title: title.into(),
                 semantics: Default::default(),
-                arguments: InspectableArguments::new(serde_json::Value::Null),
+                arguments: InspectableArguments::absent(),
             })),
             ItemEvent::Tool {
                 event: ToolItemEvent::ExecutionStarted,
@@ -644,19 +644,27 @@ mod tests {
                 .save_settled_terminal_turn(&exchange.session_id, &address, &completed(17)?, 19)
                 .is_err()
         );
-        for (field, late_value) in [
-            ("final_usage", serde_json::json!([])),
-            (
-                "covered_inputs",
-                serde_json::json!([{
-                    "submission_id": "unrelated-input", "attempt_id": "unrelated-attempt",
-                }]),
-            ),
-            ("reported_duration_ms", serde_json::Value::Null),
+        let usage = received.result().final_usage();
+        let unrelated = forge_provider_api::CoveredInput::new(
+            "unrelated-input".try_into()?,
+            forge_provider_api::DeliveryAttemptId::new("unrelated-attempt")?,
+        );
+        for (duration, coverage, reports) in [
+            (Some(6), Vec::new(), Vec::new()),
+            (Some(6), vec![unrelated], usage.to_vec()),
+            (None, Vec::new(), usage.to_vec()),
         ] {
-            let mut changed = serde_json::to_value(&received)?;
-            changed["result"][field] = late_value;
-            let conflict: CompletedTurn = serde_json::from_value(changed)?;
+            let conflict = crate::provider::test_support::completed_turn(
+                address.scope.clone(),
+                TurnResult::new(
+                    crate::turn::TurnOutcome::Interrupted,
+                    16,
+                    duration,
+                    coverage,
+                    reports,
+                    received.result().checkpoint_id().cloned(),
+                )?,
+            )?;
             let error = store
                 .settled_terminal_replay(&exchange.session_id, &address, &conflict)
                 .expect_err("an evicted receipt must retain all its original facts");

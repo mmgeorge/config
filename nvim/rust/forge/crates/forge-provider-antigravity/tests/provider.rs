@@ -2,12 +2,12 @@
 
 mod support;
 
+use agent_client_protocol::schema::v1::ContentBlock;
 use async_trait::async_trait;
 use forge_provider_antigravity::{AcpProvider, AcpStreams};
 use forge_provider_api::ProviderError;
 use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
 use forge_provider_api::submission::InputReceipt;
-use serde_json::json;
 use std::sync::Arc;
 use support::{FixtureReceipt, IgnoreTrace, WireFixture, operation_context, provider_fixture};
 
@@ -101,12 +101,12 @@ async fn thread_rename_requires_acp_title_support() {
             .await
             .unwrap();
         let requests = fixture.peer.requests();
-        let rename = requests.iter().find(|r| r["method"] == "session/set_title");
+        let rename = requests.iter().find(|r| r.method == "session/set_title");
         assert_eq!(
-            rename.map(|r| r["params"].clone()),
-            (mode == "title").then(|| json!({"sessionId":"fixture","title":"Release notes"}))
+            rename.map(|r| (r.params.session_id.as_str(), r.params.title.as_str())),
+            (mode == "title").then_some(("fixture", "Release notes"))
         );
-        assert!(!requests.iter().any(|r| r["method"] == "session/prompt"));
+        assert!(!requests.iter().any(|r| r.method == "session/prompt"));
     }
 }
 
@@ -190,7 +190,7 @@ fn prompt_count(fixture: &WireFixture) -> usize {
         .peer
         .requests()
         .iter()
-        .filter(|request| request["method"] == "session/prompt")
+        .filter(|request| request.method == "session/prompt")
         .count()
 }
 
@@ -313,7 +313,7 @@ async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
             .peer
             .requests()
             .iter()
-            .all(|request| request["method"] != "session/close")
+            .all(|request| request.method != "session/close")
     );
     let successor = provider
         .thread_open(
@@ -340,7 +340,7 @@ async fn forced_binding_collection_reaps_unresponsive_native_prompt() {
             .peer
             .requests()
             .iter()
-            .filter(|request| request["method"] == "session/close")
+            .filter(|request| request.method == "session/close")
             .count(),
         1,
     );
@@ -690,50 +690,52 @@ async fn bundled_instruction_append_covers_fresh_and_resumed_history() {
     let requests = fixture.peer.requests();
     let setup: Vec<_> = requests
         .iter()
-        .filter(|request| {
-            matches!(
-                request["method"].as_str(),
-                Some("session/new" | "session/resume")
-            )
-        })
+        .filter(|request| matches!(request.method.as_str(), "session/new" | "session/resume"))
         .collect();
     assert_eq!(setup.len(), 2);
-    assert_eq!(setup[0]["method"], "session/new");
-    assert_eq!(setup[1]["method"], "session/resume");
-    assert_eq!(setup[1]["params"]["sessionId"], "fixture");
+    assert_eq!(setup[0].method, "session/new");
+    assert_eq!(setup[1].method, "session/resume");
+    assert_eq!(setup[1].params.session_id, "fixture");
     for (request, instructions) in setup
         .into_iter()
         .zip([BASE_INSTRUCTIONS, resumed_instructions])
     {
         assert_eq!(
-            request["params"]["_meta"]["antigravity"]["systemPrompt"],
-            json!({"append":instructions})
+            request
+                .params
+                .meta
+                .as_ref()
+                .unwrap()
+                .antigravity
+                .system_prompt
+                .append,
+            instructions
         );
-        assert!(request["params"].get("systemPrompt").is_none());
+        assert!(request.params.system_prompt.is_none());
     }
     let prompts: Vec<_> = requests
         .iter()
-        .filter(|request| request["method"] == "session/prompt")
-        .map(|request| &request["params"]["prompt"])
+        .filter(|request| request.method == "session/prompt")
+        .map(|request| request.params.prompt.as_slice())
         .collect();
     let prelude = forge_provider_api::forge::system_instructions_block(resumed_instructions);
     assert_eq!(
         prompts,
         vec![
-            &json!([
-                {"type":"text","text":fresh_context},
-                {"type":"text","text":"fixture prompt"}
-            ]),
-            &json!([
-                {"type":"text","text":prelude},
-                {"type":"text","text":resumed_context},
-                {"type":"text","text":"fixture prompt"}
-            ]),
-            &json!([
-                {"type":"text","text":prelude},
-                {"type":"text","text":followup_context},
-                {"type":"text","text":"followup"}
-            ]),
+            vec![
+                ContentBlock::from(&fresh_context),
+                ContentBlock::from("fixture prompt")
+            ],
+            vec![
+                ContentBlock::from(&prelude),
+                ContentBlock::from(&resumed_context),
+                ContentBlock::from("fixture prompt")
+            ],
+            vec![
+                ContentBlock::from(&prelude),
+                ContentBlock::from(&followup_context),
+                ContentBlock::from("followup")
+            ],
         ]
     );
 }
@@ -755,30 +757,30 @@ async fn unadvertised_instruction_append_uses_the_prompt_prelude() {
     let requests = fixture.peer.requests();
     let setup = requests
         .iter()
-        .find(|request| request["method"] == "session/new")
+        .find(|request| request.method == "session/new")
         .unwrap();
-    assert!(setup["params"].get("_meta").is_none());
-    assert!(setup["params"].get("systemPrompt").is_none());
+    assert!(setup.params.meta.is_none());
+    assert!(setup.params.system_prompt.is_none());
     let prompts: Vec<_> = requests
         .iter()
-        .filter(|request| request["method"] == "session/prompt")
-        .map(|request| &request["params"]["prompt"])
+        .filter(|request| request.method == "session/prompt")
+        .map(|request| request.params.prompt.as_slice())
         .collect();
     let prelude = forge_provider_api::forge::system_instructions_block(BASE_INSTRUCTIONS);
     assert_eq!(
         prompts,
         vec![
-            &json!([{"type":"text","text":"/compact"}]),
-            &json!([
-                {"type":"text","text":prelude},
-                {"type":"text","text":context},
-                {"type":"text","text":"fixture prompt"}
-            ]),
-            &json!([
-                {"type":"text","text":prelude},
-                {"type":"text","text":followup_context},
-                {"type":"text","text":"followup"}
-            ]),
+            vec![ContentBlock::from("/compact")],
+            vec![
+                ContentBlock::from(&prelude),
+                ContentBlock::from(&context),
+                ContentBlock::from("fixture prompt")
+            ],
+            vec![
+                ContentBlock::from(&prelude),
+                ContentBlock::from(&followup_context),
+                ContentBlock::from("followup")
+            ],
         ]
     );
 }
@@ -957,18 +959,18 @@ async fn rejected_resume_releases_private_profile_and_history() {
     assert_eq!(
         requests
             .iter()
-            .filter(|r| r["method"] == "session/new")
+            .filter(|r| r.method == "session/new")
             .count(),
         1
     );
     assert_eq!(
         requests
             .iter()
-            .filter(|r| r["method"] == "session/resume")
+            .filter(|r| r.method == "session/resume")
             .count(),
         2
     );
-    assert!(!requests.iter().any(|r| r["method"] == "session/prompt"));
+    assert!(!requests.iter().any(|r| r.method == "session/prompt"));
     let runtime = fixture
         .directory
         .path()
@@ -1090,7 +1092,7 @@ async fn close_after_forced_termination_only_retries_the_retained_profile() {
             .peer
             .requests()
             .iter()
-            .all(|request| request["method"] != "session/close"),
+            .all(|request| request.method != "session/close"),
         "a terminated binding has no agent to close",
     );
 }
@@ -1148,7 +1150,7 @@ async fn concurrent_resumes_admit_only_one_history_owner() {
             .peer
             .requests()
             .iter()
-            .filter(|request| request["method"] == "session/resume")
+            .filter(|request| request.method == "session/resume")
             .count(),
         1
     );

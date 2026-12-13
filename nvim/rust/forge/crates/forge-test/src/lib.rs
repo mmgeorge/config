@@ -21,8 +21,8 @@ use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_harness::{broker::InitializeRequest, exchange::Exchange, storage::SqliteStore};
 use forge_harness_service::HarnessService;
+use forge_protocol::message::{Message, Response};
 use forge_syntax::syntax::SourceAnalysis;
-use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Exercise service routing without a host process or editor connection.
@@ -46,12 +46,35 @@ fn build_service(providers: &MockProvider) -> HarnessService {
 }
 
 pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {
-    Ok(serde_json::from_value(json!({
-        "workspace":fixture.path(),
-        "data_root":fixture.path().join("data"),
-        "client_id":"service-test",
-        "provider":{"kind":"mock","command":["mock"]},
-    }))?)
+    Ok(InitializeRequest {
+        workspace: fixture
+            .path()
+            .to_str()
+            .context("invalid workspace path")?
+            .into(),
+        data_root: fixture
+            .path()
+            .join("data")
+            .to_str()
+            .context("invalid data path")?
+            .into(),
+        client_id: "service-test".into(),
+        provider: forge_provider_api::ProviderLaunch {
+            kind: provider::catalog()
+                .nonselectable_id()
+                .context("missing mock provider")?,
+            command: vec!["mock".into()],
+        },
+        background: false,
+        config_dir: None,
+        permission_file: None,
+        provider_launch_by_provider: Default::default(),
+        model: "default".into(),
+        effort: "medium".into(),
+        session_id: None,
+        new_session_name: None,
+        goal_max_turns: 20,
+    })
 }
 
 /// Resolve the same mock identity as the service catalog.
@@ -64,27 +87,39 @@ pub fn descriptor() -> forge_provider_api::ProviderDescriptor {
 
 /// Give a scripted provider the default model expected by the test client.
 pub fn with_models(native: Arc<EventFixtureProvider>) -> Result<Arc<EventFixtureProvider>> {
-    native.with_models(vec![model("fixture-model")?]);
+    native.with_models(vec![model("fixture-model")]);
     Ok(native)
 }
 
-fn model(id: &str) -> Result<forge_provider_api::ProviderModel> {
-    Ok(serde_json::from_value(json!({
-        "id":id, "reasoning":["low","medium","high"],
-        "context_window":[], "vision":false, "is_default":true,
-    }))?)
+/// Create a mock model with the standard reasoning levels.
+pub fn model(id: &str) -> forge_provider_api::ProviderModel {
+    forge_provider_api::ProviderModel {
+        id: id.into(),
+        reasoning: ["low", "medium", "high"].map(String::from).into(),
+        context_window: Vec::new(),
+        service_tiers: Vec::new(),
+        vision: false,
+        is_default: true,
+        default_reasoning: None,
+        selected_reasoning: None,
+        default_context_window: None,
+        selected_context_window: None,
+        label: None,
+        description: None,
+    }
 }
 
 /// Read the matching response, skipping interleaved publication events.
 pub async fn response_for(
     output: &mut forge_protocol::outbound::MessageReceiver,
     id: u64,
-) -> Result<Value> {
+) -> Result<Response> {
     loop {
         let frame = output.recv().await?.context("response stream closed")?;
-        let message: Value = serde_json::from_slice(frame.bytes())?;
-        if message["id"] == id {
-            return Ok(message);
+        if let Message::Response(response) = serde_json::from_slice(frame.bytes())?
+            && response.id == id
+        {
+            return Ok(response);
         }
     }
 }

@@ -153,49 +153,91 @@ pub(super) struct LivePublication {
 /// Name the notification that only tells the editor a newer document revision exists.
 const DOCUMENT_WAKE: &str = "document_changed";
 
-/// Keep the hand-off visible before the next exchange changes the same document.
-fn handoff_wake(event: &SessionEvent) -> bool {
-    event.event == DOCUMENT_WAKE
-        && event.payload["status"]["activity"].as_str() == Some("handing_off")
+/// A status has its own source revision when a later change carries only document text.
+#[derive(Deserialize, Serialize)]
+struct DocumentChange<Status> {
+    session_id: String,
+    revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checks_running: Option<bool>,
+    // Null clears an earlier check while omission preserves it.
+    #[serde(
+        default,
+        deserialize_with = "active_check",
+        skip_serializing_if = "Option::is_none"
+    )]
+    active_check_run: Option<Option<String>>,
+    #[serde(rename = "_live_owner_epoch", skip_serializing_if = "Option::is_none")]
+    owner_epoch: Option<uuid::Uuid>,
 }
 
-/// Coalesce document wakes, retaining the source revision of the newest status.
-fn overlay_wake(mut retained: SessionEvent, incoming: SessionEvent) -> SessionEvent {
-    let status_revision = |payload: &serde_json::Value| {
-        payload.get("status").and_then(|_| {
-            payload["status_revision"]
-                .as_u64()
-                .or_else(|| payload["revision"].as_u64())
-        })
-    };
-    let revision = retained.payload["revision"]
-        .as_u64()
-        .max(incoming.payload["revision"].as_u64());
-    let old_status_revision = status_revision(&retained.payload);
-    let incoming_status_revision = status_revision(&incoming.payload);
-    match (retained.payload.as_object_mut(), incoming.payload) {
-        (Some(merged), serde_json::Value::Object(mut fields)) => {
-            if old_status_revision > incoming_status_revision {
-                for field in [
-                    "status",
-                    "checks_running",
-                    "active_check_run",
-                    "status_revision",
-                ] {
-                    fields.remove(field);
-                }
-            }
-            merged.extend(fields);
-            if let Some(revision) = revision {
-                merged.insert("revision".into(), revision.into());
-            }
-            if let Some(status) = old_status_revision.max(incoming_status_revision) {
-                merged.insert("status_revision".into(), status.into());
-            }
-        }
-        (_, payload) => retained.payload = payload,
+fn active_check<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(input).map(Some)
+}
+
+impl<Status> DocumentChange<Status> {
+    fn status_revision(&self) -> Option<u64> {
+        self.status
+            .as_ref()
+            .map(|_| self.status_revision.unwrap_or(self.revision))
     }
-    retained
+}
+
+#[derive(Deserialize)]
+struct DocumentRevision {
+    revision: u64,
+}
+
+fn document_revision(event: &SessionEvent) -> Option<u64> {
+    DocumentRevision::deserialize(&event.payload)
+        .ok()
+        .map(|change| change.revision)
+}
+
+/// Keep the hand-off visible before the next exchange changes the same document.
+fn handoff_wake(event: &SessionEvent) -> bool {
+    use crate::session::state_machine::WorkflowActivity;
+    #[derive(Deserialize)]
+    struct Status {
+        activity: Option<WorkflowActivity>,
+    }
+    #[derive(Deserialize)]
+    struct Change {
+        status: Option<Status>,
+    }
+    event.event == DOCUMENT_WAKE
+        && Change::deserialize(&event.payload)
+            .ok()
+            .and_then(|change| change.status?.activity)
+            == Some(WorkflowActivity::HandingOff)
+}
+
+/// Coalesce document wakes, retaining the entire status of the newest status-bearing revision.
+fn overlay_wake(
+    mut retained: SessionEvent,
+    incoming: SessionEvent,
+) -> Result<SessionEvent, serde_json::Error> {
+    // The phase-specific status belongs to the timeline. Forward it without rewriting its fields.
+    let mut earlier: DocumentChange<serde_json::Value> = serde_json::from_value(retained.payload)?;
+    let later: DocumentChange<serde_json::Value> = serde_json::from_value(incoming.payload)?;
+    let old_status = earlier.status_revision();
+    let new_status = later.status_revision();
+    earlier.revision = earlier.revision.max(later.revision);
+    earlier.status_revision = old_status.max(new_status);
+    earlier.owner_epoch = later.owner_epoch.or(earlier.owner_epoch);
+    if new_status >= old_status {
+        earlier.status = later.status.or(earlier.status);
+        earlier.checks_running = later.checks_running.or(earlier.checks_running);
+        earlier.active_check_run = later.active_check_run.or(earlier.active_check_run);
+    }
+    retained.payload = serde_json::to_value(earlier)?;
+    Ok(retained)
 }
 
 /// Retain the exact identities and bytes whose commit or delivery evidence was not observed.
@@ -253,10 +295,11 @@ impl SessionPublications {
     }
 
     fn stamp_live_event(&self, event: &mut SessionEvent, sequence: u64) {
-        event.payload["_live_publication"] = serde_json::json!(LivePublication {
+        event.payload["_live_publication"] = serde_json::to_value(LivePublication {
             epoch: self.live_epoch,
             sequence,
-        });
+        })
+        .expect("publication is serializable");
         if event.event == DOCUMENT_WAKE {
             self.stamp_document_wake(event);
         }
@@ -264,7 +307,8 @@ impl SessionPublications {
 
     /// Identify the owner for every document wake, including sequenced hand-offs.
     fn stamp_document_wake(&self, event: &mut SessionEvent) {
-        event.payload["_live_owner_epoch"] = serde_json::json!(self.live_epoch);
+        event.payload["_live_owner_epoch"] =
+            serde_json::to_value(self.live_epoch).expect("epoch is serializable");
     }
 
     fn enqueue_live(
@@ -339,7 +383,7 @@ impl SessionPublications {
             .map_err(|_| PublicationError::Unavailable)?;
         wake.pending = Some(match wake.pending.take() {
             Some(older) => DocumentWake {
-                event: overlay_wake(older.event, event),
+                event: overlay_wake(older.event, event)?,
                 deadline: older.deadline,
             },
             None => DocumentWake {
@@ -395,7 +439,7 @@ impl SessionPublications {
         let ordered = std::mem::take(&mut wakes.ordered_flush);
         if let Some(wake) = wakes.pending.take() {
             wakes.ready = Some(match wakes.ready.take() {
-                Some(older) => overlay_wake(older, wake.event),
+                Some(older) => overlay_wake(older, wake.event)?,
                 None => wake.event,
             });
             self.changed.notify_one();
@@ -411,19 +455,19 @@ impl SessionPublications {
             .document_wake
             .lock()
             .map_err(|_| PublicationError::Unavailable)?;
-        let revision = event.payload["revision"].as_u64();
+        let revision = document_revision(event);
         wake.ordered_flush = true;
         if wake
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.event.payload["revision"].as_u64() <= revision)
+            .is_some_and(|pending| document_revision(&pending.event) <= revision)
         {
             wake.pending = None;
         }
         if wake
             .ready
             .as_ref()
-            .is_some_and(|ready| ready.payload["revision"].as_u64() <= revision)
+            .is_some_and(|ready| document_revision(ready) <= revision)
         {
             wake.ready = None;
         }
@@ -1145,22 +1189,17 @@ mod tests {
         // A sequenced row with no transport stays pending, so the wakes wait behind it.
         let first = publications.publish(event("first"), None)?.unwrap();
         assert_eq!(first.sequence().get(), 1);
-        let status = serde_json::json!({"kind":"idle"});
+        let status = WakeStatus::Idle;
         assert!(
             publications
-                .publish(
-                    wake(serde_json::json!({"revision":7,"status":status})),
-                    Some(&sender)
-                )?
+                .publish(wake(7, Some(status)), Some(&sender))?
                 .is_none()
         );
         let deadline = publications.document_deadline().unwrap();
         tokio::time::advance(std::time::Duration::from_millis(32)).await;
-        publications.publish_batch(vec![wake(serde_json::json!({"revision":9}))])?;
+        publications.publish_batch(vec![wake(9, None)])?;
         assert_eq!(publications.document_deadline(), Some(deadline));
-        publications.publish_batch(vec![wake(serde_json::json!({
-            "revision":6,"status":{"kind":"awaiting_input"}
-        }))])?;
+        publications.publish_batch(vec![wake(6, Some(WakeStatus::AwaitingInput))])?;
         assert!(received().is_none());
 
         admit_next(&mut delivery, &publications, &sender, first.sequence()).await?;
@@ -1179,12 +1218,12 @@ mod tests {
         assert_eq!(merged.event, "document_changed");
         assert_eq!(merged.payload["revision"], 9);
         assert_eq!(merged.payload["status_revision"], 7);
-        assert_eq!(merged.payload["status"], status);
+        assert_eq!(merged.payload["status"], serde_json::to_value(status)?);
         assert!(merged.payload.get("_publication").is_none());
         assert!(merged.payload.get("_live_publication").is_none());
 
         // Deliver a later wake while the live queue is drained.
-        publications.publish(wake(serde_json::json!({"revision":10})), Some(&sender))?;
+        publications.publish(wake(10, None), Some(&sender))?;
         {
             publications
                 .flush_document(&mut presentation, true)
@@ -1201,12 +1240,15 @@ mod tests {
             admit_next(&mut delivery, &publications, &sender, second.sequence()).await?;
         }
         assert_eq!(received().unwrap().payload["text"], "second");
-        publications.publish(wake(serde_json::json!({"revision":11})), None)?;
+        publications.publish(wake(11, None), None)?;
         let handoff = publications
             .publish(
-                wake(serde_json::json!({
-                    "revision":12,"status":{"kind":"working","activity":"handing_off"}
-                })),
+                wake(
+                    12,
+                    Some(WakeStatus::Working {
+                        activity: "handing_off",
+                    }),
+                ),
                 None,
             )?
             .unwrap();
@@ -1236,9 +1278,35 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy, serde::Serialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum WakeStatus {
+        Idle,
+        AwaitingInput,
+        Working { activity: &'static str },
+    }
+
+    #[derive(serde::Serialize)]
+    struct Wake {
+        session_id: &'static str,
+        revision: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<WakeStatus>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Message<'a> {
+        text: &'a str,
+    }
+
     /// Create a document notification for the test session.
-    fn wake(mut payload: serde_json::Value) -> SessionEvent {
-        payload["session_id"] = "session".into();
+    fn wake(revision: u64, status: Option<WakeStatus>) -> SessionEvent {
+        let payload = serde_json::to_value(Wake {
+            session_id: "session",
+            revision,
+            status,
+        })
+        .unwrap();
         SessionEvent {
             session_id: "session".into(),
             event: "document_changed".into(),
@@ -1251,7 +1319,7 @@ mod tests {
         SessionEvent {
             session_id: "session".into(),
             event: "exchange_updated".into(),
-            payload: serde_json::json!({"text":text}),
+            payload: serde_json::to_value(Message { text }).unwrap(),
         }
     }
 }

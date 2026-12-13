@@ -6,7 +6,8 @@
 //! tool with `contract` set.
 
 use super::ControlToolDefinition;
-use serde_json::{Map, Value, json};
+use crate::schema::{boolean, input_schema};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -103,7 +104,7 @@ fn outline_schema(schema: &Value) -> Option<Value> {
         .entry("properties")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()?
-        .insert(CONTRACT_ARGUMENT.into(), json!({"type": "boolean"}));
+        .insert(CONTRACT_ARGUMENT.into(), boolean(None).into_value());
     Some(outline)
 }
 
@@ -138,11 +139,12 @@ fn strip_annotations(schema: &Value) -> Value {
 }
 
 fn contract_only_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {CONTRACT_ARGUMENT: {"type": "boolean"}},
-        "additionalProperties": true,
-    })
+    #[derive(schemars::JsonSchema, serde::Deserialize)]
+    struct ContractQuery {
+        #[serde(default, rename = "contract")]
+        _contract: bool,
+    }
+    input_schema::<ContractQuery>()
 }
 
 fn first_sentence(definition: &ControlToolDefinition) -> &'static str {

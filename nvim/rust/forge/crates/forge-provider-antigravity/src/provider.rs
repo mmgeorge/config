@@ -4,6 +4,7 @@ use super::{
     runtime::AcpRuntime,
     session::AcpSessionState,
 };
+use agent_client_protocol::schema::v1 as acp;
 use async_trait::async_trait;
 use forge_provider_api::ThreadId;
 use forge_provider_api::events::{self, ProviderEventSink};
@@ -1300,8 +1301,8 @@ impl AcpProvider {
             SteerCompletion {
                 session: session.clone(),
                 scope: request.scope.clone(),
-                parameters: super::attachments::prompt_parameters(
-                    session.conversation.id(),
+                parameters: acp::PromptRequest::new(
+                    acp::SessionId::new(session.conversation.id()),
                     prompt,
                 ),
                 receipt,
@@ -1647,15 +1648,15 @@ impl AcpProvider {
                 ProviderOperation::ModelList,
             )
             .await?;
-            let parameter = serde_json::json!({"cwd":workspace,"mcpServers":[]});
+            let parameter = acp::NewSessionRequest::new(workspace);
             let session = connection
                 .request("session/new", parameter)
                 .await
                 .map_err(|error| crate::native_error::acp(error, ProviderOperation::ModelList))?;
-            let vision = initialized
-                .pointer("/agentCapabilities/promptCapabilities/image")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
+            let vision = initialized.agent_capabilities.prompt_capabilities.image;
+            let session = serde_json::from_value(session).map_err(|_| {
+                ProviderError::failure(ProviderOperation::ModelList, ProviderFailureKind::Protocol)
+            })?;
             Ok(super::conversation::decode_model_catalog(&session, vision))
         }
         .await;
@@ -2431,7 +2432,7 @@ fn wrong_invocation() -> ProviderError {
 /// The prompt content and transcript position a prepared root prompt is dispatched with.
 struct PreparedPrompt {
     cancellation: Arc<super::connection::PromptCancellation>,
-    prompt: Vec<serde_json::Value>,
+    prompt: Vec<acp::ContentBlock>,
     transcript: Option<super::transcript::TranscriptCursor>,
 }
 
@@ -2589,8 +2590,8 @@ async fn dispatch_prompt(
         .conversation
         .submit(
             super::submission::AcpSubmission::Prompt,
-            super::attachments::prompt_parameters(
-                session.conversation.id(),
+            acp::PromptRequest::new(
+                acp::SessionId::new(session.conversation.id()),
                 prepared.prompt.clone(),
             ),
             Some(request.receipt.clone()),
@@ -2751,7 +2752,7 @@ fn turn_usage(
 struct SteerCompletion {
     session: Arc<AcpBinding>,
     scope: forge_provider_api::InvocationScope,
-    parameters: serde_json::Value,
+    parameters: acp::PromptRequest,
     receipt: Option<Arc<dyn forge_provider_api::submission::InputReceipt>>,
     dispatch: Option<forge_provider_api::submission::DispatchReporter>,
     cancellation: Arc<super::connection::PromptCancellation>,
@@ -3155,13 +3156,19 @@ fn decode_antigravity_usage(
     if reply.status != "SUCCESS" || reply.command.name != "usage" {
         return Err(protocol_failure());
     }
+    Ok(normalize_usage(reply.command.data, plan, model))
+}
+
+fn normalize_usage(
+    data: AntigravityUsageData,
+    plan: Option<&str>,
+    model: Option<&str>,
+) -> ProviderUsage {
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok());
-    let mut groups: Vec<_> = reply
-        .command
-        .data
+    let mut groups: Vec<_> = data
         .groups
         .into_iter()
         .map(|group| UsageGroup {
@@ -3206,14 +3213,14 @@ fn decode_antigravity_usage(
             group.active = false;
         }
     }
-    Ok(ProviderUsage {
+    ProviderUsage {
         plan: plan.map(str::to_owned),
         source: UsageSource::Queried,
         observed_at,
         groups,
         session_usage: Vec::new(),
         earned_resets: None,
-    })
+    }
 }
 
 /// Convert the CLI's UTC reset timestamp, omitting epoch or invalid dates.
@@ -3290,7 +3297,7 @@ fn prompt_content(
     request: &PromptRequest,
     supports_images: bool,
     base_instructions: Option<&str>,
-) -> Result<Vec<serde_json::Value>, ProviderError> {
+) -> Result<Vec<acp::ContentBlock>, ProviderError> {
     let compact = request.recovered_inputs.is_empty()
         && matches!(
             request.input.kind(),
@@ -3299,13 +3306,13 @@ fn prompt_content(
             } if text == "/compact"
         );
     if compact {
-        return Ok(vec![serde_json::json!({"type":"text","text":"/compact"})]);
+        return Ok(vec![acp::ContentBlock::from("/compact")]);
     }
 
     let mut content = Vec::new();
-    let push_text = |content: &mut Vec<serde_json::Value>, text: String| {
+    let push_text = |content: &mut Vec<acp::ContentBlock>, text: String| {
         if !text.is_empty() {
-            content.push(serde_json::json!({"type":"text","text":text}));
+            content.push(acp::ContentBlock::from(text));
         }
     };
     if let Some(instructions) = base_instructions {
@@ -3432,34 +3439,32 @@ mod tests {
     /// Preserve reported quota while omitting placeholders and ambiguous membership.
     #[test]
     fn usage_ignores_antigravity_epoch_reset_placeholder() {
-        let reply = serde_json::json!({
-            "status": "SUCCESS",
-            "command": {
-                "name": "usage",
-                "data": { "groups": [
-                    { "name": "Gemini Models",
-                      "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
-                      "buckets": [
-                          { "id": "gemini-weekly", "name": "Weekly Limit Remaining",
-                            "window": "weekly", "remaining_fraction": 0.75,
-                            "reset_time": "1970-01-01T00:00:00Z" },
-                          { "id": "gemini-5h", "name": "Five Hour Limit Remaining",
-                            "window": "5h", "remaining_fraction": 0.5,
-                            "reset_time": "2026-01-01T00:00:00Z" }
-                      ] },
-                    { "name": "Other Models",
-                      "description": "Models within this group: Gemini 4 Neon Plus, Shared",
-                      "buckets": [{ "id": "other-5h", "name": "Five Hour Limit Remaining",
-                                    "window": "5h", "reset_time": 0 }] },
-                    { "name": "More Models",
-                      "description": "Models within this group: Shared",
-                      "buckets": [] }
-                ] }
-            }
-        });
-        let response = serde_json::to_vec(&reply).unwrap();
-        let usage =
-            super::decode_antigravity_usage(&response, Some("Pro"), Some("Gemini 4 Neon")).unwrap();
+        let bucket = |window: &str, reset_time| AntigravityUsageBucket {
+            id: window.into(),
+            name: window.into(),
+            window: window.into(),
+            remaining_fraction: Some(0.75),
+            reset_time: Some(reset_time),
+        };
+        let group = |members: &str, buckets| AntigravityUsageGroup {
+            name: members.into(),
+            description: Some(format!("Models within this group: {members}")),
+            buckets,
+        };
+        let data = || AntigravityUsageData {
+            groups: vec![
+                group(
+                    "Gemini 4 Neon, Gemini 4 Carbon",
+                    vec![
+                        bucket("weekly", "1970-01-01T00:00:00Z".into()),
+                        bucket("5h", "2026-01-01T00:00:00Z".into()),
+                    ],
+                ),
+                group("Gemini 4 Neon Plus, Shared", vec![bucket("5h", 0.into())]),
+                group("Shared", vec![]),
+            ],
+        };
+        let usage = normalize_usage(data(), Some("Pro"), Some("Gemini 4 Neon"));
         assert_eq!(usage.plan.as_deref(), Some("Pro"));
         assert!(usage.groups[0].active);
         assert!(!usage.groups[1].active);
@@ -3467,7 +3472,7 @@ mod tests {
         assert_eq!(usage.groups[0].windows[0].resets_at, None);
         assert_eq!(usage.groups[0].windows[1].resets_at, Some(1_767_225_600));
         assert_eq!(usage.groups[1].windows[0].resets_at, None);
-        let ambiguous = super::decode_antigravity_usage(&response, None, Some("Shared")).unwrap();
+        let ambiguous = normalize_usage(data(), None, Some("Shared"));
         assert!(ambiguous.groups.iter().all(|group| !group.active));
     }
     use super::*;
@@ -3476,30 +3481,18 @@ mod tests {
     #[test]
     fn bundled_effort_default_uses_the_opening_model() {
         use forge_provider_api::{ModelSelection, generation::ReasoningSelection};
-        use serde_json::json;
 
         let initial = ModelSelection {
             model: Some("neon".to_owned()),
             reasoning: ReasoningSelection::Level("xhigh".to_owned()),
             ..Default::default()
         };
-        let models = super::super::conversation::decode_model_catalog(
-            &json!({
-                "models": {"availableModels": [
-                    {"modelId": "neon-xhigh"}, {"modelId": "flash-low"},
-                    {"modelId": "flash-high"}, {"modelId": "orchestrator"}
-                ]},
-                "configOptions": [
-                    {"id": "model", "currentValue": "neon", "options": [
-                        {"value": "neon"}, {"value": "flash"}, {"value": "orchestrator"}
-                    ]},
-                    {"id": "thought_level", "currentValue": "xhigh", "options": [
-                        {"value": "xhigh"}
-                    ]}
-                ]
-            }),
-            false,
+        let catalog = crate::conversation::family_catalog(
+            &["neon-xhigh", "flash-low", "flash-high", "orchestrator"],
+            &["neon", "flash", "orchestrator"],
+            &["xhigh"],
         );
+        let models = crate::conversation::decode_model_catalog(&catalog, false);
         for model in ["flash", "orchestrator"] {
             let requested = ModelSelection {
                 model: Some(model.to_owned()),

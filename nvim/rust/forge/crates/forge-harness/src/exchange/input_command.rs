@@ -177,9 +177,7 @@ pub(super) fn apply_input(
         }
         _ => {}
     }
-    let mut operation = request
-        .input_operation(&policy)
-        .map_err(InputCommandFailure::Codec)?;
+    let mut operation = request.input_operation(&policy);
     let target = match &run.command.record.request.command {
         Command::Input(InputCommand::Submit(input)) => Some(&input.target),
         _ => None,
@@ -205,9 +203,6 @@ pub(super) enum InputCommandFailure {
     /// A durable caller failure can be recorded without pretending a domain write succeeded.
     #[error(transparent)]
     Rejected(CommandFailure),
-    /// Transport encoding failed before a domain write.
-    #[error("input operation could not be encoded: {0}")]
-    Codec(serde_json::Error),
     /// The existing domain API failed; the owner must treat its outcome as uncommitted.
     #[error("input domain commit failed: {0}")]
     Domain(#[source] anyhow::Error),

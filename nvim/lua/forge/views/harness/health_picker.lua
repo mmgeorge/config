@@ -1,4 +1,4 @@
-local client = require("forge.client")
+local rpc = require("forge.rpc")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 
@@ -125,7 +125,7 @@ function M.open(host, session_id)
     }
   end
   picker.open(spec({ page("health", "Health", {}, "Loading turn timings…") }))
-  client.request({ session_id = session_id, method = "session.performance.get" }, function(groups, failure)
+  rpc.session.performance_get(session_id, {}, function(groups, failure)
     if disposed or not picker.is_open(owner) then return end
     if failure then
       picker.close(false)

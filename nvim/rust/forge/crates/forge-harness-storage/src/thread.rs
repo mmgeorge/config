@@ -10,7 +10,7 @@ use super::state_code::StateCode;
 use rusqlite::Connection;
 
 /// Durable source and opening input supplied when starting a discussion.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reservation {
     pub scope: SourceScope,
@@ -19,7 +19,7 @@ pub struct Reservation {
 }
 
 /// Identifies a comparison independently of the originating session.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceScope {
     Status {
@@ -230,9 +230,9 @@ pub fn reserve(
 }
 
 /// Locates a discussion without fetching its messages.
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct ThreadLink {
-    fork_session_id: String,
+    pub fork_session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     origin_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,22 +251,22 @@ pub struct ThreadLink {
 }
 
 /// Carries the display messages of one saved exchange and their timeline identities.
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct ThreadExchange {
-    exchange_id: String,
+    pub exchange_id: String,
     input_id: Option<String>,
     prompt_stream_id: Option<String>,
-    prompt: Option<String>,
+    pub prompt: Option<String>,
     response_stream_id: Option<String>,
     response: Option<String>,
     diagnostic: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    active_state: Option<ExchangeState>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub active_state: Option<ExchangeState>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     interrupted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    opening_context: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub opening_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     steers: Vec<HandoffSteer>,
 }
 
@@ -277,16 +277,16 @@ struct HandoffSteer {
 }
 
 /// A Status request owned by a conversation exchange.
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct StatusChangeLink {
     session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    exchange_id: Option<String>,
-    input_id: String,
+    pub exchange_id: Option<String>,
+    pub input_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stream_id: Option<String>,
+    pub stream_id: Option<String>,
     prompt: String,
-    source: StatusDiffSource,
+    pub source: StatusDiffSource,
     location: String,
 }
 

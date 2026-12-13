@@ -14,7 +14,27 @@
 
 use super::rpc::{MethodReply, NativeRpc};
 use forge_provider_api::{ProviderError, ProviderSessionId, error::ProviderOperation};
-use serde_json::json;
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InjectItems<'a> {
+    thread_id: &'a str,
+    items: Vec<DeveloperMessage<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "message")]
+struct DeveloperMessage<'a> {
+    role: &'static str,
+    content: [InputText<'a>; 1],
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "input_text")]
+struct InputText<'a> {
+    text: &'a str,
+}
 
 /// Native request that appends raw Responses API items to model-visible thread history.
 const INJECT_METHOD: &str = "thread/inject_items";
@@ -62,18 +82,18 @@ impl TurnContextDelivery {
         before_write();
         let items = texts
             .iter()
-            .map(|text| {
-                json!({
-                    "type":"message",
-                    "role":"developer",
-                    "content":[{"type":"input_text","text":text}]
-                })
+            .map(|text| DeveloperMessage {
+                role: "developer",
+                content: [InputText { text }],
             })
             .collect::<Vec<_>>();
         let reply = rpc
             .method_request(
                 INJECT_METHOD,
-                json!({"threadId":thread.as_str(),"items":items}),
+                InjectItems {
+                    thread_id: thread.as_str(),
+                    items,
+                },
                 ProviderOperation::TurnStart,
             )
             .await?;

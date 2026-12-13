@@ -65,16 +65,27 @@ pub(super) fn shutdown_failure(errors: &github_copilot_sdk::StopErrors) -> Provi
     }
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SessionError<'a> {
+    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    error_type: Option<&'a str>,
+    #[serde(deserialize_with = "super::wire::optional")]
+    status_code: Option<u64>,
+    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    message: Option<&'a str>,
+}
+
 /// Classify a native session failure without retaining its message, event, or payload.
-pub(crate) fn session_failure_kind(data: &serde_json::Value) -> ProviderFailureKind {
-    match data.get("errorType").and_then(serde_json::Value::as_str) {
+fn session_failure_kind(data: &SessionError) -> ProviderFailureKind {
+    match data.error_type {
         Some("authentication") => ProviderFailureKind::Authentication,
         Some("authorization") => ProviderFailureKind::Authorization,
         Some("policy") => ProviderFailureKind::Policy,
         Some("quota") => ProviderFailureKind::Quota,
         Some("rate_limit") => ProviderFailureKind::RateLimited,
         Some("context_limit") => ProviderFailureKind::ContextLimit,
-        Some("query") => match data.get("statusCode").and_then(serde_json::Value::as_u64) {
+        Some("query") => match data.status_code {
             Some(401) => ProviderFailureKind::Authentication,
             Some(403) => ProviderFailureKind::Authorization,
             Some(408 | 504) => ProviderFailureKind::Timeout,
@@ -92,17 +103,17 @@ pub(crate) fn session_error(
     thread_id: forge_provider_api::ThreadId,
     contents: &serde_json::Value,
 ) -> forge_provider_api::AdapterActivity {
+    let contents: SessionError = super::wire::fields(contents);
     forge_provider_api::AdapterActivity::Thread {
         thread_id,
         event: forge_provider_api::ThreadEvent::Error {
             message: contents
-                .get("message")
-                .and_then(serde_json::Value::as_str)
+                .message
                 .filter(|message| !message.trim().is_empty())
                 .map(str::to_owned),
             error: ProviderFailure::new(
                 ProviderOperation::TurnStart,
-                session_failure_kind(contents),
+                session_failure_kind(&contents),
             )
             .at_phase(
                 forge_provider_api::ProviderPhase::Observation,
@@ -113,11 +124,8 @@ pub(crate) fn session_error(
 }
 
 /// Classify native tool diagnostics independently of the tool's actual output.
-pub(crate) fn tool_failure_kind(data: &serde_json::Value) -> ProviderFailureKind {
-    match data
-        .pointer("/error/code")
-        .and_then(serde_json::Value::as_str)
-    {
+pub(crate) fn tool_failure_kind(data: &super::wire::ToolEvent) -> ProviderFailureKind {
+    match data.error.as_ref().and_then(|error| error.code) {
         Some("denied" | "rejected") => ProviderFailureKind::Authorization,
         Some("timeout") => ProviderFailureKind::Timeout,
         Some("execution") => ProviderFailureKind::Runtime,

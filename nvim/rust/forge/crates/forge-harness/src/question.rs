@@ -1,6 +1,6 @@
 //! Durable user decisions independent of provider exchanges and workflow phases.
 
-mod batch;
+pub(crate) mod batch;
 mod delivery;
 pub(crate) use delivery::{ReplyContext, ReplyDisposition};
 mod journal;
@@ -2405,6 +2405,17 @@ pub(crate) fn project(
 mod tests {
     use super::*;
 
+    fn decision(id: &QuestionId, revision: u64, text: &str) -> batch::QuestionDecision {
+        batch::QuestionDecision {
+            question_id: id.clone(),
+            revision,
+            action: batch::DecisionAction::Answer {
+                answer: QuestionAnswer::Other { text: text.into() },
+            },
+            attachments: Vec::new(),
+        }
+    }
+
     fn question_fixture(exchange_ids: &[&str]) -> Result<tempfile::TempDir> {
         let (root, mut store, _tasks) = crate::task::SessionTaskController::test_goal();
         {
@@ -2436,12 +2447,10 @@ mod tests {
                 None,
             )?;
             let ids = wait.question_ids().to_vec();
-            let batch: QuestionBatch = serde_json::from_value(serde_json::json!({
-                "operation_id":"wait-answers", "answers": ids[..2].iter().map(|id| serde_json::json!({
-                    "question_id":id, "revision":1,
-                    "action":{"kind":"answer", "answer":{"kind":"other", "text":"Yes"}}
-                })).collect::<Vec<_>>()
-            }))?;
+            let batch = QuestionBatch::try_from(batch::AnswerBatch {
+                operation_id: "wait-answers".into(),
+                answers: ids[..2].iter().map(|id| decision(id, 1, "Yes")).collect(),
+            })?;
             controller.apply_batch(batch)?;
             assert!(controller.outbox()?.is_empty());
             let mut pending = Box::pin(wait.observation.as_mut().unwrap().answers());
@@ -2489,12 +2498,13 @@ mod tests {
             ],
         )?;
         let before = serde_json::to_value(controller.snapshot()?)?;
-        let batch: QuestionBatch = serde_json::from_value(serde_json::json!({
-            "operation_id": "stale-batch", "answers": [
-                {"question_id": ids[0], "revision": 1, "action": {"kind":"answer", "answer":{"kind":"other", "text":"first"}}},
-                {"question_id": ids[1], "revision": 2, "action": {"kind":"answer", "answer":{"kind":"other", "text":"second"}}}
-            ]
-        }))?;
+        let batch = QuestionBatch::try_from(batch::AnswerBatch {
+            operation_id: "stale-batch".into(),
+            answers: vec![
+                decision(&ids[0], 1, "first"),
+                decision(&ids[1], 2, "second"),
+            ],
+        })?;
         assert!(controller.apply_batch(batch).is_err());
         assert_eq!(serde_json::to_value(controller.snapshot()?)?, before);
         assert!(controller.outbox()?.is_empty());
@@ -2549,6 +2559,13 @@ mod tests {
             1
         );
         assert_eq!(controller.outbox()?.len(), 1);
+        let resolved = controller.apply_batch(QuestionBatch::try_from(batch::AnswerBatch {
+            operation_id: "finish-batch".into(),
+            answers: vec![decision(&ids[1], 1, "second")],
+        })?)?;
+        assert!(!resolved.required_pending());
+        assert!(resolved.required_in_exchange("1"));
+        assert!(!resolved.required_in_exchange("2"));
         let other = controller.ask(
             "second",
             "2",

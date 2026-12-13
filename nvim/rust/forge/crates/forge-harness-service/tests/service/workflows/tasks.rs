@@ -1,5 +1,8 @@
 use super::*;
 use forge_harness::exchange::ExchangeOpening;
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::{CommandCompletionState, input::SessionStatus};
+use forge_harness::task::{Task, TaskInputDelivery, TaskKind, TaskStatus};
 use forge_provider_api::CompactionState;
 
 #[tokio::test]
@@ -16,18 +19,20 @@ async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result
         }
         let result = test
             .client
-            .request(
+            .rpc(
                 Some(&test.session),
-                "session.active.command.apply",
-                json!({
-                    "operation_id":"compact","action":"compact"
-                }),
+                forge_harness::protocol::input::ContextCommand::Compact {
+                    operation_id: "compact".into(),
+                },
             )
             .await?;
-        if declined {
-            assert!(result.to_string().contains(explanation), "{result}");
-        } else {
-            assert!(result["error"].is_null(), "{result}");
+        use forge_harness::protocol::input::CompactionReceipt;
+        match (declined, result) {
+            (true, CompactionReceipt::Failed { error }) => {
+                assert!(error.contains(explanation), "{error}")
+            }
+            (false, CompactionReceipt::Completed) => {}
+            (_, receipt) => anyhow::bail!("unexpected compaction receipt: {receipt:?}"),
         }
         let exchanges = settled(&test.store, &test.session, 1).await?;
         let exchange = &exchanges[0];
@@ -50,30 +55,38 @@ async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result
     Ok(())
 }
 
-async fn active_task(test: &mut Test) -> Result<Value> {
-    Ok(test.client.state(&test.session).await?["session"]["active_task"].take())
+async fn active_task(test: &mut Test) -> Result<Task> {
+    test.client
+        .state(&test.session)
+        .await?
+        .session
+        .active_task
+        .context("missing active task")
 }
 
 #[tokio::test]
 async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Result<()> {
-    for kind in ["goal", "plan"] {
+    for kind in [TaskKind::Goal, TaskKind::Plan] {
         let mut test = Test::new().await?;
         let chat = test.client.hold_turn(&test.session).await?;
         let successor = test.client.hold(&test.session).await?;
-        let command = json!({"operation_id":"start","action":kind,"text":"Inspect startup"});
+        let command = if kind == TaskKind::Goal {
+            SessionCommand::goal("start", "Inspect startup")
+        } else {
+            SessionCommand::plan("start", "Inspect startup")
+        };
         let reply = test
             .client
-            .call(
-                Some(&test.session),
-                "session.active.command.apply",
-                command.clone(),
-            )
+            .rpc(Some(&test.session), command.clone())
             .await?;
-        assert_ne!(reply["state"], "failed", "{reply}");
-        let state = test.client.state(&test.session).await?;
-        let task = &state["session"]["active_task"];
-        assert_eq!(task["kind"], kind, "{task}");
-        assert_eq!(task["entry"]["delivery"], "pending", "{task}");
+        assert_eq!(reply.state, CommandCompletionState::Completed, "{reply:?}");
+        let task = active_task(&mut test).await?;
+        assert_eq!(task.kind(), kind, "{task:?}");
+        assert_eq!(
+            task.entry.as_ref().context("missing entry")?.delivery,
+            TaskInputDelivery::Pending,
+            "{task:?}"
+        );
         let active = test.store.list_exchange(&test.session)?;
         assert_eq!(active.len(), 1);
         assert!(!active[0].is_finished());
@@ -90,13 +103,10 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
         let closed = settled(&test.store, &test.session, 2).await?;
         assert_eq!(closed[1].id, started[1].id);
         assert_eq!(closed[1].state(), ExchangeState::Cancelled);
-        let state = test.client.state(&test.session).await?;
-        assert_eq!(state["session"]["active_task"]["status"], "paused");
-        let pause_id = state["session"]["active_task"]["id"].clone();
-        test.client
-            .call(Some(&test.session), "session.active.command.apply", command)
-            .await?;
-        assert_eq!(active_task(&mut test).await?["id"], pause_id);
+        let paused = active_task(&mut test).await?;
+        assert_eq!(paused.status(), TaskStatus::Paused);
+        test.client.rpc(Some(&test.session), command).await?;
+        assert_eq!(active_task(&mut test).await?.id, paused.id);
         test.shutdown().await?;
     }
     Ok(())
@@ -105,32 +115,39 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
 #[tokio::test]
 async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()> {
     let mut test = Test::new().await?;
-    let start = "session.active.goal.set";
-    let original = json!({"operation_id":"original","text":"First goal"});
+    let original = SessionCommand::goal("original", "First goal");
     let first = test.client.hold(&test.session).await?;
     test.client
-        .call(Some(&test.session), start, original.clone())
+        .rpc(Some(&test.session), original.clone())
         .await?;
     test.client.wait(&test.session, &first).await?;
-    let original_id = active_task(&mut test).await?["id"].clone();
+    let original_id = active_task(&mut test).await?.id.clone();
     let next = test.client.hold(&test.session).await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            start,
-            json!({"operation_id":"replacement","text":"Second goal"}),
+            SessionCommand::goal("replacement", "Second goal"),
         )
         .await?;
     test.client.release(&test.session, &first).await?;
     test.client.wait(&test.session, &next).await?;
-    let replacement = active_task(&mut test).await?["id"].clone();
+    let replacement = active_task(&mut test).await?.id.clone();
     assert_ne!(replacement, original_id);
-    test.client
-        .call(Some(&test.session), start, original)
-        .await?;
-    assert_eq!(active_task(&mut test).await?["id"], replacement);
-    let events = serde_json::to_string(&test.store.list_session_event(&test.session)?)?;
-    assert_eq!(events.matches("Task replaced").count(), 1);
+    test.client.rpc(Some(&test.session), original).await?;
+    assert_eq!(active_task(&mut test).await?.id, replacement);
+    let events = test.store.list_session_event(&test.session)?;
+    let replaced = events
+        .iter()
+        .filter_map(|event| match &event.detail {
+            forge_harness::timeline::SessionEventKind::TaskFinished { outcome }
+                if outcome.summary == "Task replaced" =>
+            {
+                Some(&outcome.id)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(replaced, [&original_id]);
     test.client.cancel_turn(&test.session).await?;
     test.shutdown().await
 }
@@ -140,42 +157,32 @@ async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
     let mut test = Test::new().await?;
     let hold = test.client.hold(&test.session).await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.goal.set",
-            json!({"operation_id":"goal","text":"Inspect the code"}),
+            SessionCommand::goal("goal", "Inspect the code"),
         )
         .await?;
     test.client.wait(&test.session, &hold).await?;
-    let pause = json!({"operation_id":"pause"});
-    test.client
-        .call(
-            Some(&test.session),
-            "session.active.goal.pause",
-            pause.clone(),
-        )
-        .await?;
-    assert_eq!(active_task(&mut test).await?["status"], "paused");
+    let pause = SessionCommand::pause("pause");
+    test.client.rpc(Some(&test.session), pause.clone()).await?;
+    assert_eq!(active_task(&mut test).await?.status(), TaskStatus::Paused);
     let chat = test.client.hold_turn(&test.session).await?;
     let state = test.client.state(&test.session).await?;
-    assert_eq!(state["status"]["kind"], "working");
-    assert_eq!(state["session"]["active_task"]["status"], "paused");
+    assert!(matches!(state.status, SessionStatus::Working { .. }));
+    assert_eq!(state.task_status(), Some(TaskStatus::Paused));
     test.client.release(&test.session, &chat).await?;
-    let clear = json!({"operation_id":"clear"});
-    test.client
-        .call(
-            Some(&test.session),
-            "session.active.goal.clear",
-            clear.clone(),
-        )
-        .await?;
-    test.client
-        .call(Some(&test.session), "session.active.goal.pause", pause)
-        .await?;
-    test.client
-        .call(Some(&test.session), "session.active.goal.clear", clear)
-        .await?;
-    assert!(active_task(&mut test).await?.is_null());
+    let clear = SessionCommand::clear("clear");
+    test.client.rpc(Some(&test.session), clear.clone()).await?;
+    test.client.rpc(Some(&test.session), pause).await?;
+    test.client.rpc(Some(&test.session), clear).await?;
+    assert!(
+        test.client
+            .state(&test.session)
+            .await?
+            .session
+            .active_task
+            .is_none()
+    );
     test.shutdown().await
 }
 
@@ -192,29 +199,21 @@ async fn resumed_goal_keeps_its_original_checkpoint_owner() -> Result<()> {
     let owner = Some(session.as_str());
     let first = client.hold(&session).await?;
     client
-        .call(
+        .rpc(
             owner,
-            "session.active.goal.set",
-            json!({"operation_id":"start","text":"Keep the task change baseline"}),
+            SessionCommand::goal("start", "Keep the task change baseline"),
         )
         .await?;
     client.wait(&session, &first).await?;
-    let task = client.state(&session).await?["session"]["active_task"]["id"].clone();
-    client
-        .call(
-            owner,
-            "session.active.goal.pause",
-            json!({"operation_id":"pause"}),
-        )
-        .await?;
+    let task = client
+        .state(&session)
+        .await?
+        .session
+        .active_task
+        .context("missing goal")?;
+    client.rpc(owner, SessionCommand::pause("pause")).await?;
     let next = client.hold(&session).await?;
-    client
-        .call(
-            owner,
-            "session.active.goal.resume",
-            json!({"operation_id":"resume"}),
-        )
-        .await?;
+    client.rpc(owner, SessionCommand::resume("resume")).await?;
     client.wait(&session, &next).await?;
     let history = store.list_exchange(&session)?;
     let current = history.last().context("missing resumed turn")?;
@@ -223,7 +222,7 @@ async fn resumed_goal_keeps_its_original_checkpoint_owner() -> Result<()> {
             .check_owner
             .as_deref()
             .context("missing change owner")?,
-        task.as_str().unwrap()
+        task.id.as_str()
     );
     client.cancel_turn(&session).await?;
     host.sessions.shutdown(Duration::from_secs(5)).await

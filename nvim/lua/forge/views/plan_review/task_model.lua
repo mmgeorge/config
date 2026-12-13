@@ -66,8 +66,8 @@ end
 local function read_json(path)
   local line_list, read_error = read_lines(path)
   if not line_list then return nil, read_error end
-  local ok, value = pcall(vim.json.decode, table.concat(line_list, "\n"))
-  if not ok or type(value) ~= "table" then return nil, ("Failed to decode %s"):format(path) end
+  local value = require("forge.json").decode_table(table.concat(line_list, "\n"))
+  if not value then return nil, ("Failed to decode %s"):format(path) end
   return value, nil
 end
 

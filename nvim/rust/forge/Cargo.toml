@@ -237,6 +237,7 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "ne
 tracing = { workspace = true }
 
 [dev-dependencies]
+forge-provider-api = { workspace = true }
 forge-test-support = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }

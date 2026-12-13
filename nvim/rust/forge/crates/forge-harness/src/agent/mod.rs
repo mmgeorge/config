@@ -13,8 +13,9 @@ mod runtime;
 mod selection;
 mod tool_scope;
 
+pub(crate) use activity::AgentToolReference;
 pub(crate) use activity::status as tool_activity_status;
-pub(crate) use activity::{AgentActivity, AgentToolReference};
+pub use activity::{ActivityRequest, AgentActivity};
 pub(crate) use builtin::{AgentContext, BuiltinAgentId, BuiltinAssignment, builtin_id};
 pub(crate) use coordinator::AgentLaunchHold;
 pub use coordinator::AgentTarget;
@@ -27,7 +28,9 @@ pub use forge_exchange::agent::{
     AgentMessage, AgentSource, AgentTask, MessageDelivery, MessageOutcome,
 };
 pub use profile::{
-    AgentProfile, AgentProfileAccess, AgentProfileStore, AgentProfiles, ProfileHistory,
+    AgentProfile, AgentProfileAccess, AgentProfileSnapshot, AgentProfileStore, AgentProfiles,
+    ModelSettings, ProfileDocument, ProfileHistory, ProfileMode, ProfileOverride, ProfileSummary,
+    SaveProfile, Scope as ProfileScope, Source as ProfileSource,
 };
 pub(crate) use selection::repository_access;
 pub use selection::{AgentPromptSelection, AgentSelection};
@@ -45,4 +48,6 @@ pub(crate) use provider::{
 };
 pub use registry::AgentRegistry;
 pub use runtime::AgentRuntime;
-pub use tool_scope::{AgentToolLease, AgentToolScope};
+pub use tool_scope::{
+    AgentInstruction, AgentToolLease, AgentToolScope, ListAgents, ToolOutputRequest,
+};

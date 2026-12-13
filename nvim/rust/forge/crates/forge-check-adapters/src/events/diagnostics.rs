@@ -442,9 +442,18 @@ mod tests {
     use super::*;
     use forge_checks::CheckState;
 
-    /// Supply a diagnostic payload through the same decoder used for script output.
     fn diagnostic(severity: Severity, message: String) -> Diagnostic {
-        serde_json::from_value(serde_json::json!({"severity":severity,"message":message})).unwrap()
+        Diagnostic {
+            severity,
+            message,
+            path: None,
+            range: None,
+            code: None,
+            source: None,
+            target: None,
+            rendered: None,
+            fixes: vec![],
+        }
     }
 
     /// Preserve exact severity counts and failure status after both retention limits.

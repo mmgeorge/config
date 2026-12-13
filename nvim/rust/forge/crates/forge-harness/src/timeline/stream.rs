@@ -175,10 +175,25 @@ pub struct TimelinePatch {
 impl TimelinePatch {
     /// Describes changed presentation state without copying exchange contents.
     pub fn notification(&self) -> Value {
-        let mut notification =
-            serde_json::json!({"session_id":self.session_id,"revision":self.revision});
-        for operation in &self.operation {
-            match operation {
+        use crate::session::state_machine::SessionPhase;
+        #[derive(Serialize)]
+        struct Notification<'a> {
+            session_id: &'a str,
+            revision: u64,
+            #[serde(flatten)]
+            activity: Option<Activity<'a>>,
+        }
+        #[derive(Serialize)]
+        struct Activity<'a> {
+            status: &'a SessionPhase,
+            checks_running: bool,
+            active_check_run: Option<&'a str>,
+        }
+        let activity = self
+            .operation
+            .iter()
+            .rev()
+            .find_map(|operation| match operation {
                 TimelineOperation::Insert { entry, .. }
                 | TimelineOperation::Replace { entry, .. } => {
                     if let EntryDetail::Status {
@@ -187,25 +202,32 @@ impl TimelinePatch {
                         ..
                     } = &entry.detail
                     {
-                        notification["status"] =
-                            crate::codec::to_value(status).expect("serializable status");
-                        notification["checks_running"] = Value::Bool(active_check_run.is_some());
-                        notification["active_check_run"] = active_check_run
-                            .as_ref()
-                            .map_or(Value::Null, |id| Value::String(id.clone()));
+                        Some(Activity {
+                            status,
+                            checks_running: active_check_run.is_some(),
+                            active_check_run: active_check_run.as_deref(),
+                        })
+                    } else {
+                        None
                     }
                 }
                 TimelineOperation::Remove { id, .. }
                     if id == &format!("{}:status", self.session_id) =>
                 {
-                    notification["status"] = serde_json::json!({"kind":"idle"});
-                    notification["checks_running"] = Value::Bool(false);
-                    notification["active_check_run"] = Value::Null;
+                    Some(Activity {
+                        status: &SessionPhase::Idle,
+                        checks_running: false,
+                        active_check_run: None,
+                    })
                 }
-                _ => {}
-            }
-        }
-        notification
+                _ => None,
+            });
+        crate::codec::to_value(&Notification {
+            session_id: &self.session_id,
+            revision: self.revision,
+            activity,
+        })
+        .expect("serializable timeline notification")
     }
 
     /// Report whether this revision carries any visible timeline mutation.
@@ -219,7 +241,6 @@ pub struct TimelineStream {
     session_id: String,
     revision: u64,
     entry_list: Vec<TimelineEntry>,
-    value_list: Vec<Value>,
     entry_index: HashMap<String, usize>,
     exchange_owner: HashMap<String, ExchangeLocation>,
     managed_agent_index: HashMap<String, Vec<(u64, String)>>,
@@ -336,7 +357,7 @@ impl TimelineStream {
             agent_by_id: HashMap::new(),
         };
         let insertion = self.insertion_index(&entry);
-        self.upsert(entry, Value::Null, insertion, &mut operation);
+        self.upsert(entry, insertion, &mut operation)?;
         self.update_live_status(status_index + 1, status, &mut operation);
         self.revision += 1;
         Ok(Some(TimelinePatch {
@@ -576,8 +597,6 @@ impl TimelineStream {
             let mut entry = self.entry_change(index);
             entry.changed_exchange = Some(exchange_id.to_owned());
             operation.push(TimelineOperation::Replace { index, entry });
-        } else {
-            self.value_list[index] = Value::Null;
         }
         if let Some((status_index, status)) = status {
             self.update_live_status(status_index, status, &mut operation);
@@ -679,9 +698,7 @@ impl TimelineStream {
             }
             crate::exchange::ProjectedInput::CheckResult {
                 layout_changed: false,
-            } => {
-                self.value_list[index] = Value::Null;
-            }
+            } => {}
         }
         self.update_live_status(status_index, status, &mut operation);
         if !operation.is_empty() {
@@ -749,8 +766,6 @@ impl TimelineStream {
                 transcript_changed,
             });
             operation.push(TimelineOperation::Replace { index, entry });
-        } else {
-            self.value_list[index] = Value::Null;
         }
         self.update_live_status(status_index, status, &mut operation);
         if !operation.is_empty() {
@@ -1113,8 +1128,6 @@ impl TimelineStream {
             entry.changed_exchange = Some(exchange_id.to_owned());
             operation.push(TimelineOperation::Replace { index, entry });
             self.revision += 1;
-        } else {
-            self.value_list[index] = Value::Null;
         }
         Ok(Some(TimelinePatch {
             session_id: self.session_id.clone(),
@@ -1208,7 +1221,6 @@ impl TimelineStream {
             }));
             operation
         } else {
-            self.value_list[index] = Value::Null;
             Vec::new()
         };
         if let Some(status_index) = status_index {
@@ -1344,7 +1356,6 @@ impl TimelineStream {
                 exchange_id: exchange_id.to_owned(),
             }]
         } else {
-            self.value_list[index] = Value::Null;
             Vec::new()
         };
         Ok(Some(TimelinePatch {
@@ -1522,7 +1533,6 @@ impl TimelineStream {
         retained
             .metrics
             .observe_elapsed(source.metrics.observed_elapsed_ms);
-        self.value_list[index] = Value::Null;
         let base_revision = self.revision;
         let mut operation = Vec::new();
         if let Some(((status, _), index)) = status.zip(status_index) {
@@ -1633,7 +1643,6 @@ impl TimelineStream {
             entry.changed_exchange = Some(source.id.clone());
             operation.push(TimelineOperation::Replace { index, entry });
         } else if changed {
-            self.value_list[index] = Value::Null;
         }
         self.update_live_status(status_index, status, &mut operation);
         if !operation.is_empty() {
@@ -1743,7 +1752,6 @@ impl TimelineStream {
                 matches!(cancellation.scope, ApprovalScope::Item { .. })
             }
         };
-        self.value_list[index] = Value::Null;
         let mut operation = Vec::new();
         if tool_changed
             || (activity_changed && (!root || source.execution_started_at_ms().is_some()))
@@ -1835,7 +1843,6 @@ impl TimelineStream {
         ) {
             return Ok(None);
         }
-        self.value_list[index] = Value::Null;
         let mut operation = vec![TimelineOperation::AgentWait {
             index,
             entry: self.entry_change(index),
@@ -2170,7 +2177,6 @@ impl TimelineStream {
         let mut operation = Vec::new();
         if matches!(update.lifecycle, crate::turn::ToolLifecycle::Backgrounded) {
             // Background eligibility affects later settlement without moving or styling this row.
-            self.value_list[index] = Value::Null;
         } else {
             operation.push(TimelineOperation::ToolLifecycle {
                 index,
@@ -2257,7 +2263,6 @@ impl TimelineStream {
             entry.changed_exchange = Some(source.id.clone());
             operation.push(TimelineOperation::Replace { index, entry });
         } else if update.change.is_input_only() {
-            self.value_list[index] = Value::Null;
         } else {
             operation.push(TimelineOperation::ToolLifecycle {
                 index,
@@ -2410,7 +2415,6 @@ impl TimelineStream {
             exchange.metrics.observe_elapsed(elapsed);
         }
         let base_revision = self.revision;
-        self.value_list[index] = Value::Null;
         let operation = if changed {
             self.revision += 1;
             vec![TimelineOperation::ToolOutputReplaced {
@@ -2513,7 +2517,6 @@ impl TimelineStream {
             self.refresh_response_membership(exchange_id);
         }
         let base_revision = self.revision;
-        self.value_list[index] = Value::Null;
         let mut operation = Vec::new();
         if let Some(block_id) = block_id {
             operation.push(TimelineOperation::Message {
@@ -2579,8 +2582,6 @@ impl TimelineStream {
                         ..
                     }
                 );
-                self.value_list[status_index] =
-                    crate::codec::to_value(&self.entry_list[status_index])?;
                 if visible {
                     operation.push(TimelineOperation::Replace {
                         index: status_index,
@@ -2653,7 +2654,6 @@ impl TimelineStream {
             target.metrics.observe_elapsed(elapsed_ms);
         }
         self.revision += 1;
-        self.value_list[index] = Value::Null;
         Ok(Some(TimelinePatch {
             session_id: self.session_id.clone(),
             base_revision,
@@ -2675,7 +2675,6 @@ impl TimelineStream {
             session_id,
             revision: 0,
             entry_list: Vec::new(),
-            value_list: Vec::new(),
             entry_index: HashMap::new(),
             exchange_owner: HashMap::new(),
             managed_agent_index: HashMap::new(),
@@ -2691,10 +2690,6 @@ impl TimelineStream {
     /// Initialize the stream from the full snapshot returned to a new client.
     pub fn initialize(&mut self, entry_list: Vec<TimelineEntry>) -> Result<()> {
         ensure!(self.revision == 0, "timeline stream is already initialized");
-        self.value_list = entry_list
-            .iter()
-            .map(entry_update_value)
-            .collect::<Result<_>>()?;
         self.entry_list = entry_list;
         self.reindex();
         self.revision = 1;
@@ -2937,7 +2932,6 @@ impl TimelineStream {
             };
             *status_thoughts = enabled;
             *agents = running;
-            self.value_list[index] = crate::codec::to_value(&self.entry_list[index])?;
             operation.push(TimelineOperation::Replace {
                 index,
                 entry: (&self.entry_list[index]).into(),
@@ -3366,7 +3360,6 @@ impl TimelineStream {
         let mut patch = self.update_live_with_questions(None, status, status_thoughts, None)?;
         if let Some(index) = position {
             self.entry_list.remove(index);
-            self.value_list.remove(index);
             self.reindex();
             patch.operation.push(TimelineOperation::Remove {
                 index,
@@ -3470,7 +3463,7 @@ impl TimelineStream {
                     agent_by_id: HashMap::new(),
                 };
                 let insertion = self.insertion_index(&entry);
-                self.upsert(entry, Value::Null, insertion, &mut operation);
+                self.upsert(entry, insertion, &mut operation)?;
             }
         }
         let next_status = TimelineEntry::Status {
@@ -3482,13 +3475,7 @@ impl TimelineStream {
             created_at_ms: 0,
             status,
         };
-        let status_value = crate::codec::to_value(&next_status)?;
-        self.upsert(
-            next_status,
-            status_value,
-            self.entry_list.len(),
-            &mut operation,
-        );
+        self.upsert(next_status, self.entry_list.len(), &mut operation)?;
         if !operation.is_empty() {
             self.revision += 1;
         }
@@ -3509,7 +3496,6 @@ impl TimelineStream {
     }
 
     fn entry_change(&mut self, index: usize) -> EntryPublication {
-        self.value_list[index] = Value::Null;
         let entry = &self.entry_list[index];
         if ticking(entry) {
             self.ticking.insert(index);
@@ -3535,12 +3521,11 @@ impl TimelineStream {
     fn upsert(
         &mut self,
         entry: TimelineEntry,
-        value: Value,
         insertion: usize,
         operation: &mut Vec<TimelineOperation>,
-    ) {
+    ) -> Result<()> {
         if let Some(index) = self.entry_index.get(&entry.id()).copied() {
-            if self.value_list[index] != value {
+            if !same_projection(&self.entry_list[index], &entry)? {
                 let publication = (&entry).into();
                 self.entry_list[index].visit_exchanges(&mut |exchange| {
                     if let Some(location) = self.exchange_owner.remove(&exchange.id) {
@@ -3554,7 +3539,6 @@ impl TimelineStream {
                     }
                 });
                 self.entry_list[index] = entry;
-                self.value_list[index] = value;
                 operation.push(TimelineOperation::Replace {
                     index,
                     entry: publication,
@@ -3570,7 +3554,6 @@ impl TimelineStream {
         } else {
             let publication = (&entry).into();
             self.entry_list.insert(insertion, entry);
-            self.value_list.insert(insertion, value);
             operation.push(TimelineOperation::Insert {
                 index: insertion,
                 entry: publication,
@@ -3597,6 +3580,7 @@ impl TimelineStream {
             }
             self.index_entry_responses(insertion);
         }
+        Ok(())
     }
 
     fn index_entry_responses(&mut self, index: usize) {
@@ -3702,8 +3686,7 @@ impl TimelineStream {
                     run: (run.clone()).into(),
                 };
                 let insertion = self.insertion_index(&entry);
-                let value = crate::codec::to_value(&entry)?;
-                self.upsert(entry, value, insertion, &mut operation);
+                self.upsert(entry, insertion, &mut operation)?;
             }
         }
         self.append_check_status(activity, &mut operation)?;
@@ -3784,8 +3767,7 @@ impl TimelineStream {
                 *checks = activity;
             }
             self.retain_check_progress(&mut entry);
-            let value = crate::codec::to_value(&entry)?;
-            self.upsert(entry, value, self.entry_list.len(), operation);
+            self.upsert(entry, self.entry_list.len(), operation)?;
         }
         Ok(())
     }
@@ -3873,35 +3855,11 @@ impl TimelineStream {
             }
         }
 
-        let mut next_value_list = Vec::with_capacity(next_entry_list.len());
         for (index, next_entry) in next_entry_list.iter().enumerate() {
-            let value = entry_update_value(next_entry)?;
             if let Some(previous) = previous_position[index].filter(|&previous| retained[previous])
             {
                 let current = &self.entry_list[previous];
-                let same = if !value.is_null() && !self.value_list[previous].is_null() {
-                    self.value_list[previous] == value
-                } else {
-                    match (current, next_entry) {
-                        (
-                            TimelineEntry::Exchange {
-                                exchange: before,
-                                agent_by_id: old,
-                                ..
-                            },
-                            TimelineEntry::Exchange {
-                                exchange: after,
-                                agent_by_id: new,
-                                ..
-                            },
-                        ) if old.is_empty() && new.is_empty() => {
-                            current.created_at_ms() == next_entry.created_at_ms()
-                                && before.projected_json_eq(after)?
-                        }
-                        _ => crate::codec::json_eq(current, next_entry)?,
-                    }
-                };
-                if !same {
+                if !same_projection(current, next_entry)? {
                     operation.push(TimelineOperation::Replace {
                         index,
                         entry: next_entry.into(),
@@ -3913,11 +3871,9 @@ impl TimelineStream {
                     entry: next_entry.into(),
                 });
             }
-            next_value_list.push(value);
         }
 
         // Install the recovered runtime state even when the visible revision is unchanged.
-        self.value_list = next_value_list;
         self.entry_list = next_entry_list;
         if document_changed || !operation.is_empty() {
             self.revision += 1;
@@ -3994,12 +3950,47 @@ fn ticking(entry: &TimelineEntry) -> bool {
     }
 }
 
-fn entry_update_value(entry: &TimelineEntry) -> Result<Value> {
-    match entry {
-        TimelineEntry::Status { .. } | TimelineEntry::Checks { .. } => {
-            Ok(crate::codec::to_value(entry)?)
-        }
-        _ => Ok(Value::Null),
+/// Compare the visible status directly on streaming updates, without copying the timeline.
+fn same_projection(current: &TimelineEntry, next: &TimelineEntry) -> Result<bool> {
+    match (current, next) {
+        (
+            TimelineEntry::Status {
+                id,
+                created_at_ms,
+                status,
+                status_thoughts,
+                agents,
+                checks,
+            },
+            TimelineEntry::Status {
+                id: next_id,
+                created_at_ms: next_created,
+                status: next_status,
+                status_thoughts: next_thoughts,
+                agents: next_agents,
+                checks: next_checks,
+            },
+        ) => Ok(id == next_id
+            && created_at_ms == next_created
+            && status == next_status
+            && status_thoughts == next_thoughts
+            && agents == next_agents
+            && checks == next_checks),
+        (
+            TimelineEntry::Exchange {
+                exchange: before,
+                agent_by_id: old,
+                ..
+            },
+            TimelineEntry::Exchange {
+                exchange: after,
+                agent_by_id: new,
+                ..
+            },
+        ) if old.is_empty() && new.is_empty() => Ok(current.created_at_ms()
+            == next.created_at_ms()
+            && before.projected_json_eq(after)?),
+        _ => Ok(crate::codec::json_eq(current, next)?),
     }
 }
 

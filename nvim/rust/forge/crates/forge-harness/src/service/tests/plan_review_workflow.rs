@@ -9,7 +9,8 @@ use super::output::Output;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
-use serde_json::{Value, json};
+use forge_tools::plan::{Complete, Explanation};
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,7 +57,12 @@ impl ReviewFixture {
         )
         .unwrap();
         let id = crate::plan::digest(&serde_json::to_vec(&(revision, path, accepted, actual))?);
-        Ok(json!({"explanations":[{"ids":[&id[..16]],"reason":"Factor out the private helper."}]}))
+        Ok(serde_json::to_value(Complete {
+            explanations: vec![Explanation {
+                ids: vec![id[..16].into()],
+                reason: "Factor out the private helper.".into(),
+            }],
+        })?)
     }
 
     /// Reopen the frozen comparison through the same document and viewed actions as PlanReview.
@@ -65,8 +71,18 @@ impl ReviewFixture {
         use forge_buffer::identity::{DocumentId, ViewId};
         use forge_buffer::patch::BufferSnapshot;
         let plan_id = format!("execution-report-{exchange_id}");
-        self.dispatch(81, "session.plan.get", json!({"plan_id":plan_id}))
-            .await?;
+        #[derive(serde::Serialize)]
+        struct GetPlan {
+            plan_id: String,
+        }
+        self.dispatch(
+            81,
+            "session.plan.get",
+            GetPlan {
+                plan_id: plan_id.clone(),
+            },
+        )
+        .await?;
         let response = self.response(81).await?;
         let digest = response["result"]["review_digest"]
             .as_str()
@@ -130,10 +146,20 @@ impl ReviewFixture {
                 let feedback = PresentationRequest::PlanSaveAnnotations {
                     document: DocumentId(name.into()),
                     saved_source_digest: digest.into(),
-                    annotation: serde_json::from_value(json!([{
-                        "id":"report-note",
-                        "source":{"start_line":1, "end_line":1, "body":"Explain the cache."}
-                    }]))?,
+                    annotation: vec![crate::plan::ReviewAnnotation {
+                        id: "report-note".into(),
+                        parent_id: None,
+                        attachments: Vec::new(),
+                        anchor: None,
+                        source: crate::plan::PlanAnnotationInput {
+                            start_line: 1,
+                            end_line: 1,
+                            body: "Explain the cache.".into(),
+                            attachments: Vec::new(),
+                            thread_context: None,
+                            diff: None,
+                        },
+                    }],
                 };
                 self.service
                     .document(Some(self.session_id.clone()), feedback, &self.sink)
@@ -146,11 +172,17 @@ impl ReviewFixture {
             }
             let heading = &snapshot.block[index];
             let target = &heading.metadata.target[0];
-            let walk = serde_json::from_value(json!({
-                "document":name, "view":"report", "revision":snapshot.revision,
-                "sequence":1, "action":"walkthrough_next", "block":heading.id,
-                "position":target.range.start, "target":target.id
-            }))?;
+            let document_input = |sequence, action: &str| forge_buffer::input::DocumentInput {
+                document: DocumentId(name.into()),
+                view: ViewId("report".into()),
+                revision: snapshot.revision,
+                sequence: forge_buffer::identity::InputSequence(sequence),
+                action: action.into(),
+                block: heading.id.clone(),
+                position: target.range.start,
+                target: Some(target.id.clone()),
+            };
+            let walk = document_input(1, "walkthrough_next");
             let jumped = self
                 .service
                 .document(
@@ -163,11 +195,7 @@ impl ReviewFixture {
                 )
                 .await?;
             assert_eq!(jumped["jump"]["block"], "plan:walkthrough:1");
-            let input = serde_json::from_value(json!({
-                "document":name, "view":"report", "revision":snapshot.revision,
-                "sequence":2, "action":action, "block":heading.id,
-                "position":target.range.start, "target":target.id
-            }))?;
+            let input = document_input(2, action);
             self.service
                 .document(
                     Some(self.session_id.clone()),
@@ -225,14 +253,14 @@ impl ReviewFixture {
         })
     }
 
-    async fn dispatch(&self, id: u64, method: &str, params: Value) -> Result<()> {
+    async fn dispatch(&self, id: u64, method: &str, params: impl serde::Serialize) -> Result<()> {
         self.service
             .dispatch(
                 Some(self.session_id.clone()),
                 Request {
                     id,
                     method: method.into(),
-                    params,
+                    params: serde_json::to_value(params)?,
                 },
                 &self.sink,
             )
@@ -240,10 +268,18 @@ impl ReviewFixture {
     }
 
     async fn start_plan(&self, id: u64, text: &str) -> Result<()> {
+        #[derive(serde::Serialize)]
+        #[serde(tag = "action", rename_all = "snake_case")]
+        enum Start<'a> {
+            Plan { operation_id: String, text: &'a str },
+        }
         self.dispatch(
             id,
             "session.active.command.apply",
-            json!({"operation_id":format!("plan-{id}"),"action":"plan","text":text}),
+            Start::Plan {
+                operation_id: format!("plan-{id}"),
+                text,
+            },
         )
         .await
     }
@@ -383,11 +419,22 @@ impl ReviewFixture {
     /// Accept with explicit implementation permissions so scripted tool calls can run.
     async fn accept_implementation(&self, id: u64) -> Result<()> {
         let plan = self.plan()?.context("planning task disappeared")?;
+        #[derive(serde::Serialize)]
+        struct AcceptPlan {
+            plan_id: String,
+            digest: Option<String>,
+            approval_mode: crate::session::ApprovalMode,
+            plan_compact: bool,
+        }
         self.dispatch(
             id,
             "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":plan.review_digest,
-                   "approval_mode":"allow","plan_compact":false}),
+            AcceptPlan {
+                plan_id: plan.id,
+                digest: plan.review_digest,
+                approval_mode: crate::session::ApprovalMode::Allow,
+                plan_compact: false,
+            },
         )
         .await?;
         let response = self.response(id).await?;
@@ -456,18 +503,49 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
 
     let fixture = ReviewFixture::open(true).await?;
     let config_path = fixture.root.path().join(".forge.json");
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
-    config["checks"] = json!([{"name":"must-stay-unrun","command":{"type":"test","run":{
-        "select":[{"type":"all","argv":["must-stay-unrun"]},
-                  {"type":"file","argv":["must-stay-unrun","{path}"]}]
-    }}}]);
+    use forge_checks::explicit::{Command, Definition, Mapping, Mappings, SelectorType};
+    use forge_protocol::checks::{Invocation, Operation, Selector};
+    #[derive(serde::Serialize)]
+    struct Project {
+        checks: Vec<Definition>,
+    }
+    let check = "must-stay-unrun";
+    let run = Mappings {
+        select: vec![
+            Mapping {
+                selector: SelectorType::All,
+                description: None,
+                argv: vec![check.into()],
+            },
+            Mapping {
+                selector: SelectorType::File,
+                description: None,
+                argv: vec![check.into(), "{path}".into()],
+            },
+        ],
+    };
+    let config = Project {
+        checks: vec![Definition::for_command(check, Command::Test { run })?],
+    };
     std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
     crate::checks::ConfigSnapshot::load(fixture.root.path())?;
     let plan = fixture.plan_in_review().await?;
-    fixture.dispatch(10, "session.active.plan.check.update", json!({
-        "plan_id":plan.id,"digest":plan.review_digest,"expected_version":plan.document_version,
-        "invocations":[{"check":"must-stay-unrun","operation":"run","select":{"type":"all"}}]
-    })).await?;
+    fixture
+        .dispatch(
+            10,
+            "session.active.plan.check.update",
+            crate::protocol::plan::UpdatePlanChecks {
+                plan_id: plan.id.clone(),
+                digest: plan.review_digest.clone(),
+                expected_version: plan.document_version,
+                invocations: vec![Invocation {
+                    check: check.into(),
+                    operation: Operation::Run,
+                    select: Selector::All,
+                }],
+            },
+        )
+        .await?;
     let edit = fixture.response(10).await?;
     assert!(edit.get("error").is_none(), "{edit}");
     let control = fixture
@@ -487,11 +565,15 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
                 script: TestPromptScript {
                     acceptance: Default::default(),
                     steps: vec![
-                        complete(json!({})),
+                        complete(serde_json::to_value(Complete {
+                            explanations: Vec::new(),
+                        })?),
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("write-report")?,
                         },
-                        complete(json!({})),
+                        complete(serde_json::to_value(Complete {
+                            explanations: Vec::new(),
+                        })?),
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("after-mismatch")?,
                         },

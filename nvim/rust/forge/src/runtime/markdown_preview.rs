@@ -49,23 +49,23 @@ impl PreviewStore {
 }
 
 /// Source and layout belonging to one editor preview generation.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PreviewRequest {
-    id: BlockId,
-    generation: u64,
-    source: String,
-    width: WidthProfile,
+pub struct PreviewRequest {
+    pub id: BlockId,
+    pub generation: u64,
+    pub source: String,
+    pub width: WidthProfile,
     /// Thread requests that let a completed reply's suggestion fence render as a preview.
-    #[serde(default)]
-    suggestion: Option<SuggestionContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<SuggestionContext>,
 }
 
 /// The thread text a discussion card answers, from which the host reads a
 /// suggestion target.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SuggestionContext {
+pub struct SuggestionContext {
     /// Prompt the reply answers.
     request: String,
     /// Opening request of the same discussion, consulted when `request` has no linked fence.

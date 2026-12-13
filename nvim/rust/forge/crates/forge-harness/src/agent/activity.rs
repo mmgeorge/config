@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use super::{Agent, AgentTask};
 use crate::{
@@ -49,9 +48,49 @@ impl AgentToolReference {
     }
 }
 
-#[derive(Serialize)]
+/// Select the latest activity for a managed child.
+#[derive(Deserialize, Serialize)]
+pub struct ActivityRequest {
+    /// Select the child by task path or identity.
+    pub target: String,
+    /// Restrict the timeline to this many recent entries.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "activity_limit"
+    )]
+    pub limit: Option<usize>,
+}
+
+/// Keep an explicit null limit invalid.
+fn activity_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ActivityEntry {
+    Thought {
+        source: String,
+        text: String,
+        truncated: bool,
+    },
+    Tool {
+        name: String,
+        category: String,
+        truncated: bool,
+        status: String,
+        failed: bool,
+        duration_ms: Option<u64>,
+        call_ref: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
 /// Contains a bounded view of one run without copying tool output or final answers.
-pub(crate) struct AgentActivity {
+pub struct AgentActivity {
     agent: String,
     agent_id: String,
     profile: String,
@@ -60,9 +99,10 @@ pub(crate) struct AgentActivity {
     elapsed_ms: u64,
     last_activity_at_ms: Option<i64>,
     last_activity_age_ms: Option<u64>,
-    awaiting_approval: bool,
+    /// Indicate whether the agent is waiting on a permission decision.
+    pub awaiting_approval: bool,
     awaiting_input: bool,
-    entries: Vec<Value>,
+    entries: Vec<ActivityEntry>,
     has_more: bool,
 }
 
@@ -104,11 +144,18 @@ impl AgentActivity {
                             continue;
                         }
                         let (text, truncated) = preview(message.text(), 4000);
-                        json!({"kind":"thought", "source":match message.kind() {
-                            MessageKind::Reasoning | MessageKind::ReasoningSummary => "reasoning_summary",
-                            MessageKind::Assistant => "commentary",
-                            MessageKind::User | MessageKind::Unknown => continue,
-                        }, "text":text, "truncated":truncated})
+                        ActivityEntry::Thought {
+                            source: match message.kind() {
+                                MessageKind::Reasoning | MessageKind::ReasoningSummary => {
+                                    "reasoning_summary"
+                                }
+                                MessageKind::Assistant => "commentary",
+                                MessageKind::User | MessageKind::Unknown => continue,
+                            }
+                            .into(),
+                            text,
+                            truncated,
+                        }
                     }
                     TurnItem::Tool { id } => {
                         let Some(tool) = exchange
@@ -119,10 +166,15 @@ impl AgentActivity {
                         };
                         let (category, category_truncated) = preview(&tool.kind, 256);
                         let (name, name_truncated) = preview(&tool.title, 512);
-                        json!({"kind":"tool", "name":name, "category":category,
-                            "truncated":name_truncated || category_truncated, "status":status(tool),
-                            "failed":tool.failed, "duration_ms":tool.elapsed_ms(exchange.tool_instant(now_ms)),
-                            "call_ref":AgentToolReference::encode(exchange,turn.id(),&tool.id)?})
+                        ActivityEntry::Tool {
+                            name,
+                            category,
+                            truncated: name_truncated || category_truncated,
+                            status: status(tool).into(),
+                            failed: tool.failed,
+                            duration_ms: tool.elapsed_ms(exchange.tool_instant(now_ms)),
+                            call_ref: AgentToolReference::encode(exchange, turn.id(), &tool.id)?,
+                        }
                     }
                 };
                 entries.push(entry);

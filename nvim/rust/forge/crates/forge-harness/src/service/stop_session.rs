@@ -12,7 +12,10 @@ pub(super) async fn respond(
     let runtime_epoch = stop(registry, session_id).await?;
     sink.send_control_response(Response::success(
         request_id,
-        json!({"stopped":session_id,"runtime_epoch":runtime_epoch}),
+        crate::protocol::session::StoppedSession {
+            stopped: session_id.into(),
+            runtime_epoch,
+        },
     )?)
     .await?;
     Ok(())

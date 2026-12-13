@@ -1,89 +1,87 @@
 use anyhow::{Context, Result};
+use forge_harness::protocol::input::{
+    ApplyInput, GetInput, InputAction, InputDelivery, InputIntent, InputMessage, InputPurpose,
+    InputSnapshot,
+};
 use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
 use forge_test::Test;
-use serde_json::{Value, json};
 
-const APPLY: &str = "session.active.input.apply";
-const GET: &str = "session.active.input.get";
-
-fn message<'a>(queue: &'a Value, id: &str) -> Result<&'a Value> {
-    queue["messages"]
-        .as_array()
-        .context("missing messages")?
+fn message<'a>(queue: &'a InputSnapshot, id: &str) -> Result<&'a InputMessage> {
+    queue
+        .messages
         .iter()
-        .find(|message| message["id"] == id)
-        .with_context(|| format!("missing {id} in {queue}"))
+        .find(|message| message.id == id)
+        .with_context(|| format!("missing {id}"))
 }
 
-async fn edit(test: &mut Test, operation: &str, action: Value) -> Result<Value> {
-    let mut response = test
+async fn edit(test: &mut Test, operation: &str, action: InputAction) -> Result<InputSnapshot> {
+    let response = test
         .client
-        .call(
-            Some(&test.session),
-            APPLY,
-            json!({"id":operation,"action":action}),
-        )
+        .rpc(Some(&test.session), ApplyInput::new(operation, action))
         .await?;
-    anyhow::ensure!(response["error"].is_null(), "{response}");
-    Ok(response["snapshot"].take())
+    if let Some(error) = response.error {
+        anyhow::bail!("{error}")
+    }
+    response.snapshot.context("missing queue snapshot")
 }
 
-/// An editor may release one draft without losing its other reservation or editing a compact operation.
+fn reserve(id: &str, revision: u64, reservation: &str) -> InputAction {
+    InputAction::Reserve {
+        id: id.into(),
+        revision,
+        reservation: reservation.into(),
+    }
+}
+
 #[tokio::test]
 async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Result<()> {
     let mut test = Test::new().await?;
     test.client.hold_turn(&test.session).await?;
     for id in ["earlier", "later"] {
         let queued = test.client.queue(&test.session, id, id).await?;
-        edit(&mut test, &format!("reserve-{id}"), json!({
-            "kind":"reserve","id":id,"reservation":"editor","revision":message(&queued,id)?["revision"]
-        })).await?;
+        edit(
+            &mut test,
+            &format!("reserve-{id}"),
+            reserve(id, message(&queued, id)?.revision, "editor"),
+        )
+        .await?;
     }
     let released = edit(
         &mut test,
         "release",
-        json!({
-            "kind":"release","id":"earlier","reservation":"editor"
-        }),
+        InputAction::Release {
+            id: Some("earlier".into()),
+            reservation: "editor".into(),
+        },
     )
     .await?;
-    assert!(message(&released, "earlier")?["reservation"].is_null());
-    assert_eq!(message(&released, "later")?["reservation"], "editor");
+    assert!(message(&released, "earlier")?.reservation().is_none());
+    assert_eq!(message(&released, "later")?.reservation(), Some("editor"));
     let queued = edit(
         &mut test,
         "compact",
-        json!({"kind":"compact","id":"compact"}),
+        InputAction::Compact {
+            id: "compact".into(),
+        },
     )
     .await?;
     let compact = message(&queued, "compact")?;
-    for (id, revision) in [
-        ("earlier", json!(1)),
-        ("compact", compact["revision"].clone()),
-    ] {
-        let rejected = test
-            .client
-            .call(
-                Some(&test.session),
-                APPLY,
-                json!({
-                    "id":format!("invalid-{id}"), "action":{
-                        "kind":"reserve","id":id,"revision":revision,"reservation":"other"
-                    }
-                }),
-            )
-            .await?;
-        assert!(rejected["error"].is_string(), "{rejected}");
+    for (id, revision) in [("earlier", 1), ("compact", compact.revision)] {
+        let request = ApplyInput::new(format!("invalid-{id}"), reserve(id, revision, "other"));
+        let rejected = test.client.rpc(Some(&test.session), request).await?;
+        assert!(rejected.error.is_some(), "{rejected:?}");
     }
     let remaining = edit(
         &mut test,
         "remove-compact",
-        json!({
-            "kind":"remove","id":"compact","revision":compact["revision"]
-        }),
+        InputAction::Remove {
+            id: "compact".into(),
+            revision: compact.revision,
+        },
     )
     .await?;
     assert!(message(&remaining, "compact").is_err());
-    assert_eq!(message(&remaining, "later")?["reservation"], "editor");
+    assert_eq!(message(&remaining, "later")?.reservation(), Some("editor"));
     test.shutdown().await
 }
 
@@ -91,28 +89,37 @@ async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Res
 #[tokio::test]
 async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
     let mut test = Test::new().await?;
-    test.client.hold_turn(&test.session).await?;
+    let hold = test.client.hold_turn(&test.session).await?;
     let before = test
         .client
         .queue(&test.session, "first", "Retain this draft")
         .await?;
     let failure = test.reject_write(forge_test::storage::WriteFailure::Prompt)?;
-    let refused = test.client.request(Some(&test.session), APPLY,json!({
-        "id":"refused-operation","action":{"kind":"submit","message":{"id":"refused-draft","text":"refused-draft","intent":"queue"}}
-    })).await?;
+    let mut request = ApplyInput::submit("refused-draft", "refused-draft", InputIntent::Queue);
+    request.operation.id = "refused-operation".into();
+    let refused = test
+        .client
+        .rpc_response(Some(&test.session), request)
+        .await?;
     failure.restore()?;
     assert_eq!(
-        refused["error"]["code"], "command_outcome_uncommitted",
-        "{refused}"
+        refused
+            .error()
+            .context("draft unexpectedly committed")?
+            .code,
+        "command_outcome_uncommitted",
+        "{refused:?}"
     );
     // The held turn may publish its acceptance while the failed draft is rolled back.
-    let after = test
-        .client
-        .call(Some(&test.session), GET, json!({}))
-        .await?;
-    assert_eq!(message(&after, "first")?, message(&before, "first")?);
+    let after = test.client.rpc(Some(&test.session), GetInput {}).await?;
+    let retained = message(&after, "first")?;
+    let original = message(&before, "first")?;
+    assert_eq!(retained.text, original.text);
+    assert_eq!(retained.revision, original.revision);
+    assert_eq!(retained.delivery(), original.delivery());
     assert!(message(&after, "refused-draft").is_err());
-    assert_eq!(after["control_revision"], before["control_revision"]);
+    assert_eq!(after.control_revision, before.control_revision);
+    test.provider().cancel_hold(&hold).await?;
     test.shutdown().await
 }
 
@@ -130,26 +137,35 @@ async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() 
         .submit(&test.session, "original", "Retry this request")
         .await?;
     let failed = loop {
-        let snapshot = test
-            .client
-            .call(Some(&test.session), GET, json!({}))
-            .await?;
-        if message(&snapshot, "original").is_ok_and(|entry| entry["delivery"] == "failed") {
+        let snapshot = test.client.rpc(Some(&test.session), GetInput {}).await?;
+        if message(&snapshot, "original")
+            .is_ok_and(|entry| entry.delivery() == InputDelivery::Failed)
+        {
             break snapshot;
         }
         tokio::task::yield_now().await;
     };
-    assert_eq!(failed["suspended"], true);
+    assert!(failed.suspended);
     let snapshot = test
         .client
         .queue(&test.session, "later", "Follow up")
         .await?;
-    assert_eq!(snapshot["suspended"], true, "{snapshot}");
-    let retried = test.client.call(Some(&test.session),APPLY,json!({
-        "id":"retry","control_revision":snapshot["control_revision"],
-        "action":{"kind":"retry","id":"original","revision":message(&snapshot,"original")?["revision"]}
-    })).await?;
-    assert_eq!(retried["snapshot"]["suspended"], false, "{retried}");
+    assert!(snapshot.suspended);
+    let mut retry = ApplyInput::new(
+        "retry",
+        InputAction::Retry {
+            id: "original".into(),
+            revision: message(&snapshot, "original")?.revision,
+        },
+    );
+    retry.operation.control_revision = snapshot.control_revision;
+    let retried = test.client.rpc(Some(&test.session), retry).await?;
+    assert!(
+        !retried
+            .snapshot
+            .context("missing retry snapshot")?
+            .suspended
+    );
     loop {
         let completed: Vec<_> = test
             .store
@@ -170,19 +186,24 @@ async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() 
 #[tokio::test]
 async fn editor_cannot_forge_a_check_result() -> Result<()> {
     let mut test = Test::new().await?;
-    let error = test.client.request(Some(&test.session), APPLY, json!({
-        "id":"forged","action":{"kind":"submit","message":{
-            "id":"forged","text":"forged","purpose":{"kind":"check_result","exchange_id":"exchange","run_id":"run"}
-        }}
-    })).await.expect_err("editor supplied a host-only result");
+    let mut request = ApplyInput::submit("forged", "forged", InputIntent::Auto);
+    let InputAction::Submit { message: draft } = &mut request.operation.action else {
+        unreachable!()
+    };
+    draft.purpose = InputPurpose::CheckResult {
+        exchange_id: "exchange".into(),
+        run_id: "run".into(),
+    };
+    let error = test
+        .client
+        .rpc_response(Some(&test.session), request)
+        .await
+        .expect_err("editor supplied a host-only result");
     assert!(
         format!("{error:#}").contains("only be generated by Harness"),
         "{error:#}"
     );
-    let snapshot = test
-        .client
-        .call(Some(&test.session), GET, json!({}))
-        .await?;
+    let snapshot = test.client.rpc(Some(&test.session), GetInput {}).await?;
     assert!(message(&snapshot, "forged").is_err());
     test.shutdown().await
 }

@@ -1,5 +1,5 @@
+local rpc = require("forge.rpc")
 local M = {}
-local client = require("forge.client")
 local ai_commit = require("forge.integrations.ai_commit")
 local gh = require("forge.integrations.gh")
 local notifications = require("forge.infra.notifications")
@@ -189,7 +189,7 @@ end
 
 function M.attach(options)
   local context_request = options.request or function(params, callback)
-    client.request({ method = "repository.status.context", params = params }, callback)
+    rpc.repository_status_context(params, callback)
   end
   assert(type(options.document_id) == "string" and type(options.workspace) == "string", "missing Status context identity")
   assert(type(options.present) == "function" and type(options.is_alive) == "function", "missing Status context owner")
@@ -464,7 +464,7 @@ function M.attach(options)
       end
       if type(outcome) ~= "table" or not outcome.success then notifications.error("Issues save failed, repository refresh is required") end
       if known and outcome.operation_id then
-        client.request({ method = "repository.write", params = { operation = "acknowledge", operation_id = outcome.operation_id } }, function(_, acknowledge_error)
+        rpc.repository_write({ operation = "acknowledge", operation_id = outcome.operation_id }, function(_, acknowledge_error)
           if acknowledge_error then notifications.error("Issues receipt acknowledgement failed: " .. acknowledge_error) end
         end)
       end

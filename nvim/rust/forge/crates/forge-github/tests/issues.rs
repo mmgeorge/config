@@ -4,9 +4,25 @@ use std::time::Duration;
 use anyhow::Result;
 use forge_github::issue_store::IssueStore;
 use forge_github::lease::RepositoryLease;
+use forge_github::model::{IssueRecord, PageInput};
 use forge_github::model::{SnapshotState, SyncScope};
 use redb::Database;
-use serde_json::json;
+
+#[derive(serde::Deserialize)]
+struct PublishedSnapshot {
+    revision: u64,
+    issues: Vec<IssueRecord>,
+}
+
+#[derive(serde::Serialize)]
+struct InvalidSnapshot {
+    repo: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
+    state: &'static str,
+    issue_count: u64,
+    issues: [(); 0],
+}
 
 #[test]
 fn completion_recovery_observes_committed_revisions_after_interrupted_publication() -> Result<()> {
@@ -16,15 +32,28 @@ fn completion_recovery_observes_committed_revisions_after_interrupted_publicatio
     let store = IssueStore::new(database.clone(), "owner/repo", Duration::ZERO)?;
     let empty = store.reconcile_snapshot(SnapshotState::Open, &output)?;
     assert!(!empty.ready && !empty.republished && !output.exists());
-    let page = |title: &str| {
-        serde_json::from_value(json!({
-            "issues":[{"repo":"owner/repo","number":1,"title":title,"state":"OPEN",
-                "url":"https://github.com/owner/repo/issues/1"}], "completed":true,
-        }))
+    let page = |title: &str| PageInput {
+        issues: vec![IssueRecord {
+            repo: "owner/repo".into(),
+            number: 1,
+            title: title.into(),
+            state: "OPEN".into(),
+            url: "https://github.com/owner/repo/issues/1".into(),
+            created_at: None,
+            updated_at: None,
+            body: None,
+            labels: vec![],
+        }],
+        completed: true,
+        cursor: None,
+        has_next_page: false,
+        total_count: None,
+        high_water: None,
+        checked_at: None,
     };
     assert_eq!(
         store
-            .upsert_page(SyncScope::Open, page("first")?)?
+            .upsert_page(SyncScope::Open, page("first"))?
             .state
             .revision,
         1
@@ -43,7 +72,7 @@ fn completion_recovery_observes_committed_revisions_after_interrupted_publicatio
     assert_eq!(fs::read(&output)?, first);
     assert_eq!(
         store
-            .upsert_page(SyncScope::Open, page("second")?)?
+            .upsert_page(SyncScope::Open, page("second"))?
             .state
             .revision,
         2
@@ -53,14 +82,34 @@ fn completion_recovery_observes_committed_revisions_after_interrupted_publicatio
     let reopened = IssueStore::new(database, "owner/repo", Duration::ZERO)?;
     let recovery = reopened.reconcile_snapshot(SnapshotState::Open, &output)?;
     assert!(recovery.ready && recovery.republished && recovery.state.revision == 2);
-    let current: serde_json::Value = serde_json::from_slice(&fs::read(&output)?)?;
-    assert_eq!(current["revision"], 2);
-    assert_eq!(current["issues"][0]["title"], "second");
+    let published = fs::read(&output)?;
+    let current: PublishedSnapshot = serde_json::from_slice(&published)?;
+    assert_eq!(current.revision, 2);
+    assert_eq!(current.issues[0].title, "second");
+    let snapshot = InvalidSnapshot {
+        repo: "owner/repo",
+        revision: Some(2),
+        state: "open",
+        issue_count: 0,
+        issues: [],
+    };
     for invalid in [
-        json!({"repo":"owner/repo","state":"open","issue_count":0,"issues":[]}),
-        json!({"repo":"foreign/repo","revision":2,"state":"open","issue_count":0,"issues":[]}),
-        json!({"repo":"owner/repo","revision":2,"state":"all","issue_count":0,"issues":[]}),
-        json!({"repo":"owner/repo","revision":2,"state":"open","issue_count":3,"issues":[]}),
+        InvalidSnapshot {
+            revision: None,
+            ..snapshot
+        },
+        InvalidSnapshot {
+            repo: "foreign/repo",
+            ..snapshot
+        },
+        InvalidSnapshot {
+            state: "all",
+            ..snapshot
+        },
+        InvalidSnapshot {
+            issue_count: 3,
+            ..snapshot
+        },
     ] {
         fs::write(&output, serde_json::to_vec(&invalid)?)?;
         assert!(
@@ -68,8 +117,7 @@ fn completion_recovery_observes_committed_revisions_after_interrupted_publicatio
                 .reconcile_snapshot(SnapshotState::Open, &output)?
                 .republished
         );
-        let repaired: serde_json::Value = serde_json::from_slice(&fs::read(&output)?)?;
-        assert_eq!(repaired, current);
+        assert_eq!(fs::read(&output)?, published);
     }
     fs::write(&output, "{\"repo\":")?;
     assert!(

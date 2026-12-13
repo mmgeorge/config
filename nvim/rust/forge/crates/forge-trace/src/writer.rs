@@ -7,7 +7,38 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+
+#[derive(serde::Serialize)]
+struct Record<'a, T> {
+    timestamp_ms: i64,
+    session_id: &'a str,
+    event: &'a str,
+    payload: T,
+}
+#[derive(serde::Serialize)]
+struct Loss {
+    count: u64,
+    bytes: u64,
+    queue_full_count: u64,
+    oversize_count: u64,
+    encoding_error_count: u64,
+    obsolete_count: u64,
+    contention_count: u64,
+    queue_count: usize,
+    queue_bytes: usize,
+}
+#[derive(serde::Serialize)]
+struct Chunk<'a> {
+    id: &'a str,
+    sequence: usize,
+    part_count: usize,
+    payload_hex: String,
+}
+#[derive(serde::Serialize)]
+struct Fragment<'a> {
+    trace_chunk: Chunk<'a>,
+}
 
 use super::level::LogLevel;
 use super::policy::{bounded_text, diagnostic_payload};
@@ -651,11 +682,15 @@ impl Files {
         shared.configured.store(true, Ordering::Release);
         shared.level.store(level.encode(), Ordering::Release);
         if level == LogLevel::Trace {
+            #[derive(serde::Serialize)]
+            struct Configured {
+                level: LogLevel,
+            }
             self.write_record(
                 timestamp_ms(),
                 "global",
                 "trace.configured",
-                &json!({"level":"trace"}),
+                &Configured { level },
             )?;
         }
         Ok(())
@@ -720,11 +755,15 @@ impl Files {
         timestamp_ms: i64,
         session_id: &str,
         event: &str,
-        payload: &Value,
+        payload: &impl serde::Serialize,
     ) -> TraceResult<()> {
         let detail_result = self.write_detail(timestamp_ms, session_id, event, payload);
-        let record = json!({"timestamp_ms":timestamp_ms,"session_id":bounded_text(session_id),
-            "event":bounded_text(event),"payload":payload});
+        let record = Record {
+            timestamp_ms,
+            session_id: bounded_text(session_id),
+            event: bounded_text(event),
+            payload,
+        };
         let line = serde_json::to_vec(&record).map_err(TraceError::Encoding)?;
         let global_result = if let Some(file) = self.file.as_mut() {
             append_global(file, &self.path, &line)
@@ -740,15 +779,18 @@ impl Files {
         timestamp_ms: i64,
         session_id: &str,
         event: &str,
-        payload: &Value,
+        payload: &impl serde::Serialize,
     ) -> TraceResult<()> {
         let path = session_path(self.storage.directory(), session_id);
         let lock = detail_lock(&path)?;
         let result = (|| {
-            let line =
-                serde_json::to_vec(&json!({"timestamp_ms":timestamp_ms,"session_id":session_id,
-                "event":event,"payload":payload}))
-                .map_err(TraceError::Encoding)?;
+            let line = serde_json::to_vec(&Record {
+                timestamp_ms,
+                session_id,
+                event,
+                payload,
+            })
+            .map_err(TraceError::Encoding)?;
             physical_records(&line, MAX_TRACE_BYTES, |part| {
                 append_detail(&path, part, MAX_TRACE_BYTES)
             })
@@ -781,10 +823,22 @@ impl Files {
         if temporary_file {
             self.file = Some(open_global(&self.path)?);
         }
-        let result = self.write_record(timestamp_ms(), "global", "trace.loss", &json!({"count":count,"bytes":bytes,
-            "queue_full_count":queue_full_count,"oversize_count":oversize_count,"encoding_error_count":encoding_error_count,
-            "obsolete_count":obsolete_count,"contention_count":contention_count,
-            "queue_count":shared.record_count.load(Ordering::Acquire),"queue_bytes":shared.bytes.load(Ordering::Acquire)}));
+        let result = self.write_record(
+            timestamp_ms(),
+            "global",
+            "trace.loss",
+            &Loss {
+                count,
+                bytes,
+                queue_full_count,
+                oversize_count,
+                encoding_error_count,
+                obsolete_count,
+                contention_count,
+                queue_count: shared.record_count.load(Ordering::Acquire),
+                queue_bytes: shared.bytes.load(Ordering::Acquire),
+            },
+        );
         if temporary_file {
             self.file = None;
         }
@@ -899,10 +953,13 @@ fn physical_records(
         return append(line);
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let envelope = |sequence: usize, part_count: usize, payload_hex: String| {
-        json!({"trace_chunk":{
-            "id":id,"sequence":sequence,"part_count":part_count,"payload_hex":payload_hex,
-        }})
+    let envelope = |sequence: usize, part_count: usize, payload_hex: String| Fragment {
+        trace_chunk: Chunk {
+            id: &id,
+            sequence,
+            part_count,
+            payload_hex,
+        },
     };
     let overhead = serde_json::to_vec(&envelope(usize::MAX, usize::MAX, String::new()))
         .map_err(TraceError::Encoding)?

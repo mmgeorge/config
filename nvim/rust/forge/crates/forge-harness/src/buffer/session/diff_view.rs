@@ -1,4 +1,10 @@
 use super::*;
+
+#[derive(serde::Serialize)]
+struct DiffReply {
+    diff_view: forge_diff_view::view::DiffViewOptions,
+}
+
 use crate::buffer::{
     nodes::{NodeAction, NodeRequest},
     projection::SavedCheckpoint,
@@ -244,7 +250,7 @@ pub(crate) async fn update(
                     &request.node,
                     request.generation,
                 )? {
-                    return Ok(Some(serde_json::json!({})));
+                    return Ok(Some(serde_json::to_value(EmptyReply {})?));
                 }
                 request.width.validate()?;
                 if request.node == root.0
@@ -264,9 +270,9 @@ pub(crate) async fn update(
                         generation: request.generation,
                     });
                     release_indexed_root(open, request, &root)?;
-                    return Ok(Some(
-                        serde_json::json!({"diff_view":open.diff.view.committed()}),
-                    ));
+                    return Ok(Some(serde_json::to_value(DiffReply {
+                        diff_view: open.diff.view.committed(),
+                    })?));
                 }
                 let node = open
                     .view
@@ -276,7 +282,7 @@ pub(crate) async fn update(
                     .context("diff node retired")?;
                 open.diff.expansion.request(node, intent(request));
                 if !open.diff.expansion.current(&node.id, intent(request)) {
-                    return Ok(Some(serde_json::json!({})));
+                    return Ok(Some(serde_json::to_value(EmptyReply {})?));
                 }
                 (
                     request.document.clone(),
@@ -336,7 +342,9 @@ pub(crate) async fn update(
                 let options = match &transition {
                     Transition::Control(request) => {
                         if open.diff.view.requested() != *request {
-                            return Ok(serde_json::json!({"diff_view":open.diff.view.committed()}));
+                            return Ok(serde_json::to_value(DiffReply {
+                                diff_view: open.diff.view.committed(),
+                            })?);
                         }
                         request.options
                     }
@@ -346,7 +354,7 @@ pub(crate) async fn update(
                             .expansion
                             .current(&FoldId(request.node.clone()), intent(request))
                         {
-                            return Ok(serde_json::json!({}));
+                            return Ok(serde_json::to_value(EmptyReply {})?);
                         }
                         ensure!(
                             open.view.sections.nodes.generation(&request.node)
@@ -424,7 +432,9 @@ pub(crate) async fn update(
             if let Transition::Control(request) = &transition
                 && open.diff.view.requested() != *request
             {
-                return Ok(serde_json::json!({"diff_view":open.diff.view.committed()}));
+                return Ok(serde_json::to_value(DiffReply {
+                    diff_view: open.diff.view.committed(),
+                })?);
             }
             if let Transition::Node(request, _, _) = &transition
                 && (!open
@@ -438,7 +448,7 @@ pub(crate) async fn update(
                         request.generation,
                     )?)
             {
-                return Ok(serde_json::json!({}));
+                return Ok(serde_json::to_value(EmptyReply {})?);
             }
             for PreparedDiff {
                 id,
@@ -564,7 +574,9 @@ pub(crate) async fn update(
                 }
                 Transition::Refresh => {}
             }
-            Ok(serde_json::json!({"diff_view":open.diff.view.committed()}))
+            Ok(serde_json::to_value(DiffReply {
+                diff_view: open.diff.view.committed(),
+            })?)
         }
         .await;
         if let Ok(mut presentation) = presentation.lock()

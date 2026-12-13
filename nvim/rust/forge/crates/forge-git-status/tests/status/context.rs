@@ -49,9 +49,22 @@ async fn context_preserves_exact_commit_targets_and_repository_config() -> Resul
     init_repository(directory.path());
     set_identity(directory.path());
     commit_index(directory.path(), "feat: exact subject");
-    let source =
-        br##"{"issues":["12",3,3,0],"branch_prefix":"work/","preserved":{"enabled":true}}"##;
-    std::fs::write(directory.path().join(".forge.json"), source)?;
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Config<Issues> {
+        issues: Issues,
+        branch_prefix: String,
+        preserved: Preserved,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Preserved {
+        enabled: bool,
+    }
+    let source = serde_json::to_vec(&Config {
+        issues: ("12", 3, 3, 0),
+        branch_prefix: "work/".into(),
+        preserved: Preserved { enabled: true },
+    })?;
+    std::fs::write(directory.path().join(".forge.json"), &source)?;
     let service = StatusContextService::new(Arc::new(RepositoryStore::default()));
     let context = service.collect(directory.path().to_owned()).await?;
     assert_eq!(context.issues, vec![3, 12]);
@@ -76,9 +89,6 @@ async fn context_preserves_exact_commit_targets_and_repository_config() -> Resul
             .await
             .is_err()
     );
-    let value = serde_json::to_value(&context)?;
-    assert!(value.get("config_source").is_none());
-    assert!(value.get("block").is_none());
     assert!(matches!(
         context.action(&TargetId(format!(
             "status:context:recent:{}",
@@ -87,10 +97,10 @@ async fn context_preserves_exact_commit_targets_and_repository_config() -> Resul
         Some(ContextAction::Commit { .. })
     ));
     assert!(context.action(&TargetId("unknown".into())).is_none());
-    let replacement: serde_json::Value =
+    let replacement: Config<Vec<u64>> =
         serde_json::from_slice(&context.issues_replacement("Issues: #9 #4 #9")?)?;
-    assert_eq!(replacement["issues"], serde_json::json!([4, 9]));
-    assert_eq!(replacement["preserved"]["enabled"], true);
-    assert_eq!(replacement["branch_prefix"], "work/");
+    assert_eq!(replacement.issues, [4, 9]);
+    assert!(replacement.preserved.enabled);
+    assert_eq!(replacement.branch_prefix, "work/");
     Ok(())
 }

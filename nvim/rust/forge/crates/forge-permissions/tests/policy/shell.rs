@@ -1,22 +1,37 @@
 use super::command_request;
 use forge_permissions::command::normalize_command_in;
-use forge_permissions::document::{PermissionDecision, parse_permission_document};
+use forge_permissions::document::{
+    CATEGORY_BASH, PermissionDecision, PermissionDocument, set_permission_rule,
+};
 use forge_permissions::matcher::{CompiledPermissionDocument, PermissionTarget};
 use forge_shell::shell::*;
 
-fn policy(default: &str, probe: &str) -> CompiledPermissionDocument {
-    let document = serde_json::json!({"permission": {"bash": {"*": default, "probe *": probe}}});
-    CompiledPermissionDocument::compile(
-        parse_permission_document(&document.to_string()).unwrap(),
-        ".",
-    )
+/// Compile only the shell rules participating in the decision.
+fn policy(rules: &[(&str, PermissionDecision)]) -> CompiledPermissionDocument {
+    let mut document = PermissionDocument {
+        schema: None,
+        permission: Default::default(),
+    };
+    for (pattern, decision) in rules {
+        set_permission_rule(&mut document, CATEGORY_BASH, pattern, *decision).unwrap();
+    }
+    CompiledPermissionDocument::compile(document, ".")
 }
 
 fn check_matrix(shell: CommandShell, fixture_list: &[&str]) {
     let mut failure_list = Vec::new();
-    let allow = policy("allow", "allow");
-    let deny = policy("allow", "deny");
-    let ask = policy("allow", "ask");
+    let allow = policy(&[
+        ("*", PermissionDecision::Allow),
+        ("probe *", PermissionDecision::Allow),
+    ]);
+    let deny = policy(&[
+        ("*", PermissionDecision::Allow),
+        ("probe *", PermissionDecision::Deny),
+    ]);
+    let ask = policy(&[
+        ("*", PermissionDecision::Allow),
+        ("probe *", PermissionDecision::Ask),
+    ]);
     for fixture in fixture_list {
         let source = fixture.replace("CHECK", "probe");
         let parsed = normalize_command_in(&source, shell);
@@ -53,7 +68,10 @@ fn check_matrix(shell: CommandShell, fixture_list: &[&str]) {
 
 fn reject_matrix(shell: CommandShell, fixture_list: &[&str]) {
     let mut failure_list = Vec::new();
-    let policy = policy("allow", "allow");
+    let policy = policy(&[
+        ("*", PermissionDecision::Allow),
+        ("probe *", PermissionDecision::Allow),
+    ]);
     for source in fixture_list {
         if policy.evaluate(&command_request(source, shell)).is_ok() {
             failure_list.push(*source);
@@ -240,21 +258,15 @@ fn wrapper_denials_and_body_denials_cannot_be_bypassed() {
         (CommandShell::Nushell, "[1] | each {|x| probe $x }", "each"),
     ] {
         let request = command_request(source, shell);
-        let document = serde_json::json!({"permission":{"bash":{"probe *":"allow"}}});
-        let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(&document.to_string()).unwrap(),
-            ".",
-        );
+        let compiled = policy(&[("probe *", PermissionDecision::Allow)]);
         assert_eq!(
             compiled.evaluate(&request).unwrap().decision,
             PermissionDecision::Allow
         );
-        let document =
-            serde_json::json!({"permission":{"bash":{"*":"allow",format!("{wrapper} *"):"deny"}}});
-        let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(&document.to_string()).unwrap(),
-            ".",
-        );
+        let compiled = policy(&[
+            ("*", PermissionDecision::Allow),
+            (&format!("{wrapper} *"), PermissionDecision::Deny),
+        ]);
         assert_eq!(
             compiled.evaluate(&request).unwrap().decision,
             PermissionDecision::Deny

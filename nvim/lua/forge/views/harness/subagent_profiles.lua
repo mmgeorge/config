@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local Profiles = {}
 local client = require("forge.client")
 local picker = require("forge.views.picker")
@@ -68,7 +69,7 @@ local function open_profiles(state, host, selected_name, selected_id, field)
     if not current() or pending then return end
     if params.id then params.mode = mode end
     pending = true
-    client.request({ session_id = session_id, method = "agent.profile.save", params = params }, function(result, failure)
+    rpc.agent_profile_save(session_id, params, function(result, failure)
       pending = false
       if active and not active() or not active and not picker.is_open(owner) then return end
       if not current() then return end
@@ -104,7 +105,7 @@ local function open_profiles(state, host, selected_name, selected_id, field)
     local provider = source.provider
     selected_id = source.id
     pending = true
-    client.request({ session_id = session_id, method = "session.active.agent.model.list", params = { provider = provider } },
+    rpc.active.agent_model_list(session_id, { provider = provider },
       function(catalog, failure)
         pending = false
         if not picker.is_open(owner) or not current() or selected_id ~= source.id or field ~= "model" then return end
@@ -317,7 +318,7 @@ local function open_profiles(state, host, selected_name, selected_id, field)
     if not reset_selection and picker.is_open(owner) then picker.update(spec) else picker.open(spec) end
   end
 
-  client.request({ session_id = session_id, method = "agent.profile.get", params = {} }, function(result, failure)
+  rpc.agent_profile_get(session_id, {}, function(result, failure)
     if not current() then return end
     if failure then notifications.error(failure, "Subagents") return end
     load(result)

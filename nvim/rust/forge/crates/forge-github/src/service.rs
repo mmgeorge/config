@@ -226,39 +226,15 @@ impl GithubService {
         &self,
         resource: crate::recovery::RecoveryResource,
         operation_id: String,
-        draft: serde_json::Value,
+        draft: crate::draft::DraftFields,
     ) -> Result<()> {
-        let store = self.recovery_store()?;
         crate::draft::validate_patch(&resource, &draft)?;
-        let publication = crate::draft::DraftStore::new(&store, &resource)?;
-        self.submit(move || {
-            let journal = store.resume(&resource, &operation_id)?;
-            ensure!(
-                matches!(
-                    journal.record().state,
-                    crate::recovery::RecoveryPhase::Confirmed { .. }
-                        | crate::recovery::RecoveryPhase::Rejected { .. }
-                        | crate::recovery::RecoveryPhase::UserLinked { .. }
-                        | crate::recovery::RecoveryPhase::UserClosedUnknown { .. }
-                ),
-                "uncertain operation cannot settle a draft"
-            );
-            let mut draft = draft;
-            if journal.record().resource.kind == crate::recovery::RecoveryResourceKind::Repository {
-                draft["creation_receipt"] = serde_json::to_value(journal.record())?;
-            }
-            if matches!(
-                journal.record().state,
-                crate::recovery::RecoveryPhase::UserClosedUnknown { .. }
-            ) {
-                draft["retired_operation"] =
-                    serde_json::json!({operation_id.clone(): journal.record()});
-            }
-            publication.merge(draft)?;
-            journal.acknowledge(&operation_id)
-        })?
+        self.recovery_settle_draft_update(
+            resource,
+            operation_id,
+            crate::draft::merge_settlement(draft),
+        )
         .await
-        .context("durable draft settlement ended without collection")?
     }
 
     /// Writes one owner's fields of a terminal journaled operation's draft, then acknowledges the
@@ -268,7 +244,12 @@ impl GithubService {
         &self,
         resource: crate::recovery::RecoveryResource,
         operation_id: String,
-        apply: impl FnOnce(&mut crate::draft::DraftFields, &crate::recovery::RecoveryRecord) -> Result<()> + Send + 'static,
+        apply: impl FnOnce(
+            &mut crate::draft::DraftFields,
+            &crate::recovery::RecoveryRecord,
+        ) -> Result<()>
+        + Send
+        + 'static,
     ) -> Result<()> {
         let store = self.recovery_store()?;
         resource.validate()?;
@@ -286,32 +267,7 @@ impl GithubService {
                 ),
                 "uncertain operation cannot settle a draft"
             );
-            let creation_receipt = if record.resource.kind
-                == crate::recovery::RecoveryResourceKind::Repository
-            {
-                Some(serde_json::to_value(record)?)
-            } else {
-                None
-            };
-            let retired = matches!(
-                record.state,
-                crate::recovery::RecoveryPhase::UserClosedUnknown { .. }
-            );
-            publication.update(|fields| {
-                apply(fields, record)?;
-                if let Some(receipt) = creation_receipt {
-                    fields.insert("creation_receipt".to_owned(), receipt);
-                }
-                if retired {
-                    let retained = fields
-                        .entry("retired_operation")
-                        .or_insert_with(|| serde_json::json!({}))
-                        .as_object_mut()
-                        .context("retired operation store is malformed")?;
-                    retained.insert(operation_id.clone(), serde_json::to_value(record)?);
-                }
-                Ok(())
-            })?;
+            publication.settle(record, apply)?;
             journal.acknowledge(&operation_id)
         })?
         .await
@@ -333,7 +289,10 @@ impl GithubService {
         self.submit(move || {
             let journal = store.resume(&resource, &operation_id)?;
             publication.update(|fields| {
-                ensure!(settled(fields)?, "stored draft still references the operation");
+                ensure!(
+                    settled(fields)?,
+                    "stored draft still references the operation"
+                );
                 Ok(())
             })?;
             journal.acknowledge(&operation_id)

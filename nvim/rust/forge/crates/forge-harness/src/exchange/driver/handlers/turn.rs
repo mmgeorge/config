@@ -51,9 +51,11 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "exchange.dispatch.ignored",
-                serde_json::json!({
-                    "work_id":id,"update_step":step,"reason":"foreground_owner_changed",
-                }),
+                ExchangeTrace::WorkFailure {
+                    work_id: id,
+                    update_step: step,
+                    reason: "foreground_owner_changed".to_owned(),
+                },
             );
         }
         WakeEnd::Finished
@@ -100,9 +102,11 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.event.read",
-                    serde_json::json!({
-                        "work_id":work_id,"source":"committed_publication","update_step":step,
-                    }),
+                    ExchangeTrace::PublicationRead {
+                        work_id,
+                        source: "committed_publication",
+                        update_step: step,
+                    },
                 );
                 publish_updates(
                     deferred_publications,
@@ -121,22 +125,38 @@ impl ExchangeDriver {
                     trace.record(
                         session_id,
                         "exchange.event.ignored",
-                        serde_json::json!({
-                            "source":"foreground_input","signal":signal.diagnostic_name(),
-                            "update_step":step,"reason":"foreground_owner_changed",
-                        }),
+                        ExchangeTrace::SignalIgnored {
+                            source: "foreground_input",
+                            signal: signal.diagnostic_name(),
+                            update_step: step,
+                            reason: "foreground_owner_changed".to_owned(),
+                        },
                     );
                     if let ForegroundSignal::LiveHost(request) = *signal {
                         request.reject(crate::provider::ProviderError::MutationUnconfirmed);
                     }
                     return WakeEnd::Finished;
                 };
-                trace.record(session_id, "exchange.event.read", serde_json::json!({
-                        "work_id":runtime.id,"update_step":step,
-                        "source":if publication { "publication_result" } else { "foreground_input" },
-                        "signal":signal.diagnostic_name(),
-                        "running_jobs":(runtime.jobs.len() + runtime.publication_job.len()),"staged_effects":runtime.staged_effects.iter().map(|job| job.diagnostic_name()).collect::<Vec<_>>(),
-                    }));
+                trace.record(
+                    session_id,
+                    "exchange.event.read",
+                    ExchangeTrace::Signal {
+                        work_id: runtime.id,
+                        update_step: step,
+                        source: if publication {
+                            "publication_result"
+                        } else {
+                            "foreground_input"
+                        },
+                        signal: signal.diagnostic_name(),
+                        running_jobs: runtime.jobs.len() + runtime.publication_job.len(),
+                        staged_effects: runtime
+                            .staged_effects
+                            .iter()
+                            .map(|job| job.diagnostic_name())
+                            .collect::<Vec<_>>(),
+                    },
+                );
                 runtime.read_handoff(trace, session_id, step);
                 if matches!(runtime.handoff, TurnDispatch::Dispatched(_))
                     && let Some(input) = self.input_delivery.as_mut()
@@ -375,11 +395,16 @@ impl ExchangeDriver {
                             },
                         )
                         .expect("terminal notification is serializable"),
-                        Err(error) => serde_json::json!({
-                            "kind":"error",
-                            "code":"stop_cleanup_failed",
-                            "text":format!("Forge could not confirm cleanup of stopped work. {error}"),
-                        }),
+                        Err(error) => serde_json::to_value(
+                            crate::exchange::notification::ProviderDiagnostic {
+                                code: Some("stop_cleanup_failed"),
+                                text: &format!(
+                                    "Forge could not confirm cleanup of stopped work. {error}"
+                                ),
+                                data: None,
+                            },
+                        )
+                        .expect("provider diagnostic is serializable"),
                     };
                     let event = forge_protocol::message::SessionEvent {
                         session_id: session_id.clone(),
@@ -432,7 +457,7 @@ impl ExchangeDriver {
                     trace.record(
                         session_id,
                         "exchange.stop.interrupted",
-                        serde_json::json!({"update_step":step}),
+                        ExchangeTrace::Step { update_step: step },
                     );
                 } else if let Some(reason) = stop_failure {
                     // The provider failed the Stop's interrupt or did not answer it in time.
@@ -457,12 +482,14 @@ impl ExchangeDriver {
                     let event = forge_protocol::message::SessionEvent {
                         session_id: session_id.clone(),
                         event: "provider_event".into(),
-                        payload: serde_json::json!({
-                            "kind":"error",
-                            "code":code,
-                            "text":reason,
-                            "data":{"severity":"error"},
-                        }),
+                        payload: serde_json::to_value(
+                            crate::exchange::notification::ProviderDiagnostic {
+                                code: Some(code),
+                                text: &reason,
+                                data: Some(crate::exchange::notification::Severity::Error),
+                            },
+                        )
+                        .expect("provider diagnostic is serializable"),
                     };
                     if let Err(error) = services
                         .publications
@@ -503,16 +530,18 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.turn.completion_forwarded",
-                    serde_json::json!({
-                        "work_id":id,"update_step":step,"publication_succeeded":result.is_ok(),
-                    }),
+                    ExchangeTrace::Published {
+                        work_id: id,
+                        update_step: step,
+                        publication_succeeded: result.is_ok(),
+                    },
                 );
             }
             Some(Err(_)) => {
                 trace.record(
                     session_id,
                     "exchange.turn.internal_observation_lost",
-                    serde_json::json!({"update_step":step}),
+                    ExchangeTrace::Step { update_step: step },
                 );
             }
             None => {}

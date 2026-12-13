@@ -3,15 +3,17 @@ mod transcript;
 use anyhow::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::{
-    identity::{DocumentId, ViewId},
+    identity::{DocumentId, InputSequence, ViewId},
+    input::DocumentInput,
     patch::BufferSnapshot,
     width::WidthProfile,
 };
 use forge_harness::buffer::session::PresentationRequest;
-use forge_harness::plan::PlanRecord;
+use forge_harness::plan::{PlanAnnotationInput, PlanRecord, ReviewAnnotation};
+use forge_harness::protocol::plan::RequestPlanChanges;
 use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestPromptStep};
 use forge_test::provider::step::barrier;
-use serde_json::json;
+use serde::Deserialize;
 pub(super) use transcript::{Transcript, text};
 
 #[tokio::test]
@@ -39,17 +41,20 @@ async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Re
         prose(&appended, "A short answer")?.id
     );
     let sync = transcript.sync(first.revision).await?;
-    assert!(sync["snapshot"].is_null(), "{sync}");
-    let patch = sync["patch"].to_string();
+    assert!(sync.snapshot.is_none());
+    let patch = sync
+        .patch
+        .iter()
+        .flat_map(|patch| &patch.text_edit)
+        .flat_map(|edit| edit.text.rows())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         patch.contains("answer") && !patch.contains("Explain the changes"),
         "{patch}"
     );
     let reopened = transcript.reopen().await?;
-    assert!(
-        reopened["status"].to_string().contains("✓ Check parser"),
-        "{reopened}"
-    );
+    assert!(text(&reopened.status).contains("✓ Check parser"));
     test.client.release(&test.session, "appended").await?;
     test.settled(&prompt).await?;
     let reply = transcript.snapshot().await?;
@@ -82,7 +87,7 @@ async fn live_reply(
     loop {
         let frame = transcript.snapshot().await?;
         let sync = transcript.sync(frame.revision).await?;
-        if text(&frame).contains(expected) && sync["status"].to_string().contains(progress) {
+        if text(&frame).contains(expected) && text(&sync.status).contains(progress) {
             assert!(!text(&frame).contains("Check parser"));
             return Ok(frame);
         }
@@ -131,31 +136,21 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
             .document(Some(session.clone()), request, &client.sink)
     };
     let open = |name, revision| review(&plan, name, revision);
-    let first = call(open("original", None)).await?;
+    let first: OpenReview = serde_json::from_value(call(open("original", None)).await?)?;
     call(open("stale", None)).await?;
-    let digest = first["saved_source_digest"]
-        .as_str()
-        .context("missing review digest")?;
-    let save = |name: &str, text: &str| -> Result<_> {
-        Ok(PresentationRequest::PlanSaveAnnotations {
-            document: DocumentId(name.into()),
-            saved_source_digest: digest.into(),
-            annotation: serde_json::from_value(json!([{
-                "id":"note", "source":{"start_line":1,"end_line":1,"body":text}
-            }]))?,
-        })
+    let save = |name: &str, body: &str| PresentationRequest::PlanSaveAnnotations {
+        document: DocumentId(name.into()),
+        saved_source_digest: first.saved_source_digest.clone(),
+        annotation: vec![comment("note", None, body)],
     };
-    call(save("original", "Keep the first comment")?).await?;
-    let rejected = call(save("stale", "Replace it")?).await.unwrap_err();
+    call(save("original", "Keep the first comment")).await?;
+    let rejected = call(save("stale", "Replace it")).await.unwrap_err();
     assert!(
         format!("{rejected:#}").contains("changed in another review"),
         "{rejected:#}"
     );
-    let reopened = call(open("reopened", None)).await?;
-    assert_eq!(
-        reopened["annotation"][0]["source"]["body"],
-        "Keep the first comment"
-    );
+    let reopened: OpenReview = serde_json::from_value(call(open("reopened", None)).await?)?;
+    assert_eq!(reopened.annotation[0].source.body, "Keep the first comment");
 
     let path = std::path::Path::new(&plan.working_path).with_file_name("working.md");
     std::fs::write(&path, "This draft diverged from the submitted revision.")?;
@@ -164,8 +159,8 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
         format!("{stale:#}").contains("physical plan review changed"),
         "{stale:#}"
     );
-    let saved = call(open("submitted", Some(1))).await?;
-    assert_eq!(saved["snapshot"]["block"], first["snapshot"]["block"]);
+    let saved: OpenReview = serde_json::from_value(call(open("submitted", Some(1))).await?)?;
+    assert_eq!(saved.snapshot.block, first.snapshot.block);
     test.shutdown().await
 }
 
@@ -203,12 +198,8 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
             .load_more(&section.id.0, node.generation, sequence as u64)
             .await?;
         let sync = transcript.sync(frame.revision).await?;
-        assert!(sync["snapshot"].is_null(), "{sync}");
-        assert!(
-            sync["patch"]
-                .as_array()
-                .is_some_and(|patch| !patch.is_empty())
-        );
+        assert!(sync.snapshot.is_none());
+        assert!(!sync.patch.is_empty());
     }
     test.shutdown().await
 }
@@ -230,37 +221,40 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
             &client.sink,
         )
         .await?;
-    let snapshot: BufferSnapshot = serde_json::from_value(opened["snapshot"].clone())?;
-    let block = snapshot.block.first().context("plan review is empty")?;
+    let opened: OpenReview = serde_json::from_value(opened)?;
+    let block = opened
+        .snapshot
+        .block
+        .first()
+        .context("plan review is empty")?;
     let position = forge_buffer::block::TextPosition { row: 0, column: 0 };
-    let saved = |id: &str, parent: Option<&str>, body: &str| {
-        json!({
-            "id":id,"parent_id":parent,"source":{"start_line":1,"end_line":1,"body":body}
-        })
-    };
     let hold = client.hold(session).await?;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.plan.changes.request",
-            json!({
-                "operation_id":"follow-ups", "review":{
-                    "document":document,"view":view,"sequence":1,"action":"submit",
-                    "revision":snapshot.revision,"block":block.id,
-                    "position":position, "target":block.target_at(position)
+            RequestPlanChanges {
+                operation_id: "follow-ups".into(),
+                review: DocumentInput {
+                    document,
+                    view,
+                    sequence: InputSequence(1),
+                    action: "submit".into(),
+                    revision: opened.snapshot.revision,
+                    block: block.id.clone(),
+                    position,
+                    target: block.target_at(position).cloned(),
                 },
-                "draft_source_digest":opened["saved_source_digest"],
-                "draft_annotation":[
-                    saved("root", None, "Clarify this rounding rule."),
-                    saved("follow", Some("root"), "Explain negative halves."),
-                    saved("sibling", Some("root"), "Check overflow."),
-                    saved("nested", Some("follow"), "Include a worked example.")
-                ]
-            }),
+                draft_source_digest: opened.saved_source_digest,
+                draft_annotation: vec![
+                    comment("root", None, "Clarify this rounding rule."),
+                    comment("follow", Some("root"), "Explain negative halves."),
+                    comment("sibling", Some("root"), "Check overflow."),
+                    comment("nested", Some("follow"), "Include a worked example."),
+                ],
+            },
         )
         .await?;
-    let sent = client.wait(session, &hold).await?;
-    let prompt = sent["prompt"].as_str().context("no review feedback sent")?;
+    let prompt = client.wait(session, &hold).await?;
     let nested = prompt
         .split("Include a worked example.")
         .next()
@@ -276,6 +270,30 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
     assert!(!nested.contains("Check overflow."), "{prompt}");
     assert_eq!(prompt.matches("Include a worked example.").count(), 1);
     test.shutdown().await
+}
+
+#[derive(Deserialize)]
+struct OpenReview {
+    saved_source_digest: String,
+    snapshot: BufferSnapshot,
+    annotation: Vec<ReviewAnnotation>,
+}
+
+fn comment(id: &str, parent: Option<&str>, body: &str) -> ReviewAnnotation {
+    ReviewAnnotation {
+        id: id.into(),
+        parent_id: parent.map(str::to_owned),
+        source: PlanAnnotationInput {
+            start_line: 1,
+            end_line: 1,
+            body: body.into(),
+            attachments: Vec::new(),
+            thread_context: None,
+            diff: None,
+        },
+        attachments: Vec::new(),
+        anchor: None,
+    }
 }
 
 fn review(plan: &PlanRecord, name: &str, revision: Option<u32>) -> PresentationRequest {

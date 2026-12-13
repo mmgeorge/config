@@ -188,18 +188,27 @@ mod tests {
     #[test]
     fn instruction_catalog_preserves_scope_and_filters() -> Result<()> {
         let workspace = tempfile::tempdir()?;
-        let sources = serde_json::from_value(serde_json::json!([
-            {
-                "id": "workspace", "label": "Workspace", "content": "not catalog data",
-                "sourcePath": ".github/shared.instructions.md", "location": "repository",
-                "type": "path-specific", "applyTo": ["**/*.ts", "**/*.tsx"]
+        use github_copilot_sdk::rpc::InstructionSourceType;
+        let sources = vec![
+            InstructionSource {
+                id: "workspace".into(),
+                label: "Workspace".into(),
+                content: "not catalog data".into(),
+                source_path: ".github/shared.instructions.md".into(),
+                location: InstructionSourceLocation::Repository,
+                r#type: InstructionSourceType::Unknown,
+                apply_to: Some(vec!["**/*.ts".into(), "**/*.tsx".into()]),
+                ..InstructionSource::default()
             },
-            {
-                "id": "user", "label": "User", "content": "",
-                "sourcePath": "personal/shared.instructions.md", "location": "user",
-                "type": "home"
-            }
-        ]))?;
+            InstructionSource {
+                id: "user".into(),
+                label: "User".into(),
+                source_path: "personal/shared.instructions.md".into(),
+                location: InstructionSourceLocation::User,
+                r#type: InstructionSourceType::Home,
+                ..InstructionSource::default()
+            },
+        ];
         let rows = catalog(workspace.path(), sources);
         assert_eq!(rows.len(), 2);
         assert!(

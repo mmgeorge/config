@@ -40,6 +40,13 @@ struct TraceChunk {
     payload_hex: String,
 }
 
+/// Only the common trace envelope participates in timestamp and event filters.
+#[derive(Default, Deserialize)]
+struct LogMetadata<'a> {
+    timestamp_ms: Option<i64>,
+    event: Option<&'a str>,
+}
+
 impl LogFilter {
     /// Validate explicit filters and intersect the timestamp bounds with a captured exchange.
     pub(super) fn new(
@@ -80,17 +87,19 @@ impl LogFilter {
 
     /// Check the same diagnostic metadata exposed in the session log response.
     fn matches(&self, record: &Value) -> bool {
-        let timestamp = record["timestamp_ms"].as_i64();
+        let LogMetadata {
+            timestamp_ms: timestamp,
+            event,
+        } = LogMetadata::deserialize(record).unwrap_or_default();
         self.from_ms
             .is_none_or(|from| timestamp.is_some_and(|at| at >= from))
             && self
                 .to_ms
                 .is_none_or(|to| timestamp.is_some_and(|at| at <= to))
-            && self.events.as_ref().is_none_or(|events| {
-                record["event"]
-                    .as_str()
-                    .is_some_and(|name| events.contains(name))
-            })
+            && self
+                .events
+                .as_ref()
+                .is_none_or(|events| event.is_some_and(|name| events.contains(name)))
             && self.exchange_id.as_ref().is_none_or(|id| {
                 [
                     "/payload/exchange_id",

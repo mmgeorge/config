@@ -1,6 +1,47 @@
 use forge_harness::trace::open;
+use forge_provider_api::{
+    FailureDisposition, ProviderFailureKind, ProviderOperation, ProviderPhase,
+    terminal::TerminalInventoryError,
+};
 use forge_trace::LogLevel;
-use serde_json::json;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct CollectionDiagnostic {
+    operation: ProviderOperation,
+    kind: ProviderFailureKind,
+    phase: ProviderPhase,
+    disposition: FailureDisposition,
+    terminal_inventory_error: Option<TerminalInventoryError>,
+    reason: &'static str,
+    command: &'static str,
+}
+#[derive(Serialize)]
+struct ModelRequest<T> {
+    params: T,
+}
+#[derive(Serialize)]
+struct Prompt {
+    prompt: &'static str,
+    authorization: &'static str,
+}
+#[derive(Serialize)]
+struct ConfiguredModel {
+    config: ModelConfig,
+}
+#[derive(Serialize)]
+struct ModelConfig {
+    mcp_servers: std::collections::BTreeMap<&'static str, ServerCredentials>,
+}
+#[derive(Serialize)]
+struct ServerCredentials {
+    env: std::collections::BTreeMap<&'static str, &'static str>,
+    http_headers: std::collections::BTreeMap<&'static str, &'static str>,
+}
+#[derive(Serialize)]
+struct ModelText {
+    text: &'static str,
+}
 use tempfile::tempdir;
 
 /// Retain normalized collection diagnostics through storage and inspection without native text.
@@ -20,11 +61,15 @@ fn terminal_collection_diagnostics_survive_trace_policy() {
     trace.record(
         "session",
         "provider.operation.completed",
-        json!({
-            "operation":failure.operation(), "kind":failure.kind(), "phase":failure.phase(),
-            "disposition":failure.disposition(), "terminal_inventory_error":failure.terminal_inventory_error(),
-            "reason":"private native response", "command":"private command",
-        }),
+        CollectionDiagnostic {
+            operation: failure.operation(),
+            kind: failure.kind(),
+            phase: failure.phase(),
+            disposition: failure.disposition(),
+            terminal_inventory_error: failure.terminal_inventory_error(),
+            reason: "private native response",
+            command: "private command",
+        },
     );
     trace.flush().unwrap();
     let contents = std::fs::read_to_string(trace.session_status("session").path).unwrap();
@@ -49,15 +94,37 @@ fn detailed_logs_exclude_bodies_isolate_sessions_and_redact_credentials() {
     trace.record(
         "session-a",
         "model.sent",
-        json!({"params":{"prompt":"full prompt","authorization":"secret"}}),
+        ModelRequest {
+            params: Prompt {
+                prompt: "full prompt",
+                authorization: "secret",
+            },
+        },
     );
-    trace.record("session-a", "model.sent", json!({"params":{"config":{"mcp_servers":{
-            "fixture":{"env":{"CUSTOM_NAME":"credential-value"},"http_headers":{"X-Custom":"header-value"}}
-        }}}}));
+    trace.record(
+        "session-a",
+        "model.sent",
+        ModelRequest {
+            params: ConfiguredModel {
+                config: ModelConfig {
+                    mcp_servers: [(
+                        "fixture",
+                        ServerCredentials {
+                            env: [("CUSTOM_NAME", "credential-value")].into(),
+                            http_headers: [("X-Custom", "header-value")].into(),
+                        },
+                    )]
+                    .into(),
+                },
+            },
+        },
+    );
     trace.record(
         "session-b",
         "model.received",
-        json!({"text":"other conversation"}),
+        ModelText {
+            text: "other conversation",
+        },
     );
     trace.flush().unwrap();
     let contents = std::fs::read_to_string(trace.session_status("session-a").path).unwrap();
@@ -67,7 +134,7 @@ fn detailed_logs_exclude_bodies_isolate_sessions_and_redact_credentials() {
     assert!(!contents.contains("credential-value") && !contents.contains("header-value"));
     assert!(!contents.contains("other conversation"));
     trace.configure(LogLevel::None).unwrap();
-    trace.record("session-a", "model.sent", json!({"text":"disabled"}));
+    trace.record("session-a", "model.sent", ModelText { text: "disabled" });
     assert_eq!(
         contents,
         std::fs::read_to_string(trace.session_status("session-a").path).unwrap()

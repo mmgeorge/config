@@ -8,33 +8,39 @@ use super::{QuestionAction, QuestionAnswer, QuestionCommand, QuestionId};
 /// Restrict batch entries to decisions; clarification and corrections remain independent.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum DecisionAction {
+pub enum DecisionAction {
     Answer { answer: QuestionAnswer },
     Dismiss,
 }
 
 /// One answer or optional dismissal captured against the displayed revision.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct QuestionDecision {
-    pub(crate) question_id: QuestionId,
-    pub(crate) revision: u64,
-    pub(crate) action: DecisionAction,
+pub struct QuestionDecision {
+    pub question_id: QuestionId,
+    pub revision: u64,
+    pub action: DecisionAction,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) attachments: Vec<crate::attachment::AttachmentSelection>,
+    pub attachments: Vec<crate::attachment::AttachmentSelection>,
 }
 
 /// An ordered, nonempty set with one operation identity and no duplicate questions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "BatchRequest")]
+#[serde(try_from = "AnswerBatch")]
 pub(crate) struct QuestionBatch {
     operation_id: String,
     answers: Vec<QuestionDecision>,
 }
 
-#[derive(Deserialize)]
-struct BatchRequest {
-    operation_id: String,
-    answers: Vec<QuestionDecision>,
+/// Submit a decision set for validation as one operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnswerBatch {
+    pub operation_id: String,
+    pub answers: Vec<QuestionDecision>,
+}
+
+impl forge_protocol::RpcRequest for AnswerBatch {
+    const METHOD: &'static str = "session.active.question.answer_batch";
+    type Response = super::QuestionSnapshot;
 }
 
 impl QuestionBatch {
@@ -67,11 +73,11 @@ impl QuestionBatch {
     }
 }
 
-impl TryFrom<BatchRequest> for QuestionBatch {
+impl TryFrom<AnswerBatch> for QuestionBatch {
     type Error = anyhow::Error;
 
     /// Reject incomplete and ambiguous batches before entering the owner queue.
-    fn try_from(request: BatchRequest) -> Result<Self> {
+    fn try_from(request: AnswerBatch) -> Result<Self> {
         ensure!(
             !request.operation_id.trim().is_empty(),
             "question operation identity is required"

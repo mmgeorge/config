@@ -1,44 +1,69 @@
 use super::*;
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::configuration::{ConfigureSession, PermissionChange, SetPermission};
+use forge_harness::protocol::input::InputSnapshot;
+use forge_harness::protocol::input::{
+    ApplyInput, GetInput, InputAction, InputDelivery, InputMessage,
+};
+use forge_protocol::message::Message;
 use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
 use forge_test::provider::step;
+use serde::Deserialize;
+
+use forge_harness::protocol::input::{ActiveState, SessionStatus as Status, WorkflowActivity};
+
+async fn delivery_state(test: &mut Test) -> Result<ActiveState> {
+    test.client.state(&test.session).await
+}
+
+fn messages(input: &InputSnapshot) -> Vec<(&str, u64, &str, InputDelivery)> {
+    input
+        .messages
+        .iter()
+        .map(|message| {
+            (
+                message.id.as_str(),
+                message.revision,
+                message.text.as_str(),
+                message.delivery(),
+            )
+        })
+        .collect()
+}
 
 #[tokio::test]
 async fn idle_interrupt_keeps_input_unchanged() -> Result<()> {
     let mut test = Test::new().await?;
-    let before = test.client.state(&test.session).await?;
+    let before = delivery_state(&mut test).await?;
     let reply = test
         .client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.turn.interrupt",
-            json!({}),
+            forge_harness::protocol::input::InterruptTurn {},
         )
         .await?;
-    assert_eq!(reply["outcome"]["result"]["disposition"], "no_work");
+    assert!(reply.no_work());
     test.client.cancel_turn(&test.session).await?;
-    let idle = test.client.state(&test.session).await?;
-    assert_eq!(idle["status"]["kind"], "idle");
-    assert_eq!(idle["input"]["messages"], before["input"]["messages"]);
+    let idle = delivery_state(&mut test).await?;
+    assert_eq!(idle.status, Status::Idle);
+    assert_eq!(messages(&idle.input), messages(&before.input));
     test.shutdown().await
 }
 
 #[tokio::test]
 async fn permission_replays_are_idempotent() -> Result<()> {
     let mut test = Test::new().await?;
-    let before = test.client.state(&test.session).await?;
-    let initial = &before["session"]["access"]["write_access"];
+    let before = delivery_state(&mut test).await?;
+    let initial = before.session.access.write_access;
     for (operation, changed) in [("first", true), ("second", false), ("first", false)] {
         test.client
-            .call(
+            .rpc(
                 Some(&test.session),
-                "session.active.permission.set",
-                json!({
-                    "operation_id":operation,"change":{"kind":"toggle_write_enabled"}
-                }),
+                SetPermission::new(operation, PermissionChange::ToggleWriteEnabled),
             )
             .await?;
-        let current = test.client.state(&test.session).await?;
-        let write = &current["session"]["access"]["write_access"];
+        let current = delivery_state(&mut test).await?;
+        let write = current.session.access.write_access;
         assert_eq!(write != initial, changed, "operation {operation}");
     }
     test.shutdown().await
@@ -49,36 +74,23 @@ async fn usage_and_context_inspection_leave_the_live_prompt_alone() -> Result<()
     let mut test = Test::new().await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let owner = Some(test.session.as_str());
-    let before = test
-        .client
-        .call(owner, "session.active.input.get", json!({}))
-        .await?;
+    let before = test.client.rpc(owner, GetInput {}).await?;
     let report = test
         .client
-        .call(
-            owner,
-            "session.active.provider.context.get",
-            json!({"kind":"snapshot"}),
-        )
+        .rpc(owner, forge_harness::protocol::history::InspectContext {})
         .await?;
-    assert_eq!(report["session_id"], test.session);
-    assert_eq!(
-        test.client
-            .call(owner, "session.active.provider.usage.get", json!({}))
-            .await?,
-        Value::Null
-    );
+    assert_eq!(report.session_id, test.session);
     assert!(
         test.client
-            .call(owner, "session.usage.tokens.get", json!({}))
-            .await?["main"]
-            .is_array()
+            .rpc(owner, forge_harness::protocol::history::ProviderUsage {})
+            .await?
+            .is_none()
     );
-    let after = test
-        .client
-        .call(owner, "session.active.input.get", json!({}))
+    test.client
+        .rpc(owner, forge_harness::protocol::history::TokenUsage {})
         .await?;
-    assert_eq!(before["messages"], after["messages"]);
+    let after = test.client.rpc(owner, GetInput {}).await?;
+    assert_eq!(messages(&before), messages(&after));
     test.client.release(&test.session, &hold).await?;
     assert_eq!(
         settled(&test.store, &test.session, 1).await?[0].turn.len(),
@@ -87,17 +99,17 @@ async fn usage_and_context_inspection_leave_the_live_prompt_alone() -> Result<()
     test.shutdown().await
 }
 
-async fn failed_input(test: &mut Test, id: &str) -> Result<Value> {
+async fn failed_input(test: &mut Test, id: &str) -> Result<InputMessage> {
     loop {
-        let state = test.client.state(&test.session).await?;
-        if state["status"]["kind"] == "idle"
-            && let Some(message) = state["input"]["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["id"] == id && m["delivery"] == "failed")
+        let state = delivery_state(test).await?;
+        if state.status == Status::Idle
+            && let Some(message) = state
+                .input
+                .messages
+                .into_iter()
+                .find(|m| m.id == id && m.delivery() == InputDelivery::Failed)
         {
-            return Ok(message.clone());
+            return Ok(message);
         }
         tokio::task::yield_now().await;
     }
@@ -119,28 +131,29 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
     test.client.release(&test.session, &hold).await?;
     let failed = failed_input(&mut test, "retry-message").await?;
     assert!(
-        failed.to_string().to_lowercase().contains("timeout"),
-        "{failed}"
+        failed
+            .error()
+            .is_some_and(|error| error.to_lowercase().contains("timeout")),
+        "{failed:?}"
     );
     let authored = test
         .store
         .latest_prompt_id(&test.session)?
         .context("missing authored prompt after dispatch failure")?;
-    let retry = json!({"id":"retry","action":{"kind":"retry","id":"retry-message","revision":failed["revision"]}});
+    let retry = ApplyInput::new(
+        "retry",
+        InputAction::Retry {
+            id: failed.id,
+            revision: failed.revision,
+        },
+    );
     for _ in 0..2 {
-        let response = test
-            .client
-            .call(
-                Some(&test.session),
-                "session.active.input.apply",
-                retry.clone(),
-            )
-            .await?;
-        assert!(response["error"].is_null(), "{response}");
+        let response = test.client.rpc(Some(&test.session), retry.clone()).await?;
+        assert!(response.error.is_none(), "{response:?}");
     }
     loop {
-        let state = test.client.state(&test.session).await?;
-        if state["input"]["messages"] == json!([]) && state["status"]["kind"] == "idle" {
+        let state = delivery_state(&mut test).await?;
+        if state.input.messages.is_empty() && state.status == Status::Idle {
             break;
         }
         tokio::task::yield_now().await;
@@ -162,10 +175,9 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
 async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Result<()> {
     let mut test = Test::new().await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"subagent_tools":true}),
+            ConfigureSession::default().subagent_tools(true),
         )
         .await?;
     test.provider()
@@ -173,7 +185,11 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
             step::barrier("before-delegation"),
             step::tool(
                 "agent_spawn",
-                json!({"profile":"worker","text":"Inspect the sources"}),
+                forge_harness::agent::SpawnAgentRequest {
+                    profile: Some("worker".into()),
+                    text: "Inspect the sources".into(),
+                    access: None,
+                },
             ),
             step::response("Waiting for the child"),
         ])
@@ -185,24 +201,17 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
         .release(&test.session, "before-delegation")
         .await?;
     let report = test.client.wait(&test.session, &hold).await?;
-    assert!(
-        report["prompt"].as_str().unwrap().contains("final_answer"),
-        "{report}"
-    );
+    assert!(report.contains("final_answer"), "{report}");
     let instructions = ["Name the exported types", "Include source paths"];
     for text in instructions {
         test.submit(text).await?;
     }
     loop {
-        let queue = test
-            .client
-            .call(Some(&test.session), "session.active.input.get", json!({}))
-            .await?;
-        if queue["messages"]
-            .as_array()
-            .unwrap()
+        let queue = test.client.rpc(Some(&test.session), GetInput {}).await?;
+        if queue
+            .messages
             .iter()
-            .all(|m| m["delivery"] == "accepted")
+            .all(|m| m.delivery() == InputDelivery::Accepted)
         {
             break;
         }
@@ -211,9 +220,13 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
     test.client.release(&test.session, &hold).await?;
     let exchanges = settled(&test.store, &test.session, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
-    let content = serde_json::to_string(&exchanges[0])?;
     for expected in instructions {
-        assert!(content.contains(expected), "{content}");
+        assert!(
+            exchanges[0]
+                .input_nodes()
+                .any(|input| input.text.contains(expected)),
+            "missing steer {expected}"
+        );
     }
     test.shutdown().await
 }
@@ -225,10 +238,9 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
         let first = test.client.hold(&test.session).await?;
         if goal {
             test.client
-                .call(
+                .rpc(
                     Some(&test.session),
-                    "session.active.goal.set",
-                    json!({"operation_id":"start-goal","objective":"Keep working"}),
+                    SessionCommand::goal("start-goal", "Keep working"),
                 )
                 .await?;
         } else {
@@ -249,21 +261,46 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
         let mut working = false;
         let mut reached = false;
         while !(reached && working) {
-            let message = test.client.frame().await?;
-            if message["id"] == waiting {
-                assert!(message["error"].is_null(), "{message}");
-                reached = true;
-                continue;
-            }
-            let status = match message["event"].as_str() {
-                Some("document_changed") if !goal => &message["payload"]["status"],
-                Some("session_changed") if goal => &message["payload"]["snapshot"]["status"],
+            let message: Message = serde_json::from_value(test.client.frame().await?)?;
+            let status = match message {
+                Message::Response(reply) if reply.id == waiting => {
+                    assert!(reply.error().is_none(), "{reply:?}");
+                    reached = true;
+                    continue;
+                }
+                Message::Event(event) if !goal && event.event == "document_changed" => {
+                    #[derive(Deserialize)]
+                    struct DocumentUpdate {
+                        status: Option<Status>,
+                    }
+                    serde_json::from_value::<DocumentUpdate>(event.payload)?.status
+                }
+                Message::Event(event) if goal && event.event == "session_changed" => {
+                    #[derive(Deserialize)]
+                    struct ExecutionUpdate {
+                        snapshot: Execution,
+                    }
+                    #[derive(Deserialize)]
+                    struct Execution {
+                        status: Option<Status>,
+                    }
+                    serde_json::from_value::<ExecutionUpdate>(event.payload)?
+                        .snapshot
+                        .status
+                }
                 _ => continue,
             };
-            assert_ne!(status["kind"], "idle", "{message}");
-            if status["activity"] == "handing_off" {
+            let Some(status) = status else { continue };
+            assert_ne!(status, Status::Idle, "{status:?}");
+            if matches!(
+                status,
+                Status::Working {
+                    activity: WorkflowActivity::HandingOff,
+                    ..
+                }
+            ) {
                 handoff = true;
-            } else if handoff && status["kind"] == "working" {
+            } else if handoff && matches!(status, Status::Working { .. }) {
                 working = true;
             }
         }

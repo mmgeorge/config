@@ -1,17 +1,47 @@
 use super::*;
 
-fn compaction_frames(trigger: &str, before: u64, after: u64) -> [Value; 3] {
-    let system = |mut fields: Value| {
-        fields["type"] = json!("system");
-        fields["uuid"] = json!(uuid::Uuid::new_v4());
-        fields
-    };
+fn system(update: peer::System) -> Reply {
+    Reply::System {
+        uuid: uuid::Uuid::new_v4(),
+        update,
+    }
+}
+
+fn compact_result(result: Option<&'static str>) -> Reply {
+    Reply::Result(peer::TurnResult {
+        subtype: "success",
+        is_error: false,
+        result: result.map(Into::into),
+        local_command: Some("compact"),
+        uuid: uuid::Uuid::new_v4(),
+        duration_ms: None,
+        num_turns: None,
+        stop_reason: None,
+        usage: None,
+        terminal_reason: None,
+        errors: Vec::new(),
+    })
+}
+
+fn compaction_frames(trigger: &str, before: u64, after: u64) -> [Reply; 3] {
     [
-        system(json!({"subtype":"status","status":"compacting"})),
-        system(json!({"subtype":"compact_boundary","compact_metadata":{
-            "trigger":trigger,"pre_tokens":before,"post_tokens":after
-        }})),
-        system(json!({"subtype":"status","status":null,"compact_result":"success"})),
+        system(peer::System::Status {
+            status: Some("compacting"),
+            compact_result: None,
+            compact_error: None,
+        }),
+        system(peer::System::CompactBoundary {
+            compact_metadata: peer::Compaction {
+                trigger: trigger.into(),
+                pre_tokens: before,
+                post_tokens: after,
+            },
+        }),
+        system(peer::System::Status {
+            status: None,
+            compact_result: Some("success"),
+            compact_error: None,
+        }),
     ]
 }
 
@@ -25,8 +55,7 @@ async fn manual_compaction_reports_the_host_operation_identity() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = scripted_peer(vec![|_| {
         let mut frames = compaction_frames("manual", 62121, 13787).to_vec();
-        frames.push(json!({"type":"result","subtype":"success","is_error":false,
-            "local_command":"compact","uuid":uuid::Uuid::new_v4()}));
+        frames.push(compact_result(None));
         frames
     }]);
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
@@ -44,8 +73,8 @@ async fn manual_compaction_reports_the_host_operation_identity() {
         .unwrap()
         .compaction;
     let command = &launcher.frames("user")[0];
-    assert_eq!(command["message"]["content"][0]["text"], "/compact");
-    assert!(command.get("client_composed").is_none());
+    assert_eq!(command.message.content[0].text(), "/compact");
+    assert!(command.client_composed.is_none());
     assert_eq!(compacted.id, operation_id.as_str());
     assert_eq!(compacted.result.context_tokens_after, Some(13787));
     let mut observed = Vec::new();
@@ -119,17 +148,14 @@ async fn automatic_compaction_is_reported_on_the_running_turn() {
 #[tokio::test]
 async fn declined_compaction_keeps_the_cli_explanation() {
     let directory = tempfile::tempdir().unwrap();
-    fn declined(compact_error: Option<&str>) -> Vec<Value> {
-        let mut status = json!({"type": "system", "subtype": "status", "status": null,
-            "compact_result": "failed", "uuid": uuid::Uuid::new_v4().to_string()});
-        if let Some(compact_error) = compact_error {
-            status["compact_error"] = json!(compact_error);
-        }
+    fn declined(compact_error: Option<&str>) -> Vec<Reply> {
         vec![
-            status,
-            json!({"type": "result", "subtype": "success", "is_error": false,
-                "result": "Not enough messages to compact.", "local_command": "compact",
-                "uuid": uuid::Uuid::new_v4().to_string()}),
+            system(peer::System::Status {
+                status: None,
+                compact_result: Some("failed"),
+                compact_error: compact_error.map(str::to_owned),
+            }),
+            compact_result(Some("Not enough messages to compact.")),
         ]
     }
     let launcher = scripted_peer(vec![

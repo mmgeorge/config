@@ -166,7 +166,6 @@ impl CheckOwnerSender {
     }
 }
 
-/// Read every tool-run receipt under one check runner root.
 /// Preserve native admission evidence across a host restart without replaying a reserved operation.
 #[derive(Deserialize, Serialize)]
 struct CheckToolReceipt {
@@ -647,6 +646,18 @@ fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> anyhow::Re
     Ok(())
 }
 
+/// Encode an admitted tool receipt for a held check.
+#[cfg(test)]
+pub(super) fn admitted_receipt(scope: &InvocationScope, run_id: &str) -> anyhow::Result<Vec<u8>> {
+    Ok(crate::codec::to_vec(&CheckToolReceipt {
+        scope: scope.clone(),
+        call_id: ToolCallId::new(run_id)?,
+        request: RunRequest::default(),
+        run_id: run_id.to_owned(),
+        state: CheckToolReceiptState::Admitted,
+    })?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,10 +669,11 @@ mod tests {
         crate::checks::configure_fixture(root.path());
         let broker = crate::broker::HarnessBroker::initialize(
             forge_test::provider::catalog(),
-            serde_json::from_value(serde_json::json!({
-                "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"ordered",
-                "provider":{"kind":"mock","command":[]}
-            }))?,
+            crate::broker::test::initialize_request(
+                root.path(),
+                &root.path().join("data"),
+                "ordered",
+            ),
         )?;
         let mut owner = CheckOwnerRuns::new(broker.checks());
         let scope = InvocationScope::new(

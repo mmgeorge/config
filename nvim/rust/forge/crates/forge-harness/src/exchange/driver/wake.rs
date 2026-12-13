@@ -63,21 +63,32 @@ impl ActiveTurn {
         if wait.reminder_at.is_some_and(|deadline| now >= deadline) {
             wait.reminder_at = None;
             let mut payload = wait.payload(self.id, step);
-            payload["elapsed_ms"] =
-                serde_json::json!(now.duration_since(wait.started_at).as_millis());
+            payload.elapsed_ms = Some(now.duration_since(wait.started_at).as_millis());
             trace.record_info(session_id, "exchange.turn.wait_stalled", &payload);
         }
         wait.reminder_at
     }
 }
 
+#[derive(serde::Serialize)]
+struct WaitDetails<'a> {
+    #[serde(flatten)]
+    snapshot: &'a ForegroundWaitSnapshot,
+    work_id: uuid::Uuid,
+    update_step: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u128>,
+}
+
 impl ForegroundWaitTrace {
-    /// Add correlation metadata that should never reset the wait timer by itself.
-    fn payload(&self, work_id: uuid::Uuid, step: u64) -> serde_json::Value {
-        let mut payload = serde_json::json!(&self.snapshot);
-        payload["work_id"] = serde_json::json!(work_id);
-        payload["update_step"] = serde_json::json!(step);
-        payload
+    /// Add correlation metadata without resetting the wait timer.
+    fn payload(&self, work_id: uuid::Uuid, update_step: u64) -> WaitDetails<'_> {
+        WaitDetails {
+            snapshot: &self.snapshot,
+            work_id,
+            update_step,
+            elapsed_ms: None,
+        }
     }
 }
 

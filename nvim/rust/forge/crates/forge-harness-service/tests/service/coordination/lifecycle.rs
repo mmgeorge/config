@@ -1,5 +1,6 @@
 //! The parent's native turn can finish while a child still owns work.
 use super::*;
+use forge_harness::protocol::configuration::ConfigureSession;
 use forge_test::provider::step::{response, tool};
 
 async fn delegate(test: &mut Test) -> Result<ChildPrompt> {
@@ -8,7 +9,7 @@ async fn delegate(test: &mut Test) -> Result<ChildPrompt> {
         .turn([
             tool(
                 "agent_spawn",
-                json!({"profile":"worker","text":"Inspect the sources"}),
+                serde_json::to_value(worker("Inspect the sources"))?,
             ),
             response("Waiting for the child"),
         ])
@@ -26,16 +27,14 @@ async fn parent_settings_preserve_the_running_child_and_resume_with_its_result()
     let mut test = open(Test::new(), 2).await?;
     let child = delegate(&mut test).await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"subagent_tools":false}),
+            ConfigureSession::default().subagent_tools(false),
         )
         .await?;
-    let change = test.client.call(
+    let change = test.client.rpc(
         Some(&test.session),
-        "session.active.configure",
-        json!({"effort":"high"}),
+        ConfigureSession::default().effort("high")?,
     );
     let release = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -60,9 +59,7 @@ async fn parent_settings_preserve_the_running_child_and_resume_with_its_result()
 async fn stopping_a_parent_waiting_for_its_child_releases_the_conversation() -> Result<()> {
     let mut test = open(Test::new(), 2).await?;
     let _child = delegate(&mut test).await?;
-    test.client
-        .call(Some(&test.session), "session.active.turn.cancel", json!({}))
-        .await?;
+    test.client.cancel_turn(&test.session).await?;
     test.client
         .submit(&test.session, "after", "Continue after Stop")
         .await?;
@@ -93,8 +90,14 @@ async fn editor_exit_during_child_work_reopens_a_cancelled_parent() -> Result<()
         .result()
         .context("could not reopen session")?;
     let history = Client::new(&replacement)
-        .call(Some(&id), "session.exchange.list", json!({}))
+        .rpc(
+            Some(&id),
+            forge_harness::protocol::history::ListExchanges {},
+        )
         .await?;
-    assert_eq!(history[0]["state"], "cancelled", "{history}");
+    assert_eq!(
+        history[0].state,
+        forge_harness::exchange::ExchangeState::Cancelled
+    );
     replacement.sessions.shutdown(Duration::from_secs(5)).await
 }

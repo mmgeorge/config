@@ -13,7 +13,12 @@ use crate::broker::session_message::{
 use crate::session::{AsideOrigin, HarnessSession};
 pub(super) use forge_tools::origin::{NAME, is_tool};
 use serde::Deserialize;
-use serde_json::json;
+#[derive(serde::Serialize)]
+struct DeliveryReceipt<'a> {
+    delivered: bool,
+    origin_session_id: &'a str,
+    input_id: String,
+}
 use std::sync::Arc;
 
 /// Names an aside session's origin and carries its messages there.
@@ -92,11 +97,12 @@ pub(in crate::tools) async fn execute(
         .await?;
     Ok(ControlToolResult {
         invocation: None,
-        message: json!({
-            "delivered": true,
-            "origin_session_id": scope.origin.session_id,
-            "input_id": input_id,
+        message: serde_json::to_value(DeliveryReceipt {
+            delivered: true,
+            origin_session_id: &scope.origin.session_id,
+            input_id,
         })
+        .expect("serialize origin delivery receipt")
         .to_string(),
     })
 }

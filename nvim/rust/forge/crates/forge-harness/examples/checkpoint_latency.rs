@@ -22,21 +22,46 @@ async fn main() -> Result<()> {
     let mut store = SqliteStore::open(data.path())?;
     let checkpoint = GitCheckpoint::new(&workspace);
     for session in ["first", "second"] {
-        store.save_session(&serde_json::from_value::<HarnessSession>(
-            serde_json::json!({
-                "id": session,
-                "primary_agent_id": forge_thread_identity::primary_agent_id(session),
-                "name": "Checkpoint latency",
-                "workspace": workspace,
-                "provider": "benchmark",
-                "provider_fork_state": { "state": "ready" },
-                "model": "",
-                "effort": "",
-                "approval_mode": "ask",
-                "created_at_ms": 0,
-                "updated_at_ms": 0
-            }),
-        )?)?;
+        store.save_session(&HarnessSession {
+            id: session.into(),
+            primary_agent_id: forge_thread_identity::primary_agent_id(session),
+            name: "Checkpoint latency".into(),
+            workspace: workspace
+                .to_str()
+                .context("checkpoint workspace must be UTF-8")?
+                .into(),
+            provider: "benchmark".into(),
+            provider_label: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            aside: None,
+            purpose: Default::default(),
+            background: false,
+            git_checkpoints_disabled: false,
+            auto_compaction: Default::default(),
+            last_compaction_turn: None,
+            provider_session_id: None,
+            provider_checkpoint_id: None,
+            provider_fork_state: Default::default(),
+            model_label: None,
+            resolved_model: None,
+            plan_executor: Default::default(),
+            plan_compact: false,
+            approval_timeout: Default::default(),
+            tool_timeout: Default::default(),
+            context_window: None,
+            service_tier: forge_harness::provider::ServiceTier::Standard,
+            access: Default::default(),
+            shell: Default::default(),
+            approval_mode: Default::default(),
+            active_task: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            lease_owner: None,
+            native_fork: false,
+            native_compact: false,
+            context_usage: None,
+        })?;
     }
     let mut exceeded = false;
     for (iteration, label) in ["cold", "reuse", "new-session"].into_iter().enumerate() {

@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use forge_git::command::{CommandLimits, read_command};
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 use super::{ApiRequest, GithubClient};
 use crate::model::GithubRepositoryId;
@@ -28,6 +27,25 @@ struct RemoteRepository {
     name: String,
 }
 
+#[derive(Serialize)]
+struct RepositoryVariables<'a> {
+    owner: &'a str,
+    name: &'a str,
+}
+
+#[derive(Deserialize)]
+struct CreationData {
+    repository: Option<RepositoryNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepositoryNode {
+    id: String,
+    name_with_owner: String,
+    url: String,
+}
+
 impl GithubClient {
     /// Captures the repository, branch, and head commit that a new pull request starts from.
     pub async fn creation_context(&self, directory: PathBuf) -> Result<CreationContext> {
@@ -35,18 +53,25 @@ impl GithubClient {
         let git_directory = checkout.clone();
         let (remote, branch, head_commit) =
             tokio::task::spawn_blocking(move || read_checkout(&git_directory)).await??;
-        let payload = json!({"query":REPOSITORY_QUERY,"variables":{
-            "owner":remote.owner,"name":remote.name
-        }});
+        let payload = super::GraphQuery {
+            query: REPOSITORY_QUERY,
+            variables: RepositoryVariables {
+                owner: &remote.owner,
+                name: &remote.name,
+            },
+        };
         let response = self
             .send(
                 ApiRequest::graphql(&remote.hostname, &payload),
-                |response| response.into_json::<Value>(),
+                |response| response.into_json::<super::GraphResponse<CreationData>>(),
             )
             .await??;
-        let (repository, repository_node_id) =
-            decode_repository(response.pointer("/data/repository").unwrap_or(&Value::Null))
-                .with_context(|| format!("resolve GitHub repository for {}", checkout.display()))?;
+        let (repository, repository_node_id) = response
+            .data
+            .and_then(|data| data.repository)
+            .context("creation repository is missing")
+            .and_then(RepositoryNode::into_identity)
+            .with_context(|| format!("resolve GitHub repository for {}", checkout.display()))?;
         Ok(CreationContext {
             repository,
             repository_node_id,
@@ -177,29 +202,27 @@ fn parse_remote_url(url: &str) -> Option<RemoteRepository> {
     })
 }
 
-fn decode_repository(value: &Value) -> Result<(GithubRepositoryId, String)> {
-    let name = value
-        .get("nameWithOwner")
-        .and_then(Value::as_str)
-        .context("creation repository name is missing")?;
-    let (owner, name) = name
-        .split_once('/')
-        .context("creation repository owner is missing")?;
-    let url = value
-        .get("url")
-        .and_then(Value::as_str)
-        .context("creation repository URL is missing")?;
-    let hostname = url
-        .strip_prefix("https://")
-        .and_then(|url| url.split('/').next())
-        .context("creation repository URL is invalid")?;
-    let repository = GithubRepositoryId::new(hostname, owner, name).map_err(anyhow::Error::msg)?;
-    let Some(node) = value.get("id").and_then(Value::as_str).filter(|node| {
-        !node.is_empty() && node.len() <= 256 && node.bytes().all(|byte| byte.is_ascii_graphic())
-    }) else {
-        bail!("creation repository node is missing");
-    };
-    Ok((repository, node.into()))
+impl RepositoryNode {
+    fn into_identity(self) -> Result<(GithubRepositoryId, String)> {
+        let (owner, name) = self
+            .name_with_owner
+            .split_once('/')
+            .context("creation repository owner is missing")?;
+        let hostname = self
+            .url
+            .strip_prefix("https://")
+            .and_then(|url| url.split('/').next())
+            .context("creation repository URL is invalid")?;
+        let repository =
+            GithubRepositoryId::new(hostname, owner, name).map_err(anyhow::Error::msg)?;
+        if self.id.is_empty()
+            || self.id.len() > 256
+            || !self.id.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            bail!("creation repository node is missing");
+        }
+        Ok((repository, self.id))
+    }
 }
 
 #[cfg(test)]

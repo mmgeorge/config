@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local exchange_picker = require("forge.views.harness.exchange_picker")
@@ -15,7 +16,7 @@ local picker = require("forge.views.picker")
 function M.create(id, options, callback)
   local params = vim.tbl_extend("force", options or {}, { session_id = id })
   local started = perf.now()
-  client.request({ session_id = id, method = "session.fork", params = params }, function(result, failure)
+  rpc.session.fork(id, params, function(result, failure)
     if failure then
       perf.event("harness", "harness.fork.failed", {
         ms = perf.elapsed_ms(started), source_session_id = id, error = tostring(failure),
@@ -51,7 +52,7 @@ function M.pick_exchange(options)
   local function current()
     return options.current() and client.host_get_generation() == generation
   end
-  client.request({ session_id = options.id, method = "session.fork.turn.list", params = {} }, function(rows, failure)
+  rpc.session.fork_turn_list(options.id, {}, function(rows, failure)
     if not current() then return end
     if failure then
       if options.refused then options.refused() end

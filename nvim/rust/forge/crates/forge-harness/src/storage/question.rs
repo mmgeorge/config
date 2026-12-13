@@ -247,20 +247,19 @@ impl SqliteStore {
         }
     }
 
-    /// Exercise old JSON fixtures through the same validated transaction used by owner events.
+    /// Submit a typed answer through the same validated transaction used by owner events.
     #[cfg(test)]
     pub(crate) fn answer_question_command(
         &mut self,
         session_id: &str,
-        request: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        let request = crate::plan::PlanQuestionAnswerRequest::parse(request.clone())?;
+        request: &crate::plan::question_answer::AnswerPlanQuestion,
+    ) -> Result<crate::plan::PlanQuestionAnswerCommit> {
+        let request =
+            crate::plan::PlanQuestionAnswerRequest::parse(serde_json::to_value(request)?)?;
         let permit = crate::exchange::QuestionUpdatePermit::for_test(session_id);
         let data_root = self.data_root.clone();
-        Ok(serde_json::to_value(self.commit_question_answer(
-            &permit,
-            &request,
-            &|answer, workspace, provider| {
+        Ok(
+            self.commit_question_answer(&permit, &request, &|answer, workspace, provider| {
                 answer.prepare_prompt(
                     forge_test::provider::catalog(),
                     &data_root,
@@ -268,8 +267,8 @@ impl SqliteStore {
                     session_id,
                     provider,
                 )
-            },
-        )?)?)
+            })?,
+        )
     }
 }
 
@@ -308,8 +307,11 @@ pub(super) fn apply_plan_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::{
+        PlanQuestion, PlanQuestionOption, PlanQuestionOwner, PlanQuestionResponse, PlanQuestionSet,
+        question_answer::{AnswerPlanQuestion, PlanQuestionTarget},
+    };
     use crate::session::SessionStore;
-    use serde_json::json;
 
     #[test]
     fn answer_receipt_is_atomic_and_preserves_newer_answers() -> Result<()> {
@@ -324,11 +326,20 @@ mod tests {
             store.save_event_exchange_opening(&exchange)?;
         }
         exchange.set_awaiting_input(true);
-        exchange.set_elicitation(Some(PlanElicitation::new(serde_json::from_value(json!({
-            "id":"set","questions":[{"id":"question","header":"Choice","question":"Which?",
-                "options":[{"label":"First","description":"First choice","recommended":true}],
-                "allow_freeform":true}]
-        }))?)));
+        exchange.set_elicitation(Some(PlanElicitation::new(PlanQuestionSet {
+            id: "set".into(),
+            questions: vec![PlanQuestion {
+                id: "question".into(),
+                header: "Choice".into(),
+                question: "Which?".into(),
+                options: vec![PlanQuestionOption {
+                    label: "First".into(),
+                    description: "First choice".into(),
+                    recommended: true,
+                }],
+                allow_freeform: true,
+            }],
+        })));
         {
             store.save_interaction_question(&exchange, 31)?;
         }
@@ -337,15 +348,30 @@ mod tests {
         {
             store.save_event_exchange_close(&exchange)?;
         }
-        let request = json!({"operation_id":"answer","target":{"owner":"interaction","id":"1",
-            "set_id":"set","revision":1},"question_id":"question","response":{"kind":"selected","option":"First"}});
+        let request = AnswerPlanQuestion {
+            operation_id: "answer".into(),
+            target: PlanQuestionTarget {
+                owner: PlanQuestionOwner::Interaction,
+                id: "1".into(),
+                set_id: "set".into(),
+                revision: 1,
+            },
+            question_id: "question".into(),
+            response: PlanQuestionResponse::Selected {
+                option: "First".into(),
+                feedback: None,
+            },
+            attachments: Vec::new(),
+            answer_order: None,
+        };
         store.connection.execute_batch({
             "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON command_receipt
              WHEN NEW.command_id = 'plan-question-answer:answer' BEGIN SELECT RAISE(ABORT,'receipt failed'); END;"
         })?;
         let failure = store
             .answer_question_command("session", &request)
-            .unwrap_err();
+            .err()
+            .context("receipt trigger did not fire")?;
         assert!(
             format!("{failure:#}").contains("receipt failed"),
             "{failure:#}"
@@ -369,20 +395,24 @@ mod tests {
         store
             .connection
             .execute_batch("DROP TRIGGER fail_receipt")?;
-        let result = store.answer_question_command("session", &request)?;
+        let result = store
+            .answer_question_command("session", &request)?
+            .notification_payload()?;
         let mut newer = request.clone();
-        newer["operation_id"] = json!("newer");
-        newer["answer_order"] = json!(["writer", 2]);
-        newer["response"] = json!({"kind":"other","text":"Newer answer"});
+        newer.operation_id = "newer".into();
+        newer.answer_order = Some(("writer".into(), 2));
+        newer.response = PlanQuestionResponse::Other {
+            text: "Newer answer".into(),
+        };
         store.answer_question_command("session", &newer)?;
         let mut delayed = request.clone();
-        delayed["operation_id"] = json!("delayed");
-        delayed["answer_order"] = json!(["writer", 1]);
+        delayed.operation_id = "delayed".into();
+        delayed.answer_order = Some(("writer".into(), 1));
         let latest = store.answer_question_command("session", &delayed)?;
-        assert_eq!(
-            latest["active_elicitation"]["elicitation"]["answer"][0]["response"]["text"],
-            "Newer answer"
-        );
+        let (_, latest) = latest
+            .committed_interaction()
+            .context("missing current interaction")?;
+        assert_eq!(latest.answer[0].response, newer.response);
         {
             let failure = store.save_interaction_question(&exchange, 33).unwrap_err();
             assert!(format!("{failure:#}").contains("interaction question revision changed"));
@@ -401,7 +431,9 @@ mod tests {
         ));
         let mut reopened = SqliteStore::open(root.path())?;
         assert_eq!(
-            reopened.answer_question_command("session", &request)?,
+            reopened
+                .answer_question_command("session", &request)?
+                .notification_payload()?,
             result
         );
         assert!(matches!(
@@ -409,7 +441,9 @@ mod tests {
             crate::plan::PlanQuestionResponse::Other { text } if text == "Newer answer"
         ));
         let mut changed = request.clone();
-        changed["response"] = json!({"kind":"other","text":"Different"});
+        changed.response = PlanQuestionResponse::Other {
+            text: "Different".into(),
+        };
         assert!(
             reopened
                 .answer_question_command("session", &changed)
@@ -419,12 +453,14 @@ mod tests {
         exchange.set_awaiting_input(false);
         store.settle_interaction_question(&exchange, None, 34)?;
         assert_eq!(
-            reopened.answer_question_command("session", &request)?,
+            reopened
+                .answer_question_command("session", &request)?
+                .notification_payload()?,
             result
         );
         assert!(questions.latest_interaction().is_none());
         let mut stale = request;
-        stale["operation_id"] = json!("late");
+        stale.operation_id = "late".into();
         assert!(reopened.answer_question_command("session", &stale).is_err());
         Ok(())
     }

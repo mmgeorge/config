@@ -13,7 +13,6 @@ use forge_harness::{
     exchange::Exchange,
     timeline::TimelineEntry,
 };
-use serde_json::json;
 use std::collections::HashMap;
 
 /// Persist one instruction row per turn and show its full navigation path.
@@ -364,22 +363,21 @@ fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Resul
 }
 
 fn child_agent(id: &str, task_name: &str) -> forge_harness::agent::Agent {
-    serde_json::from_value(json!({
-        "id": id,
-        "session_id": "session",
-        "provider_thread_id": null,
-        "definition": "code-explorer",
-        "nickname": null,
-        "task_name": task_name,
-        "task_path": format!("/root/{task_name}"),
-        "source": "model",
-        "selection": null,
-        "inbox": [],
-        "state": "ready",
-        "created_at_ms": 10,
-        "updated_at_ms": 10,
-    }))
-    .expect("child agent fixture")
+    forge_harness::agent::Agent {
+        id: id.into(),
+        session_id: "session".into(),
+        provider_thread_id: None,
+        definition: "code-explorer".into(),
+        nickname: None,
+        task_name: task_name.into(),
+        task_path: format!("/root/{task_name}"),
+        source: forge_harness::agent::AgentSource::Model,
+        selection: None,
+        inbox: Vec::new(),
+        state: forge_harness::agent::AgentState::Ready,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+    }
 }
 
 fn delegating_exchange(
@@ -445,12 +443,7 @@ fn only_settled_replies_to_a_selection_offer_suggestion_actions() -> anyhow::Res
 }
 
 fn suggestion_exchange(prompt: &str, complete: bool) -> anyhow::Result<Exchange> {
-    let mut exchange: Exchange = serde_json::from_value(json!({
-        "id":"suggest", "session_id":"session", "agent_id":"primary", "ordinal":1,
-        "prompt": prompt, "state":"running", "created_at_ms":0,
-        "attributed_matches_checkpoint":false, "node_list":[]
-    }))?;
-    exchange.resume(0)?;
+    let mut exchange = super::running_exchange("suggest", prompt)?;
     let address = forge_exchange::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address.clone(), 0)?;
     let reply = "Clearer.\n\n```suggestion 2-2\nTWO\n```\n";
@@ -520,9 +513,18 @@ fn answered_questions_keep_their_actions_and_stop_grouping_at_pending_or_user_in
                 });
             }
             exchange.node_list.push(ExchangeNode::QuestionPresented {
-                id:id.into(), question:serde_json::from_value(json!({
-                    "id":id, "questions":[{"id":id,"header":id,"question":id,"options":[],"allow_freeform":true}]
-                }))?,
+                id: id.into(),
+                question: forge_plan::PlanQuestionSet {
+                    id: id.into(),
+                    questions: vec![forge_plan::PlanQuestion {
+                        id: id.into(),
+                        header: id.into(),
+                        question: id.into(),
+                        options: Vec::new(),
+                        allow_freeform: true,
+                    }],
+                }
+                .into(),
                 answer: (!(pending && index == 1)).then(|| "Selected".into()),
             });
         }

@@ -1,7 +1,10 @@
 use std::{future::Future, pin::Pin};
 
+use super::{GraphQuery, MutationVariables, NodeVariables};
+use crate::review_mutation::{DiffSide, ReviewEvent};
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use super::{ApiRequest, GithubClient, remote_result, request_not_sent};
 use crate::remote::{GithubRemote, RemoteFailure, RemoteFailureKind};
@@ -9,6 +12,273 @@ use crate::review_mutation::{
     GithubReviewWriteRemote, PendingReviewMember, ReviewMutation, ReviewMutationOutcome,
     ReviewMutationRequest, ReviewSubmissionComment, ReviewSubmissionReply,
 };
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ReviewBody<'a> {
+    CommentMutation(GraphQuery<'a, MutationVariables<PendingCommentInput<'a>>>),
+    ThreadMutation(GraphQuery<'a, MutationVariables<ThreadReplyInput<'a>>>),
+    PendingQuery(GraphQuery<'a, NodeVariables<'a>>),
+    Create {
+        title: &'a str,
+        body: &'a str,
+        base: &'a str,
+        head: &'a str,
+        draft: bool,
+    },
+    Comment {
+        body: &'a str,
+    },
+    Inline {
+        body: &'a str,
+        path: &'a str,
+        line: u32,
+        side: DiffSide,
+        commit_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_line: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_side: Option<DiffSide>,
+    },
+    Pending {
+        commit_id: &'a str,
+    },
+    Submit {
+        body: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event: Option<ReviewEvent>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        commit_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comments: Option<&'a [ReviewSubmissionComment]>,
+    },
+    Reviewers {
+        reviewers: &'a [String],
+        team_reviewers: &'a [String],
+    },
+    Milestone {
+        milestone: Option<u64>,
+    },
+    CreateMilestone {
+        title: &'a str,
+    },
+    Edit {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        body: Option<&'a str>,
+    },
+    Assignees {
+        assignees: &'a [String],
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingCommentInput<'a> {
+    pull_request_review_id: &'a str,
+    body: &'a str,
+    path: &'a str,
+    position: u32,
+    #[serde(rename = "commitOID")]
+    commit_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadReplyInput<'a> {
+    pull_request_review_id: &'a str,
+    pull_request_review_thread_id: &'a str,
+    body: &'a str,
+    client_mutation_id: String,
+}
+
+#[derive(Deserialize)]
+struct RepositoryNode {
+    node_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BranchRef {
+    r#ref: Option<String>,
+    object: Option<GitObject>,
+}
+
+#[derive(Deserialize)]
+struct GitObject {
+    r#type: Option<String>,
+    sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Notification {
+    repository: Option<NotificationRepository>,
+}
+
+#[derive(Deserialize)]
+struct NotificationRepository {
+    full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReviewParent {
+    number: Option<u64>,
+    node_id: Option<String>,
+    head: Option<PullHead>,
+}
+
+#[derive(Deserialize)]
+struct PullHead {
+    r#ref: Option<String>,
+    sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullBase {
+    r#ref: String,
+    repo: RepositoryNode,
+}
+
+#[derive(Deserialize)]
+struct CreatedPullRequest {
+    number: u64,
+    node_id: String,
+    title: String,
+    // GitHub returns null for an empty description. An omitted field cannot confirm it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    body: Option<String>,
+    draft: bool,
+    base: PullBase,
+    head: PullHead,
+    user: RepositoryNode,
+}
+
+#[derive(Deserialize)]
+struct RestReview {
+    id: Option<u64>,
+    node_id: Option<String>,
+    state: Option<String>,
+    body: Option<String>,
+    commit_id: Option<String>,
+    user: Option<RepositoryNode>,
+    issue_url: Option<String>,
+    pull_request_url: Option<String>,
+    in_reply_to_id: Option<u64>,
+}
+
+impl RestReview {
+    fn actor(&self) -> Option<&str> {
+        self.user.as_ref()?.node_id.as_deref()
+    }
+
+    fn parent_url(&self, conversation: bool) -> Option<&str> {
+        if conversation {
+            self.issue_url.as_deref()
+        } else {
+            self.pull_request_url.as_deref()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct InlineAnchor {
+    path: String,
+    line: u64,
+    side: String,
+    start_line: Option<u64>,
+    start_side: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CommentIdentity {
+    #[serde(rename = "databaseId")]
+    database_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ReviewGraph {
+    data: Option<ReviewData>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewData {
+    node: Option<PendingReview>,
+    add_pull_request_review_comment: Option<CommentMutation>,
+    add_pull_request_review_thread_reply: Option<CommentMutation>,
+}
+
+#[derive(Deserialize)]
+struct CommentMutation {
+    comment: Option<PendingComment>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingComment {
+    body: Option<String>,
+    viewer_did_author: Option<bool>,
+    pull_request_review: Option<GraphIdentity>,
+    reply_to: Option<CommentIdentity>,
+}
+
+#[derive(Deserialize)]
+struct GraphIdentity {
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingReview {
+    id: Option<String>,
+    state: Option<String>,
+    author: Option<GraphIdentity>,
+    pull_request: Option<GraphParent>,
+}
+
+#[derive(Deserialize)]
+struct GraphParent {
+    number: Option<u64>,
+    repository: Option<GraphRepository>,
+}
+
+#[derive(Deserialize)]
+struct GraphRepository {
+    #[serde(rename = "nameWithOwner")]
+    name_with_owner: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RequestedReviewers {
+    users: Vec<Reviewer>,
+    teams: Vec<ReviewTeam>,
+}
+
+#[derive(Deserialize)]
+struct Reviewer {
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReviewTeam {
+    slug: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IssueReceipt {
+    number: Option<u64>,
+    node_id: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    milestone: Option<Milestone>,
+    assignees: Option<Vec<Reviewer>>,
+}
+
+#[derive(Deserialize)]
+struct Milestone {
+    number: Option<u64>,
+    title: Option<String>,
+}
 
 struct ReviewReplyTarget<'capture> {
     thread: String,
@@ -164,8 +434,13 @@ impl GithubClient {
                 "repos/{}/pulls/{remote_id}",
                 request.resource.repository.repository_name()
             );
-            let value = remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
-            if value.get("number").and_then(Value::as_u64) != Some(remote_id) {
+            let value: Value =
+                remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
+            if ReviewParent::deserialize(&value)
+                .ok()
+                .and_then(|parent| parent.number)
+                != Some(remote_id)
+            {
                 return Err(invalid("selected PR creation identity changed"));
             }
             return validate_confirmation(value, &request);
@@ -182,10 +457,7 @@ impl GithubClient {
                 node_id: node_id.clone(),
             };
             let observed = self.read_pr(target, true).await?;
-            return validate_confirmation(
-                serde_json::to_value(observed).expect("serialize PR observation"),
-                &request,
-            );
+            return validate_pull_request(observed, &request.mutation);
         }
         let prefix = format!("repos/{}", request.resource.repository.repository_name());
         let number = request.resource.number;
@@ -198,22 +470,26 @@ impl GithubClient {
             if remote_id != number {
                 return Err(invalid("selected issue recovery identity changed"));
             }
-            let value = remote_result(
+            let value: Value = remote_result(
                 self.review_json_at(&request, format!("{prefix}/issues/{number}"), "GET", None)
                     .await,
             )?;
             if request.parent_node_id.as_ref().is_some_and(|identity| {
-                value.get("node_id").and_then(Value::as_str) != Some(identity)
+                IssueReceipt::deserialize(&value)
+                    .ok()
+                    .and_then(|issue| issue.node_id)
+                    .as_ref()
+                    != Some(identity)
             }) {
                 return Err(invalid("selected issue recovery node changed"));
             }
             return validate_confirmation(value, &request);
         }
-        let (endpoint, parent_field, parent_kind) = match request.mutation {
+        let (endpoint, conversation, parent_kind) = match request.mutation {
             ReviewMutation::ConversationCreate { .. } | ReviewMutation::ConversationEdit { .. } => {
                 (
                     format!("{prefix}/issues/comments/{remote_id}"),
-                    "issue_url",
+                    true,
                     "issues",
                 )
             }
@@ -221,12 +497,12 @@ impl GithubClient {
             | ReviewMutation::InlineEdit { .. }
             | ReviewMutation::ReplyCreate { .. } => (
                 format!("{prefix}/pulls/comments/{remote_id}"),
-                "pull_request_url",
+                false,
                 "pulls",
             ),
             ReviewMutation::ReviewSubmit { .. } | ReviewMutation::PendingReviewCreate { .. } => (
                 format!("{prefix}/pulls/{number}/reviews/{remote_id}"),
-                "pull_request_url",
+                false,
                 "pulls",
             ),
             _ => {
@@ -235,14 +511,16 @@ impl GithubClient {
                 ));
             }
         };
-        let value = remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
-        if value.get("id").and_then(Value::as_u64) != Some(remote_id)
-            || value
-                .get(parent_field)
-                .and_then(Value::as_str)
+        let value: Value =
+            remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
+        let record = RestReview::deserialize(&value).map_err(|_| {
+            invalid("selected recovery result has a different identity, parent, or actor")
+        })?;
+        if record.id != Some(remote_id)
+            || record
+                .parent_url(conversation)
                 .is_none_or(|url| !url.ends_with(&format!("/{prefix}/{parent_kind}/{number}")))
-            || value.pointer("/user/node_id").and_then(Value::as_str)
-                != Some(request.actor_node_id.as_str())
+            || record.actor() != Some(request.actor_node_id.as_str())
         {
             return Err(invalid(
                 "selected recovery result has a different identity, parent, or actor",
@@ -271,9 +549,9 @@ impl GithubClient {
             if pending_review_id.is_none() && reply.is_empty() {
                 return Ok(());
             }
-            let review = value
-                .get("id")
-                .and_then(Value::as_u64)
+            let review = RestReview::deserialize(value)
+                .ok()
+                .and_then(|review| review.id)
                 .ok_or_else(|| invalid("submitted review omitted identity"))?;
             let observed = self
                 .pending_members_at(
@@ -312,48 +590,84 @@ impl GithubClient {
         let prefix = format!("repos/{}", repository.repository_name());
         let mut roots = Vec::with_capacity(replies.len());
         for reply in replies {
-            let parent = remote_result(self.review_json_at(
-                request, format!("{prefix}/pulls/comments/{}", reply.parent_comment_id), "GET", None,
-            ).await)?;
-            if parent.get("id").and_then(Value::as_u64) != Some(reply.parent_comment_id)
-                || parent.get("pull_request_url").and_then(Value::as_str)
+            let parent: RestReview = remote_result(
+                self.review_json_at(
+                    request,
+                    format!("{prefix}/pulls/comments/{}", reply.parent_comment_id),
+                    "GET",
+                    None,
+                )
+                .await,
+            )?;
+            if parent.id != Some(reply.parent_comment_id)
+                || parent
+                    .pull_request_url
+                    .as_deref()
                     .is_none_or(|url| !url.ends_with(&format!("/{prefix}/pulls/{number}")))
             {
-                return Err(invalid("captured review reply belongs to a different pull request"));
+                return Err(invalid(
+                    "captured review reply belongs to a different pull request",
+                ));
             }
-            roots.push(parent.get("in_reply_to_id").and_then(Value::as_u64).unwrap_or(reply.parent_comment_id));
+            roots.push(parent.in_reply_to_id.unwrap_or(reply.parent_comment_id));
         }
         let mut needed: std::collections::BTreeSet<_> = roots.iter().copied().collect();
         let mut threads = std::collections::BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
         let mut cursor = None;
         while !needed.is_empty() {
-            let page = self.read_review(ReviewReadRequest {
-                repository: repository.clone(), number, view: ReviewSection::Threads, cursor,
-            }).await?;
+            let page = self
+                .read_review(ReviewReadRequest {
+                    repository: repository.clone(),
+                    number,
+                    view: ReviewSection::Threads,
+                    cursor,
+                })
+                .await?;
             for thread in page.records {
-                let Some(root) = thread.pointer("/comments/nodes/0/databaseId").and_then(Value::as_u64) else { continue };
+                let crate::review_api::ReviewRecord::Thread(thread) = thread else {
+                    continue;
+                };
+                let Some(root) = thread
+                    .comments
+                    .nodes
+                    .first()
+                    .map(|comment| comment.database_id)
+                else {
+                    continue;
+                };
                 if needed.remove(&root) {
-                    if writing && thread.get("viewerCanReply").and_then(Value::as_bool) != Some(true) {
-                        return Err(invalid("GitHub no longer allows replies to a captured thread"));
+                    if writing && !thread.viewer_can_reply {
+                        return Err(invalid(
+                            "GitHub no longer allows replies to a captured thread",
+                        ));
                     }
-                    let id = thread.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
-                        .ok_or_else(|| invalid("GitHub reply thread omitted its identity"))?;
-                    threads.insert(root, id.to_owned());
+                    if thread.id.is_empty() {
+                        return Err(invalid("GitHub reply thread omitted its identity"));
+                    }
+                    threads.insert(root, thread.id);
                 }
             }
             if needed.is_empty() {
                 break;
             }
-            let next = page.next_cursor.ok_or_else(|| invalid("captured GitHub review thread is unavailable"))?;
+            let next = page
+                .next_cursor
+                .ok_or_else(|| invalid("captured GitHub review thread is unavailable"))?;
             if !seen.insert(next.clone()) {
                 return Err(invalid("GitHub review thread cursor did not advance"));
             }
             cursor = Some(next);
         }
-        Ok(replies.iter().zip(roots).map(|(reply, root)| ReviewReplyTarget {
-            thread: threads[&root].clone(), root_comment_id: root, body: &reply.body,
-        }).collect())
+        Ok(replies
+            .iter()
+            .zip(roots)
+            .map(|(reply, root)| ReviewReplyTarget {
+                thread: threads[&root].clone(),
+                root_comment_id: root,
+                body: &reply.body,
+            })
+            .collect())
     }
 
     /// Add existing-thread replies to a private pending review before publishing the captured batch.
@@ -373,16 +687,23 @@ impl GithubClient {
         };
         let repository = &request.resource.repository;
         let number = request.resource.number;
-        let review_path = format!("repos/{}/pulls/{number}/reviews", repository.repository_name());
+        let review_path = format!(
+            "repos/{}/pulls/{number}/reviews",
+            repository.repository_name()
+        );
         let marker = review_capture_marker(request);
         let pending = match self.matching_pending_review(request, &marker).await {
             Ok(Some(pending)) => pending,
             Ok(None) => {
-                let mut payload = json!({"commit_id": commit, "body": marker});
-                if !comments.is_empty() {
-                    payload["comments"] = json!(comments);
-                }
-                let result = self.review_json_at(request, review_path.clone(), "POST", Some(payload)).await;
+                let payload = ReviewBody::Submit {
+                    body: &marker,
+                    commit_id: Some(commit),
+                    comments: (!comments.is_empty()).then_some(comments),
+                    event: None,
+                };
+                let result = self
+                    .review_json_at(request, review_path.clone(), "POST", Some(payload))
+                    .await;
                 let not_sent = result.as_ref().err().is_some_and(request_not_sent);
                 match remote_result(result) {
                     Ok(pending) => pending,
@@ -393,8 +714,8 @@ impl GithubClient {
             Err(failure) => return Rejected(failure),
         };
         let (Some(id), Some(node)) = (
-            pending.get("id").and_then(Value::as_u64).filter(|id| *id > 0),
-            pending.get("node_id").and_then(Value::as_str).filter(|node| !node.is_empty()),
+            pending.id.filter(|id| *id > 0),
+            pending.node_id.as_deref().filter(|node| !node.is_empty()),
         ) else {
             return OutcomeUnknown(invalid("pending review creation omitted its identity"));
         };
@@ -405,19 +726,19 @@ impl GithubClient {
                 .ok_or_else(|| invalid("pending GitHub review membership differs from the captured prefix"))?;
             validate_review_members(&members, comments, &targets[..existing])?;
             for (index, target) in targets.iter().enumerate().skip(existing) {
-                let value = remote_result(self.review_json_at(request, "graphql".into(), "POST", Some(json!({
-                    "query": "mutation($input:AddPullRequestReviewThreadReplyInput!){addPullRequestReviewThreadReply(input:$input){comment{databaseId body viewerDidAuthor pullRequestReview{id} replyTo{databaseId}}}}",
-                    "variables": {"input": {
-                        "pullRequestReviewId": node, "pullRequestReviewThreadId": target.thread, "body": target.body,
-                        "clientMutationId": format!("{}:{index}", request.operation_id),
+                let value: ReviewGraph = remote_result(self.review_json_at(request, "graphql".into(), "POST", Some(ReviewBody::ThreadMutation(GraphQuery {
+                    query: "mutation($input:AddPullRequestReviewThreadReplyInput!){addPullRequestReviewThreadReply(input:$input){comment{databaseId body viewerDidAuthor pullRequestReview{id} replyTo{databaseId}}}}",
+                    variables: MutationVariables { input:ThreadReplyInput {
+                        pull_request_review_id:node, pull_request_review_thread_id:&target.thread, body:target.body,
+                        client_mutation_id:format!("{}:{index}",request.operation_id),
                     }},
                 }))).await)?;
-                let confirmed = value.pointer("/data/addPullRequestReviewThreadReply/comment")
+                let confirmed = value.data.and_then(|data|data.add_pull_request_review_thread_reply).and_then(|mutation|mutation.comment)
                     .ok_or_else(|| invalid("GitHub did not confirm the pending review reply"))?;
-                if confirmed.get("body").and_then(Value::as_str) != Some(target.body)
-                    || confirmed.pointer("/pullRequestReview/id").and_then(Value::as_str) != Some(node)
-                    || confirmed.pointer("/replyTo/databaseId").and_then(Value::as_u64) != Some(target.root_comment_id)
-                    || confirmed.get("viewerDidAuthor").and_then(Value::as_bool) != Some(true)
+                if confirmed.body.as_deref() != Some(target.body)
+                    || confirmed.pull_request_review.as_ref().and_then(|review|review.id.as_deref()) != Some(node)
+                    || confirmed.reply_to.and_then(|reply|reply.database_id) != Some(target.root_comment_id)
+                    || confirmed.viewer_did_author != Some(true)
                 {
                     return Err(invalid("GitHub pending reply differs from the captured reply"));
                 }
@@ -433,12 +754,10 @@ impl GithubClient {
             if actor.node_id != request.actor_node_id {
                 return Err(invalid("authenticated actor changed before publishing the pending review"));
             }
-            let value = remote_result(self.review_json_at(
-                request, format!("{review_path}/{id}/events"), "POST", Some(json!({"body":summary,"event":event})),
+            let value: Value = remote_result(self.review_json_at(
+                request, format!("{review_path}/{id}/events"), "POST", Some(ReviewBody::Submit {body:summary,event:Some(event),comments:None,commit_id:None}),
             ).await)?;
-            if value.get("id").and_then(Value::as_u64) != Some(id)
-                || value.get("commit_id").and_then(Value::as_str) != Some(commit)
-                || value.pointer("/user/node_id").and_then(Value::as_str) != Some(&request.actor_node_id)
+            if !RestReview::deserialize(&value).is_ok_and(|record|record.id == Some(id) && record.commit_id.as_deref()==Some(commit) && record.actor()==Some(request.actor_node_id.as_str()))
             {
                 return Err(invalid("submitted pending review differs from the captured review"));
             }
@@ -461,27 +780,54 @@ impl GithubClient {
         &self,
         request: &ReviewMutationRequest,
         marker: &str,
-    ) -> Result<Option<Value>, RemoteFailure> {
+    ) -> Result<Option<RestReview>, RemoteFailure> {
         use crate::review_api::{GithubReviewRemote, ReviewReadRequest, ReviewSection};
 
         let mut cursor = None;
         let mut seen = std::collections::BTreeSet::new();
         loop {
-            let page = self.read_review(ReviewReadRequest {
-                repository: request.resource.repository.clone(), number: request.resource.number,
-                view: ReviewSection::Reviews, cursor,
-            }).await?;
+            let page = self
+                .read_review(ReviewReadRequest {
+                    repository: request.resource.repository.clone(),
+                    number: request.resource.number,
+                    view: ReviewSection::Reviews,
+                    cursor,
+                })
+                .await?;
             for review in page.records {
-                if review.get("state").and_then(Value::as_str) == Some("PENDING")
-                    && review.pointer("/user/node_id").and_then(Value::as_str) == Some(&request.actor_node_id)
+                let crate::review_api::ReviewRecord::Review(review) = review else {
+                    continue;
+                };
+                if review.state.as_deref() == Some("PENDING")
+                    && review.user.as_ref().and_then(|user| user.node_id.as_ref())
+                        == Some(&request.actor_node_id)
                 {
-                    if review.get("body").and_then(Value::as_str) != Some(marker) {
-                        return Err(invalid("GitHub already has a different pending review for this account"));
+                    if review.body.as_deref() != Some(marker) {
+                        return Err(invalid(
+                            "GitHub already has a different pending review for this account",
+                        ));
                     }
-                    return Ok(Some(review));
+                    return Ok(Some(RestReview {
+                        id: match review.id {
+                            crate::review_api::ReviewId::Number(id) => Some(id),
+                            crate::review_api::ReviewId::String(_) => None,
+                        },
+                        node_id: review.node_id,
+                        state: review.state,
+                        body: review.body,
+                        commit_id: review.commit_id,
+                        user: review.user.map(|user| RepositoryNode {
+                            node_id: user.node_id,
+                        }),
+                        issue_url: None,
+                        pull_request_url: None,
+                        in_reply_to_id: None,
+                    }));
                 }
             }
-            let Some(next) = page.next_cursor else { return Ok(None) };
+            let Some(next) = page.next_cursor else {
+                return Ok(None);
+            };
             if !seen.insert(next.clone()) {
                 return Err(invalid("GitHub review cursor did not advance"));
             }
@@ -489,13 +835,13 @@ impl GithubClient {
         }
     }
 
-    async fn review_json_at(
+    async fn review_json_at<Response: DeserializeOwned>(
         &self,
         request: &ReviewMutationRequest,
         endpoint: String,
         method: &'static str,
-        body: Option<Value>,
-    ) -> Result<Result<Value, RemoteFailure>> {
+        body: Option<ReviewBody<'_>>,
+    ) -> Result<Result<Response, RemoteFailure>> {
         let method = reqwest::Method::from_bytes(method.as_bytes())?;
         let hostname = request.resource.repository.hostname();
         let api_request = match (endpoint.as_str(), &body) {
@@ -507,12 +853,8 @@ impl GithubClient {
         };
         self.send(api_request, |response| {
             let body = response.into_success()?;
-            if body.is_empty() {
-                return Ok(Value::Null);
-            }
-            let value: Value =
-                serde_json::from_slice(&body).map_err(|error| invalid(error.to_string()))?;
-            Ok(value)
+            serde_json::from_slice(if body.is_empty() { b"null" } else { &body })
+                .map_err(|error| invalid(error.to_string()))
         })
         .await
     }
@@ -534,22 +876,29 @@ impl GithubClient {
             ..
         } = &request.mutation
         {
-            let repository = remote_result(
+            let repository: RepositoryNode = remote_result(
                 self.review_json_at(&request, prefix.clone(), "GET", None)
                     .await,
             )?;
-            if repository.get("node_id").and_then(Value::as_str) != Some(repository_node_id) {
+            if repository.node_id.as_ref() != Some(repository_node_id) {
                 return Err(invalid("creation repository identity changed"));
             }
             for (branch, expected) in [(base, None), (head, Some(head_commit))] {
                 let endpoint = format!("{prefix}/git/ref/heads/{}", encode_component(branch));
-                let observed =
+                let observed: BranchRef =
                     remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
-                if observed.get("ref").and_then(Value::as_str)
-                    != Some(format!("refs/heads/{branch}").as_str())
-                    || observed.pointer("/object/type").and_then(Value::as_str) != Some("commit")
+                if observed.r#ref.as_deref() != Some(format!("refs/heads/{branch}").as_str())
+                    || observed
+                        .object
+                        .as_ref()
+                        .and_then(|object| object.r#type.as_deref())
+                        != Some("commit")
                     || expected.is_some_and(|expected| {
-                        observed.pointer("/object/sha").and_then(Value::as_str) != Some(expected)
+                        observed
+                            .object
+                            .as_ref()
+                            .and_then(|object| object.sha.as_ref())
+                            != Some(expected)
                     })
                 {
                     return Err(invalid(
@@ -563,7 +912,7 @@ impl GithubClient {
             request.mutation,
             ReviewMutation::NotificationRead | ReviewMutation::NotificationDone
         ) {
-            let thread = remote_result(
+            let thread: Notification = remote_result(
                 self.review_json_at(
                     &request,
                     format!("notifications/threads/{number}"),
@@ -573,8 +922,8 @@ impl GithubClient {
                 .await,
             )?;
             if thread
-                .pointer("/repository/full_name")
-                .and_then(Value::as_str)
+                .repository
+                .and_then(|repository| repository.full_name)
                 .is_none_or(|name| {
                     !name.eq_ignore_ascii_case(&request.resource.repository.repository_name())
                 })
@@ -589,7 +938,7 @@ impl GithubClient {
                 | ReviewMutation::IssueAssigneeAdd { .. }
                 | ReviewMutation::IssueAssigneeRemove { .. }
         );
-        let parent = remote_result(
+        let parent: ReviewParent = remote_result(
             self.review_json_at(
                 &request,
                 format!(
@@ -601,7 +950,7 @@ impl GithubClient {
             )
             .await,
         )?;
-        if parent.get("number").and_then(Value::as_u64) != Some(number) {
+        if parent.number != Some(number) {
             return Err(invalid("remote parent identity changed"));
         }
         let expected_node = match &request.mutation {
@@ -611,9 +960,7 @@ impl GithubClient {
             | ReviewMutation::PullRequestObserve { node_id } => Some(node_id),
             _ => request.parent_node_id.as_ref(),
         };
-        if expected_node
-            .is_some_and(|node_id| parent.get("node_id").and_then(Value::as_str) != Some(node_id))
-        {
+        if expected_node.is_some_and(|node_id| parent.node_id.as_ref() != Some(node_id)) {
             return Err(invalid("pull request node identity changed"));
         }
         let commit = match &request.mutation {
@@ -627,7 +974,7 @@ impl GithubClient {
             _ => None,
         };
         if commit.is_some_and(|commit| {
-            parent.pointer("/head/sha").and_then(Value::as_str) != Some(commit.as_str())
+            parent.head.as_ref().and_then(|head| head.sha.as_deref()) != Some(commit.as_str())
         }) {
             return Err(invalid("pull request head changed after capture"));
         }
@@ -642,7 +989,7 @@ impl GithubClient {
             _ => None,
         };
         if let Some((id, conversation, owned)) = comment {
-            let observed = remote_result(
+            let observed: RestReview = remote_result(
                 self.review_json_at(
                     &request,
                     format!(
@@ -654,25 +1001,16 @@ impl GithubClient {
                 )
                 .await,
             )?;
-            let parent_field = if conversation {
-                "issue_url"
-            } else {
-                "pull_request_url"
-            };
             let parent_kind = if conversation { "issues" } else { "pulls" };
             let expected_suffix = format!("/{prefix}/{parent_kind}/{number}");
-            if observed.get("id").and_then(Value::as_u64) != Some(id)
+            if observed.id != Some(id)
                 || observed
-                    .get(parent_field)
-                    .and_then(Value::as_str)
+                    .parent_url(conversation)
                     .is_none_or(|url| !url.ends_with(&expected_suffix))
             {
                 return Err(invalid("comment identity or parent changed"));
             }
-            if owned
-                && observed.pointer("/user/node_id").and_then(Value::as_str)
-                    != Some(request.actor_node_id.as_str())
-            {
+            if owned && observed.actor() != Some(request.actor_node_id.as_str()) {
                 return Err(invalid("comment is not authored by the captured actor"));
             }
         }
@@ -681,7 +1019,7 @@ impl GithubClient {
             ..
         } = request.mutation
         {
-            let observed = remote_result(
+            let observed: RestReview = remote_result(
                 self.review_json_at(
                     &request,
                     format!("{prefix}/pulls/{number}/reviews/{id}"),
@@ -690,10 +1028,9 @@ impl GithubClient {
                 )
                 .await,
             )?;
-            if observed.get("id").and_then(Value::as_u64) != Some(id)
-                || observed.get("state").and_then(Value::as_str) != Some("PENDING")
-                || observed.pointer("/user/node_id").and_then(Value::as_str)
-                    != Some(request.actor_node_id.as_str())
+            if observed.id != Some(id)
+                || observed.state.as_deref() != Some("PENDING")
+                || observed.actor() != Some(request.actor_node_id.as_str())
             {
                 return Err(invalid("pending review identity, state, or actor changed"));
             }
@@ -716,25 +1053,27 @@ impl GithubClient {
             ref review_node_id, ..
         } = request.mutation
         {
-            let body = json!({"query":"query($id:ID!){node(id:$id){... on PullRequestReview{id state author{... on User{id}} pullRequest{number repository{nameWithOwner}}}}}","variables":{"id":review_node_id}});
-            let observed = remote_result(
+            let body = ReviewBody::PendingQuery(GraphQuery {
+                query: "query($id:ID!){node(id:$id){... on PullRequestReview{id state author{... on User{id}} pullRequest{number repository{nameWithOwner}}}}}",
+                variables: NodeVariables { id: review_node_id },
+            });
+            let observed: ReviewGraph = remote_result(
                 self.review_json_at(&request, "graphql".into(), "POST", Some(body))
                     .await,
             )?;
             let review = observed
-                .pointer("/data/node")
+                .data
+                .and_then(|data| data.node)
                 .ok_or_else(|| invalid("pending review is missing"))?;
-            if review.get("id").and_then(Value::as_str) != Some(review_node_id)
-                || review.get("state").and_then(Value::as_str) != Some("PENDING")
-                || review.pointer("/author/id").and_then(Value::as_str)
+            if review.id.as_ref() != Some(review_node_id)
+                || review.state.as_deref() != Some("PENDING")
+                || review.author.as_ref().and_then(|author| author.id.as_ref())
                     != Some(&request.actor_node_id)
+                || review.pull_request.as_ref().and_then(|pull| pull.number) != Some(number)
                 || review
-                    .pointer("/pullRequest/number")
-                    .and_then(Value::as_u64)
-                    != Some(number)
-                || review
-                    .pointer("/pullRequest/repository/nameWithOwner")
-                    .and_then(Value::as_str)
+                    .pull_request
+                    .and_then(|pull| pull.repository)
+                    .and_then(|repo| repo.name_with_owner)
                     .is_none_or(|name| {
                         !name.eq_ignore_ascii_case(&request.resource.repository.repository_name())
                     })
@@ -752,10 +1091,19 @@ impl GithubClient {
             PullRequestEdit, PullRequestMutation, PullRequestMutationOutcome, PullRequestTarget,
         };
         use crate::review_mutation::PullRequestAction;
-        if let ReviewMutation::ReviewSubmit { commit_id: Some(commit), body, event, comment, reply, .. } = &request.mutation
+        if let ReviewMutation::ReviewSubmit {
+            commit_id: Some(commit),
+            body,
+            event,
+            comment,
+            reply,
+            ..
+        } = &request.mutation
             && !reply.is_empty()
         {
-            return self.submit_review_with_replies(&request, commit, body, *event, comment, reply).await;
+            return self
+                .submit_review_with_replies(&request, commit, body, *event, comment, reply)
+                .await;
         }
         let native_pr = match &request.mutation {
             ReviewMutation::PullRequestEdit {
@@ -787,13 +1135,12 @@ impl GithubClient {
                 node_id: node_id.clone(),
             };
             return match self.mutate_pr(target, mutation).await {
-                PullRequestMutationOutcome::Confirmed(state) => match validate_confirmation(
-                    serde_json::to_value(state).expect("serialize PR state"),
-                    &request,
-                ) {
-                    Ok(result) => ReviewMutationOutcome::Confirmed(result),
-                    Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
-                },
+                PullRequestMutationOutcome::Confirmed(state) => {
+                    match validate_pull_request(state, &request.mutation) {
+                        Ok(result) => ReviewMutationOutcome::Confirmed(result),
+                        Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
+                    }
+                }
                 PullRequestMutationOutcome::Rejected(failure) => {
                     ReviewMutationOutcome::Rejected(failure)
                 }
@@ -829,7 +1176,13 @@ impl GithubClient {
             } => (
                 format!("{prefix}/pulls"),
                 "POST",
-                json!({"title":title,"body":body,"base":base,"head":head,"draft":draft}),
+                Some(ReviewBody::Create {
+                    title,
+                    body,
+                    base,
+                    head,
+                    draft: *draft,
+                }),
             ),
             ReviewMutation::PullRequestTransition { .. }
             | ReviewMutation::ReviewerChange { .. }
@@ -845,7 +1198,7 @@ impl GithubClient {
             ReviewMutation::ConversationCreate { body } => (
                 format!("{prefix}/issues/{number}/comments"),
                 "POST",
-                json!({"body":body}),
+                Some(ReviewBody::Comment { body }),
             ),
             ReviewMutation::InlineCreate {
                 body,
@@ -856,14 +1209,15 @@ impl GithubClient {
                 start_line,
                 start_side,
             } => {
-                let mut payload =
-                    json!({"body":body,"path":path,"line":line,"side":side,"commit_id":commit_id});
-                if let Some(start_line) = start_line {
-                    payload["start_line"] = json!(start_line);
-                }
-                if let Some(start_side) = start_side {
-                    payload["start_side"] = json!(start_side);
-                }
+                let payload = Some(ReviewBody::Inline {
+                    body,
+                    path,
+                    line: *line,
+                    side: *side,
+                    commit_id,
+                    start_line: *start_line,
+                    start_side: *start_side,
+                });
                 (format!("{pull}/comments"), "POST", payload)
             }
             ReviewMutation::ReplyCreate {
@@ -872,12 +1226,12 @@ impl GithubClient {
             } => (
                 format!("{pull}/comments/{parent_comment_id}/replies"),
                 "POST",
-                json!({"body":body}),
+                Some(ReviewBody::Comment { body }),
             ),
             ReviewMutation::PendingReviewCreate { commit_id } => (
                 format!("{pull}/reviews"),
                 "POST",
-                json!({"commit_id":commit_id}),
+                Some(ReviewBody::Pending { commit_id }),
             ),
             ReviewMutation::PendingReviewComment {
                 body,
@@ -888,7 +1242,18 @@ impl GithubClient {
             } => (
                 "graphql".into(),
                 "POST",
-                json!({"query":"mutation($input:AddPullRequestReviewCommentInput!){addPullRequestReviewComment(input:$input){comment{id databaseId body viewerDidAuthor path position author{login} pullRequestReview{id}}}}","variables":{"input":{"pullRequestReviewId":review_node_id,"body":body,"path":path,"position":position,"commitOID":commit_id}}}),
+                Some(ReviewBody::CommentMutation(GraphQuery {
+                    query: "mutation($input:AddPullRequestReviewCommentInput!){addPullRequestReviewComment(input:$input){comment{id databaseId body viewerDidAuthor path position author{login} pullRequestReview{id}}}}",
+                    variables: MutationVariables {
+                        input: PendingCommentInput {
+                            pull_request_review_id: review_node_id,
+                            body,
+                            path,
+                            position: *position,
+                            commit_id,
+                        },
+                    },
+                })),
             ),
             ReviewMutation::ReviewSubmit {
                 body,
@@ -898,15 +1263,12 @@ impl GithubClient {
                 comment,
                 ..
             } => {
-                let mut payload = json!({"body":body,"event":event});
-                if !comment.is_empty() {
-                    payload["comments"] = json!(comment);
-                }
-                if pending_review_id.is_none()
-                    && let Some(commit_id) = commit_id
-                {
-                    payload["commit_id"] = json!(commit_id);
-                }
+                let payload = Some(ReviewBody::Submit {
+                    body,
+                    event: Some(*event),
+                    comments: (!comment.is_empty()).then_some(comment),
+                    commit_id: commit_id.as_deref().filter(|_| pending_review_id.is_none()),
+                });
                 (
                     pending_review_id.map_or_else(
                         || format!("{pull}/reviews"),
@@ -919,86 +1281,81 @@ impl GithubClient {
             ReviewMutation::ConversationEdit { comment_id, body } => (
                 format!("{prefix}/issues/comments/{comment_id}"),
                 "PATCH",
-                json!({"body":body}),
+                Some(ReviewBody::Comment { body }),
             ),
             ReviewMutation::InlineEdit { comment_id, body } => (
                 format!("{prefix}/pulls/comments/{comment_id}"),
                 "PATCH",
-                json!({"body":body}),
+                Some(ReviewBody::Comment { body }),
             ),
             ReviewMutation::ConversationDelete { comment_id } => (
                 format!("{prefix}/issues/comments/{comment_id}"),
                 "DELETE",
-                Value::Null,
+                None,
             ),
             ReviewMutation::InlineDelete { comment_id } => (
                 format!("{prefix}/pulls/comments/{comment_id}"),
                 "DELETE",
-                Value::Null,
+                None,
             ),
             ReviewMutation::ReviewerAdd { reviewer, team } => (
                 format!("{pull}/requested_reviewers"),
                 "POST",
-                json!({"reviewers":reviewer,"team_reviewers":team}),
+                Some(ReviewBody::Reviewers {
+                    reviewers: reviewer,
+                    team_reviewers: team,
+                }),
             ),
             ReviewMutation::ReviewerRemove { reviewer, team } => (
                 format!("{pull}/requested_reviewers"),
                 "DELETE",
-                json!({"reviewers":reviewer,"team_reviewers":team}),
+                Some(ReviewBody::Reviewers {
+                    reviewers: reviewer,
+                    team_reviewers: team,
+                }),
             ),
             ReviewMutation::MilestoneAssign { milestone_number } => (
                 format!("{prefix}/issues/{number}"),
                 "PATCH",
-                json!({"milestone":milestone_number}),
+                Some(ReviewBody::Milestone {
+                    milestone: *milestone_number,
+                }),
             ),
             ReviewMutation::MilestoneCreate { title } => (
                 format!("{prefix}/milestones"),
                 "POST",
-                json!({"title":title}),
+                Some(ReviewBody::CreateMilestone { title }),
             ),
-            ReviewMutation::IssueEdit { title, body, .. } => {
-                let mut fields = serde_json::Map::new();
-                if let Some(title) = title {
-                    fields.insert("title".into(), json!(title));
-                }
-                if let Some(body) = body {
-                    fields.insert("body".into(), json!(body));
-                }
-                (
-                    format!("{prefix}/issues/{number}"),
-                    "PATCH",
-                    Value::Object(fields),
-                )
-            }
+            ReviewMutation::IssueEdit { title, body, .. } => (
+                format!("{prefix}/issues/{number}"),
+                "PATCH",
+                Some(ReviewBody::Edit {
+                    title: title.as_deref(),
+                    body: body.as_deref(),
+                }),
+            ),
             ReviewMutation::IssueAssigneeAdd { assignee } => (
                 format!("{prefix}/issues/{number}/assignees"),
                 "POST",
-                json!({"assignees":assignee}),
+                Some(ReviewBody::Assignees {
+                    assignees: assignee,
+                }),
             ),
             ReviewMutation::IssueAssigneeRemove { assignee } => (
                 format!("{prefix}/issues/{number}/assignees"),
                 "DELETE",
-                json!({"assignees":assignee}),
+                Some(ReviewBody::Assignees {
+                    assignees: assignee,
+                }),
             ),
-            ReviewMutation::NotificationRead => (
-                format!("notifications/threads/{number}"),
-                "PATCH",
-                Value::Null,
-            ),
-            ReviewMutation::NotificationDone => (
-                format!("notifications/threads/{number}"),
-                "DELETE",
-                Value::Null,
-            ),
+            ReviewMutation::NotificationRead => {
+                (format!("notifications/threads/{number}"), "PATCH", None)
+            }
+            ReviewMutation::NotificationDone => {
+                (format!("notifications/threads/{number}"), "DELETE", None)
+            }
         };
-        let response = self
-            .review_json_at(
-                &request,
-                endpoint,
-                method,
-                (!body.is_null()).then_some(body),
-            )
-            .await;
+        let response = self.review_json_at(&request, endpoint, method, body).await;
         let not_started = response.as_ref().err().is_some_and(request_not_sent);
         let response = match remote_result(response) {
             Ok(_)
@@ -1034,21 +1391,23 @@ impl GithubClient {
 }
 
 fn validate_pending_review(
-    review: &Value,
+    review: &RestReview,
     request: &ReviewMutationRequest,
     id: u64,
     node: &str,
     commit: &str,
     marker: &str,
 ) -> Result<(), RemoteFailure> {
-    if review.get("state").and_then(Value::as_str) != Some("PENDING")
-        || review.get("id").and_then(Value::as_u64) != Some(id)
-        || review.get("node_id").and_then(Value::as_str) != Some(node)
-        || review.get("commit_id").and_then(Value::as_str) != Some(commit)
-        || review.get("body").and_then(Value::as_str) != Some(marker)
-        || review.pointer("/user/node_id").and_then(Value::as_str) != Some(&request.actor_node_id)
+    if review.state.as_deref() != Some("PENDING")
+        || review.id != Some(id)
+        || review.node_id.as_deref() != Some(node)
+        || review.commit_id.as_deref() != Some(commit)
+        || review.body.as_deref() != Some(marker)
+        || review.actor() != Some(request.actor_node_id.as_str())
     {
-        return Err(invalid("pending review identity, actor, or state differs from the captured review"));
+        return Err(invalid(
+            "pending review identity, actor, or state differs from the captured review",
+        ));
     }
     Ok(())
 }
@@ -1057,9 +1416,24 @@ fn review_capture_marker(request: &ReviewMutationRequest) -> String {
     use sha2::{Digest, Sha256};
     // A new explicit submit may resume the same private draft after the previous outcome was closed.
     let capture = serde_json::to_vec(&(
-        &request.resource, &request.parent_node_id, &request.actor_node_id, &request.mutation,
-    )).expect("serialize the immutable GitHub review capture");
-    format!("<!-- Forge pending review {:x} -->", Sha256::digest(capture))
+        &request.resource,
+        &request.parent_node_id,
+        &request.actor_node_id,
+        &request.mutation,
+    ))
+    .expect("serialize the immutable GitHub review capture");
+    format!(
+        "<!-- Forge pending review {:x} -->",
+        Sha256::digest(capture)
+    )
+}
+
+/// Get the GitHub spelling used in inline comment receipts.
+fn side_name(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Left => "LEFT",
+        DiffSide::Right => "RIGHT",
+    }
 }
 
 fn validate_review_members(
@@ -1067,18 +1441,16 @@ fn validate_review_members(
     comments: &[ReviewSubmissionComment],
     replies: &[ReviewReplyTarget<'_>],
 ) -> Result<(), RemoteFailure> {
-    use crate::review_mutation::DiffSide;
     if observed.len() != comments.len() + replies.len() {
         return Err(invalid("GitHub review membership differs from capture"));
     }
     let mut inline = observed.iter().filter(|item| item.in_reply_to.is_none());
     for captured in comments {
         let matched = inline.next().is_some_and(|item| {
-            item.body == captured.body && item.path == captured.path && item.line == Some(captured.line)
-                && item.side.as_deref() == Some(match captured.side {
-                    DiffSide::Left => "LEFT",
-                    DiffSide::Right => "RIGHT",
-                })
+            item.body == captured.body
+                && item.path == captured.path
+                && item.line == Some(captured.line)
+                && item.side.as_deref() == Some(side_name(captured.side))
         });
         if !matched {
             return Err(invalid("GitHub review inline comments differ from capture"));
@@ -1087,10 +1459,14 @@ fn validate_review_members(
     if inline.next().is_some() {
         return Err(invalid("GitHub review has an uncaptured inline comment"));
     }
-    let mut actual: Vec<_> = observed.iter().filter_map(|item| {
-        item.in_reply_to.map(|parent| (parent, item.body.as_str()))
-    }).collect();
-    let mut expected: Vec<_> = replies.iter().map(|item| (item.root_comment_id, item.body)).collect();
+    let mut actual: Vec<_> = observed
+        .iter()
+        .filter_map(|item| item.in_reply_to.map(|parent| (parent, item.body.as_str())))
+        .collect();
+    let mut expected: Vec<_> = replies
+        .iter()
+        .map(|item| (item.root_comment_id, item.body))
+        .collect();
     actual.sort_unstable();
     expected.sort_unstable();
     if actual != expected {
@@ -1099,256 +1475,239 @@ fn validate_review_members(
     Ok(())
 }
 
-fn validate_confirmation(
-    value: Value,
-    request: &ReviewMutationRequest,
+fn validate_pull_request(
+    observed: crate::pull_request::PullRequestState,
+    mutation: &ReviewMutation,
 ) -> Result<Value, RemoteFailure> {
-    if let ReviewMutation::PullRequestCreate {
-        repository_node_id,
-        title,
-        body,
-        base,
-        head,
-        head_commit,
-        draft,
-    } = &request.mutation
-    {
-        if value
-            .get("number")
-            .and_then(Value::as_u64)
-            .is_none_or(|number| number == 0 || number > i32::MAX as u64)
-            || value
-                .get("node_id")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-            || value.get("title").and_then(Value::as_str) != Some(title)
-            || match value.get("body") {
-                Some(Value::Null) => !body.is_empty(),
-                Some(Value::String(observed)) => observed != body,
-                _ => true,
-            }
-            || value.get("draft").and_then(Value::as_bool) != Some(*draft)
-            || value.pointer("/base/ref").and_then(Value::as_str) != Some(base)
-            || value.pointer("/head/ref").and_then(Value::as_str) != Some(head)
-            || value.pointer("/head/sha").and_then(Value::as_str) != Some(head_commit)
-            || value.pointer("/base/repo/node_id").and_then(Value::as_str)
-                != Some(repository_node_id)
-            || value.pointer("/user/node_id").and_then(Value::as_str)
-                != Some(&request.actor_node_id)
-        {
-            return Err(invalid(
-                "PR creation confirmation changed captured identity or text",
-            ));
-        }
-        return Ok(value);
-    }
-    let expected_body = match &request.mutation {
-        ReviewMutation::ConversationCreate { body }
-        | ReviewMutation::InlineCreate { body, .. }
-        | ReviewMutation::ReplyCreate { body, .. }
-        | ReviewMutation::ConversationEdit { body, .. }
-        | ReviewMutation::InlineEdit { body, .. }
-        | ReviewMutation::ReviewSubmit { body, .. } => Some(body),
-        _ => None,
-    };
-    if let Some(body) = expected_body
-        && (value.get("body").and_then(Value::as_str) != Some(body)
-            || value.pointer("/user/node_id").and_then(Value::as_str)
-                != Some(&request.actor_node_id)
-            || value
-                .get("id")
-                .and_then(Value::as_u64)
-                .is_none_or(|id| id == 0))
-    {
-        return Err(invalid(
-            "remote write confirmation does not match captured body and actor",
-        ));
-    }
-    if let ReviewMutation::PendingReviewComment {
-        body,
-        review_node_id,
-        ..
-    } = &request.mutation
-    {
-        let comment = value
-            .pointer("/data/addPullRequestReviewComment/comment")
-            .ok_or_else(|| invalid("pending comment response is missing"))?;
-        if comment.get("body").and_then(Value::as_str) != Some(body)
-            || comment.get("viewerDidAuthor").and_then(Value::as_bool) != Some(true)
-            || comment
-                .pointer("/pullRequestReview/id")
-                .and_then(Value::as_str)
-                != Some(review_node_id)
-        {
-            return Err(invalid(
-                "pending comment confirmation changed capture identity",
-            ));
-        }
-    }
-    let matches = match &request.mutation {
+    use crate::pull_request::{DesiredPullRequestState, PullRequestLifecycle};
+    use crate::review_mutation::PullRequestAction;
+    let open = observed.state == PullRequestLifecycle::Open;
+    let matches = match mutation {
         ReviewMutation::PullRequestTransition { desired, .. } => match desired {
-            crate::pull_request::DesiredPullRequestState::Closed => {
-                value.get("state").and_then(Value::as_str) == Some("CLOSED")
-            }
-            crate::pull_request::DesiredPullRequestState::Open => {
-                value.get("state").and_then(Value::as_str) == Some("OPEN")
-                    && value.get("isDraft").and_then(Value::as_bool) == Some(false)
-            }
-            crate::pull_request::DesiredPullRequestState::Draft => {
-                value.get("state").and_then(Value::as_str) == Some("OPEN")
-                    && value.get("isDraft").and_then(Value::as_bool) == Some(true)
-            }
+            DesiredPullRequestState::Closed => observed.state == PullRequestLifecycle::Closed,
+            DesiredPullRequestState::Open => open && !observed.is_draft,
+            DesiredPullRequestState::Draft => open && observed.is_draft,
+        },
+        ReviewMutation::PullRequestStep { action, .. } => match action {
+            PullRequestAction::Close => observed.state == PullRequestLifecycle::Closed,
+            PullRequestAction::Reopen => open,
+            PullRequestAction::Ready => open && !observed.is_draft,
+            PullRequestAction::Draft => open && observed.is_draft,
         },
         ReviewMutation::PullRequestEdit { title, body, .. } => {
             title
                 .as_ref()
-                .is_none_or(|title| value.get("title").and_then(Value::as_str) == Some(title))
+                .is_none_or(|title| observed.title.as_ref() == Some(title))
                 && body
                     .as_ref()
-                    .is_none_or(|body| value.get("body").and_then(Value::as_str) == Some(body))
+                    .is_none_or(|body| observed.body.as_ref() == Some(body))
         }
-        ReviewMutation::PullRequestStep { action, .. } => match action {
-            crate::review_mutation::PullRequestAction::Close => {
-                value.get("state").and_then(Value::as_str) == Some("CLOSED")
-            }
-            crate::review_mutation::PullRequestAction::Reopen => {
-                value.get("state").and_then(Value::as_str) == Some("OPEN")
-            }
-            crate::review_mutation::PullRequestAction::Draft => {
-                value.get("state").and_then(Value::as_str) == Some("OPEN")
-                    && value.get("isDraft").and_then(Value::as_bool) == Some(true)
-            }
-            crate::review_mutation::PullRequestAction::Ready => {
-                value.get("state").and_then(Value::as_str) == Some("OPEN")
-                    && value.get("isDraft").and_then(Value::as_bool) == Some(false)
-            }
-        },
-        ReviewMutation::ReviewerAdd { reviewer, team }
-        | ReviewMutation::ReviewerRemove { reviewer, team } => {
-            let expected_present = matches!(request.mutation, ReviewMutation::ReviewerAdd { .. });
-            let users = value.get("users").and_then(Value::as_array);
-            let teams = value.get("teams").and_then(Value::as_array);
-            users.zip(teams).is_some_and(|(users, teams)| {
-                reviewer.iter().all(|name| {
-                    users.iter().any(|user| {
-                        user.get("login")
-                            .and_then(Value::as_str)
-                            .is_some_and(|login| login.eq_ignore_ascii_case(name))
-                    }) == expected_present
-                }) && team.iter().all(|name| {
-                    teams.iter().any(|team| {
-                        team.get("slug")
-                            .and_then(Value::as_str)
-                            .is_some_and(|slug| slug.eq_ignore_ascii_case(name))
-                    }) == expected_present
-                })
-            })
-        }
-        ReviewMutation::InlineCreate {
-            path,
-            line,
-            commit_id,
-            side,
-            start_line,
-            start_side,
-            ..
-        } => {
-            value.get("path").and_then(Value::as_str) == Some(path)
-                && value.get("line").and_then(Value::as_u64) == Some(u64::from(*line))
-                && value.get("commit_id").and_then(Value::as_str) == Some(commit_id)
-                && value.get("side") == Some(&json!(side))
-                && start_line.is_none_or(|line| {
-                    value.get("start_line").and_then(Value::as_u64) == Some(u64::from(line))
-                })
-                && start_side
-                    .as_ref()
-                    .is_none_or(|side| value.get("start_side") == Some(&json!(side)))
-        }
-        ReviewMutation::ReplyCreate {
-            parent_comment_id, ..
-        } => value.get("in_reply_to_id").and_then(Value::as_u64) == Some(*parent_comment_id),
-        ReviewMutation::ConversationEdit { comment_id, .. }
-        | ReviewMutation::InlineEdit { comment_id, .. } => {
-            value.get("id").and_then(Value::as_u64) == Some(*comment_id)
-        }
-        ReviewMutation::PendingReviewCreate { commit_id } => {
-            value.get("state").and_then(Value::as_str) == Some("PENDING")
-                && value.get("commit_id").and_then(Value::as_str) == Some(commit_id)
-                && value.pointer("/user/node_id").and_then(Value::as_str)
-                    == Some(&request.actor_node_id)
-                && value
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|id| id > 0)
-        }
-        ReviewMutation::ReviewSubmit {
-            event,
-            pending_review_id,
-            ..
-        } => {
-            let expected = match event {
-                crate::review_mutation::ReviewEvent::Approve => "APPROVED",
-                crate::review_mutation::ReviewEvent::RequestChanges => "CHANGES_REQUESTED",
-                crate::review_mutation::ReviewEvent::Comment => "COMMENTED",
-            };
-            value.get("state").and_then(Value::as_str) == Some(expected)
-                && pending_review_id
-                    .is_none_or(|id| value.get("id").and_then(Value::as_u64) == Some(id))
-        }
-        ReviewMutation::MilestoneAssign { milestone_number } => {
-            value.get("number").and_then(Value::as_u64) == Some(request.resource.number)
-                && value.pointer("/milestone/number").and_then(Value::as_u64) == *milestone_number
-        }
-        ReviewMutation::MilestoneCreate { title } => {
-            value.get("title").and_then(Value::as_str) == Some(title)
-                && value
-                    .get("number")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|number| number > 0)
-        }
-        ReviewMutation::IssueEdit {
-            title,
-            body,
-            add_assignees,
-            remove_assignees,
-        } => {
-            value.get("number").and_then(Value::as_u64) == Some(request.resource.number)
-                && title
-                    .as_ref()
-                    .is_none_or(|title| value.get("title").and_then(Value::as_str) == Some(title))
-                && body
-                    .as_ref()
-                    .is_none_or(|body| value.get("body").and_then(Value::as_str) == Some(body))
-                && confirm_assignees(&value, add_assignees, remove_assignees)
-        }
-        ReviewMutation::IssueAssigneeAdd { assignee } => {
-            value.get("number").and_then(Value::as_u64) == Some(request.resource.number)
-                && confirm_assignees(&value, assignee, &[])
-        }
-        ReviewMutation::IssueAssigneeRemove { assignee } => {
-            value.get("number").and_then(Value::as_u64) == Some(request.resource.number)
-                && confirm_assignees(&value, &[], assignee)
-        }
-        _ => true,
+        _ => false,
     };
     if !matches {
         return Err(invalid(
             "remote response does not confirm the captured mutation target",
         ));
     }
+    Ok(serde_json::to_value(observed).expect("serialize PR observation"))
+}
+
+/// Keep the complete remote receipt for recovery after validating the operation's projection.
+fn validate_confirmation(
+    value: Value,
+    request: &ReviewMutationRequest,
+) -> Result<Value, RemoteFailure> {
+    let mismatch = || invalid("remote response does not confirm the captured mutation target");
+    let matches = match &request.mutation {
+        ReviewMutation::PullRequestCreate {
+            repository_node_id,
+            title,
+            body,
+            base,
+            head,
+            head_commit,
+            draft,
+        } => {
+            if !CreatedPullRequest::deserialize(&value).is_ok_and(|created| {
+                (1..=i32::MAX as u64).contains(&created.number)
+                    && !created.node_id.is_empty()
+                    && created.title == *title
+                    && created.body.as_deref().unwrap_or_default() == body.as_str()
+                    && created.draft == *draft
+                    && created.base.r#ref == *base
+                    && created.head.r#ref.as_ref() == Some(head)
+                    && created.head.sha.as_ref() == Some(head_commit)
+                    && created.base.repo.node_id.as_ref() == Some(repository_node_id)
+                    && created.user.node_id.as_ref() == Some(&request.actor_node_id)
+            }) {
+                return Err(invalid(
+                    "PR creation confirmation changed captured identity or text",
+                ));
+            }
+            true
+        }
+        ReviewMutation::PendingReviewComment {
+            body,
+            review_node_id,
+            ..
+        } => {
+            let comment = ReviewGraph::deserialize(&value)
+                .ok()
+                .and_then(|graph| graph.data)
+                .and_then(|data| data.add_pull_request_review_comment)
+                .and_then(|mutation| mutation.comment)
+                .ok_or_else(|| invalid("pending comment response is missing"))?;
+            if comment.body.as_ref() != Some(body)
+                || comment.viewer_did_author != Some(true)
+                || comment
+                    .pull_request_review
+                    .as_ref()
+                    .and_then(|review| review.id.as_ref())
+                    != Some(review_node_id)
+            {
+                return Err(invalid(
+                    "pending comment confirmation changed capture identity",
+                ));
+            }
+            true
+        }
+        ReviewMutation::ReviewerAdd { reviewer, team }
+        | ReviewMutation::ReviewerRemove { reviewer, team } => {
+            let expected_present = matches!(request.mutation, ReviewMutation::ReviewerAdd { .. });
+            let requested = RequestedReviewers::deserialize(&value).map_err(|_| mismatch())?;
+            reviewer.iter().all(|name| {
+                requested.users.iter().any(|user| {
+                    user.login
+                        .as_ref()
+                        .is_some_and(|login| login.eq_ignore_ascii_case(name))
+                }) == expected_present
+            }) && team.iter().all(|name| {
+                requested.teams.iter().any(|team| {
+                    team.slug
+                        .as_ref()
+                        .is_some_and(|slug| slug.eq_ignore_ascii_case(name))
+                }) == expected_present
+            })
+        }
+        ReviewMutation::ConversationCreate { body }
+        | ReviewMutation::InlineCreate { body, .. }
+        | ReviewMutation::ReplyCreate { body, .. }
+        | ReviewMutation::ConversationEdit { body, .. }
+        | ReviewMutation::InlineEdit { body, .. }
+        | ReviewMutation::ReviewSubmit { body, .. } => {
+            let changed =
+                || invalid("remote write confirmation does not match captured body and actor");
+            let record = RestReview::deserialize(&value).map_err(|_| changed())?;
+            if record.body.as_ref() != Some(body)
+                || record.actor() != Some(request.actor_node_id.as_str())
+                || record.id.is_none_or(|id| id == 0)
+            {
+                return Err(changed());
+            }
+            match &request.mutation {
+                ReviewMutation::InlineCreate {
+                    path,
+                    line,
+                    commit_id,
+                    side,
+                    start_line,
+                    start_side,
+                    ..
+                } => {
+                    let anchor = InlineAnchor::deserialize(&value).map_err(|_| mismatch())?;
+                    anchor.path == *path
+                        && anchor.line == u64::from(*line)
+                        && record.commit_id.as_ref() == Some(commit_id)
+                        && anchor.side == side_name(*side)
+                        && start_line.is_none_or(|line| anchor.start_line == Some(u64::from(line)))
+                        && start_side.is_none_or(|side| {
+                            anchor.start_side.as_deref() == Some(side_name(side))
+                        })
+                }
+                ReviewMutation::ReplyCreate {
+                    parent_comment_id, ..
+                } => record.in_reply_to_id == Some(*parent_comment_id),
+                ReviewMutation::ConversationEdit { comment_id, .. }
+                | ReviewMutation::InlineEdit { comment_id, .. } => record.id == Some(*comment_id),
+                ReviewMutation::ReviewSubmit {
+                    event,
+                    pending_review_id,
+                    ..
+                } => {
+                    let expected = match event {
+                        ReviewEvent::Approve => "APPROVED",
+                        ReviewEvent::RequestChanges => "CHANGES_REQUESTED",
+                        ReviewEvent::Comment => "COMMENTED",
+                    };
+                    record.state.as_deref() == Some(expected)
+                        && pending_review_id.is_none_or(|id| record.id == Some(id))
+                }
+                _ => true,
+            }
+        }
+        ReviewMutation::PendingReviewCreate { commit_id } => {
+            let review = RestReview::deserialize(&value).map_err(|_| mismatch())?;
+            review.state.as_deref() == Some("PENDING")
+                && review.commit_id.as_ref() == Some(commit_id)
+                && review.actor() == Some(request.actor_node_id.as_str())
+                && review.id.is_some_and(|id| id > 0)
+        }
+        ReviewMutation::MilestoneCreate { title } => {
+            let milestone = Milestone::deserialize(&value).map_err(|_| mismatch())?;
+            milestone.title.as_ref() == Some(title)
+                && milestone.number.is_some_and(|number| number > 0)
+        }
+        ReviewMutation::MilestoneAssign { .. }
+        | ReviewMutation::IssueEdit { .. }
+        | ReviewMutation::IssueAssigneeAdd { .. }
+        | ReviewMutation::IssueAssigneeRemove { .. } => {
+            let issue = IssueReceipt::deserialize(&value).map_err(|_| mismatch())?;
+            issue.number == Some(request.resource.number)
+                && match &request.mutation {
+                    ReviewMutation::MilestoneAssign { milestone_number } => {
+                        issue.milestone.and_then(|milestone| milestone.number) == *milestone_number
+                    }
+                    ReviewMutation::IssueEdit {
+                        title,
+                        body,
+                        add_assignees,
+                        remove_assignees,
+                    } => {
+                        title
+                            .as_ref()
+                            .is_none_or(|title| issue.title.as_ref() == Some(title))
+                            && body
+                                .as_ref()
+                                .is_none_or(|body| issue.body.as_ref() == Some(body))
+                            && confirm_assignees(&issue, add_assignees, remove_assignees)
+                    }
+                    ReviewMutation::IssueAssigneeAdd { assignee } => {
+                        confirm_assignees(&issue, assignee, &[])
+                    }
+                    ReviewMutation::IssueAssigneeRemove { assignee } => {
+                        confirm_assignees(&issue, &[], assignee)
+                    }
+                    _ => false,
+                }
+        }
+        _ => true,
+    };
+    if !matches {
+        return Err(mismatch());
+    }
     Ok(value)
 }
 
-fn confirm_assignees(value: &Value, added: &[String], removed: &[String]) -> bool {
+fn confirm_assignees(value: &IssueReceipt, added: &[String], removed: &[String]) -> bool {
     if added.is_empty() && removed.is_empty() {
         return true;
     }
-    let Some(assignee) = value.get("assignees").and_then(Value::as_array) else {
+    let Some(assignee) = value.assignees.as_ref() else {
         return false;
     };
     let mut login = std::collections::HashSet::new();
     for entry in assignee {
-        let Some(name) = entry.get("login").and_then(Value::as_str) else {
+        let Some(name) = entry.login.as_deref() else {
             return false;
         };
         login.insert(name.to_ascii_lowercase());
@@ -1384,7 +1743,6 @@ fn invalid(message: impl Into<String>) -> RemoteFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review_mutation::DiffSide;
 
     #[test]
     fn draft_creation_confirmation_accepts_null_only_for_a_blank_body() {
@@ -1411,24 +1769,60 @@ mod tests {
                 draft: true,
             },
         };
-        let mut receipt = json!({
-            "number": 7, "node_id": "pr", "title": "First commit", "body": null,
-            "draft": true, "base": {"ref": "main", "repo": {"node_id": "repo"}},
-            "head": {"ref": "feature", "sha": head_commit}, "user": {"node_id": "actor"}
-        });
-        assert!(validate_confirmation(receipt.clone(), &request).is_ok());
-        receipt["body"] = json!("");
-        assert!(validate_confirmation(receipt.clone(), &request).is_ok());
+        #[derive(Serialize)]
+        struct Node {
+            node_id: &'static str,
+        }
+        #[derive(Serialize)]
+        struct Base {
+            r#ref: &'static str,
+            repo: Node,
+        }
+        #[derive(Serialize)]
+        struct Head {
+            r#ref: &'static str,
+            sha: String,
+        }
+        #[derive(Serialize)]
+        struct Receipt {
+            number: u64,
+            node_id: &'static str,
+            title: &'static str,
+            body: Option<&'static str>,
+            draft: bool,
+            base: Base,
+            head: Head,
+            user: Node,
+        }
+        let mut receipt = Receipt {
+            number: 7,
+            node_id: "pr",
+            title: "First commit",
+            body: None,
+            draft: true,
+            base: Base {
+                r#ref: "main",
+                repo: Node { node_id: "repo" },
+            },
+            head: Head {
+                r#ref: "feature",
+                sha: head_commit,
+            },
+            user: Node { node_id: "actor" },
+        };
+        assert!(validate_confirmation(serde_json::to_value(&receipt).unwrap(), &request).is_ok());
+        receipt.body = Some("");
+        assert!(validate_confirmation(serde_json::to_value(&receipt).unwrap(), &request).is_ok());
         let ReviewMutation::PullRequestCreate { body, .. } = &mut request.mutation else {
             unreachable!()
         };
         *body = "Template\n".into();
-        receipt["body"] = Value::Null;
-        assert!(validate_confirmation(receipt.clone(), &request).is_err());
-        receipt["body"] = json!("Template");
-        assert!(validate_confirmation(receipt.clone(), &request).is_err());
-        receipt["body"] = json!("Template\n");
-        assert!(validate_confirmation(receipt, &request).is_ok());
+        receipt.body = None;
+        assert!(validate_confirmation(serde_json::to_value(&receipt).unwrap(), &request).is_err());
+        receipt.body = Some("Template");
+        assert!(validate_confirmation(serde_json::to_value(&receipt).unwrap(), &request).is_err());
+        receipt.body = Some("Template\n");
+        assert!(validate_confirmation(serde_json::to_value(&receipt).unwrap(), &request).is_ok());
     }
 
     #[test]
@@ -1436,7 +1830,8 @@ mod tests {
         let mut request = ReviewMutationRequest {
             parent_node_id: Some("pr".into()),
             resource: crate::recovery::RecoveryResource {
-                repository: crate::model::GithubRepositoryId::new("github.com", "owner", "repo").unwrap(),
+                repository: crate::model::GithubRepositoryId::new("github.com", "owner", "repo")
+                    .unwrap(),
                 kind: crate::recovery::RecoveryResourceKind::PullRequest,
                 number: 7,
             },
@@ -1451,14 +1846,19 @@ mod tests {
                 commit_id: Some("a".repeat(40)),
                 pending_comment: Some(vec![]),
                 comment: vec![],
-                reply: vec![ReviewSubmissionReply { parent_comment_id: 17, body: "reply".into() }],
+                reply: vec![ReviewSubmissionReply {
+                    parent_comment_id: 17,
+                    body: "reply".into(),
+                }],
             },
         };
         let marker = review_capture_marker(&request);
         request.operation_id = "later-attempt".into();
         request.edit_sequence = Some(5);
         assert_eq!(review_capture_marker(&request), marker);
-        let ReviewMutation::ReviewSubmit { reply, .. } = &mut request.mutation else { unreachable!() };
+        let ReviewMutation::ReviewSubmit { reply, .. } = &mut request.mutation else {
+            unreachable!()
+        };
         reply[0].body = "edited reply".into();
         assert_ne!(review_capture_marker(&request), marker);
     }

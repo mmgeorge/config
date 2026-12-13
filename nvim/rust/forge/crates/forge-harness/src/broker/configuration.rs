@@ -1,6 +1,22 @@
 use super::*;
-use crate::exchange::command::ConfigurationRejection;
+use crate::exchange::command::{ConfigurationRejection, SelectionChange, SettingsFields};
 use crate::session::ShellCommand;
+
+/// Capture the effective session and the compact access label displayed by the editor.
+#[derive(Serialize)]
+struct SessionConfigured<'a> {
+    session: &'a HarnessSession,
+    access_abbreviation: &'static str,
+}
+
+impl<'a> SessionConfigured<'a> {
+    fn new(session: &'a HarnessSession) -> Self {
+        Self {
+            session,
+            access_abbreviation: session.access.abbreviation(),
+        }
+    }
+}
 
 /// Select affected execution from the effective candidate, never request labels or provider names.
 ///
@@ -217,7 +233,7 @@ pub(super) struct ConfigurationAuthority {
 /// The validated host configuration held across provider reconciliation.
 pub(crate) struct ConfigurationCandidate {
     authority: Box<ConfigurationAuthority>,
-    params: Value,
+    params: SettingsFields,
     configured: Box<crate::session::HarnessSession>,
     access: Option<crate::session::AccessPolicy>,
     check_timing: Option<crate::checks::CheckTiming>,
@@ -241,7 +257,7 @@ pub(crate) struct ConfigurationCandidate {
 
 pub(crate) struct ConfigurationPreparation {
     authority: Box<ConfigurationAuthority>,
-    params: Value,
+    params: SettingsFields,
     resource_selection: Option<crate::settings::PortableSettings>,
 }
 
@@ -510,27 +526,18 @@ pub(crate) enum SelectedContinuation {
 }
 
 impl ConfigurationPreparation {
-    pub(crate) fn needs_catalog(&self, broker: &HarnessBroker) -> bool {
-        let p = &self.params;
-        let selection = p.get("model").and_then(Value::as_str).is_some()
-            || p.get("effort").and_then(Value::as_str).is_some()
-            || p.get("context_window").and_then(Value::as_str).is_some();
-        let tier = p
-            .get("service_tier")
-            .and_then(|value| {
-                serde_json::from_value::<crate::provider::ServiceTier>(value.clone()).ok()
-            })
-            .unwrap_or(broker.session.service_tier);
-        let nonstandard_tier = tier != crate::provider::ServiceTier::Standard;
-        p.get("plan_executor_model").is_some()
-            || p.get("model").and_then(Value::as_str).is_some()
-            || p.pointer("/ask_model/model").is_some()
-            || p.get("plan_executor_effort").is_some()
-            || p.get("plan_executor_enabled").and_then(Value::as_bool) == Some(true)
-            || selection
-            || (nonstandard_tier
-                && (p.get("service_tier").is_some()
-                    || p.get("model").and_then(Value::as_str).is_some()))
+    pub(crate) fn needs_catalog(&self) -> bool {
+        let fields = &self.params;
+        fields.plan_executor_model.is_some()
+            || fields.model.is_some()
+            || fields.effort.is_some()
+            || matches!(fields.context_window, SelectionChange::Set(_))
+            || matches!(&fields.ask_model,SelectionChange::Set(selection) if selection.to_legacy().model.is_some())
+            || fields.plan_executor_effort.is_some()
+            || fields.plan_executor_enabled == Some(true)
+            || fields
+                .service_tier
+                .is_some_and(|tier| tier != crate::provider::ServiceTier::Standard)
     }
 }
 
@@ -642,23 +649,29 @@ impl HarnessBroker {
             selected.context_usage = None;
         }
         self.store.save_owned_session(&selected, &self.client_id)?;
+        #[derive(Serialize)]
+        struct InheritedSettings<'a> {
+            model: &'a str,
+            effort: &'a str,
+            context_window: Option<&'a str>,
+            service_tier: crate::provider::ServiceTier,
+        }
         self.trace.record(
             &selected.id,
             "session.inherited_model_settings_resolved",
-            json!({
-                "model": selected.model,
-                "effort": selected.effort,
-                "context_window": selected.context_window,
-                "service_tier": selected.service_tier,
-            }),
+            serde_json::to_value(InheritedSettings {
+                model: &selected.model,
+                effort: &selected.effort,
+                context_window: selected.context_window.as_deref(),
+                service_tier: selected.service_tier,
+            })?,
         );
         self.session = selected;
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
         Ok(Some(self.event(
             "session_configured",
-            json!({"session": self.session_view()?,
-                "access_abbreviation": self.session.access.abbreviation()}),
+            serde_json::to_value(SessionConfigured::new(&self.session_view()?))?,
         )?))
     }
 
@@ -715,31 +728,18 @@ impl HarnessBroker {
         if store.application(&self.session.id)?.applied_revision == Some(snapshot.revision) {
             return Ok(PendingConfigurationRetry::Obsolete);
         }
-        Ok(PendingConfigurationRetry::Ready(serde_json::from_value(
-            json!({"settings_revision":snapshot.revision}),
-        )?))
+        Ok(PendingConfigurationRetry::Ready(Box::new(
+            crate::exchange::command::SessionConfigurationPatch::application(snapshot.revision),
+        )))
     }
 
     /// Confirm only the settings revision that this operation actually applied.
     pub(crate) fn confirm_configuration_application(
         &mut self,
-        action: &Value,
+        operation: &str,
+        revision: u64,
         immutable_resources: Option<&crate::settings::SessionResources>,
     ) -> Result<()> {
-        let Some(revision) = action
-            .pointer("/config/settings_revision")
-            .and_then(Value::as_u64)
-        else {
-            return Ok(());
-        };
-        let Some(operation) = action
-            .get("operation_id")
-            .and_then(Value::as_str)
-            .or_else(|| action.pointer("/_command/id").and_then(Value::as_str))
-            .or(self.active_operation_id.as_deref())
-        else {
-            return Ok(());
-        };
         let settings = crate::settings::SettingsStore::open(&self.data_root)?;
         let snapshot = settings.get(
             &self.session.workspace,
@@ -781,10 +781,18 @@ impl HarnessBroker {
             if self.mcp_notice.get(id) == Some(message) {
                 continue;
             }
+            #[derive(Serialize)]
+            struct SkippedLaunch<'a> {
+                resource_id: &'a str,
+                reason: &'a str,
+            }
             self.trace.record(
                 &self.session.id,
                 "mcp.start_skipped",
-                json!({"resource_id":id,"reason":message}),
+                serde_json::to_value(SkippedLaunch {
+                    resource_id: id,
+                    reason: message,
+                })?,
             );
             deliveries.push(
                 self.prepare_provider_delivery(AppliedProviderEvent::Update(
@@ -823,7 +831,7 @@ impl HarnessBroker {
 
     pub(crate) fn prepare_configuration(
         &self,
-        mut params: Value,
+        mut params: SettingsFields,
     ) -> Result<Box<ConfigurationPreparation>> {
         anyhow::ensure!(
             self.store
@@ -832,7 +840,7 @@ impl HarnessBroker {
             "session configuration requires durable recovery"
         );
         let mut resource_selection = None;
-        if params.get("settings_revision").is_some() {
+        if params.settings_revision.is_some() {
             let store = crate::settings::SettingsStore::open(&self.data_root)?;
             let settings = store.get(
                 &self.session.workspace,
@@ -840,39 +848,22 @@ impl HarnessBroker {
                 &self.session.provider,
             )?;
             anyhow::ensure!(
-                params["settings_revision"].as_u64() == Some(settings.revision),
+                params.settings_revision == Some(settings.revision),
                 ConfigurationRejection::SettingsChanged
             );
-            params["shell"] = serde_json::to_value(settings.desired.shell.unwrap_or_default())?;
-            params["plan_compact"] = json!(
-                settings.desired.plan_compact.unwrap_or(false) && self.capability.native_compact
-            );
-            params["approval_timeout"] =
-                serde_json::to_value(settings.desired.approval_timeout.unwrap_or_default())?;
-            params["tool_timeout"] =
-                serde_json::to_value(settings.desired.tool_timeout.unwrap_or_default())?;
-            params["subagent_limit"] =
-                serde_json::to_value(settings.desired.subagent_limit.unwrap_or_default())?;
-
-            let desired = serde_json::to_value(&settings.desired)?;
-            for (key, value) in desired.as_object().context("settings must be an object")? {
-                if !value.is_null() && key != "skill" && key != "mcp" && key != "plan_compact" {
-                    params[key] = value.clone();
-                }
-            }
-            params["access"] = serde_json::to_value(
+            params.apply_defaults(&settings.desired, self.capability.native_compact);
+            params.access = Some(
                 self.capability
                     .resolve_access(settings.desired.access.clone().unwrap_or_default()),
-            )?;
-            let resource_fields_changed =
-                params["setting_fields"].as_array().is_some_and(|fields| {
-                    fields.iter().any(|field| {
-                        matches!(
-                            field.as_str(),
-                            Some("skill" | "mcp" | "skill_definition" | "mcp_definition")
-                        )
-                    })
-                });
+            );
+            let resource_fields_changed = params.setting_fields.as_ref().is_some_and(|fields| {
+                fields.iter().any(|field| {
+                    matches!(
+                        field.as_str(),
+                        "skill" | "mcp" | "skill_definition" | "mcp_definition"
+                    )
+                })
+            });
             if resource_fields_changed
                 || self.resource_selection != ResourceSelection::from(&settings.desired)
             {
@@ -880,7 +871,7 @@ impl HarnessBroker {
             }
         }
         let mut authority = self.capture_configuration_authority()?;
-        authority.settings_revision = params.get("settings_revision").and_then(Value::as_u64);
+        authority.settings_revision = params.settings_revision;
         Ok(Box::new(ConfigurationPreparation {
             authority,
             params,
@@ -900,16 +891,9 @@ impl HarnessBroker {
             resource_selection,
         } = *preparation;
         let mut configured = Box::new(self.session.clone());
-        let check_timing = params
-            .get("check_timing")
-            .map(|value| serde_json::from_value::<crate::checks::CheckTiming>(value.clone()))
-            .transpose()?;
-        let automatic_checks = params
-            .get("automatic_checks")
-            .map(|value| serde_json::from_value::<bool>(value.clone()))
-            .transpose()?;
-        if let Some(value) = params.get("auto_compaction") {
-            let policy: crate::session::AutoCompaction = serde_json::from_value(value.clone())?;
+        let check_timing = params.check_timing;
+        let automatic_checks = params.automatic_checks;
+        if let Some(policy) = params.auto_compaction.clone() {
             policy
                 .validate(configured.context_usage.as_ref())
                 .context(ConfigurationRejection::CompactionPolicyInvalid)?;
@@ -923,43 +907,39 @@ impl HarnessBroker {
             .permission_coordinator
             .approval_timeout(&self.session.id)?;
         let access = params
-            .get("access")
-            .map(|value| serde_json::from_value::<crate::session::AccessPolicy>(value.clone()))
-            .transpose()?
+            .access
+            .clone()
             .map(crate::session::AccessPolicy::validate)
             .transpose()
             .context(ConfigurationRejection::AccessPolicyInvalid)?;
-        if let Some(value) = params.get("shell") {
-            configured.shell = serde_json::from_value(value.clone())?;
+        if let Some(shell) = params.shell {
+            configured.shell = shell;
             configured
                 .shell
                 .executable()
                 .context(ConfigurationRejection::ShellUnavailable)?;
         }
-        if let Some(value) = params.get("approval_mode") {
-            configured.approval_mode = serde_json::from_value(value.clone())?;
+        if let Some(mode) = params.approval_mode {
+            configured.approval_mode = mode;
         }
-        if let Some(value) = params.get("approval_timeout") {
-            configured.approval_timeout =
-                serde_json::from_value::<crate::session::InputTimeout>(value.clone())?
-                    .validate()?;
+        if let Some(timeout) = params.approval_timeout {
+            configured.approval_timeout = timeout.validate()?;
         }
-        if let Some(value) = params.get("tool_timeout") {
-            configured.tool_timeout =
-                serde_json::from_value::<crate::session::InputTimeout>(value.clone())?
-                    .require_expiry()?;
+        if let Some(timeout) = params.tool_timeout {
+            configured.tool_timeout = timeout.require_expiry()?;
         }
-        let requested_service_tier = params
-            .get("service_tier")
-            .map(|value| serde_json::from_value::<crate::provider::ServiceTier>(value.clone()))
-            .transpose()?;
+        let requested_service_tier = params.service_tier;
         if let Some(tier) = requested_service_tier {
             tier.validate(&self.capability)
                 .context(ConfigurationRejection::ServiceTierUnavailable)?;
         }
-        let requested_model = params.get("model").and_then(Value::as_str);
-        let requested_effort = params.get("effort").and_then(Value::as_str);
-        let requested_context_window = params.get("context_window").and_then(Value::as_str);
+        let requested_model = params.model.as_ref().map(|model| model.0.as_str());
+        let requested_effort = params.effort.as_ref().map(|effort| effort.0.as_str());
+        let requested_context_window = match &params.context_window {
+            SelectionChange::Set(window) => Some(window.0.as_str()),
+            SelectionChange::Clear | SelectionChange::Keep => None,
+        };
+        let context_changed = !matches!(params.context_window, SelectionChange::Keep);
         anyhow::ensure!(
             !requested_model.is_some_and(|model| model != self.session.model)
                 || self.capability.model_selection,
@@ -973,7 +953,7 @@ impl HarnessBroker {
         );
         let mut plan_executor = self.session.plan_executor.clone();
         let mut plan_compact = self.session.plan_compact;
-        if let Some(enabled) = params.get("plan_compact").and_then(Value::as_bool) {
+        if let Some(enabled) = params.plan_compact {
             if enabled {
                 anyhow::ensure!(
                     self.capability.native_compact,
@@ -982,7 +962,7 @@ impl HarnessBroker {
             }
             plan_compact = enabled;
         }
-        if let Some(enabled) = params.get("plan_executor_enabled").and_then(Value::as_bool) {
+        if let Some(enabled) = params.plan_executor_enabled {
             if enabled {
                 anyhow::ensure!(
                     self.capability.model_selection,
@@ -1010,23 +990,31 @@ impl HarnessBroker {
             }
             plan_executor.enabled = enabled;
         }
-        if let Some(model) = params.get("plan_executor_model").and_then(Value::as_str) {
+        if let Some(model) = params
+            .plan_executor_model
+            .as_ref()
+            .map(|model| model.0.as_str())
+        {
             anyhow::ensure!(
                 !model.trim().is_empty(),
                 "plan executor model cannot be empty"
             );
             plan_executor.model = Some(model.to_owned());
         }
-        if let Some(effort) = params.get("plan_executor_effort").and_then(Value::as_str) {
+        if let Some(effort) = params
+            .plan_executor_effort
+            .as_ref()
+            .map(|effort| effort.0.as_str())
+        {
             anyhow::ensure!(
                 !effort.trim().is_empty(),
                 "plan executor thinking cannot be empty"
             );
             plan_executor.effort = Some(effort.to_owned());
         }
-        if params.get("plan_executor_model").is_some()
-            || params.get("plan_executor_effort").is_some()
-            || params.get("plan_executor_enabled").and_then(Value::as_bool) == Some(true)
+        if params.plan_executor_model.is_some()
+            || params.plan_executor_effort.is_some()
+            || params.plan_executor_enabled == Some(true)
         {
             self.validate_configuration_executor(&plan_executor, models)?;
         }
@@ -1067,7 +1055,7 @@ impl HarnessBroker {
                         .clone()
                         .unwrap_or_else(|| "default".into());
                 }
-                if params.get("context_window").is_none() {
+                if !context_changed {
                     configured.context_window = model.default_context_window.clone();
                 }
                 if requested_service_tier.is_none() && selected_tier.validate_model(model).is_err()
@@ -1100,7 +1088,7 @@ impl HarnessBroker {
                 );
             }
         }
-        if let Some(model) = params.get("model").and_then(Value::as_str) {
+        if let Some(model) = requested_model {
             anyhow::ensure!(!model.trim().is_empty(), "model cannot be empty");
             if model != configured.model {
                 configured.select_model(
@@ -1111,67 +1099,50 @@ impl HarnessBroker {
         }
         // An alias such as `opus` can name a newer model than the saved label describes.
         configured.refresh_model_label(models);
-        if let Some(effort) = params.get("effort").and_then(Value::as_str) {
+        if let Some(effort) = requested_effort {
             anyhow::ensure!(!effort.trim().is_empty(), "effort cannot be empty");
             configured.effort = effort.to_owned();
         }
-        if params.get("context_window").is_some() {
-            configured.context_window = params
-                .get("context_window")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+        if context_changed {
+            configured.context_window = requested_context_window.map(str::to_owned);
         }
         if let Some(service_tier) = requested_service_tier {
             configured.service_tier = service_tier;
         }
         configured.plan_executor = plan_executor;
         configured.plan_compact = plan_compact;
-        let question_model = params
-            .get("ask_model")
-            .map(|value| {
-                let selection: crate::settings::AskModel = if value.is_null() {
-                    crate::settings::AskModel::default()
-                } else {
-                    serde_json::from_value(value.clone())?
-                };
-                if selection.model.is_some() {
-                    anyhow::ensure!(
-                        self.capability.model_selection,
+        let question_model = match &params.ask_model {
+            SelectionChange::Keep => None,
+            SelectionChange::Clear => Some(crate::settings::AskModel::default()),
+            SelectionChange::Set(selection) => Some(selection.to_legacy()),
+        };
+        if let Some(selection) = &question_model {
+            if selection.model.is_some() {
+                anyhow::ensure!(
+                    self.capability.model_selection,
+                    ConfigurationRejection::ModelUnavailable
+                );
+            }
+            selection
+                .resolve(&configured, models)
+                .map_err(|error| match error {
+                    crate::settings::AskModelError::ModelRequired
+                    | crate::settings::AskModelError::ModelUnavailable => {
                         ConfigurationRejection::ModelUnavailable
-                    );
-                }
-                selection
-                    .resolve(&configured, models)
-                    .map_err(|error| match error {
-                        crate::settings::AskModelError::ModelRequired
-                        | crate::settings::AskModelError::ModelUnavailable => {
-                            ConfigurationRejection::ModelUnavailable
-                        }
-                        crate::settings::AskModelError::EffortUnavailable => {
-                            ConfigurationRejection::EffortUnavailable
-                        }
-                        crate::settings::AskModelError::ServiceTier(_) => {
-                            ConfigurationRejection::ServiceTierUnavailable
-                        }
-                    })?;
-                Ok::<_, anyhow::Error>(selection)
-            })
-            .transpose()?;
-        let subagent_tools = params.get("subagent_tools").and_then(Value::as_bool);
-        let subagent_limit = params
-            .get("subagent_limit")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?;
-        let lsp_tools = params.get("lsp_tools").and_then(Value::as_bool);
-        let session_tools = params
-            .get("session_tools")
-            .map(|value| serde_json::from_value::<bool>(value.clone()))
-            .transpose()?;
-        let status_thoughts = params
-            .get("status_thoughts")
-            .map(|value| serde_json::from_value::<bool>(value.clone()))
-            .transpose()?;
+                    }
+                    crate::settings::AskModelError::EffortUnavailable => {
+                        ConfigurationRejection::EffortUnavailable
+                    }
+                    crate::settings::AskModelError::ServiceTier(_) => {
+                        ConfigurationRejection::ServiceTierUnavailable
+                    }
+                })?;
+        }
+        let subagent_tools = params.subagent_tools;
+        let subagent_limit = params.subagent_limit;
+        let lsp_tools = params.lsp_tools;
+        let session_tools = params.session_tools;
+        let status_thoughts = params.status_thoughts;
         // The candidate persists the requested policy as the saved preference, while the session
         // runs with the subset this provider can enforce, so an unsupported sandbox stays selected.
         // Isolation modes come only from the provider's advertised list, so an unknown mode is a
@@ -1185,9 +1156,8 @@ impl HarnessBroker {
                 .context(ConfigurationRejection::AccessPolicyInvalid)?;
             configured.access = self.capability.resolve_access(access.clone());
         }
-        let update_model_preference = requested_model.is_some()
-            || requested_effort.is_some()
-            || params.get("context_window").is_some();
+        let update_model_preference =
+            requested_model.is_some() || requested_effort.is_some() || context_changed;
         let reconciled = Arc::new(std::sync::atomic::AtomicBool::new(
             resource_selection.is_none(),
         ));
@@ -1342,7 +1312,7 @@ impl HarnessBroker {
                     .context("configuration has no binding receipt")?,
             )?;
         }
-        if candidate.params.get("auto_compaction").is_some() {
+        if candidate.params.auto_compaction.is_some() {
             candidate
                 .configured
                 .auto_compaction
@@ -1378,12 +1348,12 @@ impl HarnessBroker {
         let provider_id = candidate.configured.provider.clone();
         // Session policy edits belong to the current session. The standalone defaults editor
         // writes the global layer through `settings.update`.
-        let scope = if candidate.params.get("auto_compaction").is_some()
-            || candidate.params["session_policy"] == true
-            || candidate.params.get("access").is_some()
-            || candidate.params.get("approval_timeout").is_some()
-            || candidate.params.get("tool_timeout").is_some()
-            || candidate.params.get("show_transcript_guides").is_some()
+        let scope = if candidate.params.auto_compaction.is_some()
+            || candidate.params.session_policy
+            || candidate.params.access.is_some()
+            || candidate.params.approval_timeout.is_some()
+            || candidate.params.tool_timeout.is_some()
+            || candidate.params.show_transcript_guides.is_some()
             || candidate.subagent_limit.is_some()
         {
             crate::settings::SettingScope::Session
@@ -1392,12 +1362,12 @@ impl HarnessBroker {
         };
         let mut portable = crate::settings::PortableSettings::default();
         let mut changed = false;
-        if candidate.params.get("settings_revision").is_none() {
+        if candidate.params.settings_revision.is_none() {
             if let Some(access) = &candidate.access {
                 portable.access = Some(access.clone());
                 changed = true;
             }
-            if candidate.params.get("shell").is_some() {
+            if candidate.params.shell.is_some() {
                 portable.shell = Some(candidate.configured.shell);
                 changed = true;
             }
@@ -1409,19 +1379,19 @@ impl HarnessBroker {
                 portable.automatic_checks = Some(value);
                 changed = true;
             }
-            if candidate.params.get("auto_compaction").is_some() {
+            if candidate.params.auto_compaction.is_some() {
                 portable.auto_compaction = Some(candidate.configured.auto_compaction.clone());
                 changed = true;
             }
-            if candidate.params.get("plan_compact").is_some() {
+            if candidate.params.plan_compact.is_some() {
                 portable.plan_compact = Some(candidate.configured.plan_compact);
                 changed = true;
             }
-            if candidate.params.get("approval_timeout").is_some() {
+            if candidate.params.approval_timeout.is_some() {
                 portable.approval_timeout = Some(candidate.configured.approval_timeout);
                 changed = true;
             }
-            if candidate.params.get("tool_timeout").is_some() {
+            if candidate.params.tool_timeout.is_some() {
                 portable.tool_timeout = Some(candidate.configured.tool_timeout);
                 changed = true;
             }
@@ -1445,15 +1415,15 @@ impl HarnessBroker {
                 portable.status_thoughts = Some(enabled);
                 changed = true;
             }
-            if let Some(enabled) = candidate.params["show_token_usage"].as_bool() {
+            if let Some(enabled) = candidate.params.show_token_usage {
                 portable.show_token_usage = Some(enabled);
                 changed = true;
             }
-            if let Some(enabled) = candidate.params["show_context_growth"].as_bool() {
+            if let Some(enabled) = candidate.params.show_context_growth {
                 portable.show_context_growth = Some(enabled);
                 changed = true;
             }
-            if let Some(enabled) = candidate.params["show_transcript_guides"].as_bool() {
+            if let Some(enabled) = candidate.params.show_transcript_guides {
                 portable.show_transcript_guides = Some(enabled);
                 changed = true;
             }
@@ -1462,18 +1432,22 @@ impl HarnessBroker {
         // workspace and provider, recorded in the workspace preference below. The global provider
         // defaults change only through an explicit defaults edit, so a choice made in one
         // workspace never reaches another workspace's new sessions.
-        let confirms_model_default = candidate.params.get("settings_revision").is_none()
+        let confirms_model_default = candidate.params.settings_revision.is_none()
             && (candidate.update_model_preference
-                || candidate.params.get("service_tier").is_some()
-                || candidate.params.get("plan_executor_enabled").is_some()
-                || candidate.params.get("plan_executor_model").is_some()
-                || candidate.params.get("plan_executor_effort").is_some());
-        let provider_setting = if candidate.params.get("settings_revision").is_none() {
-            let mut fields = serde_json::Map::new();
-            if let Some(selection) = &candidate.question_model {
-                fields.insert("ask_model".into(), serde_json::to_value(selection)?);
+                || candidate.params.service_tier.is_some()
+                || candidate.params.plan_executor_enabled.is_some()
+                || candidate.params.plan_executor_model.is_some()
+                || candidate.params.plan_executor_effort.is_some());
+        let provider_setting = if candidate.params.settings_revision.is_none() {
+            #[derive(Serialize)]
+            struct QuestionSettings<'a> {
+                ask_model: &'a crate::settings::AskModel,
             }
-            (!fields.is_empty()).then_some(Value::Object(fields))
+            candidate
+                .question_model
+                .as_ref()
+                .map(|ask_model| serde_json::to_value(QuestionSettings { ask_model }))
+                .transpose()?
         } else {
             None
         };
@@ -1502,74 +1476,109 @@ impl HarnessBroker {
             provider_setting: provider_setting.clone(),
         };
         let committed = controller.with_task_snapshot(|current| {
-        anyhow::ensure!(execution::failure::same_retraction_task(current.as_ref(), expected_task.as_ref()), "configuration task authority changed before commit");
-        settings.commit_configuration(expected_revision, target, changed.then_some(&portable), provider_setting.as_ref().map(|value| (provider_id.as_str(), value)), Some(crate::settings::IntentCommit { intent: &intent, retry_until: commit_deadline }), || {
-        let ConfigurationCandidate {
-            configured,
-            subagent_tools,
-            subagent_limit,
-            lsp_tools,
-            status_thoughts,
-            update_model_preference,
-            ..
-        } = *candidate;
-        // Prepare and persist the configured session before it replaces the owned one, so a
-        // failure in any step leaves memory equal to the last durable session.
-        let mut session = *configured;
-        let persisted = (|| -> Result<()> {
-            self.permission_coordinator
-                .configure_timeout(&session.id, session.approval_timeout)?;
-            session.approval_timeout = self.permission_coordinator.approval_timeout(&session.id)?;
-            session.acquire_lease(&self.client_id)?;
-            session.updated_at_ms = self.clock.now_ms();
-            let prior_preference = self.store.load_preference(&session.workspace, &session.provider)?;
-            let preference = if session.background {
-                None
-            } else {
-                let mut preference = preference_for_session(
-                    &session,
-                    prior_preference,
-                    update_model_preference,
-                );
-                if confirms_model_default {
-                    preference.confirmed_revision = Some(intent_revision);
-                }
-                Some(preference)
-            };
-            crate::storage::database::retry_while_busy(commit_deadline, || {
-                self.store.commit_configuration_intent(&session, &self.client_id, preference.as_ref(), &intent)
-            })
-        })();
-        if let Err(error) = persisted {
-            self.permission_coordinator
-                .configure_timeout(&self.session.id, self.session.approval_timeout)?;
-            return Err(error);
-        }
-        self.session = session;
-        self.observer.record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
-        self.session.name = self.store.load_session(&self.session.id)?.context("owned session is missing")?.name;
-        if self.session.approval_mode != previous_approval {
-            self.permission_coordinator.apply_approval_mode(
-                &crate::provider::ThreadOwner::root(&self.session.id),
-                self.session.approval_mode,
-            )?;
-        }
-        if let Some(enabled) = subagent_tools {
-            self.agent_coordinator.set_enabled(enabled);
-        }
-        if let Some(limit) = subagent_limit {
-            self.agent_coordinator.set_subagent_limit(limit);
-        }
-        if let Some(enabled) = lsp_tools {
-            self.lsp.set_enabled(&self.session.id, enabled);
-        }
-        if let Some(enabled) = status_thoughts {
-            self.observer
-                .status_thoughts
-                .store(enabled, Ordering::Relaxed);
-        }
-        Ok((serde_json::to_value(self.session_view()?)?, vec![self.event("session_configured", json!({"session": self.session_view()?, "access_abbreviation": self.session.access.abbreviation()}))?]))
-        })
+            anyhow::ensure!(
+                execution::failure::same_retraction_task(current.as_ref(), expected_task.as_ref()),
+                "configuration task authority changed before commit"
+            );
+            settings.commit_configuration(
+                expected_revision,
+                target,
+                changed.then_some(&portable),
+                provider_setting
+                    .as_ref()
+                    .map(|value| (provider_id.as_str(), value)),
+                Some(crate::settings::IntentCommit {
+                    intent: &intent,
+                    retry_until: commit_deadline,
+                }),
+                || {
+                    let ConfigurationCandidate {
+                        configured,
+                        subagent_tools,
+                        subagent_limit,
+                        lsp_tools,
+                        status_thoughts,
+                        update_model_preference,
+                        ..
+                    } = *candidate;
+                    // Prepare and persist the configured session before it replaces the owned one, so a
+                    // failure in any step leaves memory equal to the last durable session.
+                    let mut session = *configured;
+                    let persisted = (|| -> Result<()> {
+                        self.permission_coordinator
+                            .configure_timeout(&session.id, session.approval_timeout)?;
+                        session.approval_timeout =
+                            self.permission_coordinator.approval_timeout(&session.id)?;
+                        session.acquire_lease(&self.client_id)?;
+                        session.updated_at_ms = self.clock.now_ms();
+                        let prior_preference = self
+                            .store
+                            .load_preference(&session.workspace, &session.provider)?;
+                        let preference = if session.background {
+                            None
+                        } else {
+                            let mut preference = preference_for_session(
+                                &session,
+                                prior_preference,
+                                update_model_preference,
+                            );
+                            if confirms_model_default {
+                                preference.confirmed_revision = Some(intent_revision);
+                            }
+                            Some(preference)
+                        };
+                        crate::storage::database::retry_while_busy(commit_deadline, || {
+                            self.store.commit_configuration_intent(
+                                &session,
+                                &self.client_id,
+                                preference.as_ref(),
+                                &intent,
+                            )
+                        })
+                    })();
+                    if let Err(error) = persisted {
+                        self.permission_coordinator
+                            .configure_timeout(&self.session.id, self.session.approval_timeout)?;
+                        return Err(error);
+                    }
+                    self.session = session;
+                    self.observer.record_context_usage(
+                        &self.session.id,
+                        self.session.context_usage.as_ref(),
+                    )?;
+                    self.session.name = self
+                        .store
+                        .load_session(&self.session.id)?
+                        .context("owned session is missing")?
+                        .name;
+                    if self.session.approval_mode != previous_approval {
+                        self.permission_coordinator.apply_approval_mode(
+                            &crate::provider::ThreadOwner::root(&self.session.id),
+                            self.session.approval_mode,
+                        )?;
+                    }
+                    if let Some(enabled) = subagent_tools {
+                        self.agent_coordinator.set_enabled(enabled);
+                    }
+                    if let Some(limit) = subagent_limit {
+                        self.agent_coordinator.set_subagent_limit(limit);
+                    }
+                    if let Some(enabled) = lsp_tools {
+                        self.lsp.set_enabled(&self.session.id, enabled);
+                    }
+                    if let Some(enabled) = status_thoughts {
+                        self.observer
+                            .status_thoughts
+                            .store(enabled, Ordering::Relaxed);
+                    }
+                    let session = self.session_view()?;
+                    let payload = serde_json::to_value(SessionConfigured::new(&session))?;
+                    Ok((
+                        serde_json::to_value(session)?,
+                        vec![self.event("session_configured", payload)?],
+                    ))
+                },
+            )
         });
         let (value, events) = match committed {
             Ok(value) => value,
@@ -1878,7 +1887,9 @@ impl HarnessBroker {
     /// Capture a permission change without mutating provider or session state.
     pub(crate) fn prepare_permission_configuration(
         &self,
-        action: &Value,
+        change: crate::task::PermissionChange,
+        selection: Option<crate::task::PermissionSelection>,
+        operation_id: Option<String>,
     ) -> Result<PermissionConfiguration> {
         anyhow::ensure!(
             self.store
@@ -1886,17 +1897,9 @@ impl HarnessBroker {
                 .is_none(),
             "session configuration requires durable recovery"
         );
-        let change: crate::task::PermissionChange = serde_json::from_value(
-            action
-                .get("change")
-                .cloned()
-                .context("permission change is required")?,
-        )?;
         let mut access = self.session.access.clone();
         let mut approval = self.session.approval_mode;
-        if let Some(selection) = action.get("permission_selection") {
-            let selection: crate::task::PermissionSelection =
-                serde_json::from_value(selection.clone())?;
+        if let Some(selection) = selection {
             access.sandbox = selection.sandbox;
             access.read_access = selection.read_access;
             access.write_access = selection.write_access;
@@ -1933,7 +1936,7 @@ impl HarnessBroker {
             None
         } else {
             let access = access.validate()?;
-            if action.get("permission_selection").is_some() {
+            if selection.is_some() {
                 self.capability
                     .validate_access(&access)
                     .context(ConfigurationRejection::AccessPolicyInvalid)?;
@@ -1951,12 +1954,7 @@ impl HarnessBroker {
             expected_task: self.task_controller.current()?,
             selected_access,
             selected_approval: approval,
-            operation_id: action
-                .get("operation_id")
-                .and_then(Value::as_str)
-                .or_else(|| action.pointer("/_command/id").and_then(Value::as_str))
-                .or(self.active_operation_id.as_deref())
-                .map(str::to_owned),
+            operation_id: operation_id.or_else(|| self.active_operation_id.clone()),
         })
     }
 
@@ -1973,7 +1971,7 @@ impl HarnessBroker {
         &self,
         change: crate::task::PermissionChange,
     ) -> Result<crate::exchange::command::SessionConfigurationPatch> {
-        let captured = self.prepare_permission_configuration(&json!({"change":change}))?;
+        let captured = self.prepare_permission_configuration(change, None, None)?;
         Ok(
             crate::exchange::command::SessionConfigurationPatch::execution_policy(
                 captured.selected_access,
@@ -2227,7 +2225,13 @@ mod owned_tests {
             )
             .await?;
         let models = effort_catalog(&broker);
-        let preparation = broker.prepare_configuration(json!({"effort":"high"}))?;
+        let preparation = broker.prepare_configuration(
+            crate::protocol::configuration::ConfigureSession::default()
+                .effort("high")?
+                .into_patch()?
+                .1
+                .fields(),
+        )?;
         let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
         let result = broker
             .prepare_candidate_reconcile(&candidate)?
@@ -2244,7 +2248,13 @@ mod owned_tests {
             broker.session.provider_session_id.as_deref(),
             Some("configured-history-0")
         );
-        let preparation = broker.prepare_configuration(json!({"effort":"low"}))?;
+        let preparation = broker.prepare_configuration(
+            crate::protocol::configuration::ConfigureSession::default()
+                .effort("low")?
+                .into_patch()?
+                .1
+                .fields(),
+        )?;
         let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
         let result = broker
             .prepare_candidate_reconcile(&candidate)?
@@ -2369,8 +2379,11 @@ mod owned_tests {
         let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
         let settings = crate::settings::SettingsStore::open(data.path())?;
         settings.execute_test_sql("CREATE TABLE preferences.configuration_test_parent(id INTEGER PRIMARY KEY); CREATE TABLE preferences.configuration_test_child(id INTEGER REFERENCES configuration_test_parent(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER preferences.configuration_test_fail AFTER INSERT ON setting_operation BEGIN INSERT INTO configuration_test_child VALUES(1); END;")?;
-        let preparation = broker
-            .prepare_configuration(json!({"approval_mode":"allow","automatic_checks":true}))?;
+        let preparation = broker.prepare_configuration(SettingsFields {
+            approval_mode: Some(crate::session::ApprovalMode::Allow),
+            automatic_checks: Some(true),
+            ..Default::default()
+        })?;
         let candidate = broker.build_configuration_candidate(preparation, &[])?;
         assert!(broker.commit_configuration_candidate(candidate).is_err());
         assert_eq!(

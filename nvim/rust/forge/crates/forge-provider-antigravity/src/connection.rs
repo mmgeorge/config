@@ -642,9 +642,7 @@ where
                             let cancellation = responder.cancellation();
                             tokio::select! {
                                 biased;
-                                _ = cancellation.cancelled() => Ok(serde_json::json!({
-                                    "outcome": {"outcome": "cancelled"}
-                                })),
+                                _ = cancellation.cancelled() => Ok(super::permission::permission_reply(None)),
                                 result = work => result,
                             }
                         } else {
@@ -827,16 +825,16 @@ impl AcpConnection {
     pub async fn request(
         &self,
         method: &str,
-        parameter: Value,
+        parameter: impl serde::Serialize,
     ) -> Result<Value, AcpConnectionError> {
-        let message = request_message(method, parameter);
+        let message = request_message(method, parameter)?;
         self.send_request(method, message).await
     }
 
     /// Preserve the safe launch diagnosis when the native process closes the protocol at startup.
     pub(super) async fn request_initialization(
         &self,
-        parameter: Value,
+        parameter: impl serde::Serialize,
     ) -> Result<Value, AcpConnectionError> {
         match self.request("initialize", parameter).await {
             Err(AcpConnectionError::Remote {
@@ -865,10 +863,10 @@ impl AcpConnection {
     pub(super) async fn request_configuration(
         &self,
         method: &str,
-        parameter: Value,
+        parameter: impl serde::Serialize,
         cancellation: Option<&PromptCancellation>,
     ) -> Result<Option<Value>, AcpConnectionError> {
-        let message = request_message(method, parameter);
+        let message = request_message(method, parameter)?;
         let send = || self.send_request(method, message);
         let request = match cancellation {
             Some(cancellation) => match cancellation.publish_configuration(send) {
@@ -889,12 +887,12 @@ impl AcpConnection {
     pub(super) fn publish_prompt(
         &self,
         method: &str,
-        parameter: Value,
+        parameter: agent_client_protocol::schema::v1::PromptRequest,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&PromptCancellation>,
         observation: Option<&dyn super::submission::PromptObservation>,
     ) -> Result<Option<PublishedPrompt>, AcpConnectionError> {
-        let message = request_message(method, parameter);
+        let message = request_message(method, parameter)?;
         let prepared = self.connection.prepare_request(message);
         let response_method = method.to_owned();
         let order = self.prompt_end_count.clone();
@@ -1024,7 +1022,12 @@ impl AcpConnection {
     /// Send the session's native interruption without closing its response reader.
     fn cancel(&self, session_id: &str) -> Result<(), AcpConnectionError> {
         let method = "session/cancel";
-        let notification = request_message(method, serde_json::json!({"sessionId":session_id}));
+        let notification = request_message(
+            method,
+            agent_client_protocol::schema::v1::CancelNotification::new(
+                agent_client_protocol::schema::v1::SessionId::new(session_id),
+            ),
+        )?;
         self.connection
             .send_notification(notification)
             .map_err(|source| AcpConnectionError::Remote {
@@ -1041,11 +1044,19 @@ impl AcpConnection {
 }
 
 /// Move prebuilt parameters into the SDK envelope before taking the publication gate.
-fn request_message(method: &str, parameter: Value) -> UntypedMessage {
-    UntypedMessage {
+fn request_message(
+    method: &str,
+    parameter: impl serde::Serialize,
+) -> Result<UntypedMessage, AcpConnectionError> {
+    let params =
+        serde_json::to_value(parameter).map_err(|source| AcpConnectionError::Protocol {
+            method: method.into(),
+            source: Box::new(source),
+        })?;
+    Ok(UntypedMessage {
         method: method.into(),
-        params: parameter,
-    }
+        params,
+    })
 }
 
 /// Preserve the SDK's typed remote failure at the ACP boundary.

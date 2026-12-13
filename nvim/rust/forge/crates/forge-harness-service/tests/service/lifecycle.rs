@@ -1,9 +1,15 @@
-use super::{initialize, response_for, service};
+use super::{Client, initialize, service};
 use anyhow::{Context, Result};
-use forge_harness::{broker::prepare_new_session, session::SessionStore};
-use forge_protocol::message::Request;
+use forge_harness::{
+    broker::prepare_new_session,
+    protocol::session::{
+        ArchiveSession, ListSessions, NewSessionRequest, PinSession, ResumeSession,
+        SessionListEntry, SessionPreviewRequest, SessionScope, SessionSnapshot,
+    },
+    session::SessionStore,
+};
 use forge_test::Test;
-use serde_json::json;
+use serde::Deserialize;
 use std::time::Duration;
 
 /// Database validation failures reach the initialization response with their concrete cause.
@@ -34,20 +40,23 @@ async fn initialization_reports_incomplete_current_schema() -> Result<()> {
 async fn invalid_model_selection_creates_no_session() -> Result<()> {
     let mut test = Test::new().await?;
     let count = test.store.list_session(None)?.len();
-    for (params, message) in [
-        (json!({"model": "missing"}), "does not offer model"),
+    for (model, effort, message) in [
+        (Some("missing"), None, "does not offer model"),
         (
-            json!({"model": "mock-alternate", "reasoning_effort": "HIGH"}),
+            Some("mock-alternate"),
+            Some("HIGH"),
             "does not offer reasoning effort",
         ),
-        (
-            json!({"reasoning_effort": "high"}),
-            "reasoning_effort requires a model",
-        ),
+        (None, Some("high"), "reasoning_effort requires a model"),
     ] {
+        let params = NewSessionRequest {
+            model: model.map(str::to_owned),
+            reasoning_effort: effort.map(str::to_owned),
+            ..NewSessionRequest::default()
+        };
         let error = test
             .client
-            .request(Some(&test.session), "session.new", params)
+            .rpc(Some(&test.session), params)
             .await
             .expect_err("invalid selection should reject creation");
         assert!(format!("{error:#}").contains(message), "{error:#}");
@@ -65,30 +74,38 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
     let preferences = serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?;
     for (params, model, effort) in [
         (
-            json!({"model": "mock-alternate", "reasoning_effort": "high", "wait_for_provider": true}),
+            NewSessionRequest {
+                model: Some("mock-alternate".into()),
+                reasoning_effort: Some("high".into()),
+                wait_for_provider: true,
+                ..NewSessionRequest::default()
+            },
             "mock-alternate",
             "high",
         ),
         (
-            json!({"model": "mock-alternate"}),
+            NewSessionRequest {
+                model: Some("mock-alternate".into()),
+                ..NewSessionRequest::default()
+            },
             "mock-alternate",
             "default",
         ),
         (
-            json!({"source_session_id": source}),
+            NewSessionRequest {
+                source_session_id: Some(source.clone()),
+                ..NewSessionRequest::default()
+            },
             before.model.as_str(),
             before.effort.as_str(),
         ),
     ] {
-        let response = test
-            .client
-            .call(Some(source), "session.new", params)
-            .await?;
-        let session = &response["session"];
-        assert_eq!(session["model"], model, "{response}");
-        assert_eq!(session["effort"], effort, "{response}");
-        let id = session["id"].as_str().context("new session ID missing")?;
-        let saved = store.load_session(id)?.context("new session missing")?;
+        let session = test.client.rpc(Some(source), params).await?.session;
+        assert_eq!(session.model, model);
+        assert_eq!(session.effort, effort);
+        let saved = store
+            .load_session(&session.id)?
+            .context("new session missing")?;
         assert_eq!(saved.model, model);
         assert_eq!(saved.effort, effort);
     }
@@ -107,27 +124,26 @@ async fn new_sessions_are_active_in_workspace_and_global_lists() -> Result<()> {
     let mut test = Test::new().await?;
     let created = test
         .client
-        .call(Some(&test.session), "session.new", json!({}))
+        .rpc(Some(&test.session), NewSessionRequest::default())
         .await?;
-    let child = created["session"]["id"]
-        .as_str()
-        .context("missing new session")?;
-    for scope in ["repo", "all"] {
-        let listed = test
+    let child = created.session.id.as_str();
+    for scope in [SessionScope::Repo, SessionScope::All] {
+        let entries = test
             .client
-            .call(
+            .rpc(
                 None,
-                "session.list",
-                json!({"scope":scope,"workspace":test.state.path()}),
+                ListSessions {
+                    scope,
+                    workspace: Some(test.state.path().to_owned()),
+                },
             )
             .await?;
-        let entries = listed.as_array().context("session list missing")?;
         for id in [test.session.as_str(), child] {
             assert!(
                 entries
                     .iter()
-                    .any(|entry| entry["id"] == id && entry["active"] == true),
-                "missing active session {id} in {scope}"
+                    .any(|entry| entry.listed.session.id == id && entry.active),
+                "missing active session {id} in {scope:?}"
             );
         }
     }
@@ -142,10 +158,9 @@ async fn session_list_reports_live_ownership() -> Result<()> {
     let options = initialize(&fixture)?;
     let data_root = std::path::Path::new(&options.data_root);
     let opened = host.open_session(1, options.clone()).await?;
-    let source = opened.result().context("session did not open")?["session"]["id"]
-        .as_str()
-        .context("session identity missing")?
-        .to_owned();
+    let source = SessionSnapshot::deserialize(opened.result().context("session did not open")?)?
+        .session
+        .id;
     let saved = prepare_new_session(
         forge_test::provider::catalog(),
         data_root,
@@ -153,99 +168,91 @@ async fn session_list_reports_live_ownership() -> Result<()> {
         "mock",
         false,
         &source,
-        &json!({"name":"saved history"}),
+        Some("saved history"),
         0,
     )?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    for (request_id, method, params, saved_active) in [
-        (2, "session.list", json!({"scope":"all"}), false),
-        (3, "session.preview", json!({"session_id":saved.id}), false),
-        (4, "session.list", json!({"scope":"all"}), false),
-        (
-            5,
-            "session.pin.set",
-            json!({"session_id": saved.id, "pinned": true}),
-            false,
-        ),
-        (
-            6,
-            "session.archive.set",
-            json!({"session_id": saved.id, "archived": true}),
-            false,
-        ),
-        (7, "session.resume", json!({"session_id":saved.id}), true),
-        (8, "session.list", json!({"scope":"all"}), true),
-    ] {
-        Box::pin(host.dispatch(
-            (method == "session.resume").then(|| source.clone()),
-            Request {
-                id: request_id,
-                method: method.into(),
-                params,
-            },
-            &sink,
-        ))
-        .await?;
-        let response = response_for(&mut output, request_id).await?;
-        assert!(response.get("error").is_none(), "{response}");
-        if method == "session.list" {
-            let entries = response["result"]
-                .as_array()
-                .context("session list missing")?;
-            let source_entry = entries
-                .iter()
-                .find(|entry| entry["id"] == source)
-                .context("source missing")?;
-            let saved_entry = entries
-                .iter()
-                .find(|entry| entry["id"] == saved.id)
-                .context("saved session missing")?;
-            assert_eq!(source_entry["active"], true);
-            assert_eq!(saved_entry["active"], saved_active);
-            assert_eq!(saved_entry["pinned"], request_id == 8);
-            assert_eq!(saved_entry["archived"], request_id == 8);
-            assert_eq!(saved_entry["has_conversation"], false);
-        } else if method == "session.pin.set" {
-            assert_eq!(response["result"]["pinned"], true);
-        } else if method == "session.archive.set" {
-            assert_eq!(response["result"]["archived"], true);
+    let mut client = Client::new(&host);
+    for preview in [false, true] {
+        if preview {
+            client
+                .rpc(None, SessionPreviewRequest::new(&saved.id))
+                .await?;
         }
+        let entries = client.rpc(None, ListSessions::all()).await?;
+        assert!(entry(&entries, &source)?.active);
+        let target = entry(&entries, &saved.id)?;
+        assert!(!target.active);
+        assert!(!target.listed.has_conversation);
+        assert!(!target.listed.pinned && !target.listed.archived);
     }
+    let pinned = client
+        .rpc(
+            None,
+            PinSession {
+                session_id: saved.id.clone(),
+                pinned: true,
+            },
+        )
+        .await?;
+    let archived = client
+        .rpc(
+            None,
+            ArchiveSession {
+                session_id: saved.id.clone(),
+                archived: true,
+            },
+        )
+        .await?;
+    assert!(pinned.pinned && archived.archived);
+    client
+        .rpc(
+            Some(&source),
+            ResumeSession {
+                session_id: saved.id.clone(),
+            },
+        )
+        .await?;
+    let entries = client.rpc(None, ListSessions::all()).await?;
+    assert!(entry(&entries, &source)?.active);
+    let target = entry(&entries, &saved.id)?;
+    assert!(target.active && target.listed.pinned && target.listed.archived);
+    assert!(!target.listed.has_conversation);
     host.sessions.shutdown(Duration::from_secs(5)).await?;
 
     let restarted = service();
     let mut options = initialize(&fixture)?;
     options.session_id = Some(source.clone());
     restarted.open_session(9, options).await?;
-    Box::pin(restarted.dispatch(
-        Some(source),
-        Request {
-            id: 10,
-            method: "session.list".into(),
-            params: json!({"scope":"all"}),
-        },
-        &sink,
-    ))
-    .await?;
-    let response = response_for(&mut output, 10).await?;
-    let entries = response["result"]
-        .as_array()
-        .context("session list missing after restart")?;
-    let saved_entry = entries
-        .iter()
-        .find(|entry| entry["id"] == saved.id)
-        .context("saved history missing after restart")?;
-    assert_eq!(
-        saved_entry["active"], false,
-        "live ownership must not be persisted"
-    );
-    assert_eq!(saved_entry["pinned"], true, "pins survive a host restart");
-    assert_eq!(
-        saved_entry["archived"], true,
+    let entries = Client::new(&restarted)
+        .rpc(Some(&source), ListSessions::all())
+        .await?;
+    let saved_entry = entry(&entries, &saved.id)?;
+    assert!(!saved_entry.active, "live ownership must not be persisted");
+    assert!(saved_entry.listed.pinned, "pins survive a host restart");
+    assert!(
+        saved_entry.listed.archived,
         "archives survive a host restart"
     );
     restarted.sessions.shutdown(Duration::from_secs(5)).await?;
     Ok(())
+}
+
+fn entry<'a>(entries: &'a [SessionListEntry], id: &str) -> Result<&'a SessionListEntry> {
+    entries
+        .iter()
+        .find(|entry| entry.listed.session.id == id)
+        .context("session missing from picker")
+}
+
+/// An absent notice must be omitted from the response, including on services-only startup.
+#[derive(Deserialize)]
+struct ResetNotice {
+    #[serde(default, deserialize_with = "notice_text")]
+    storage_notice: Option<String>,
+}
+
+fn notice_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 /// The storage-reset notice reaches exactly one Harness session start: services-only
@@ -264,7 +271,7 @@ async fn reset_notice_is_reported_by_one_session_start() -> Result<()> {
     let services = services
         .result()
         .context("services initialization failed")?;
-    assert!(services.get("storage_notice").is_none(), "{services}");
+    assert!(ResetNotice::deserialize(services)?.storage_notice.is_none());
     assert!(
         pending.exists(),
         "services-only startup consumed the notice"
@@ -272,13 +279,10 @@ async fn reset_notice_is_reported_by_one_session_start() -> Result<()> {
     let opened = first.open_session(2, initialize(&fixture)?).await?;
     let opened = opened.result().context("first session start failed")?;
     assert_eq!(
-        opened["storage_notice"],
-        "Forge reset the old Harness storage layout."
+        ResetNotice::deserialize(opened)?.storage_notice.as_deref(),
+        Some("Forge reset the old Harness storage layout.")
     );
-    let session_id = opened["session"]["id"]
-        .as_str()
-        .context("session id missing")?
-        .to_owned();
+    let session_id = SessionSnapshot::deserialize(opened)?.session.id;
     first.sessions.shutdown(Duration::from_secs(5)).await?;
 
     let restarted = service();
@@ -286,10 +290,10 @@ async fn reset_notice_is_reported_by_one_session_start() -> Result<()> {
     options.session_id = Some(session_id);
     let reopened = restarted.open_session(3, options).await?;
     let reopened = reopened.result().context("second session start failed")?;
+    let notice = ResetNotice::deserialize(reopened)?.storage_notice;
     assert!(
-        reopened.get("storage_notice").is_none(),
-        "the reset notice was reported again: {}",
-        reopened["storage_notice"]
+        notice.is_none(),
+        "the reset notice was reported again: {notice:?}"
     );
     assert!(!pending.exists());
     restarted.sessions.shutdown(Duration::from_secs(5)).await?;

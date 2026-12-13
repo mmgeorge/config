@@ -1,10 +1,10 @@
 use crate::ControlToolDefinition;
+use crate::schema::{
+    array, integer, nonempty, selection, strict_object_input_schema, string_schema,
+};
 use serde::Deserialize;
 mod schema;
-use crate::schema::strict_object_input_schema;
-use crate::schema::string_schema;
 use schema::{cursor, filters, session};
-use serde_json::json;
 
 pub const EXCHANGE: &str = "harness_session_exchange";
 pub const EXCHANGE_LIST: &str = "harness_session_exchange_list";
@@ -81,24 +81,23 @@ fn log() -> ControlToolDefinition {
         cursor(),
         (
             "limit",
-            json!({"type":"integer","minimum":1,"default":1000,"description":"Maximum matching entries per page. Defaults to 1000."}),
+            integer(Some(1), None, Some(1000)).describe("Maximum matching entries per page. Defaults to 1000."),
         ),
         (
             "from_ms",
-            json!({"type":"integer","description":"Earliest timestamp to include, in Unix milliseconds."}),
+            integer(None, None, None).describe("Earliest timestamp to include, in Unix milliseconds."),
         ),
         (
             "to_ms",
-            json!({"type":"integer","description":"Latest timestamp to include, in Unix milliseconds."}),
+            integer(None, None, None).describe("Latest timestamp to include, in Unix milliseconds."),
         ),
         (
             "events",
-            json!({"type":"array","items":{"type":"string","minLength":1},"minItems":1,
-                "description":"Include records matching any of these exact event names."}),
+            array(nonempty(), Some(1)).describe("Include records matching any of these exact event names."),
         ),
         (
             "exchange_id",
-            json!({"type":"string","description":"Restrict to the exchange's recorded time window across its turns. Includes untagged session events in the window and excludes events tagged to a different exchange. Find IDs by prompt text with harness_session_search."}),
+            string_schema().describe("Restrict to the exchange's recorded time window across its turns. Includes untagged session events in the window and excludes events tagged to a different exchange. Find IDs by prompt text with harness_session_search."),
         ),
     ];
     ControlToolDefinition {
@@ -117,7 +116,11 @@ fn log() -> ControlToolDefinition {
 fn search() -> ControlToolDefinition {
     let mut properties = {
         let mut fields = filters();
-        fields.extend([session(),("query",string_schema()),("search_in",json!({"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["messages","tool_inputs"]}}))]);
+        fields.extend([
+            session(),
+            ("query", string_schema()),
+            ("search_in", selection(&["messages", "tool_inputs"])),
+        ]);
         fields
     };
     properties.push(cursor());
@@ -153,10 +156,7 @@ fn tool() -> ControlToolDefinition {
         ("exchange_id", string_schema()),
         ("tool_call_id", string_schema()),
         ("turn_id", string_schema()),
-        (
-            "fields",
-            json!({"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["input","normalized_changes"]}}),
-        ),
+        ("fields", selection(&["input", "normalized_changes"])),
     ];
     properties.push(cursor());
     ControlToolDefinition {

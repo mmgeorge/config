@@ -228,6 +228,8 @@ Persist a settled draft and acknowledge the matching mutation.
 
 Requires `resource`, matching `operation_id` (string), and `draft` (object) identifying the same `repo` (`owner/name` string) and integer `number`. Returns `{ "acknowledged": true }` after durable draft settlement and acknowledgement. Confirmed, rejected, user-linked, and user-closed-unknown phases can settle; an uncertain operation cannot.
 
+Each editor reads its own projection of the shared draft and writes a typed patch. Published pull request fields, authored comments, viewed progress and issue edits have separate owners. Omitted fields retain their previous values. An explicit null clears the corresponding optional value. Owner patches cannot replace resource identity or recovery receipts.
+
 The draft merge preserves newer creation sequences and immutable retired receipts. A creation draft must carry a positive integer sequence below 2^53. Reusing one sequence for different content fails. Repository creation settlement retains its creation receipt. Wrong resource identity, nonterminal recovery state, conflicting draft sequence, or storage failure is explicit. It performs local persistence, emits no request progress, and does not publish draft text to GitHub.
 
 ## `github.recovery.inspect`

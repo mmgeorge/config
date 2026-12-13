@@ -1,5 +1,5 @@
+local rpc = require("forge.rpc")
 local M = {}
-local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
 
 ---Provider preferences are global even when the picker belongs to a session.
@@ -21,7 +21,7 @@ function M.new(current, changed)
   ---Read a fresh revision before a save because other tabs can update the same store.
   local function read(callback)
     busy = true
-    client.request({ method = "settings.get", params = { provider_features_only = true } }, function(result, problem)
+    rpc.settings_get(nil, { provider_features_only = true }, function(result, problem)
       if not current() then return end
       if problem then finish(problem) return end
       rows, by_id = result.provider_features or {}, {}
@@ -46,10 +46,10 @@ function M.new(current, changed)
         return
       end
       local enabled = not row.saved
-      client.request({ method = "settings.update", params = {
+      rpc.settings_update(nil, {
         scope = "global", provider = row.provider, expected_revision = revision,
         provider_settings = { features = { [row.feature.id] = enabled } },
-      } }, function(_, problem)
+      }, function(_, problem)
         if not current() then return end
         if not problem then row.saved = enabled end
         finish(problem)

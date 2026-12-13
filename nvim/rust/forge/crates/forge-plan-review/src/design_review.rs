@@ -3082,8 +3082,8 @@ mod tests {
     #[test]
     fn file_headings_show_only_declaration_deltas_and_read_legacy_summaries() -> anyhow::Result<()>
     {
+        use forge_plan::DeclarationDesign;
         use forge_plan::design::{DeclarationDelta, PlanFileSummary};
-        use forge_plan::{DeclarationDesign, ParsedDeclarations};
         let mut plan = forge_plan::references::fixtures::scoring_plan();
         let mut design = DeclarationDesign::scratch(
             [
@@ -3098,9 +3098,7 @@ mod tests {
             ]
             .into(),
         )?;
-        let saved = serde_json::to_value(design.parsed()?)?;
-        assert!(saved.get("file_summary").is_none());
-        design.parsed = Some(serde_json::from_value::<ParsedDeclarations>(saved)?);
+        assert!(design.parsed()?.file_summary.is_empty());
         plan.design = Some(design.clone());
         let original = super::render(&plan)?.markdown;
         assert!(original.contains("app.rs\n@@ +1 -0\n"));
@@ -3114,13 +3112,14 @@ mod tests {
             }),
         );
         counts.insert("Cargo.toml".into(), PlanFileSummary::Lines);
-        counts.insert(
-            "legacy.rs".into(),
-            serde_json::from_str(r#"{"unit":"lines"}"#)?,
-        );
+        counts.insert("legacy.rs".into(), PlanFileSummary::Lines);
         counts.insert(
             "imports.rs".into(),
-            serde_json::from_str(r#"{"unit":"declarations","added":0,"modified":1,"removed":0}"#)?,
+            PlanFileSummary::Declarations(DeclarationDelta {
+                added: 0,
+                modified: 1,
+                removed: 0,
+            }),
         );
         plan.design = Some(design);
         let rendered = super::render(&plan)?.markdown;

@@ -1,7 +1,5 @@
 use crate::ControlToolDefinition;
-use crate::schema::strict_object_input_schema;
-use crate::schema::string_schema;
-use serde_json::json;
+use crate::schema::{Schema, choices, integer, strict_object_input_schema, string_schema};
 
 pub const ACTIVITY: &str = "agent_activity";
 pub const FOLLOWUP: &str = "agent_followup";
@@ -15,9 +13,9 @@ pub const TOOL_OUTPUT: &str = "agent_tool_output";
 pub(crate) const TOOLSET: &str = "agent_*";
 
 /// List the agents tools in presentation order.
-pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
+pub(crate) fn definitions(profile: Option<serde_json::Value>) -> Vec<ControlToolDefinition> {
     vec![
-        spawn(),
+        spawn(profile),
         send(),
         followup(),
         interrupt(),
@@ -52,7 +50,7 @@ fn activity() -> ControlToolDefinition {
         input_schema: strict_object_input_schema(
             vec![
                 ("target", string_schema()),
-                ("limit", json!({"type":"integer","minimum":1,"maximum":20})),
+                ("limit", integer(Some(1), Some(20), None)),
             ],
             &["target"],
         ),
@@ -113,7 +111,7 @@ fn send() -> ControlToolDefinition {
 }
 
 /// Describe the agent_spawn tool and its accepted inputs.
-fn spawn() -> ControlToolDefinition {
+fn spawn(profile: Option<serde_json::Value>) -> ControlToolDefinition {
     ControlToolDefinition {
         name: SPAWN,
         description: "Start a child using a profile and an assignment. The profile owns provider, \
@@ -126,11 +124,11 @@ fn spawn() -> ControlToolDefinition {
                 their results. New user input can resume you sooner.",
         input_schema: strict_object_input_schema(
             vec![
-                ("profile", string_schema()),
                 (
-                    "access",
-                    serde_json::json!({"type": "string", "enum": ["read", "write"]}),
+                    "profile",
+                    profile.map(Schema::Generated).unwrap_or_else(string_schema),
                 ),
+                ("access", choices(&["read", "write"], None)),
                 ("text", string_schema()),
             ],
             &["text"],
@@ -149,11 +147,8 @@ fn tool_output() -> ControlToolDefinition {
         input_schema: strict_object_input_schema(
             vec![
                 ("call_ref", string_schema()),
-                ("offset", json!({"type":"integer","minimum":0})),
-                (
-                    "limit",
-                    json!({"type":"integer","minimum":1,"maximum":32000}),
-                ),
+                ("offset", integer(Some(0), None, None)),
+                ("limit", integer(Some(1), Some(32000), None)),
             ],
             &["call_ref"],
         ),

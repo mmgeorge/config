@@ -129,6 +129,7 @@ mod tests {
                 turn,
                 now_ms + 1,
                 Some(&super::super::turn::fixture::collected(
+                    turn,
                     &finish,
                     now_ms + 1
                 )?),

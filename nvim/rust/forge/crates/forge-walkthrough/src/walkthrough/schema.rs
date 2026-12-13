@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use forge_git::RepositoryPath;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Artifact {
     pub version: u32,
     pub flow: Vec<Flow>,
@@ -12,28 +12,38 @@ pub struct Artifact {
     pub tasks: Vec<Task>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Flow {
     pub text: String,
     #[serde(default)]
     pub children: Vec<Flow>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Task {
     pub title: String,
     pub justification: Option<String>,
     pub subtasks: Vec<Subtask>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Subtask {
     pub title: String,
     pub justification: Option<String>,
     pub changes: Vec<Change>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// Accept source coordinates written either as JSON numbers or as numeric strings.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum SourceLine {
+    Number(f64),
+    Text(String),
+    #[serde(skip_serializing)]
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Change {
     pub action: Action,
     pub kind: Kind,
@@ -41,27 +51,29 @@ pub struct Change {
     pub role: Option<String>,
     pub note: String,
     pub file: Option<String>,
-    pub line: Option<serde_json::Value>,
+    pub line: Option<SourceLine>,
     pub annotation: Option<Annotation>,
-    children: Option<serde_json::Value>,
-    annotations: Option<serde_json::Value>,
+    #[serde(skip_serializing)]
+    children: Option<serde::de::IgnoredAny>,
+    #[serde(skip_serializing)]
+    annotations: Option<serde::de::IgnoredAny>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Annotation {
     pub title: String,
     pub comment: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Action {
     Add,
     Modify,
     Remove,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Kind {
     Class,
     Struct,
@@ -139,6 +151,22 @@ impl Flow {
 }
 
 impl Change {
+    /// Create a change without a source annotation or legacy child entries.
+    pub fn new(action: Action, kind: Kind, target: String, note: String) -> Self {
+        Self {
+            action,
+            kind,
+            target,
+            note,
+            role: None,
+            file: None,
+            line: None,
+            annotation: None,
+            children: None,
+            annotations: None,
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         text(&self.target, "change target")?;
         text(&self.note, "change note")?;
@@ -169,10 +197,12 @@ impl Change {
         let path =
             RepositoryPath::new(file.strip_prefix("./").unwrap_or(&file).as_bytes().to_vec())?;
         let value = self.line.as_ref().context("annotation is missing line")?;
-        let line = value
-            .as_f64()
-            .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
-            .context("annotation line is not numeric")?;
+        let line = match value {
+            SourceLine::Number(number) => Some(*number),
+            SourceLine::Text(text) => text.parse::<f64>().ok(),
+            SourceLine::Invalid(_) => None,
+        }
+        .context("annotation line is not numeric")?;
         ensure!(
             line.is_finite() && line >= 1.0 && line <= u32::MAX as f64,
             "annotation line is outside supported source bounds"

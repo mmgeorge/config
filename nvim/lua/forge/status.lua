@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local buffer = require("forge.status_render")
 local input = require("forge.input")
@@ -114,13 +115,16 @@ end
 ---@param state ForgeNativeStatus
 ---@param params table
 ---@param callback fun(result: table?, failure: string?)
+---@param operation? function
 ---@param prepare? fun() Refresh read-only target metadata after earlier queued requests finish.
-local function request(state, params, callback, method, prepare)
+local function request(state, params, callback, operation, prepare)
+  local send = operation or rpc.repository_status_document
+  local method = rpc.method_name(send)
   local queued_at = vim.uv.hrtime()
   state.request_queue = state.request_queue or {}
   local function start()
     local request_started = vim.uv.hrtime()
-    require("forge.startup_log").write("status.request", { document = state.document, method = method or "repository.status.document", operation = params.operation,
+    require("forge.startup_log").write("status.request", { document = state.document, method = method, operation = params.operation,
       queue_wait_us = math.floor((request_started - queued_at) / 1000) })
     state.request_active = true
     local delivered = false
@@ -159,8 +163,8 @@ local function request(state, params, callback, method, prepare)
     if not host_current(state) then receive(nil) return end
     local ok, failure = pcall(function()
       if prepare then prepare() end
-      if runner_for_test then runner_for_test(method or "repository.status.document", params, receive)
-      else require("forge.client").request({ method = method or "repository.status.document", params = params }, receive, function(progress)
+      if runner_for_test then runner_for_test(method, params, receive)
+      else send(params, receive, function(progress)
         require("forge.startup_log").write("status.native.timing", {
           document = state.document, operation = params.operation, timing = progress,
         })
@@ -503,8 +507,8 @@ function M.demand(state)
     local demand = visible_demand(state)
     if not demand then
       require("forge.views.status.line_counts").demand(state, function(params, receive)
-        if runner_for_test then runner_for_test("repository.status.document", params, receive)
-        else require("forge.client").request({ method = "repository.status.document", params = params }, receive) end
+        if runner_for_test then runner_for_test(rpc.method_name(rpc.repository_status_document), params, receive)
+        else rpc.repository_status_document(params, receive) end
       end, function() return state.active and host_current(state) end, function() M.demand(state) end, notice)
       local fold_open = state.fold_open
       state.fold_open = nil
@@ -796,7 +800,7 @@ function M.navigate_step(state)
       end
     end
     if not result.more then state.navigation = nil end
-  end, "repository.status.navigate")
+  end, rpc.repository_status_navigate)
 end
 
 ---Reveal a matching changed line without taking over a window the user has left.
@@ -1072,7 +1076,7 @@ function M.action(state, action, visual)
           phase = "settled" })
       else M.refresh(state) end
       if result.operation_id then
-        require("forge.client").request({ method = "repository.write", params = { operation = "acknowledge", operation_id = result.operation_id } }, function(_, ack_failure)
+        rpc.repository_write({ operation = "acknowledge", operation_id = result.operation_id }, function(_, ack_failure)
           if ack_failure then notice(ack_failure) end
         end)
       end
@@ -1504,7 +1508,7 @@ function M.open(options)
         end,
         present = function(presentation) buffer.present_context(state.replica, presentation) end,
         animate = function(role, frame) buffer.animate_context(state.replica, role, frame) end,
-        request = function(params, callback) request(state, params, callback, "repository.status.context") end,
+        request = function(params, callback) request(state, params, callback, rpc.repository_status_context) end,
         is_input_current = current,
         input_window = function(captured)
           for attached, view in pairs(state.view) do if view.id == captured.view then return attached end end

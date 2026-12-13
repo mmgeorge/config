@@ -27,13 +27,19 @@ impl AgentPromptSelection {
                 || Some(context) == selection.context_window.as_deref()
         }) && self.service_tier.as_deref().is_none_or(|tier| {
             tier == "inherit"
-                || serde_json::to_value(selection.service_tier)
-                    .is_ok_and(|selected| selected == tier)
+                || service_tier(tier).is_ok_and(|selected| selected == selection.service_tier)
         })
     }
 }
 
 pub use forge_exchange::agent::AgentSelection;
+
+/// Decode profile and prompt tier names with the provider's wire spelling.
+pub(super) fn service_tier(
+    name: &str,
+) -> Result<crate::provider::ServiceTier, serde::de::value::Error> {
+    Deserialize::deserialize(serde::de::value::StrDeserializer::new(name))
+}
 
 /// Limit operations on the child's shared reservation to its effective access policy.
 pub(crate) fn repository_access(

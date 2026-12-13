@@ -117,8 +117,15 @@ impl ExchangeDriver {
                         }
                     }
                     Err(error) => {
-                        trace.record(session_id, "exchange.approval_timeout.failed",
-                        serde_json::json!({"schedule_revision":revision,"reason":error.to_string(),"update_step":step}));
+                        trace.record(
+                            session_id,
+                            "exchange.approval_timeout.failed",
+                            ExchangeTrace::ScheduleFailure {
+                                schedule_revision: revision,
+                                reason: error.to_string(),
+                                update_step: step,
+                            },
+                        );
                     }
                 }
             }
@@ -148,7 +155,10 @@ impl ExchangeDriver {
                             trace.record(
                                 session_id,
                                 "exchange.check.automatic_failed",
-                                serde_json::json!({"reason":error.to_string(),"update_step":step}),
+                                ExchangeTrace::StepFailure {
+                                    reason: error.to_string(),
+                                    update_step: step,
+                                },
                             );
                         }
                     }
@@ -384,7 +394,14 @@ impl ExchangeDriver {
                                     let _ = check_runs.retire_scope(&prior);
                                 }
                                 if let Err(error) = check_runs.accept(request) {
-                                    trace.record(session_id, "exchange.check.admission_failed", serde_json::json!({"reason":error.to_string(),"update_step":step}));
+                                    trace.record(
+                                        session_id,
+                                        "exchange.check.admission_failed",
+                                        ExchangeTrace::StepFailure {
+                                            reason: error.to_string(),
+                                            update_step: step,
+                                        },
+                                    );
                                 }
                             } else {
                                 request.reject(crate::checks::owner::CheckOwnerFailure::StaleScope);
@@ -405,7 +422,10 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "exchange.check.shutdown_cancel_failed",
-                serde_json::json!({"reason":error.to_string(),"update_step":step}),
+                ExchangeTrace::StepFailure {
+                    reason: error.to_string(),
+                    update_step: step,
+                },
             );
         }
         check_runs.advance_queue(admission.open_check_tools);
@@ -413,7 +433,10 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "exchange.check.queue_publication_failed",
-                serde_json::json!({"reason":error.to_string(),"update_step":step}),
+                ExchangeTrace::StepFailure {
+                    reason: error.to_string(),
+                    update_step: step,
+                },
             );
         }
     }

@@ -188,17 +188,35 @@ impl PlanQuestionSetSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// Retained execution intent must neither select a newer plan nor widen absent/replaced task authority.
     #[test]
     fn captured_execution_rejects_changed_targets_and_revalidates_recovered_intent()
     -> anyhow::Result<()> {
-        let plan: PlanRecord = serde_json::from_value(json!({
-            "id":"selected","session_id":"session","request":"Design","state":"awaiting_review",
-            "working_path":"working.json","document_version":1,"model_revision":1,"user_revision":0,
-            "review_digest":"digest","created_at_ms":1,"updated_at_ms":1,
-        }))?;
+        let plan = PlanRecord {
+            id: "selected".into(),
+            session_id: "session".into(),
+            request: "Design".into(),
+            state: crate::plan::PlanState::AwaitingReview,
+            working_path: "working.json".into(),
+            document_version: 1,
+            model_revision: 1,
+            user_revision: 0,
+            review_digest: Some("digest".into()),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            title: String::new(),
+            submitted_version: None,
+            accepted_revision: None,
+            manual_changes: Vec::new(),
+            unplaced_review_comments: Vec::new(),
+            accepted_digest: None,
+            elicitation: None,
+            review: None,
+            question_ledger: Default::default(),
+            generation: Default::default(),
+            validation_warning: Vec::new(),
+        };
         let (_root, _store, controller) = crate::task::SessionTaskController::test_goal();
         let task = controller.current()?.unwrap();
         let request = ExecuteSelection::default();
@@ -230,14 +248,21 @@ mod tests {
             Some("digest")
         );
         let mut invalid = serde_json::to_value(&existing)?;
-        invalid["source"]["accepted_revision"] = json!(0);
+        invalid["source"]["accepted_revision"] = 0.into();
         assert!(serde_json::from_value::<PlanExecutionSelection>(invalid).is_err());
         let mut invalid = serde_json::to_value(&existing)?;
-        invalid["source"]["state"] = json!("generating");
+        invalid["source"]["state"] = "generating".into();
         assert!(serde_json::from_value::<PlanExecutionSelection>(invalid).is_err());
         let mut invalid = serde_json::to_value(&existing)?;
         invalid["request"]["annotations"] =
-            json!([{"start_line":0,"end_line":1,"body":"Invalid range"}]);
+            serde_json::to_value([crate::plan::PlanAnnotationInput {
+                start_line: 0,
+                end_line: 1,
+                body: "Invalid range".into(),
+                attachments: Vec::new(),
+                thread_context: None,
+                diff: None,
+            }])?;
         assert!(serde_json::from_value::<PlanExecutionSelection>(invalid).is_err());
         Ok(())
     }

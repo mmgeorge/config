@@ -1,4 +1,9 @@
 use super::*;
+use peer::{Block, Delta, Event, Message, Stop, Usage};
+
+fn stream_event(event: Event) -> Reply {
+    peer::stream_event(event, None)
+}
 
 /// Collect the token usage the adapter reported for a turn.
 fn reported_usage(
@@ -19,8 +24,8 @@ fn reported_usage(
 /// Run one turn whose streamed API messages are `frames`, interrupt it, and answer the
 /// interrupt with `result`, returning the turn's events.
 async fn interrupted_turn_events(
-    frames: Vec<Value>,
-    result: Value,
+    frames: Vec<Reply>,
+    result: Reply,
 ) -> Vec<forge_provider_api::ProviderEvent> {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(move || {
@@ -32,9 +37,9 @@ async fn interrupted_turn_events(
                 reply.extend(frames.clone());
                 return Some(reply);
             }
-            if frame["request"]["subtype"] == "interrupt" {
+            if frame.request.subtype == "interrupt" {
                 return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
+                    success(frame.request_id.clone(), ControlResult::Acknowledged {}),
                     result.clone(),
                 ]);
             }
@@ -52,84 +57,88 @@ async fn interrupted_turn_events(
 }
 
 /// Build the stream events that start one API message's text, with optional reported usage.
-fn started_text_message(message_id: &str, usage: Option<Value>) -> Vec<Value> {
-    let mut message = json!({"id": message_id, "type": "message", "role": "assistant",
-        "content": []});
-    if let Some(usage) = usage {
-        message["usage"] = usage;
-    }
+fn started_text_message(message_id: &str, usage: Option<Usage>) -> Vec<Reply> {
+    let mut message = Message::start(message_id, usage);
+    message.model = None;
     vec![
-        stream_event(json!({"type": "message_start", "message": message})),
-        stream_event(json!({"type": "content_block_start", "index": 0,
-            "content_block": {"type": "text", "text": ""}})),
-        stream_event(json!({"type": "content_block_delta", "index": 0,
-            "delta": {"type": "text_delta", "text": "partial"}})),
+        stream_event(Event::MessageStart { message }),
+        stream_event(Event::ContentBlockStart {
+            index: 0,
+            content_block: Block::Text {
+                text: String::new(),
+            },
+        }),
+        stream_event(Event::ContentBlockDelta {
+            index: 0,
+            delta: Delta::Text {
+                text: "partial".into(),
+            },
+        }),
     ]
 }
 
-fn start_usage() -> Value {
-    json!({"input_tokens": 4, "cache_creation_input_tokens": 245,
-            "cache_read_input_tokens": 42640,
-            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 245},
-            "output_tokens": 5, "service_tier": "standard", "inference_geo": "global",
-            "speed": "standard"})
-}
-
-fn stream_event(event: Value) -> Value {
-    json!({"type": "stream_event", "event": event, "parent_tool_use_id": null,
-            "uuid": uuid::Uuid::new_v4().to_string()})
-}
-
-fn aborted(terminal_reason: &str, usage: Option<Value>) -> Value {
-    let mut result = json!({"type": "result", "subtype": "error_during_execution",
-            "is_error": true, "duration_ms": 12000, "num_turns": 1,
-            "terminal_reason": terminal_reason, "uuid": uuid::Uuid::new_v4().to_string()});
-    if let Some(usage) = usage {
-        result["usage"] = usage;
+fn start_usage() -> Usage {
+    Usage {
+        input_tokens: Some(4),
+        cache_creation_input_tokens: Some(245),
+        cache_read_input_tokens: Some(42640),
+        output_tokens: 5,
     }
-    result
+}
+
+fn aborted(terminal_reason: &'static str, usage: Option<Usage>) -> Reply {
+    let mut reply = result_interrupted();
+    let result = reply.turn_result();
+    result.duration_ms = Some(12000);
+    result.terminal_reason = Some(terminal_reason);
+    result.usage = usage;
+    reply
 }
 
 /// Replay the thinking and text frames of a single API message. Both carry its initial usage.
-fn streamed_answer(stop_reason: Value, usage: Option<Value>) -> Vec<Value> {
-    let assistant = |block: Value, stop_reason: Value, usage: Option<Value>| {
-        let mut message = json!({"model": "claude-haiku-5-5",
-            "id": "msg_011ChCnyRjSJUDQ3HntynsZt", "type": "message", "role": "assistant",
-            "content": [block], "stop_reason": stop_reason, "stop_sequence": null,
-            "stop_details": null, "container": null, "context_management": null});
-        if let Some(usage) = usage {
-            message["usage"] = usage;
-        }
-        json!({"type": "assistant", "parent_tool_use_id": null,
-            "uuid": uuid::Uuid::new_v4().to_string(), "message": message})
+fn streamed_answer(stop_reason: Option<&'static str>, usage: Option<Usage>) -> Vec<Reply> {
+    let start = Message::start("msg_011ChCnyRjSJUDQ3HntynsZt", usage);
+    let assistant = |block, stop_reason| {
+        let mut message = start.clone();
+        message.stop_reason = Some(stop_reason);
+        message.assistant(block)
     };
-
-    let mut start = json!({"id": "msg_011ChCnyRjSJUDQ3HntynsZt", "type": "message",
-            "role": "assistant", "content": [], "model": "claude-haiku-5-5"});
-    if let Some(usage) = &usage {
-        start["usage"] = usage.clone();
-    }
+    let thinking = "Drafting the answer.";
+    let text = "A skip list is a set of sorted lists";
     vec![
-        stream_event(json!({"type": "message_start", "message": start})),
-        stream_event(json!({"type": "content_block_start", "index": 0,
-                "content_block": {"type": "thinking", "thinking": ""}})),
-        stream_event(json!({"type": "content_block_delta", "index": 0,
-                "delta": {"type": "thinking_delta", "thinking": "Drafting the answer."}})),
+        stream_event(Event::MessageStart {
+            message: start.clone(),
+        }),
+        stream_event(Event::ContentBlockStart {
+            index: 0,
+            content_block: Block::Thinking {
+                thinking: "",
+                signature: None,
+            },
+        }),
+        stream_event(Event::ContentBlockDelta {
+            index: 0,
+            delta: Delta::Thinking { thinking },
+        }),
         assistant(
-            json!({"type": "thinking", "thinking": "Drafting the answer.", "signature": ""}),
-            Value::Null,
-            usage.clone(),
+            Block::Thinking {
+                thinking,
+                signature: Some(""),
+            },
+            None,
         ),
-        stream_event(json!({"type": "content_block_stop", "index": 0})),
-        stream_event(json!({"type": "content_block_start", "index": 1,
-                "content_block": {"type": "text", "text": ""}})),
-        stream_event(json!({"type": "content_block_delta", "index": 1,
-                "delta": {"type": "text_delta", "text": "A skip list is a set of sorted lists"}})),
-        assistant(
-            json!({"type": "text", "text": "A skip list is a set of sorted lists"}),
-            stop_reason,
-            usage,
-        ),
+        stream_event(Event::ContentBlockStop { index: 0 }),
+        stream_event(Event::ContentBlockStart {
+            index: 1,
+            content_block: Block::Text {
+                text: String::new(),
+            },
+        }),
+        stream_event(Event::ContentBlockDelta {
+            index: 1,
+            delta: Delta::Text { text: text.into() },
+        }),
+        assistant(Block::Text { text: text.into() }, stop_reason),
     ]
 }
 
@@ -145,11 +154,16 @@ fn expected_usage(output: Option<u64>) -> [forge_provider_api::usage::TokenUsage
 /// Assistant frames repeat the initial output count even when they carry a stop reason.
 #[tokio::test]
 async fn interrupted_long_answer_never_reports_its_start_count() {
-    let zero = json!({"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0});
+    let zero = Usage {
+        input_tokens: Some(0),
+        cache_creation_input_tokens: Some(0),
+        cache_read_input_tokens: Some(0),
+        output_tokens: 0,
+    };
     for usage in [zero, start_usage()] {
-        for stop in [Value::Null, json!("end_turn")] {
+        for stop in [None, Some("end_turn")] {
             let frames = streamed_answer(stop, Some(start_usage()));
-            let result = aborted("aborted_streaming", Some(usage.clone()));
+            let result = aborted("aborted_streaming", Some(usage));
             let events = interrupted_turn_events(frames, result).await;
             assert_eq!(reported_usage(&events), expected_usage(None));
         }
@@ -159,23 +173,28 @@ async fn interrupted_long_answer_never_reports_its_start_count() {
 #[tokio::test]
 async fn interrupted_result_without_usage_reports_the_streamed_message_usage() {
     let mut frames = started_text_message("msg-1", Some(start_usage()));
-    frames.push(stream_event(
-        json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"},
-        "usage":{"output_tokens":412}}),
-    ));
+    frames.push(stream_event(Event::MessageDelta {
+        delta: Stop {
+            stop_reason: Some("end_turn"),
+        },
+        usage: Usage {
+            output_tokens: 412,
+            ..Usage::default()
+        },
+    }));
     let events = interrupted_turn_events(frames, aborted("aborted_streaming", None)).await;
     assert_eq!(reported_usage(&events), expected_usage(Some(412)));
 }
 
 #[tokio::test]
 async fn abandoned_stream_closing_delta_does_not_finalize_output() {
-    let mut frames = streamed_answer(Value::Null, Some(start_usage()));
-    frames.push(stream_event(json!({"type":"content_block_stop","index":1})));
-    frames.push(stream_event(
-        json!({"type":"message_delta", "delta":{"stop_reason":null},
-        "usage":start_usage()}),
-    ));
-    frames.push(stream_event(json!({"type":"message_stop"})));
+    let mut frames = streamed_answer(None, Some(start_usage()));
+    frames.push(stream_event(Event::ContentBlockStop { index: 1 }));
+    frames.push(stream_event(Event::MessageDelta {
+        delta: Stop { stop_reason: None },
+        usage: start_usage(),
+    }));
+    frames.push(stream_event(Event::MessageStop));
     let events =
         interrupted_turn_events(frames, aborted("aborted_streaming", Some(start_usage()))).await;
     assert_eq!(reported_usage(&events), expected_usage(None));
@@ -183,7 +202,7 @@ async fn abandoned_stream_closing_delta_does_not_finalize_output() {
 
 #[tokio::test]
 async fn missing_message_usage_never_confirms_an_aborted_results_output() {
-    let frames = streamed_answer(Value::Null, None);
+    let frames = streamed_answer(None, None);
     let events =
         interrupted_turn_events(frames, aborted("aborted_streaming", Some(start_usage()))).await;
     assert_eq!(reported_usage(&events), expected_usage(None));
@@ -196,8 +215,8 @@ async fn missing_message_usage_never_confirms_an_aborted_results_output() {
 /// turn's events. No interrupt marks the turn, as when the CLI ends it for a reason the adapter
 /// did not request or does not recognize.
 async fn ended_turn_events(
-    frames: Vec<Value>,
-    result: Value,
+    frames: Vec<Reply>,
+    result: Reply,
 ) -> Vec<forge_provider_api::ProviderEvent> {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(move || {
@@ -207,7 +226,7 @@ async fn ended_turn_events(
             let uuid = user_uuid(frame)?;
             let mut reply = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
             reply.extend(frames.clone());
-            if result["is_error"] == false {
+            if matches!(&result, Reply::Result(result) if !result.is_error) {
                 reply.push(lifecycle(&uuid, "completed"));
             }
             reply.push(result.clone());
@@ -224,7 +243,7 @@ async fn ended_turn_events(
 
 #[tokio::test]
 async fn unrecognized_abort_does_not_confirm_streaming_output() {
-    let frames = streamed_answer(Value::Null, Some(start_usage()));
+    let frames = streamed_answer(None, Some(start_usage()));
     let events = ended_turn_events(frames, aborted("aborted_by_user", Some(start_usage()))).await;
     assert_eq!(reported_usage(&events), expected_usage(None));
 }

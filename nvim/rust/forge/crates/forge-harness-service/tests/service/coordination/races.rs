@@ -1,6 +1,7 @@
 //! Exercise child callbacks while their parent and siblings retain independent authority.
 use super::*;
 use crate::descriptor;
+use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::turn::TurnState;
 use forge_provider_api::{
     AdapterActivity, InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart,
@@ -9,8 +10,28 @@ use forge_provider_api::{
     permissions::{PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget},
     turn::{TurnCompletionReason, TurnOutcome},
 };
-use forge_test::provider::{HeldTurn, call_tool, held_provider};
+use forge_test::provider::{HeldTurn, held_provider, query_tool};
 use forge_thread_identity::ScopeOwner;
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct ChildFrame<T> {
+    payload: ChildUpdate<T>,
+}
+
+#[derive(Deserialize)]
+struct ChildUpdate<T> {
+    kind: String,
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct ChildApproval {
+    execution_owner: forge_thread_identity::ThreadOwner,
+    #[serde(flatten)]
+    request: forge_harness::protocol::approval::PermissionApprovalRequest,
+}
 
 const COMPLETED: TurnOutcome = TurnOutcome::Completed {
     stop_reason: TurnCompletionReason::Normal,
@@ -20,22 +41,23 @@ const COMPLETED: TurnOutcome = TurnOutcome::Completed {
 async fn spawn(
     providers: &crate::MockProvider,
     parent: &HeldTurn,
-    access: &str,
+    access: SpawnAccess,
 ) -> Result<(String, HeldTurn)> {
     let (native, mut turns) = held_provider(descriptor());
     providers.child(crate::with_models(native)?);
-    let receipt = call_tool(
+    let admission: forge_harness::protocol::agent::Admission = query_tool(
         &parent.request,
         "agent_spawn",
-        json!({"profile":"worker", "text":"Inspect the sources", "access":access}),
+        SpawnAgentRequest {
+            access: Some(access),
+            ..worker("Inspect the sources")
+        },
     )
     .await?;
-    let id = receipt["agent"]["id"]
-        .as_str()
-        .with_context(|| format!("child rejected: {receipt}"))?;
+    let id = admission.agent.id;
     let turn = turns.recv().await.context("child never started")?;
-    assert_eq!(turn.request.thread_id, root_thread(id));
-    Ok((id.to_owned(), turn))
+    assert_eq!(turn.request.thread_id, root_thread(&id));
+    Ok((id, turn))
 }
 
 /// Verify the actual policies submitted to the planner and both classes of child.
@@ -46,25 +68,20 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
     providers.session(crate::with_models(native)?);
     let mut test = open(Test::new().provider(providers), 2).await?;
     let session = Some(test.session.as_str());
-    let state = test
-        .client
-        .call(session, "session.active.state.get", json!({}))
-        .await?;
-    let mut access = state["session"]["access"].clone();
-    access["read_access"] = json!("workspace");
-    access["write_access"] = json!("workspace");
+    let mut access = test
+        .store
+        .load_session(&test.session)?
+        .context("missing parent")?
+        .access;
+    access.read_access = forge_provider_api::access::DirectoryScope::Workspace;
+    access.write_access = forge_provider_api::access::WriteScope::Workspace;
     test.client
-        .call(
-            session,
-            "session.active.configure",
-            json!({"access":access}),
-        )
+        .rpc(session, ConfigureSession::default().access(access))
         .await?;
     test.client
-        .call(
+        .rpc(
             session,
-            "session.active.command.apply",
-            json!({"action":"plan","text":"Plan with subagents","operation_id":"plan"}),
+            forge_harness::protocol::SessionCommand::plan("plan", "Plan with subagents"),
         )
         .await?;
     let parent = turns.recv().await.context("missing planner")?;
@@ -83,8 +100,8 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
     };
     let draft = path("plan-workspaces");
     let baseline = path("plans");
-    let (_, writer) = spawn(&test.providers, &parent, "write").await?;
-    let (_, reader) = spawn(&test.providers, &parent, "read").await?;
+    let (_, writer) = spawn(&test.providers, &parent, SpawnAccess::Write).await?;
+    let (_, reader) = spawn(&test.providers, &parent, SpawnAccess::Read).await?;
     let workspace = test.state.path().to_string_lossy();
     for turn in [&parent, &writer, &reader] {
         let policy = &turn.request.configuration.access;
@@ -135,10 +152,13 @@ fn ask(turn: &HeldTurn) -> tokio::task::JoinHandle<PermissionResponse> {
 
 /// Observe pending approvals through the same tool available to a running parent.
 async fn awaiting(parent: &HeldTurn, target: &str) -> Result<bool> {
-    let activity = call_tool(&parent.request, "agent_activity", json!({"target":target})).await?;
-    activity["awaiting_approval"]
-        .as_bool()
-        .with_context(|| format!("missing approval state: {activity}"))
+    use forge_harness::agent::{ActivityRequest, AgentActivity};
+    let request = ActivityRequest {
+        target: target.to_owned(),
+        limit: None,
+    };
+    let reply: AgentActivity = query_tool(&parent.request, "agent_activity", request).await?;
+    Ok(reply.awaiting_approval)
 }
 
 /// The provider's authority can retire before its callback reads the coordinator's cancellation.
@@ -167,8 +187,8 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
         .submit(&test.session, "delegate", "Inspect both modules")
         .await?;
     let parent = turns.recv().await.context("missing parent")?;
-    let (first_id, first) = spawn(&test.providers, &parent, "read").await?;
-    let (sibling_id, sibling) = spawn(&test.providers, &parent, "read").await?;
+    let (first_id, first) = spawn(&test.providers, &parent, SpawnAccess::Read).await?;
+    let (sibling_id, sibling) = spawn(&test.providers, &parent, SpawnAccess::Read).await?;
 
     // A pending permission changes the child's activity without altering its native history.
     let mut answers = Vec::new();
@@ -184,7 +204,7 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
         };
         let mut answer = ask(turn);
         let requested = tokio::select! {
-            frame = test.client.wait_for_frame(|frame| frame["payload"]["kind"] == "approval_requested") => frame?,
+            frame = test.client.wait_for_frame(|frame| ChildFrame::<serde::de::IgnoredAny>::deserialize(frame).is_ok_and(|frame| frame.payload.kind == "approval_requested")) => frame?,
             result = &mut answer => anyhow::bail!("child permission returned before asking: {result:?}"),
         };
         let saved = test
@@ -192,28 +212,28 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             .load_exchange(task)?
             .context("child disappeared")?;
         assert_eq!(serde_json::to_value(saved.turn)?, before);
-        let data = &requested["payload"]["data"];
+        let approval = ChildFrame::<ChildApproval>::deserialize(&requested)?
+            .payload
+            .data;
+        let forge_harness::protocol::approval::ApprovalScope::Item {
+            turn_id, item_id, ..
+        } = &approval.request.scope
+        else {
+            anyhow::bail!("child approval did not identify the tool item");
+        };
+        assert_eq!(turn_id.as_str(), turn.request.turn_id.as_str());
+        assert_eq!(item_id.as_str(), "probe");
         assert_eq!(
-            data["scope"]["Item"]["turn_id"],
-            turn.request.turn_id.as_str(),
-            "{data}"
-        );
-        assert_eq!(data["scope"]["Item"]["item_id"], "probe");
-        assert_eq!(
-            data["execution_owner"]["agent_id"],
-            turn.request.scope.owner().agent_id().as_str()
+            approval.execution_owner.agent_id(),
+            turn.request.scope.owner().agent_id()
         );
         assert!(awaiting(&parent, target).await?);
-        answers.push((answer, data.clone()));
+        answers.push((answer, approval.request));
     }
 
     // The first cancellation must preserve the other callback and its activity marker.
     test.client
-        .call(
-            Some(&test.session),
-            INTERRUPT,
-            json!({"operation_id":"interrupt","target":first_id}),
-        )
+        .rpc(Some(&test.session), Interrupt::new("interrupt", &first_id))
         .await?;
     assert_revoked(answers.remove(0).0.await?);
     let (answer, request) = answers.remove(0);
@@ -221,34 +241,62 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     assert!(!awaiting(&parent, &first_id).await?);
     assert!(awaiting(&parent, &sibling_id).await?);
     // A stopped child suppresses further observations. The sibling still owns its original request.
-    let resolved = test.client.call(Some(&test.session), "session.active.approval.resolve", json!({
-        "approval_id":request["request_id"],
-        "answer_list":[{"item_id":request["targets"][0]["target_id"],"choice_id":"allow_once"}]
-    })).await?;
-    assert_eq!(resolved["resolved"], true);
+    use forge_harness::protocol::approval::{ApprovalAnswer, Resolve};
+    let resolved = test
+        .client
+        .rpc(
+            Some(&test.session),
+            Resolve {
+                approval_id: request.request_id.as_str().into(),
+                answer_list: vec![ApprovalAnswer {
+                    item_id: request.targets[0].target_id.as_str().into(),
+                    choice_id: "allow_once".into(),
+                }],
+            },
+        )
+        .await?;
+    assert!(resolved.resolved);
     assert!(matches!(answer.await?, PermissionResponse::Allow));
     let resolved = test
         .client
-        .wait_for_frame(|frame| frame["payload"]["kind"] == "approval_resolved")
+        .wait_for_frame(|frame| {
+            ChildFrame::<serde::de::IgnoredAny>::deserialize(frame)
+                .is_ok_and(|frame| frame.payload.kind == "approval_resolved")
+        })
         .await?;
-    assert_eq!(
-        resolved["payload"]["data"]["request_id"],
-        request["request_id"]
-    );
+    let resolved =
+        ChildFrame::<forge_harness::provider::PermissionApprovalResolution>::deserialize(
+            &resolved,
+        )?;
+    assert_eq!(resolved.payload.data.request_id, request.request_id);
     assert!(!awaiting(&parent, &sibling_id).await?);
     sibling.finish(TurnOutcome::uncertain_failure())?;
     test.client
         .wait_for_frame(|frame| {
-            frame["payload"]["kind"] == "agent_updated"
-                && frame["payload"]["data"]["summary"][&sibling_id]["state"] == "failed"
+            ChildFrame::<forge_harness::protocol::input::AgentState>::deserialize(frame).is_ok_and(
+                |frame| {
+                    frame.payload.kind == "agent_updated"
+                        && frame
+                            .payload
+                            .data
+                            .summary
+                            .get(&sibling_id)
+                            .is_some_and(|agent| {
+                                matches!(
+                                    agent.state,
+                                    forge_harness::broker::AgentSummaryState::Exchange(
+                                        ExchangeState::Failed
+                                    )
+                                )
+                            })
+                },
+            )
         })
         .await?;
-    assert!(
-        !test
-            .client
-            .buffered_frames()
-            .any(|frame| frame["payload"]["kind"] == "approval_requested")
-    );
+    assert!(!test.client.buffered_frames().any(|frame| {
+        ChildFrame::<serde::de::IgnoredAny>::deserialize(frame)
+            .is_ok_and(|frame| frame.payload.kind == "approval_requested")
+    }));
     let tasks = wait_for_children(&test.store, &test.session, 2).await?;
     assert!(
         tasks
@@ -282,12 +330,10 @@ async fn background_terminal(stop: bool) -> Result<()> {
     test.providers.child(crate::with_models(native.clone())?);
     let receipt = test
         .client
-        .call(Some(&test.session), START, assignment("background"))
+        .rpc(Some(&test.session), assignment("background"))
         .await?;
-    let agent = receipt["agent"]["id"].as_str().context("missing child")?;
-    let task = receipt["task"]["id"]
-        .as_str()
-        .context("missing assignment")?;
+    let agent = &receipt.agent.id;
+    let task = &receipt.task.id;
     let turn = turns.recv().await.context("child did not start")?;
     let scope = turn.request.scope.clone();
     let binding = native.opening_binding(&scope.owner()).await?;
@@ -305,7 +351,7 @@ async fn background_terminal(stop: bool) -> Result<()> {
             name: "exec".into(),
             title: "Background terminal".into(),
             semantics: Default::default(),
-            arguments: InspectableArguments::new(Value::Null),
+            arguments: InspectableArguments::absent(),
         })),
         ItemEvent::Tool {
             event: ToolItemEvent::ExecutionStarted,
@@ -361,11 +407,7 @@ async fn background_terminal(stop: bool) -> Result<()> {
     // Release the original invocation through its retained sink or interrupt the child.
     if stop {
         test.client
-            .call(
-                Some(&test.session),
-                INTERRUPT,
-                json!({"operation_id":"stop","target":agent}),
-            )
+            .rpc(Some(&test.session), Interrupt::new("stop", agent))
             .await?;
     } else {
         native

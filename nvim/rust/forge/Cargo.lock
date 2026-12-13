@@ -1074,6 +1074,7 @@ dependencies = [
  "forge-harness-service",
  "forge-markdown",
  "forge-protocol",
+ "forge-provider-api",
  "forge-providers",
  "forge-source-view",
  "forge-spelling",
@@ -1404,6 +1405,7 @@ dependencies = [
  "forge-test",
  "forge-test-support",
  "forge-thread-identity",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1713,8 +1715,10 @@ name = "forge-provider-mock"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "forge-checks",
  "forge-provider-api",
  "forge-provider-runtime",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",
@@ -1731,6 +1735,7 @@ dependencies = [
  "forge-test-support",
  "futures-util",
  "junction",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -1809,7 +1814,6 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "serde",
- "serde_json",
  "tokio",
 ]
 
@@ -1901,8 +1905,10 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "forge-thread-identity",
+ "forge-tools",
  "futures-util",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1913,6 +1919,7 @@ dependencies = [
 name = "forge-test-support"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",

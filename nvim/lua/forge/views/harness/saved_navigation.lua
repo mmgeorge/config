@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local replica = require("forge.buffer")
 local client = require("forge.client")
@@ -191,9 +192,9 @@ function M.open_message(address, source_window)
   local live = session.harness_by_id[address.session_id]
   local destination = live_destination(live)
   local function resolve_message(done)
-    client.request({ session_id = address.session_id, method = "session.transcript.get", params = {
+    rpc.session.transcript_get(address.session_id, {
       width = require("forge.width").capture(source_window), focus = focus,
-    } }, function(result, failure)
+    }, function(result, failure)
       if not current() then return end
       generation = client.host_get_generation()
       if failure or not result or not result.session or result.session.id ~= address.session_id

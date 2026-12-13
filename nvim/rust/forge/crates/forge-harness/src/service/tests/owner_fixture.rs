@@ -1,9 +1,9 @@
 use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
+use crate::protocol::input::{ApplyInput, InputIntent};
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
 use forge_protocol::outbound::MessageSender;
-use serde_json::json;
 use std::sync::Arc;
 
 /// Keep real owner admission and held generic provider work under deterministic test control.
@@ -45,8 +45,21 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
     let (sink, output) = forge_protocol::outbound::channel();
     let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
-    service.dispatch(Some(session.clone()), Request { id: 2, method: "session.active.input.apply".into(),
-        params: json!({"id":"original-owner-input","action":{"kind":"submit","message":{"id":"original-owner-input","text":"Keep this transcript through configuration","intent":"auto","attachments":[]}}}) }, &sink).await?;
+    service
+        .dispatch(
+            Some(session.clone()),
+            Request {
+                id: 2,
+                method: "session.active.input.apply".into(),
+                params: serde_json::to_value(ApplyInput::submit(
+                    "original-owner-input",
+                    "Keep this transcript through configuration",
+                    InputIntent::Auto,
+                ))?,
+            },
+            &sink,
+        )
+        .await?;
     script
         .dispatch(
             &session,

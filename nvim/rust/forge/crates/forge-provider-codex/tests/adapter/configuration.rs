@@ -6,7 +6,7 @@ async fn invalidate(
     provider: &impl Provider,
     session: &Session,
     socket: &mut Socket,
-    reply: Value,
+    reply: Reply<'_>,
 ) -> ProviderError {
     let peer = async {
         no_background_terminals(socket).await;
@@ -15,10 +15,12 @@ async fn invalidate(
         answer_native_request(
             &mut replacement,
             "initialize",
-            json!({"result":{"userAgent":"codex/0.167.0"}}),
+            Reply::Result(peer::Initialize {
+                user_agent: Some("codex/0.167.0"),
+            }),
         )
         .await;
-        assert_eq!(receive(&mut replacement).await["method"], "initialized");
+        assert_eq!(receive(&mut replacement).await.method, "initialized");
         answer_native_request(&mut replacement, "config/read", reply).await;
         replacement
     };
@@ -36,14 +38,10 @@ async fn provider_error_message_survives_configuration_handoff() {
 
     for message in [None, Some("configuration refused")] {
         let (provider, session, _events, mut socket) = open_durable().await;
-        let reply = json!({"error":{"code":-32602,"message":message}});
+        let reply = error(-32602, message);
         let (result, _) = tokio::join!(
             provider.thread_configure(context(), &session.binding.id, configuration()),
-            answer_native_request(
-                &mut socket,
-                "thread/backgroundTerminals/list",
-                reply.clone()
-            )
+            answer_native_request(&mut socket, "thread/backgroundTerminals/list", reply)
         );
         let preflight = result.expect_err("preflight must fail");
         assert_eq!(preflight.message(), message);
@@ -76,7 +74,7 @@ async fn duplicate_resume_is_excluded_until_invalidated_history_owner_is_collect
         &provider,
         &session,
         &mut socket,
-        json!({"error":{"code":-32602,"message":"configuration refused"}}),
+        error(-32602, Some("configuration refused")),
     )
     .await;
     let request = |owner| SessionRequest {

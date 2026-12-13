@@ -1,10 +1,10 @@
 //! Queue behavior for the next provider invocation in a specific session.
 use super::step;
 use crate::client::Client;
-use anyhow::{Context, Result};
-use forge_provider_api::testing::TestHoldId;
+use anyhow::Result;
+use forge_harness::provider::mock_response::{MockReply, MockResponseCommand};
 use forge_provider_api::testing::{
-    TestControlCommand, TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
 };
 
 pub struct ProviderTurn<'a> {
@@ -13,44 +13,43 @@ pub struct ProviderTurn<'a> {
 }
 
 impl ProviderTurn<'_> {
-    async fn control(&mut self, command: TestControlCommand) -> Result<serde_json::Value> {
-        self.client
-            .mock(self.session, serde_json::to_value(command)?)
-            .await
+    async fn control(&mut self, command: MockResponseCommand) -> Result<MockReply> {
+        self.client.mock(self.session, command).await
     }
 
     pub async fn hold_interrupt(&mut self) -> Result<()> {
-        self.control(TestControlCommand::HoldInterrupt).await?;
+        self.control(MockResponseCommand::HoldInterrupt).await?;
         Ok(())
     }
 
     pub async fn hold_steer(&mut self) -> Result<()> {
-        self.control(TestControlCommand::HoldSteer).await?;
+        self.control(MockResponseCommand::HoldSteer).await?;
         Ok(())
     }
 
     pub async fn hold_rewind(&mut self) -> Result<String> {
-        let result = self.control(TestControlCommand::HoldRewind).await?;
-        Ok(result["id"]
-            .as_str()
-            .context("missing rewind hold")?
-            .to_owned())
+        let MockReply::Held { id } = self.control(MockResponseCommand::HoldRewind).await? else {
+            anyhow::bail!("missing rewind hold")
+        };
+        Ok(id)
     }
 
     pub async fn cancel_hold(&mut self, id: &str) -> Result<()> {
-        self.control(TestControlCommand::Cancel {
-            id: TestHoldId::new(id)?,
-        })
-        .await?;
+        self.control(MockResponseCommand::Cancel { id: id.into() })
+            .await?;
         Ok(())
     }
 
-    pub async fn history(&mut self) -> Result<serde_json::Value> {
-        self.control(TestControlCommand::History).await
+    pub async fn history(&mut self) -> Result<Vec<String>> {
+        let MockReply::History { checkpoints } = self.control(MockResponseCommand::History).await?
+        else {
+            anyhow::bail!("missing provider checkpoints")
+        };
+        Ok(checkpoints)
     }
 
     pub async fn decline_compaction(&mut self, explanation: &str) -> Result<()> {
-        self.control(TestControlCommand::DeclineCompaction {
+        self.control(MockResponseCommand::DeclineCompaction {
             explanation: explanation.into(),
         })
         .await?;
@@ -95,7 +94,7 @@ impl ProviderTurn<'_> {
     }
 
     async fn enqueue(&mut self, script: TestPromptScript) -> Result<()> {
-        self.control(TestControlCommand::Script { script }).await?;
+        self.control(MockResponseCommand::Script { script }).await?;
         Ok(())
     }
 }

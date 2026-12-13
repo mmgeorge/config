@@ -11,6 +11,30 @@ use crate::identity::DisplayRegistry;
 use crate::output::OutputDocument;
 use crate::sections::SectionProjection;
 const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+/// Identify the prompt document, when present, and the attempt whose state changed.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct SubmissionUpdate {
+    pub document: Option<String>,
+    pub token: u64,
+    pub state: SendAttemptState,
+}
+
+/// Describe how a submission changes the editor's pending draft.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendAttemptState {
+    Accepted,
+    Rejected,
+    Retracted,
+}
+
+/// Pair the original navigation input with the closest available prompt.
+#[derive(serde::Serialize)]
+pub struct PromptNavigation {
+    input: DocumentInput,
+    anchor: Option<forge_buffer::block::BlockAnchor>,
+}
+
 /// Whether a target keeps its identity across a document revision.
 pub enum Activation {
     CurrentRevision,
@@ -168,7 +192,7 @@ impl<Activity> OpenPresentation<Activity> {
         &self,
         input: DocumentInput,
         previous: bool,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<PromptNavigation> {
         let current = self
             .transcript
             .document
@@ -198,11 +222,13 @@ impl<Activity> OpenPresentation<Activity> {
                 .find(|(index, _)| *index > current)
                 .or_else(|| prompt.last())
         };
-        Ok(
-            serde_json::json!({"input":input,"anchor":selected.map(|(_, id)| forge_buffer::block::BlockAnchor {
-                block:(*id).clone(),position:forge_buffer::block::TextPosition {row:0,column:0}
-            })}),
-        )
+        Ok(PromptNavigation {
+            input,
+            anchor: selected.map(|(_, id)| forge_buffer::block::BlockAnchor {
+                block: (*id).clone(),
+                position: forge_buffer::block::TextPosition { row: 0, column: 0 },
+            }),
+        })
     }
 
     pub fn begin_submission(&mut self, token: u64) -> Result<()> {
@@ -224,7 +250,7 @@ impl<Activity> OpenPresentation<Activity> {
         document: &DocumentId,
         token: u64,
         admitted: bool,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<SubmissionUpdate>> {
         if &self.transcript_id != document || self.pending_submission != Some(token) {
             return Ok(None);
         }
@@ -233,22 +259,26 @@ impl<Activity> OpenPresentation<Activity> {
             return Ok(None);
         }
         self.accepted_submission = Some(token);
-        Ok(Some(
-            serde_json::json!({"document":document,"token":token,"state":"accepted"}),
-        ))
+        Ok(Some(SubmissionUpdate {
+            document: Some(document.0.clone()),
+            token,
+            state: SendAttemptState::Accepted,
+        }))
     }
     pub fn retract_submission(
         &mut self,
         document: &DocumentId,
         token: u64,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<SubmissionUpdate>> {
         if &self.transcript_id != document || self.accepted_submission != Some(token) {
             return Ok(None);
         }
         self.accepted_submission = None;
-        Ok(Some(
-            serde_json::json!({"document":document,"token":token,"state":"retracted"}),
-        ))
+        Ok(Some(SubmissionUpdate {
+            document: Some(document.0.clone()),
+            token,
+            state: SendAttemptState::Retracted,
+        }))
     }
     pub fn sync(
         &self,

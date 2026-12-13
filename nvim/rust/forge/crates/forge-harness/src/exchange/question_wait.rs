@@ -1,5 +1,6 @@
 //! Retain question-wait observation and retirement independently of caller intake capacity.
 
+use crate::exchange::diagnostics::ExchangeTrace;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
@@ -321,10 +322,13 @@ impl QuestionWaits {
             trace.record(
                 session,
                 "exchange.question_wait.retired",
-                serde_json::json!({
-                    "wait_id":retired.id.0.to_string(),"question_ids":registration.questions,"question_count":registration.questions.len(),
-                    "outcome":retired.end.name(),"update_step":step,
-                }),
+                ExchangeTrace::WaitRetired {
+                    wait_id: retired.id.0.to_string(),
+                    question_ids: &registration.questions,
+                    question_count: registration.questions.len(),
+                    outcome: retired.end.name(),
+                    update_step: step,
+                },
             );
             self.active.remove(&retired.id);
             if let Some(retired) = self.retained.pop_front()
@@ -422,9 +426,12 @@ impl QuestionWaits {
         trace.record(
             session,
             "exchange.question_wait.registered",
-            serde_json::json!({
-                "wait_id":id.0.to_string(),"question_ids":questions,"question_count":questions.len(),"update_step":step,
-            }),
+            ExchangeTrace::WaitRegistered {
+                wait_id: id.0.to_string(),
+                question_ids: &questions,
+                question_count: questions.len(),
+                update_step: step,
+            },
         );
         local.into_owned(QuestionWaitRetirement {
             report: Some(report),

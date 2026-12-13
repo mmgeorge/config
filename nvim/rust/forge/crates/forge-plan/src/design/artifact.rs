@@ -1459,12 +1459,13 @@ mod test {
     /// target at its line and lists the valid targets.
     #[test]
     fn submission_refuses_a_test_target_that_names_no_test_check() -> Result<()> {
-        let config: forge_checks::CheckConfig = serde_json::from_value(serde_json::json!({
-            "test":{"action":{"label":"Vitest","category":"test",
-                "adapter":{"script":{"command":["unused"]}}}},
-            "lint":{"action":{"label":"ESLint","category":"lint",
-                "adapter":{"script":{"command":["unused"]}}}}
-        }))?;
+        let config = forge_checks::CheckConfig {
+            version: 2,
+            definitions: vec![
+                crate::design::review_check("lint", "ESLint", forge_checks::CheckCategory::Lint),
+                crate::design::review_check("test", "Vitest", forge_checks::CheckCategory::Test),
+            ],
+        };
         let target_diagnostics = |target: &str| -> Result<Vec<DeclarationDiagnostic>> {
             let mut design = DeclarationDesign::default();
             design.artifact_text.insert(

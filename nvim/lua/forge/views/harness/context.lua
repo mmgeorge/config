@@ -1,4 +1,5 @@
 local client = require("forge.client")
+local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local session = require("forge.session")
 local source_actions = require("forge.views.harness.source_actions")
@@ -31,7 +32,6 @@ local M = {}
 ---@field open_source fun(path: string)
 ---@field fold fun(view: ForgeContextView, row: ForgeContextRow)
 
-local snapshot_method = "session.active.provider.context.get"
 local provider_label = { claude = "Claude Code", codex = "Codex", copilot = "Copilot", antigravity = "Antigravity" }
 local category_evidence = { deferred = "Deferred", reserved = "Reserved", free = "Free", unknown = "Unknown inclusion" }
 local entry_evidence = { attributed = "In context", loaded = "Loaded", deferred = "Deferred", listing_included = "Listing included" }
@@ -374,11 +374,7 @@ local function load_server_details(view, name)
   local pending = { loading = true }
   view.server_details[name] = pending
   picker.update(render_snapshot(view))
-  client.request({
-    method = snapshot_method,
-    session_id = view.session_id,
-    params = { kind = "mcp_server", target = catalog, name = name },
-  }, function(reply, failure)
+  rpc.active.provider_context_get(view.session_id, { kind = "mcp_server", target = catalog, name = name }, function(reply, failure)
     if not view.current() or view.server_details[name] ~= pending then return end
     if failure then
       view.server_details[name] = { notice = failure }
@@ -436,7 +432,7 @@ function M.open(state, host)
     end,
   }
   picker.open(picker_spec(view, view.provider_name, { { label = "Collecting context…" } }))
-  client.request({ session_id = session_id, method = snapshot_method, params = { kind = "snapshot" } }, function(reply, failure)
+  rpc.active.provider_context_get(session_id, { kind = "snapshot" }, function(reply, failure)
     if not view.current() then return end
     if failure then
       picker.update(picker_spec(view, view.provider_name, {

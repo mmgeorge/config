@@ -1,11 +1,11 @@
 use super::AcpConnection;
+use agent_client_protocol::schema::v1::PromptRequest;
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{
     FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
     ProviderPhase, RecoveryToken,
 };
 use forge_provider_runtime::error::{failure, reject_before_dispatch};
-use serde_json::Value;
 use std::sync::Arc;
 
 /// Select the ACP v1 operation whose response provides delivery evidence.
@@ -69,7 +69,7 @@ impl AcpConnection {
     pub(super) async fn submit(
         &self,
         kind: AcpSubmission,
-        parameter: Value,
+        parameter: PromptRequest,
         receipt: Option<Arc<dyn InputReceipt>>,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&super::connection::PromptCancellation>,
@@ -98,7 +98,7 @@ impl AcpConnection {
     async fn submit_and_accept(
         &self,
         kind: AcpSubmission,
-        parameter: Value,
+        parameter: PromptRequest,
         receipt: Option<Arc<dyn InputReceipt>>,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
         cancellation: Option<&super::connection::PromptCancellation>,
@@ -107,10 +107,7 @@ impl AcpConnection {
     ) -> Result<super::response::NativePromptEnd, ProviderError> {
         let method = kind.method();
         let operation = kind.operation();
-        let session_id = parameter["sessionId"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| failure(operation, ProviderFailureKind::Rejected))?;
+        let session_id = parameter.session_id.0.clone();
         let sending_checkpoint = receipt
             .as_ref()
             .map(|receipt| checkpoint(false, method, &session_id, receipt.as_ref(), operation))
@@ -250,10 +247,23 @@ fn checkpoint(
     operation: ProviderOperation,
 ) -> Result<RecoveryToken, ProviderError> {
     let attempt = receipt.attempt_id()?;
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "version":2,"accepted":accepted,"method":method,"session":session_id,
-        "submission":receipt.id().as_str(),"attempt":attempt.as_str(),
-    }))
+    #[derive(serde::Serialize)]
+    struct Checkpoint<'a> {
+        accepted: bool,
+        attempt: &'a str,
+        method: &'a str,
+        session: &'a str,
+        submission: &'a str,
+        version: u8,
+    }
+    let bytes = serde_json::to_vec(&Checkpoint {
+        accepted,
+        attempt: attempt.as_str(),
+        method,
+        session: session_id,
+        submission: receipt.id().as_str(),
+        version: 2,
+    })
     .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
     RecoveryToken::new(bytes).map_err(Into::into)
 }

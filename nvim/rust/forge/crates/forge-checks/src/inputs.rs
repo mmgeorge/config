@@ -121,7 +121,7 @@ pub(super) fn resolve(
                     CheckInputSource::Workspace => {
                         Value::String(workspace.to_string_lossy().into_owned())
                     }
-                    CheckInputSource::ChangedFiles => serde_json::json!(files),
+                    CheckInputSource::ChangedFiles => Value::from(files.to_vec()),
                 })
             })
             .or_else(|| input.default.clone());

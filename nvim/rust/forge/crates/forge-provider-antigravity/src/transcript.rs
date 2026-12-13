@@ -189,6 +189,7 @@ impl TranscriptReplies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_fixture_test::transcript_line;
     use std::io::Write;
 
     /// A cursor excludes prior invocations and preserves a trailing prefix without a known boundary.
@@ -198,7 +199,7 @@ mod tests {
         let path = directory.path().join("transcript.jsonl");
         std::fs::write(
             &path,
-            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"stale\"}\n",
+            format!("{}\n", transcript_line("PLANNER_RESPONSE", "stale")),
         )
         .unwrap();
         let cursor = TranscriptCursor::capture(&path).await.unwrap();
@@ -207,12 +208,7 @@ mod tests {
             .open(&path)
             .unwrap();
         for (kind, content) in [("USER_INPUT", "new"), ("PLANNER_RESPONSE", "reply")] {
-            writeln!(
-                file,
-                "{}",
-                serde_json::json!({"type":kind,"status":"DONE","content":content})
-            )
-            .unwrap();
+            writeln!(file, "{}", transcript_line(kind, content)).unwrap();
         }
         assert!(
             cursor
@@ -224,7 +220,8 @@ mod tests {
         );
 
         let cursor = TranscriptCursor::capture(&path).await.unwrap();
-        write!(file, "{{\"type\":\"USER_INPUT\"").unwrap();
+        let torn = transcript_line("USER_INPUT", "next");
+        file.write_all(&torn.as_bytes()[..torn.len() - 1]).unwrap();
         assert!(cursor.replies().await.is_none());
     }
 
@@ -241,17 +238,11 @@ mod tests {
             ("PLANNER_RESPONSE", "完了"),
             ("USER_INPUT", "steer"),
         ] {
-            write!(
-                file,
-                "{}\r\n",
-                serde_json::json!({"type":kind,"status":"DONE","content":content})
-            )
-            .unwrap();
+            write!(file, "{}\r\n", transcript_line(kind, content)).unwrap();
         }
-        file.write_all(
-            b"{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"\xe7\xb6",
-        )
-        .unwrap();
+        let torn = transcript_line("PLANNER_RESPONSE", "継続");
+        let end = torn.find('継').unwrap() + 2;
+        file.write_all(&torn.as_bytes()[..end]).unwrap();
         let streamed = "完了\n\n継続\n\n…";
         assert!(
             completed_cursor

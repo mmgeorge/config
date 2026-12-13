@@ -351,6 +351,16 @@ struct ResolutionWork {
     module_probes: usize,
 }
 
+#[derive(serde::Serialize)]
+struct ResolutionStatistics<'a> {
+    #[serde(flatten)]
+    work: &'a ResolutionWork,
+    files: usize,
+    packages: usize,
+    pending_modules: usize,
+    bytes: usize,
+}
+
 impl DeclarationResolver {
     /// Reuse a snapshot's parsed declaration evidence without another source read.
     pub fn index(&self, path: &str) -> Option<Arc<DeclarationIndex>> {
@@ -490,12 +500,17 @@ impl DeclarationResolver {
 
     /// Capture graph size and aggregate traversal work without recording source text.
     pub fn statistics(&self) -> serde_json::Value {
-        let mut statistics = serde_json::to_value(&self.work).unwrap_or_default();
-        statistics["files"] = serde_json::json!(self.file.len());
-        statistics["packages"] = serde_json::json!(self.package.len());
-        statistics["pending_modules"] = serde_json::json!(self.pending_module.len());
-        statistics["bytes"] = serde_json::json!(self.bytes);
-        statistics
+        serde_json::to_value(self.resolution_statistics()).unwrap_or_default()
+    }
+
+    fn resolution_statistics(&self) -> ResolutionStatistics<'_> {
+        ResolutionStatistics {
+            work: &self.work,
+            files: self.file.len(),
+            packages: self.package.len(),
+            pending_modules: self.pending_module.len(),
+            bytes: self.bytes,
+        }
     }
 
     fn read(&self, path: &Path) -> Option<String> {
@@ -531,7 +546,15 @@ impl DeclarationResolver {
         let read_started = Instant::now();
         let Some(text) = self.read(&path) else {
             if let Some(stage) = stage {
-                stage.complete(serde_json::json!({"path":path,"available":false}));
+                #[derive(serde::Serialize)]
+                struct MissingFile<'a> {
+                    path: &'a Path,
+                    available: bool,
+                }
+                stage.complete(MissingFile {
+                    path: &path,
+                    available: false,
+                });
             }
             return Ok(false);
         };
@@ -582,11 +605,31 @@ impl DeclarationResolver {
             self.work.file_read_ms += read_ms;
             self.work.file_parse_ms += parse_ms;
             self.work.file_extract_ms += extract_ms;
-            stage.complete(
-                serde_json::json!({"path":path,"package":package,"module":module,
-                "available":true,"bytes":text.len(),"cached":cache_hit,"read_ms":read_ms,
-                "parse_ms":parse_ms,"extract_ms":extract_ms,"load_ms":load_ms}),
-            );
+            #[derive(serde::Serialize)]
+            struct FileLoad<'a> {
+                path: &'a Path,
+                package: &'a str,
+                module: &'a [String],
+                available: bool,
+                bytes: usize,
+                cached: bool,
+                read_ms: f64,
+                parse_ms: f64,
+                extract_ms: f64,
+                load_ms: f64,
+            }
+            stage.complete(FileLoad {
+                path: &path,
+                package,
+                module,
+                available: true,
+                bytes: text.len(),
+                cached: cache_hit,
+                read_ms,
+                parse_ms,
+                extract_ms,
+                load_ms,
+            });
         }
         Ok(true)
     }
@@ -927,13 +970,24 @@ impl DeclarationResolver {
             unverified("cursor is not on a declaration type or import")
         })();
         if let Some(stage) = stage {
-            let mut details = self.statistics();
-            details["path"] = serde_json::json!(path);
-            details["line"] = serde_json::json!(line);
-            details["column"] = serde_json::json!(column);
-            details["loaded_files"] = serde_json::json!(self.file.len() - before_files);
-            details["resolution"] = serde_json::to_value(&result).unwrap_or_default();
-            stage.complete(details);
+            #[derive(serde::Serialize)]
+            struct ResolutionDetails<'a> {
+                #[serde(flatten)]
+                statistics: ResolutionStatistics<'a>,
+                path: &'a str,
+                line: u32,
+                column: u32,
+                loaded_files: usize,
+                resolution: &'a DeclarationResolution,
+            }
+            stage.complete(ResolutionDetails {
+                statistics: self.resolution_statistics(),
+                path,
+                line,
+                column,
+                loaded_files: self.file.len() - before_files,
+                resolution: &result,
+            });
         }
         result
     }

@@ -67,22 +67,24 @@ async fn plan_discussion_places_the_image_before_instructions_and_user_text() {
     until_completed(&mut opened.events).await;
 
     let prompt = &launcher.frames("user")[0];
-    assert_eq!(prompt["client_composed"], true);
-    assert!(prompt["uuid"].is_string());
-    assert_eq!(prompt["origin"]["kind"], "human");
-    let content = prompt["message"]["content"].as_array().unwrap();
+    assert_eq!(prompt.client_composed, Some(true));
+    assert!(!prompt.uuid.is_empty());
+    assert_eq!(prompt.origin.kind, "human");
+    let content = &prompt.message.content;
     assert_eq!(content.len(), 4);
-    assert_eq!(content[0]["text"], "image context");
-    let instructions = content[2]["text"].as_str().unwrap();
+    assert_eq!(content[0].text(), "image context");
+    let instructions = content[2].text();
     assert!(
         instructions.starts_with("<forge>\n<instructions>\nContinue discussing the active plan")
     );
     assert!(instructions.ends_with("</task>\n</forge>"));
-    assert_eq!(content[3]["text"], "why?");
-    assert_eq!(
-        content[1],
-        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}}),
-    );
+    assert_eq!(content[3].text(), "why?");
+    let peer::PromptBlock::Image { source } = &content[1] else {
+        panic!("expected image")
+    };
+    assert_eq!(source.kind, "base64");
+    assert_eq!(source.media_type, "image/png");
+    assert_eq!(source.data, "AQID");
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -97,24 +99,11 @@ async fn context_inspection_preserves_claude_attribution() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let launcher = PeerLauncher::new(|| {
         Box::new(|frame| {
-            (frame["request"]["subtype"] == "get_context_usage").then(|| {
-                vec![success(frame["request_id"].clone(), json!({
-                    "totalTokens": 174, "maxTokens": 1000,
-                    "categories": [
-                        {"id":"messages", "name":"Localized messages", "tokens":120, "kind":"used"},
-                        {"name":"Memory files", "tokens":25},
-                        {"id":"skills", "name":"Skills", "tokens":9, "kind":"used"},
-                        {"id":"mcp_tools", "name":"MCP tools", "tokens":20, "kind":"used"},
-                        {"id":"mcp_tools_deferred", "name":"Deferred MCP tools", "tokens":81, "kind":"deferred"}
-                    ],
-                    "memoryFiles":[{"path":"CLAUDE.md","type":"Project","tokens":25}],
-                    "skills":{"skillFrontmatter":[{"name":"review","tokens":9}]},
-                    "mcpTools":[
-                        {"name":"read","serverName":"files","tokens":7,"isLoaded":true},
-                        {"name":"list","serverName":"files","tokens":13,"isLoaded":true},
-                        {"name":"search","serverName":"files","tokens":81,"isLoaded":false}
-                    ]
-                }))]
+            (frame.request.subtype == "get_context_usage").then(|| {
+                vec![success(
+                    frame.request_id.clone(),
+                    ControlResult::context_breakdown(),
+                )]
             })
         })
     });
@@ -170,10 +159,18 @@ fn instruction_peer(workspace: &std::path::Path) -> Arc<PeerLauncher> {
             let mut prompt = None;
             let mut previous_prompt = None;
             Box::new(move |frame| {
-                if frame["request"]["subtype"] == "get_context_usage" {
+                if frame.request.subtype == "get_context_usage" {
                     return Some(vec![success(
-                        frame["request_id"].clone(),
-                        json!({"totalTokens":100,"maxTokens":200000,"memoryFiles":[{"path":initial,"type":"Project","tokens":20}]}),
+                        frame.request_id.clone(),
+                        ControlResult::Context {
+                            total_tokens: 100,
+                            max_tokens: 200000,
+                            memory_files: vec![peer::MemoryFile {
+                                path: initial.clone(),
+                                kind: "Project",
+                                tokens: 20,
+                            }],
+                        },
                     )]);
                 }
                 if let Some(uuid) = user_uuid(frame) {
@@ -181,22 +178,22 @@ fn instruction_peer(workspace: &std::path::Path) -> Arc<PeerLauncher> {
                     return Some(vec![
                         lifecycle(&uuid, "queued"),
                         lifecycle(&uuid, "started"),
-                        json!({
-                            "type":"control_request","request_id":"stale-instruction-load","request":{
-                                "subtype":"hook_callback","callback_id":"forge-instructions",
-                                "input":{"hook_event_name":"InstructionsLoaded","file_path":format!("{workspace}/stale.md"),"prompt_id":previous_prompt}
-                            }
-                        }),
-                        json!({
-                            "type":"control_request","request_id":"instruction-load","request":{
-                                "subtype":"hook_callback","callback_id":"forge-instructions",
-                                "input":{"hook_event_name":"InstructionsLoaded","file_path":nested,"cwd":workspace,"load_reason":"nested_traversal","prompt_id":uuid}
-                            }
-                        }),
+                        instructions(
+                            "stale-instruction-load",
+                            format!("{workspace}/stale.md").into(),
+                            previous_prompt.clone(),
+                            None,
+                        ),
+                        instructions(
+                            "instruction-load",
+                            nested.clone(),
+                            Some(uuid),
+                            Some(workspace.clone()),
+                        ),
                     ]);
                 }
-                if frame["type"] == "control_response"
-                    && frame["response"]["request_id"] == "instruction-load"
+                if frame.kind == "control_response"
+                    && frame.response.request_id == "instruction-load"
                 {
                     let uuid = prompt.take().unwrap();
                     previous_prompt = Some(uuid.clone());
@@ -294,10 +291,10 @@ async fn isolated_text_uses_an_unpersisted_tool_free_process() {
         let initialize = record
             .frames
             .iter()
-            .find(|frame| frame["request"]["subtype"] == "initialize")
+            .find(|frame| frame.request.subtype == "initialize")
             .unwrap();
-        assert!(initialize["request"]["sdkMcpServers"].is_null());
-        assert_eq!(initialize["request"]["systemPrompt"], "fixture system");
+        assert!(initialize.request.sdk_mcp_servers.is_none());
+        assert_eq!(initialize.request.system_prompt, "fixture system");
     }
     provider.shutdown(operation_context()).await.unwrap();
 }
@@ -308,31 +305,44 @@ async fn provider_error_message_claude_results() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
         let mut answer = answering_peer(&["assistant response"]);
+        let marker = peer::Diagnostic::Structured { data: "marker" };
         let mut results = [
             (
                 "success",
                 true,
-                json!([" first Ω ", " ", {"data":"marker"}, "second"]),
+                vec![
+                    " first Ω ".into(),
+                    " ".into(),
+                    marker.clone(),
+                    "second".into(),
+                ],
+                "result text".into(),
             ),
-            ("success", true, json!(["\t"])),
-            ("success", true, Value::Null),
-            ("error_during_execution", false, json!([])),
-            ("error_max_turns", true, json!(["limit"])),
-            ("success", false, json!([])),
+            ("success", true, vec!["\t".into()], "result text".into()),
+            ("success", true, vec![], marker),
+            (
+                "error_during_execution",
+                false,
+                vec![],
+                "result text".into(),
+            ),
+            (
+                "error_max_turns",
+                true,
+                vec!["limit".into()],
+                "result text".into(),
+            ),
+            ("success", false, vec![], "result text".into()),
         ]
         .into_iter();
         Box::new(move |frame| {
             let mut frames = answer(frame)?;
-            let (subtype, is_error, errors) = results.next().unwrap();
-            let result = frames.last_mut().unwrap();
-            result["subtype"] = json!(subtype);
-            result["is_error"] = json!(is_error);
-            result["result"] = if errors.is_null() {
-                json!({"data":"marker"})
-            } else {
-                json!("result text")
-            };
-            result["errors"] = errors;
+            let (subtype, is_error, errors, text) = results.next().unwrap();
+            let result = frames.last_mut().unwrap().turn_result();
+            result.subtype = subtype;
+            result.is_error = is_error;
+            result.errors = errors;
+            result.result = Some(text);
             Some(frames)
         })
     });
@@ -362,7 +372,7 @@ async fn provider_error_message_claude_results() {
 async fn reply_streaming_when_a_steer_joins_is_commentary() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
-        let mut prompt: Option<Value> = None;
+        let mut prompt: Option<String> = None;
         Box::new(move |frame| {
             let uuid = user_uuid(frame)?;
             let first = text_message("msg-1", &["first"]);
@@ -412,19 +422,17 @@ async fn reply_streaming_when_a_steer_joins_is_commentary() {
 async fn permission_requests_route_through_harness_decisions() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
-        let mut prompt: Option<Value> = None;
+        let mut prompt: Option<String> = None;
         Box::new(move |frame| {
             if let Some(uuid) = user_uuid(frame) {
                 prompt = Some(uuid.clone());
                 return Some(vec![
                     lifecycle(&uuid, "queued"),
                     lifecycle(&uuid, "started"),
-                    json!({"type": "control_request", "request_id": "cli-1", "request": {
-                        "subtype": "can_use_tool", "tool_name": "Bash",
-                        "input": {"command": "rm -rf build"}, "tool_use_id": "toolu_1"}}),
+                    Reply::permission(),
                 ]);
             }
-            if frame["type"] == "control_response" {
+            if frame.kind == "control_response" {
                 let uuid = prompt.take()?;
                 let mut frames = text_message("msg-1", &["denied"]);
                 frames.push(lifecycle(&uuid, "completed"));
@@ -452,7 +460,28 @@ async fn permission_requests_route_through_harness_decisions() {
     until_completed(&mut opened.events).await;
 
     let answer = launcher.frames("control_response").pop().unwrap();
-    assert_eq!(answer["response"]["request_id"], "cli-1");
-    assert_eq!(answer["response"]["response"]["behavior"], "deny");
+    assert_eq!(answer.response.request_id, "cli-1");
+    assert_eq!(answer.response.response.behavior, "deny");
     provider.shutdown(operation_context()).await.unwrap();
+}
+
+fn instructions(
+    request_id: &'static str,
+    file_path: std::path::PathBuf,
+    prompt_id: Option<String>,
+    cwd: Option<String>,
+) -> Reply {
+    Reply::ControlRequest {
+        request_id,
+        request: peer::Hook::HookCallback {
+            callback_id: "forge-instructions",
+            input: peer::Instructions {
+                hook_event_name: "InstructionsLoaded",
+                file_path,
+                prompt_id,
+                load_reason: cwd.as_ref().map(|_| "nested_traversal"),
+                cwd,
+            },
+        },
+    }
 }

@@ -1,5 +1,5 @@
 local M = {}
-local client = require("forge.client")
+local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local duration = require("forge.views.harness.duration")
 local threshold = require("forge.views.harness.compaction_threshold")
@@ -177,8 +177,8 @@ local function log_entries(source)
     pending = nil
   end
   for _, line in ipairs(source) do
-    local ok, record = pcall(vim.json.decode, line)
-    if ok and type(record) == "table" and record.trace_chunk ~= nil then
+    local record = require("forge.json").decode_table(line)
+    if record and record.trace_chunk ~= nil then
       local part = record.trace_chunk
       if type(part) ~= "table" or type(part.id) ~= "string" or part.id == ""
         or type(part.sequence) ~= "number" or part.sequence < 0 or part.sequence % 1 ~= 0
@@ -200,8 +200,8 @@ local function log_entries(source)
         if pending.next == pending.count then
           if pending.damaged then incomplete("missing or out-of-order fragments")
           else
-            local decoded, complete = pcall(vim.json.decode, table.concat(pending.pieces))
-            if decoded and type(complete) == "table" then
+            local complete = require("forge.json").decode_table(table.concat(pending.pieces))
+            if complete then
               entries[#entries + 1] = { record = complete }
               pending = nil
             else incomplete("invalid reconstructed JSON") end
@@ -210,7 +210,7 @@ local function log_entries(source)
       end
     elseif line ~= "" then
       incomplete("missing continuation")
-      if ok and type(record) == "table" then entries[#entries + 1] = { record = record }
+      if record then entries[#entries + 1] = { record = record }
       else entries[#entries + 1] = { failure = "Invalid JSONL record", source = line } end
     end
   end
@@ -310,7 +310,7 @@ function M.adopt(status)
 end
 
 local function request(session_id, method, params, callback)
-  client.request({ session_id = session_id, method = method, params = params }, function(status, failure)
+  method(session_id, params, function(status, failure)
     if failure then notifications.error(failure, "Harness logging") return end
     M.adopt(status)
     if callback then callback(status) end
@@ -344,7 +344,7 @@ local function open_log(status, session_id)
   vim.keymap.set("n", "q", "<Cmd>tabclose<CR>", { buffer = buffer, silent = true })
   vim.wo.winbar = title
   vim.keymap.set("n", "R", function()
-    request(session_id, "host.trace.status", {}, function()
+    request(session_id, rpc.host_trace_status, {}, function()
       if vim.api.nvim_buf_is_valid(buffer) then refresh_log(status.path, buffer) end
     end)
   end, { buffer = buffer, desc = "Refresh Harness log" })
@@ -383,8 +383,7 @@ local function select_log_level(session_id, status, host, on_close)
     on_confirm = function(context)
       if saving then return false end
       saving = true
-      client.request({ session_id = session_id, method = "host.trace.configure",
-        params = { level = context.option.value } }, function(result, failure)
+      rpc.host_trace_configure(session_id, { level = context.option.value }, function(result, failure)
         if revision ~= M._log_revision or not picker.is_open("harness-log-level") then return end
         saving = false
         if failure then notifications.error(failure, "Harness logging") return end
@@ -401,13 +400,13 @@ end
 ---@param action? string
 function M.log(session_id, action)
   if not action or action == "" then
-    request(session_id, "host.trace.status", {}, function(status) select_log_level(session_id, status) end)
+    request(session_id, rpc.host_trace_status, {}, function(status) select_log_level(session_id, status) end)
   elseif action == "open" then
-    request(session_id, "host.trace.status", {}, function(status) open_log(status, session_id) end)
+    request(session_id, rpc.host_trace_status, {}, function(status) open_log(status, session_id) end)
   elseif vim.tbl_contains({ "none", "error", "warn", "info", "trace" }, action) then
-    request(session_id, "host.trace.configure", { level = action })
+    request(session_id, rpc.host_trace_configure, { level = action })
   elseif action == "clear" then
-    request(session_id, "session.trace.clear", {}, function(status)
+    request(session_id, rpc.session.trace_clear, {}, function(status)
       local buffer = log_buffer_by_path[status.path]
       if buffer and vim.api.nvim_buf_is_valid(buffer) then refresh_log(status.path, buffer, true) end
     end)
@@ -425,7 +424,7 @@ function M.open(state, host, resume_state, defaults)
   local session_id = state.session.id
   M._revision = (M._revision or 0) + 1
   local owner_revision = M._revision
-  request(session_id, "host.trace.status", {}, function(status)
+  request(session_id, rpc.host_trace_status, {}, function(status)
     if M._revision ~= owner_revision or not state.session or state.session.id ~= session_id then return end
     local pending = false
     ---@type table<string, any>
@@ -631,8 +630,7 @@ function M.open(state, host, resume_state, defaults)
       elseif id == "check-editing" then
         if defaults then configure({ check_editing = not state.check_editing }) return end
         pending = true
-        client.request({ session_id = session_id, method = "session.active.check.editing.set",
-          params = { enabled = not state.check_editing } }, function(result, failure)
+        rpc.active.check_editing_set(session_id, { enabled = not state.check_editing }, function(result, failure)
           if not current() then return end
           pending = false
           if failure then notifications.error(failure, "Harness checks")

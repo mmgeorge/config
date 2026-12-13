@@ -38,7 +38,7 @@ pub struct PlanLifecycleRecord {
     pub answer: Option<String>,
     pub created_at_ms: i64,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Identifies a boundary in an exchange's append-only source node sequence.
 pub struct ExchangeAnchor {
     /// Durable exchange identity created by admission.

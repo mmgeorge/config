@@ -36,8 +36,8 @@ function M.load(path, callback)
       vim.uv.fs_close(descriptor, function(close_error)
         vim.schedule(function()
           if failure or close_error then callback(nil, failure or close_error) return end
-          local success, rules = pcall(vim.json.decode, table.concat(chunks))
-          if not success or type(rules) ~= "table" or vim.islist(rules) then
+          local rules = require("forge.json").decode_table(table.concat(chunks))
+          if not rules or vim.islist(rules) then
             callback(nil, "Harper rules must be a JSON object mapping rule names to false: " .. path)
             return
           end

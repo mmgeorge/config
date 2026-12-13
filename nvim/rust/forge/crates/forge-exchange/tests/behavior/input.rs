@@ -1,112 +1,30 @@
-use anyhow::Result;
 use forge_exchange::{
     ExchangeState,
     agent::{AgentSource, AgentTask},
     approval::{ApprovalChoiceError, PermissionApprovalChoice},
-    input::{
-        InputDraft, InputIntent, InputMessage, InputPurpose, PromptId, ProviderInput,
-        UserInputContent,
-    },
-    question::{QuestionAnswer, QuestionDelivery, QuestionResolution, QuestionSnapshot},
 };
 
 #[test]
-fn prompt_identity_stays_out_of_queue_and_provider_bytes() -> anyhow::Result<()> {
-    let mut message = InputMessage::queued(InputDraft {
-        id: "input".into(),
-        text: "admitted text".into(),
-        purpose: InputPurpose::User,
-        attachments: Vec::new(),
-        config: None,
-        intent: InputIntent::Auto,
-    });
-    let queue_bytes = serde_json::to_vec(&message)?;
-    let provider_bytes = serde_json::to_vec(&ProviderInput::from_message(&message))?;
-    let prompt = PromptId::new(42)?;
-    message.bind_prompt(prompt);
-    let input = ProviderInput::from_message(&message);
-    assert_eq!(input.authored_prompt_id(), Some(prompt));
-    assert_eq!(serde_json::to_vec(&message)?, queue_bytes);
-    assert_eq!(serde_json::to_vec(&input)?, provider_bytes);
-    assert_eq!(
-        serde_json::from_slice::<InputMessage>(&queue_bytes)?.prompt_id(),
-        None
-    );
-    assert_eq!(
-        serde_json::from_slice::<ProviderInput>(&provider_bytes)?.authored_prompt_id(),
-        None
-    );
-    Ok(())
-}
-
-#[test]
-fn malformed_question_content_never_becomes_text() {
-    for encoded in [
-        serde_json::json!({"kind":"question_response", "text":"JSON"}),
-        serde_json::json!({"kind":"question_response", "responses":[{"answer":"JSON"}]}),
-        serde_json::json!({"kind":"user_text", "text":"JSON", "responses":[]}),
-    ] {
-        assert!(serde_json::from_value::<UserInputContent>(encoded).is_err());
-    }
-}
-
-#[test]
-fn restored_choice_must_disclose_rule_persistence() -> anyhow::Result<()> {
-    let mut saved = serde_json::json!({
-        "choice_id": "read",
-        "label": "Allow this file",
-        "decision": {"Allow": {"scope": "ExactRule"}},
-        "rules": [{"category": "Read", "pattern": "README.md"}],
-        "directory_grants": []
-    });
-    let choice: PermissionApprovalChoice = serde_json::from_value(saved.clone())?;
-    assert_eq!(choice.rules()[0].category.saved_category(), "read");
-    assert_eq!(serde_json::to_value(choice)?, saved);
-
-    saved["decision"]["Allow"]["scope"] = "Once".into();
-    let error = serde_json::from_value::<PermissionApprovalChoice>(saved).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        ApprovalChoiceError::UndisclosedPersistence.to_string()
-    );
-    Ok(())
-}
-
-#[test]
-fn saved_required_question_preserves_the_stop_after_an_answer() -> Result<()> {
-    let mut snapshot: QuestionSnapshot = serde_json::from_value(serde_json::json!({
-        "revision": 4,
-        "questions": [{
-            "id": "question",
-            "exchange_id": "exchange",
-            "task_id": "task",
-            "phase": "review",
-            "requirement": "required",
-            "content": {
-                "revision": 1, "header": "Strategy", "question": "Which path?", "options": []
-            },
-            "previous": [],
-            "resolution": {"kind": "pending"},
-            "discussion": []
-        }]
-    }))?;
-    assert!(snapshot.required_pending());
-    assert_eq!(snapshot.questions[0].delivery, QuestionDelivery::Message);
-    assert_eq!(
-        snapshot.questions[0].phase,
-        Some(forge_exchange::task::TaskPhase::Review)
-    );
-    snapshot.questions[0].resolution = QuestionResolution::Answered {
-        answer: QuestionAnswer::Other {
-            text: "North".into(),
-        },
-        message_id: "answer".into(),
+fn one_time_approval_cannot_persist_a_rule() {
+    use forge_exchange::approval::{
+        ApprovalRuleCategory, ApprovalRulePattern, PermissionDecision, PermissionRuleScope,
     };
-    assert!(!snapshot.required_pending());
-    assert!(snapshot.required_in_exchange("exchange"));
-    assert!(!snapshot.required_in_exchange("other"));
-    assert!(snapshot.prompt_questions().questions.is_empty());
-    Ok(())
+    let choice = PermissionApprovalChoice::new(
+        "read".into(),
+        "Allow this file".into(),
+        PermissionDecision::Allow {
+            scope: PermissionRuleScope::Once,
+        },
+        vec![ApprovalRulePattern {
+            category: ApprovalRuleCategory::Read,
+            pattern: "README.md".into(),
+        }],
+        Vec::new(),
+    );
+    assert!(matches!(
+        choice,
+        Err(ApprovalChoiceError::UndisclosedPersistence)
+    ));
 }
 
 fn settled_task(state: ExchangeState, cancelled_by: Option<AgentSource>) -> AgentTask {

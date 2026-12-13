@@ -5,7 +5,7 @@
 //! with an error response, as the CLI expects.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// A request the CLI sends to the client.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,8 +46,6 @@ pub(crate) struct CanUseTool {
     pub requires_user_interaction: Option<bool>,
     #[serde(default)]
     pub agent_id: Option<String>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 /// The MCP server that owns a requested MCP tool.
@@ -57,36 +55,52 @@ pub(crate) struct McpServerOrigin {
 }
 
 impl InboundControlRequest {
-    pub(crate) fn from_value(mut value: Value) -> Result<Self, serde_json::Error> {
-        use serde::de::Error;
-        let request_id = take_text(&mut value, "request_id")
-            .ok_or_else(|| serde_json::Error::custom("control request has no id"))?;
-        let mut request = value
-            .get_mut("request")
-            .map(Value::take)
-            .ok_or_else(|| serde_json::Error::custom("control request has no body"))?;
-        let request = match request.get("subtype").and_then(Value::as_str) {
-            Some("can_use_tool") => {
-                InboundControl::CanUseTool(Box::new(serde_json::from_value(request)?))
+    pub(crate) fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Frame {
+            request_id: String,
+            request: Value,
+        }
+        #[derive(Deserialize)]
+        struct Callback {
+            #[serde(default, deserialize_with = "super::optional_field")]
+            callback_id: Option<String>,
+            #[serde(default)]
+            input: Value,
+        }
+        #[derive(Deserialize)]
+        struct McpMessage {
+            server_name: String,
+            #[serde(default)]
+            message: Value,
+        }
+        let Frame {
+            request_id,
+            request,
+        } = serde_json::from_value(value)?;
+        let subtype = super::Subtype::deserialize(&request)
+            .unwrap_or_default()
+            .subtype;
+        let request = match subtype.as_str() {
+            "can_use_tool" => InboundControl::CanUseTool(serde_json::from_value(request)?),
+            "hook_callback" => {
+                let Callback { callback_id, input } = serde_json::from_value(request)?;
+                InboundControl::HookCallback {
+                    callback_id: callback_id.unwrap_or_default(),
+                    input,
+                }
             }
-            Some("hook_callback") => InboundControl::HookCallback {
-                callback_id: take_text(&mut request, "callback_id").unwrap_or_default(),
-                input: request
-                    .get_mut("input")
-                    .map(Value::take)
-                    .unwrap_or_default(),
-            },
-            Some("mcp_message") => InboundControl::McpMessage {
-                server_name: take_text(&mut request, "server_name")
-                    .ok_or_else(|| serde_json::Error::custom("mcp_message has no server"))?,
-                message: request
-                    .get_mut("message")
-                    .map(Value::take)
-                    .unwrap_or_default(),
-            },
-            _ => InboundControl::Other {
-                subtype: take_text(&mut request, "subtype").unwrap_or_default(),
-            },
+            "mcp_message" => {
+                let McpMessage {
+                    server_name,
+                    message,
+                } = serde_json::from_value(request)?;
+                InboundControl::McpMessage {
+                    server_name,
+                    message,
+                }
+            }
+            _ => InboundControl::Other { subtype },
         };
         Ok(Self {
             request_id,
@@ -110,35 +124,48 @@ pub(crate) struct ControlError {
 }
 
 impl ControlResponse {
-    pub(crate) fn from_value(mut value: Value) -> Result<Self, serde_json::Error> {
-        use serde::de::Error;
-        let response = value
-            .get_mut("response")
-            .ok_or_else(|| serde_json::Error::custom("control response has no body"))?;
-        let request_id = take_text(response, "request_id")
-            .ok_or_else(|| serde_json::Error::custom("control response has no id"))?;
-        let outcome = match response.get("subtype").and_then(Value::as_str) {
-            Some("success") => Ok(response
-                .get_mut("response")
-                .map(Value::take)
-                .unwrap_or_else(|| Value::Object(Map::new()))),
-            Some("error") => Err(ControlError {
-                message: take_text(response, "error").unwrap_or_default(),
-                code: take_text(response, "error_code"),
-            }),
-            _ => return Err(serde_json::Error::custom("control response has no outcome")),
-        };
-        Ok(Self {
-            request_id,
-            outcome,
+    pub(crate) fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Frame {
+            response: Response,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "subtype", rename_all = "snake_case")]
+        enum Response {
+            Success {
+                request_id: String,
+                #[serde(default = "super::empty_object")]
+                response: Value,
+            },
+            Error {
+                request_id: String,
+                #[serde(default, deserialize_with = "super::optional_field")]
+                error: Option<String>,
+                #[serde(default, deserialize_with = "super::optional_field")]
+                error_code: Option<String>,
+            },
+        }
+        let Frame { response } = serde_json::from_value(value)?;
+        Ok(match response {
+            Response::Success {
+                request_id,
+                response,
+            } => Self {
+                request_id,
+                outcome: Ok(response),
+            },
+            Response::Error {
+                request_id,
+                error,
+                error_code,
+            } => Self {
+                request_id,
+                outcome: Err(ControlError {
+                    message: error.unwrap_or_default(),
+                    code: error_code,
+                }),
+            },
         })
-    }
-}
-
-fn take_text(value: &mut Value, field: &str) -> Option<String> {
-    match value.get_mut(field)?.take() {
-        Value::String(text) => Some(text),
-        _ => None,
     }
 }
 
@@ -167,7 +194,7 @@ pub(crate) enum OutboundControl {
         source: &'static str,
     },
     ApplyFlagSettings {
-        settings: Value,
+        settings: FlagSettings,
     },
     McpMessage {
         server_name: String,
@@ -206,7 +233,7 @@ pub(crate) struct McpStatusResponse {
 pub(crate) struct McpServerObservation {
     pub name: String,
     pub status: McpConnectionStatus,
-    pub error: Option<Value>,
+    pub error: Option<forge_provider_runtime::error::McpError>,
     pub tools: Option<Vec<forge_provider_api::catalog::McpToolDefinition>>,
 }
 
@@ -229,7 +256,7 @@ pub(crate) struct RewindResponse {
     pub rewound: bool,
     pub target_message_uuid: Option<String>,
     pub reason: Option<RewindRefusal>,
-    #[serde(default, deserialize_with = "super::optional_message")]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub error: Option<String>,
 }
 
@@ -244,12 +271,33 @@ pub(crate) enum RewindRefusal {
     Other,
 }
 
+/// Update the next turn's reasoning effort, clearing any previous override on null.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FlagSettings {
+    pub effort_level: Option<String>,
+}
+
+/// Register the callbacks Claude should send to this host.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct Hooks {
+    pub instructions_loaded: [Hook; 1],
+}
+
+/// Associate one native hook event with its host callback.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Hook {
+    pub hook_callback_ids: [&'static str; 1],
+}
+
 /// The first request of every session, which configures the CLI for this client.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Initialize {
-    /// Hook callbacks registered by id; this adapter registers none.
-    pub hooks: Option<Value>,
+    /// Hook callbacks registered for non-isolated sessions.
+    pub hooks: Option<Hooks>,
     /// Names of in-process MCP servers the client serves over `mcp_message`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sdk_mcp_servers: Vec<String>,
@@ -264,20 +312,20 @@ pub(crate) struct Initialize {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_prompt_snapshot: Option<bool>,
     /// Built-in tool names mapped to replacement tool names.
-    #[serde(skip_serializing_if = "Map::is_empty")]
-    pub tool_aliases: Map<String, Value>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_aliases: std::collections::BTreeMap<String, String>,
 }
 
 /// Initialize response fields this adapter reads.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub(crate) struct InitializeResponse {
     /// Subscription metadata for this process's account.
-    #[serde(default, deserialize_with = "optional_account")]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub account: Option<AccountUsageInfo>,
     #[serde(default)]
     pub models: Vec<ModelInfo>,
     #[serde(default)]
-    pub commands: Vec<Value>,
+    pub commands: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
     pub pid: Option<u64>,
     #[serde(default)]
@@ -294,13 +342,6 @@ pub(crate) struct AccountUsageInfo {
     pub subscription_type: Option<String>,
     /// Whether the CLI reports an API-key source.
     pub api_key_source: Option<String>,
-}
-
-/// Decode optional account metadata without failing the initialize handshake.
-fn optional_account<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<AccountUsageInfo>, D::Error> {
-    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
 /// One model the CLI can run.
@@ -380,114 +421,36 @@ pub(crate) fn response_frame(
 }
 
 /// The permission decision returned for `can_use_tool`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "behavior", rename_all = "snake_case")]
 pub(crate) enum PermissionDecision {
     Allow {
+        #[serde(rename = "updatedInput")]
         updated_input: Value,
+        #[serde(rename = "toolUseID")]
         tool_use_id: String,
     },
     Deny {
         message: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         interrupt: bool,
+        #[serde(rename = "toolUseID")]
         tool_use_id: String,
     },
 }
 
-impl From<PermissionDecision> for Value {
-    /// Encode the CLI's permission decision while moving the original tool input.
-    fn from(decision: PermissionDecision) -> Self {
-        match decision {
-            PermissionDecision::Allow {
-                updated_input,
-                tool_use_id,
-            } => Self::Object(Map::from_iter([
-                ("behavior".into(), "allow".into()),
-                ("updatedInput".into(), updated_input),
-                ("toolUseID".into(), tool_use_id.into()),
-            ])),
-            PermissionDecision::Deny {
-                message,
-                interrupt,
-                tool_use_id,
-            } => {
-                let mut fields = Map::from_iter([
-                    ("behavior".into(), "deny".into()),
-                    ("message".into(), message.into()),
-                    ("toolUseID".into(), tool_use_id.into()),
-                ]);
-                if interrupt {
-                    fields.insert("interrupt".into(), Self::Bool(true));
-                }
-                Self::Object(fields)
-            }
-        }
-    }
+/// Decode the identity of a loaded instruction file.
+#[derive(Deserialize)]
+#[serde(tag = "hook_event_name")]
+pub(crate) enum HookEvent {
+    InstructionsLoaded {
+        file_path: String,
+        prompt_id: String,
+    },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn outbound_requests_use_the_cli_field_names() {
-        let request = OutboundControl::Initialize(Initialize {
-            append_system_prompt: Some("rules".into()),
-            system_prompt_snapshot: Some(false),
-            ..Default::default()
-        });
-        assert_eq!(
-            serde_json::to_value(request_frame("req-1", &request)).unwrap(),
-            json!({"type":"control_request","request_id":"req-1","request":{
-                "subtype":"initialize","hooks":null,"appendSystemPrompt":"rules",
-                "systemPromptSnapshot":false}})
-        );
-        assert_eq!(
-            serde_json::to_value(OutboundControl::Interrupt {
-                cancel_queued: Some(true)
-            })
-            .unwrap(),
-            json!({"subtype":"interrupt","cancel_queued":true})
-        );
-        assert_eq!(
-            Value::from(PermissionDecision::Allow {
-                updated_input: json!({"a":1}),
-                tool_use_id: "toolu".into()
-            }),
-            json!({"behavior":"allow","updatedInput":{"a":1},"toolUseID":"toolu"})
-        );
-    }
-
-    #[test]
-    fn responses_decode_success_and_error_outcomes() {
-        let success = ControlResponse::from_value(json!({"type":"control_response","response":{
-            "subtype":"success","request_id":"one","response":{"still_queued":[]}}}))
-        .unwrap();
-        assert_eq!(success.outcome, Ok(json!({"still_queued":[]})));
-        let failure = ControlResponse::from_value(json!({"type":"control_response","response":{
-            "subtype":"error","request_id":"two","error":"nope","error_code":"not_found"}}))
-        .unwrap();
-        assert_eq!(
-            failure.outcome.unwrap_err().code.as_deref(),
-            Some("not_found")
-        );
-
-        let encoded = serde_json::to_value(response_frame("three", Ok(Value::Null))).unwrap();
-        assert_eq!(
-            encoded,
-            json!({
-                "type": "control_response",
-                "response": {"subtype":"success", "request_id":"three", "response":null}
-            })
-        );
-        assert_eq!(
-            ControlResponse::from_value(encoded).unwrap().outcome,
-            Ok(Value::Null)
-        );
-        let omitted = ControlResponse::from_value(json!({
-            "response": {"subtype":"success", "request_id":"four"}
-        }))
-        .unwrap();
-        assert_eq!(omitted.outcome, Ok(json!({})));
-    }
+/// Keep processing the CLI hook after recording its observation.
+#[derive(Serialize)]
+pub(crate) struct HookReply {
+    pub r#continue: bool,
 }

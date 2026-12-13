@@ -40,6 +40,25 @@ struct OperationObservation {
     responded: bool,
 }
 
+#[derive(serde::Serialize)]
+struct OperationTrace<'a> {
+    operation_id: &'a str,
+    operation: ProviderOperation,
+    scope: &'a forge_provider_api::EventScope,
+    binding_id: Option<&'a forge_provider_api::BindingId>,
+}
+
+#[derive(serde::Serialize)]
+struct CompletionTrace<'a> {
+    #[serde(flatten)]
+    identity: OperationTrace<'a>,
+    success: bool,
+    kind: Option<ProviderFailureKind>,
+    terminal_inventory_error: Option<forge_provider_api::terminal::TerminalInventoryError>,
+    phase: Option<forge_provider_api::ProviderPhase>,
+    disposition: Option<forge_provider_api::FailureDisposition>,
+}
+
 impl Drop for OperationObservation {
     /// Record a detached waiter without interpreting disposal as native cancellation.
     fn drop(&mut self) {
@@ -47,10 +66,12 @@ impl Drop for OperationObservation {
             self.trace.record(
                 self.target.owner().session_id().as_str(),
                 "provider.operation.observation_detached",
-                serde_json::json!({
-                    "operation_id": self.id.as_str(), "operation": self.operation,
-                    "scope": self.target, "binding_id": self.binding,
-                }),
+                OperationTrace {
+                    operation_id: self.id.as_str(),
+                    operation: self.operation,
+                    scope: &self.target,
+                    binding_id: self.binding.as_ref(),
+                },
             );
         }
     }
@@ -149,10 +170,12 @@ pub(super) async fn observe_owned<T>(
     trace.record(
         target.owner().session_id().as_str(),
         "provider.operation.started",
-        serde_json::json!({
-            "operation_id": context.id().as_str(), "operation": operation,
-            "scope": target, "binding_id": binding,
-        }),
+        OperationTrace {
+            operation_id: context.id().as_str(),
+            operation,
+            scope: &target,
+            binding_id: binding.as_ref(),
+        },
     );
     let mut observation = OperationObservation {
         trace,
@@ -253,15 +276,19 @@ pub(super) async fn observe_owned<T>(
     observation.trace.record(
         observation.target.owner().session_id().as_str(),
         "provider.operation.completed",
-        serde_json::json!({
-            "operation_id": observation.id.as_str(), "operation": operation,
-            "scope": observation.target, "binding_id": observation.binding,
-            "success": result.is_ok(),
-            "kind": kind,
-            "terminal_inventory_error": failure.and_then(ProviderFailure::terminal_inventory_error),
-            "phase": failure.map(ProviderFailure::phase),
-            "disposition": failure.map(ProviderFailure::disposition),
-        }),
+        CompletionTrace {
+            identity: OperationTrace {
+                operation_id: observation.id.as_str(),
+                operation,
+                scope: &observation.target,
+                binding_id: observation.binding.as_ref(),
+            },
+            success: result.is_ok(),
+            kind,
+            terminal_inventory_error: failure.and_then(ProviderFailure::terminal_inventory_error),
+            phase: failure.map(ProviderFailure::phase),
+            disposition: failure.map(ProviderFailure::disposition),
+        },
     );
     observation.responded = true;
     ObservedResult {

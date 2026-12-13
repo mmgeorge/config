@@ -6,6 +6,20 @@ use crate::task::{Task, TaskRevision, WorkflowSnapshot};
 use super::SqliteStore;
 use super::admission::{RuntimeSnapshot, SessionAdmission};
 
+/// Record an approved plan before its execution task has been resolved.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct PlanAcceptance {
+    pub(crate) approved: bool,
+}
+
+#[derive(serde::Serialize)]
+struct PlanExecutionReceipt<'task> {
+    #[serde(flatten)]
+    acceptance: PlanAcceptance,
+    execution_task_id: &'task crate::task::TaskId,
+    execution_started: bool,
+}
+
 /// Keep the proposed task and its effects tied to the snapshot the mutation validated.
 struct PreparedTaskMutation<'exchange> {
     runtime: std::sync::Arc<RuntimeSnapshot>,
@@ -604,15 +618,17 @@ impl SqliteStore {
             let terminal = if let Some(mut receipt) = effects.terminal_commit.take() {
                 if receipt.id.starts_with("plan_acceptance:")
                     && let Some(task) = &active
-                    && let Some(result) = receipt.result.as_object_mut()
                 {
                     let executing = task.kind() == crate::task::TaskKind::Implement
                         && !previous.as_ref().is_some_and(|previous| {
                             previous.id == task.id
                                 && previous.kind() == crate::task::TaskKind::Implement
                         });
-                    result.insert("execution_task_id".into(), serde_json::json!(task.id));
-                    result.insert("execution_started".into(), serde_json::json!(executing));
+                    receipt.result = serde_json::to_value(PlanExecutionReceipt {
+                        acceptance: serde_json::from_value(receipt.result)?,
+                        execution_task_id: &task.id,
+                        execution_started: executing,
+                    })?;
                 }
                 super::terminal::commit_indexed(&transaction, session_id, receipt)?
             } else {
@@ -789,6 +805,12 @@ mod tests {
 
     use crate::session::{SessionStore, continuation::ContinuationBudget};
 
+    #[derive(serde::Serialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    enum GoalReceipt {
+        Complete,
+    }
+
     #[test]
     fn indexed_goal_commit_recovers_the_same_task_and_revokes_old_authority() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -845,7 +867,7 @@ mod tests {
                 TaskEffects {
                     terminal_commit: Some(super::super::TerminalCommit {
                         id: "goal-completion".into(),
-                        result: serde_json::json!({"state": "complete"}),
+                        result: serde_json::to_value(GoalReceipt::Complete)?,
                     }),
                     ..Default::default()
                 },

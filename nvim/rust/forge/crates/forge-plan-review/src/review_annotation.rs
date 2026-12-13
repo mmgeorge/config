@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReviewAnnotation {
     pub id: String,
     /// Links a follow-up to its earlier message and inherited source range.
@@ -17,7 +17,7 @@ pub struct ReviewAnnotation {
 }
 
 /// Binds a review selection to immutable saved declaration positions.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReviewAnnotationAnchor {
     pub start: super::PlanReviewTarget,
     pub end: super::PlanReviewTarget,

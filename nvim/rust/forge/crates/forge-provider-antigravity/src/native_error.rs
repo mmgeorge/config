@@ -122,6 +122,10 @@ fn acp_message<'a>(source: &'a (dyn std::error::Error + 'static)) -> Option<&'a 
 
 #[cfg(test)]
 mod startup_diagnostic_tests {
+    #[derive(serde::Serialize)]
+    struct Credential {
+        credential: &'static str,
+    }
     use super::*;
 
     /// Preserve the ACP classification without publishing RPC data.
@@ -129,7 +133,12 @@ mod startup_diagnostic_tests {
     fn startup_diagnostic_acp_remote_rejection() {
         let mut remote =
             agent_client_protocol::Error::new(-32602, "Working directory does not exist");
-        remote.data = Some(serde_json::json!({"credential":"secret-marker"}));
+        remote.data = Some(
+            serde_json::to_value(Credential {
+                credential: "secret-marker",
+            })
+            .unwrap(),
+        );
         let error = acp(
             AcpConnectionError::Remote {
                 method: "session/new".into(),
@@ -167,7 +176,12 @@ mod startup_diagnostic_tests {
             ),
         ] {
             let mut remote = agent_client_protocol::Error::new(-32099, text);
-            remote.data = Some(serde_json::json!({"credential":"secret-marker"}));
+            remote.data = Some(
+                serde_json::to_value(Credential {
+                    credential: "secret-marker",
+                })
+                .unwrap(),
+            );
             let error = acp(
                 AcpConnectionError::Remote {
                     method: "session/prompt".into(),

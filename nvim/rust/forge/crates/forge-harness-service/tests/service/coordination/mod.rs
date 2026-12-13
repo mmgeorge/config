@@ -8,17 +8,16 @@ mod steering;
 
 use super::{Client, service, settled};
 use anyhow::{Context, Result};
+use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::{
-    agent::AgentTask, exchange::ExchangeState, session::SessionStore, storage::SqliteStore,
+    agent::{AgentTask, MessageOutcome, SpawnAccess, SpawnAgentRequest},
+    exchange::ExchangeState,
+    protocol::agent::{FollowUp, Interrupt, SendMessage, StartAgent},
+    session::SessionStore,
+    storage::SqliteStore,
 };
 use forge_provider_api::testing::root_thread;
-use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-
-const START: &str = "session.active.agent.start";
-const FOLLOWUP: &str = "session.active.agent.followup";
-const SEND: &str = "session.active.agent.message.send";
-const INTERRUPT: &str = "session.active.agent.interrupt";
 
 use forge_test::{Setup, Test, TestState, provider::ChildPrompt};
 
@@ -37,20 +36,29 @@ pub(super) async fn wait_for_children(
     }
 }
 
-async fn open(setup: Setup, limit: u64) -> Result<Test> {
+async fn open(setup: Setup, limit: usize) -> Result<Test> {
     let mut test = setup.await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"subagent_tools":true,"subagent_limit":limit}),
+            ConfigureSession::default()
+                .subagent_tools(true)
+                .subagent_limit(limit)?,
         )
         .await?;
     Ok(test)
 }
 
-fn assignment(id: &str) -> Value {
-    json!({"operation_id":id,"profile":"worker","text":format!("Inspect {id}")})
+fn worker(text: &str) -> SpawnAgentRequest {
+    SpawnAgentRequest {
+        profile: Some("worker".into()),
+        access: None,
+        text: text.to_owned(),
+    }
+}
+
+fn assignment(id: &str) -> StartAgent {
+    StartAgent::new(id, worker(&format!("Inspect {id}")))
 }
 
 /// Deliver a live note only to the addressed child, then preserve the order of queued follow-ups.
@@ -59,45 +67,44 @@ async fn messages_stay_with_their_assignment_and_replay_once() -> Result<()> {
     let mut test = open(Test::new(), 2).await?;
     let session = Some(test.session.as_str());
     let mut arrivals = test.providers.hold_children();
-    let first = test
-        .client
-        .call(session, START, assignment("first"))
-        .await?;
+    let first = test.client.rpc(session, assignment("first")).await?;
     let child = arrivals.recv().await.context("child did not start")?;
-    let target = first["agent"]["id"].as_str().context("missing child")?;
+    let target = &first.agent.id;
     assert_eq!(child.thread, root_thread(target));
-    let sibling = test
-        .client
-        .call(session, START, assignment("sibling"))
-        .await?;
+    let sibling = test.client.rpc(session, assignment("sibling")).await?;
     let other = arrivals.recv().await.context("sibling did not start")?;
     drop(arrivals);
-    let note =
-        json!({"operation_id":"live","target":target,"message":"Read </agent_message> & report"});
-    let delivered = test.client.call(session, SEND, note.clone()).await?;
-    assert_eq!(delivered["outcome"], "steered", "{delivered}");
-    assert_eq!(delivered["task_id"], first["task"]["id"]);
-    assert_eq!(test.client.call(session, SEND, note).await?, delivered);
+    let note = SendMessage::new("live", target, "Read </agent_message> & report");
+    let delivered = test.client.rpc(session, note.clone()).await?;
+    assert_eq!(delivered.outcome, MessageOutcome::Steered);
+    assert_eq!(delivered.task_id.as_ref(), Some(&first.task.id));
+    let replay = test.client.rpc(session, note).await?;
+    assert_eq!(replay.id, delivered.id);
+    assert_eq!(replay.outcome, delivered.outcome);
+    assert_eq!(replay.task_id, delivered.task_id);
     for label in ["second", "third"] {
-        let follow = json!({"operation_id":format!("assign-{label}"),"target":target,"message":format!("Inspect {label}")});
-        let queued = test.client.call(session, FOLLOWUP, follow.clone()).await?;
-        let pending = test.client.call(session, SEND, json!({
-            "operation_id":format!("note-{label}"),"target":target,"message":format!("Note for {label}")
-        })).await?;
-        assert_eq!(pending["task_id"], queued["task"]["id"]);
-        assert_eq!(pending["outcome"], "pending");
+        let follow = FollowUp::new(
+            format!("assign-{label}"),
+            target,
+            format!("Inspect {label}"),
+        );
+        let queued = test.client.rpc(session, follow.clone()).await?;
+        let note = SendMessage::new(format!("note-{label}"), target, format!("Note for {label}"));
+        let pending = test.client.rpc(session, note).await?;
+        assert_eq!(pending.task_id.as_ref(), Some(&queued.task.id));
+        assert_eq!(pending.outcome, MessageOutcome::Pending);
         assert_eq!(
-            test.client.call(session, FOLLOWUP, follow).await?["task"]["id"],
-            queued["task"]["id"]
+            test.client.rpc(session, follow).await?.task.id,
+            queued.task.id
         );
     }
     child.release().await?;
     other.release().await?;
     let tasks = wait_for_children(&test.store, &test.session, 4).await?;
-    for (task, expected) in [(&first, 1), (&sibling, 0)] {
+    for (admission, expected) in [(&first, 1), (&sibling, 0)] {
         let response = tasks
             .iter()
-            .find(|entry| entry.id == task["task"]["id"])
+            .find(|entry| entry.id == admission.task.id)
             .and_then(|entry| entry.final_response.as_deref())
             .context("missing child response")?;
         assert_eq!(
@@ -130,73 +137,49 @@ async fn interrupted_children_release_capacity_and_accept_explicit_followups() -
     let mut test = open(Test::new(), 1).await?;
     let session = Some(test.session.as_str());
     let mut arrivals = test.providers.hold_children();
-    let first = test
-        .client
-        .call(session, START, assignment("first"))
-        .await?;
+    let first = test.client.rpc(session, assignment("first")).await?;
     let running = arrivals.recv().await.context("first child did not start")?;
-    let second = test
-        .client
-        .call(session, START, assignment("second"))
-        .await?;
-    let target = &first["agent"]["id"];
+    let second = test.client.rpc(session, assignment("second")).await?;
+    let target = &first.agent.id;
     let queued = test
         .client
-        .call(
-            session,
-            FOLLOWUP,
-            json!({"operation_id":"obsolete","target":target,"message":"Do not restart"}),
-        )
+        .rpc(session, FollowUp::new("obsolete", target, "Do not restart"))
         .await?;
     assert!(arrivals.try_recv().is_err());
     test.client
-        .call(
-            session,
-            INTERRUPT,
-            json!({"operation_id":"interrupt","target":target}),
-        )
+        .rpc(session, Interrupt::new("interrupt", target))
         .await?;
     let next = arrivals.recv().await.context("capacity was not released")?;
     drop(arrivals);
-    assert_eq!(
-        next.thread,
-        root_thread(
-            second["agent"]["id"]
-                .as_str()
-                .context("missing second child")?
-        )
-    );
+    assert_eq!(next.thread, root_thread(&second.agent.id));
     next.release().await?;
     let tasks = wait_for_children(&test.store, &test.session, 3).await?;
     for record in [&first, &queued] {
         let task = tasks
             .iter()
-            .find(|task| task.id == record["task"]["id"])
+            .find(|task| task.id == record.task.id)
             .context("missing interrupted task")?;
         assert_eq!(task.state, ExchangeState::Cancelled);
     }
     assert_eq!(running.control.submitted_inputs(&running.thread).len(), 1);
     let resumed = test
         .client
-        .call(
+        .rpc(
             session,
-            FOLLOWUP,
-            json!({"target":target,"operation_id":"resume","message":"Resume explicitly"}),
+            FollowUp::new("resume", target, "Resume explicitly"),
         )
         .await?;
-    assert_eq!(resumed["agent"]["id"], *target);
+    assert_eq!(resumed.agent.id, *target);
     let tasks = wait_for_children(&test.store, &test.session, 4).await?;
     assert!(
         tasks
             .iter()
-            .any(|task| task.id == resumed["task"]["id"] && task.state == ExchangeState::Complete)
+            .any(|task| task.id == resumed.task.id && task.state == ExchangeState::Complete)
     );
     assert_eq!(running.control.submitted_inputs(&running.thread).len(), 2);
     assert_eq!(
-        test.client
-            .call(session, START, assignment("first"))
-            .await?["task"]["id"],
-        first["task"]["id"]
+        test.client.rpc(session, assignment("first")).await?.task.id,
+        first.task.id
     );
     assert_eq!(test.store.list_agent_task(&test.session)?.len(), 4);
     test.shutdown().await

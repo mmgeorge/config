@@ -1,4 +1,4 @@
-local client = require("forge.client")
+local rpc = require("forge.rpc")
 local comments = require("forge.draft_comments")
 local discussions = require("forge.shared.inline_thread")
 local diff_selection = require("forge.shared.diff_selection")
@@ -129,7 +129,7 @@ function M.attach(notice)
       if next(cards) then comments.redraw(state) end
       return
     end
-    client.request({ method = "thread.list", params = next_scope }, function(links, failure)
+    rpc.thread_list(next_scope, function(links, failure)
       if closed or not vim.deep_equal(scope, next_scope) then return end
       if failure then notice(failure) return end
       for _, link in ipairs(links or {}) do

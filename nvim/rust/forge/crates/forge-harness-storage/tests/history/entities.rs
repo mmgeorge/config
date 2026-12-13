@@ -82,9 +82,14 @@ fn terminal_receipts_survive_reopen_and_reject_conflicting_intent() -> Result<()
         &tx, "session", "rejected", None, intent, None
     )?);
     terminal::reject(&tx, "session", "rejected", "cancelled")?;
+    #[derive(serde::Serialize)]
+    struct NextPhase {
+        next: &'static str,
+    }
+    let result = serde_json::to_value(NextPhase { next: "checking" })?;
     let receipt = |id: &str| TerminalCommit {
         id: id.into(),
-        result: serde_json::json!({"next":"checking"}),
+        result: result.clone(),
     };
     assert!(terminal::commit(&tx, "session", receipt("rejected")).is_err());
     tx.commit()?;
@@ -145,18 +150,13 @@ use rusqlite::{
 
 #[test]
 fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
-    use serde_json::json;
     let directory = tempfile::tempdir()?;
     let objects = objects::open(directory.path())?;
     let mut connection = super::database(&["session"])?;
     connection.execute("INSERT INTO exchange (id,session_id,state,opened_at_ms,opening_kind) VALUES (1,'session',1,1,0)", [])?;
-    let mut run: forge_exchange::checks::CheckRun = serde_json::from_value(json!({
-        "id":"collected-check", "owner":{"kind":"exchange", "session_id":"session",
-            "exchange_id":"1", "node_count":0},
-        "revision":0, "shell":"system", "workspace":".", "environment_digest":"fixture",
-        "started_at_ms":30, "state":"pending", "workspace_digest":{},
-        "commands":[{"id":"lint", "command":"lint", "selected":true, "state":"pending", "output_bytes":0}], "progress":forge_plan::verification::SemanticProgress::default()
-    }))?;
+    let mut run = forge_exchange::test_support::check_run("collected-check", "session", "1", 30);
+    run.commands
+        .push(forge_exchange::test_support::command_check("lint"));
     connection.flush_prepared_statement_cache();
     super::deny_selects(&connection)?;
     admit_live_check(&mut connection, &objects, &run, Some(b"admitted tool"))?;
@@ -777,7 +777,7 @@ fn completed_patch_tool(
                 name: "patch".into(),
                 title: "Edit file".into(),
                 semantics: Default::default(),
-                arguments: InspectableArguments::new(serde_json::Value::Null),
+                arguments: InspectableArguments::absent(),
             },
             runtime: None,
         },

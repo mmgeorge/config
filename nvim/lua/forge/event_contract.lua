@@ -1,6 +1,6 @@
 local M = {}
 local path = assert(vim.api.nvim_get_runtime_file("lua/forge/protocol_contract.json", false)[1], "Forge event contract is missing")
-local contract = vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+local contract = assert(require("forge.json").decode_table(table.concat(vim.fn.readfile(path), "\n")))
 
 -- Another runtime may supply a version file before the one that owns the contract.
 ---@param contract_path string

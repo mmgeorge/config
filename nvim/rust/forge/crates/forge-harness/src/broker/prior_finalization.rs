@@ -275,7 +275,10 @@ impl HarnessBroker {
         self.save_session_completion_metadata()?;
         events.push(self.event(
             "exchange_complete",
-            json!({"id":state.exchange.id,"state":state.exchange.state()}),
+            ExchangeStatus {
+                id: &state.exchange.id,
+                state: state.exchange.state(),
+            },
         )?);
         {
             self.publish_indexed_settlement(state.exchange.clone(), events)?;

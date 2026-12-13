@@ -1,6 +1,18 @@
 //! Capture the request at the adapter boundary while the real owner holds the turn.
 use super::super::{Client, descriptor, initialize, service, settled};
 use anyhow::{Context, Result};
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::configuration::{
+    ConfigureSession, PermissionChange, PermissionCommand,
+};
+use forge_harness::protocol::input::SessionStatus;
+use forge_harness::{
+    generation::TextGenerationConfig,
+    permissions::document::{
+        PermissionDecision, PermissionDocument, serialize_permission_document, set_permission_rule,
+    },
+    session::SessionStore,
+};
 use forge_provider_api::{
     PromptRequest, TestMessageContent,
     permissions::{PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget},
@@ -9,7 +21,7 @@ use forge_provider_api::{
 use forge_test::provider::{
     EventFixtureProvider, activity, address, call_tool, message, native_result,
 };
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -119,10 +131,11 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
     assert!(open.contains("## Forge context") && !open.contains("Tool approval:"));
     let owner = Some(test.session.as_str());
     test.client
-        .call(
+        .rpc(
             owner,
-            "session.active.command.apply",
-            json!({"action":"permission","change":{"kind":"set_approval","mode":"deny"}}),
+            PermissionCommand::new(PermissionChange::SetApproval {
+                mode: forge_harness::session::ApprovalMode::Deny,
+            }),
         )
         .await?;
     reject.store(true, Ordering::Release);
@@ -131,24 +144,26 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
         .await?;
     let revision = loop {
         let state = test.client.state(&test.session).await?;
-        let failed = &state["input"]["messages"][0];
-        if failed["id"] == "changed"
-            && failed["delivery"] == "failed"
-            && state["status"]["kind"] == "idle"
+        if let Some(failed) = state.input.messages.first()
+            && failed.id == "changed"
+            && failed.delivery() == forge_harness::protocol::input::InputDelivery::Failed
+            && state.status == SessionStatus::Idle
         {
-            break failed["revision"].clone();
+            break failed.revision;
         }
         tokio::task::yield_now().await;
     };
     let changed = attempts.try_recv()?;
     assert_eq!(sections(&changed), (true, false));
-    test.client
-        .call(
-            owner,
-            "session.active.input.apply",
-            json!({"id":"retry","action":{"kind":"retry","id":"changed","revision":revision}}),
-        )
-        .await?;
+    use forge_harness::protocol::input::{ApplyInput, InputAction};
+    let request = ApplyInput::new(
+        "retry",
+        InputAction::Retry {
+            id: "changed".into(),
+            revision,
+        },
+    );
+    test.client.rpc(owner, request).await?;
     let (turn, _, release) = turns.recv().await.context("missing retry")?;
     // Recovering a failed foreground opens a new binding with no delivery history.
     assert_ne!(turn.context.record, changed.record);
@@ -218,6 +233,42 @@ async fn antigravity_receives_standing_context_on_each_prompt() -> Result<()> {
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
+#[derive(Clone, Default, Serialize)]
+struct LogFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exchange_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    events: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Page<T> {
+    items: Vec<T>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LogEntry {
+    timestamp_ms: i64,
+    event: String,
+}
+
+async fn inspect<T: serde::de::DeserializeOwned>(
+    turn: &PromptRequest,
+    tool: &str,
+    request: impl Serialize,
+) -> Result<Page<T>> {
+    forge_test::provider::query_tool(turn, tool, request).await
+}
+
 /// A cursor fixes both the filter and the set of retained records across a log rotation.
 #[tokio::test]
 async fn session_log_pages_matching_records_from_the_original_snapshot() -> Result<()> {
@@ -234,10 +285,27 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
     trace.flush()?;
     let log = std::path::PathBuf::from(trace.session_status(&test.session).path);
     std::fs::create_dir_all(log.parent().context("missing trace directory")?)?;
-    let record = |at, event: &str| {
-        json!({
-            "timestamp_ms":at, "session_id":test.session, "event":event,
-            "payload":{"exchange_id":turn.scope.exchange_id, "text":"private body"}
+    #[derive(Serialize)]
+    struct TraceRecord<'a> {
+        timestamp_ms: i64,
+        session_id: &'a str,
+        event: &'a str,
+        payload: TraceData<'a>,
+    }
+    #[derive(Serialize)]
+    struct TraceData<'a> {
+        exchange_id: &'a str,
+        text: &'a str,
+    }
+    let record = |timestamp_ms, event: &str| {
+        serde_json::to_string(&TraceRecord {
+            timestamp_ms,
+            session_id: &test.session,
+            event,
+            payload: TraceData {
+                exchange_id: turn.scope.exchange_id.as_str(),
+                text: "private body",
+            },
         })
     };
     let from = test
@@ -246,8 +314,8 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
         .remove(0)
         .created_at_ms;
     let to = from + 1;
-    let old = record(from, "fixture.started");
-    let newest = record(to, "fixture.stopped");
+    let old = record(from, "fixture.started")?;
+    let newest = record(to, "fixture.stopped")?;
     std::fs::write(log.with_extension("jsonl.1"), format!("{old}\n"))?;
     let mut current = std::fs::OpenOptions::new()
         .create(true)
@@ -256,36 +324,68 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
     writeln!(
         current,
         "{newest}\n{}",
-        record(to, "fixture.stopped.detail")
+        record(to, "fixture.stopped.detail")?
     )?;
-    let mut args = json!({
-        "exchange_id":turn.scope.exchange_id, "from_ms":from, "to_ms":to,
-        "events":["fixture.started", "fixture.stopped"], "limit":1
-    });
-    let first = call_tool(&turn, "harness_session_log", args.clone()).await?;
-    assert_eq!(first["items"][0]["timestamp_ms"], to, "{first}");
-    assert_eq!(first["items"][0]["event"], "fixture.stopped");
-    args["cursor"] = first["next_cursor"].clone();
-    let mut changed = args.clone();
-    changed["to_ms"] = json!(from);
+    let mut filter = LogFilter {
+        exchange_id: Some(turn.scope.exchange_id.as_str().to_owned()),
+        from_ms: Some(from),
+        to_ms: Some(to),
+        events: vec!["fixture.started", "fixture.stopped"],
+        limit: Some(1),
+        cursor: None,
+    };
+    let first = inspect::<LogEntry>(&turn, "harness_session_log", &filter).await?;
+    assert_eq!(first.items[0].timestamp_ms, to);
+    assert_eq!(first.items[0].event, "fixture.stopped");
+    filter.cursor = Some(first.next_cursor.context("missing continuation")?);
     for invalid in [
-        changed,
-        json!({"from_ms":5,"to_ms":2}),
-        json!({"events":[" "]}),
-        json!({"exchange_id":"missing"}),
+        LogFilter {
+            to_ms: Some(from),
+            ..filter.clone()
+        },
+        LogFilter {
+            from_ms: Some(5),
+            to_ms: Some(2),
+            ..Default::default()
+        },
+        LogFilter {
+            events: vec![" "],
+            ..Default::default()
+        },
+        LogFilter {
+            exchange_id: Some("missing".into()),
+            ..Default::default()
+        },
     ] {
         if let Ok(result) = call_tool(&turn, "harness_session_log", invalid).await {
-            assert!(result.get("items").is_none(), "{result}");
+            assert!(result.is_failure(), "{}", result.text);
         }
     }
     writeln!(current, "{newest}")?;
-    let next = call_tool(&turn, "harness_session_log", args).await?;
-    assert_eq!(next["items"][0]["timestamp_ms"], from, "{next}");
-    assert!(next.get("next_cursor").is_none());
+    let next = inspect::<LogEntry>(&turn, "harness_session_log", filter).await?;
+    assert_eq!(next.items[0].timestamp_ms, from);
+    assert!(next.next_cursor.is_none());
     let _ = release.send(());
     drop(turn);
     settled(&test.store, &test.session, 1).await?;
     test.shutdown().await
+}
+
+fn generation_config(root: &tempfile::TempDir, effort: Option<&str>) -> TextGenerationConfig {
+    TextGenerationConfig {
+        data_root: root.path().join("data"),
+        provider: forge_provider_api::ProviderLaunch {
+            kind: descriptor().kind,
+            command: Vec::new(),
+        },
+        model: "fixture-model".into(),
+        reasoning_effort: effort.map(str::to_owned),
+        service_tier: Default::default(),
+        auto_compaction: forge_harness::session::AutoCompaction {
+            enabled: true,
+            ..Default::default()
+        },
+    }
 }
 
 struct GenerationProbe {
@@ -363,10 +463,7 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
 #[tokio::test]
 async fn isolated_generation_submits_only_on_demand_and_returns_before_collection() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_harness::{
-        generation::{CancellationToken, TextGenerationConfig},
-        provider::TextGeneration,
-    };
+    use forge_harness::{generation::CancellationToken, provider::TextGeneration};
 
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
@@ -376,10 +473,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
         mut closes,
         release,
     } = generation_probe(&providers)?;
-    let config: TextGenerationConfig = serde_json::from_value(json!({
-        "data_root":root.path().join("data"),"provider":{"kind":"mock","command":[]},
-        "model":"fixture-model","reasoning_effort":"low"
-    }))?;
+    let config = generation_config(&root, Some("low"));
     let workspace = root.path().to_string_lossy();
     let purpose = TextGeneration::CommitMessage;
     host.sessions
@@ -427,10 +521,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
 #[tokio::test]
 async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_harness::{
-        generation::{CancellationToken, TextGenerationConfig},
-        provider::TextGeneration,
-    };
+    use forge_harness::{generation::CancellationToken, provider::TextGeneration};
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
     let (submitted, mut prompts) = mpsc::unbounded_channel();
@@ -449,10 +540,7 @@ async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> R
         });
     providers.generation(crate::with_models(native)?);
     let workspace = root.path().to_string_lossy();
-    let config: TextGenerationConfig = serde_json::from_value(json!({
-        "data_root":root.path().join("data"),"provider":{"kind":"mock","command":[]},
-        "model":"fixture-model"
-    }))?;
+    let config = generation_config(&root, None);
     let mut missing = config.clone();
     missing.model = "absent".into();
     let mut unsupported = config.clone();
@@ -515,23 +603,25 @@ async fn plan_capture_authorizes_the_source_and_keeps_the_edited_proposal() -> R
     let mut client = Client::new(&host);
     let mut options = initialize(&root)?;
     let policy = root.path().join("permissions.json");
-    std::fs::write(
+    use PermissionDecision::{Allow, Deny};
+    write_policy(
         &policy,
-        r#"{"permission":{"read":{"*":"allow","private.rs":"deny"},"edit":{"*":"allow"}}}"#,
+        &[
+            ("read", "*", Allow),
+            ("read", "private.rs", Deny),
+            ("edit", "*", Allow),
+        ],
     )?;
     options.permission_file = Some(policy.display().to_string());
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&root)?;
     for file in ["private.rs", "source.rs"] {
         std::fs::write(root.path().join(file), "pub fn existing() {}\n")?;
     }
     let (session, store) = client.open_with(options).await?;
     client
-        .call(
+        .rpc(
             Some(&session),
-            "session.active.command.apply",
-            json!({
-                "operation_id":"plan","action":"plan","text":"Revise the public function"
-            }),
+            SessionCommand::plan("plan", "Revise the public function"),
         )
         .await?;
     let (turn, _, release) = turns.recv().await.context("planning never started")?;
@@ -542,29 +632,37 @@ async fn plan_capture_authorizes_the_source_and_keeps_the_edited_proposal() -> R
         .join(&session)
         .join(plan.id)
         .join("files");
+    #[derive(Serialize)]
+    struct CaptureFile {
+        path: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        destination: Option<&'static str>,
+    }
+    let capture = |path, destination| {
+        let request = CaptureFile { path, destination };
+        call_tool(&turn, "plan_capture_file", request)
+    };
     for invalid in [
-        json!({"path":"private.rs"}),
-        json!({"path":"source.rs","destination":"elsewhere.rs"}),
+        capture("private.rs", None),
+        capture("source.rs", Some("elsewhere.rs")),
     ] {
-        let _ = call_tool(&turn, "plan_capture_file", invalid).await;
+        let _ = invalid.await;
         for file in ["private.rs", "source.rs", "elsewhere.rs"] {
             assert!(!files.join(file).exists(), "unauthorized capture of {file}");
         }
     }
     let proposal = files.join("source.rs");
-    let capture = || call_tool(&turn, "plan_capture_file", json!({"path":"source.rs"}));
+    let capture = || capture("source.rs", None);
     let output = capture().await?;
     assert!(
         std::fs::read_to_string(&proposal)
-            .with_context(|| output.to_string())?
+            .with_context(|| output.text)?
             .contains("pub fn existing();")
     );
     std::fs::write(&proposal, "pub fn edited();\n")?;
     capture().await?;
     assert_eq!(std::fs::read_to_string(&proposal)?, "pub fn edited();\n");
-    client
-        .call(Some(&session), "session.active.turn.cancel", json!({}))
-        .await?;
+    client.cancel_turn(&session).await?;
     let _ = release.send(());
     drop(turn);
     host.sessions.shutdown(Duration::from_secs(5)).await
@@ -650,6 +748,18 @@ async fn restricted_commands_report_the_policy_that_denied_them() -> Result<()> 
         .await
 }
 
+fn write_policy(path: &std::path::Path, rules: &[(&str, &str, PermissionDecision)]) -> Result<()> {
+    let mut policy = PermissionDocument {
+        schema: None,
+        permission: Default::default(),
+    };
+    for &(category, pattern, decision) in rules {
+        set_permission_rule(&mut policy, category, pattern, decision)?;
+    }
+    std::fs::write(path, serialize_permission_document(&policy)?)?;
+    Ok(())
+}
+
 async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
     let providers = crate::MockProvider::default();
     let mut turns = capture(&providers)?;
@@ -657,28 +767,31 @@ async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
     let mut client = Client::new(&host);
     let mut options = initialize(root)?;
     let policy = root.path().join("permissions.json");
-    std::fs::write(
+    use PermissionDecision::{Allow, Deny};
+    write_policy(
         &policy,
-        r#"{"permission":{"bash":{"gh *":"deny"},"edit":{"*":"allow"},"tool":{"harness_config":"deny"}}}"#,
+        &[
+            ("bash", "gh *", Deny),
+            ("edit", "*", Allow),
+            ("tool", "harness_config", Deny),
+        ],
     )?;
     options.permission_file = Some(policy.display().to_string());
-    let (session, _) = client.open_with(options).await?;
+    let (session, store) = client.open_with(options).await?;
     let session = session.as_str();
-    let mut access = client.state(session).await?["session"]["access"].clone();
-    access["write_access"] = json!("off");
+    let mut access = store
+        .load_session(session)?
+        .context("missing session")?
+        .access;
+    access.write_access = forge_provider_api::access::WriteScope::Off;
     client
-        .call(
-            Some(session),
-            "session.active.configure",
-            json!({"access":access}),
-        )
+        .rpc(Some(session), ConfigureSession::default().access(access))
         .await?;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.command.apply",
-            json!({
-                "action":"permission","change":{"kind":"set_approval","mode":"deny"}
+            PermissionCommand::new(PermissionChange::SetApproval {
+                mode: forge_harness::session::ApprovalMode::Deny,
             }),
         )
         .await?;
@@ -705,51 +818,102 @@ async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> R
         .resume(session)
         .provider(providers)
         .await?;
-    let state = test.client.state(&test.session).await?;
-    let mut access = state["session"]["access"].clone();
-    access["read_access"] = json!("workspace");
+    let mut access = test
+        .store
+        .load_session(&test.session)?
+        .context("missing session")?
+        .access;
+    access.read_access = forge_provider_api::access::DirectoryScope::Workspace;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"access":access}),
+            ConfigureSession::default().access(access),
         )
         .await?;
     let submission = test.submit("Inspect previous work").await?;
     let (next, _, release) = turns.recv().await.context("inspection never started")?;
-    let search = call_tool(
+    #[derive(Serialize)]
+    struct Search<'a> {
+        query: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct Hit {
+        exchange_id: Option<String>,
+        excerpt: String,
+    }
+    let search = inspect::<Hit>(
         &next,
         "harness_session_search",
-        json!({"query":"Recover deletion"}),
+        Search {
+            query: "Recover deletion",
+        },
     )
     .await?;
     assert!(
-        search["items"]
-            .as_array()
-            .context("missing search results")?
+        search
+            .items
             .iter()
-            .any(|item| item["exchange_id"] == completed.id),
-        "{search}"
+            .any(|item| item.exchange_id.as_ref() == Some(&completed.id))
     );
-    assert!(!search.to_string().contains("private work"), "{search}");
-    if let Ok(status) =
-        call_tool(&next, "harness_session_status", json!({"session_id":other})).await
-    {
-        assert!(status.get("items").is_none(), "{status}");
-    }
-    let selected = json!({"exchange_id":completed.id});
-    let detail = call_tool(&next, "harness_session_exchange", selected).await?;
-    let list = call_tool(&next, "harness_session_exchange_list", json!({})).await?;
-    assert_eq!(list["items"][0], detail["items"][0]);
     assert!(
-        list["items"][0]["messages"]
-            .to_string()
-            .contains("Recover deletion labels"),
-        "{list}"
+        search
+            .items
+            .iter()
+            .all(|item| !item.excerpt.contains("private work"))
+    );
+    #[derive(Serialize)]
+    struct SessionTarget {
+        session_id: String,
+    }
+    let target = SessionTarget { session_id: other };
+    if let Ok(status) = call_tool(&next, "harness_session_status", target).await {
+        assert!(status.is_failure(), "{}", status.text);
+    }
+
+    let detail = inspect::<ExchangeItem>(
+        &next,
+        "harness_session_exchange",
+        ExchangeTarget {
+            exchange_id: &completed.id,
+        },
+    )
+    .await?;
+    let list = inspect::<ExchangeItem>(
+        &next,
+        "harness_session_exchange_list",
+        forge_test::provider::empty_arguments(),
+    )
+    .await?;
+    assert_eq!(list.items[0], detail.items[0]);
+    assert_eq!(list.items[0].exchange_id.as_ref(), Some(&completed.id));
+    assert!(
+        list.items[0]
+            .messages
+            .iter()
+            .any(|message| message.text.contains("Recover deletion labels"))
     );
     drop(release);
     test.settled(&submission).await?;
     test.shutdown().await
+}
+
+#[derive(Serialize)]
+struct ExchangeTarget<'a> {
+    exchange_id: &'a str,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct ExchangeItem {
+    exchange_id: Option<String>,
+    #[serde(default)]
+    messages: Vec<ExchangeMessage>,
+    kind: Option<String>,
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct ExchangeMessage {
+    text: String,
 }
 
 async fn private_session(root: &tempfile::TempDir) -> Result<String> {
@@ -789,25 +953,23 @@ async fn live_inspection_exposes_commentary_only_after_completion() -> Result<()
         sink.send_wait(activity(event)?).await?;
     }
     let live = || {
-        call_tool(
+        inspect::<ExchangeItem>(
             &next,
             "harness_session_exchange",
-            json!({"exchange_id":next.scope.exchange_id}),
+            ExchangeTarget {
+                exchange_id: next.scope.exchange_id.as_str(),
+            },
         )
     };
-    assert!(!live().await?.to_string().contains("Reading the build log"));
+    let has_commentary = |page: &Page<ExchangeItem>| {
+        page.items.iter().any(|item| {
+            item.kind.as_deref() == Some("commentary")
+                && item.text.as_deref() == Some("Reading the build log")
+        })
+    };
+    assert!(!has_commentary(&live().await?));
     sink.send_wait(activity(completion)?).await?;
-    loop {
-        let current = live().await?;
-        let items = current["items"]
-            .as_array()
-            .context("missing exchange detail")?;
-        if items
-            .iter()
-            .any(|item| item["kind"] == "commentary" && item["text"] == "Reading the build log")
-        {
-            break;
-        }
+    while !has_commentary(&live().await?) {
         tokio::task::yield_now().await;
     }
     drop(sink);

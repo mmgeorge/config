@@ -1,6 +1,5 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
 
 use super::{ApiRequest, GithubClient, diagnostic, remote_result};
 use crate::model::{ConversationComment, IssueDetail};
@@ -8,16 +7,32 @@ use crate::remote::{IssueDetailRequest, RemoteFailure, RemoteFailureKind};
 
 const DETAIL_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){id number title body url state createdAt updatedAt author{login} milestone{title} labels(first:100){pageInfo{hasNextPage endCursor} nodes{name}} assignees(first:100){pageInfo{hasNextPage endCursor} nodes{login}} projectItems(first:100){pageInfo{hasNextPage endCursor} nodes{project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}} comments(first:100){pageInfo{hasNextPage endCursor} nodes{body createdAt url author{login}}}}}}";
 
-/// Each issue collection with the node selection its continuation pages request.
-const DETAIL_CONNECTIONS: [(&str, &str); 4] = [
-    ("labels", "name"),
-    ("assignees", "login"),
-    (
-        "projectItems",
-        "project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}",
-    ),
-    ("comments", "body createdAt url author{login}"),
-];
+#[derive(Deserialize)]
+struct IssueData {
+    repository: Option<IssueRepository>,
+}
+
+#[derive(Deserialize)]
+struct IssueRepository {
+    issue: Option<DetailResponse>,
+}
+
+#[derive(Deserialize)]
+struct ContinuationData<Node> {
+    node: Option<Continuation<Node>>,
+}
+
+#[derive(Deserialize)]
+struct Continuation<Node> {
+    page: Option<Connection<Node>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Connection<Node> {
+    page_info: super::GraphPageInfo,
+    nodes: Vec<Node>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,15 +46,15 @@ struct DetailResponse {
     author: Option<Login>,
     created_at: String,
     updated_at: String,
-    #[serde(deserialize_with = "nullable_collection")]
-    labels: Vec<NamedValue>,
-    #[serde(deserialize_with = "nullable_collection")]
-    assignees: Vec<Login>,
+    #[serde(deserialize_with = "nullable_connection")]
+    labels: Connection<NamedValue>,
+    #[serde(deserialize_with = "nullable_connection")]
+    assignees: Connection<Login>,
     milestone: Option<TitledValue>,
-    #[serde(deserialize_with = "nullable_collection")]
-    project_items: Vec<ProjectItem>,
-    #[serde(deserialize_with = "nullable_collection")]
-    comments: Vec<CommentResponse>,
+    #[serde(deserialize_with = "nullable_connection")]
+    project_items: Connection<ProjectItem>,
+    #[serde(deserialize_with = "nullable_connection")]
+    comments: Connection<CommentResponse>,
 }
 
 #[derive(Deserialize)]
@@ -59,8 +74,13 @@ struct TitledValue {
 
 #[derive(Deserialize)]
 struct ProjectItem {
-    title: String,
-    status: Option<NamedValue>,
+    project: TitledValue,
+    status: Option<ProjectStatus>,
+}
+
+#[derive(Deserialize)]
+struct ProjectStatus {
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +90,19 @@ struct CommentResponse {
     author: Option<Login>,
     created_at: String,
     url: String,
+}
+
+#[derive(serde::Serialize)]
+struct DetailVariables<'a> {
+    owner: &'a str,
+    name: &'a str,
+    number: u64,
+}
+
+#[derive(serde::Serialize)]
+struct ConnectionVariables<'a> {
+    id: &'a str,
+    cursor: &'a str,
 }
 
 impl GithubClient {
@@ -82,127 +115,109 @@ impl GithubClient {
             "invalid GitHub issue number"
         );
         let hostname = request.repository.hostname();
-        let payload = json!({"query":DETAIL_QUERY,"variables":{
-            "owner":request.repository.owner(),"name":request.repository.name(),"number":request.number
-        }});
-        let mut issue = match self
+        let payload = super::GraphQuery {
+            query: DETAIL_QUERY,
+            variables: DetailVariables {
+                owner: request.repository.owner(),
+                name: request.repository.name(),
+                number: request.number,
+            },
+        };
+        let result = self
             .send(ApiRequest::graphql(hostname, &payload), |response| {
-                let mut value: Value = response.into_json()?;
-                match value.pointer_mut("/data/repository/issue").map(Value::take) {
-                    Some(issue @ Value::Object(_)) => Ok(issue),
-                    _ => Err(RemoteFailure {
+                response
+                    .into_json::<super::GraphResponse<IssueData>>()?
+                    .data
+                    .and_then(|data| data.repository)
+                    .and_then(|repository| repository.issue)
+                    .ok_or_else(|| RemoteFailure {
                         kind: RemoteFailureKind::NotFound,
                         message: format!("GitHub returned no issue #{}", request.number),
-                    }),
-                }
+                    })
             })
-            .await?
-        {
+            .await?;
+        let mut issue = match result {
             Ok(issue) => issue,
             Err(failure) => return Ok(Err(failure)),
         };
-        for (connection, selection) in DETAIL_CONNECTIONS {
-            match self
-                .complete_connection(&mut issue, hostname, connection, selection)
-                .await
-            {
-                Ok(()) => {}
-                Err(failure) => return Ok(Err(failure)),
-            }
+        if let Err(failure) = self.complete_issue(hostname, &mut issue).await {
+            return Ok(Err(failure));
         }
-        flatten_project_items(&mut issue);
-        Ok(serde_json::from_value::<DetailResponse>(issue)
-            .map_err(|failure| {
-                invalid_response(&format!(
-                    "GitHub returned invalid issue detail JSON: {failure}"
-                ))
-            })
-            .and_then(|response| decode_detail(response, &request)))
+        Ok(decode_detail(issue, &request))
     }
 
-    /// Replaces an issue connection with the complete array of its nodes, reading every
-    /// continuation page through the issue's node identity.
-    async fn complete_connection(
+    async fn complete_issue(
         &self,
-        issue: &mut Value,
         hostname: &str,
+        issue: &mut DetailResponse,
+    ) -> Result<(), RemoteFailure> {
+        self.complete_connection(hostname, &issue.id, "labels", "name", &mut issue.labels)
+            .await?;
+        self.complete_connection(
+            hostname,
+            &issue.id,
+            "assignees",
+            "login",
+            &mut issue.assignees,
+        )
+        .await?;
+        self.complete_connection(
+            hostname,
+            &issue.id,
+            "projectItems",
+            "project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}",
+            &mut issue.project_items,
+        ).await?;
+        self.complete_connection(
+            hostname,
+            &issue.id,
+            "comments",
+            "body createdAt url author{login}",
+            &mut issue.comments,
+        )
+        .await
+    }
+
+    /// The GraphQL alias gives every continuation the same envelope while retaining its node type.
+    async fn complete_connection<Node: serde::de::DeserializeOwned>(
+        &self,
+        hostname: &str,
+        id: &str,
         connection: &str,
         selection: &str,
-    ) -> std::result::Result<(), RemoteFailure> {
-        let issue_node_id = issue
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let mut page = issue
-            .get_mut(connection)
-            .map(Value::take)
-            .unwrap_or(Value::Null);
-        if page.is_null() {
-            return Ok(());
-        }
-        let mut node = Vec::new();
-        loop {
-            node.extend(
-                page.get_mut("nodes")
-                    .map(Value::take)
-                    .and_then(|nodes| match nodes {
-                        Value::Array(nodes) => Some(nodes),
-                        _ => None,
-                    })
-                    .ok_or_else(|| invalid_response("GitHub issue connection omits its nodes"))?,
-            );
-            let has_next = page
-                .pointer("/pageInfo/hasNextPage")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| invalid_response("GitHub issue connection omits page state"))?;
-            if !has_next {
-                break;
-            }
-            let cursor = page
-                .pointer("/pageInfo/endCursor")
-                .and_then(Value::as_str)
+        collection: &mut Connection<Node>,
+    ) -> Result<(), RemoteFailure> {
+        while collection.page_info.has_next_page {
+            let cursor = collection
+                .page_info
+                .end_cursor
+                .as_deref()
                 .filter(|cursor| !cursor.is_empty())
-                .ok_or_else(|| invalid_response("GitHub incomplete issue page has no cursor"))?
-                .to_owned();
+                .ok_or_else(|| invalid_response("GitHub incomplete issue page has no cursor"))?;
             let query = format!(
-                "query($id:ID!,$cursor:String){{node(id:$id){{... on Issue{{{connection}(first:100,after:$cursor){{pageInfo{{hasNextPage endCursor}} nodes{{{selection}}}}}}}}}}}"
+                "query($id:ID!,$cursor:String){{node(id:$id){{... on Issue{{page:{connection}(first:100,after:$cursor){{pageInfo{{hasNextPage endCursor}} nodes{{{selection}}}}}}}}}}}"
             );
-            let payload = json!({"query":query,"variables":{"id":issue_node_id,"cursor":cursor}});
-            page = remote_result(
+            let payload = super::GraphQuery {
+                query: &query,
+                variables: ConnectionVariables { id, cursor },
+            };
+            let page = remote_result(
                 self.send(ApiRequest::graphql(hostname, &payload), |response| {
-                    let mut value: Value = response.into_json()?;
-                    value
-                        .pointer_mut(&format!("/data/node/{connection}"))
-                        .map(Value::take)
-                        .filter(Value::is_object)
+                    response
+                        .into_json::<super::GraphResponse<ContinuationData<Node>>>()?
+                        .data
+                        .and_then(|data| data.node)
+                        .and_then(|node| node.page)
                         .ok_or_else(|| {
                             invalid_response("GitHub issue continuation page is missing")
                         })
                 })
                 .await,
             )?;
+            collection.nodes.extend(page.nodes);
+            collection.page_info = page.page_info;
         }
-        issue[connection] = Value::Array(node);
         Ok(())
-    }
-}
-
-/// Reshapes project items into `{title, status}` records with an optional single-select status.
-fn flatten_project_items(issue: &mut Value) {
-    let Some(Value::Array(item)) = issue.get_mut("projectItems") else {
-        return;
-    };
-    for item in item {
-        let title = item
-            .pointer("/project/title")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let status = item
-            .pointer("/status/name")
-            .filter(|name| name.is_string())
-            .map_or(Value::Null, |name| json!({"name": name}));
-        *item = json!({"title": title, "status": status});
     }
 }
 
@@ -231,8 +246,8 @@ fn decode_detail(
             "GitHub issue detail has invalid identity, state, title, or timestamps",
         ));
     }
-    let mut comments = Vec::with_capacity(response.comments.len());
-    for comment in response.comments {
+    let mut comments = Vec::with_capacity(response.comments.nodes.len());
+    for comment in response.comments.nodes {
         let Some((source, anchor)) = comment.url.split_once("#issuecomment-") else {
             return Err(invalid_response(
                 "GitHub issue comment omits its source anchor",
@@ -258,10 +273,12 @@ fn decode_detail(
         });
     }
     let mut projects = Vec::new();
-    for project in response.project_items {
-        let status = project
+    for item in response.project_items.nodes {
+        let project = item.project;
+        let status = item
             .status
-            .map_or_else(String::new, |status| status.name);
+            .and_then(|status| status.name)
+            .unwrap_or_default();
         if project.title.is_empty() {
             continue;
         }
@@ -290,12 +307,14 @@ fn decode_detail(
         updated_at: response.updated_at,
         labels: response
             .labels
+            .nodes
             .into_iter()
             .map(|label| label.name)
             .filter(|name| !name.is_empty())
             .collect(),
         assignees: response
             .assignees
+            .nodes
             .into_iter()
             .map(|assignee| assignee.login)
             .filter(|login| !login.is_empty())
@@ -318,8 +337,16 @@ fn invalid_response(message: &str) -> RemoteFailure {
     }
 }
 
-fn nullable_collection<'input, Value: Deserialize<'input>, Decoder: Deserializer<'input>>(
+fn nullable_connection<'input, Node: Deserialize<'input>, Decoder: Deserializer<'input>>(
     deserializer: Decoder,
-) -> std::result::Result<Vec<Value>, Decoder::Error> {
-    Option::<Vec<Value>>::deserialize(deserializer).map(Option::unwrap_or_default)
+) -> Result<Connection<Node>, Decoder::Error> {
+    Ok(
+        Option::<Connection<Node>>::deserialize(deserializer)?.unwrap_or_else(|| Connection {
+            page_info: super::GraphPageInfo {
+                has_next_page: false,
+                end_cursor: None,
+            },
+            nodes: Vec::new(),
+        }),
+    )
 }

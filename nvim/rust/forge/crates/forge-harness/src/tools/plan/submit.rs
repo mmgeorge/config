@@ -4,7 +4,7 @@ use crate::plan::submission_trace::{SubmissionLog, measure, observe};
 use crate::plan::{PlanState, render_plan, validate_workspace_references};
 use crate::tools::error::ToolContext;
 pub(super) use forge_tools::plan::SUBMIT as NAME;
-use serde_json::json;
+use forge_tools::plan::{Replay, Submit};
 use std::sync::Arc;
 
 /// Execute plan_submit within the current turn authority.
@@ -31,22 +31,22 @@ async fn submit(
     deadline: ResolutionDeadline,
 ) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
     runtime.require_editable_plan()?;
+    let submission = output
+        .plan_submit
+        .context("plan submit did not produce a submission")?;
     crate::tools::error::ensure!(
-        invocation.arguments.get("resolution_remaining").is_none(),
+        submission.resolution_remaining.is_none(),
         "the plan resolution budget is owned by Harness"
     );
     crate::tools::error::ensure!(
-        invocation.arguments.get("authoring_snapshot").is_none(),
+        submission.authoring_snapshot.is_none(),
         "authoring snapshot identities are owned by Harness, not tool arguments"
     );
     if let Some(authoring) = runtime.context.plan_authoring.clone() {
         crate::tools::error::ensure!(
-            invocation.arguments.get("expected_version").is_none(),
+            submission.expected_version == 0,
             "Harness owns the submitted version"
         );
-        let requested = invocation.arguments["plan_id"]
-            .as_str()
-            .context("submission requires a plan ID")?;
         let capture = authoring.clone();
         let (original, mut document) = observe(
             "draft.snapshot",
@@ -56,7 +56,7 @@ async fn submit(
         .await?;
         runtime.plan_document = Some(document.clone());
         crate::tools::error::ensure!(
-            document.plan_id == requested,
+            document.plan_id == submission.plan_id,
             "submitted plan id does not match the active plan"
         );
         let workspace = runtime
@@ -65,8 +65,9 @@ async fn submit(
             .as_deref()
             .context("submission requires a workspace")?;
         if let Some(execution) = &runtime.context.execution {
-            let reason = invocation.arguments["reason"]
-                .as_str()
+            let reason = submission
+                .reason
+                .as_deref()
                 .filter(|text| !text.trim().is_empty())
                 .context("an amendment requires a nonblank reason")?;
             let design = document
@@ -151,10 +152,8 @@ async fn submit(
         let snapshot = measure("tool.seal_snapshot", None, || {
             authoring.snapshot_save(&document)
         })?;
-        let arguments = Arc::make_mut(&mut invocation.arguments);
-        arguments["expected_version"] = json!(original.version);
-        arguments["authoring_snapshot"] = json!(snapshot);
-        arguments["resolution_remaining"] = json!(deadline.remaining()?);
+        invocation.arguments =
+            replay_arguments(submission, original.version, Some(snapshot), deadline)?;
         runtime.plan_document = Some(document);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
         return Ok(crate::tools::ControlToolResult {
@@ -184,10 +183,6 @@ async fn submit(
         runtime.context.execution.is_none(),
         "Implement has no authorized amendment directory"
     );
-    let submission = output
-        .plan_submit
-        .as_ref()
-        .context("plan submit did not produce a submission")?;
     let document = runtime
         .plan_document
         .as_ref()
@@ -198,8 +193,6 @@ async fn submit(
     );
     // Harness owns the submitted version: the recorded invocation names the version this turn
     // validated, and the broker's compare-and-swap rejects a document that changed after it.
-    let arguments = Arc::make_mut(&mut invocation.arguments);
-    arguments["expected_version"] = json!(document.version);
     if let Some(design) = &document.design {
         let workspace = runtime
             .context
@@ -223,7 +216,7 @@ async fn submit(
         let mut submitted = document.clone();
         submitted.design = Some(design.into_design());
         submitted.validate_for_submission()?;
-        arguments["resolution_remaining"] = json!(deadline.remaining()?);
+        invocation.arguments = replay_arguments(submission, document.version, None, deadline)?;
         runtime.plan_document = Some(submitted);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
         let mut message = runtime.plan_version_message("Declaration design submitted for review");
@@ -246,13 +239,30 @@ async fn submit(
         .context("plan submission has no workspace root")?;
     validate_workspace_references(document, workspace_root)?;
     render_plan(document)?;
-    arguments["resolution_remaining"] = json!(deadline.remaining()?);
+    invocation.arguments = replay_arguments(submission, document.version, None, deadline)?;
     runtime.plan_document = Some(document.clone());
     runtime.context.plan_state = Some(PlanState::AwaitingReview);
     Ok(crate::tools::ControlToolResult {
         invocation: Some(invocation),
         message: runtime.plan_version_message("Plan passed canonical submission validation"),
     })
+}
+
+fn replay_arguments(
+    submission: crate::provider::PlanSubmitRequest,
+    version: u64,
+    authoring_snapshot: Option<String>,
+    deadline: ResolutionDeadline,
+) -> crate::tools::ToolResult<Arc<serde_json::Value>> {
+    Ok(Arc::new(serde_json::to_value(Replay {
+        submission: Submit {
+            plan_id: submission.plan_id,
+            reason: submission.reason,
+        },
+        authoring_snapshot,
+        expected_version: Some(version),
+        resolution_remaining: Some(deadline.remaining()?),
+    })?))
 }
 
 /// Refresh stale baselines and return differences to the planner before publishing a revision.
@@ -341,9 +351,14 @@ pub(super) fn record(
     invocation: &crate::tools::ControlToolInvocation,
     output: &mut crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<()> {
-    output.plan_submit = Some(crate::tools::invocation::decode_arguments::<
-        crate::provider::PlanSubmitRequest,
-    >(invocation)?);
+    let input: Replay = crate::tools::invocation::decode_arguments(invocation)?;
+    output.plan_submit = Some(crate::provider::PlanSubmitRequest {
+        plan_id: input.submission.plan_id,
+        reason: input.submission.reason,
+        expected_version: input.expected_version.unwrap_or_default(),
+        authoring_snapshot: input.authoring_snapshot,
+        resolution_remaining: input.resolution_remaining,
+    });
     output.structured_plan = true;
     Ok(())
 }

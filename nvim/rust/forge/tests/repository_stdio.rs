@@ -6,7 +6,59 @@ use forge_buffer::{
     patch::BufferSnapshot,
     width::WidthProfile,
 };
-use serde_json::{Value, json};
+mod support;
+use forge::{
+    WriteAction, WriteRequest, WriteResponse,
+    rpc::{HostInitialize, Initialized, RevisionRequest, SessionOpening, Shutdown},
+};
+use forge_buffer::{
+    identity::{DocumentId, ViewId},
+    patch::BufferPatch,
+};
+use forge_harness::{
+    buffer::{NodeAction, NodeRequest, session::PresentationRequest},
+    protocol::{
+        history::{ExchangeChoice, ListExchanges},
+        input::{ComposerSubmission, GetState, SubmitPrompt},
+        session::SessionSnapshot,
+    },
+    provider::mock_response::{MockReply, MockResponseCommand},
+};
+use forge_protocol::{
+    RpcRequest,
+    message::{Message, Response},
+    transfer::JsonPart,
+};
+use forge_provider_api::{
+    InspectableArguments, ItemId, ReasoningKind, ToolDescriptor, ToolOutcome,
+    testing::{
+        TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal, TestToolEvent,
+    },
+};
+use serde::Deserialize;
+use support::{credit, initialize, result, routed};
+
+#[derive(Deserialize)]
+struct CompletedTransfer {
+    part_count: usize,
+    total_bytes: usize,
+}
+
+#[derive(Deserialize)]
+struct OpenDocument {
+    transcript: BufferSnapshot,
+    composer: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Synchronized {
+    patch: Vec<BufferPatch>,
+}
+
+#[derive(Deserialize)]
+struct Closed {
+    closed: bool,
+}
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -16,7 +68,7 @@ struct Host {
     output: BufReader<tokio::process::ChildStdout>,
     consumed_bytes: usize,
     consumed_frames: usize,
-    progress: Vec<Value>,
+    progress: Vec<Message>,
     terminal_request: Option<u64>,
     recovery: tempfile::TempDir,
 }
@@ -44,51 +96,31 @@ impl Host {
             recovery: tempfile::tempdir().unwrap(),
         };
         let recovery_directory = host.recovery.path().join("forge/recovery/github/v1");
-        let response = host
-            .request(
-                1,
-                "host.initialize",
-                json!({"protocol_version": forge::WIRE_VERSION,
-                    "recovery_directory":recovery_directory}),
-            )
-            .await;
-        assert_eq!(
-            response["result"]["protocol_version"],
-            forge::WIRE_VERSION,
-            "{response}"
-        );
+        let request = HostInitialize {
+            recovery_directory: Some(recovery_directory),
+            ..HostInitialize::current()
+        };
+        let initialized: Initialized = result(&host.request(1, None, request).await);
+        assert_eq!(initialized.protocol_version, forge::WIRE_VERSION);
         host
     }
 
-    async fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
-        self.exchange(json!({"id":id,"method":method,"params":params}))
-            .await
-    }
-
-    async fn request_for(
+    async fn request<R: RpcRequest>(
         &mut self,
-        session_id: &str,
         id: u64,
-        method: &str,
-        params: Value,
-    ) -> Value {
-        self.exchange(json!({"id":id,"method":method,"params":params,"session_id":session_id}))
-            .await
-    }
-
-    async fn exchange(&mut self, request: Value) -> Value {
-        let id = request["id"].as_u64().unwrap();
-        let method = request["method"].as_str().unwrap();
-        if method == "host.shutdown" {
+        session: Option<&str>,
+        request: R,
+    ) -> Response {
+        if R::METHOD == Shutdown::METHOD {
             self.terminal_request = Some(id);
         }
-        let encoded = serde_json::to_vec(&request).unwrap();
+        let encoded = serde_json::to_vec(&routed(id, session, request)).unwrap();
         self.input.write_all(&encoded).await.unwrap();
         self.input.write_all(b"\n").await.unwrap();
         self.response(id).await
     }
 
-    async fn response(&mut self, id: u64) -> Value {
+    async fn response(&mut self, id: u64) -> Response {
         let mut assembled = String::new();
         let mut sequence = 0;
         let mut part_count = 0;
@@ -98,13 +130,13 @@ impl Host {
             self.output.read_until(b'\n', &mut bytes).await.unwrap();
             assert!(!bytes.is_empty());
             assert!(bytes.len() <= forge_protocol::MAX_FRAME_BYTES);
-            let response: Value = serde_json::from_slice(&bytes).unwrap();
+            let response: Message = serde_json::from_slice(&bytes).unwrap();
             self.consumed_bytes += bytes.len();
             self.consumed_frames += 1;
-            let credit = serde_json::to_vec(&json!({"id":0,"method":"host.transport.consumed","params":{"bytes":self.consumed_bytes,"frames":self.consumed_frames}})).unwrap();
+            let credit =
+                serde_json::to_vec(&credit(self.consumed_bytes, self.consumed_frames)).unwrap();
             let terminal = self.terminal_request == Some(id)
-                && response["id"].as_u64() == Some(id)
-                && response.get("error").is_none();
+                && matches!(&response, Message::Response(reply) if reply.id==id && reply.error().is_none());
             if !terminal {
                 self.input
                     .write_all(&credit)
@@ -115,45 +147,48 @@ impl Host {
                     .await
                     .expect("host closed during response credit");
             }
-            if response.get("request_id").is_some() {
-                assert_eq!(response["request_id"], id);
-                if response["event"] == "result.part" {
-                    let part = &response["payload"];
-                    if sequence == 0 {
-                        part_count = part["part_count"].as_u64().unwrap();
-                        total_bytes = part["total_bytes"].as_u64().unwrap();
+            match response {
+                Message::Response(reply) => {
+                    assert_eq!(reply.id, id);
+                    return reply;
+                }
+                Message::RequestEvent(event) => {
+                    assert_eq!(event.request_id, id);
+                    match event.event.as_str() {
+                        "result.part" => {
+                            let part: JsonPart = serde_json::from_value(event.payload).unwrap();
+                            if sequence == 0 {
+                                part_count = part.part_count;
+                                total_bytes = part.total_bytes;
+                            }
+                            assert_eq!(part.sequence, sequence);
+                            assert_eq!(part.part_count, part_count);
+                            assert_eq!(part.total_bytes, total_bytes);
+                            assembled.push_str(&part.payload);
+                            sequence += 1;
+                        }
+                        "result.complete" => {
+                            let complete: CompletedTransfer =
+                                serde_json::from_value(event.payload).unwrap();
+                            assert_eq!(sequence, part_count);
+                            assert_eq!(assembled.len(), total_bytes);
+                            assert_eq!(complete.part_count, part_count);
+                            assert_eq!(complete.total_bytes, total_bytes);
+                            let reply: Response = serde_json::from_str(&assembled).unwrap();
+                            assert_eq!(reply.id, id);
+                            return reply;
+                        }
+                        _ => self.progress.push(Message::RequestEvent(event)),
                     }
-                    assert_eq!(part["sequence"], sequence);
-                    assert_eq!(part["part_count"], part_count);
-                    assert_eq!(part["total_bytes"], total_bytes);
-                    assembled.push_str(part["payload"].as_str().unwrap());
-                    sequence += 1;
-                    continue;
                 }
-                if response["event"] == "result.complete" {
-                    assert_eq!(sequence, part_count);
-                    assert_eq!(assembled.len() as u64, total_bytes);
-                    assert_eq!(response["payload"]["part_count"], part_count);
-                    assert_eq!(response["payload"]["total_bytes"], total_bytes);
-                    let result: Value = serde_json::from_str(&assembled).unwrap();
-                    assert_eq!(result["id"], id);
-                    return result;
-                }
-                self.progress.push(response);
-                continue;
+                event => self.progress.push(event),
             }
-            if response.get("session_id").is_some() && response.get("event").is_some() {
-                self.progress.push(response);
-                continue;
-            }
-            assert_eq!(response["id"], id);
-            return response;
         }
     }
 
     async fn stop(mut self) {
-        let response = self.request(1000, "host.shutdown", json!({})).await;
-        assert!(response.get("error").is_none(), "{response}");
+        let response = self.request(1000, None, Shutdown {}).await;
+        assert!(response.error().is_none(), "{response:?}");
         drop(self.input);
         assert!(self.process.wait().await.unwrap().success());
     }
@@ -195,19 +230,14 @@ impl SavedSession {
     }
 
     async fn initialize(&mut self) {
-        let mut params = json!({
-            "workspace":self.workspace.path(), "data_root":self.data.path(), "client_id":self.document,
-            "provider":{"kind":"mock","command":[]}
-        });
-        if !self.session_id.is_empty() {
-            params["session_id"] = json!(self.session_id);
-        }
-        let initialized = self.host.request(2, "session.initialize", params).await;
-        let id = initialized["result"]["session"]["id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("session initialization failed: {initialized}"));
+        let mut params = initialize(self.workspace.path(), self.data.path(), self.document);
+        params.initialize.provider.command.clear();
+        params.initialize.session_id =
+            (!self.session_id.is_empty()).then(|| self.session_id.clone());
+        let opening: SessionOpening = result(&self.host.request(2, None, params).await);
+        let id = opening.session.unwrap().id;
         if self.session_id.is_empty() {
-            self.session_id = id.to_owned();
+            self.session_id = id;
         } else {
             assert_eq!(id, self.session_id);
         }
@@ -222,34 +252,34 @@ impl SavedSession {
         self
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Value {
+    async fn request(&mut self, request: impl RpcRequest) -> Response {
         self.request_id += 1;
         let response = self
             .host
-            .request_for(&self.session_id, self.request_id, method, params)
+            .request(self.request_id, Some(&self.session_id), request)
             .await;
-        assert!(response.get("error").is_none(), "{method}: {response}");
+        assert!(response.error().is_none(), "{response:?}");
         response
     }
 
-    async fn submit(&mut self, text: &str, steps: Vec<Value>) {
-        self.request(
-            "session.active.provider.mock_response",
-            json!({
-                "operation":"script", "script":{"steps":steps, "terminal":"completed"}
-            }),
-        )
+    async fn submit(&mut self, text: &str, steps: Vec<TestPromptStep>) {
+        self.request(MockResponseCommand::Script {
+            script: TestPromptScript {
+                steps,
+                terminal: TestPromptTerminal::Completed,
+                acceptance: Default::default(),
+            },
+        })
         .await;
-        self.request("session.active.prompt.submit", json!({"text":text}))
-            .await;
+        self.request(SubmitPrompt::new(text)).await;
         loop {
-            let settled = self.request("session.exchange.list", json!({})).await;
-            let exchanges = settled["result"].as_array().expect("fixture exchange list");
+            let exchanges: Vec<ExchangeChoice> = result(&self.request(ListExchanges {}).await);
             if let Some(exchange) = exchanges.get(self.ordinal) {
-                match exchange["state"].as_str() {
-                    Some("complete") => break,
-                    Some("queued" | "running" | "finalizing") => {}
-                    _ => panic!("Mock exchange failed to finish: {}", exchange["state"]),
+                use forge_harness::exchange::ExchangeState;
+                match exchange.state {
+                    ExchangeState::Complete => break,
+                    ExchangeState::Queued | ExchangeState::Running | ExchangeState::Finalizing => {}
+                    state => panic!("Mock exchange failed to finish: {state:?}"),
                 }
             }
         }
@@ -257,13 +287,16 @@ impl SavedSession {
     }
 
     async fn open(&mut self) -> (BufferSnapshot, usize) {
-        let response = self.request("session.active.document", json!({
-            "operation":"open", "document":self.document, "view":self.view, "width":WidthProfile::default()
-        })).await;
+        let response = self
+            .request(PresentationRequest::Open {
+                document: DocumentId(self.document.into()),
+                view: ViewId(self.view.into()),
+                width: WidthProfile::default(),
+            })
+            .await;
         let bytes = serde_json::to_vec(&response).unwrap().len();
-        let snapshot = serde_json::from_value(response["result"]["transcript"].clone())
-            .expect("history document response");
-        (snapshot, bytes)
+        let opened: OpenDocument = result(&response);
+        (opened.transcript, bytes)
     }
 
     async fn change(
@@ -273,44 +306,67 @@ impl SavedSession {
         rows: usize,
     ) -> BufferSnapshot {
         self.sequence += 1;
-        let (action, expanded) = match change {
-            NodeChange::Expand => ("set_expansion", true),
-            NodeChange::Collapse => ("set_expansion", false),
-            NodeChange::LoadMore => ("load_more", true),
+        let action = match change {
+            NodeChange::Expand => NodeAction::SetExpansion { expanded: true },
+            NodeChange::Collapse => NodeAction::SetExpansion { expanded: false },
+            NodeChange::LoadMore => NodeAction::LoadMore,
         };
-        self.request("session.active.document", json!({
-            "operation":"node", "document":self.document, "view":self.view, "sequence":self.sequence,
-            "node":node.id.0, "generation":node.generation, "action":action, "expanded":expanded,
-            "rows":rows, "width":WidthProfile::default()
-        })).await;
-        let snapshot = self
-            .request(
-                "session.active.document",
-                json!({
-                    "operation":"snapshot", "document":self.document
-                }),
-            )
-            .await;
-        serde_json::from_value(snapshot["result"].clone()).expect("updated transcript")
+        let document = DocumentId(self.document.into());
+        self.request(PresentationRequest::Node {
+            request: NodeRequest {
+                document: document.clone(),
+                view: ViewId(self.view.into()),
+                sequence: self.sequence,
+                node: node.id.0.clone(),
+                generation: node.generation,
+                action,
+                rows,
+                width: WidthProfile::default(),
+            },
+        })
+        .await;
+        result(
+            &self
+                .request(PresentationRequest::Snapshot { document })
+                .await,
+        )
     }
 }
 
-fn inspection_steps() -> Vec<Value> {
-    let mut steps = vec![
-        json!({"kind":"message", "content":{"reasoning":"summary"}, "text":"Inspect each input"}),
-    ];
-    for ordinal in 1..=65 {
-        let item = format!("call-{ordinal}");
-        steps.extend([
-            json!({"kind":"tool_event", "id":item, "event":{"kind":"announced", "descriptor":{
-                "name":"inspect", "title":format!("Inspect fixture {ordinal:03}"),
-                "semantics":{"kind":"other"}, "arguments":{}
-            }}}),
-            json!({"kind":"tool_event", "id":item, "event":{"kind":"execution_started"}}),
-            json!({"kind":"tool_event", "id":item, "event":{"kind":"completed", "outcome":{"kind":"succeeded"}}}),
-        ]);
+fn reply_step(text: &str) -> TestPromptStep {
+    TestPromptStep::Message {
+        content: TestMessageContent::Response,
+        text: text.into(),
     }
-    steps.push(json!({"kind":"message", "content":"response", "text":"Inspection completed"}));
+}
+
+fn inspection_steps() -> Vec<TestPromptStep> {
+    let mut steps = vec![TestPromptStep::Message {
+        content: TestMessageContent::Reasoning(ReasoningKind::Summary),
+        text: "Inspect each input".into(),
+    }];
+    for ordinal in 1..=65 {
+        let id = ItemId::new(format!("call-{ordinal}")).unwrap();
+        let descriptor = ToolDescriptor {
+            name: "inspect".into(),
+            title: format!("Inspect fixture {ordinal:03}"),
+            semantics: Default::default(),
+            arguments: InspectableArguments::empty(),
+        };
+        for event in [
+            TestToolEvent::Announced { descriptor },
+            TestToolEvent::ExecutionStarted,
+            TestToolEvent::Completed {
+                outcome: ToolOutcome::Succeeded,
+            },
+        ] {
+            steps.push(TestPromptStep::ToolEvent {
+                id: id.clone(),
+                event,
+            });
+        }
+    }
+    steps.push(reply_step("Inspection completed"));
     steps
 }
 
@@ -357,15 +413,15 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
         snapshot = session.change(tools, change, 48).await;
         assert_eq!(call_order(&snapshot), calls);
     }
-    let sync = session
-        .request(
-            "session.active.document",
-            json!({
-                "operation":"sync", "document":"large-thought", "revision":snapshot.revision
-            }),
-        )
-        .await;
-    assert_eq!(sync["result"]["patch"], json!([]));
+    let sync: Synchronized = result(
+        &session
+            .request(PresentationRequest::Sync {
+                document: DocumentId("large-thought".into()),
+                revision: snapshot.revision,
+            })
+            .await,
+    );
+    assert!(sync.patch.is_empty());
     session.host.stop().await;
 }
 
@@ -433,12 +489,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
     let mut session =
         SavedSession::attach(Host::start().await, "large-history", "history-view").await;
     for (text, reply) in conversation {
-        session
-            .submit(
-                text,
-                vec![json!({"kind":"message","content":"response","text":reply})],
-            )
-            .await;
+        session.submit(text, vec![reply_step(reply)]).await;
     }
     let (live, _) = session.open().await;
     assert_replies(&live, &conversation);
@@ -464,12 +515,15 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
         .host
         .request(
             session.request_id + 1,
-            "repository.revision.list",
-            json!({"workspace":session.workspace.path()}),
+            None,
+            RevisionRequest {
+                workspace: session.workspace.path().into(),
+                ..RevisionRequest::default()
+            },
         )
         .await;
     assert_eq!(
-        subsequent["error"]["message"],
+        subsequent.error().unwrap().message,
         "revision completion requires a Git repository"
     );
     session.host.stop().await;
@@ -526,49 +580,64 @@ async fn commit_with_editor(
     editor: &str,
     nvim_server: &str,
     amend: bool,
-) -> Value {
-    let mut action = json!({"kind":"commit_editor", "command":editor, "nvim_server":nvim_server});
-    if amend {
-        action["amend"] = json!(true);
+) -> u64 {
+    let prepare = WriteRequest::Prepare {
+        workspace: root.into(),
+        action: WriteAction::CommitEditor {
+            command: editor.into(),
+            nvim_server: nvim_server.into(),
+            amend,
+        },
+    };
+    let WriteResponse::Prepared { intent, .. } = result(&host.request(id, None, prepare).await)
+    else {
+        panic!("missing prepared intent")
+    };
+    let response = host
+        .request(id + 1, None, WriteRequest::Submit { intent })
+        .await;
+    let WriteResponse::Submitted {
+        operation_id,
+        success,
+    } = result(&response)
+    else {
+        panic!("missing submission receipt")
+    };
+    assert!(success, "{response:?}");
+    #[derive(Deserialize)]
+    struct Commit {
+        target: Vec<Outcome>,
     }
-    let prepared = host
-        .request(
-            id,
-            "repository.write",
-            json!({
-                "operation":"prepare", "workspace":root, "action":action
-            }),
-        )
-        .await;
-    let intent = prepared["result"]["intent"]
-        .as_str()
-        .expect("commit editor intent");
-    let submitted = host
-        .request(
-            id + 1,
-            "repository.write",
-            json!({
-                "operation":"submit", "intent":intent
-            }),
-        )
-        .await;
-    assert_eq!(submitted["result"]["success"], true, "{submitted}");
-    submitted
+    #[derive(Deserialize)]
+    struct Outcome {
+        completion: String,
+    }
+    assert_eq!(
+        result::<Commit>(&response).target[0].completion,
+        "completed"
+    );
+    operation_id
 }
 
-fn has_commit_progress(event: &Value) -> bool {
-    event["request_id"] == 3
-        && event["event"] == "repository.write.progress"
-        && matches!(
-            event["payload"]["stream"].as_str(),
-            Some("stdout") | Some("stderr")
-        )
-        && event["payload"]["sequence"].is_u64()
-        && event["payload"]["bytes"].as_str().is_some_and(|bytes| {
-            STANDARD
-                .decode(bytes)
-                .is_ok_and(|decoded| !decoded.is_empty())
-        })
+fn has_commit_progress(event: &Message) -> bool {
+    #[derive(Deserialize)]
+    struct Progress {
+        stream: String,
+        #[serde(rename = "sequence")]
+        _sequence: u64,
+        bytes: String,
+    }
+    let Message::RequestEvent(event) = event else {
+        return false;
+    };
+    if event.request_id != 3 || event.event != "repository.write.progress" {
+        return false;
+    }
+    let progress = Progress::deserialize(&event.payload).unwrap();
+    matches!(progress.stream.as_str(), "stdout" | "stderr")
+        && STANDARD
+            .decode(progress.bytes)
+            .is_ok_and(|decoded| !decoded.is_empty())
 }
 
 #[tokio::test]
@@ -585,11 +654,7 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
     let editor = git_editor_command(&editor_executable.path());
     let nvim_server = "fixture-nvim-server";
     let mut host = Host::start().await;
-    let submitted = commit_with_editor(&mut host, 2, root, &editor, nvim_server, false).await;
-    assert_eq!(
-        submitted["result"]["target"][0]["completion"], "completed",
-        "{submitted}"
-    );
+    let operation_id = commit_with_editor(&mut host, 2, root, &editor, nvim_server, false).await;
     assert_eq!(
         std::fs::read_to_string(root.join("commit-editor-nvim")).unwrap(),
         nvim_server
@@ -598,30 +663,16 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
     assert!(target.ends_with("COMMIT_EDITMSG"), "{target}");
     assert!(
         host.progress.iter().any(has_commit_progress),
-        "missing bounded commit progress receipt: {:#?}",
+        "missing bounded commit progress receipt: {:?}",
         host.progress
-            .iter()
-            .map(|event| (
-                event["event"].clone(),
-                event["payload"]["kind"].clone(),
-                event["payload"]["data"].clone()
-            ))
-            .collect::<Vec<_>>()
     );
-    let operation_id = submitted["result"]["operation_id"]
-        .as_u64()
-        .expect("operation receipt");
-    let acknowledged = host
-        .request(
-            4,
-            "repository.write",
-            json!({"operation":"acknowledge","operation_id":operation_id}),
-        )
+    let reply = host
+        .request(4, None, WriteRequest::Acknowledge { operation_id })
         .await;
-    assert_eq!(
-        acknowledged["result"]["acknowledged"], true,
-        "{acknowledged}"
-    );
+    assert!(matches!(
+        result(&reply),
+        WriteResponse::Acknowledged { acknowledged: true }
+    ));
     let original_tree = git(root, &["rev-parse", "HEAD^{tree}"]);
     std::fs::write(
         root.join("commit.txt"),
@@ -639,123 +690,135 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
 }
 
 impl SavedSession {
-    async fn submit_draft(&mut self, token: u64, text: &str) -> Value {
+    async fn submit_draft(&mut self, token: u64, text: &str) -> Response {
         self.request_id += 1;
+        let request = SubmitPrompt {
+            submission: Some(ComposerSubmission {
+                document: Some(DocumentId(self.document.into())),
+                token,
+            }),
+            ..SubmitPrompt::new(text)
+        };
         self.host
-            .request_for(
-                &self.session_id,
-                self.request_id,
-                "session.active.prompt.submit",
-                json!({"text":text, "submission":{"document":self.document,"token":token}}),
-            )
+            .request(self.request_id, Some(&self.session_id), request)
             .await
     }
 
     async fn hold_first_draft(&mut self, text: &str) {
         let armed = self
-            .request(
-                "session.active.provider.mock_response",
-                json!({"operation":"hold"}),
-            )
+            .request(MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            })
             .await;
-        let hold = armed["result"]["id"].as_str().unwrap();
+        let MockReply::Held { id } = result(&armed) else {
+            panic!("mock hold was not armed")
+        };
         let submitted = self.submit_draft(1, text).await;
-        assert!(submitted.get("error").is_none(), "{submitted}");
-        // Owner admission precedes the provider start that makes the prompt visible.
-        self.request(
-            "session.active.provider.mock_response",
-            json!({"operation":"wait","id":hold}),
-        )
-        .await;
+        assert!(submitted.error().is_none(), "{submitted:?}");
+        self.request(MockResponseCommand::Wait { id }).await;
     }
+}
+
+/// Match the admission observer attached to this document and draft token.
+fn accepted_second_draft(message: &Message) -> bool {
+    #[derive(Deserialize)]
+    struct Submission {
+        kind: String,
+        data: Transition,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Transition {
+        document: String,
+        token: u64,
+        state: String,
+    }
+    let Message::Event(event) = message else {
+        return false;
+    };
+    if event.event != "provider_event" {
+        return false;
+    }
+    Submission::deserialize(&event.payload).is_ok_and(|submission| {
+        submission.kind == "prompt_submission"
+            && submission.data.document == "transcript"
+            && submission.data.token == 2
+            && submission.data.state == "accepted"
+    })
 }
 
 #[tokio::test]
 async fn harness_submits_complete_text_with_document_lifetime_admission() {
     let mut host = Host::start().await;
+    let document = DocumentId("transcript".into());
     let unavailable = host
-        .request_for(
-            "uninitialized",
+        .request(
             99,
-            "session.active.document",
-            json!({
-                "operation":"snapshot", "document":"transcript"
-            }),
+            Some("uninitialized"),
+            PresentationRequest::Snapshot {
+                document: document.clone(),
+            },
         )
         .await;
     assert!(
-        unavailable["error"]["message"]
-            .as_str()
+        unavailable
+            .error()
             .unwrap()
+            .message
             .contains("Harness is not initialized")
     );
     let mut session = SavedSession::attach(host, "transcript", "view").await;
-    let opened = session
-        .request(
-            "session.active.document",
-            json!({
-                "operation":"open", "document":"transcript", "view":"view",
-                "width":{"columns":80,"tabstop":4}
-            }),
-        )
-        .await;
-    assert!(opened["result"].get("composer").is_none(), "{opened}");
-    let transcript_revision = opened["result"]["transcript"]["revision"].clone();
+    let opened: OpenDocument = result(
+        &session
+            .request(PresentationRequest::Open {
+                document: document.clone(),
+                view: ViewId("view".into()),
+                width: WidthProfile {
+                    columns: 80,
+                    tabstop: 4,
+                    ..WidthProfile::default()
+                },
+            })
+            .await,
+    );
+    assert!(opened.composer.is_none());
     let complete_text = format!("{}complete tail", "complete λ\n".repeat(6000));
     session.hold_first_draft(&complete_text).await;
-    let synchronized = session
-        .request(
-            "session.active.document",
-            json!({
-                "operation":"sync","document":"transcript","revision":transcript_revision
-            }),
-        )
-        .await;
-    assert!(
-        synchronized["result"]["patch"]
-            .as_array()
-            .is_some_and(|patch| !patch.is_empty()),
-        "{synchronized}"
+    let sync: Synchronized = result(
+        &session
+            .request(PresentationRequest::Sync {
+                document: document.clone(),
+                revision: opened.transcript.revision,
+            })
+            .await,
     );
+    assert!(!sync.patch.is_empty());
     let submitted = session.submit_draft(2, "newer λ\n\ndraft").await;
-    assert!(submitted.get("error").is_none(), "{submitted}");
-    // The admission event follows the owner's acceptance on the same ordered stream as the
-    // response. A later request response proves the stream has delivered it.
-    session.request("session.active.state.get", json!({})).await;
+    assert!(submitted.error().is_none(), "{submitted:?}");
+    // Drain the admission event before checking it.
+    session.request(GetState {}).await;
     assert!(
-        session
-            .host
-            .progress
-            .iter()
-            .any(|event| event["event"] == "provider_event"
-                && event["payload"]["kind"] == "prompt_submission"
-                && event["payload"]["data"]
-                    == json!({"document":"transcript","token":2,"state":"accepted"})),
+        session.host.progress.iter().any(accepted_second_draft),
         "missing prompt admission event"
     );
     let duplicate = session.submit_draft(2, "duplicate").await;
-    assert!(duplicate.get("error").is_some(), "{duplicate}");
-    let closed = session
-        .request(
-            "session.active.document",
-            json!({
-                "operation":"close","document":"transcript"
-            }),
-        )
-        .await;
-    assert_eq!(closed["result"]["closed"], true, "{closed}");
+    assert!(duplicate.error().is_some(), "{duplicate:?}");
+    let closed: Closed = result(
+        &session
+            .request(PresentationRequest::Close { document })
+            .await,
+    );
+    assert!(closed.closed);
     let stale = session.submit_draft(3, "late prompt").await;
     assert!(
-        stale["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("not open"),
-        "{stale}"
+        stale.error().unwrap().message.contains("not open"),
+        "{stale:?}"
     );
-    let state = session.request("session.active.state.get", json!({})).await;
-    let exchanges = session.request("session.exchange.list", json!({})).await;
-    assert_eq!(exchanges["result"][0]["prompt"], complete_text);
-    assert_eq!(state["result"]["session"]["id"], session.session_id);
+    let state: SessionSnapshot = result(&session.request(GetState {}).await);
+    let exchanges: Vec<ExchangeChoice> = result(&session.request(ListExchanges {}).await);
+    assert_eq!(exchanges[0].prompt, complete_text);
+    assert_eq!(state.session.id, session.session_id);
     session.host.stop().await;
 }
 

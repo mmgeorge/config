@@ -1,4 +1,6 @@
+local rpc = require("forge.rpc")
 local client = require("forge.client")
+local input_rpc = require("forge.rpc.input")
 local command = require("forge.command")
 
 local M = {}
@@ -64,8 +66,7 @@ end
 ---@param done fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
 ---@param include_handoff? boolean
 function M.read(link, done, include_handoff)
-  client.request({ session_id = link.fork_session_id, method = "thread.exchange.list",
-    params = include_handoff and { include_handoff = true } or {} }, done)
+  rpc.thread_exchange_list(link.fork_session_id, include_handoff and { include_handoff = true } or {}, done)
 end
 
 ---Visit the captured discussion in order, ending at the selected rendered message.
@@ -209,7 +210,7 @@ function M.watch(link, publish, width)
     local profile = active_index and width()
     if not profile then return end
     reading = true
-    client.request({ session_id = link.fork_session_id, method = "thread.status.get", params = { width = profile } },
+    rpc.thread_status_get(link.fork_session_id, { width = profile },
       function(status, failure)
       reading = false
       if closed then return end
@@ -320,7 +321,7 @@ function M.send(thread, draft, done, selection)
     done(failure, sent)
   end
   local function submit(params)
-    client.request({ session_id = link.fork_session_id, method = "session.active.input.apply", params = params },
+    input_rpc.apply(link.fork_session_id, params,
       function(result, failure, detail)
         if not result and not failure then failure = "Harness did not acknowledge the discussion input" end
         failure = result and type(result.error) == "string" and result.error or failure
@@ -335,16 +336,16 @@ function M.send(thread, draft, done, selection)
         finish(failure, params.action.message.authored)
       end)
   end
-  client.request({ session_id = link.origin_session_id, method = "thread.open", params = {
+  rpc.thread_open(link.origin_session_id, {
     fork_session_id = link.fork_session_id, source_label = source.session_name or source.label,
     reservation = { scope = source.scope, anchor = link.source_anchor, opening_input_id = link.opening_input_id },
-  } }, function(result, failure)
+  }, function(result, failure)
     if failure or not result or result.fork_session_id ~= link.fork_session_id then
       finish(failure or "Harness returned a different discussion fork")
       return
     end
     if thread.uncertain then submit(thread.uncertain) return end
-    client.request({ session_id = link.fork_session_id, method = "session.active.input.get", params = {} },
+    input_rpc.get(link.fork_session_id,
       function(queue, queue_failure)
         if queue_failure or not queue or type(queue.control_revision) ~= "number" then
           finish(queue_failure or "Harness discussion input state is missing")
@@ -353,12 +354,11 @@ function M.send(thread, draft, done, selection)
         local text = draft.text
         if not thread.opened and source.context then text = text .. "\n\nSource context\n" .. source.context end
         local input_id = thread.opened and command.identity() or link.opening_input_id
-        submit({ id = command.identity(), control_revision = queue.control_revision,
-          action = { kind = "submit", message = {
+        submit(input_rpc.operation(queue, { kind = "submit", message = {
             id = input_id, text = text, attachments = draft.attachments, intent = "auto",
             authored = { text = draft.text, attachments = draft.attachments },
             config = selection,
-          } } })
+          } }))
       end)
   end)
 end

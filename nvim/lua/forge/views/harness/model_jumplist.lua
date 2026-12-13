@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local client = require("forge.client")
 local picker = require("forge.views.picker")
 local picker_field = require("forge.views.picker.field")
@@ -36,7 +37,7 @@ function M.load(provider, callback)
   if pending[key] then table.insert(pending[key], callback) return end
   local callbacks = { callback }
   pending[key] = callbacks
-  client.request({ method = "provider.model.jumplist.get", params = { provider = provider } }, function(entries, failure)
+  rpc.provider_model_jumplist_get(nil, { provider = provider }, function(entries, failure)
     pending[key] = nil
     for _, deliver in ipairs(callbacks) do deliver(entries, failure) end
   end)
@@ -82,8 +83,7 @@ function M.open(options)
   local function save(updated, index, preserve_focus)
     if not preserve_focus then field_focus = {} end
     wait_page("Saving jumplist…")
-    client.request({ method = "provider.model.jumplist.set",
-      params = { provider = options.provider, expected = entries, entries = updated } }, function(saved, failure)
+    rpc.provider_model_jumplist_set(nil, { provider = options.provider, expected = entries, entries = updated }, function(saved, failure)
       if failure then notifications.error(failure, "Model jumplist") end
       if not current() then return end
       if failure then reload() return end

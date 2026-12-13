@@ -6,16 +6,97 @@ use forge_buffer::{
     node::{NodeDisplay, NodeKind},
     width::WidthProfile,
 };
+use forge_check_adapters::AdapterResult;
+use forge_checks::{
+    CheckCategory, CheckSelection,
+    discovery::TestItem,
+    results::{
+        CaseResult, Diagnostic, DiagnosticResult, FormatFileResult, FormatOperation, FormatResult,
+        FormatStatus, Severity, SourcePosition, SourceRange, TargetResult, TestFailure,
+        TestRunResult, pending_case,
+    },
+};
 use forge_checks::{CheckState, results::CaseStatus};
 use forge_exchange::{checks::CheckRun, turn::test_support::ObserveEvent};
+use forge_exchange::{
+    checks::{CommandCheck, model::CheckCommand},
+    test_support::{check_run, command_check},
+    timeline::TimelineOwner,
+};
 use forge_harness::buffer::identity::DisplayRegistry;
 use forge_harness::{
     buffer::projection::{TranscriptAction, project},
     timeline::TimelineEntry,
 };
 use forge_transcript::checks::summary::check_summary;
-use serde_json::json;
 use std::collections::HashMap;
+
+fn recorded_run(
+    id: &str,
+    owner: TimelineOwner,
+    state: CheckState,
+    period: std::ops::Range<i64>,
+    commands: Vec<CommandCheck>,
+) -> CheckRun {
+    let mut run = check_run(id, "session", "exchange", period.start);
+    run.revision = u32::from(matches!(owner, TimelineOwner::Exchange { .. }));
+    run.owner = Box::new(owner);
+    run.completed_at_ms = Some(period.end);
+    run.state = state;
+    run.commands = commands;
+    run
+}
+
+fn selected_command(
+    id: &str,
+    definition: &str,
+    name: &str,
+    category: CheckCategory,
+    state: CheckState,
+    period: std::ops::Range<i64>,
+) -> CommandCheck {
+    let mut command = command_check(id);
+    command.context = Some(CheckCommand {
+        outcome: None,
+        purpose: Default::default(),
+        preparation: None,
+        operation: None,
+        invocation: None,
+        definition_id: definition.into(),
+        name: name.into(),
+        area: ".".into(),
+        reason: "selected".into(),
+        matched_files: Vec::new(),
+        category,
+        directory: ".".into(),
+        selection: CheckSelection::All,
+        resolved: None,
+        depends_on: Vec::new(),
+    });
+    command.state = state;
+    if state != CheckState::Skipped {
+        command.started_at_ms = Some(period.start);
+        command.completed_at_ms = Some(period.end);
+        command.exit_code = Some(0);
+    }
+    command
+}
+
+fn test_results(cases: Vec<CaseResult>) -> TestRunResult {
+    TestRunResult {
+        selection: Default::default(),
+        items: Vec::new(),
+        widened: None,
+        cases,
+        not_found: Vec::new(),
+        error: None,
+        protocol_error: None,
+        exit: Some(0),
+        cancelled: false,
+        unsupported: false,
+        output_truncated_bytes: 0,
+    }
+}
 
 const FIXTURE_NOW_MS: i64 = 1_800_000_000_000;
 
@@ -53,55 +134,76 @@ fn summaries_count_definitions_cases_and_runs_independently() -> Result<()> {
 fn retried_checks() -> Result<CheckRun> {
     let mut commands = Vec::new();
     for (index, definition, category, state, cases) in [
-        (0, "typecheck", "typecheck", "passed", vec![]),
+        (
+            0,
+            "typecheck",
+            CheckCategory::TypeCheck,
+            CheckState::Passed,
+            vec![],
+        ),
         (
             1,
             "tests",
-            "test",
-            "failed",
-            vec![("first", "passed"), ("second", "failed")],
+            CheckCategory::Test,
+            CheckState::Failed,
+            vec![
+                ("first", CaseStatus::Passed),
+                ("second", CaseStatus::Failed),
+            ],
         ),
-        (2, "format", "format", "passed", vec![]),
-        (3, "lint", "lint", "passed", vec![]),
-        (4, "build", "build", "failed", vec![]),
+        (
+            2,
+            "format",
+            CheckCategory::Format,
+            CheckState::Passed,
+            vec![],
+        ),
+        (3, "lint", CheckCategory::Lint, CheckState::Passed, vec![]),
+        (4, "build", CheckCategory::Build, CheckState::Failed, vec![]),
         (
             5,
             "tests",
-            "test",
-            "passed",
-            vec![("second", "passed"), ("third", "passed")],
+            CheckCategory::Test,
+            CheckState::Passed,
+            vec![
+                ("second", CaseStatus::Passed),
+                ("third", CaseStatus::Passed),
+            ],
         ),
-        (6, "build", "build", "passed", vec![]),
+        (6, "build", CheckCategory::Build, CheckState::Passed, vec![]),
     ] {
-        let result = (category == "test").then(|| {
-            json!({
-                "category":"tests", "selection":{"ids":[],"affected":[]}, "items":[],
-                "cases":cases.into_iter().map(|(id, status)| json!({
-                    "id":id,"status":status,"failures":[],"output_truncated_bytes":0
-                })).collect::<Vec<_>>(),
-                "not_found":[],"error":null,"protocol_error":null,"exit":0,
-                "cancelled":false,"unsupported":false,"output_truncated_bytes":0
-            })
-        });
-        commands.push(json!({
-            "id":format!("command-{index}"),"command":"fixture","state":state,
-            "started_at_ms":index * 100,"completed_at_ms":(index + 1) * 100,
-            "exit_code":0,"error":null,"stdout":"unused","stderr":"unused",
-            "output":"unused","output_bytes":0,"preview":"","result":result,
-            "context":{"purpose":"verify","definition_id":definition,"name":definition,
-                "area":".","reason":"selected","matched_files":[],"category":category,
-                "directory":".","selection":{"kind":"files","files":[format!("scope-{index}")]},
-                "resolved":null,"depends_on":[]}
-        }));
+        let mut command = selected_command(
+            &format!("command-{index}"),
+            definition,
+            definition,
+            category,
+            state,
+            index * 100..(index + 1) * 100,
+        );
+        command.command = "fixture".into();
+        command.context.as_mut().unwrap().selection = CheckSelection::Files {
+            files: vec![format!("scope-{index}")],
+        };
+        if !cases.is_empty() {
+            let cases = cases
+                .into_iter()
+                .map(|(id, status)| -> Result<_> {
+                    let mut case = pending_case(id.to_owned().try_into()?, None)?;
+                    case.status = Some(status);
+                    Ok(case)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            command.result = Some(AdapterResult::Tests(test_results(cases)));
+        }
+        commands.push(command);
     }
-    let run: CheckRun = serde_json::from_value(json!({
-        "id":"run","owner":{"kind":"session","session_id":"session"},"revision":0,
-        "shell":"system","executable":null,"workspace":".","environment_digest":"test",
-        "started_at_ms":0,"completed_at_ms":700,"state":"passed",
-        "progress":forge_plan::SemanticProgress::default(),
-        "workspace_identity":null,"workspace_digest":{},"commands":commands
-    }))?;
-    Ok(run)
+    Ok(recorded_run(
+        "run",
+        TimelineOwner::session("session"),
+        CheckState::Passed,
+        0..700,
+        commands,
+    ))
 }
 
 /// A completed execution shows one completion row, after the response of the turn whose
@@ -110,12 +212,7 @@ fn retried_checks() -> Result<CheckRun> {
 #[test]
 fn plan_completion_is_one_row_after_the_response() -> Result<()> {
     use forge_exchange::turn::test_support;
-    let mut exchange: forge_harness::exchange::Exchange = serde_json::from_value(json!({
-        "id":"implement","session_id":"session","agent_id":"session:primary","ordinal":1,
-        "prompt":"Implement","state":"running","kind":"plan_execution","created_at_ms":0,
-        "attributed_matches_checkpoint":false,"node_list":[]
-    }))?;
-    exchange.resume(0)?;
+    let mut exchange = super::super::running_exchange("implement", "Implement")?;
     let address = test_support::address(&exchange, "implement");
     exchange.start_turn(address.clone(), 0)?;
     let response = "Implemented the allocation.";
@@ -151,20 +248,27 @@ fn plan_completion_is_one_row_after_the_response() -> Result<()> {
         ),
         2,
     )?;
-    let run: CheckRun = serde_json::from_value(json!({
-        "id":"plan-run","owner":forge_harness::timeline::TimelineOwner::exchange(&exchange),
-        "revision":1,"shell":"system","executable":null,"workspace":".",
-        "environment_digest":"test","started_at_ms":3,"completed_at_ms":4,"state":"passed",
-        "progress":forge_plan::SemanticProgress::default(),
-        "workspace_identity":null,"workspace_digest":{},"commands":[]
-    }))?;
+    let run = recorded_run(
+        "plan-run",
+        TimelineOwner::exchange(&exchange),
+        CheckState::Passed,
+        3..4,
+        Vec::new(),
+    );
     exchange.record_check(run)?;
-    exchange.node_list.push(serde_json::from_value(
-        json!({"kind":"plan_event","event":{
-            "id":"implement:complete","node_count":exchange.node_list.len(),
-            "content":{"kind":"execution","event":{"kind":"completed","title":"Allocate money"}}
-        }}),
-    )?);
+    exchange.append_projected_plan_event(
+        forge_plan::ExchangePlanEvent {
+            id: "implement:complete".into(),
+            node_count: exchange.source_node_count(),
+            occurred_at_ms: None,
+            content: forge_plan::PlanEventContent::Execution {
+                event: forge_plan::PlanExecutionLifecycleEvent::Completed {
+                    title: "Allocate money".into(),
+                },
+            },
+        }
+        .into(),
+    );
     exchange.finish(forge_harness::exchange::ExchangeOutcome::Complete, 5)?;
     let rows = project_rows(&TimelineEntry::Exchange {
         id: exchange.id.clone(),
@@ -191,7 +295,7 @@ fn plan_completion_is_one_row_after_the_response() -> Result<()> {
 /// leaving out checks that were never selected.
 #[test]
 fn exchange_results_report_a_failed_run_that_started_no_check() -> Result<()> {
-    let text = exchange_rows("failed")?;
+    let text = exchange_rows()?;
     assert!(!text.contains("No automatic checks ran"), "{text}");
     assert!(
         text.lines()
@@ -288,53 +392,119 @@ fn quickfix_only_includes_located_diagnostics_and_preserves_severity() -> Result
 }
 
 fn diagnostic_run() -> Result<CheckRun> {
-    let mut fixture = json!({
-        "id":"diagnostic-run","owner":{"kind":"session","session_id":"session"},"revision":0,
-        "shell":"system","executable":null,"workspace":".","environment_digest":"test",
-        "started_at_ms":1,"completed_at_ms":11,"state":"failed",
-        "progress":forge_plan::SemanticProgress::default(),"workspace_identity":null,"workspace_digest":{},
-        "commands":[{"id":"compiler","command":"compiler","state":"failed","started_at_ms":1,"completed_at_ms":11,"exit_code":0,
-            "error":null,"stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,"preview":"",
-            "context":{"purpose":"verify","definition_id":"compiler","name":"Compiler","area":".","reason":"selected","matched_files":[],"category":"build","directory":".","selection":{"kind":"all"},"resolved":null,"depends_on":[]},
-            "result":{"category":"diagnostics","selection":{"paths":[]},"widened":null,
-                "targets":[{"id":"unfinished","status":null,"duration_ms":null}],
-                "diagnostics":[
-                    {"severity":"warning","message":"unused value","path":"src/main.rs"},
-                    {"severity":"error","message":"wrong type","path":"src/main.rs","range":{"start":{"line":7,"column":3}},"code":"E0001"},
-                    {"severity":"info","message":"additional context"}],
-                "truncated":{"error":2},"truncated_bytes":9,"artifacts":[["target/program","binary"]],
-                "error":null,"protocol_error":null,"exit":0,"cancelled":false,"unsupported":false}}]
-    });
-    let mut retry = fixture["commands"][0].clone();
-    retry["id"] = json!("compiler-retry");
-    retry["state"] = json!("passed");
-    retry["started_at_ms"] = json!(11);
-    retry["completed_at_ms"] = json!(21);
-    retry["result"]["diagnostics"] = json!([{"severity":"warning","message":"retry warning"}]);
-    retry["result"]["truncated"] = json!({});
-    retry["result"]["targets"] = json!([]);
-    retry["result"]["artifacts"] = json!([]);
-    fixture["commands"].as_array_mut().unwrap().push(retry);
-    let run: CheckRun = serde_json::from_value(fixture)?;
-    Ok(run)
+    let diagnostic = |severity, message: &str, path: Option<&str>| Diagnostic {
+        severity,
+        message: message.into(),
+        path: path.map(str::to_owned),
+        range: None,
+        code: None,
+        source: None,
+        target: None,
+        rendered: None,
+        fixes: Vec::new(),
+    };
+    let mut wrong_type = diagnostic(Severity::Error, "wrong type", Some("src/main.rs"));
+    wrong_type.range = Some(SourceRange::new(SourcePosition::new(7, 3)?, None)?);
+    wrong_type.code = Some("E0001".into());
+    let mut compiler = selected_command(
+        "compiler",
+        "compiler",
+        "Compiler",
+        CheckCategory::Build,
+        CheckState::Failed,
+        1..11,
+    );
+    let mut retry = selected_command(
+        "compiler-retry",
+        "compiler",
+        "Compiler",
+        CheckCategory::Build,
+        CheckState::Passed,
+        11..21,
+    );
+    retry.command = "compiler".into();
+    let result = DiagnosticResult {
+        selection: Default::default(),
+        widened: None,
+        targets: vec![TargetResult {
+            id: "unfinished".to_owned().try_into()?,
+            status: None,
+            duration_ms: None,
+        }],
+        diagnostics: vec![
+            diagnostic(Severity::Warning, "unused value", Some("src/main.rs")),
+            wrong_type,
+            diagnostic(Severity::Info, "additional context", None),
+        ],
+        truncated: [(Severity::Error, 2)].into(),
+        truncated_bytes: 9,
+        artifacts: vec![("target/program".into(), Some("binary".into()))],
+        error: None,
+        protocol_error: None,
+        exit: Some(0),
+        cancelled: false,
+        unsupported: false,
+    };
+    retry.result = Some(AdapterResult::Diagnostics(DiagnosticResult {
+        diagnostics: vec![diagnostic(Severity::Warning, "retry warning", None)],
+        targets: Vec::new(),
+        truncated: Default::default(),
+        artifacts: Vec::new(),
+        ..result.clone()
+    }));
+    compiler.result = Some(AdapterResult::Diagnostics(result));
+    Ok(recorded_run(
+        "diagnostic-run",
+        TimelineOwner::session("session"),
+        CheckState::Failed,
+        1..11,
+        vec![compiler, retry],
+    ))
 }
 
 /// Keep restored formatting failures, details, and file navigation visible.
 #[test]
 fn format_results_preserve_file_details_after_restore() -> Result<()> {
-    let run: CheckRun = serde_json::from_value(json!({
-        "id":"format-run","owner":{"kind":"session","session_id":"session"},"revision":0,
-        "shell":"system","executable":null,"workspace":".","environment_digest":"test",
-        "started_at_ms":1,"completed_at_ms":11,"state":"failed",
-        "progress":forge_plan::SemanticProgress::default(),"workspace_identity":null,"workspace_digest":{},
-        "commands":[{"id":"formatter","command":"formatter","state":"failed","started_at_ms":1,"completed_at_ms":11,"exit_code":0,
-            "error":null,"stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,"preview":"",
-            "context":{"purpose":"verify","definition_id":"formatter","name":"Formatter","area":".","reason":"selected","matched_files":[],"category":"format","directory":".","selection":{"kind":"all"},"resolved":null,"depends_on":[]},
-            "result":{"category":"format","operation":"check","selection":{"paths":[]},"widened":"checked workspace",
-                "files":[{"path":"src/main.rs","status":"unformatted","message":"needs formatting","diff":"-old\n+new"},
-                         {"path":"src/missing.rs","status":null,"message":null,"diff":null}],
-                "truncated_bytes":9,"error":null,"protocol_error":null,"exit":0,"cancelled":false,"unsupported":false}}]
-    }))?;
+    let mut command = selected_command(
+        "formatter",
+        "formatter",
+        "Formatter",
+        CheckCategory::Format,
+        CheckState::Failed,
+        1..11,
+    );
+    command.result = Some(AdapterResult::Format(FormatResult {
+        operation: FormatOperation::Check,
+        selection: Default::default(),
+        widened: Some("checked workspace".into()),
+        files: vec![
+            FormatFileResult {
+                path: "src/main.rs".into(),
+                status: Some(FormatStatus::Unformatted),
+                message: Some("needs formatting".into()),
+                diff: Some("-old\n+new".into()),
+            },
+            FormatFileResult {
+                path: "src/missing.rs".into(),
+                status: None,
+                message: None,
+                diff: None,
+            },
+        ],
+        truncated_bytes: 9,
+        error: None,
+        protocol_error: None,
+        exit: Some(0),
+        cancelled: false,
+        unsupported: false,
+    }));
+    let run = recorded_run(
+        "format-run",
+        TimelineOwner::session("session"),
+        CheckState::Failed,
+        1..11,
+        vec![command],
+    );
     let projected = render_checks(&run)?;
     let text = rendered_text(&projected);
     for expected in [
@@ -414,16 +584,22 @@ fn structured_stdout_renders_lazily_in_one_capped_log() -> Result<()> {
 }
 
 fn live_log() -> Result<(TimelineEntry, forge_check_adapters::LiveCheckOutput)> {
-    let mut run: CheckRun = serde_json::from_value(json!({
-        "id":"run","owner":{"kind":"session","session_id":"session"},"revision":0,
-        "shell":"system","executable":null,"workspace":".","environment_digest":"test",
-        "started_at_ms":1,"completed_at_ms":11,"state":"passed",
-        "progress":forge_plan::SemanticProgress::default(),
-        "workspace_identity":null,"workspace_digest":{},
-        "commands":[{"id":"command","command":"test","state":"passed","started_at_ms":1,"completed_at_ms":11,
-            "exit_code":0,"error":null,"stdout":"unused","stderr":"unused","output_bytes":0,"preview":"",
-            "context":{"purpose":"verify","definition_id":"tests","name":"Tests","area":".","reason":"selected","matched_files":[],"category":"test","directory":".","selection":{"kind":"all"},"resolved":null,"depends_on":[]}}]
-    }))?;
+    let mut command = selected_command(
+        "command",
+        "tests",
+        "Tests",
+        CheckCategory::Test,
+        CheckState::Passed,
+        1..11,
+    );
+    command.command = "test".into();
+    let mut run = recorded_run(
+        "run",
+        TimelineOwner::session("session"),
+        CheckState::Passed,
+        1..11,
+        vec![command],
+    );
     let capture = forge_check_adapters::LiveCheckOutput::new();
     run.commands[0].live_output = capture.clone();
     capture.stderr(b"runner stderr\n");
@@ -599,36 +775,83 @@ fn runner_failure_stays_outside_the_previous_run_fold() -> Result<()> {
 }
 
 fn adapter_run() -> Result<CheckRun> {
-    let items = json!([
-        {"id":"root#","label":"Suite"},
-        {"id":"parent#","parent":"root#","label":"spec.lua"},
-        {"id":"other-root#","label":"Suite"},
-        {"id":"other-parent#","parent":"other-root#","label":"spec.lua"}
-    ]);
-    let cases = json!([
-        {"id":"pass#","status":"passed","duration_ms":3,"failures":[],"item":{"id":"pass#","parent":"parent#","label":"works","case":true},"output":null,"output_truncated_bytes":0},
-        {"id":"fail#","status":"failed","duration_ms":4,"failures":[{"message":"expected value","path":"spec.lua","line":17}],"item":{"id":"fail#","parent":"parent#","label":"breaks","case":true},"output_truncated_bytes":2},
-        {"id":"other-fail#","status":"failed","duration_ms":4,"failures":[],"item":{"id":"other-fail#","parent":"other-parent#","label":"other failure","case":true},"output":null,"output_truncated_bytes":0},
-        {"id":"pending#","status":null,"duration_ms":null,"failures":[],"item":{"id":"pending#","parent":"parent#","label":"unfinished","case":true},"output":null,"output_truncated_bytes":0}
-    ]);
-    let mut run: CheckRun = serde_json::from_value(json!({
-        "id":"run","owner":{"kind":"session","session_id":"session"},"revision":0,
-        "shell":"system","executable":null,"workspace":".","environment_digest":"test",
-        "started_at_ms":1,"completed_at_ms":11,"state":"failed",
-        "progress":forge_plan::SemanticProgress::default(),
-        "workspace_identity":null,"workspace_digest":{},
-        "commands":[{"id":"command","command":"test","state":"failed","started_at_ms":1,"completed_at_ms":11,
-            "exit_code":1,"error":null,"stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,"preview":"",
-            "context":{"purpose":"verify","definition_id":"tests","name":"Tests","area":".","reason":"selected","matched_files":[],"category":"test","directory":".","selection":{"kind":"all"},"resolved":null,"depends_on":[]},
-            "result":{"category":"tests","selection":{"ids":[],"affected":[]},"items":items,"widened":null,"cases":cases,"not_found":["missing#"],"error":null,"protocol_error":null,"exit":1,"cancelled":false,"unsupported":false,"output_truncated_bytes":2}}]
-    }))?;
-    let Some(forge_harness::checks::adapter::AdapterResult::Tests(result)) =
-        run.commands[0].result.as_mut()
-    else {
-        unreachable!("fixture has test results")
+    let item = |id: &str, parent: Option<&str>, label: &str, case: bool| -> Result<TestItem> {
+        Ok(TestItem {
+            id: id.to_owned().try_into()?,
+            parent: parent.map(|name| name.to_owned().try_into()).transpose()?,
+            label: label.into(),
+            case,
+            name: None,
+            path: None,
+            line: None,
+        })
     };
-    result.cases[1].restore_output(Some("case output only\n".into()));
-    Ok(run)
+    let mut cases = Vec::new();
+    for (id, parent, label, status, duration_ms) in [
+        (
+            "pass#",
+            "parent#",
+            "works",
+            Some(CaseStatus::Passed),
+            Some(3),
+        ),
+        (
+            "fail#",
+            "parent#",
+            "breaks",
+            Some(CaseStatus::Failed),
+            Some(4),
+        ),
+        (
+            "other-fail#",
+            "other-parent#",
+            "other failure",
+            Some(CaseStatus::Failed),
+            Some(4),
+        ),
+        ("pending#", "parent#", "unfinished", None, None),
+    ] {
+        let leaf = item(id, Some(parent), label, true)?;
+        let mut case = pending_case(leaf.id.clone(), Some(leaf))?;
+        case.status = status;
+        case.duration_ms = duration_ms;
+        cases.push(case);
+    }
+    cases[1].failures.push(TestFailure {
+        message: "expected value".into(),
+        path: Some("spec.lua".into()),
+        line: Some(17),
+    });
+    cases[1].output_truncated_bytes = 2;
+    cases[1].restore_output(Some("case output only\n".into()));
+    let mut result = test_results(cases);
+    result.items = vec![
+        item("root#", None, "Suite", false)?,
+        item("parent#", Some("root#"), "spec.lua", false)?,
+        item("other-root#", None, "Suite", false)?,
+        item("other-parent#", Some("other-root#"), "spec.lua", false)?,
+    ];
+    result.not_found.push("missing#".to_owned().try_into()?);
+    result.exit = Some(1);
+    result.output_truncated_bytes = 2;
+    let mut command = selected_command(
+        "command",
+        "tests",
+        "Tests",
+        CheckCategory::Test,
+        CheckState::Failed,
+        1..11,
+    );
+    command.command = "test".into();
+    command.exit_code = Some(1);
+    command.result = Some(AdapterResult::Tests(result));
+    Ok(recorded_run(
+        "run",
+        TimelineOwner::session("session"),
+        CheckState::Failed,
+        1..11,
+        vec![command],
+    ))
 }
 
 fn render_checks(run: &CheckRun) -> Result<ProjectedEntry> {
@@ -777,30 +1000,61 @@ fn file_groups_omit_duration_when_an_attempt_is_unfinished() -> Result<()> {
 
 fn categorized_run() -> Result<CheckRun> {
     let mut commands = Vec::new();
-    for (index, category, file, state) in [
-        (0, "format", "src/main.rs", "passed"),
-        (1, "format", "src/main.rs", "failed"),
-        (2, "test", "tests/ui.lua", "passed"),
-        (3, "lint", "src/main.rs", "passed"),
-        (4, "build", "game", "passed"),
+    for (index, category, definition, file, state) in [
+        (
+            0,
+            CheckCategory::Format,
+            "format",
+            "src/main.rs",
+            CheckState::Passed,
+        ),
+        (
+            1,
+            CheckCategory::Format,
+            "format",
+            "src/main.rs",
+            CheckState::Failed,
+        ),
+        (
+            2,
+            CheckCategory::Test,
+            "test",
+            "tests/ui.lua",
+            CheckState::Passed,
+        ),
+        (
+            3,
+            CheckCategory::Lint,
+            "lint",
+            "src/main.rs",
+            CheckState::Passed,
+        ),
+        (4, CheckCategory::Build, "build", "game", CheckState::Passed),
     ] {
-        commands.push(json!({
-            "id":format!("run:{index}"), "command":"echo checked", "state":state,
-            "started_at_ms":1,"completed_at_ms":1 + (index + 1) * 100,"exit_code":if state == "failed" {1} else {0},
-            "error":null,"stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,"preview":"",
-            "context":{"purpose":"verify","definition_id":category,"name":format!("{category} check"),"area":".","reason":"selected",
-                "matched_files":[file],"category":category,"directory":".","selection":{"kind":"files","files":[file]},
-                "resolved":null,"depends_on":[]}
-        }));
+        let mut command = selected_command(
+            &format!("run:{index}"),
+            definition,
+            &format!("{definition} check"),
+            category,
+            state,
+            1..1 + (index + 1) * 100,
+        );
+        command.command = "echo checked".into();
+        command.exit_code = Some(i32::from(state == CheckState::Failed));
+        let context = command.context.as_mut().unwrap();
+        context.matched_files = vec![file.into()];
+        context.selection = CheckSelection::Files {
+            files: vec![file.into()],
+        };
+        commands.push(command);
     }
-    let run: CheckRun = serde_json::from_value(json!({
-        "id":"run","owner":{"kind":"session","session_id":"session"},"revision":0,
-        "shell":"system","executable":null,"workspace":".","environment_digest":"test",
-        "started_at_ms":1,"completed_at_ms":11,"state":"failed",
-        "progress":forge_plan::SemanticProgress::default(),
-        "workspace_identity":null,"workspace_digest":{},"commands":commands
-    }))?;
-    Ok(run)
+    Ok(recorded_run(
+        "run",
+        TimelineOwner::session("session"),
+        CheckState::Failed,
+        1..11,
+        commands,
+    ))
 }
 
 /// A finished check run of a live turn is drawn once, at the exchange's level, even while
@@ -811,12 +1065,7 @@ fn categorized_run() -> Result<CheckRun> {
 #[test]
 fn a_check_run_of_a_live_turn_is_drawn_once() -> Result<()> {
     use forge_provider_api::AgentMessageRole;
-    let mut exchange: forge_harness::exchange::Exchange = serde_json::from_value(json!({
-        "id":"goal","session_id":"session","agent_id":"session:primary","ordinal":1,
-        "prompt":"Continue","state":"running","created_at_ms":0,
-        "attributed_matches_checkpoint":false,"node_list":[]
-    }))?;
-    exchange.resume(0)?;
+    let mut exchange = super::super::running_exchange("goal", "Continue")?;
     use forge_exchange::turn::test_support;
     let address = test_support::address(&exchange, "goal");
     exchange.start_turn(address.clone(), 1)?;
@@ -840,35 +1089,37 @@ fn a_check_run_of_a_live_turn_is_drawn_once() -> Result<()> {
     Ok(())
 }
 
-fn exchange_rows(state: &str) -> Result<String> {
-    let mut exchange: forge_harness::exchange::Exchange = serde_json::from_value(json!({
-        "id":"implement","session_id":"session","agent_id":"session:primary","ordinal":1,
-        "prompt":"Implement","state":"complete","kind":"plan_execution",
-        "created_at_ms":1,"completed_at_ms":2,"attributed_matches_checkpoint":true,
-        "node_list":[]
-    }))?;
-    let command = |id: &str, selected: bool, error: &str| {
-        json!({
-            "id":id,"command":"fixture","state":"skipped","selected":selected,
-            "started_at_ms":null,"completed_at_ms":null,"exit_code":null,"error":error,
-            "stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,
-            "preview":"","result":null,
-            "context":{"purpose":"verify","definition_id":id,"name":id,"area":".",
-                "reason":error,"matched_files":[],"category":id,"directory":".",
-                "selection":{"kind":"all"},"resolved":null,"depends_on":[]}
-        })
+fn exchange_rows() -> Result<String> {
+    let mut exchange = super::super::running_exchange("implement", "Implement")?;
+    exchange.finish(forge_harness::exchange::ExchangeOutcome::Complete, 2)?;
+    let command = |id: &str, category, selected: bool, error: &str| {
+        let mut command = selected_command(id, id, id, category, CheckState::Skipped, 0..0);
+        command.command = "fixture".into();
+        command.selected = selected;
+        command.error = Some(error.into());
+        command.context.as_mut().unwrap().reason = error.into();
+        command
     };
-    let run: CheckRun = serde_json::from_value(json!({
-        "id":"plan-run","owner":forge_harness::timeline::TimelineOwner::exchange(&exchange),
-        "revision":1,"shell":"system","executable":null,"workspace":".",
-        "environment_digest":"test","started_at_ms":10,"completed_at_ms":20,"state":state,
-        "progress":forge_plan::SemanticProgress::default(),
-        "workspace_identity":null,"workspace_digest":{},
-        "commands":[
-            command("lint", true, "Not started: planned test resolution has not completed"),
-            command("build", false, "Automatic execution disabled"),
-        ]
-    }))?;
+    let run = recorded_run(
+        "plan-run",
+        TimelineOwner::exchange(&exchange),
+        CheckState::Failed,
+        10..20,
+        vec![
+            command(
+                "lint",
+                CheckCategory::Lint,
+                true,
+                "Not started: planned test resolution has not completed",
+            ),
+            command(
+                "build",
+                CheckCategory::Build,
+                false,
+                "Automatic execution disabled",
+            ),
+        ],
+    );
     exchange.record_check(run)?;
     Ok(project_rows(&TimelineEntry::Exchange {
         id: exchange.id.clone(),
@@ -883,15 +1134,13 @@ fn record_passing_check(
     exchange: &mut forge_harness::exchange::Exchange,
     started_at_ms: i64,
 ) -> Result<()> {
-    let run: CheckRun = serde_json::from_value(json!({
-        "id":format!("run-{started_at_ms}"),
-        "owner":forge_harness::timeline::TimelineOwner::exchange(exchange),
-        "revision":1,"shell":"system","executable":null,"workspace":".",
-        "environment_digest":"test","started_at_ms":started_at_ms,
-        "completed_at_ms":started_at_ms + 1,"state":"passed",
-        "progress":forge_plan::SemanticProgress::default(),
-        "workspace_identity":null,"workspace_digest":{},"commands":[]
-    }))?;
+    let run = recorded_run(
+        &format!("run-{started_at_ms}"),
+        TimelineOwner::exchange(exchange),
+        CheckState::Passed,
+        started_at_ms..started_at_ms + 1,
+        Vec::new(),
+    );
     exchange.record_check(run).map(drop)
 }
 

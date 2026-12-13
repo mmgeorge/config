@@ -1,6 +1,8 @@
 use super::request::SdkRequest;
 use anyhow::{Context, Result};
-use forge_provider_api::catalog::{McpDefinition, McpStatus, McpToolDefinition, SkillDefinition};
+use forge_provider_api::catalog::{
+    McpDefinition, McpStatus, McpToolDefinition, McpTransportKind, SkillDefinition,
+};
 use forge_provider_api::context::{
     ContextBreakdown, ContextCategory, ContextCategoryKind, ContextEntry, ContextPresence,
     ContextSection, ContextSource, ContextUsage,
@@ -12,7 +14,7 @@ use forge_provider_api::{
     ProviderFailureKind, ProviderModel, ProviderOperation, ProviderPhase,
 };
 use github_copilot_sdk::rpc::*;
-use github_copilot_sdk::session_events::ReasoningSummary;
+use github_copilot_sdk::session_events::{ReasoningSummary, SkillSource};
 use github_copilot_sdk::types::ContextTier;
 use github_copilot_sdk::{DeliveryMode, SessionId, SetModelOptions};
 use serde_json::Value;
@@ -134,17 +136,12 @@ impl CopilotClient {
                     resource_id: None,
                     name: server.name,
                     enabled: server.enabled,
-                    transport: server
-                        .r#type
-                        .and_then(|transport| serde_json::to_value(transport).ok())
-                        .and_then(|transport| transport.as_str().map(str::to_owned))
-                        .map(|transport| match transport.as_str() {
-                            "stdio" => forge_provider_api::catalog::McpTransportKind::Stdio,
-                            "http" => forge_provider_api::catalog::McpTransportKind::Http,
-                            "sse" => forge_provider_api::catalog::McpTransportKind::Sse,
-                            _ => forge_provider_api::catalog::McpTransportKind::Unknown,
-                        })
-                        .unwrap_or(forge_provider_api::catalog::McpTransportKind::Unknown),
+                    transport: match server.r#type {
+                        Some(DiscoveredMcpServerType::Stdio) => McpTransportKind::Stdio,
+                        Some(DiscoveredMcpServerType::Http) => McpTransportKind::Http,
+                        Some(DiscoveredMcpServerType::Sse) => McpTransportKind::Sse,
+                        _ => McpTransportKind::Unknown,
+                    },
                     status: if server.enabled {
                         McpStatus::Loading
                     } else {
@@ -245,7 +242,7 @@ impl CopilotSession {
                     direction: Some(EventsReadDirection::Forward),
                     include_ephemeral: Some(false),
                     max: Some(100),
-                    types: Some(serde_json::json!("*")),
+                    types: Some(Value::from("*")),
                     wait_ms: Some(0),
                 })
                 .trace_request("session.eventLog.read")
@@ -335,27 +332,34 @@ impl CopilotSession {
         message: String,
         prompt: String,
     ) -> Result<Withdrawal, ProviderError> {
-        #[derive(serde::Deserialize)]
-        struct ResultFrame {
-            removed: bool,
-            interrupted: bool,
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WithdrawMessage<'a> {
+            session_id: &'a str,
+            #[serde(flatten)]
+            request: github_copilot_sdk::rpc::QueueWithdrawMessageRequest,
         }
         let response = super::request::call(
             self.inner.client(),
             "session.queue.withdrawMessage",
-            Some(serde_json::json!({
-                "sessionId": self.inner.id(), "messageId": message, "expectedPrompt": prompt,
-            })),
+            Some(WithdrawMessage {
+                session_id: self.inner.id().as_ref(),
+                request: github_copilot_sdk::rpc::QueueWithdrawMessageRequest {
+                    message_id: message,
+                    expected_prompt: prompt,
+                },
+            }),
         )
         .await;
         match response {
             Ok(response) => {
-                let response: ResultFrame = serde_json::from_value(response).map_err(|_| {
-                    forge_provider_api::ProviderFailure::new(
-                        forge_provider_api::ProviderOperation::TurnInterrupt,
-                        forge_provider_api::ProviderFailureKind::Protocol,
-                    )
-                })?;
+                let response: github_copilot_sdk::rpc::QueueWithdrawMessageResult =
+                    serde_json::from_value(response).map_err(|_| {
+                        forge_provider_api::ProviderFailure::new(
+                            forge_provider_api::ProviderOperation::TurnInterrupt,
+                            forge_provider_api::ProviderFailureKind::Protocol,
+                        )
+                    })?;
                 Ok(match (response.removed, response.interrupted) {
                     (true, _) => Withdrawal::Removed,
                     (false, true) => Withdrawal::Interrupted,
@@ -430,13 +434,7 @@ impl CopilotSession {
         &self,
     ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
-        let encoded = serde_json::to_value(tasks).map_err(|_| {
-            native_failure(
-                forge_provider_api::ProviderOperation::TerminalList,
-                forge_provider_api::ProviderFailureKind::Protocol,
-            )
-        })?;
-        let inventory = crate::task::parse_snapshot(&encoded).map_err(|error| {
+        let inventory = crate::task::parse_snapshot(&tasks.tasks).map_err(|error| {
             forge_provider_api::ProviderFailure::terminal_inventory(
                 forge_provider_api::ProviderOperation::TerminalList,
                 error,
@@ -562,9 +560,20 @@ impl CopilotSession {
                     enabled: skill.enabled,
                     user_invocable: skill.user_invocable,
                     path: skill.path,
-                    source: serde_json::to_value(skill.source)
-                        .ok()
-                        .and_then(|source| source.as_str().map(str::to_owned)),
+                    source: Some(
+                        match skill.source {
+                            SkillSource::Project => "project",
+                            SkillSource::Inherited => "inherited",
+                            SkillSource::PersonalCopilot => "personal-copilot",
+                            SkillSource::PersonalAgents => "personal-agents",
+                            SkillSource::Plugin => "plugin",
+                            SkillSource::Custom => "custom",
+                            SkillSource::Builtin => "builtin",
+                            SkillSource::Sdk => "sdk",
+                            SkillSource::Unknown => "Unknown",
+                        }
+                        .to_owned(),
+                    ),
                     argument_hint: skill.argument_hint,
                 })
                 .collect())
@@ -814,7 +823,7 @@ impl CopilotSession {
                     anyhow::ensure!(
                         !found
                             && event.id == event_id
-                            && event.data.get("messageId").and_then(Value::as_str)
+                            && super::wire::fields::<super::wire::Identity>(&event.data).message_id
                                 == Some(message_id.as_str()),
                         "Copilot retraction would remove another input"
                     );

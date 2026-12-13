@@ -5,9 +5,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-use crate::recovery::{RecoveryResource, RecoveryStore};
+use crate::recovery::{
+    RecoveryPhase, RecoveryRecord, RecoveryResource, RecoveryResourceKind, RecoveryStore,
+};
 use crate::service::GithubService;
 
 pub(crate) struct DraftStore {
@@ -15,8 +18,109 @@ pub(crate) struct DraftStore {
     path: PathBuf,
 }
 
-/// Top-level draft fields, read under the draft-file lock. An absent file starts as an empty object.
-pub type DraftFields = serde_json::Map<String, Value>;
+/// One shared draft file. Independent editor features own the remaining top-level
+/// fields, which must survive writes from clients that do not understand them.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct DraftFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creation: Option<CreationDraft>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creation_receipt: Option<RecoveryRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired_operation: Option<BTreeMap<String, RecoveryRecord>>,
+    #[serde(flatten)]
+    owner: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct CreationDraft {
+    sequence: u64,
+    // The creation editor owns the exact submitted mutation and any unsent text.
+    #[serde(flatten)]
+    content: serde_json::Map<String, serde_json::Value>,
+}
+
+impl DraftFields {
+    /// Start a patch for an issue, pull request or repository.
+    pub fn new(repo: String, number: u64) -> Self {
+        Self {
+            repo: Some(repo),
+            number: Some(number),
+            ..Self::default()
+        }
+    }
+
+    /// Decode a feature's projection without cloning the shared document.
+    pub fn project<'a, T: Deserialize<'a>>(&'a self) -> Result<T> {
+        let entries = self
+            .owner
+            .iter()
+            .map(|(name, value)| (name.as_str(), value));
+        Ok(T::deserialize(serde::de::value::MapDeserializer::<
+            _,
+            serde_json::Error,
+        >::new(entries))?)
+    }
+
+    /// Merge the fields emitted by a typed owner patch. Omitted fields survive
+    /// and an explicit null clears a previously saved value.
+    pub fn apply(&mut self, patch: impl Serialize) -> Result<()> {
+        let serde_json::Value::Object(fields) = serde_json::to_value(patch)? else {
+            anyhow::bail!("draft patch must be an object");
+        };
+        ensure!(
+            fields.keys().all(|key| !matches!(
+                key.as_str(),
+                "repo" | "number" | "creation" | "creation_receipt" | "retired_operation"
+            )),
+            "owner patch cannot change draft identity or recovery records"
+        );
+        self.owner.extend(fields);
+        Ok(())
+    }
+
+    /// Apply an owner patch without replacing other owners' data.
+    pub fn merge(&mut self, patch: Self) -> Result<()> {
+        if let Some(creation) = patch.creation {
+            ensure!(
+                creation.sequence > 0 && creation.sequence < (1u64 << 53),
+                "creation draft sequence is invalid"
+            );
+            if let Some(previous) = &self.creation {
+                ensure!(
+                    previous.sequence != creation.sequence || previous == &creation,
+                    "creation draft sequence was reused for different text"
+                );
+            }
+            if self
+                .creation
+                .as_ref()
+                .is_none_or(|previous| previous.sequence <= creation.sequence)
+            {
+                self.creation = Some(creation);
+            }
+        }
+        if let Some(records) = patch.retired_operation {
+            let retained = self.retired_operation.get_or_insert_default();
+            for (id, record) in records {
+                ensure!(
+                    retained.get(&id).is_none_or(|existing| existing == &record),
+                    "retired operation receipt cannot be replaced"
+                );
+                retained.insert(id, record);
+            }
+        }
+        self.repo = patch.repo.or(self.repo.take());
+        self.number = patch.number.or(self.number);
+        self.creation_receipt = patch.creation_receipt.or(self.creation_receipt.take());
+        self.owner.extend(patch.owner);
+        Ok(())
+    }
+}
 
 impl DraftStore {
     pub(crate) fn new(recovery: &RecoveryStore, resource: &RecoveryResource) -> Result<Self> {
@@ -54,12 +158,12 @@ impl DraftStore {
         Ok(Self { repository, path })
     }
 
-    pub(crate) fn read(&self) -> Result<Option<Value>> {
+    pub(crate) fn read(&self) -> Result<Option<DraftFields>> {
         let _repository = crate::lease::RepositoryLease::operation(&self.repository)?;
         self.read_owned()
     }
 
-    fn read_owned(&self) -> Result<Option<Value>> {
+    fn read_owned(&self) -> Result<Option<DraftFields>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
@@ -72,9 +176,32 @@ impl DraftStore {
 
     /// Merge top-level keys into the stored draft.
     /// Callers that own only part of a key use `update` instead.
-    pub(crate) fn merge(&self, patch: Value) -> Result<()> {
-        ensure!(patch.is_object(), "review draft patch is not an object");
-        self.update(merge_patch_fields(patch))
+    pub(crate) fn merge(&self, patch: DraftFields) -> Result<()> {
+        self.update(|fields| fields.merge(patch))
+    }
+
+    /// Commit terminal receipts under the same file lock as their owner's changes.
+    pub(crate) fn settle(
+        &self,
+        record: &RecoveryRecord,
+        apply: impl FnOnce(&mut DraftFields, &RecoveryRecord) -> Result<()>,
+    ) -> Result<()> {
+        self.update(|fields| {
+            apply(fields, record)?;
+            if record.resource.kind == RecoveryResourceKind::Repository {
+                fields.creation_receipt = Some(record.clone());
+            }
+            if matches!(record.state, RecoveryPhase::UserClosedUnknown { .. }) {
+                let retained = fields.retired_operation.get_or_insert_default();
+                let id = &record.capture.operation_id;
+                ensure!(
+                    retained.get(id).is_none_or(|previous| previous == record),
+                    "retired operation receipt cannot be replaced"
+                );
+                retained.insert(id.clone(), record.clone());
+            }
+            Ok(())
+        })
     }
 
     /// Read the stored draft, let `apply` change its fields, and publish the result atomically.
@@ -93,94 +220,47 @@ impl DraftStore {
         ownership
             .try_lock()
             .context("review draft publication is busy")?;
-        let mut current = self.read_owned()?.unwrap_or_else(|| serde_json::json!({}));
-        let fields = current
-            .as_object_mut()
-            .context("existing review draft is not an object")?;
-        let result = apply(fields)?;
+        let mut current = self.read_owned()?.unwrap_or_default();
+        let result = apply(&mut current)?;
         crate::publication::publish_json(&self.path, &current)?;
         Ok(result)
     }
 }
 
-/// Apply one merge patch to stored fields, enforcing the creation sequence and retired-operation rules.
-fn merge_patch_fields(patch: Value) -> impl FnOnce(&mut DraftFields) -> Result<()> {
-    move |fields| merge_patch_into(fields, &patch)
-}
-
-/// Merge body shared by `merge_patch_fields`.
-fn merge_patch_into(fields: &mut DraftFields, patch: &Value) -> Result<()> {
-    for (key, value) in patch
-        .as_object()
-        .context("review draft patch is not an object")?
-    {
-        if key == "creation" {
-            let incoming = value
-                .get("sequence")
-                .and_then(Value::as_u64)
-                .context("creation draft sequence is missing")?;
-            ensure!(
-                incoming > 0 && incoming < (1u64 << 53),
-                "creation draft sequence is invalid"
-            );
-            if let Some(existing) = fields.get(key) {
-                let previous = existing
-                    .get("sequence")
-                    .and_then(Value::as_u64)
-                    .context("stored creation draft sequence is missing")?;
-                if previous > incoming {
-                    continue;
-                }
-                ensure!(
-                    previous != incoming || existing == value,
-                    "creation draft sequence was reused for different text"
-                );
-            }
+/// Merge a submitted draft while reserving the current operation's receipt for the journal.
+pub(crate) fn merge_settlement(
+    mut patch: DraftFields,
+) -> impl FnOnce(&mut DraftFields, &RecoveryRecord) -> Result<()> {
+    move |fields, record| {
+        if matches!(record.state, RecoveryPhase::UserClosedUnknown { .. }) {
+            patch.retired_operation = None;
         }
-        if key == "retired_operation" {
-            let retained = fields
-                .entry(key.clone())
-                .or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
-                .context("retired operation store is malformed")?;
-            for (operation_id, record) in value
-                .as_object()
-                .context("retired operations must preserve their captured records")?
-            {
-                ensure!(
-                    retained
-                        .get(operation_id)
-                        .is_none_or(|existing| existing == record),
-                    "retired operation receipt cannot be replaced"
-                );
-                retained.insert(operation_id.clone(), record.clone());
-            }
-            continue;
-        }
-        fields.insert(key.clone(), value.clone());
+        fields.merge(patch)
     }
-    Ok(())
 }
 
-pub(crate) fn validate_patch(resource: &RecoveryResource, draft: &Value) -> Result<()> {
+pub(crate) fn validate_patch(resource: &RecoveryResource, draft: &DraftFields) -> Result<()> {
     ensure!(
-        draft.get("repo").and_then(Value::as_str)
-            == Some(resource.repository.repository_name().as_str())
-            && draft.get("number").and_then(Value::as_u64) == Some(resource.number),
+        draft.repo.as_deref() == Some(resource.repository.repository_name().as_str())
+            && draft.number == Some(resource.number),
         "review draft has a different resource identity"
     );
     Ok(())
 }
 
 impl GithubService {
-    pub async fn review_draft(&self, resource: RecoveryResource) -> Result<Option<Value>> {
+    pub async fn review_draft(&self, resource: RecoveryResource) -> Result<Option<DraftFields>> {
         let store = DraftStore::new(&self.recovery_store()?, &resource)?;
         self.submit(move || store.read())?
             .await
             .context("review draft read ended without collection")?
     }
 
-    pub async fn review_draft_write(&self, resource: RecoveryResource, draft: Value) -> Result<()> {
+    pub async fn review_draft_write(
+        &self,
+        resource: RecoveryResource,
+        draft: DraftFields,
+    ) -> Result<()> {
         validate_patch(&resource, &draft)?;
         let store = DraftStore::new(&self.recovery_store()?, &resource)?;
         self.submit(move || store.merge(draft))?
@@ -213,41 +293,53 @@ mod tests {
         DraftStore { repository, path }
     }
 
-    fn seeded(store: &DraftStore) -> Value {
-        let seed = serde_json::json!({
-            "native_comments": {"published": [{"id": 1}]},
-            "walkthrough": {"revision": 3},
-            "review_progress_v2": {"files": ["a.rs"]},
-            "batched": "summary"
-        });
-        store.merge(seed.clone()).unwrap();
-        seed
-    }
-
     #[test]
     fn updates_preserve_unrelated_fields_and_roll_back_on_failure() {
+        #[derive(Serialize)]
+        struct Walkthrough {
+            revision: u64,
+        }
+        #[derive(Serialize)]
+        struct Progress {
+            walkthrough: Walkthrough,
+        }
+        #[derive(Serialize)]
+        struct Summary {
+            batched: &'static str,
+        }
         let directory = tempfile::tempdir().unwrap();
         let store = store_in(directory.path());
-        let before = seeded(&store);
-        store
-            .update(|fields| {
-                fields.insert("batched".to_owned(), serde_json::json!("new summary"));
-                Ok(())
+        let mut expected = DraftFields::new("owner/repo".into(), 7);
+        expected
+            .apply(Progress {
+                walkthrough: Walkthrough { revision: 3 },
             })
             .unwrap();
-        let after = store.read().unwrap().unwrap();
-        assert_eq!(after["batched"], "new summary");
-        for key in ["native_comments", "walkthrough", "review_progress_v2"] {
-            assert_eq!(after[key], before[key], "{key} changed");
-        }
+        expected.apply(Summary { batched: "summary" }).unwrap();
+        store.merge(expected.clone()).unwrap();
+        store
+            .update(|fields| {
+                fields.apply(Summary {
+                    batched: "new summary",
+                })
+            })
+            .unwrap();
+        expected
+            .apply(Summary {
+                batched: "new summary",
+            })
+            .unwrap();
+        assert_eq!(store.read().unwrap().unwrap(), expected);
         let error = store
             .update(|fields| -> Result<()> {
-                fields.insert("batched".to_owned(), serde_json::json!("discarded"));
+                fields.apply(Summary {
+                    batched: "discarded",
+                })?;
                 anyhow::bail!("closure rejected the change")
             })
             .unwrap_err();
         assert!(error.to_string().contains("closure rejected the change"));
-        assert_eq!(store.read().unwrap().unwrap(), after);
+        assert_eq!(store.read().unwrap().unwrap(), expected);
     }
 
     #[test]

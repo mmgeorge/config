@@ -1,6 +1,7 @@
 use super::*;
 use crate::exchange::command::ExchangeContinuationAuthority as _;
 use crate::exchange::command::{CommandFailure, ExecuteCommandError, TaskCommandFailure};
+use crate::protocol::question::{ContinueQuestion, PlanQuestionOwner};
 use crate::task::command::SessionCommand;
 
 /// Answer a review freshness check without admitting a task command.
@@ -9,18 +10,13 @@ pub(super) async fn respond_plan_freshness(
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Selection {
-        plan_id: String,
-        digest: String,
-    }
-
-    let Selection { plan_id, digest } = serde_json::from_value(request.params)?;
+    use crate::protocol::plan::{PlanFreshness, StalePaths};
+    let PlanFreshness { plan_id, digest } = serde_json::from_value(request.params)?;
     let observer = controller.observer.clone();
     let paths =
         tokio::task::spawn_blocking(move || observer.plan_review_stale_paths(&plan_id, &digest))
             .await??;
-    sink.send_response(Response::success(request.id, json!({"paths":paths}))?)
+    sink.send_response(Response::success(request.id, StalePaths { paths })?)
         .await?;
     Ok(())
 }
@@ -164,8 +160,8 @@ async fn apply_owned_command(
             let mut selected = Vec::new();
             match &mut action {
                 SessionAction::NewGoal { text } | SessionAction::NewPlan { text } => {
-                    if let Some(attachments) = command.metadata.get("attachments") {
-                        selected.push((text, serde_json::from_value(attachments.clone())?));
+                    if let Some(attachments) = &command.attachments {
+                        selected.push((text, attachments.clone()));
                     }
                 }
                 SessionAction::RequestChanges { review } | SessionAction::CancelPlan { review } => {
@@ -244,7 +240,9 @@ async fn apply_owned_command(
                         request_id,
                         error.code(),
                         error.to_string(),
-                        json!({"paths":stale_paths}),
+                        serde_json::to_value(crate::protocol::plan::StalePaths {
+                            paths: stale_paths.clone(),
+                        })?,
                     ),
                     ExecuteCommandError::Failed(CommandFailure::Task(
                         TaskCommandFailure::AwaitingAnswer { question_set },
@@ -252,7 +250,7 @@ async fn apply_owned_command(
                         request_id,
                         error.code(),
                         error.to_string(),
-                        json!({"question_set":question_set}),
+                        serde_json::to_value(AwaitingAnswer { question_set })?,
                     ),
                     _ => Response::failure(request_id, error.code(), error.to_string()),
                 };
@@ -279,13 +277,11 @@ pub(super) async fn apply_continuation(
     if request.method != "session.active.question.continue" {
         return Ok(false);
     }
-    let mut intent: ContinuationIngress = serde_json::from_value(request.params.clone())?;
+    let mut intent: ContinueQuestion = serde_json::from_value(request.params.clone())?;
     if intent.operation_id.is_none() {
-        intent.operation_id = request
-            .params
-            .pointer("/_command/id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        intent.operation_id = OperationIdentity::deserialize(&request.params)
+            .ok()
+            .and_then(OperationIdentity::id);
     }
     submit_continuation(controller, intent, Some(request.id), sink).await?;
     Ok(true)
@@ -306,7 +302,7 @@ async fn apply_legacy_continuation(
     };
     submit_continuation(
         controller,
-        ContinuationIngress {
+        ContinueQuestion {
             operation_id: Some(command.operation_id.clone()),
             target: None,
             message: None,
@@ -318,39 +314,10 @@ async fn apply_legacy_continuation(
     .await
 }
 
-#[derive(serde::Deserialize)]
-struct ContinuationIngress {
-    operation_id: Option<String>,
-    target: Option<ContinuationTargetIngress>,
-    message: Option<String>,
-    completed_turn: Option<crate::task::TaskTurnId>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(tag = "owner", rename_all = "snake_case")]
-enum ContinuationTargetIngress {
-    #[serde(alias = "plan_acceptance")]
-    PlanReview {
-        id: String,
-        set_id: String,
-        revision: u32,
-    },
-    Plan {
-        id: String,
-        set_id: String,
-        revision: u32,
-    },
-    Interaction {
-        id: String,
-        set_id: String,
-        revision: u32,
-    },
-}
-
 /// Capture once for fresh admission; retries compare caller intent before reading mutable sources.
 async fn submit_continuation(
     controller: &SessionController,
-    ingress: ContinuationIngress,
+    ingress: ContinueQuestion,
     request_id: Option<u64>,
     sink: &MessageSender,
 ) -> Result<()> {
@@ -413,7 +380,7 @@ async fn submit_continuation(
 
 /// Compare only caller-supplied intent while retaining the original captured authority on retries.
 fn continuation_matches(
-    ingress: &ContinuationIngress,
+    ingress: &ContinueQuestion,
     request: &crate::exchange::command::WorkflowContinuationRequest,
 ) -> bool {
     use crate::exchange::command::{QuestionWorkflow, WorkflowContinuationTarget};
@@ -433,37 +400,16 @@ fn continuation_matches(
             true
         }
         (Some(target), WorkflowContinuationTarget::Questions(selection)) => {
-            let (id, set_id, revision, matches_owner) = match target {
-                ContinuationTargetIngress::PlanReview {
-                    id,
-                    set_id,
-                    revision,
-                } => (
-                    id,
-                    set_id,
-                    revision,
-                    matches!(selection.workflow, QuestionWorkflow::PlanReview(_)),
-                ),
-                ContinuationTargetIngress::Plan {
-                    id,
-                    set_id,
-                    revision,
-                } => (
-                    id,
-                    set_id,
-                    revision,
-                    matches!(selection.workflow, QuestionWorkflow::Plan { .. }),
-                ),
-                ContinuationTargetIngress::Interaction {
-                    id,
-                    set_id,
-                    revision,
-                } => (
-                    id,
-                    set_id,
-                    revision,
-                    matches!(selection.workflow, QuestionWorkflow::Exchange(_)),
-                ),
+            let matches_owner = match target.owner {
+                PlanQuestionOwner::PlanReview => {
+                    matches!(selection.workflow, QuestionWorkflow::PlanReview(_))
+                }
+                PlanQuestionOwner::Plan => {
+                    matches!(selection.workflow, QuestionWorkflow::Plan { .. })
+                }
+                PlanQuestionOwner::Interaction => {
+                    matches!(selection.workflow, QuestionWorkflow::Exchange(_))
+                }
             };
             let source_id = match &selection.workflow {
                 QuestionWorkflow::PlanReview(execution) => execution.source().id().as_str(),
@@ -471,9 +417,9 @@ fn continuation_matches(
                 QuestionWorkflow::Exchange(exchange) => exchange.id().as_str(),
             };
             matches_owner
-                && id == source_id
-                && set_id == selection.questions.id().as_str()
-                && *revision == selection.questions.revision()
+                && target.id == source_id
+                && target.set_id == selection.questions.id().as_str()
+                && target.revision == selection.questions.revision()
         }
         _ => false,
     }
@@ -482,7 +428,7 @@ fn continuation_matches(
 /// Bind the current source once while preserving explicit plan, question, and turn constraints.
 fn capture_continuation(
     controller: &SessionController,
-    ingress: &ContinuationIngress,
+    ingress: &ContinueQuestion,
 ) -> Result<crate::exchange::command::WorkflowContinuationRequest> {
     use crate::exchange::command::{
         ExchangeContinuationSelection, PlanExecutionSelection, PlanQuestionSetSelection,
@@ -524,25 +470,9 @@ fn capture_continuation(
         })
     };
     let target = if let Some(target) = &ingress.target {
-        let (id, set_id, revision) = match target {
-            ContinuationTargetIngress::PlanReview {
-                id,
-                set_id,
-                revision,
-            }
-            | ContinuationTargetIngress::Plan {
-                id,
-                set_id,
-                revision,
-            }
-            | ContinuationTargetIngress::Interaction {
-                id,
-                set_id,
-                revision,
-            } => (id, set_id, *revision),
-        };
-        let (questions, workflow) = match target {
-            ContinuationTargetIngress::PlanReview { .. } => {
+        let (id, set_id, revision) = (&target.id, &target.set_id, target.revision);
+        let (questions, workflow) = match target.owner {
+            PlanQuestionOwner::PlanReview => {
                 let plan = store
                     .load_plan(id)?
                     .context("selected review plan is missing")?;
@@ -564,7 +494,7 @@ fn capture_continuation(
                 )?;
                 (questions, QuestionWorkflow::PlanReview(Box::new(execution)))
             }
-            ContinuationTargetIngress::Plan { .. } => {
+            PlanQuestionOwner::Plan => {
                 let plan = store.load_plan(id)?.context("selected plan is missing")?;
                 let task = current.context("selected plan task is missing")?;
                 ensure!(
@@ -584,7 +514,7 @@ fn capture_continuation(
                     },
                 )
             }
-            ContinuationTargetIngress::Interaction { .. } => {
+            PlanQuestionOwner::Interaction => {
                 let retained;
                 let exchange = {
                     retained = indexed_exchange(id)?;
@@ -616,11 +546,11 @@ fn capture_continuation(
             crate::plan::PlanState::AwaitingReview | crate::plan::PlanState::Accepted
         )
     {
-        WorkflowContinuationTarget::Plan(PlanExecutionSelection::capture(
+        WorkflowContinuationTarget::Plan(Box::new(PlanExecutionSelection::capture(
             &plan.artifact,
             current,
             Default::default(),
-        )?)
+        )?))
     } else {
         anyhow::bail!("Continue requires a question target or a plan awaiting review");
     };
@@ -675,12 +605,9 @@ async fn apply_plan_edit_inner(
     };
     let intent = decode_plan_edit(request)?;
     let id = CommandId::new(
-        request
-            .params
-            .get("operation_id")
-            .or_else(|| request.params.pointer("/_command/id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+        OperationIdentity::deserialize(&request.params)
+            .ok()
+            .and_then(OperationIdentity::id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
     let previous = controller.exchange_owner.command_status(id.clone()).await?;
@@ -717,25 +644,32 @@ async fn apply_plan_edit_inner(
         .await
     {
         Ok(result) => {
-            let mut response = controller.command_response(&command, &result)?;
-            if let (Some(document), Some(syntax)) = (request.params.get("review_document"), syntax)
-            {
-                let document = serde_json::from_value(document.clone())?;
-                match refresh_edited_review(controller, &result, &document, syntax).await {
-                    Ok(review) => {
-                        response["review"] = review;
-                        response
-                            .as_object_mut()
-                            .unwrap()
-                            .remove("review_reload_required");
-                    }
-                    Err(error) => {
-                        response["review_error"] = json!(format!(
-                            "Plan changed, but the open review could not update: {error:#}"
-                        ))
-                    }
-                }
+            use super::command::ReviewRefresh;
+            #[derive(Deserialize)]
+            struct ReviewPresentation {
+                #[serde(default, deserialize_with = "supplied")]
+                review_document: Option<forge_buffer::identity::DocumentId>,
             }
+            let refresh = if let Some(syntax) = syntax
+                && let Some(document) =
+                    ReviewPresentation::deserialize(&request.params)?.review_document
+            {
+                match refresh_edited_review(controller, &result, &document, syntax).await {
+                    Ok(review) => ReviewRefresh::Updated { review },
+                    Err(error) => ReviewRefresh::Reload {
+                        review_reload_required: true,
+                        review_error: Some(format!(
+                            "Plan changed, but the open review could not update: {error:#}"
+                        )),
+                    },
+                }
+            } else {
+                ReviewRefresh::Reload {
+                    review_reload_required: true,
+                    review_error: None,
+                }
+            };
+            let response = controller.command_response_with_review(&command, &result, refresh)?;
             sink.send_control_response(Response::success(request.id, response)?)
                 .await?;
         }
@@ -749,6 +683,43 @@ async fn apply_plan_edit_inner(
         }
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct AwaitingAnswer<'a> {
+    question_set: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ReviewRetry<'a> {
+    plan_id: &'a crate::exchange::command::PlanId,
+    expected_version: Option<u64>,
+    digest: Option<&'a str>,
+    #[serde(flatten)]
+    change: ReviewChange<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ReviewChange<'a> {
+    RenameSymbol {
+        symbol: &'a str,
+        name: &'a str,
+    },
+    RenameEntity {
+        entity_name: &'a str,
+        name: &'a str,
+    },
+    DeleteTests {
+        tests: &'a [crate::plan::PlanTestSelection],
+    },
+    UpdateChecks {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        invocations: Option<&'a [forge_protocol::checks::Invocation]>,
+        enabled: &'a std::collections::BTreeMap<String, bool>,
+        test_scopes: &'a std::collections::BTreeMap<String, crate::plan::PlanTestScope>,
+        tests: &'a [crate::plan::PlanTestSelection],
+    },
 }
 
 /// Parse the legacy RPC vocabulary only at its transport boundary.
@@ -809,6 +780,14 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
     })
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum RetainedReview<'a> {
+    Execution(&'a crate::task::command::ExecuteSelection),
+    Review(crate::task::command::PlanReviewRequest),
+    Edit(ReviewRetry<'a>),
+}
+
 /// Rehydrate an identified review retry from its original intent before reading or saving UI documents.
 pub(super) async fn normalize_review_retry(
     controller: &SessionController,
@@ -817,11 +796,9 @@ pub(super) async fn normalize_review_retry(
     use crate::exchange::command::{
         Command, CommandId, PlanEditChange, PlanEntitySelection, TaskCommand,
     };
-    let Some(id) = request
-        .params
-        .get("operation_id")
-        .or_else(|| request.params.pointer("/_command/id"))
-        .and_then(Value::as_str)
+    let Some(id) = OperationIdentity::deserialize(&request.params)
+        .ok()
+        .and_then(OperationIdentity::id)
     else {
         return Ok(false);
     };
@@ -835,50 +812,58 @@ pub(super) async fn normalize_review_retry(
     let (method, original) = match &record.request.command {
         Command::Task(TaskCommand::ExecutePlan(selection)) => (
             "session.active.plan.accept",
-            serde_json::to_value(selection.request())?,
+            RetainedReview::Execution(selection.request()),
         ),
         Command::Task(TaskCommand::RequestPlanChanges(selection)) => (
             "session.active.plan.changes.request",
-            serde_json::to_value(selection.selection().request())?,
+            RetainedReview::Review(selection.selection().request()),
         ),
         Command::Task(TaskCommand::CancelPlan(selection)) => (
             "session.active.plan.cancel",
-            serde_json::to_value(selection.selection().request())?,
+            RetainedReview::Review(selection.selection().request()),
         ),
         Command::Task(TaskCommand::EditPlan(edit)) => {
             let intent = edit.request();
-            let mut original = json!({"plan_id":intent.plan,"expected_version":intent.expected_version,"digest":intent.digest});
-            let method = match &intent.change {
+            let (method, change) = match &intent.change {
                 PlanEditChange::RenameEntity { target, name } => {
-                    original["name"] = json!(name);
-                    match target {
-                        PlanEntitySelection::Symbol(symbol) => original["symbol"] = json!(symbol),
-                        PlanEntitySelection::AddedEntity(name) => {
-                            original["entity_name"] = json!(name)
+                    let change = match target {
+                        PlanEntitySelection::Symbol(symbol) => {
+                            ReviewChange::RenameSymbol { symbol, name }
                         }
-                    }
-                    "session.active.plan.entity.rename"
+                        PlanEntitySelection::AddedEntity(entity_name) => {
+                            ReviewChange::RenameEntity { entity_name, name }
+                        }
+                    };
+                    ("session.active.plan.entity.rename", change)
                 }
-                PlanEditChange::DeleteTests { tests } => {
-                    original["tests"] = json!(tests);
-                    "session.active.plan.test.delete"
-                }
+                PlanEditChange::DeleteTests { tests } => (
+                    "session.active.plan.test.delete",
+                    ReviewChange::DeleteTests { tests },
+                ),
                 PlanEditChange::UpdateChecks {
                     invocations,
                     enabled,
                     test_scopes,
                     tests,
-                } => {
-                    if let Some(invocations) = invocations {
-                        original["invocations"] = json!(invocations);
-                    }
-                    original["enabled"] = json!(enabled);
-                    original["test_scopes"] = json!(test_scopes);
-                    original["tests"] = json!(tests);
-                    "session.active.plan.check.update"
-                }
+                } => (
+                    "session.active.plan.check.update",
+                    ReviewChange::UpdateChecks {
+                        invocations: invocations.as_deref(),
+                        enabled,
+                        test_scopes,
+                        tests,
+                    },
+                ),
             };
-            (method, original)
+            (
+                method,
+                RetainedReview::Edit(ReviewRetry {
+                    plan_id: &intent.plan,
+                    expected_version: intent.expected_version,
+                    digest: intent.digest.as_deref(),
+                    change,
+                }),
+            )
         }
         _ => anyhow::bail!("command identity was reused for a different intent"),
     };
@@ -886,29 +871,35 @@ pub(super) async fn normalize_review_retry(
         request.method == method,
         "command identity was reused for a different review action"
     );
-    let params = request
-        .params
-        .as_object_mut()
+    #[derive(Deserialize)]
+    struct ReviewRetryRequest {
+        #[serde(rename = "draft_annotation")]
+        _annotation: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "draft_source_digest")]
+        _digest: Option<serde::de::IgnoredAny>,
+        #[serde(flatten)]
+        parameters: Value,
+    }
+    #[derive(serde::Serialize)]
+    struct Retry<'a> {
+        #[serde(flatten)]
+        original: RetainedReview<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review_document: Option<forge_buffer::identity::DocumentId>,
+        // Explicit caller values take precedence so conflicting retries are rejected.
+        #[serde(flatten)]
+        parameters: Value,
+    }
+    let ReviewRequest {
+        review, parameters, ..
+    } = serde_json::from_value(std::mem::take(&mut request.params))
         .context("review request requires an object")?;
-    let presentation = params
-        .remove("review")
-        .map(serde_json::from_value::<forge_buffer::input::DocumentInput>)
-        .transpose()?;
-    params.remove("review_document");
-    if let Some(presentation) = presentation {
-        params.insert(
-            "review_document".into(),
-            serde_json::to_value(presentation.document)?,
-        );
-    }
-    params.remove("draft_annotation");
-    params.remove("draft_source_digest");
-    for (key, value) in original
-        .as_object()
-        .context("stored review intent requires an object")?
-    {
-        params.entry(key.clone()).or_insert_with(|| value.clone());
-    }
+    let ReviewRetryRequest { parameters, .. } = serde_json::from_value(parameters)?;
+    request.params = serde_json::to_value(Retry {
+        original,
+        review_document: review.map(|presentation| presentation.document),
+        parameters,
+    })?;
     Ok(true)
 }
 

@@ -3,6 +3,14 @@ use anyhow::Result;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
+#[derive(serde::Serialize)]
+struct DeliveryFailure {
+    error: String,
+}
+
+#[derive(serde::Serialize)]
+struct WorkerClosed {}
+
 /// Coalesces view invalidations without retaining a completed run's transport.
 pub(super) struct CheckNotification {
     pending: Arc<std::sync::Mutex<PendingNotice>>,
@@ -61,7 +69,9 @@ impl CheckNotification {
                         worker_trace.record(
                             &worker_session,
                             "checks.presentation_delivery_failed",
-                            serde_json::json!({"error":error.to_string()}),
+                            DeliveryFailure {
+                                error: error.to_string(),
+                            },
                         );
                     }
                     continue;
@@ -71,7 +81,9 @@ impl CheckNotification {
                         worker_trace.record(
                             &worker_session,
                             "checks.error_delivery_failed",
-                            serde_json::json!({"error":error.to_string()}),
+                            DeliveryFailure {
+                                error: error.to_string(),
+                            },
                         );
                     }
                 }
@@ -80,7 +92,9 @@ impl CheckNotification {
                         worker_trace.record(
                             &worker_session,
                             "checks.catalog_delivery_failed",
-                            serde_json::json!({"error":error.to_string()}),
+                            DeliveryFailure {
+                                error: error.to_string(),
+                            },
                         );
                     }
                     let event = SessionUpdate::DocumentChanged { patch };
@@ -89,7 +103,9 @@ impl CheckNotification {
                         worker_trace.record(
                             &worker_session,
                             "checks.presentation_delivery_failed",
-                            serde_json::json!({"error":error.to_string()}),
+                            DeliveryFailure {
+                                error: error.to_string(),
+                            },
                         );
                     }
                 }
@@ -135,7 +151,7 @@ impl CheckNotification {
             self.trace.record(
                 &self.session_id,
                 "checks.notification_worker_closed",
-                serde_json::json!({}),
+                WorkerClosed {},
             );
         }
     }

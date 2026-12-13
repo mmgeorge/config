@@ -1,8 +1,9 @@
 //! Native dispatch stalls before confirmation while the service continues accepting commands.
 use super::{
-    Context, Duration, EventFixtureProvider, Result, descriptor, json, normal_completion, settled,
+    Context, Duration, EventFixtureProvider, Result, descriptor, normal_completion, settled,
 };
 use forge_harness::exchange::ExchangeState;
+use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession};
 use forge_provider_api::ProviderError;
 use forge_test::{
     Test,
@@ -75,16 +76,9 @@ fn dispatch(before_send: bool) -> Result<Dispatch> {
             }
         },
     );
-    native.with_models(vec![
-        serde_json::from_value(json!({
-            "id":"fixture-model", "reasoning":["low","medium","high"],
-            "context_window":[], "vision":false, "is_default":true,
-        }))?,
-        serde_json::from_value(json!({
-            "id":"fixture-model-next", "reasoning":["low","medium","high"],
-            "context_window":[], "vision":false, "is_default":false,
-        }))?,
-    ]);
+    let mut alternate = forge_test::model("fixture-model-next");
+    alternate.is_default = false;
+    native.with_models(vec![forge_test::model("fixture-model"), alternate]);
 
     let wait = move || {
         let held = first.lock().unwrap().take();
@@ -135,7 +129,7 @@ async fn stop_acknowledges_during_an_uncertain_send_without_replaying_it() -> Re
     let session = &test.session;
     let client = &mut test.client;
     let stopped = client.stop(session, "during-send").await?;
-    assert_eq!(stopped["input"]["messages"], json!([]), "{stopped}");
+    assert!(stopped.input.messages.is_empty(), "{stopped:?}");
     assert_eq!(
         test.store.list_exchange(session)?[0].state(),
         ExchangeState::Cancelled
@@ -160,10 +154,9 @@ async fn model_change_waits_for_dispatch_without_sending_the_prompt_twice() -> R
         let (mut test, mut dispatch) = dispatch(before_send)?.start().await?;
         let session = &test.session;
         let client = &mut test.client;
-        let mut change = Box::pin(client.call(
+        let mut change = Box::pin(client.rpc(
             Some(session),
-            "session.active.configure",
-            json!({"model":"fixture-model-next"}),
+            ConfigureSession::default().model("fixture-model-next")?,
         ));
         tokio::select! {
             result = &mut change => anyhow::bail!("configuration overtook dispatch: {result:?}"),
@@ -171,7 +164,7 @@ async fn model_change_waits_for_dispatch_without_sending_the_prompt_twice() -> R
         }
         dispatch.release.send(Ok(())).unwrap();
         let result = change.await?;
-        assert_eq!(result["state"], "completed", "{result}");
+        assert_eq!(result.state, ConfigurationState::Completed, "{result:?}");
         let first = dispatch.prompts.recv().await.context("opening was lost")?;
         assert!(first.ends_with("First prompt"), "{first}");
         test.shutdown().await?;
@@ -226,8 +219,9 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
     let missing = step::check_request("missing");
     let result = call_tool(&successor.request, "check_run", missing.clone()).await?;
     assert!(
-        result.to_string().contains("unknown check: missing"),
-        "{result}"
+        result.is_failure() && result.text.contains("unknown check: missing"),
+        "{}",
+        result.text
     );
     assert!(initial.tools.iter().any(|tool| tool.name == "check_run"));
     let stale = call_tool(&initial, "check_run", missing).await;
@@ -250,17 +244,20 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
     let session = &test.session;
     let client = &mut test.client;
     let stopped = client.stop(session, "cancel-before").await?;
-    assert_eq!(stopped["input_suspended"], true, "{stopped}");
+    assert!(stopped.input_suspended);
     assert_eq!(
-        stopped["restored_drafts"][0]["text"], "First prompt",
-        "{stopped}"
+        stopped.restored_drafts[0].text, "First prompt",
+        "{stopped:?}"
     );
     let failure = client
-        .wait_for_frame(|frame| frame["payload"]["code"] == "stop_interrupt_failed")
+        .wait_for_frame(|frame| {
+            use serde::Deserialize;
+            super::Publication::<super::ProviderNotice>::deserialize(frame)
+                .is_ok_and(|notice| notice.payload.code.as_deref() == Some("stop_interrupt_failed"))
+        })
         .await?;
-    let text = failure["payload"]["text"]
-        .as_str()
-        .context("missing failure")?;
+    let notice: super::Publication<super::ProviderNotice> = serde_json::from_value(failure)?;
+    let text = notice.payload.text.context("missing failure")?;
     assert!(text.contains("restarts the provider"), "{text}");
     let after = test.chat("New prompt after Stop").await?;
     assert_eq!(after.state(), ExchangeState::Complete);
@@ -283,19 +280,19 @@ async fn corrupt_pending_receipt_rejects_prompts_with_the_recovery_cause() -> Re
     let mut replacement = Test::new().state(state).resume(session.clone()).await?;
     let response = replacement
         .client
-        .request(
+        .rpc_response(
             Some(&session),
-            "session.active.prompt.submit",
-            json!({"operation_id":"unavailable-input","text":"keep my draft"}),
+            forge_harness::protocol::input::SubmitPrompt::identified(
+                "unavailable-input",
+                "keep my draft",
+            )?,
         )
         .await?;
-    assert_eq!(
-        response["error"]["code"], "session_unavailable",
-        "{response}"
-    );
-    let message = response["error"]["message"]
-        .as_str()
-        .context("missing recovery cause")?;
+    let error = response
+        .error()
+        .context("corrupt receipt admitted a prompt")?;
+    assert_eq!(error.code, "session_unavailable");
+    let message = &error.message;
     assert!(
         message.contains("Recover owner state") && message.contains("malformed JSON"),
         "{message}"
@@ -320,22 +317,29 @@ async fn failed_restart_rejects_queued_and_later_configuration_without_retry() -
             ))
         }
     });
-    let method = "session.active.configure";
-    let model = json!({"model":"fixture-model-next"});
-    let (queued, ()) = tokio::join!(
-        client.request(Some(session), method, model.clone()),
-        async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            dispatch
-                .release
-                .send(Err(ProviderError::MutationUnconfirmed))
-                .unwrap();
-        }
-    );
-    let later = client.request(Some(session), method, model).await;
+    let model = ConfigureSession::default().model("fixture-model-next")?;
+    let (queued, ()) = tokio::join!(client.rpc_response(Some(session), model.clone()), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        dispatch
+            .release
+            .send(Err(ProviderError::MutationUnconfirmed))
+            .unwrap();
+    });
+    let later = client.rpc_response(Some(session), model).await;
     for result in [queued, later] {
         let failure = match result {
-            Ok(response) => response.to_string(),
+            Ok(response) => match response.error() {
+                Some(error) => error.message.clone(),
+                None => {
+                    use forge_harness::protocol::configuration::ConfigurationReceipt;
+                    use serde::Deserialize;
+                    ConfigurationReceipt::deserialize(
+                        response.result().context("missing configuration receipt")?,
+                    )?
+                    .error
+                    .context("configuration unexpectedly succeeded")?
+                }
+            },
             Err(error) => format!("{error:#}"),
         };
         assert!(failure.contains("could not be restarted"), "{failure}");
@@ -395,18 +399,14 @@ async fn failing_owner() -> Result<(Test, forge_test::provider::FailedRestart)> 
 }
 
 async fn resume_epoch(test: &mut Test) -> Result<String> {
-    let resumed = test
+    let request = forge_harness::protocol::session::ResumeSession {
+        session_id: test.session.clone(),
+    };
+    Ok(test
         .client
-        .call(
-            Some(&test.session),
-            "session.resume",
-            json!({"session_id":test.session}),
-        )
-        .await?;
-    Ok(resumed["runtime_epoch"]
-        .as_str()
-        .context("missing runtime epoch")?
-        .to_owned())
+        .rpc(Some(&test.session), request)
+        .await?
+        .runtime_epoch)
 }
 
 #[tokio::test(start_paused = true)]
@@ -466,11 +466,17 @@ async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() ->
     tokio::time::sleep(Duration::from_secs(60)).await;
     let queue = test
         .client
-        .call(Some(&test.session), "session.active.input.get", json!({}))
+        .rpc(
+            Some(&test.session),
+            forge_harness::protocol::input::GetInput {},
+        )
         .await?;
-    let messages = queue["messages"].as_array().context("missing queue")?;
+    let messages = queue.messages;
     assert_eq!(
-        messages.iter().map(|item| &item["id"]).collect::<Vec<_>>(),
+        messages
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
         ["auto", "later"]
     );
 
@@ -484,9 +490,12 @@ async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() ->
     let restored = client.transcript(&test.session).await?;
     assert!(restored.contains("This turn fails"), "{restored}");
     let queue = client
-        .call(Some(&test.session), "session.active.input.get", json!({}))
+        .rpc(
+            Some(&test.session),
+            forge_harness::protocol::input::GetInput {},
+        )
         .await?;
-    assert_eq!(queue["messages"], json!([]), "{queue}");
+    assert!(queue.messages.is_empty(), "{queue:?}");
 
     let prompt = "Answer after the reopen";
     assert_eq!(test.chat(prompt).await?.state(), ExchangeState::Complete);

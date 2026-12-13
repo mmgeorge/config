@@ -3,12 +3,53 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 
 use super::{AgentCoordinator, AgentOperation, AgentRequest, AgentSource};
 use crate::provider::ThreadOwner;
+
+/// Deliver a note or a new assignment from the parent model.
+#[derive(Deserialize, Serialize)]
+pub struct AgentInstruction {
+    /// Select a child by task path or identity.
+    pub target: String,
+    /// Text supplied by the parent.
+    pub message: String,
+}
+
+/// Read an output window without copying unrelated child history.
+#[derive(Deserialize, Serialize)]
+pub struct ToolOutputRequest {
+    /// Identify the call from a previous agent_activity result.
+    pub call_ref: String,
+    /// Skip this many Unicode scalar values in the output.
+    #[serde(default)]
+    pub offset: usize,
+    /// Limit the output to this many Unicode scalar values.
+    #[serde(default = "output_limit")]
+    pub limit: usize,
+}
+
+/// Select the standard tool output page size.
+fn output_limit() -> usize {
+    8000
+}
+
+/// List children under a task path, or every child when omitted.
+#[derive(Default, Deserialize, Serialize)]
+pub struct ListAgents {
+    /// Restrict children by their task path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InterruptChild {
+    target: String,
+}
 
 /// Binds model tool authority to one authenticated root turn and parent exchange.
 pub struct AgentToolScope {
@@ -97,59 +138,56 @@ impl AgentToolScope {
             self.available(),
             "agent tools require an enabled authenticated active root turn"
         );
-        let text = |field: &str| {
-            arguments[field]
-                .as_str()
-                .filter(|text| !text.trim().is_empty())
-                .map(str::to_owned)
-                .with_context(|| format!("{name} requires nonempty {field}"))
+        let text = |field: &str, value: String| -> Result<String> {
+            ensure!(!value.trim().is_empty(), "{name} requires nonempty {field}");
+            Ok(value)
         };
         let operation = match name {
-            "agent_spawn" => AgentOperation::Spawn(serde::Deserialize::deserialize(arguments)?),
-            "agent_send" => AgentOperation::Message {
-                target: text("target")?,
-                message: text("message")?.into(),
-            },
-            "agent_followup" => AgentOperation::Followup {
-                target: text("target")?,
-                message: text("message")?,
-            },
+            "agent_spawn" => AgentOperation::Spawn(Deserialize::deserialize(arguments)?),
+            "agent_send" | "agent_followup" => {
+                let instruction = AgentInstruction::deserialize(arguments)?;
+                let target = text("target", instruction.target)?;
+                let message = text("message", instruction.message)?;
+                if name == "agent_send" {
+                    AgentOperation::Message {
+                        target,
+                        message: message.into(),
+                    }
+                } else {
+                    AgentOperation::Followup { target, message }
+                }
+            }
             "agent_interrupt" => AgentOperation::Interrupt {
-                target: text("target")?,
+                target: text("target", InterruptChild::deserialize(arguments)?.target)?,
             },
             "agent_list" => AgentOperation::List {
-                prefix: arguments["path_prefix"].as_str().map(str::to_owned),
+                prefix: ListAgents::deserialize(arguments)
+                    .unwrap_or_default()
+                    .path_prefix,
             },
             "agent_activity" => {
-                let limit = arguments
-                    .get("limit")
-                    .map(|value| serde_json::from_value::<usize>(value.clone()))
-                    .transpose()?;
+                let super::ActivityRequest { target, limit } =
+                    super::ActivityRequest::deserialize(arguments)?;
                 if let Some(limit) = limit {
                     super::activity::validate_limit(limit)?;
                 }
                 AgentOperation::Activity {
-                    target: text("target")?,
+                    target: text("target", target)?,
                     limit,
                 }
             }
             "agent_tool_output" => {
-                let offset = arguments
-                    .get("offset")
-                    .map(|value| serde_json::from_value::<usize>(value.clone()))
-                    .transpose()?
-                    .unwrap_or(0);
-                let limit = arguments
-                    .get("limit")
-                    .map(|value| serde_json::from_value::<usize>(value.clone()))
-                    .transpose()?
-                    .unwrap_or(8000);
+                let ToolOutputRequest {
+                    call_ref,
+                    offset,
+                    limit,
+                } = ToolOutputRequest::deserialize(arguments)?;
                 ensure!(
                     (1..=32000).contains(&limit),
                     "output limit must be from 1 to 32000 characters"
                 );
                 AgentOperation::ToolOutput {
-                    call_ref: text("call_ref")?,
+                    call_ref: text("call_ref", call_ref)?,
                     offset,
                     limit,
                 }

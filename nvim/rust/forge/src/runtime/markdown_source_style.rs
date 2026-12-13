@@ -16,15 +16,15 @@ use super::ForgeRuntime;
 const SYNTAX_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Authored Markdown that an editor view wants styled as rendered text.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SourceStyleRequest {
+pub struct SourceStyleRequest {
     /// Editor-chosen identity of the styled source, echoed in the result block.
-    id: BlockId,
+    pub id: BlockId,
     /// Editor generation that a newer request for the same identity supersedes.
-    generation: u64,
+    pub generation: u64,
     /// Exact authored source, with rows separated by `\n`.
-    source: String,
+    pub source: String,
 }
 
 /// Rendered-mode marks for one source generation.
@@ -32,12 +32,12 @@ pub(crate) struct SourceStyleRequest {
 /// The block's text is the source split into rows, unchanged, so the editor can
 /// confirm that a row still holds the styled text before it draws that row's
 /// marks. Only `source_highlight`, `conceal`, and `source_overlay` are filled.
-#[derive(Serialize)]
-pub(crate) struct SourceStyleResult {
+#[derive(Serialize, Deserialize)]
+pub struct SourceStyleResult {
     /// Generation copied from the request.
-    generation: u64,
+    pub generation: u64,
     /// Source rows and their rendered-mode marks in source byte coordinates.
-    block: BufferBlock,
+    pub block: BufferBlock,
 }
 
 /// Style editor-owned Markdown without opening a document or a session.

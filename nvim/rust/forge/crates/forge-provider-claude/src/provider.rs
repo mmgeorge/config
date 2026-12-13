@@ -1,6 +1,7 @@
 //! The Claude Code `Provider`: retained operations, bindings, and turn execution.
 
 use super::conversation::{ClaudeConversation, ConversationOptions, wait_command};
+use super::process::McpServer;
 use super::process::{ClaudeLauncher, ProcessLauncher, SessionStart};
 use super::recovery::{RepairIntent, RepairJournal, RepairStatus};
 use super::session::ClaudeSessionState;
@@ -24,8 +25,7 @@ use forge_provider_runtime::error::{
 };
 use forge_provider_runtime::pending_input::{PendingInput, PendingInputs};
 use forge_provider_runtime::resource_cleanup::{ResourceCleanup, RetainedProfile};
-use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1914,7 +1914,7 @@ impl ClaudeProvider {
             definition.status_detail = row
                 .error
                 .as_ref()
-                .and_then(forge_provider_runtime::error::mcp_error_detail);
+                .and_then(forge_provider_runtime::error::McpError::detail);
             if details.is_some() {
                 match row.tools {
                     Some(tools) => definition.tools = tools,
@@ -3674,11 +3674,26 @@ fn checkpoint_token(
     receipt: &dyn forge_provider_api::submission::InputReceipt,
     operation: ProviderOperation,
 ) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
+    #[derive(serde::Serialize)]
+    struct Checkpoint<'a> {
+        accepted: bool,
+        attempt: &'a str,
+        input: &'a str,
+        provider: &'static str,
+        session: &'a str,
+        submission: &'a str,
+        version: u8,
+    }
     let attempt = receipt.attempt_id()?;
-    let bytes = serde_json::to_vec(&json!({
-        "version": 1, "provider": "claude", "accepted": accepted, "session": session_id,
-        "input": uuid, "submission": receipt.id().as_str(), "attempt": attempt.as_str(),
-    }))
+    let bytes = serde_json::to_vec(&Checkpoint {
+        accepted,
+        attempt: attempt.as_str(),
+        input: uuid,
+        provider: "claude",
+        session: session_id,
+        submission: receipt.id().as_str(),
+        version: 1,
+    })
     .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
     forge_provider_api::RecoveryToken::new(bytes).map_err(Into::into)
 }
@@ -3732,9 +3747,9 @@ pub(super) fn prompt_texts(request: &PromptRequest) -> Vec<String> {
 fn mcp_servers(
     operation: ProviderOperation,
     launches: &[forge_provider_api::session::McpLaunch],
-) -> Result<Map<String, Value>, ProviderError> {
+) -> Result<BTreeMap<String, McpServer>, ProviderError> {
     use forge_provider_api::session::McpTransport;
-    let mut servers = Map::new();
+    let mut servers = BTreeMap::new();
     for launch in launches {
         if launch.name == super::tool_targets::HOST_TOOL_SERVER
             || servers.contains_key(&launch.name)
@@ -3758,15 +3773,19 @@ fn mcp_servers(
                 command,
                 arguments,
                 environment,
-            } => {
-                json!({"type": "stdio", "command": command, "args": arguments, "env": environment})
-            }
-            McpTransport::Http { url, headers } => {
-                json!({"type": "http", "url": url, "headers": headers})
-            }
-            McpTransport::Sse { url, headers } => {
-                json!({"type": "sse", "url": url, "headers": headers})
-            }
+            } => McpServer::Stdio {
+                command: command.clone(),
+                args: arguments.clone(),
+                env: environment.clone(),
+            },
+            McpTransport::Http { url, headers } => McpServer::Http {
+                url: url.clone(),
+                headers: headers.clone(),
+            },
+            McpTransport::Sse { url, headers } => McpServer::Sse {
+                url: url.clone(),
+                headers: headers.clone(),
+            },
         };
         servers.insert(launch.name.clone(), config);
     }

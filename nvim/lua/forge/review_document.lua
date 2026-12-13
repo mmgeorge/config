@@ -1,4 +1,5 @@
 local M = {}
+local rpc = require("forge.rpc")
 local buffer = require("forge.buffer")
 local editable = require("forge.editable")
 local input = require("forge.input")
@@ -51,7 +52,8 @@ local function retain(state)
   retained[state.cache_key] = state
 end
 
-local function request(state, method, params, callback)
+local function request(state, operation, params, callback)
+  local method = rpc.method_name(operation)
   local generation = require("forge.client").host_get_generation()
   local started = vim.uv.hrtime()
   log.write("pr.request", { load_id = state.load_id, document = state.document, method = method })
@@ -71,15 +73,15 @@ local function request(state, method, params, callback)
         return
       end
       local current = state.active and (state.shown or not state.is_current or state.is_current())
-      if not current and method ~= "github.review.document.close" then
+      if not current and operation ~= rpc.github.review_document_close then
         if state.active then finish_close(state) end
-        if (method == "github.review.document.open" or method == "github.review.document.open")
+        if operation == rpc.github.review_document_open
           and type(result) == "table" and type(result.document) == "string" and result.document ~= state.document then
-          request(state, "github.review.document.close", { document = result.document }, function() end)
+          request(state, rpc.github.review_document_close, { document = result.document }, function() end)
         end
         return
       end
-      if method ~= "github.review.document.close" and not state.explicit_repository
+      if operation ~= rpc.github.review_document_close and not state.explicit_repository
         and require("github.repo_cache").hostname() ~= state.hostname then
         callback(nil, "GitHub hostname changed during review request")
       else callback(result, failure) end
@@ -87,7 +89,7 @@ local function request(state, method, params, callback)
   end
   local ok, failure = pcall(function()
     if runner_for_test then runner_for_test(method, params, receive)
-    else require("forge.client").request({ method = method, params = params }, receive) end
+    else operation(params, receive) end
   end)
   if not ok then receive(nil, tostring(failure)) end
 end
@@ -97,9 +99,9 @@ local function revalidate(state, initial)
   if state.revalidating or state.initial_section_loading then return end
   state.revalidating = true
   local params = { document = state.document, directory = state.directory }
-  request(state, "github.review.document.header.load", vim.tbl_extend("force", params, { initial = initial }), function(_, failure)
+  request(state, rpc.github.review_document_header_load, vim.tbl_extend("force", params, { initial = initial }), function(_, failure)
     if failure then state.notice(tostring(failure)) end
-    request(state, "github.review.document.load", params, function(result, load_failure)
+    request(state, rpc.github.review_document_load, params, function(result, load_failure)
       if load_failure then state.notice(tostring(load_failure)) end
       for _, diagnostic in ipairs(result and result.diagnostic or {}) do state.notice(diagnostic) end
       state.revalidating = false
@@ -178,7 +180,7 @@ end
 local function load_initial_sections(state)
   if not state.active or state.initial_section_loading then return end
   state.initial_section_loading = true
-  request(state, "github.review.document.load", {
+  request(state, rpc.github.review_document_load, {
     document = state.document,
     directory = state.directory,
   }, function(result, failure)
@@ -226,7 +228,7 @@ finish_close = function(state, dispose)
       and vim.api.nvim_buf_is_valid(state.origin) then vim.api.nvim_win_set_buf(state.window, state.origin) end
     if not state.unloading and vim.api.nvim_buf_is_valid(state.replica.buffer) then pcall(vim.api.nvim_buf_delete, state.replica.buffer, { force = true }) end
   end
-  if state.document then request(state, "github.review.document.close", { document = state.document }, function(_, failure)
+  if state.document then request(state, rpc.github.review_document_close, { document = state.document }, function(_, failure)
     if failure then state.notice(failure) end
   end) end
 end
@@ -439,7 +441,7 @@ function M.refresh(state, callback)
   local save_generation = state.save_generation
   local overview = state.overview_requested
   local width = require("forge.width").capture(vim.api.nvim_win_is_valid(state.window) and state.window or vim.api.nvim_get_current_win())
-  request(state, "github.review.document.render", { document = state.document, width = width, overview = overview or nil }, function(delivery, failure)
+  request(state, rpc.github.review_document_render, { document = state.document, width = width, overview = overview or nil }, function(delivery, failure)
     local apply_started = vim.uv.hrtime()
     state.rendering = false
     if failure or type(delivery) ~= "table" then
@@ -528,7 +530,7 @@ function M.refresh_snapshot(state, snapshot)
   state.pending_snapshot = snapshot
   if not state.shown or state.rendering or state.snapshot_refreshing or state.revalidating or state.initial_section_loading then return end
   state.pending_snapshot, state.snapshot_refreshing = nil, true
-  request(state, "github.review.document.header.load", { document = state.document, directory = state.directory, initial = snapshot }, function(result, failure)
+  request(state, rpc.github.review_document_header_load, { document = state.document, directory = state.directory, initial = snapshot }, function(result, failure)
     state.snapshot_refreshing = false
     if failure then failed(state, failure) end
     if type(result) == "table" and result.comparison_changed then load_initial_sections(state) else M.refresh(state) end
@@ -545,7 +547,7 @@ function M.resize(state)
   end
   state.resize_pending, state.resizing = false, view
   local width = require("forge.width").capture(view.window)
-  request(state, "github.review.document.view.set", { document = state.document, view = view.id, width = width }, function(delivery, failure)
+  request(state, rpc.github.review_document_view_set, { document = state.document, view = view.id, width = width }, function(delivery, failure)
     if state.resizing ~= view then return end
     state.resizing = false
     if failure then failed(state, failure) settled(state) return end
@@ -683,7 +685,7 @@ function M.activate(state, action, intent, location)
   if not captured.target and captured.action ~= "browse" and not captured.action:match("^toggle_") and not captured.action:match("^source_") then return false end
   state.action_running = true
   local action_started = vim.uv.hrtime()
-  request(state, "github.review.document.input.apply", { input = captured, directory = state.directory }, function(delivery, action_failure)
+  request(state, rpc.github.review_document_input_apply, { input = captured, directory = state.directory }, function(delivery, action_failure)
     state.action_running = false
     if intent and not state.diff_controller:finish(intent) then return end
     if action_failure or type(delivery) ~= "table" or type(delivery.patch) ~= "table" then
@@ -779,7 +781,7 @@ function M.generate_walkthrough(state)
   local ask
   local function store(head, text)
     progress("Checking")
-    request(state, "github.review.document.walkthrough.set",
+    request(state, rpc.github.review_document_walkthrough_set,
       { document = state.document, directory = state.directory, head = head, text = text }, function(delivery, failure)
       if state.walkthrough_run ~= run then return end
       if failure or type(delivery) ~= "table" then
@@ -821,7 +823,7 @@ function M.generate_walkthrough(state)
     end)
   end
   progress("Preparing")
-  request(state, "github.review.document.walkthrough.prompt",
+  request(state, rpc.github.review_document_walkthrough_prompt,
     { document = state.document, directory = state.directory }, function(prompt, failure)
     if state.walkthrough_run ~= run then return end
     if failure or type(prompt) ~= "table" or type(prompt.prompt) ~= "string" or type(prompt.head) ~= "string" then
@@ -882,7 +884,7 @@ function M.step_walkthrough(state, forward)
     return false
   end
   state.action_running = true
-  request(state, "github.review.document.walkthrough.reveal",
+  request(state, rpc.github.review_document_walkthrough_reveal,
     { document = state.document, directory = state.directory, step = index - 1 }, function(delivery, failure)
     state.action_running = false
     if failure or type(delivery) ~= "table" then
@@ -956,7 +958,7 @@ dispatch_save = function(state)
   local capture = state.saving.capture
   for _, field in ipairs(capture) do field.base = state.replica.editable.region[field.region].revision end
   state.snapshot_required = true
-  request(state, "github.review.document.save", { document = state.document, capture = capture }, function(result, failure)
+  request(state, rpc.github.review_document_save, { document = state.document, capture = capture }, function(result, failure)
     state.saving = nil
     state.save_generation = (state.save_generation or 0) + 1
     local snapshot = type(result) == "table" and type(result.snapshot) == "table" and result.snapshot
@@ -995,7 +997,7 @@ end
 load_actor = function(state)
   if state.actor_loading or not state.repository then return end
   state.actor_loading = true
-  request(state, "github.actor.get", { repository = state.repository }, function(actor, failure)
+  request(state, rpc.github.actor_get, { repository = state.repository }, function(actor, failure)
     state.actor_loading = false
     if failure or type(actor) ~= "table" or type(actor.login) ~= "string" or actor.login == "" then
       if state.pending_operation and state.pending_operation.kind == "save" then state.pending_operation = nil end
@@ -1015,7 +1017,7 @@ function M.reconcile_save(state)
   if not state.active or state.rebinding or state.host_lost or state.save_recovering or state.saving
     or state.comment_running or state.submission_running or state.lifecycle_running then return false end
   state.save_recovering = true
-  request(state, "github.review.document.reconcile", { document = state.document }, function(snapshot, failure)
+  request(state, rpc.github.review_document_reconcile, { document = state.document }, function(snapshot, failure)
     state.save_recovering = false
     if failure or type(snapshot) ~= "table" or type(snapshot.field) ~= "table" or snapshot.uncertain then
       state.save_uncertain = true
@@ -1081,7 +1083,7 @@ dispatch_lifecycle = function(state)
     or state.pending_operation.kind ~= "lifecycle" then return false end
   local pending = state.pending_operation
   state.pending_operation, state.lifecycle_running = nil, true
-  request(state, pending.method, pending.params, function(result, failure)
+  request(state, pending.operation, pending.params, function(result, failure)
     lifecycle_result(state, result, failure, pending.callback)
   end)
   return true
@@ -1091,7 +1093,7 @@ function M.transition(state, desired, callback)
   desired = lifecycle_desired[desired] or desired
   if not state.active or type(desired) ~= "string" then return false end
   if desired ~= "DRAFT" and desired ~= "OPEN" and desired ~= "CLOSED" then return false end
-  queue_operation(state, { kind = "lifecycle", method = "github.review.document.transition", callback = callback,
+  queue_operation(state, { kind = "lifecycle", operation = rpc.github.review_document_transition, callback = callback,
     params = { document = state.document, desired = desired } })
   dispatch_lifecycle(state)
   return true
@@ -1099,7 +1101,7 @@ end
 
 function M.reconcile_lifecycle(state, callback)
   if not state.active then return false end
-  queue_operation(state, { kind = "lifecycle", method = "github.review.document.lifecycle.reconcile", callback = callback,
+  queue_operation(state, { kind = "lifecycle", operation = rpc.github.review_document_lifecycle_reconcile, callback = callback,
     params = { document = state.document } })
   dispatch_lifecycle(state)
   return true
@@ -1107,7 +1109,7 @@ end
 
 function M.resolve_lifecycle(state, operation_id, resolution, callback)
   if not state.active or type(operation_id) ~= "string" or type(resolution) ~= "table" then return false end
-  queue_operation(state, { kind = "lifecycle", method = "github.review.document.lifecycle.resolve", callback = callback,
+  queue_operation(state, { kind = "lifecycle", operation = rpc.github.review_document_lifecycle_resolve, callback = callback,
     params = { document = state.document, operation_id = operation_id, resolution = vim.deepcopy(resolution) } })
   dispatch_lifecycle(state)
   return true
@@ -1116,7 +1118,7 @@ end
 function M.begin_batched(state, callback)
   if not state.active or not state.document or state.batched_running or state.overview_requested then return false end
   state.batched_running = true
-  request(state, "github.review.document.batch.begin", { document = state.document }, function(delivery, failure)
+  request(state, rpc.github.review_document_batch_begin, { document = state.document }, function(delivery, failure)
     state.batched_running = false
     if failure or type(delivery) ~= "table" then
       failed(state, failure or "Missing native batched-review delivery")
@@ -1137,7 +1139,7 @@ local function submit_viewed(state, params, viewed, callback)
   if not state.active or not state.document or state.batched_running or type(viewed) ~= "boolean" then return false end
   state.batched_running = true
   params.document, params.viewed = state.document, viewed
-  request(state, "github.review.document.file.viewed.set", params, function(delivery, failure)
+  request(state, rpc.github.review_document_file_viewed_set, params, function(delivery, failure)
     state.batched_running = false
     if failure or type(delivery) ~= "table" then
       failed(state, failure or "Missing native viewed-state delivery")
@@ -1200,7 +1202,7 @@ function M.apply_draft(state, operation, callback)
   if not state.active or not state.document or not state.draft or state.draft_running then return false end
   state.draft_running = true
   local params = { document = state.document, revision = state.draft.revision, draft = operation }
-  request(state, "github.review.document.batch.draft.apply", params, function(delivery, failure)
+  request(state, rpc.github.review_document_batch_draft_apply, params, function(delivery, failure)
     state.draft_running = false
     if failure or type(delivery) ~= "table" or type(delivery.draft) ~= "table" then
       failure = failure or "Missing native draft delivery"
@@ -1305,7 +1307,7 @@ dispatch_submission = function(state)
     or state.rebinding or state.host_lost then return false end
   state.pending_submission, state.submission_running = nil, true
   local params = { document = state.document, verdict = pending.verdict, revision = state.draft.revision, summary = pending.summary }
-  request(state, "github.review.document.batch.submit", params, finish_submission(state, pending))
+  request(state, rpc.github.review_document_batch_submit, params, finish_submission(state, pending))
   return true
 end
 
@@ -1334,7 +1336,7 @@ function M.recover_batched_submission(state, resolution, callback)
   if not state.active or state.rebinding or state.host_lost or state.draft_running or state.submission_running
     or type(operation_id) ~= "string" or type(resolution) ~= "table" then return false end
   state.submission_running = true
-  request(state, "github.review.document.batch.recover", {
+  request(state, rpc.github.review_document_batch_recover, {
     document = state.document, operation_id = operation_id, resolution = vim.deepcopy(resolution),
   }, function(delivery, failure)
     state.submission_running = false
@@ -1493,7 +1495,7 @@ function M.comment(state, command, callback)
     local entry = state.replica.editable.region[field.region]
     if entry then field.base = entry.revision end
   end
-  request(state, "github.review.document.comment", { document = state.document, command = pending.command, capture = capture },
+  request(state, rpc.github.review_document_comment, { document = state.document, command = pending.command, capture = capture },
     function(delivery, failure)
     if delivery then editable.saved_capture(state.replica.editable, capture) end
     state.comment_running = false
@@ -1522,7 +1524,7 @@ end
 
 function M.read_section(state, section, cursor)
   if not state.active or not state.document then return end
-  request(state, "github.review.document.section.get", {
+  request(state, rpc.github.review_document_section_get, {
     document = state.document, directory = state.directory, section = section, cursor = cursor,
   }, function(_, failure)
     if failure then failed(state, failure) end
@@ -1532,10 +1534,10 @@ end
 
 function M.read_file(state, path, continuation, callback)
   if not state.active or not state.document or not state.replica or not state.shown then return end
-  local method = continuation and "github.review.document.file.page.get" or "github.review.document.file.get"
+  local operation = continuation and rpc.github.review_document_file_page_get or rpc.github.review_document_file_get
   local params = { document = state.document, path = path,
     directory = not continuation and state.directory or nil }
-  request(state, method, params, function(delivery, failure)
+  request(state, operation, params, function(delivery, failure)
     if failure or type(delivery) ~= "table" then
       failed(state, failure or "Missing native review file delivery")
       return
@@ -1555,7 +1557,7 @@ end
 
 function M.read_thread(state, thread_node_id, cursor, callback)
   if not state.active or not state.document or not state.replica then return end
-  request(state, "github.review.document.thread.get", {
+  request(state, rpc.github.review_document_thread_get, {
     document = state.document, directory = state.directory,
     thread_node_id = thread_node_id, cursor = cursor,
   }, function(delivery, failure)
@@ -1594,24 +1596,23 @@ function M.rebind(state, callback)
   local candidate = { active = true, shown = true, explicit_repository = true, notice = state.notice }
   local function reject(message)
     state.rebinding = false
-    if candidate.document then request(candidate, "github.review.document.close", { document = candidate.document }, function() end) end
+    if candidate.document then request(candidate, rpc.github.review_document_close, { document = candidate.document }, function() end) end
     failed(state, message)
     if callback then callback(nil, message) end
   end
-  local method = state.target and "github.review.document.open" or "github.review.document.open"
   local params = state.target and { directory = state.directory, target = vim.deepcopy(state.target) }
     or { directory = state.directory, repository = vim.deepcopy(state.repository), number = state.number }
-  request(candidate, method, params, function(opened, failure)
+  request(candidate, rpc.github.review_document_open, params, function(opened, failure)
     if failure or type(opened) ~= "table" or type(opened.document) ~= "string" then
       reject(failure or "Missing replacement review identity") return
     end
     candidate.document, candidate.generation = opened.document, require("forge.client").host_get_generation()
-    request(candidate, "github.review.document.header.load", { document = candidate.document, directory = state.directory }, function(_, header_failure)
+    request(candidate, rpc.github.review_document_header_load, { document = candidate.document, directory = state.directory }, function(_, header_failure)
       if header_failure then reject(header_failure) return end
-      request(candidate, "github.review.document.load", { document = candidate.document, directory = state.directory }, function(_, load_failure)
+      request(candidate, rpc.github.review_document_load, { document = candidate.document, directory = state.directory }, function(_, load_failure)
         if load_failure then reject(load_failure) return end
         local function materialize()
-        request(candidate, "github.review.document.render", { document = candidate.document,
+        request(candidate, rpc.github.review_document_render, { document = candidate.document,
           width = require("forge.width").capture(state.window), overview = state.mode == "overview" or nil }, function(delivery, presentation_failure)
           if not state.active or not vim.api.nvim_buf_is_valid(state.replica.buffer) then
             reject("Review buffer was collected during recovery") return
@@ -1731,7 +1732,7 @@ function M.rebind(state, callback)
         end)
         end
         if state.mode == "batched" then
-          request(candidate, "github.review.document.batch.begin", { document = candidate.document }, function(_, mode_failure)
+          request(candidate, rpc.github.review_document_batch_begin, { document = candidate.document }, function(_, mode_failure)
             if mode_failure then reject(mode_failure) else materialize() end
           end)
         else materialize() end
@@ -1846,11 +1847,10 @@ function M.open(options)
     on_open = options.on_open,
     notice = options.on_error or function(message) vim.notify(message, vim.log.levels.ERROR, { title = "Forge review" }) end,
   }
-  local method = options.target and "github.review.document.open" or "github.review.document.open"
   log.write("pr.open", { load_id = state.load_id, elapsed_us = math.floor((vim.uv.hrtime() - started) / 1000) })
   local params = options.target and { directory = state.directory, target = vim.deepcopy(options.target) }
     or { directory = state.directory, repository = vim.deepcopy(assert(options.repository)), number = assert(options.number), initial = vim.deepcopy(options.initial) }
-  request(state, method, params, function(opened, failure)
+  request(state, rpc.github.review_document_open, params, function(opened, failure)
     if failure or type(opened) ~= "table" or type(opened.document) ~= "string" then
       failed(state, failure or "Missing native review identity")
       finish_close(state)
@@ -1861,7 +1861,7 @@ function M.open(options)
     state.fields = opened.field
     state.diff_view = opened.diff_view or { visibility = "all", presentation = "full" }
     state.save_uncertain = opened.uncertain == true
-    request(state, "github.review.document.header.load", { document = state.document, directory = state.directory }, function(_, header_failure)
+    request(state, rpc.github.review_document_header_load, { document = state.document, directory = state.directory }, function(_, header_failure)
     if header_failure then
       failed(state, header_failure)
       finish_close(state)

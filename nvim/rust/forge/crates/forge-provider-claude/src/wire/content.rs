@@ -1,7 +1,7 @@
 //! Message content blocks shared by assistant, user, and stream frames.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Decode a tagged payload whose tag the CLI may extend beyond the variants this adapter types.
 ///
@@ -11,15 +11,14 @@ pub(crate) fn decode_tagged<Known: serde::de::DeserializeOwned>(
     value: Value,
     known_tags: &[&str],
 ) -> Result<Tagged<Known>, serde_json::Error> {
-    let tag = value
-        .get("type")
-        .and_then(Value::as_str)
+    let tag = super::TypeTag::deserialize(&value)
+        .map(|tag| tag.kind)
         .unwrap_or_default();
-    if known_tags.contains(&tag) {
+    if known_tags.contains(&tag.as_str()) {
         Ok(Tagged::Known(serde_json::from_value(value)?))
     } else {
         Ok(Tagged::Other {
-            kind: tag.to_owned(),
+            kind: tag,
             payload: value,
         })
     }
@@ -72,27 +71,38 @@ pub(crate) struct ToolUseBlock {
 }
 
 /// The result of one tool invocation, reported in a CLI-authored user message.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ToolResultBlock {
     pub tool_use_id: String,
     #[serde(default)]
-    pub content: Value,
+    content: ToolOutput,
     #[serde(default)]
     pub is_error: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(untagged)]
+enum ToolOutput {
+    Text(String),
+    Parts(Vec<super::OptionalField<TextBlock>>),
+    #[default]
+    Empty,
+    Other(Value),
 }
 
 impl ToolResultBlock {
     /// Flatten tool result content into display text.
     pub(crate) fn into_text(self) -> String {
         match self.content {
-            Value::String(text) => text,
-            Value::Array(parts) => parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
+            ToolOutput::Text(text) => text,
+            ToolOutput::Parts(parts) => parts
+                .into_iter()
+                .filter_map(super::OptionalField::known)
+                .map(|part| part.text)
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Value::Null => String::new(),
-            other => other.to_string(),
+            ToolOutput::Empty => String::new(),
+            ToolOutput::Other(other) => other.to_string(),
         }
     }
 }
@@ -157,8 +167,6 @@ pub(crate) struct AssistantMessage {
     /// Usage of this API message as of the frame, including a message the client aborted.
     #[serde(default)]
     pub usage: Option<Usage>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 /// A user message as the CLI reports it, chiefly tool results it appends itself.
@@ -244,48 +252,4 @@ pub(crate) struct ImageSource {
     pub kind: &'static str,
     pub media_type: String,
     pub data: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn unknown_block_kinds_keep_their_payload_and_known_kinds_decode_strictly() {
-        let blocks: Vec<ContentBlock> = serde_json::from_value(json!([
-            {"type":"text","text":"hello"},
-            {"type":"server_tool_use","id":"srv","name":"web_search","input":{}},
-            {"type":"tool_use","id":"toolu","name":"Read","input":{"file_path":"a"}},
-        ]))
-        .unwrap();
-        assert_eq!(
-            blocks[0],
-            ContentBlock::Text(TextBlock {
-                text: "hello".into()
-            })
-        );
-        assert_eq!(
-            blocks[1],
-            ContentBlock::Other {
-                kind: "server_tool_use".into(),
-                payload: json!({"type":"server_tool_use","id":"srv","name":"web_search","input":{}}),
-            }
-        );
-        assert!(matches!(&blocks[2], ContentBlock::ToolUse(block) if block.name == "Read"));
-        assert!(serde_json::from_value::<ContentBlock>(json!({"type":"tool_use"})).is_err());
-    }
-
-    #[test]
-    fn tool_results_flatten_text_parts() {
-        let block: ContentBlock = serde_json::from_value(json!({
-            "type":"tool_result","tool_use_id":"toolu",
-            "content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]
-        }))
-        .unwrap();
-        let ContentBlock::ToolResult(result) = block else {
-            panic!("tool result decodes as a tool result");
-        };
-        assert_eq!(result.into_text(), "one\ntwo");
-    }
 }

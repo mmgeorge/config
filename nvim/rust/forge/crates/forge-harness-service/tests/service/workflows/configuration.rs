@@ -1,5 +1,43 @@
 use super::*;
 use crate::descriptor;
+use forge_harness::protocol::CommandCompletionState;
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::configuration::ConfigureSession;
+use serde::Deserialize;
+
+async fn current_effort(client: &mut Client, session: &str) -> Result<String> {
+    Ok(client.state(session).await?.session.effort)
+}
+
+#[derive(Deserialize)]
+struct ProviderFrame {
+    payload: ProviderUpdate,
+}
+
+#[derive(Deserialize)]
+struct ProviderUpdate {
+    kind: String,
+    text: Option<String>,
+    data: Option<TerminalUpdate>,
+}
+
+#[derive(Deserialize)]
+struct TerminalUpdate {
+    #[serde(default)]
+    terminal: Vec<forge_provider_api::terminal::BackgroundTerminal>,
+}
+
+impl ProviderFrame {
+    fn has_terminal(&self, id: &str) -> bool {
+        self.payload.kind == "terminals_changed"
+            && self.payload.data.as_ref().is_some_and(|data| {
+                data.terminal
+                    .iter()
+                    .any(|terminal| terminal.id.as_str() == id)
+            })
+    }
+}
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -105,14 +143,14 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
     if replay {
         assert_eq!(milestones.recv().await, Some("opening output"));
         test.client
-            .call(owner, "session.active.configure", json!({"effort":"high"}))
+            .rpc(owner, ConfigureSession::default().effort("high")?)
             .await?;
     }
     assert_eq!(milestones.recv().await, Some("replay accepted"));
     let effort = if replay { "low" } else { "high" };
     {
         let mut settings = test.client.observer();
-        let change = settings.call(owner, "session.active.configure", json!({"effort":effort}));
+        let change = settings.rpc(owner, ConfigureSession::default().effort(effort)?);
         tokio::pin!(change);
         tokio::select! {
             result = &mut change => anyhow::bail!("configuration completed before native start: {result:?}"),
@@ -127,7 +165,7 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
         change.await?;
     }
     assert_eq!(
-        test.client.state(&test.session).await?["session"]["effort"],
+        current_effort(&mut test.client, &test.session).await?,
         effort
     );
     let history = settled(&test.store, &test.session, 1).await?;
@@ -180,18 +218,13 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
     let mut test = Test::new().provider(providers).await?;
     let owner = Some(test.session.as_str());
     test.client
-        .call(
-            owner,
-            "session.active.goal.set",
-            json!({"operation_id":"start","objective":"Resume after stop"}),
-        )
+        .rpc(owner, SessionCommand::goal("start", "Resume after stop"))
         .await?;
     starts.recv().await.context("goal did not start")?;
     test.client.cancel_turn(&test.session).await?;
     let mut attempt = test.client.observer();
-    let resume = "session.active.goal.resume";
     let (reply, stop) = tokio::join!(
-        attempt.request(owner, resume, json!({"operation_id":"unsent"})),
+        attempt.rpc_response(owner, SessionCommand::resume("unsent")),
         async {
             holds.recv().await.context("first resume not held")?;
             test.client.cancel_turn(&test.session).await
@@ -199,18 +232,20 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
     );
     stop?;
     let reply = reply?;
-    assert!(
-        reply.get("error").is_some() || reply["result"]["state"] == "failed",
-        "{reply}"
-    );
+    if let Some(receipt) = reply.result() {
+        assert!(matches!(
+            forge_harness::protocol::TaskReceipt::deserialize(receipt)?.state,
+            CommandCompletionState::Failed { .. }
+        ));
+    }
     for id in ["second", "third"] {
-        test.client
-            .call(owner, resume, json!({"operation_id":id}))
-            .await?;
+        test.client.rpc(owner, SessionCommand::resume(id)).await?;
         starts.recv().await.context("goal did not resume")?;
-        assert_eq!(
-            test.client.state(&test.session).await?["input"]["suspended"],
-            true
+        assert!(
+            test.client
+                .rpc(owner, forge_harness::protocol::input::GetInput {})
+                .await?
+                .suspended
         );
         test.client.cancel_turn(&test.session).await?;
     }
@@ -285,8 +320,7 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
         .await?;
     test.client
         .wait_for_frame(|event| {
-            event["payload"]["kind"] == "terminals_changed"
-                && event.to_string().contains("held-terminal")
+            ProviderFrame::deserialize(event).is_ok_and(|frame| frame.has_terminal("held-terminal"))
         })
         .await?;
     test.client.cancel_turn(&test.session).await?;
@@ -303,11 +337,13 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
         ))
         .await?;
     loop {
-        let event = test.client.frame().await?;
-        if event["payload"]["kind"] == "terminals_changed" {
-            assert!(event.to_string().contains("held-terminal"));
+        let Ok(event) = ProviderFrame::deserialize(&test.client.frame().await?) else {
+            continue;
+        };
+        if event.payload.kind == "terminals_changed" {
+            assert!(event.has_terminal("held-terminal"));
         }
-        if event["payload"]["text"] == tag {
+        if event.payload.text.as_deref() == Some(tag) {
             break;
         }
     }
@@ -351,8 +387,14 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
     );
     // The exchange close commits before the owner retracts the delivery.
     loop {
-        let state = test.client.state(&test.session).await?;
-        if state["input"]["messages"] == json!([]) {
+        let input = test
+            .client
+            .rpc(
+                Some(&test.session),
+                forge_harness::protocol::input::GetInput {},
+            )
+            .await?;
+        if input.messages.is_empty() {
             break;
         }
         tokio::task::yield_now().await;
@@ -410,18 +452,16 @@ async fn failed_catalog_preserves_settings_and_allows_a_retry() -> Result<()> {
     providers.session(native);
     let mut test = Test::new().provider(providers).await?;
     let owner = Some(test.session.as_str());
-    let change = json!({"model":"fixture-model","effort":"high","session_policy":true});
-    let rejected = test
-        .client
-        .request(owner, "session.active.configure", change.clone())
-        .await?;
-    assert_eq!(
-        rejected["error"]["code"], "configuration_provider_rejected",
-        "{rejected}"
-    );
-    let text = rejected["error"]["message"]
-        .as_str()
-        .context("missing catalog error")?;
+    let change = ConfigureSession::default()
+        .model("fixture-model")?
+        .effort("high")?
+        .session_policy();
+    let rejected = test.client.rpc_response(owner, change.clone()).await?;
+    let error = rejected
+        .error()
+        .context("accepted a rejected configuration")?;
+    assert_eq!(error.code, "configuration_provider_rejected");
+    let text = &error.message;
     assert_eq!(
         text.matches("Catalog Ω\nrequest expired").count(),
         1,
@@ -429,11 +469,9 @@ async fn failed_catalog_preserves_settings_and_allows_a_retry() -> Result<()> {
     );
     assert!(text.contains("Existing settings remain active"), "{text}");
     fail_catalog.store(false, Ordering::Release);
-    test.client
-        .call(owner, "session.active.configure", change)
-        .await?;
+    test.client.rpc(owner, change).await?;
     assert_eq!(
-        test.client.state(&test.session).await?["session"]["effort"],
+        current_effort(&mut test.client, &test.session).await?,
         "high"
     );
     test.shutdown().await
@@ -447,10 +485,11 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
     providers.session(native.clone());
     let mut test = Test::new().provider(providers).await?;
     let owner = Some(test.session.as_str());
-    let change = json!({"model":"fixture-model","effort":"high","session_policy":true});
-    test.client
-        .call(owner, "session.active.configure", change)
-        .await?;
+    let change = ConfigureSession::default()
+        .model("fixture-model")?
+        .effort("high")?
+        .session_policy();
+    test.client.rpc(owner, change).await?;
     for (disposition, message, code, reminder) in [
         (
             FailureDisposition::Unchanged,
@@ -475,19 +514,18 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
                 Some(message.into()),
             ))
         });
-        let config = json!({"model":"fixture-model","effort":"low","session_policy":true});
-        let reply = test
-            .client
-            .request(owner, "session.active.configure", config)
-            .await?;
-        assert_eq!(reply["error"]["code"], code, "{reply}");
-        let text = reply["error"]["message"]
-            .as_str()
-            .context("missing error")?;
+        let config = ConfigureSession::default()
+            .model("fixture-model")?
+            .effort("low")?
+            .session_policy();
+        let reply = test.client.rpc_response(owner, config).await?;
+        let error = reply.error().context("accepted a rejected configuration")?;
+        assert_eq!(error.code, code);
+        let text = &error.message;
         assert_eq!(text.matches(message).count(), 1, "{text}");
         assert!(text.contains(reminder), "{text}");
         assert_eq!(
-            test.client.state(&test.session).await?["session"]["effort"],
+            current_effort(&mut test.client, &test.session).await?,
             "high"
         );
     }
@@ -506,10 +544,10 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
             Err(forge_provider_api::ProviderError::Cancelled)
         },
     )
-    .with_models(vec![serde_json::from_value(json!({
-        "id":"fixture-model", "reasoning":["low","medium","high"], "default_reasoning":"medium",
-        "context_window":[], "vision":false, "is_default":true,
-    }))?])
+    .with_models(vec![forge_provider_api::ProviderModel {
+        default_reasoning: Some("medium".into()),
+        ..forge_test::model("fixture-model")
+    }])
     .with_model_list_answer(move || {
         let mut answered = answered.clone();
         async move {
@@ -523,20 +561,25 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
     let host = crate::service_with(&providers);
     host.initialize_services(1, initialize(&root)?).await?;
     let mut client = Client::new(&host);
+    use forge_harness::protocol::settings::{ProviderDefaults, UpdateSettings};
     client
-        .call(
+        .rpc(
             None,
-            "settings.update",
-            json!({
-                "provider":"mock","expected_revision":0,"provider_settings":{"effort":"xhigh"}
-            }),
+            UpdateSettings::provider(
+                "mock",
+                0,
+                ProviderDefaults {
+                    effort: Some("xhigh".into()),
+                    ..ProviderDefaults::default()
+                },
+            ),
         )
         .await?;
     providers.session(native);
     let (session, _) = client.open_session(&root).await?;
-    assert_eq!(client.state(&session).await?["session"]["effort"], "xhigh");
+    assert_eq!(current_effort(&mut client, &session).await?, "xhigh");
     answer.send_replace(true);
-    while client.state(&session).await?["session"]["effort"] != "medium" {
+    while current_effort(&mut client, &session).await? != "medium" {
         tokio::task::yield_now().await;
     }
     host.sessions.shutdown(Duration::from_secs(5)).await

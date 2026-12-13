@@ -5,6 +5,8 @@ mod host;
 mod plan_flow_image;
 mod protocol_version;
 mod router;
+pub mod rpc;
+pub use runtime::repository_write::{WriteAction, WriteRequest, WriteResponse};
 mod runtime;
 mod runtime_lag;
 mod shutdown;

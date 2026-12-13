@@ -1,7 +1,8 @@
 use anyhow::Result;
 use forge_provider_api::context::ContextUsage;
 use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::Value;
 use std::{borrow::Cow, path::Path, time::Duration};
 
 #[derive(serde::Deserialize)]
@@ -25,9 +26,47 @@ pub(super) fn dynamic_tool_call(
     })
 }
 
+/// Native replies share the JSON-RPC envelope but carry callback-specific results.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum CallbackReply {
+    Tool {
+        #[serde(rename = "contentItems")]
+        content_items: [ContentItem; 1],
+        success: bool,
+    },
+    Elicitation {
+        action: &'static str,
+        content: Option<crate::requests::Empty>,
+    },
+    Permissions {
+        permissions: Value,
+        scope: &'static str,
+    },
+    Approval {
+        decision: &'static str,
+    },
+}
+
+/// Text returned from a dynamic tool.
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename = "inputText")]
+pub(super) struct ContentItem {
+    text: String,
+}
+
+#[derive(serde::Serialize)]
+struct CommandArguments<'a> {
+    command: Option<&'a NativeCommand<'a>>,
+    cwd: Option<&'a str>,
+}
+
 /// Encode tool output with the app-server response fields and content discriminator.
-pub(super) fn dynamic_tool_response(text: String, success: bool) -> Value {
-    json!({"contentItems":[{"type":"inputText","text":text}],"success":success})
+pub(super) fn dynamic_tool_response(text: String, success: bool) -> CallbackReply {
+    CallbackReply::Tool {
+        content_items: [ContentItem { text }],
+        success,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,7 +92,7 @@ pub(super) struct CodexToolSnapshot<'native> {
     pub output_delta: bool,
 }
 
-/// Borrow supplied native arguments until a changed descriptor needs ownership.
+/// Retain native arguments for inspection, borrowing the absent value on updates.
 pub(super) struct CodexToolDescriptor<'native> {
     pub name: &'native str,
     pub title: String,
@@ -206,30 +245,35 @@ fn agent_status(status: CollabAgentStatus) -> NativeAgentStatus {
     }
 }
 
-/// Decode child lifecycle evidence from one `item/started` or `item/completed` notification.
-///
-/// Only the exact `collabAgentToolCall` and `subAgentActivity` item shapes carry collaboration
-/// state. Other methods and item types return no lifecycle; a malformed collaboration item is a
-/// protocol failure rather than an ignored observation.
-pub fn normalize_agent_lifecycle(
+#[derive(Deserialize)]
+struct CollaborationEvent {
+    params: CollaborationParams,
+}
+
+#[derive(Deserialize)]
+struct CollaborationParams {
+    #[serde(rename = "threadId")]
+    parent: Option<String>,
+    item: CollaborationItem,
+}
+
+/// Only pinned collaboration item variants establish child ownership.
+pub(super) fn agent_lifecycle_list(
+    message: &Value,
     method: &str,
-    params: &Value,
+    params: &NativeAddress<'_>,
 ) -> Result<Vec<NativeAgentLifecycle>> {
-    if !matches!(method, "item/started" | "item/completed") {
+    if !matches!(method, "item/started" | "item/completed")
+        || !matches!(
+            params.item.as_ref().and_then(|item| item.kind.text()),
+            Some("collabAgentToolCall" | "subAgentActivity")
+        )
+    {
         return Ok(Vec::new());
     }
-    let Some(item) = params.get("item") else {
-        return Ok(Vec::new());
-    };
-    if !matches!(
-        item.get("type").and_then(Value::as_str),
-        Some("collabAgentToolCall" | "subAgentActivity")
-    ) {
-        return Ok(Vec::new());
-    }
-    let item: CollaborationItem = serde_json::from_value(item.clone())
+    let event = CollaborationEvent::deserialize(message)
         .map_err(|error| anyhow::anyhow!("invalid Codex collaboration item: {error}"))?;
-    match item {
+    match event.params.item {
         CollaborationItem::SubAgentActivity {
             kind,
             agent_thread_id,
@@ -245,7 +289,7 @@ pub fn normalize_agent_lifecycle(
             Ok(vec![NativeAgentLifecycle {
                 tool: None,
                 starts_child: kind == SubAgentActivityKind::Started,
-                parent_thread_id: pointer_string(params, &["/threadId"]),
+                parent_thread_id: event.params.parent.filter(|id| !id.is_empty()),
                 provider_thread_id: Some(agent_thread_id),
                 status,
             }])
@@ -294,63 +338,249 @@ pub fn normalize_agent_lifecycle(
     }
 }
 
-/// Resolve child-agent lifecycle state from one raw provider message.
-pub fn agent_lifecycle_list(message: &Value) -> Result<Vec<NativeAgentLifecycle>> {
-    let method = message
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let params = message.get("params").unwrap_or(&Value::Null);
-    normalize_agent_lifecycle(method, params)
+/// Borrow a method and decode only the parameters needed by this consumer.
+#[derive(Deserialize)]
+pub(super) struct Notification<'a, P> {
+    #[serde(default, borrow)]
+    pub method: NativeField<'a>,
+    pub params: P,
 }
 
-pub fn pointer_string(value: &Value, pointer_list: &[&str]) -> Option<String> {
-    pointer_list
-        .iter()
-        .find_map(|pointer| {
-            value
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-        })
+/// Ignore unsupported optional fields without dropping the native event that contains them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Observation<T> {
+    Known(T),
+    Other(serde::de::IgnoredAny),
+}
+
+impl<T> Observation<T> {
+    pub(super) fn value(&self) -> Option<&T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Other(_) => None,
+        }
+    }
+    pub(super) fn known(self) -> Option<T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+/// Preserve absent, null and malformed identities separately for callback validation.
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(untagged)]
+pub(super) enum NativeField<'a> {
+    #[default]
+    #[serde(skip)]
+    Absent,
+    Null,
+    Text(&'a str),
+    Invalid(serde::de::IgnoredAny),
+}
+
+impl<'a> NativeField<'a> {
+    pub(super) fn text(self) -> Option<&'a str> {
+        match self {
+            Self::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub(super) fn or(self, other: Self) -> Self {
+        if matches!(self, Self::Absent) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct NativeTurn<'a> {
+    #[serde(borrow)]
+    pub id: NativeField<'a>,
+    #[serde(rename = "threadId")]
+    pub thread: NativeField<'a>,
+    pub thread_id: NativeField<'a>,
+    pub model: NativeField<'a>,
+    pub status: NativeField<'a>,
+    pub error: Option<Observation<crate::retry::Failure<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct NativeAddress<'a> {
+    #[serde(borrow, rename = "threadId")]
+    pub thread: NativeField<'a>,
+    pub thread_id: NativeField<'a>,
+    #[serde(rename = "turnId")]
+    pub turn: NativeField<'a>,
+    pub turn_id: NativeField<'a>,
+    #[serde(rename = "turn")]
+    pub nested: Option<NativeTurn<'a>>,
+    #[serde(rename = "thread")]
+    pub owner: Option<NativeIdentity<'a>>,
+    pub item: Option<NativeItemData<'a>>,
+    #[serde(rename = "itemId")]
+    pub item_key: NativeField<'a>,
+    pub item_id: NativeField<'a>,
+    #[serde(rename = "processId")]
+    pub process: NativeField<'a>,
+    pub process_id: NativeField<'a>,
+    pub model: NativeField<'a>,
+    pub delta: NativeField<'a>,
+    pub phase: NativeField<'a>,
+    pub stdin: NativeField<'a>,
+    #[serde(rename = "summaryIndex")]
+    pub summary_index: Option<u64>,
+    #[serde(rename = "contentIndex")]
+    pub content_index: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct NativeIdentity<'a> {
+    #[serde(borrow)]
+    pub id: NativeField<'a>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct NativeItemData<'a> {
+    #[serde(borrow)]
+    pub id: NativeField<'a>,
+    #[serde(rename = "type")]
+    pub kind: NativeField<'a>,
+    pub client_id: NativeField<'a>,
+    #[serde(rename = "call_id")]
+    pub call_id: NativeField<'a>,
+    pub output: NativeField<'a>,
+    pub text: NativeField<'a>,
+    pub phase: NativeField<'a>,
+    pub source: NativeField<'a>,
+    pub process_id: NativeField<'a>,
+}
+
+pub(super) fn first_identity<'a>(
+    fields: impl IntoIterator<Item = NativeField<'a>>,
+) -> Option<String> {
+    fields
+        .into_iter()
+        .filter_map(NativeField::text)
+        .find(|id| !id.is_empty())
         .map(str::to_owned)
+}
+
+impl<'a> NativeAddress<'a> {
+    pub(super) fn primary_thread(&self) -> Option<String> {
+        first_identity([self.thread, self.thread_id])
+    }
+
+    pub(super) fn item_identity(&self) -> Option<String> {
+        first_identity([
+            self.item_key,
+            self.item_id,
+            self.item.as_ref().map(|item| item.id).unwrap_or_default(),
+        ])
+    }
+}
+
+impl<'a> NativeAddress<'a> {
+    pub(super) fn turn_fields(&self) -> [NativeField<'a>; 3] {
+        [
+            self.turn,
+            self.turn_id,
+            self.nested.as_ref().map(|turn| turn.id).unwrap_or_default(),
+        ]
+    }
+
+    pub(super) fn thread_fields(&self) -> [NativeField<'a>; 4] {
+        [
+            self.thread,
+            self.thread_id,
+            self.nested
+                .as_ref()
+                .map(|turn| turn.thread)
+                .unwrap_or_default(),
+            self.nested
+                .as_ref()
+                .map(|turn| turn.thread_id)
+                .unwrap_or_default(),
+        ]
+    }
 }
 
 /// Tokens Codex reserves inside each model context window for its own instructions and tools.
 const CODEX_RESERVED_CONTEXT_TOKENS: u64 = 12_000;
 
-pub fn context_usage(params: &Value) -> Option<ContextUsage> {
-    if let Some(token_usage) = params
-        .get("tokenUsage")
-        .or_else(|| params.get("token_usage"))
-    {
-        let used = token_usage
-            .pointer("/last/totalTokens")
-            .or_else(|| token_usage.pointer("/last/total_tokens"))
-            .and_then(Value::as_u64)?;
-        let size = token_usage
-            .get("modelContextWindow")
-            .or_else(|| token_usage.get("model_context_window"))
-            .and_then(Value::as_u64)?;
-        // Codex keeps a fixed instruction and tool baseline inside every model window.
-        let usage = ContextUsage::with_reserved(used, size, CODEX_RESERVED_CONTEXT_TOKENS)?;
-        // After compacting, Codex reports its estimate of the new history with no request
-        // behind it: zero input and output beside a positive total.
-        let count = |field: &str, wire: &str| {
-            token_usage
-                .pointer(&format!("/last/{field}"))
-                .or_else(|| token_usage.pointer(&format!("/last/{wire}")))
-                .and_then(Value::as_u64)
-        };
-        let estimated = used > 0
-            && count("inputTokens", "input_tokens") == Some(0)
-            && count("outputTokens", "output_tokens") == Some(0);
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NativeUsageReport {
+    #[serde(alias = "token_usage")]
+    token_usage: Option<TokenReport>,
+    update: Option<ContextReport>,
+    used: Option<u64>,
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ContextReport {
+    used: Option<u64>,
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TokenReport {
+    #[serde(rename = "modelContextWindow", alias = "model_context_window")]
+    window: Option<u64>,
+    last: Option<NativeCounts>,
+    total: Option<NativeCounts>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct NativeCounts {
+    #[serde(alias = "input_tokens")]
+    input_tokens: Option<u64>,
+    #[serde(alias = "cached_input_tokens")]
+    cached_input_tokens: Option<u64>,
+    #[serde(alias = "reasoning_output_tokens")]
+    reasoning_output_tokens: Option<u64>,
+    #[serde(alias = "output_tokens")]
+    output_tokens: Option<u64>,
+    #[serde(alias = "total_tokens")]
+    total_tokens: Option<u64>,
+}
+
+impl NativeCounts {
+    fn usage(&self) -> forge_provider_api::usage::TokenUsage {
+        forge_provider_api::usage::TokenUsage {
+            input: self.input_tokens,
+            cached_input: self.cached_input_tokens,
+            reasoning: self.reasoning_output_tokens,
+            output: self.output_tokens,
+        }
+    }
+}
+
+pub(super) fn context_usage(params: &NativeUsageReport) -> Option<ContextUsage> {
+    if let Some(report) = &params.token_usage {
+        let last = report.last.as_ref()?;
+        let used = last.total_tokens?;
+        let usage =
+            ContextUsage::with_reserved(used, report.window?, CODEX_RESERVED_CONTEXT_TOKENS)?;
+        // After compacting, Codex reports the new history estimate without a request.
+        let estimated = used > 0 && last.input_tokens == Some(0) && last.output_tokens == Some(0);
         return Some(if estimated { usage.estimate() } else { usage });
     }
-    let update = params.get("update").unwrap_or(params);
-    let used = update.get("used").and_then(Value::as_u64)?;
-    let size = update.get("size").and_then(Value::as_u64)?;
-    ContextUsage::reported(used, size)
+    match &params.update {
+        Some(update) => ContextUsage::reported(update.used?, update.size?),
+        None => ContextUsage::reported(params.used?, params.size?),
+    }
 }
 
 /// Represent a native expenditure observation separately from context correction.
@@ -365,35 +595,15 @@ pub(super) enum NativeUsageObservation {
 }
 
 /// Parse native token counts without turning context corrections into expenditure.
-pub(super) fn usage_update(params: &Value) -> Option<NativeUsageObservation> {
-    use forge_provider_api::usage::TokenUsage;
-    fn pointer_u64(value: &Value, paths: &[&str]) -> Option<u64> {
-        paths
-            .iter()
-            .find_map(|path| value.pointer(path).and_then(Value::as_u64))
-    }
-    fn counts(value: &Value) -> TokenUsage {
-        TokenUsage {
-            input: pointer_u64(value, &["/inputTokens", "/input_tokens"]),
-            cached_input: pointer_u64(value, &["/cachedInputTokens", "/cached_input_tokens"]),
-            reasoning: pointer_u64(
-                value,
-                &["/reasoningOutputTokens", "/reasoning_output_tokens"],
-            ),
-            output: pointer_u64(value, &["/outputTokens", "/output_tokens"]),
-        }
-    }
-    let token_usage = params
-        .get("tokenUsage")
-        .or_else(|| params.get("token_usage"))?;
-    let last = token_usage.get("last")?;
-    let usage = counts(last);
+pub(super) fn usage_update(params: &NativeUsageReport) -> Option<NativeUsageObservation> {
+    let token_usage = params.token_usage.as_ref()?;
+    let usage = token_usage.last.as_ref()?.usage();
     if usage.input.is_none() && usage.output.is_none() {
         return None;
     }
-    let total = token_usage.get("total")?;
-    let cumulative = counts(total);
-    let cumulative_total = pointer_u64(total, &["/totalTokens", "/total_tokens"]);
+    let total = token_usage.total.as_ref()?;
+    let cumulative = total.usage();
+    let cumulative_total = total.total_tokens;
     let id = serde_json::to_string(&(cumulative_total, &cumulative)).ok()?;
     if usage.input == Some(0)
         && usage.output == Some(0)
@@ -409,7 +619,105 @@ pub(super) fn usage_update(params: &Value) -> Option<NativeUsageObservation> {
     })
 }
 
-pub fn is_tool_lifecycle_event(method_lower: &str, params: &Value) -> bool {
+#[derive(Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum NativeCommand<'a> {
+    Text(&'a str),
+    Arguments(Vec<String>),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ToolFields<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: NativeField<'a>,
+    id: NativeField<'a>,
+    item_id: NativeField<'a>,
+    #[serde(rename = "item_id")]
+    alternate_item_id: NativeField<'a>,
+    tool_call_id: NativeField<'a>,
+    #[serde(rename = "tool_call_id")]
+    alternate_tool_call_id: NativeField<'a>,
+    call_id: NativeField<'a>,
+    tool: NativeField<'a>,
+    name: NativeField<'a>,
+    tool_name: NativeField<'a>,
+    #[serde(rename = "tool_name")]
+    alternate_tool_name: NativeField<'a>,
+    server: NativeField<'a>,
+    namespace: NativeField<'a>,
+    status: NativeField<'a>,
+    aggregated_output: NativeField<'a>,
+    #[serde(rename = "aggregated_output")]
+    alternate_output: NativeField<'a>,
+    output: NativeField<'a>,
+    delta: NativeField<'a>,
+    message: NativeField<'a>,
+    cwd: NativeField<'a>,
+    title: NativeField<'a>,
+    update: Option<Box<ToolFields<'a>>>,
+    item: Option<Box<ToolFields<'a>>>,
+    #[serde(deserialize_with = "supplied")]
+    arguments: Option<Value>,
+    #[serde(deserialize_with = "supplied")]
+    command: Option<Observation<NativeCommand<'a>>>,
+    #[serde(deserialize_with = "supplied")]
+    changes: Option<Observation<Vec<Observation<NativeChange<'a>>>>>,
+    #[serde(rename = "change_list", deserialize_with = "supplied")]
+    alternate_changes: Option<Observation<Vec<Observation<NativeChange<'a>>>>>,
+    content_items: Option<Observation<Vec<Value>>>,
+    content: Option<Value>,
+    success: Option<Observation<bool>>,
+    error: Option<Observation<McpFailure>>,
+    result: Option<Observation<McpResult<'a>>>,
+}
+
+/// Distinguish an explicit null from omission when merging updates with retained descriptors.
+fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ToolIdentity<'a> {
+    #[serde(borrow)]
+    id: NativeField<'a>,
+    #[serde(rename = "type")]
+    kind: NativeField<'a>,
+    update: Option<Box<ToolIdentity<'a>>>,
+    item: Option<Box<ToolIdentity<'a>>>,
+}
+
+/// Preserve a new built-in tool's whole item for inspection when its schema is unknown.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UnrecognizedTool {
+    Update { update: ToolPayload },
+    Direct(ToolPayload),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ToolPayload {
+    Wrapped { item: Value },
+    Direct(Value),
+}
+
+fn unrecognized_item(message: &Value) -> Option<Value> {
+    let payload = match Notification::<UnrecognizedTool>::deserialize(message)
+        .ok()?
+        .params
+    {
+        UnrecognizedTool::Update { update } | UnrecognizedTool::Direct(update) => update,
+    };
+    Some(match payload {
+        ToolPayload::Wrapped { item } | ToolPayload::Direct(item) => item,
+    })
+}
+
+pub(super) fn is_tool_lifecycle_event(method_lower: &str, message: &Value) -> bool {
     if matches!(
         method_lower,
         "item/commandexecution/requestapproval"
@@ -418,9 +726,12 @@ pub fn is_tool_lifecycle_event(method_lower: &str, params: &Value) -> bool {
     ) {
         return false;
     }
-    let envelope = params.get("update").unwrap_or(params);
-    let item = envelope.get("item").unwrap_or(envelope);
-    let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    let params = Notification::<ToolIdentity<'_>>::deserialize(message)
+        .map(|notice| notice.params)
+        .unwrap_or_default();
+    let envelope = params.update.as_deref().unwrap_or(&params);
+    let item = envelope.item.as_deref().unwrap_or(envelope);
+    let item_type = item.kind.text().unwrap_or_default();
     match item_type.to_ascii_lowercase().as_str() {
         "usermessage"
         | "agentmessage"
@@ -435,9 +746,7 @@ pub fn is_tool_lifecycle_event(method_lower: &str, params: &Value) -> bool {
         "commandexecution" | "command_execution" | "filechange" | "file_change"
         | "dynamictoolcall" | "mcptoolcall" => true,
         _ if !item_type.is_empty() && matches!(method_lower, "item/started" | "item/completed") => {
-            item.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty())
+            item.id.text().is_some_and(|id| !id.is_empty())
         }
         _ => {
             method_lower.starts_with("item/")
@@ -448,34 +757,28 @@ pub fn is_tool_lifecycle_event(method_lower: &str, params: &Value) -> bool {
     }
 }
 
-/// Decode one native item update while borrowing its argument and name fields.
+/// Decode one native item update, borrowing stable identity and text from the notification.
 pub(super) fn normalize_tool_activity<'native>(
     method: &str,
-    params: &'native Value,
+    message: &'native Value,
     workspace: &str,
 ) -> Result<Option<CodexToolSnapshot<'native>>> {
-    let envelope = params.get("update").unwrap_or(params);
-    let item = envelope.get("item").unwrap_or(envelope);
-    let Some(id) = [
-        item.get("id"),
-        envelope.get("itemId"),
-        envelope.get("item_id"),
-        envelope.get("toolCallId"),
-        envelope.get("tool_call_id"),
-        envelope.get("callId"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .find(|id| !id.is_empty()) else {
+    let mut params = Notification::<ToolFields<'native>>::deserialize(message)?.params;
+    let mut outer = params.update.take().map(|update| *update).unwrap_or(params);
+    let mut item = outer.item.take();
+    let arguments = item.as_deref_mut().unwrap_or(&mut outer).arguments.take();
+    let fields = item.as_deref().unwrap_or(&outer);
+    let Some(id) = first_identity([
+        fields.id,
+        outer.item_id,
+        outer.alternate_item_id,
+        outer.tool_call_id,
+        outer.alternate_tool_call_id,
+        outer.call_id,
+    ]) else {
         return Ok(None);
     };
-    let id = id.to_owned();
-    let item_type = item
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let item_type = fields.kind.text().unwrap_or_default().to_ascii_lowercase();
     let method_lower = method.to_ascii_lowercase();
     let kind = if item_type.contains("commandexecution")
         || item_type.contains("command_execution")
@@ -493,44 +796,61 @@ pub(super) fn normalize_tool_activity<'native>(
     let generic_item = kind == NativeToolKind::ToolCall
         && !item_type.is_empty()
         && !matches!(item_type.as_str(), "mcptoolcall" | "dynamictoolcall");
-    let title = callable_tool_title(item)
-        .or_else(|| builtin_tool_title(item))
+    let generic = generic_item.then(|| unrecognized_item(message)).flatten();
+    let command = fields
+        .command
+        .as_ref()
+        .or(outer.command.as_ref())
+        .and_then(Observation::value);
+    let title = callable_tool_title(fields, arguments.as_ref())
+        .or_else(|| {
+            generic
+                .as_ref()
+                .and_then(|item| BuiltinTool::deserialize(item).ok())
+                .and_then(builtin_tool_title)
+        })
+        .or_else(|| command.and_then(tool_title))
         .or_else(|| {
             [
-                item.get("command"),
-                envelope.get("command"),
-                item.get("title"),
-                envelope.get("title"),
-                item.get("tool"),
-                envelope.get("tool"),
-                item.get("name"),
-                envelope.get("name"),
+                fields.title,
+                outer.title,
+                fields.tool,
+                outer.tool,
+                fields.name,
+                outer.name,
             ]
             .into_iter()
-            .flatten()
-            .find_map(tool_title)
+            .filter_map(NativeField::text)
+            .find_map(compact_tool_title)
         })
-        .or_else(|| generic_item.then(|| generic_tool_title(item)).flatten())
+        .or_else(|| {
+            generic.as_ref().and_then(|item| {
+                forge_provider_runtime::tool_display::call_title(fields.kind.text()?, item)
+            })
+        })
         .unwrap_or_else(|| match kind {
             NativeToolKind::Command => "command".into(),
             NativeToolKind::FileChange => "file changes".into(),
-            NativeToolKind::ToolCall if generic_item => item
-                .get("type")
-                .and_then(tool_title)
+            NativeToolKind::ToolCall if generic_item => fields
+                .kind
+                .text()
+                .and_then(compact_tool_title)
                 .unwrap_or_else(|| "tool".into()),
             NativeToolKind::ToolCall => "tool".into(),
         });
-    let output = if generic_item {
+    let output = if let Some(item) = generic.as_ref() {
         method_lower
             .ends_with("/completed")
             .then(|| serde_json::to_string_pretty(item).ok())
             .flatten()
             .map(strip_ansi_escapes::strip_str)
     } else {
-        mcp_tool_output(item)
+        mcp_tool_output(fields)
             .or_else(|| {
-                item.get("contentItems")
-                    .and_then(Value::as_array)
+                fields
+                    .content_items
+                    .as_ref()
+                    .and_then(Observation::value)
                     .map(|contents| {
                         contents
                             .iter()
@@ -542,31 +862,36 @@ pub(super) fn normalize_tool_activity<'native>(
                     .filter(|text| !text.is_empty())
             })
             .or_else(|| {
-                item.get("aggregatedOutput")
-                    .or_else(|| item.get("aggregated_output"))
-                    .or_else(|| item.get("output"))
-                    .or_else(|| envelope.get("output"))
-                    .or_else(|| envelope.get("delta"))
-                    .or_else(|| envelope.get("message"))
-                    .and_then(Value::as_str)
+                fields
+                    .aggregated_output
+                    .or(fields.alternate_output)
+                    .or(fields.output)
+                    .or(outer.output)
+                    .or(outer.delta)
+                    .or(outer.message)
+                    .text()
                     .map(strip_ansi_escapes::strip_str)
                     .or_else(|| {
-                        envelope
-                            .get("content")
+                        outer
+                            .content
+                            .as_ref()
                             .and_then(first_text)
                             .map(strip_ansi_escapes::strip_str)
                     })
             })
     };
-    let status = item
-        .get("success")
-        .and_then(Value::as_bool)
+    let status = fields
+        .success
+        .as_ref()
+        .and_then(Observation::value)
+        .copied()
         .filter(|success| !success)
         .map(|_| "failed".to_owned())
         .or_else(|| {
-            item.get("status")
-                .or_else(|| envelope.get("status"))
-                .and_then(Value::as_str)
+            fields
+                .status
+                .or(outer.status)
+                .text()
                 .map(str::to_owned)
                 .or_else(|| {
                     method_lower
@@ -585,36 +910,56 @@ pub(super) fn normalize_tool_activity<'native>(
                 })
         });
     let status = status.as_deref().map(parse_tool_status).transpose()?;
+    let arguments_supplied = arguments.is_some()
+        || outer.arguments.is_some()
+        || fields.command.is_some()
+        || outer.command.is_some()
+        || !matches!(fields.cwd.or(outer.cwd), NativeField::Absent);
+    let changes = fields
+        .changes
+        .as_ref()
+        .or(fields.alternate_changes.as_ref())
+        .or(outer.changes.as_ref())
+        .or(outer.alternate_changes.as_ref())
+        .and_then(Observation::value);
     Ok(Some(CodexToolSnapshot {
         descriptor: CodexToolDescriptor {
-            name: item
-                .get("tool")
-                .or_else(|| item.get("name"))
-                .or_else(|| item.get("toolName"))
-                .or_else(|| item.get("tool_name"))
-                .or_else(|| item.get("type"))
-                .and_then(Value::as_str)
+            name: fields
+                .tool
+                .or(fields.name)
+                .or(fields.tool_name)
+                .or(fields.alternate_tool_name)
+                .or(fields.kind)
+                .text()
                 .unwrap_or("tool"),
             title,
-            arguments: if let Some(arguments) = item.get("arguments") {
-                Cow::Borrowed(arguments)
+            arguments: if let Some(arguments) = arguments {
+                Cow::Owned(arguments)
             } else if kind == NativeToolKind::Command {
-                Cow::Owned(json!({
-                    "command": item.get("command").or_else(|| envelope.get("command")),
-                    "cwd": item.get("cwd").or_else(|| envelope.get("cwd")),
-                }))
+                Cow::Owned(
+                    serde_json::to_value(CommandArguments {
+                        command,
+                        cwd: fields.cwd.or(outer.cwd).text(),
+                    })
+                    .expect("native command fields contain only JSON values"),
+                )
             } else {
                 Cow::Borrowed(&Value::Null)
             },
-            arguments_supplied: ["arguments", "command", "cwd"]
-                .iter()
-                .any(|field| item.get(field).is_some() || envelope.get(field).is_some()),
+            arguments_supplied,
         },
         id,
         kind,
         output,
         status,
-        change: normalize_file_change_set(item, envelope, workspace),
+        change: normalize_file_change_set(
+            changes
+                .into_iter()
+                .flatten()
+                .filter_map(Observation::value)
+                .copied(),
+            workspace,
+        ),
         output_delta: method_lower.ends_with("/outputdelta")
             || method_lower.ends_with("/output_delta"),
     }))
@@ -636,51 +981,50 @@ fn parse_tool_status(
     }
 }
 
-fn normalize_file_change_set(item: &Value, envelope: &Value, workspace: &str) -> ProviderChangeSet {
-    let change_list = item
-        .get("changes")
-        .or_else(|| item.get("change_list"))
-        .or_else(|| envelope.get("changes"))
-        .or_else(|| envelope.get("change_list"))
-        .and_then(Value::as_array);
-    let Some(change_list) = change_list else {
-        return ProviderChangeSet::default();
-    };
-    let file: Vec<_> = change_list
-        .iter()
-        .filter_map(|change| {
-            let path = change
-                .get("path")
-                .or_else(|| change.get("filePath"))
-                .or_else(|| change.get("file_path"))
-                .and_then(Value::as_str)?;
+#[derive(Deserialize, Clone, Copy)]
+struct NativeChange<'a> {
+    #[serde(alias = "filePath", alias = "file_path")]
+    path: &'a str,
+    #[serde(alias = "operation", borrow)]
+    kind: Option<ChangeOperation<'a>>,
+    #[serde(alias = "patch")]
+    diff: Option<&'a str>,
+    #[serde(alias = "movePath")]
+    move_path: Option<&'a str>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(untagged)]
+enum ChangeOperation<'a> {
+    Name(&'a str),
+    Tagged { r#type: &'a str },
+    Unknown(serde::de::IgnoredAny),
+}
+
+fn normalize_file_change_set<'a>(
+    changes: impl Iterator<Item = NativeChange<'a>>,
+    workspace: &str,
+) -> ProviderChangeSet {
+    let file: Vec<_> = changes
+        .map(|change| {
+            let path = change.path;
             let path = provider_change_path(path, workspace);
-            let kind = match change
-                .get("kind")
-                .or_else(|| change.get("operation"))
-                .and_then(|kind| {
-                    kind.as_str()
-                        .or_else(|| kind.get("type").and_then(Value::as_str))
-                })
-                .unwrap_or("update")
-                .to_ascii_lowercase()
-                .as_str()
-            {
+            let operation = match change.kind {
+                Some(ChangeOperation::Name(name) | ChangeOperation::Tagged { r#type: name }) => {
+                    name
+                }
+                Some(ChangeOperation::Unknown(_)) | None => "update",
+            };
+            let kind = match operation.to_ascii_lowercase().as_str() {
                 "add" | "create" | "created" => ProviderChangeKind::Add,
                 "delete" | "deleted" | "remove" => ProviderChangeKind::Delete,
                 "move" | "rename" => ProviderChangeKind::Move,
                 _ => ProviderChangeKind::Update,
             };
-            let source = change
-                .get("diff")
-                .or_else(|| change.get("patch"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let source = change.diff.unwrap_or_default();
             let (diff, reported_move) = split_move_report(kind, source);
             let move_path = change
-                .get("movePath")
-                .or_else(|| change.get("move_path"))
-                .and_then(Value::as_str)
+                .move_path
                 .or(reported_move)
                 .map(|path| provider_change_path(path, workspace));
             let kind = if move_path.is_some() {
@@ -688,12 +1032,12 @@ fn normalize_file_change_set(item: &Value, envelope: &Value, workspace: &str) ->
             } else {
                 kind
             };
-            Some(ProviderFileChange {
+            ProviderFileChange {
                 path,
                 move_path,
                 kind,
                 diff: diff.to_owned(),
-            })
+            }
         })
         .collect();
     ProviderChangeSet::from(file)
@@ -727,108 +1071,105 @@ fn provider_change_path(path: &str, workspace: &str) -> String {
         .into_owned()
 }
 
-fn tool_title(value: &Value) -> Option<String> {
+fn tool_title(value: &NativeCommand<'_>) -> Option<String> {
     match value {
-        Value::String(title) => compact_tool_title(title),
-        Value::Array(part_list) => {
-            let arguments = part_list
-                .iter()
-                .map(|part| part.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()?;
+        NativeCommand::Text(title) => compact_tool_title(title),
+        NativeCommand::Arguments(arguments) => {
             // An argv launcher passes its script as one argument, so no outer shell can append
             // commands; the same launcher test as permission analysis decides what to hide.
             if let Some((marker, interpreter)) =
-                forge_shell::command::shell_script_argument(&arguments)
+                forge_shell::command::shell_script_argument(arguments)
             {
                 let display =
                     forge_shell::command::display_command(&arguments[marker + 1], interpreter);
                 return compact_tool_title(&display.source);
             }
-            let title = part_list
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" ");
-            compact_tool_title(&title)
+            compact_tool_title(&arguments.join(" "))
         }
-        _ => None,
     }
 }
 
-fn callable_tool_title(item: &Value) -> Option<String> {
-    let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+fn callable_tool_title(item: &ToolFields<'_>, arguments: Option<&Value>) -> Option<String> {
+    let item_type = item.kind.text().unwrap_or_default();
     if !item_type.is_empty()
         && !item_type.eq_ignore_ascii_case("mcpToolCall")
         && !item_type.eq_ignore_ascii_case("dynamicToolCall")
     {
         return None;
     }
-    let tool = item.get("tool").and_then(Value::as_str)?;
-    let namespace = item
-        .get("server")
-        .or_else(|| item.get("namespace"))
-        .and_then(Value::as_str);
+    let tool = item.tool.text()?;
+    let namespace = item.server.or(item.namespace).text();
     let title = namespace
         .filter(|namespace| !namespace.is_empty())
         .map_or_else(
             || tool.to_owned(),
             |namespace| format!("{namespace}.{tool}"),
         );
-    let arguments = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    forge_provider_runtime::tool_display::call_title(&title, &arguments)
+    let empty = Value::Object(Default::default());
+    forge_provider_runtime::tool_display::call_title(&title, arguments.unwrap_or(&empty))
 }
 
-fn generic_tool_title(item: &Value) -> Option<String> {
-    let title = item.get("type").and_then(Value::as_str)?;
-    forge_provider_runtime::tool_display::call_title(title, item)
+#[derive(Deserialize)]
+struct BuiltinTool<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    query: Option<&'a str>,
+    #[serde(rename = "durationMs")]
+    duration_ms: Option<u64>,
+    #[serde(borrow)]
+    action: Option<WebAction<'a>>,
 }
 
-fn builtin_tool_title(item: &Value) -> Option<String> {
-    match item.get("type")?.as_str()? {
+#[derive(Deserialize)]
+struct WebAction<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    url: Option<&'a str>,
+    query: Option<&'a str>,
+    pattern: Option<&'a str>,
+    #[serde(borrow)]
+    queries: Option<Vec<NativeField<'a>>>,
+}
+
+fn builtin_tool_title(item: BuiltinTool<'_>) -> Option<String> {
+    match item.kind {
         "webSearch" => web_tool_title(item),
         "sleep" => Some(format!(
             "Wait · {}s",
-            Duration::from_millis(item.get("durationMs")?.as_u64()?).as_secs_f64()
+            Duration::from_millis(item.duration_ms?).as_secs_f64()
         )),
         _ => None,
     }
 }
 
-fn web_tool_title(item: &Value) -> Option<String> {
-    let Some(action) = item.get("action").filter(|action| !action.is_null()) else {
+fn web_tool_title(item: BuiltinTool<'_>) -> Option<String> {
+    let Some(action) = item.action else {
         return Some(
-            item.get("query")
-                .and_then(Value::as_str)
+            item.query
                 .filter(|query| !query.trim().is_empty())
                 .and_then(|query| compact_tool_title(&format!("Web Search · {query}")))
                 .unwrap_or_else(|| "Web Search".into()),
         );
     };
-    let url = action
-        .get("url")
-        .and_then(Value::as_str)
-        .filter(|url| !url.trim().is_empty())
-        .map(|url| {
-            url.strip_prefix("https://")
-                .or_else(|| url.strip_prefix("http://"))
-                .unwrap_or(url)
-        });
-    match action.get("type")?.as_str()? {
+    let url = action.url.filter(|url| !url.trim().is_empty()).map(|url| {
+        url.strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url)
+    });
+    match action.kind {
         "search" => {
             let mut queries: Vec<&str> = action
-                .get("queries")
-                .and_then(Value::as_array)
+                .queries
                 .into_iter()
                 .flatten()
-                .filter_map(Value::as_str)
+                .filter_map(NativeField::text)
                 .filter(|query| !query.trim().is_empty())
                 .collect();
             if queries.is_empty() {
                 queries.extend(
                     action
-                        .get("query")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.get("query").and_then(Value::as_str))
+                        .query
+                        .or(item.query)
                         .filter(|query| !query.trim().is_empty()),
                 );
             }
@@ -846,19 +1187,16 @@ fn web_tool_title(item: &Value) -> Option<String> {
         }
         "openPage" => {
             let url = url.or_else(|| {
-                item.get("query")
-                    .and_then(Value::as_str)
-                    .filter(|url| !url.trim().is_empty())
-                    .map(|url| {
-                        url.strip_prefix("https://")
-                            .or_else(|| url.strip_prefix("http://"))
-                            .unwrap_or(url)
-                    })
+                item.query.filter(|url| !url.trim().is_empty()).map(|url| {
+                    url.strip_prefix("https://")
+                        .or_else(|| url.strip_prefix("http://"))
+                        .unwrap_or(url)
+                })
             })?;
             compact_tool_title(&format!("Open web · {url}"))
         }
         "findInPage" => {
-            let pattern = action.get("pattern")?.as_str()?;
+            let pattern = action.pattern?;
             if pattern.trim().is_empty() {
                 return None;
             }
@@ -870,31 +1208,52 @@ fn web_tool_title(item: &Value) -> Option<String> {
     }
 }
 
-fn mcp_tool_output(item: &Value) -> Option<String> {
-    item.get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|item_type| item_type.eq_ignore_ascii_case("mcpToolCall"))
-        .then_some(())?;
-    if item
-        .pointer("/error/message")
-        .is_some_and(|message| !message.is_null())
+#[derive(Deserialize, Default)]
+struct McpResult<'a> {
+    #[serde(borrow)]
+    content: Option<Observation<Vec<McpContent<'a>>>>,
+    #[serde(default, rename = "structuredContent", deserialize_with = "supplied")]
+    structured_content: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct McpFailure {
+    message: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct McpContent<'a> {
+    text: Option<&'a str>,
+}
+
+fn mcp_tool_output(fields: &ToolFields<'_>) -> Option<String> {
+    if !fields.kind.text()?.eq_ignore_ascii_case("mcpToolCall") {
+        return None;
+    }
+    if fields
+        .error
+        .as_ref()
+        .and_then(Observation::value)
+        .is_some_and(|error| error.message.is_some())
     {
         return Some("The MCP tool call failed.".into());
     }
-    let result = item.get("result")?;
-    let text_list = result
-        .get("content")
-        .and_then(Value::as_array)
+    let response = fields.result.as_ref()?.value()?;
+    let text_list = response
+        .content
+        .as_ref()
+        .and_then(Observation::value)
         .into_iter()
         .flatten()
-        .filter_map(|content| content.get("text").and_then(Value::as_str))
+        .filter_map(|part| part.text)
         .map(format_mcp_text)
         .collect::<Vec<_>>();
     if !text_list.is_empty() {
         return Some(text_list.join("\n"));
     }
-    result
-        .get("structuredContent")
+    response
+        .structured_content
+        .as_ref()
         .and_then(|content| serde_json::to_string_pretty(content).ok())
 }
 
@@ -913,16 +1272,47 @@ fn compact_tool_title(title: &str) -> Option<String> {
     (!compact.is_empty()).then_some(compact)
 }
 
-pub fn first_text(value: &Value) -> Option<String> {
-    for pointer in [
-        "/delta",
-        "/text",
-        "/content/text",
-        "/update/content/text",
-        "/item/content/text",
-        "/msg/message",
-    ] {
-        if let Some(text) = value.pointer(pointer).and_then(Value::as_str) {
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DisplayText<'a> {
+    #[serde(borrow)]
+    delta: NativeField<'a>,
+    text: NativeField<'a>,
+    content: Option<Observation<TextContent<'a>>>,
+    update: Option<Observation<ContentEnvelope<'a>>>,
+    item: Option<Observation<ContentEnvelope<'a>>>,
+    msg: Option<Observation<NativeMessage<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct TextContent<'a> {
+    text: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ContentEnvelope<'a> {
+    #[serde(borrow)]
+    content: TextContent<'a>,
+}
+
+#[derive(Deserialize)]
+struct NativeMessage<'a> {
+    message: &'a str,
+}
+
+/// Prefer explicit display fields before searching arbitrary provider extension payloads.
+fn first_text(value: &Value) -> Option<String> {
+    if let Value::Object(_) = value {
+        let fields = DisplayText::deserialize(value).unwrap_or_default();
+        if let Some(text) = fields
+            .delta
+            .text()
+            .or(fields.text.text())
+            .or_else(|| fields.content?.known().map(|content| content.text))
+            .or_else(|| fields.update?.known().map(|update| update.content.text))
+            .or_else(|| fields.item?.known().map(|item| item.content.text))
+            .or_else(|| fields.msg?.known().map(|message| message.message))
+        {
             return Some(text.to_owned());
         }
     }
@@ -935,55 +1325,28 @@ pub fn first_text(value: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{NativeCounts, NativeUsageReport, TokenReport};
 
     /// Codex reports its post-compaction estimate with no request behind it.
     #[test]
     fn post_compaction_estimate_is_marked_estimated() {
-        let report = |input: u64, output: u64, total: u64| {
-            serde_json::json!({"threadId": "t", "tokenUsage": {
-                "last": {"totalTokens": total, "inputTokens": input, "outputTokens": output},
-                "modelContextWindow": 475_000,
-            }})
+        let report = |input_tokens, output_tokens, total_tokens| NativeUsageReport {
+            token_usage: Some(TokenReport {
+                last: Some(NativeCounts {
+                    input_tokens: Some(input_tokens),
+                    output_tokens: Some(output_tokens),
+                    total_tokens: Some(total_tokens),
+                    ..NativeCounts::default()
+                }),
+                window: Some(475_000),
+                total: None,
+            }),
+            ..NativeUsageReport::default()
         };
         let estimate = super::context_usage(&report(0, 0, 45_307)).unwrap();
         assert!(estimate.estimated);
         assert_eq!(estimate.used, 45_307);
         let measured = super::context_usage(&report(34_009, 172, 34_181)).unwrap();
         assert!(!measured.estimated);
-    }
-
-    /// Match the installed app-server schema rather than an MCP response envelope.
-    #[test]
-    fn dynamic_tool_wire_contract_uses_tool_and_content_items() {
-        let call = super::dynamic_tool_call(serde_json::json!({
-            "tool":"repository_status", "arguments":{"offset":0},
-            "callId":"call", "threadId":"thread", "turnId":"turn"
-        }))
-        .unwrap();
-        assert_eq!(call.name, "repository_status");
-        assert_eq!(call.id.as_str(), "call");
-        assert_eq!(call.arguments.as_ref(), &serde_json::json!({"offset":0}));
-        for success in [true, false] {
-            assert_eq!(
-                super::dynamic_tool_response("result".into(), success),
-                serde_json::json!({"contentItems":[{"type":"inputText","text":"result"}],"success":success})
-            );
-        }
-    }
-
-    #[test]
-    fn dynamic_tool_call_rejects_missing_identity_and_mcp_style_names() {
-        let valid = serde_json::json!({
-            "tool":"repository_status", "arguments":{}, "callId":"call",
-            "threadId":"thread", "turnId":"turn"
-        });
-        let mut missing_id = valid.clone();
-        missing_id["callId"] = serde_json::json!("");
-        let mut wrong_field = valid;
-        let name = wrong_field.as_object_mut().unwrap().remove("tool").unwrap();
-        wrong_field["name"] = name;
-        for invalid in [missing_id, wrong_field] {
-            assert!(super::dynamic_tool_call(invalid).is_err());
-        }
     }
 }

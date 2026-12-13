@@ -50,18 +50,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     let mut exchange = crate::storage::test::running_exchange("check-owner");
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let log = b"fixture check output\n";
-    let mut run: crate::checks::CheckRun = serde_json::from_value(serde_json::json!({
-        "id":"retired-check", "owner":{"kind":"exchange", "session_id":exchange.session_id,
-            "exchange_id":exchange.id, "node_count":0},
-        "revision":0, "shell":"system", "workspace":".", "environment_digest":"fixture",
-        "started_at_ms":30, "state":"running", "workspace_digest":{},
-        "commands":[{"id":"command", "command":"fixture check command", "state":"running",
-            "selected":true, "started_at_ms":30, "stdout":"unused.stdout", "stderr":"unused.stderr",
-            "output_bytes":log.len(), "preview":""}],
-        "progress":crate::plan::execution::SemanticProgress::default()
-    }))?;
-    run.commands[0].live_output = crate::checks::LiveCheckOutput::new();
-    run.commands[0].live_output.stdout(log, true);
+    let mut run = running_check(&exchange, log)?;
     assert!(store.event_check_write(&run, None)?.is_some());
 
     exchange.cancellation_requested = true;
@@ -169,4 +158,51 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
         ExchangeState::Cancelled
     );
     Ok(())
+}
+
+/// Prepare a resident check with captured output and no process.
+fn running_check(
+    exchange: &crate::exchange::Exchange,
+    log: &[u8],
+) -> Result<crate::checks::CheckRun> {
+    let live_output = crate::checks::LiveCheckOutput::new();
+    live_output.stdout(log, true);
+    Ok(crate::checks::CheckRun {
+        id: "retired-check".into(),
+        owner: Box::new(crate::timeline::TimelineOwner::exchange(exchange)),
+        revision: 0,
+        context: None,
+        lifecycle: Vec::new(),
+        shell: forge_checks::CheckShell::System,
+        executable: None,
+        workspace: ".".into(),
+        environment_digest: "fixture".into(),
+        started_at_ms: 30,
+        completed_at_ms: None,
+        cancelled_inputs: None,
+        cancelled_run_id: None,
+        state: CheckState::Running,
+        progress: Default::default(),
+        planned_tests: None,
+        workspace_identity: None,
+        workspace_digest: Default::default(),
+        commands: vec![crate::checks::CommandCheck {
+            selected: true,
+            evidence: None,
+            reused_from: None,
+            id: "command".into(),
+            command: "fixture check command".into(),
+            context: None,
+            state: CheckState::Running,
+            started_at_ms: Some(30),
+            completed_at_ms: None,
+            exit_code: None,
+            error: None,
+            output_bytes: u64::try_from(log.len())?,
+            live_output,
+            preview: String::new(),
+            result: None,
+            adapter_progress: None,
+        }],
+    })
 }

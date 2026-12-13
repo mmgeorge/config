@@ -1686,8 +1686,8 @@ function M.history_clear(callback)
             or ("Forge history-clear returned no report (exit " .. tostring(result.code) .. ")"))
           return
         end
-        local decoded, report = pcall(vim.json.decode, result.stdout)
-        if not decoded or type(report) ~= "table" or type(report.current_cleared) ~= "boolean"
+        local report = require("forge.json").decode_table(result.stdout)
+        if not report or type(report.current_cleared) ~= "boolean"
           or type(report.retained) ~= "table" then
           finish("Forge history-clear returned an invalid report: " .. tostring(report))
           return

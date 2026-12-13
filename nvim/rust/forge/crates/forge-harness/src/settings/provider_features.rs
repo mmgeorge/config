@@ -1,6 +1,6 @@
+use crate::protocol::settings;
 use forge_provider_api::{registration::ProviderFeature, registry::ProviderCatalog};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Capture native switches once per host, including for adapters created lazily.
@@ -34,23 +34,27 @@ impl ProviderFeatures {
     }
 
     /// Project saved choices alongside the startup values for the settings picker.
-    pub(crate) fn rows(&self, providers: ProviderCatalog, running: &Self) -> Vec<Value> {
+    pub(crate) fn rows(
+        &self,
+        providers: ProviderCatalog,
+        running: &Self,
+    ) -> Vec<settings::ProviderFeature> {
         let mut rows = Vec::new();
         for provider in providers.descriptors() {
             let id = provider.id.as_str();
             for feature in providers.features(id) {
-                rows.push(json!({
-                    "provider": id,
-                    "section": provider.label,
-                    "feature": {
-                        "id": feature.id,
-                        "label": feature.label,
-                        "description": feature.description,
-                        "editable": feature.configure.is_some(),
+                rows.push(settings::ProviderFeature {
+                    provider: id.to_owned(),
+                    section: provider.label.to_string(),
+                    feature: settings::Feature {
+                        id: feature.id.to_owned(),
+                        label: feature.label.to_owned(),
+                        description: feature.description.to_owned(),
+                        editable: feature.configure.is_some(),
                     },
-                    "saved": self.enabled(id, feature),
-                    "running": running.enabled(id, feature),
-                }));
+                    saved: self.enabled(id, feature),
+                    running: running.enabled(id, feature),
+                });
             }
         }
         rows

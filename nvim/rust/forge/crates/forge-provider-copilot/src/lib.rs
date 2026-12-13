@@ -16,6 +16,8 @@ mod error;
 mod event_decoder;
 mod event_stream;
 mod file_change;
+#[cfg(test)]
+mod fixture;
 mod handle;
 mod history_repair;
 mod input;
@@ -38,6 +40,7 @@ mod task;
 mod terminal;
 mod turn;
 mod usage;
+mod wire;
 
 mod compaction_metrics;
 mod tool_semantics;
@@ -61,7 +64,7 @@ mod test_client {
     use serde_json::Value;
     /// Connect a real SDK client to a deterministic handler for native protocol requests.
     pub(super) fn client(
-        handler: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
+        handler: impl FnMut(&crate::test_peer::Request) -> Vec<Value> + Send + 'static,
     ) -> (github_copilot_sdk::Client, SdkPeer) {
         let (reader, writer, peer) = streams(handler);
         (

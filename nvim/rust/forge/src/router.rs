@@ -1,5 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
+use crate::rpc::{HostInitialize, InitializeSession, RevisionPage, RevisionRequest};
+use crate::runtime::repository_write::receipt;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_buffer::edit::RegionEdit;
@@ -19,7 +21,7 @@ use forge_harness::protocol::RuntimeMethod;
 use forge_protocol::message::{DocumentEvent, Message, RequestEvent, Response};
 use forge_protocol::outbound::MessageSender;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+mod reply;
 
 use crate::{host::RoutedRequestEnvelope, runtime::ForgeRuntime};
 
@@ -29,30 +31,6 @@ mod notification_routes;
 mod walkthrough_routes;
 
 const PAGE_BYTES: usize = 128 * 1024;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostInitialize {
-    protocol_version: u32,
-    math_converter: Option<Vec<String>>,
-    recovery_directory: Option<PathBuf>,
-    status_ignored_directory: Option<PathBuf>,
-    status_exit_log: Option<PathBuf>,
-    git_config_cache_path: Option<PathBuf>,
-    #[serde(default)]
-    status_delivery_timing: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RevisionRequest {
-    workspace: PathBuf,
-    revision: Option<u64>,
-    repository: Option<String>,
-    reference_digest: Option<String>,
-    #[serde(default)]
-    offset: usize,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,7 +79,7 @@ struct CommentParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewOpenParams {
-    initial: Option<serde_json::Value>,
+    initial: Option<forge_github_review::service::PullRequestSnapshot>,
     directory: PathBuf,
     target: Option<forge_github::pull_request::PullRequestTarget>,
     repository: Option<forge_github::model::GithubRepositoryId>,
@@ -139,7 +117,7 @@ struct ReviewSectionParams {
 struct ReviewLoadParams {
     document: DocumentId,
     directory: PathBuf,
-    initial: Option<serde_json::Value>,
+    initial: Option<forge_github_review::service::PullRequestSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -709,7 +687,13 @@ impl HostRouter {
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::SessionDocument => {
-                if request.params.get("operation").and_then(Value::as_str) == Some("open_diff") {
+                #[derive(Deserialize)]
+                struct Operation<'a> {
+                    operation: &'a str,
+                }
+                if Operation::deserialize(&request.params)
+                    .is_ok_and(|value| value.operation == "open_diff")
+                {
                     let SessionSourceRequest::OpenDiff { document, input } =
                         serde_json::from_value(request.params)?;
                     let text = self
@@ -742,7 +726,7 @@ impl HostRouter {
                     StatusContextRequest::Issues { input, text } => {
                         let ticket = self.host.status.context_issues(input, &text).await?;
                         let outcome = ticket.finish().await?;
-                        crate::runtime::repository_write::outcome_value(&outcome)
+                        serde_json::to_value(receipt(&outcome))?
                     }
                     StatusContextRequest::CommitMessage {
                         document,
@@ -797,27 +781,27 @@ impl HostRouter {
                     }
                     SourceRequest::CloseView { document, view } => {
                         self.host.sources.close_view(&document, &view).await?;
-                        json!({"closed":true})
+                        serde_json::to_value(reply::Closed { closed: true })?
                     }
-                    SourceRequest::Close { document } => {
-                        json!({"closed":self.host.sources.close_collected(&document).await})
-                    }
+                    SourceRequest::Close { document } => serde_json::to_value(reply::Closed {
+                        closed: self.host.sources.close_collected(&document).await,
+                    })?,
                 };
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::Github(operation) => {
-                let result = github_routes::route(&self.host, operation, request.params).await?;
-                send_completed_result(sink, request.id, result).await?;
+                let result = github_routes::route(&self.host, operation, request).await?;
+                sink.send_response(result).await?;
             }
             RoutedMethod::RepositoryGeneration => {
                 let result = self
                     .host
                     .generation
                     .dispatch(
-                        request.params,
+                        envelope
+                            .generation
+                            .context("missing generation admission")?,
                         &self.host.harness,
-                        Some((sink.clone(), request.id)),
-                        envelope.generation_lease,
                     )
                     .await?;
                 send_completed_result(sink, request.id, result).await?;
@@ -828,37 +812,46 @@ impl HostRouter {
                     .harness
                     .sessions
                     .background
-                    .timeline(request.params)
+                    .timeline(serde_json::from_value(request.params)?)
                     .await?;
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::BackgroundSettings => {
-                let result = crate::runtime::commit_message::settings(request.params).await?;
+                let result = crate::runtime::commit_message::settings(serde_json::from_value(
+                    request.params,
+                )?)
+                .await?;
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::GithubNotificationDocument => {
-                let result = notification_routes::route(&self.host, request.params).await?;
-                send_completed_result(sink, request.id, result).await?;
+                let result = notification_routes::route(&self.host, request).await?;
+                sink.send_response(result).await?;
             }
             RoutedMethod::GithubIssueDocument => {
-                let result = issue_routes::route(&self.host, request.params).await?;
-                send_completed_result(sink, request.id, result).await?;
+                let result = issue_routes::route(&self.host, request).await?;
+                sink.send_response(result).await?;
             }
             RoutedMethod::RepositoryWalkthroughDocument => {
-                let result = walkthrough_routes::route(&self.host, request.params).await?;
-                send_completed_result(sink, request.id, result).await?;
+                let result = walkthrough_routes::route(&self.host, request).await?;
+                sink.send_response(result).await?;
             }
             RoutedMethod::RepositoryStatusDocument => {
                 let params = serde_json::from_value(request.params)?;
                 let result = match params {
                     StatusRequest::Commit { document, message } => {
                         let outcome = self.host.status.commit_message(&document, message).await?;
-                        let mut result = crate::runtime::repository_write::outcome_value(&outcome);
-                        match self.host.status.refresh(&document).await {
-                            Ok(patch) => result["patch"] = serde_json::to_value(patch)?,
-                            Err(error) => result["refresh_error"] = format!("{error:#}").into(),
-                        }
-                        result
+                        let refresh = match self.host.status.refresh(&document).await {
+                            Ok(patch) => reply::Refresh::Patch {
+                                patch: patch.map(Box::new),
+                            },
+                            Err(error) => reply::Refresh::Failure {
+                                refresh_error: format!("{error:#}"),
+                            },
+                        };
+                        serde_json::to_value(reply::StatusWrite {
+                            receipt: receipt(&outcome),
+                            refresh: Some(refresh),
+                        })?
                     }
                     StatusRequest::Local { document, filename } => {
                         ensure!(
@@ -917,11 +910,7 @@ impl HostRouter {
                         sink.send_progress(Message::RequestEvent(RequestEvent {
                             request_id: request.id,
                             event: forge_protocol::contract::RequestEventName::RepositoryStatusDocumentProgress.as_str().into(),
-                            payload: json!({
-                                "phase":"open",
-                                "native":timing,
-                                "router_serialization_ms":serialization_started.elapsed().as_millis(),
-                            }),
+                            payload: serde_json::to_value(reply::OpenProgress { phase:"open", native:timing, router_serialization_ms:serialization_started.elapsed().as_millis() })?,
                         }))?;
                         result
                     }
@@ -981,23 +970,29 @@ impl HostRouter {
                         match self.host.status.act(input, selection).await? {
                             forge_git_status::StatusAction::Accepted(accepted, _) => {
                                 let serialization_started = std::time::Instant::now();
-                                let mut result = if accepted_via_event
+                                let accepted = if accepted_via_event
                                     && accepted.update.phase == "accepted"
                                     && !accepted.update.resync
                                 {
-                                    json!({"operation_id":accepted.operation_id, "accepted_revision":accepted.update.delta.next,
-                                        "native_us":accepted.update.elapsed_us})
+                                    reply::Acceptance::Published {
+                                        operation_id: accepted.operation_id,
+                                        accepted_revision: accepted.update.delta.next,
+                                        native_us: accepted.update.elapsed_us,
+                                    }
                                 } else {
-                                    serde_json::to_value(accepted)?
+                                    reply::Acceptance::Inline(accepted)
                                 };
-                                result["router_serialization_us"] =
-                                    json!(serialization_started.elapsed().as_micros());
-                                result
+                                serde_json::to_value(reply::TimedAcceptance {
+                                    accepted,
+                                    started: serialization_started,
+                                })?
                             }
                             forge_git_status::StatusAction::Write(ticket) => {
                                 let outcome = ticket.finish().await?;
-                                let mut value =
-                                    crate::runtime::repository_write::outcome_value(&outcome);
+                                let mut value = reply::StatusWrite {
+                                    receipt: receipt(&outcome),
+                                    refresh: None,
+                                };
                                 if let Some((id, base)) = discard {
                                     match self
                                         .host
@@ -1006,22 +1001,26 @@ impl HostRouter {
                                         .await
                                     {
                                         Ok(Some(delta)) => {
-                                            value["patch"] = serde_json::to_value(delta)?
+                                            value.refresh = Some(reply::Refresh::Patch {
+                                                patch: Some(Box::new(delta)),
+                                            })
                                         }
-                                        Ok(None) => value["requires_refresh"] = true.into(),
+                                        Ok(None) => value.receipt.requires_refresh = true,
                                         Err(error) => {
-                                            value["requires_refresh"] = true.into();
-                                            value["settlement_diagnostic"] = format!(
+                                            value.receipt.requires_refresh = true;
+                                            value.receipt.settlement_diagnostic = Some(format!(
                                                 "Status discard reconciliation failed: {error:#}"
-                                            )
-                                            .into();
+                                            ));
                                         }
                                     }
                                 }
-                                value
+                                serde_json::to_value(value)?
                             }
                             forge_git_status::StatusAction::Projection(patch) => {
-                                json!({"success":true,"patch":patch})
+                                serde_json::to_value(reply::Projection {
+                                    success: true,
+                                    patch,
+                                })?
                             }
                         }
                     }
@@ -1038,16 +1037,16 @@ impl HostRouter {
                             .body_snapshot(&document, file, generation)
                             .await?,
                     )?,
-                    StatusRequest::Close { document } => {
-                        json!({"closed":self.host.status.close_collected(&document).await})
-                    }
+                    StatusRequest::Close { document } => serde_json::to_value(reply::Closed {
+                        closed: self.host.status.close_collected(&document).await,
+                    })?,
                 };
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::RepositoryWrite => {
                 let params = serde_json::from_value(request.params)?;
-                let result = self.host.writes.request(params, request.id, sink).await?;
-                send_completed_result(sink, request.id, result).await?;
+                let response = self.host.writes.request(params, request.id, sink).await?;
+                sink.send_response(response).await?;
             }
             RoutedMethod::GithubReviewDocumentComment => {
                 let params: ReviewCommentParams = serde_json::from_value(request.params)?;
@@ -1263,7 +1262,11 @@ impl HostRouter {
                 send_completed_result(
                     sink,
                     request.id,
-                    serde_json::json!({ "ready": true, "comparison_changed": comparison_changed, "timing": timing }),
+                    reply::ReviewHeader {
+                        ready: true,
+                        comparison_changed,
+                        timing,
+                    },
                 )
                 .await?;
             }
@@ -1276,12 +1279,8 @@ impl HostRouter {
                     .load(&params.document, params.directory, remote)
                     .await;
                 let timing = self.host.review.section_timings(&params.document)?;
-                send_completed_result(
-                    sink,
-                    request.id,
-                    serde_json::json!({ "diagnostic": diagnostic, "timing": timing }),
-                )
-                .await?;
+                send_completed_result(sink, request.id, reply::ReviewLoad { diagnostic, timing })
+                    .await?;
             }
             RoutedMethod::GithubReviewDocumentSectionGet => {
                 let params: ReviewSectionParams = serde_json::from_value(request.params)?;
@@ -1335,7 +1334,12 @@ impl HostRouter {
             RoutedMethod::GithubReviewDocumentClose => {
                 let params: ReviewDocumentParams = serde_json::from_value(request.params)?;
                 self.host.review.close_document(&params.document)?;
-                send_completed_result(sink, request.id, json!({"closed":true})).await?;
+                send_completed_result(
+                    sink,
+                    request.id,
+                    serde_json::to_value(reply::Closed { closed: true })?,
+                )
+                .await?;
             }
             RoutedMethod::GithubRepositoryMetadata => {
                 let params: MetadataParams = serde_json::from_value(request.params)?;
@@ -1423,16 +1427,15 @@ impl HostRouter {
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::SessionInitialize => {
-                let mut params = request.params;
-                let services_only = params
-                    .as_object_mut()
-                    .context("session.initialize requires an object")?
-                    .remove("services_only")
-                    .map(|value| value.as_bool().context("services_only must be a boolean"))
-                    .transpose()?
-                    .unwrap_or(false);
-                let reopening = params.get("session_id").is_some_and(Value::is_string);
-                let initialize = serde_json::from_value(params)?;
+                ensure!(
+                    request.params.is_object(),
+                    "session.initialize requires an object"
+                );
+                let InitializeSession {
+                    services_only,
+                    initialize,
+                } = serde_json::from_value(request.params)?;
+                let reopening = initialize.session_id.is_some();
                 let response = if services_only {
                     self.host
                         .harness
@@ -1444,11 +1447,18 @@ impl HostRouter {
                         .open_session(request.id, initialize)
                         .await?
                 };
+                #[derive(Deserialize)]
+                struct OpenedSession {
+                    session: SessionId,
+                }
+                #[derive(Deserialize)]
+                struct SessionId {
+                    id: String,
+                }
                 let opened_session = response
                     .result()
-                    .and_then(|result| result.pointer("/session/id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .and_then(|snapshot| OpenedSession::deserialize(snapshot).ok())
+                    .map(|snapshot| snapshot.session.id);
                 sink.send_response(response).await?;
                 if !reopening
                     && let Some(session_id) = opened_session
@@ -1460,9 +1470,13 @@ impl HostRouter {
                         .await
                 {
                     sink.send_event(forge_protocol::message::SessionEvent {
-                            session_id, event: "provider_event".into(),
-                            payload: json!({"kind":"error","text":format!("Provider initialization failed: {error:#}")}),
-                        }).await?;
+                        session_id,
+                        event: "provider_event".into(),
+                        payload: serde_json::to_value(reply::ProviderEvent::Error {
+                            text: format!("Provider initialization failed: {error:#}"),
+                        })?,
+                    })
+                    .await?;
                 }
             }
             RoutedMethod::RepositoryRevisionList => {
@@ -1554,32 +1568,30 @@ impl HostRouter {
 
 impl HostRouter {
     /// Validate the handshake and configure host-scoped services before admitting requests.
-    pub(crate) fn configure(&self, params: &Value) -> Result<()> {
-        let initialize: HostInitialize =
-            serde_json::from_value(params.clone()).context("decode Forge host handshake")?;
+    pub(crate) fn configure(&self, mut initialize: HostInitialize) -> Result<HostInitialize> {
         ensure!(
             initialize.protocol_version == crate::WIRE_VERSION,
             "Forge wire version mismatch"
         );
-        if let Some(path) = initialize.git_config_cache_path {
+        if let Some(path) = &initialize.git_config_cache_path {
             ensure!(
                 path.is_absolute(),
                 "Git configuration cache must be an absolute path"
             );
         }
-        if let Some(directory) = initialize.recovery_directory {
+        if let Some(directory) = &initialize.recovery_directory {
             ensure!(
                 directory.is_absolute(),
                 "GitHub recovery directory must be an absolute path"
             );
         }
-        if let Some(directory) = initialize.status_ignored_directory {
+        if let Some(directory) = &initialize.status_ignored_directory {
             ensure!(
                 directory.is_absolute(),
                 "Status ignored directory must be an absolute path"
             );
         }
-        if let Some(path) = initialize.status_exit_log {
+        if let Some(path) = &initialize.status_exit_log {
             ensure!(
                 path.is_absolute(),
                 "Status exit log must be an absolute path"
@@ -1592,11 +1604,11 @@ impl HostRouter {
         let StatusSubscription::Idle { delivery_timing } = &mut *subscription else {
             anyhow::bail!("Status subscription already started");
         };
-        if let Some(command) = initialize.math_converter {
+        if let Some(command) = initialize.math_converter.take() {
             self.host.markdown_math.configure(command)?;
         }
         *delivery_timing = initialize.status_delivery_timing;
-        Ok(())
+        Ok(initialize)
     }
 }
 
@@ -1633,8 +1645,14 @@ async fn forward_status_updates(
                     sink.send_wait(Message::DocumentEvent(DocumentEvent {
                         document: update.document.0.clone(),
                         event: "status.resync".into(),
-                        payload: json!({"diagnostic": [format!("Status update delivery requires recovery: {error:#}")]}),
-                    })).await.with_context(|| format!("report status update delivery failure: {error:#}"))?;
+                        payload: serde_json::to_value(reply::Resync {
+                            diagnostic: vec![format!(
+                                "Status update delivery requires recovery: {error:#}"
+                            )],
+                        })?,
+                    }))
+                    .await
+                    .with_context(|| format!("report status update delivery failure: {error:#}"))?;
                 }
             }
             Err(RecvError::Closed) => break,
@@ -1642,7 +1660,9 @@ async fn forward_status_updates(
                 sink.send_wait(Message::DocumentEvent(DocumentEvent {
                     document: String::new(),
                     event: "status.resync".into(),
-                    payload: json!({}),
+                    payload: serde_json::to_value(reply::Resync {
+                        diagnostic: Vec::new(),
+                    })?,
                 }))
                 .await
                 .context("report lagged status subscription")?;
@@ -1683,7 +1703,10 @@ async fn send_status_update(
             let transfer = forge_protocol::transfer::JsonTransfer::new(&message)?;
             transfer_encode_us = encoding.elapsed().as_micros();
             let size = transfer.total_bytes();
-            let complete = json!({"part_count": transfer.part_count(), "total_bytes": size});
+            let complete = serde_json::to_value(reply::Complete {
+                part_count: transfer.part_count(),
+                total_bytes: size,
+            })?;
             for part in transfer {
                 sink.send_wait_with_timing(
                     Message::DocumentEvent(DocumentEvent {
@@ -1712,11 +1735,23 @@ async fn send_status_update(
         sink.send_progress(Message::DocumentEvent(DocumentEvent {
             document: update.document.0.clone(),
             event: "status.delivery_timing".into(),
-            payload: json!({"operation_id":update.operation_id, "phase":update.phase, "revision":update.delta.next,
-                "message_bytes":message_bytes, "file_count":update.delta.file.len(), "removed_count":update.delta.removed.len(),
-                "moved_count":update.delta.moved.len(), "splice_count":update.delta.section_edit.len(), "subscription_wait_us":subscription_wait_us,
-                "value_us":value_us, "size_probe_us":size_probe_us, "transfer_wait_us":transfer_wait_us,
-                "transfer_encode_us":transfer_encode_us, "framing":framing, "enqueue_total_us":started.elapsed().as_micros()}),
+            payload: serde_json::to_value(reply::DeliveryTiming {
+                operation_id: update.operation_id,
+                phase: update.phase,
+                revision: update.delta.next,
+                message_bytes,
+                file_count: update.delta.file.len(),
+                removed_count: update.delta.removed.len(),
+                moved_count: update.delta.moved.len(),
+                splice_count: update.delta.section_edit.len(),
+                subscription_wait_us,
+                value_us,
+                size_probe_us,
+                transfer_wait_us,
+                transfer_encode_us,
+                framing,
+                enqueue_total_us: started.elapsed().as_micros(),
+            })?,
         }))?;
     }
     Ok(())
@@ -1736,7 +1771,7 @@ fn revision_page(
     repository: &RepositoryState,
     candidates: &RevisionCandidates,
     offset: usize,
-) -> Result<Value> {
+) -> Result<RevisionPage> {
     ensure!(
         repository.generation() == candidates.generation,
         "revision candidate generation was invalidated"
@@ -1772,16 +1807,22 @@ fn revision_page(
             break;
         }
     }
-    Ok(json!({
-        "revision": candidates.revision.0,
-        "repository": STANDARD.encode(repository.identity.git_directory.as_os_str().as_encoded_bytes()),
-        "reference_digest": candidates.reference_digest.to_string(),
-        "offset": offset,
-        "next_offset": offset + payload.len(),
-        "total_bytes": total,
-        "count": count,
-        "data": STANDARD.encode(payload),
-    }))
+    Ok(RevisionPage {
+        revision: candidates.revision.0,
+        repository: STANDARD.encode(
+            repository
+                .identity
+                .git_directory
+                .as_os_str()
+                .as_encoded_bytes(),
+        ),
+        reference_digest: candidates.reference_digest.to_string(),
+        offset,
+        next_offset: offset + payload.len(),
+        total_bytes: total,
+        count,
+        data: STANDARD.encode(payload),
+    })
 }
 
 #[cfg(test)]

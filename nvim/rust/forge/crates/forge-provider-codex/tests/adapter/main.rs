@@ -2,7 +2,11 @@
 mod callbacks;
 mod configuration;
 mod history;
+mod peer;
 mod turns;
+
+use peer::{ACK, Envelope, Reply, admitted, completed, empty_page, error, opened};
+use serde::Serialize;
 
 use async_trait::async_trait;
 use forge_provider_api::{
@@ -28,7 +32,7 @@ use forge_provider_api::{
 use forge_provider_api::{ProviderEvent, turn::TurnOutcome};
 use forge_provider_runtime::error::failure;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use peer::Frame;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -48,12 +52,7 @@ async fn open_durable() -> (impl Provider + Clone, Session, ProviderEventStream,
 }
 
 async fn no_background_terminals(socket: &mut Socket) {
-    answer_native_request(
-        socket,
-        "thread/backgroundTerminals/list",
-        json!({"result":{"data":[]}}),
-    )
-    .await;
+    answer_native_request(socket, "thread/backgroundTerminals/list", empty_page()).await;
 }
 
 async fn open(
@@ -107,24 +106,18 @@ async fn open_version(
         answer_native_request(
             &mut socket,
             "initialize",
-            json!({"result":{"userAgent":version}}),
+            Reply::Result(peer::Initialize {
+                user_agent: version,
+            }),
         )
         .await;
         if accepted {
-            assert_eq!(receive(&mut socket).await["method"], "initialized");
+            assert_eq!(receive(&mut socket).await.method, "initialized");
             for method in ["config/read", "skills/extraRoots/set", "skills/list"] {
-                answer_native_request(&mut socket, method, json!({"result":{}})).await;
+                answer_native_request(&mut socket, method, ACK).await;
             }
-            answer_native_request(&mut socket, "model/list", json!({"result":{"data":[{
-                "model":"native-model","isDefault":true,
-                "supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"
-            }]}})).await;
-            answer_native_request(
-                &mut socket,
-                "thread/start",
-                json!({"result":{"thread":{"id":"compaction-thread"}}}),
-            )
-            .await;
+            answer_native_request(&mut socket, "model/list", peer::models()).await;
+            answer_native_request(&mut socket, "thread/start", opened(peer::THREAD)).await;
             no_background_terminals(&mut socket).await;
         }
         socket
@@ -187,17 +180,12 @@ async fn reject_start(
     socket: &mut Socket,
     input: PromptRequest,
     first: bool,
-) -> Value {
+) -> peer::StartTurn {
     let peer = async {
         if first {
             answer_unsupported(socket).await;
         }
-        answer_native_request(
-            socket,
-            "turn/start",
-            json!({"error":{"code":-32602,"message":"test reply"}}),
-        )
-        .await
+        answer_native_request(socket, "turn/start", error(-32602, Some("test reply"))).await
     };
     let (result, frame) = tokio::join!(
         provider.turn_start(context(), &session.binding.id, input),
@@ -207,7 +195,7 @@ async fn reject_start(
         matches!(result, Err(ProviderError::PreparationFailed(_))),
         "{result:?}"
     );
-    frame["params"].clone()
+    frame.parameters()
 }
 
 /// Reject the first injection with the app-server's unknown-method shape.
@@ -215,20 +203,22 @@ async fn answer_unsupported(socket: &mut Socket) {
     answer_native_request(
         socket,
         "thread/inject_items",
-        json!({"error":{"code":-32600,"message":"unknown variant `thread/inject_items`"}}),
+        error(-32600, Some("unknown variant `thread/inject_items`")),
     )
     .await;
 }
 
 /// Read one native JSON frame.
-async fn receive(socket: &mut Socket) -> Value {
+async fn receive(socket: &mut Socket) -> Frame {
     serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
 }
 
 /// Send one native notification or callback.
-async fn send(socket: &mut Socket, message: Value) {
+async fn send(socket: &mut Socket, message: impl Serialize) {
     socket
-        .send(Message::Text(message.to_string().into()))
+        .send(Message::Text(
+            serde_json::to_string(&message).unwrap().into(),
+        ))
         .await
         .unwrap();
 }
@@ -240,10 +230,10 @@ async fn start(
     socket: &mut Socket,
     input: PromptRequest,
     turn: &str,
-) -> Value {
+) -> Frame {
     let peer = async {
-        answer_native_request(socket, "thread/inject_items", json!({"result":{}})).await;
-        answer_native_request(socket, "turn/start", json!({"result":{"turn":{"id":turn}}})).await
+        answer_native_request(socket, "thread/inject_items", ACK).await;
+        answer_native_request(socket, "turn/start", admitted(turn)).await
     };
     let (result, frame) = tokio::join!(
         provider.turn_start(context(), &session.binding.id, input),
@@ -260,7 +250,7 @@ async fn finish(
     turn: &str,
     status: &str,
 ) -> forge_provider_api::TurnResult {
-    send(socket, json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":turn,"status":status}}})).await;
+    send(socket, completed(turn, status)).await;
     completion(events).await
 }
 
@@ -282,8 +272,8 @@ async fn completion(events: &mut ProviderEventStream) -> forge_provider_api::Tur
 async fn answer_native_request(
     socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     method: &str,
-    reply: Value,
-) -> Value {
+    reply: Reply<'_, impl Serialize>,
+) -> Frame {
     use futures_util::StreamExt;
     let frame = socket.next().await.unwrap().unwrap();
     reply_native_request(socket, frame, method, reply).await
@@ -294,19 +284,18 @@ async fn reply_native_request(
     socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     frame: tokio_tungstenite::tungstenite::Message,
     method: &str,
-    reply: Value,
-) -> Value {
-    use futures_util::SinkExt;
-    let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-    assert_eq!(frame["method"], method, "{frame}");
-    let mut envelope = reply;
-    envelope["id"] = frame["id"].clone();
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            envelope.to_string().into(),
-        ))
-        .await
-        .unwrap();
+    reply: Reply<'_, impl Serialize>,
+) -> Frame {
+    let frame: Frame = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(frame.method, method, "{frame:?}");
+    send(
+        socket,
+        Envelope {
+            id: frame.id.unwrap(),
+            body: reply,
+        },
+    )
+    .await;
     frame
 }
 

@@ -108,7 +108,7 @@ fn check_result_dependents_follow_message_eligibility_and_source_order() -> Resu
 
     exchange.observe_event(&test_support::message_completed(&address, "answer", ""), 35)?;
     assert_eq!(dependent_text(&exchange, &delivery_id), ["Later answer"]);
-    let reopened: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
+    let reopened: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
     assert_eq!(dependent_text(&reopened, &delivery_id), ["Later answer"]);
 
     let next_delivery_id = deliver_checks(&mut exchange, &[("lint", true)], 36)?;
@@ -133,7 +133,7 @@ fn commentary_tool_groups_retain_order_after_reload_and_admission_rollback() -> 
             name: "view".into(),
             title: "View".into(),
             semantics: Default::default(),
-            arguments: InspectableArguments::new(serde_json::Value::Null),
+            arguments: InspectableArguments::absent(),
         }))
     };
     assert!(exchange.observe_event(&item_event(&first, "one", tool()), 2)?);
@@ -264,7 +264,7 @@ fn failed_execution_content_restores_report_position_and_entry() -> Result<()> {
     exchange.append_content_node(report("previous"));
     exchange.append_content_node(artifact("retained"));
     let report_id = "execution:implementation-report";
-    let previous = serde_json::to_value(&exchange)?;
+    let previous = exchange.clone();
     let position =
         |record: &Exchange, id: &str| record.node_list.iter().position(|node| node.id() == id);
     let error = exchange
@@ -280,7 +280,7 @@ fn failed_execution_content_restores_report_position_and_entry() -> Result<()> {
         )
         .unwrap_err();
     assert_eq!(error.to_string(), "execution commit refused");
-    assert_eq!(serde_json::to_value(&exchange)?, previous);
+    assert!(exchange.projected_json_eq(&previous)?);
     assert_eq!(position(&exchange, report_id), Some(0));
     assert_eq!(position(&exchange, "new"), None);
 

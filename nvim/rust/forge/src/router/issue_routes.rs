@@ -1,5 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
+use super::reply;
 use anyhow::Result;
 use forge_buffer::edit::RegionEdit;
 use forge_buffer::{
@@ -8,8 +9,8 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_github::{issue_store::IssueStore, model::GithubRepositoryId};
+use forge_protocol::message::{Request, Response};
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use crate::runtime::ForgeRuntime;
 
@@ -55,8 +56,8 @@ enum IssueRequest {
     },
 }
 
-pub(super) async fn route(host: &ForgeRuntime, params: Value) -> Result<Value> {
-    Ok(match serde_json::from_value(params)? {
+pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Response> {
+    Ok(match serde_json::from_value(request.params)? {
         IssueRequest::Open {
             document,
             database,
@@ -69,41 +70,48 @@ pub(super) async fn route(host: &ForgeRuntime, params: Value) -> Result<Value> {
                 Duration::from_secs(1),
             )?;
             let remote = std::sync::Arc::clone(&host.github_remote);
-            serde_json::to_value(
+            Response::success(
+                request.id,
                 host.issues
                     .open(document, store, repository, number, remote)
                     .await?,
             )?
         }
         IssueRequest::Snapshot { document } => {
-            serde_json::to_value(host.issues.snapshot(&document).await?)?
+            Response::success(request.id, host.issues.snapshot(&document).await?)?
         }
         IssueRequest::Save { document, capture } => {
-            serde_json::to_value(host.issues.save(&document, capture).await?)?
+            Response::success(request.id, host.issues.save(&document, capture).await?)?
         }
         IssueRequest::Refresh { document } => {
-            serde_json::to_value(host.issues.refresh(&document).await?)?
+            Response::success(request.id, host.issues.refresh(&document).await?)?
         }
         IssueRequest::View {
             document,
             view,
             width,
-        } => serde_json::to_value(host.issues.view(&document, view, width).await?)?,
+        } => Response::success(request.id, host.issues.view(&document, view, width).await?)?,
         IssueRequest::CloseView { document, view } => {
-            serde_json::to_value(host.issues.close_view(&document, &view).await?)?
+            Response::success(request.id, host.issues.close_view(&document, &view).await?)?
         }
-        IssueRequest::Act { input } => serde_json::to_value(host.issues.act(input).await?)?,
+        IssueRequest::Act { input } => {
+            Response::success(request.id, host.issues.act(input).await?)?
+        }
         IssueRequest::Resolve {
             document,
             operation_id,
             resolution,
-        } => serde_json::to_value(
+        } => Response::success(
+            request.id,
             host.issues
                 .resolve(&document, operation_id, resolution)
                 .await?,
         )?,
-        IssueRequest::Close { document } => {
-            json!({"collected":host.issues.close_collected(&document).await})
-        }
+        IssueRequest::Close { document } => Response::success(
+            request.id,
+            reply::Collected {
+                collected: host.issues.close_collected(&document).await,
+            },
+        )?,
     })
 }

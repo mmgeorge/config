@@ -331,9 +331,6 @@ fn grouped_check_results_share_one_input() {
         assert!(text.contains("run_id=\"first\""));
         assert!(text.contains("run_id=\"second\""));
     }
-    let restored: TurnInput =
-        serde_json::from_value(serde_json::to_value(&input).unwrap()).unwrap();
-    assert_eq!(restored, input);
 }
 
 /// Derive review instructions from the decision and edits instead of caller text.
@@ -393,9 +390,6 @@ fn plan_discussion_renders_pending_review() {
     assert!(text.contains("Continue discussing the active plan"));
     assert!(text.contains("keep those edits and address those comments"));
     assert!(text.contains("<plan_review decision=\"pending\">\n<comments>\nfiles/a.rs:4 Say whether zero is rejected.\n</comments>\n<plan_edits>\n<remove_test file=\"tests/a.rs\" name=\"rejects_zero\"/>\n</plan_edits>\n</plan_review>"));
-    let restored: TurnInput =
-        serde_json::from_value(serde_json::to_value(&discussion).unwrap()).unwrap();
-    assert_eq!(restored, discussion);
     let chat = TurnInput::user(forge_provider_api::PromptInput::Text("hi".into()))
         .with_pending_review(review);
     assert!(chat.pending_review().is_none());

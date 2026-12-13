@@ -1,7 +1,65 @@
 //! Decode and redact native tool arguments for normalized display titles.
 
 use forge_provider_api::tool::ToolSemantics;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadPath<'a> {
+    Direct {
+        path: &'a str,
+    },
+    File {
+        file_path: &'a str,
+    },
+    FilePath {
+        #[serde(rename = "filePath")]
+        path: &'a str,
+    },
+    Absolute {
+        absolute_path: &'a str,
+    },
+    AbsolutePath {
+        #[serde(rename = "AbsolutePath")]
+        path: &'a str,
+    },
+    Target {
+        #[serde(rename = "TargetFile")]
+        path: &'a str,
+    },
+}
+
+impl<'a> ReadPath<'a> {
+    fn path(self) -> &'a str {
+        match self {
+            Self::Direct { path }
+            | Self::File { file_path: path }
+            | Self::FilePath { path }
+            | Self::Absolute {
+                absolute_path: path,
+            }
+            | Self::AbsolutePath { path }
+            | Self::Target { path } => path,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Locations<'a> {
+    Reported {
+        #[serde(borrow)]
+        locations: Vec<Location<'a>>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Location<'a> {
+    File { path: &'a str },
+    Unsupported(IgnoredAny),
+}
 
 /// Recognize a native read tool by its normalized lowercase name.
 ///
@@ -36,21 +94,15 @@ pub fn read_paths<'location>(
     directory: Option<String>,
     workspace: &str,
 ) -> (Option<String>, ToolSemantics) {
-    let argument_path = [
-        "path",
-        "file_path",
-        "filePath",
-        "absolute_path",
-        "AbsolutePath",
-        "TargetFile",
-    ]
-    .iter()
-    .find_map(|key| arguments.get(*key).and_then(Value::as_str));
-    let argument_locations = arguments["locations"]
-        .as_array()
+    let argument_path = ReadPath::deserialize(arguments).ok().map(ReadPath::path);
+    let argument_locations = Locations::deserialize(arguments)
+        .ok()
         .into_iter()
-        .flatten()
-        .filter_map(|location| location["path"].as_str());
+        .flat_map(|Locations::Reported { locations }| locations)
+        .filter_map(|location| match location {
+            Location::File { path } => Some(path),
+            Location::Unsupported(_) => None,
+        });
     let mut seen = std::collections::HashSet::new();
     let paths = argument_path
         .into_iter()
@@ -116,11 +168,11 @@ pub fn call_title(name: &str, arguments: &Value) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    let arguments = match arguments {
+    let mut arguments = match arguments {
         Value::String(encoded) => serde_json::from_str(encoded).ok()?,
         arguments => arguments.clone(),
     };
-    let mut arguments = redact_arguments(&arguments);
+    redact_arguments(&mut arguments);
     arguments.sort_all_objects();
     Some(format!(
         "{name}({})",
@@ -129,23 +181,19 @@ pub fn call_title(name: &str, arguments: &Value) -> Option<String> {
 }
 
 /// Redact credentials recursively before displaying native tool arguments.
-fn redact_arguments(value: &Value) -> Value {
+fn redact_arguments(value: &mut Value) {
     match value {
-        Value::Array(values) => Value::Array(values.iter().map(redact_arguments).collect()),
-        Value::Object(values) => Value::Object(
-            values
-                .iter()
-                .map(|(key, value)| {
-                    let value = if sensitive_argument(key) {
-                        Value::String("[REDACTED]".into())
-                    } else {
-                        redact_arguments(value)
-                    };
-                    (key.clone(), value)
-                })
-                .collect(),
-        ),
-        _ => value.clone(),
+        Value::Array(values) => values.iter_mut().for_each(redact_arguments),
+        Value::Object(fields) => {
+            for (key, argument) in fields {
+                if sensitive_argument(key) {
+                    *argument = Value::String("[REDACTED]".into());
+                } else {
+                    redact_arguments(argument);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

@@ -8,7 +8,7 @@ use crate::queue::{RemoteCompletion, RemoteOperation};
 use crate::remote::{GithubRemote, RemoteFailure};
 
 /// Expected PR identity, validated again against remote truth before a transition.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PullRequestTarget {
     pub repository: GithubRepositoryId,
@@ -179,6 +179,45 @@ pub struct PullRequestResult {
     /// Exact remote fields returned by reconciliation for feature-owned saved baselines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<PullRequestEdit>,
+}
+
+impl PullRequestResult {
+    /// Project an edit or reviewer receipt into the save outcome observed by the review document.
+    pub fn from_field_receipt(phase: &crate::recovery::RecoveryPhase) -> Self {
+        use crate::recovery::RecoveryPhase;
+        let (outcome, message, result) = match phase {
+            RecoveryPhase::Confirmed { result } => {
+                (PullRequestOutcome::Confirmed, None, Some(result))
+            }
+            RecoveryPhase::Rejected { diagnostic } => {
+                (PullRequestOutcome::Rejected, Some(diagnostic.clone()), None)
+            }
+            RecoveryPhase::OutcomeUnknown { diagnostic } => (
+                PullRequestOutcome::OutcomeUnknown,
+                Some(diagnostic.clone()),
+                None,
+            ),
+            _ => (
+                PullRequestOutcome::OutcomeUnknown,
+                Some("remote settlement remains unresolved".into()),
+                None,
+            ),
+        };
+        let confirmed = outcome == PullRequestOutcome::Confirmed;
+        Self {
+            ok: confirmed,
+            outcome,
+            message,
+            state: result
+                .and_then(|record| record.get("state"))
+                .and_then(|state| PullRequestLifecycle::deserialize(state).ok()),
+            is_draft: result
+                .and_then(|record| record.get("isDraft"))
+                .and_then(serde_json::Value::as_bool),
+            matches_submission: confirmed.then_some(true),
+            text: None,
+        }
+    }
 }
 
 /// Reads truth and applies one text edit or at most two lifecycle transitions under one owner.

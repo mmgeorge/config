@@ -13,7 +13,6 @@ use forge_harness::{
     settings::{PortableSettings, SettingScope, SettingsStore},
     storage::SqliteStore,
 };
-use serde_json::json;
 
 #[test]
 fn clear_versions_excludes_live_owners() -> Result<()> {
@@ -139,7 +138,11 @@ fn history_clear_preserves_workspace_and_provider_settings() -> Result<()> {
     settings.save_provider(
         0,
         "mock",
-        &serde_json::json!({"model":"provider-default","effort":"medium"}),
+        &serde_json::to_value(forge_harness::protocol::settings::ProviderDefaults {
+            model: Some("provider-default".into()),
+            effort: Some("medium".into()),
+            ..Default::default()
+        })?,
     )?;
     let revision = settings.get("workspace", "session", "mock")?.revision;
     settings.update(
@@ -271,13 +274,44 @@ fn aside_context_uses_current_origin_and_plan_view_clears_it() -> Result<()> {
     Ok(())
 }
 
-fn session(id: &str, workspace: &str) -> Result<HarnessSession> {
-    Ok(serde_json::from_value(json!({
-        "id":id, "primary_agent_id":forge_thread_identity::primary_agent_id(id),
-        "name":id, "workspace":workspace, "provider":"mock",
-        "provider_fork_state":{"state":"ready"}, "model":"default", "effort":"medium",
-        "approval_mode":"ask", "created_at_ms":1, "updated_at_ms":1
-    }))?)
+pub(super) fn session(id: &str, workspace: &str) -> Result<HarnessSession> {
+    Ok(HarnessSession {
+        id: id.into(),
+        primary_agent_id: forge_thread_identity::primary_agent_id(id),
+        name: id.into(),
+        workspace: workspace.into(),
+        provider: "mock".into(),
+        provider_fork_state: Default::default(),
+        model: "default".into(),
+        effort: "medium".into(),
+        approval_mode: forge_harness::session::ApprovalMode::Ask,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        aside: None,
+        purpose: Default::default(),
+        background: false,
+        git_checkpoints_disabled: false,
+        auto_compaction: Default::default(),
+        last_compaction_turn: None,
+        provider_session_id: None,
+        provider_checkpoint_id: None,
+        model_label: None,
+        provider_label: String::new(),
+        resolved_model: None,
+        plan_executor: Default::default(),
+        plan_compact: false,
+        approval_timeout: Default::default(),
+        tool_timeout: Default::default(),
+        context_window: None,
+        service_tier: Default::default(),
+        access: Default::default(),
+        shell: Default::default(),
+        active_task: None,
+        lease_owner: None,
+        native_fork: false,
+        native_compact: false,
+        context_usage: None,
+    })
 }
 
 /// An older provider callback cannot replace the confirmed layer while a newer one is pending.
@@ -498,37 +532,58 @@ fn complete_audit(store: &mut SqliteStore, deviation_id: String) -> Result<()> {
     Ok(())
 }
 
-fn draft(id: &str, session_id: &str) -> Result<PlanRecord> {
-    Ok(serde_json::from_value(json!({
-        "id": id,
-        "session_id": session_id,
-        "title": "Structured plan",
-        "request": "Implement the plan",
-        "state": "generating",
-        "working_path": "working.json",
-        "document_version": 1,
-        "model_revision": 0,
-        "user_revision": 0,
-        "created_at_ms": 1,
-        "updated_at_ms": 1
-    }))?)
+pub(super) fn draft(id: &str, session_id: &str) -> Result<PlanRecord> {
+    Ok(PlanRecord {
+        id: id.into(),
+        session_id: session_id.into(),
+        title: "Structured plan".into(),
+        request: "Implement the plan".into(),
+        state: forge_harness::plan::PlanState::Generating,
+        working_path: "working.json".into(),
+        document_version: 1,
+        model_revision: 0,
+        user_revision: 0,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        submitted_version: None,
+        accepted_revision: None,
+        manual_changes: Vec::new(),
+        unplaced_review_comments: Vec::new(),
+        review_digest: None,
+        accepted_digest: None,
+        elicitation: None,
+        review: None,
+        question_ledger: Default::default(),
+        generation: Default::default(),
+        validation_warning: Vec::new(),
+    })
 }
 
 fn execution(session_id: &str, plan_id: &str) -> Result<forge_harness::plan::PlanExecutionRecord> {
-    Ok(serde_json::from_value(json!({
-        "id": "execution",
-        "session_id": session_id,
-        "plan_id": plan_id,
-        "state": "active",
-        "original_revision": 1,
-        "revision": 1,
-        "generation": 0,
-        "lifecycle": [],
-        "findings": [],
-        "progress": forge_plan::verification::SemanticProgress::default(),
-        "revision_history": [],
-        "resume_after_review": false,
-        "observed_source": {},
-        "created_at_ms": 1
-    }))?)
+    Ok(forge_harness::plan::PlanExecutionRecord {
+        id: "execution".into(),
+        session_id: session_id.into(),
+        plan_id: plan_id.into(),
+        state: forge_harness::plan::PlanExecutionState::Active,
+        original_revision: 1,
+        revision: 1,
+        generation: 0,
+        baseline_checkpoint: None,
+        manual_verification: Vec::new(),
+        implementation_report: None,
+        planning_provider_session_id: None,
+        execution_provider_session_id: None,
+        lifecycle: Vec::new(),
+        findings: Vec::new(),
+        progress: Default::default(),
+        revision_history: Vec::new(),
+        approval_comments: Vec::new(),
+        pending_revision_reason: None,
+        resume_after_review: false,
+        observed_source: Default::default(),
+        observed_checkpoint: None,
+        observed_document_version: 0,
+        created_at_ms: 1,
+        completed_at_ms: None,
+    })
 }

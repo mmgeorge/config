@@ -1,14 +1,15 @@
 use forge_provider_api::terminal::{TerminalId, TerminalInventory, TerminalInventoryError};
-use forge_provider_runtime::terminal::terminal_identity;
+use forge_provider_runtime::terminal::{TerminalRow, terminal_identity};
 use serde_json::Value;
 
 /// Restrict the task list to shells that the binding can manage.
-pub(crate) fn parse_snapshot(value: &Value) -> Result<TerminalInventory, TerminalInventoryError> {
-    forge_provider_runtime::terminal::parse_snapshot(
-        value.get("tasks"),
-        "id",
-        copilot_background_shell,
-    )
+pub(crate) fn parse_snapshot(tasks: &[Value]) -> Result<TerminalInventory, TerminalInventoryError> {
+    forge_provider_runtime::terminal::parse_snapshot(background_shells(tasks).map(|task| {
+        TerminalRow {
+            id: task.id,
+            command: task.command,
+        }
+    }))
 }
 
 /// Read cancellable Copilot task identities without requiring terminal display metadata.
@@ -16,8 +17,8 @@ pub(crate) fn copilot_task_identities(
     tasks: &[Value],
 ) -> Result<Vec<TerminalId>, TerminalInventoryError> {
     let mut identities = Vec::new();
-    for task in tasks.iter().filter(|task| copilot_background_shell(task)) {
-        let id = terminal_identity(task, "id")?;
+    for task in background_shells(tasks) {
+        let id = terminal_identity(task.id)?;
         if !identities.contains(&id) {
             identities.push(id);
         }
@@ -25,14 +26,32 @@ pub(crate) fn copilot_task_identities(
     Ok(identities)
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Task<'a> {
+    #[serde(rename = "type")]
+    kind: Option<&'a str>,
+    status: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    id: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    command: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    execution_mode: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    attachment_mode: Option<&'a str>,
+}
+
 /// Apply the same native ownership and liveness selection to display and collection.
-fn copilot_background_shell(row: &Value) -> bool {
-    row.get("type").and_then(Value::as_str) == Some("shell")
-        && matches!(
-            row.get("status").and_then(Value::as_str),
-            Some("running" | "idle")
-        )
-        && row.get("executionMode").and_then(Value::as_str) != Some("sync")
-        && (row.get("attachmentMode").and_then(Value::as_str) != Some("attached")
-            || row.get("executionMode").and_then(Value::as_str) == Some("background"))
+fn background_shells(tasks: &[Value]) -> impl Iterator<Item = Task<'_>> {
+    tasks
+        .iter()
+        .map(super::wire::fields::<Task>)
+        .filter(|task| {
+            task.kind == Some("shell")
+                && matches!(task.status, Some("running" | "idle"))
+                && task.execution_mode != Some("sync")
+                && (task.attachment_mode != Some("attached")
+                    || task.execution_mode == Some("background"))
+        })
 }

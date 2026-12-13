@@ -1,5 +1,6 @@
 use super::*;
 use crate::descriptor;
+use forge_harness::protocol::SessionCommand;
 use forge_test::provider::step::{barrier, tool};
 use forge_test::provider::{HeldTurn, held_provider, recording_provider};
 use forge_test::storage::WriteFailure;
@@ -20,11 +21,11 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
             .turn([
                 tool(
                     "agent_spawn",
-                    json!({"profile":"worker","text":"Inspect client"}),
+                    serde_json::to_value(worker("Inspect client"))?,
                 ),
                 tool(
                     "agent_spawn",
-                    json!({"profile":"worker","text":"Inspect server"}),
+                    serde_json::to_value(worker("Inspect server"))?,
                 ),
                 barrier("abandon"),
             ])
@@ -99,7 +100,7 @@ async fn record_lookup(turn: &HeldTurn) -> Result<()> {
             name: "lookup".into(),
             title: "Read the task".into(),
             semantics: Default::default(),
-            arguments: InspectableArguments::new(json!({})),
+            arguments: InspectableArguments::empty(),
         })),
     )
     .await?;
@@ -124,47 +125,32 @@ async fn rejected_child_messages_keep_their_assignment_across_resume() -> Result
     let (native, mut started) = held_provider(descriptor());
     native.with_steering(|_| async { Err(forge_provider_api::ProviderError::NotConsumed) });
     test.providers.child(native);
-    let first = test
-        .client
-        .call(session, START, assignment("inspect"))
-        .await?;
-    let target = &first["agent"]["id"];
+    let first = test.client.rpc(session, assignment("inspect")).await?;
+    let target = &first.agent.id;
     let turn = started.recv().await.context("child did not start")?;
     record_lookup(&turn).await?;
-    let note = json!({"operation_id":"pause","target":target,"message":"Pause for checks"});
-    let pending = test.client.call(session, SEND, note.clone()).await?;
-    assert_eq!(pending["outcome"], "pending", "{pending}");
-    assert_eq!(pending["task_id"], first["task"]["id"]);
+    let note = SendMessage::new("pause", target, "Pause for checks");
+    let pending = test.client.rpc(session, note.clone()).await?;
+    assert_eq!(pending.outcome, MessageOutcome::Pending);
+    assert_eq!(pending.task_id.as_ref(), Some(&first.task.id));
     test.client
-        .call(
-            session,
-            INTERRUPT,
-            json!({"operation_id":"stop","target":target}),
-        )
+        .rpc(session, Interrupt::new("stop", target))
         .await?;
     wait_for_children(&test.store, &id, 1).await?;
     let idle = test
         .client
-        .call(
-            session,
-            SEND,
-            json!({"operation_id":"notes","target":target,"message":"Read the notes"}),
-        )
+        .rpc(session, SendMessage::new("notes", target, "Read the notes"))
         .await?;
-    assert!(idle["task_id"].is_null());
+    assert!(idle.task_id.is_none());
     let state = test.state.clone();
     test.shutdown().await?;
     let mut test = Test::new().state(state).resume(id.clone()).await?;
-    let replay = test.client.call(session, SEND, note).await?;
-    assert_eq!(replay["outcome"], pending["outcome"]);
-    assert_eq!(replay["task_id"], pending["task_id"]);
+    let replay = test.client.rpc(session, note).await?;
+    assert_eq!(replay.outcome, pending.outcome);
+    assert_eq!(replay.task_id, pending.task_id);
     let mut arrivals = test.providers.hold_children();
     test.client
-        .call(
-            session,
-            FOLLOWUP,
-            json!({"operation_id":"resume","target":target,"message":"Resume editing"}),
-        )
+        .rpc(session, FollowUp::new("resume", target, "Resume editing"))
         .await?;
     let child = arrivals.recv().await.context("child did not resume")?;
     child.release().await?;
@@ -181,20 +167,22 @@ async fn rejected_child_messages_keep_their_assignment_across_resume() -> Result
         .context("missing new assignment")?;
     assert!(pause < notes && notes < assignment, "{block}");
     assert_eq!(block.matches("Pause for checks").count(), 1);
-    let state = test
-        .client
-        .call(session, "session.active.state.get", json!({}))
-        .await?;
-    let summary = &state["agent"]["summary"][target.as_str().context("missing child")?];
-    assert_eq!(summary["exchange_count"], 2, "{summary}");
-    assert!(summary["tool_label"].is_null(), "{summary}");
+    let state = test.client.state(&id).await?;
+    let summary = state
+        .agent
+        .summary
+        .get(target)
+        .context("missing agent summary")?;
+    assert_eq!(summary.exchange_count, 2, "{summary:?}");
+    assert!(summary.tool_label.is_none(), "{summary:?}");
     assert!(
-        summary["run_tool_label"]
-            .as_str()
+        summary
+            .run_tool_label
+            .as_deref()
             .is_some_and(|label| label.contains("1/1")),
-        "{summary}"
+        "{summary:?}"
     );
-    assert!(summary["running_since_ms"].is_null());
+    assert!(summary.running_since_ms.is_none());
     test.shutdown().await
 }
 
@@ -206,15 +194,11 @@ async fn accepted_message_with_a_failed_receipt_stays_unconfirmed_after_reopen()
     let id = test.session.clone();
     let session = Some(id.as_str());
     let mut arrivals = test.providers.hold_children();
-    let first = test
-        .client
-        .call(session, START, assignment("inspect"))
-        .await?;
+    let first = test.client.rpc(session, assignment("inspect")).await?;
     let child = arrivals.recv().await.context("missing child")?;
-    let message =
-        json!({"operation_id":"lost","target":first["agent"]["id"],"message":"Read the change"});
+    let message = SendMessage::new("lost", &first.agent.id, "Read the change");
     let failure = test.reject_write(WriteFailure::MessageReceipt)?;
-    let result = test.client.call(session, SEND, message.clone()).await;
+    let result = test.client.rpc(session, message.clone()).await;
     failure.restore()?;
     assert!(result.is_err(), "{result:?}");
     child.release().await?;
@@ -227,8 +211,8 @@ async fn accepted_message_with_a_failed_receipt_stays_unconfirmed_after_reopen()
     let state = test.state.clone();
     test.shutdown().await?;
     let mut test = Test::new().state(state).resume(id.clone()).await?;
-    let replay = test.client.call(session, SEND, message).await?;
-    assert_eq!(replay["outcome"], "unconfirmed", "{replay}");
+    let replay = test.client.rpc(session, message).await?;
+    assert_eq!(replay.outcome, MessageOutcome::Unconfirmed);
     test.shutdown().await
 }
 
@@ -237,12 +221,9 @@ async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -
     let mut test = Test::new().await?;
     let hold = test.client.hold(&test.session).await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.goal.set",
-            json!({
-                "operation_id":"goal","objective":"Fail while recording progress"
-            }),
+            SessionCommand::goal("goal", "Fail while recording progress"),
         )
         .await?;
     test.client.wait(&test.session, &hold).await?;
@@ -252,11 +233,8 @@ async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -
     failure.restore()?;
     assert_eq!(failed.state(), ExchangeState::Failed);
     loop {
-        let state = test
-            .client
-            .call(Some(&test.session), "session.active.state.get", json!({}))
-            .await?;
-        if state["session"]["active_task"]["status"] == "paused" {
+        let state = test.client.state(&test.session).await?;
+        if state.task_status() == Some(forge_harness::task::TaskStatus::Paused) {
             break;
         }
         tokio::task::yield_now().await;

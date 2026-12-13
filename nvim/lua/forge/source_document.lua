@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local buffer = require("forge.buffer")
 local input = require("forge.input")
@@ -29,11 +30,16 @@ local function request(state, params, callback)
   end
   if not host_current(state) then receive(nil) return end
   local ok, failure = pcall(function()
-    local method = params.operation == "change" and "repository.walkthrough.document" or params.operation == "open_diff" and "session.active.document"
-      or (params.operation == "commit_message" or params.operation == "about_message") and "repository.status.context" or "repository.source.document"
-    if runner_for_test then runner_for_test(method, params, receive)
-    elseif params.operation == "open_diff" then require("forge.client").request({ session_id = state.session_id, method = method, params = params }, receive)
-    else require("forge.client").request({ method = method, params = params }, receive) end
+    if params.operation == "open_diff" then
+      if runner_for_test then runner_for_test(rpc.method_name(rpc.active.document), params, receive)
+      else rpc.active.document(state.session_id, params, receive) end
+      return
+    end
+    local operation = params.operation == "change" and rpc.repository_walkthrough_document
+      or (params.operation == "commit_message" or params.operation == "about_message") and rpc.repository_status_context
+      or rpc.repository_source_document
+    if runner_for_test then runner_for_test(rpc.method_name(operation), params, receive)
+    else operation(params, receive) end
   end)
   if not ok then receive(nil, tostring(failure)) end
 end

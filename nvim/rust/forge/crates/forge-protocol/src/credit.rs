@@ -11,11 +11,16 @@ use crate::{MAX_FRAME_BYTES, MAX_PENDING_FRAMES};
 
 const MAX_COUNTER: u64 = 9_007_199_254_740_991;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consumption {
     pub bytes: u64,
     pub frames: u64,
+}
+
+impl crate::RpcRequest for Consumption {
+    const METHOD: &'static str = "host.transport.consumed";
+    type Response = ();
 }
 
 #[derive(Default)]

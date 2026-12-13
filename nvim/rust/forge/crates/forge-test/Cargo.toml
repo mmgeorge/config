@@ -27,8 +27,10 @@ forge-provider-mock = { workspace = true }
 async-trait = { workspace = true }
 forge-provider-runtime = { workspace = true }
 forge-thread-identity = { workspace = true }
+forge-tools = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 uuid = { workspace = true, features = ["v4"] }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

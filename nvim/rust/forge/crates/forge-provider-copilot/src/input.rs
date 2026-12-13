@@ -83,18 +83,33 @@ pub async fn send(
     authority: super::turn::NativeSendAuthority<'_>,
     trace: &DeliveryTrace,
 ) -> Result<String, forge_provider_api::ProviderError> {
+    use super::request::SdkRequest;
     use std::future::Future;
     use std::task::Poll;
-    let mut params = serde_json::json!({ "sessionId": session.id(), "prompt": message.prompt, "agentMode": "interactive" });
-    if let Some(attachments) = message.attachments {
-        params["attachments"] = serde_json::to_value(attachments)
-            .map_err(|_| forge_provider_api::ProviderError::NotConsumed)?;
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SendMessage<'a> {
+        session_id: &'a str,
+        prompt: String,
+        agent_mode: github_copilot_sdk::types::AgentMode,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attachments: Option<Vec<Attachment>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<github_copilot_sdk::types::DeliveryMode>,
     }
-    if let Some(mode) = message.mode {
-        params["mode"] = serde_json::to_value(mode)
-            .map_err(|_| forge_provider_api::ProviderError::NotConsumed)?;
-    }
-    let sending = super::request::call(session.client(), "session.send", Some(params));
+    // Reject an unencodable attachment before committing native dispatch.
+    let params = serde_json::to_value(SendMessage {
+        session_id: session.id().as_ref(),
+        prompt: message.prompt,
+        agent_mode: github_copilot_sdk::types::AgentMode::Interactive,
+        attachments: message.attachments,
+        mode: message.mode,
+    })
+    .map_err(|_| ProviderError::NotConsumed)?;
+    let sending = session
+        .client()
+        .call("session.send", Some(params))
+        .trace_request("session.send");
     tokio::pin!(sending);
     // Client::call commits its writer-actor frame before its first yield. Poll it
     // once before confirming dispatch; response latency cannot block cancellation.
@@ -156,11 +171,15 @@ fn acknowledgement(
         trace.failure(DeliveryStage::Send, kind, code);
         acknowledgement_failure(trace.operation, kind, super::error::sdk_message(&error))
     })?;
-    reply
-        .get("messageId")
-        .and_then(serde_json::Value::as_str)
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Acknowledgement {
+        message_id: String,
+    }
+    serde_json::from_value::<Acknowledgement>(reply)
+        .ok()
+        .map(|reply| reply.message_id)
         .filter(|id| !id.is_empty())
-        .map(str::to_owned)
         .ok_or_else(|| {
             trace.failure(
                 DeliveryStage::Acknowledgement,
@@ -232,25 +251,44 @@ mod tests {
             )),
             ProviderOperation::TurnStart,
         );
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Probe<'a> {
+            fixture: &'a str,
+            prompt: &'a str,
+        }
         let (client, peer) = crate::test_client::client(|request| {
-            let mut response = serde_json::json!({"jsonrpc":"2.0","id":request["id"]});
-            match request["params"]["fixture"].as_str().unwrap() {
-                "rpc" => {
-                    response["error"] = serde_json::json!({"code":-32001,"message":"Request session.send failed with message: private-native-detail","data":{"token":"private-data"}})
-                }
-                "malformed" => {
-                    response["result"] =
-                        serde_json::json!({"messageId":null,"body":"private-reply"})
-                }
-                _ => response["result"] = serde_json::json!({"messageId":"private-native-id"}),
-            }
+            use crate::test_peer;
+            let response = match request.params::<Probe>().fixture {
+                "rpc" => test_peer::failure(
+                    request,
+                    -32001,
+                    "Request session.send failed with message: private-native-detail",
+                    Some("private-data"),
+                ),
+                "malformed" => test_peer::response(request, {
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct MalformedReply<'a> {
+                        message_id: Option<&'a str>,
+                        body: &'a str,
+                    }
+                    crate::test_peer::encode(MalformedReply {
+                        message_id: None,
+                        body: "private-reply",
+                    })
+                }),
+                _ => test_peer::response(request, test_peer::message("private-native-id", None)),
+            };
             vec![response]
         });
         for case in ["rpc", "malformed", "success"] {
             let reply = super::super::request::call(
                 &client,
                 "session.send",
-                Some(serde_json::json!({"fixture":case,"prompt":"private-prompt"})),
+                Some(Probe {
+                    fixture: case,
+                    prompt: "private-prompt",
+                }),
             )
             .with_subscriber(subscriber.clone())
             .await;

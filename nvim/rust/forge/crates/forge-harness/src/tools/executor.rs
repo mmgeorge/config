@@ -136,7 +136,9 @@ impl ControlToolExecutor {
                             }
                             Ok(ControlToolResult {
                                 invocation: None,
-                                message: serde_json::json!({"answers":answers}).to_string(),
+                                message: serde_json::to_string(&super::questions::Answers {
+                                    answers,
+                                })?,
                             })
                         }
                         Err(error) => Err(error),
@@ -296,18 +298,43 @@ mod test {
         let checkpoint = crate::checkpoint::ToolGate::new();
         context.checkpoint = Some(checkpoint.clone());
         let executor = ControlToolExecutor::new(context);
+        #[derive(serde::Serialize)]
+        struct GoalArguments {
+            summary: &'static str,
+        }
+        #[derive(serde::Serialize)]
+        struct ForgedPermit {
+            revision: crate::task::TaskRevision,
+        }
+        #[derive(serde::Serialize)]
+        struct ForgedInvocation {
+            name: &'static str,
+            arguments: GoalArguments,
+            task_permit: ForgedPermit,
+            call_id: &'static str,
+        }
         let invocation = || ControlToolInvocation {
             item_id: None,
             call_id: None,
             name: "goal_complete".into(),
-            arguments: serde_json::json!({"summary":"Finish the old goal"}).into(),
+            arguments: serde_json::to_value(GoalArguments {
+                summary: "Finish the old goal",
+            })
+            .unwrap()
+            .into(),
             task_permit: None,
         };
-        let decoded: ControlToolInvocation = serde_json::from_value(serde_json::json!({
-            "name":"goal_complete", "arguments":{"summary":"untrusted"},
-            "task_permit":{"revision":controller.current()?.unwrap().revision},
-            "call_id":"forged-model-identity",
-        }))?;
+        let decoded: ControlToolInvocation =
+            serde_json::from_value(serde_json::to_value(ForgedInvocation {
+                name: "goal_complete",
+                arguments: GoalArguments {
+                    summary: "untrusted",
+                },
+                task_permit: ForgedPermit {
+                    revision: controller.current()?.unwrap().revision.clone(),
+                },
+                call_id: "forged-model-identity",
+            })?)?;
         assert!(decoded.task_permit.is_none() && decoded.call_id.is_none());
         let mut running = Box::pin(executor.execute(invocation()));
         let mut queued = Box::pin(executor.execute(invocation()));

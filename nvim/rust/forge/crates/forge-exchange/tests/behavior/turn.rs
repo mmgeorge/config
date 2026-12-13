@@ -180,7 +180,7 @@ fn tool_start() -> ItemEvent {
         name: "fixture".into(),
         title: "Fixture".into(),
         semantics: Default::default(),
-        arguments: InspectableArguments::new(serde_json::json!({})),
+        arguments: InspectableArguments::empty(),
     }))
 }
 /// Freeze one native tool's exact outcome without changing reported timing.
@@ -233,10 +233,10 @@ fn completed_turn_rejects_late_content_and_freezes_completion() -> Result<()> {
     );
     let original = turn.provider().clone();
     let mut exchange = turn.into_exchange();
-    let before = serde_json::to_value(&exchange)?;
+    let before = exchange.clone();
     let late = forge_exchange::turn::test_support::item_event(&original, "late", tool_start());
     assert!(!exchange.observe_event(&late, 100)?);
-    assert_eq!(serde_json::to_value(&exchange)?, before);
+    assert!(exchange.projected_json_eq(&before)?);
     Ok(())
 }
 
@@ -312,7 +312,7 @@ fn message_replays_are_idempotent_and_invalid_updates_preserve_the_record() -> R
     let completed = message_end("authoritative");
     turn.record_item_message(&id, &completed, Vec::new(), 0)?;
     turn.record_item_message(&id, &completed, Vec::new(), 0)?;
-    let before = serde_json::to_value(&turn)?;
+    let before = turn.clone();
     assert!(!turn.record_item_message(&id, &started, Vec::new(), 0)?);
     let conflicting_start = message("different start", None);
     let error = turn
@@ -328,10 +328,9 @@ fn message_replays_are_idempotent_and_invalid_updates_preserve_the_record() -> R
         turn.record_item_message(&id, &message_end("contradictory"), Vec::new(), 0)
             .is_err()
     );
-    assert_eq!(serde_json::to_value(&turn)?, before);
-    let restored: Turn = serde_json::from_value(before)?;
+    assert!(forge_protocol::codec::json_eq(&turn, &before)?);
     assert_eq!(
-        restored.messages()[0].classification(),
+        turn.messages()[0].classification(),
         MessageClassification::Known(AgentMessageRole::Commentary)
     );
     Ok(())
@@ -395,10 +394,6 @@ fn settlement_classifies_prose_left_streaming_without_a_role() -> Result<()> {
         Vec::new(),
         0,
     )?;
-    let restored: Turn = serde_json::from_value(serde_json::to_value(&turn)?)?;
-    assert_eq!(
-        restored.messages()[3].role(),
-        Some(AgentMessageRole::Response)
-    );
+    assert_eq!(turn.messages()[3].role(), Some(AgentMessageRole::Response));
     Ok(())
 }

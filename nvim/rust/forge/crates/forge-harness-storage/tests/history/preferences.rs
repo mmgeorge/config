@@ -1,9 +1,10 @@
 use anyhow::Result;
 use forge_harness_storage::{
-    model_jumplist::ModelJumplist,
+    model_jumplist::{Entry, ModelJumplist, Replacement},
     preferences::{WorkspaceExclusion, host_set},
 };
-use serde_json::json;
+use forge_provider_api::ServiceTier;
+use serde::Serialize;
 use std::collections::BTreeSet;
 
 /// Keep persisted choices isolated by worktree and resource kind.
@@ -33,42 +34,78 @@ fn workspace_exclusions_are_persistent_and_scoped() -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct Shortcut {
+    model: &'static str,
+    effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<ServiceTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Edit<'a> {
+    expected: &'a [Entry],
+    entries: Vec<Shortcut>,
+}
+
+impl Edit<'_> {
+    /// Decode the picker request through the same boundary as a saved edit.
+    fn replacement(&self) -> Result<Replacement> {
+        Ok(serde_json::from_slice(&serde_json::to_vec(self)?)?)
+    }
+}
+
 /// Load a legacy entry and preserve it when a faster variant is added.
 #[test]
 fn model_jumplist_preserves_order_and_rejects_stale_edits() -> Result<()> {
     let root = tempfile::tempdir()?;
     let list = ModelJumplist::new(root.path(), "mock")?;
-    host_set(
-        root.path(),
-        "model_jumplist/mock",
-        &json!([{ "model": "sol", "effort": "low" }]),
-    )?;
+    let legacy = || Shortcut {
+        model: "sol",
+        effort: "low",
+        service_tier: None,
+        context_window: None,
+    };
+    host_set(root.path(), "model_jumplist/mock", &[legacy()])?;
     let original = list.load()?;
+    let standard = Shortcut {
+        service_tier: Some(ServiceTier::Standard),
+        ..legacy()
+    };
     assert_eq!(
-        serde_json::to_value(&original)?[0]["service_tier"],
-        "default"
+        original,
+        serde_json::from_slice::<Vec<Entry>>(&serde_json::to_vec(&[standard])?)?
     );
-    let change = json!({
-        "expected":original,
-        "entries":[
-            {"model":"sol","effort":"low"},
-            {"model":"sol","effort":"xhigh"},
-            {"model":"astra","effort":"high","service_tier":"fast","context_window":"large"}
-        ]
-    });
-    let saved = list.replace(serde_json::from_value(change.clone())?)?;
+    let change = Edit {
+        expected: &original,
+        entries: vec![
+            legacy(),
+            Shortcut {
+                effort: "xhigh",
+                ..legacy()
+            },
+            Shortcut {
+                model: "astra",
+                effort: "high",
+                service_tier: Some(ServiceTier::Fast),
+                context_window: Some("large"),
+            },
+        ],
+    };
+    let saved = list.replace(change.replacement()?)?;
     forge_test_support::protocol::assert_matches_recording(
         "model-jumplist.json",
         &serde_json::to_value(&saved)?,
     );
-    assert!(list.replace(serde_json::from_value(change)?).is_err());
+    assert!(list.replace(change.replacement()?).is_err());
     assert_eq!(list.load()?, saved);
     assert!(ModelJumplist::new(root.path(), "other")?.load()?.is_empty());
-    assert!(
-        list.replace(serde_json::from_value(
-            json!({"expected":saved,"entries":[]})
-        )?)?
-        .is_empty()
-    );
+    let clear = Edit {
+        expected: &saved,
+        entries: Vec::new(),
+    };
+    assert!(list.replace(clear.replacement()?)?.is_empty());
     Ok(())
 }

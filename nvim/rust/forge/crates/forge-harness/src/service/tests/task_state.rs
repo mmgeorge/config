@@ -3,7 +3,7 @@ use crate::plan::WorkspaceDesign;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
-use serde_json::json;
+
 use std::time::Duration;
 
 /// Approval is acknowledged while the planning exchange still owns the next outcome.
@@ -108,8 +108,20 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         .await?;
     let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
-    service.dispatch(Some(session_id.clone()), Request { id: 2, method: "session.active.prompt.submit".into(),
-        params: json!({"operation_id":"planning-response-input","text":"Explain the proposed implementation."}) }, &sink).await?;
+    service
+        .dispatch(
+            Some(session_id.clone()),
+            Request {
+                id: 2,
+                method: "session.active.prompt.submit".into(),
+                params: serde_json::to_value(crate::protocol::input::SubmitPrompt::identified(
+                    "planning-response-input",
+                    "Explain the proposed implementation.",
+                )?)?,
+            },
+            &sink,
+        )
+        .await?;
     tokio::time::timeout(
         Duration::from_secs(2),
         script.dispatch(
@@ -212,7 +224,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                             },
                             TestPromptStep::ToolCall {
                                 name: "plan_complete".into(),
-                                arguments: json!({}),
+                                arguments: serde_json::to_value(super::super::Empty {})?,
                             },
                             TestPromptStep::CollectionBarrier {
                                 id: TestHoldId::new("implement-collected")?,
@@ -505,18 +517,18 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                     .any(|row| row.contains(&revision_provenance)),
                 "the unopened report should keep its body deferred"
             );
-            reopened.dispatch(serde_json::from_value(json!({
-                "operation": "node",
-                "document": document,
-                "view": view,
-                "sequence": 1,
-                "node": node.id,
-                "generation": node.generation,
-                "action": "set_expansion",
-                "expanded": true,
-                "rows": 64,
-                "width": width,
-            }))?)?;
+            reopened.dispatch(PresentationRequest::Node {
+                request: crate::buffer::NodeRequest {
+                    document: document.clone(),
+                    view,
+                    sequence: 1,
+                    node: node.id.0.clone(),
+                    generation: node.generation,
+                    action: crate::buffer::NodeAction::SetExpansion { expanded: true },
+                    rows: 64,
+                    width,
+                },
+            })?;
             let details = reopened
                 .snapshot(&document)?
                 .block

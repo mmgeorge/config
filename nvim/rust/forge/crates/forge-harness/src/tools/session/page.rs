@@ -1,6 +1,22 @@
 use super::logs::LogSnapshot;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::value::RawValue;
+
+#[derive(serde::Serialize)]
+struct RecordFragment<'a> {
+    fragment: &'a str,
+    encoding: &'static str,
+    record_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct RecordPage<'a> {
+    items: Vec<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
 use std::collections::BTreeSet;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
@@ -43,7 +59,7 @@ impl InspectionPage {
     }
 
     /// Append one complete record without truncating its contents.
-    pub(super) fn push(&mut self, value: Value) -> Result<()> {
+    pub(super) fn push(&mut self, value: impl serde::Serialize) -> Result<()> {
         serde_json::to_writer(&mut self.file, &value)?;
         self.file.write_all(b"\n")?;
         Ok(())
@@ -52,9 +68,10 @@ impl InspectionPage {
     /// Flush the snapshot before reading a complete page or a Unicode-safe fragment.
     pub(super) fn read(
         &mut self,
+        id: &str,
         offset: u64,
         mut check_active: impl FnMut() -> Result<()>,
-    ) -> Result<Value> {
+    ) -> Result<String> {
         self.file.flush()?;
         let mut length = self.file.get_ref().as_file().metadata()?.len();
         ensure!(offset <= length, "inspection cursor exceeds snapshot");
@@ -129,11 +146,12 @@ impl InspectionPage {
         if continuing || (!text.is_empty() && !text.contains('\n')) {
             let fragment_end = text.find('\n').map_or(text.len(), |position| position + 1);
             let next = offset + fragment_end as u64;
-            return Ok(
-                json!({"fragment":&text[..fragment_end],"encoding":"json-record",
-                "record_complete":text[..fragment_end].ends_with('\n'),
-                "next_offset":(next < length || unread).then_some(next)}),
-            );
+            return Ok(serde_json::to_string(&RecordFragment {
+                fragment: &text[..fragment_end],
+                encoding: "json-record",
+                record_complete: text[..fragment_end].ends_with('\n'),
+                next_cursor: (next < length || unread).then(|| format!("{id}:{next}")),
+            })?);
         }
         let mut items = Vec::new();
         let mut position = offset;
@@ -141,9 +159,12 @@ impl InspectionPage {
             if !line.ends_with('\n') {
                 break;
             }
-            items.push(serde_json::from_str::<Value>(line)?);
+            items.push(serde_json::from_str::<&RawValue>(line)?);
             position += line.len() as u64;
         }
-        Ok(json!({"items":items,"next_offset":(position < length || unread).then_some(position)}))
+        Ok(serde_json::to_string(&RecordPage {
+            items,
+            next_cursor: (position < length || unread).then(|| format!("{id}:{position}")),
+        })?)
     }
 }

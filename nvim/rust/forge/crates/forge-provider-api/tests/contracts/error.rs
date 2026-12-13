@@ -132,7 +132,7 @@ fn cleanup_display_preserves_origin_and_inventory_failure() {
     )
     .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
     let retained: ProviderFailure =
-        serde_json::from_value(serde_json::to_value(collection).unwrap()).unwrap();
+        serde_json::from_slice(&serde_json::to_vec(&collection).unwrap()).unwrap();
     let report = ObservationCleanup::new(
         forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
         None,

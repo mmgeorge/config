@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
+use forge_github::review_api::{ReviewRecord, ReviewThreadRecord, ThreadComment, ThreadCommit};
 use serde::Serialize;
-use serde_json::Value;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize)]
@@ -177,7 +177,12 @@ impl super::ReviewService {
                         candidate.comment.extend(
                             page.records
                                 .iter()
-                                .map(|record| decode_comment(record).map(Arc::new))
+                                .map(|record| match record {
+                                    ReviewRecord::ThreadComment(comment) => {
+                                        decode_comment(comment).map(Arc::new)
+                                    }
+                                    _ => anyhow::bail!("unexpected record in thread comments"),
+                                })
                                 .collect::<Result<Vec<_>>>()?,
                         );
                         let mut identity = std::collections::HashSet::new();
@@ -309,28 +314,22 @@ impl super::ReviewService {
     }
 }
 
-pub(super) fn decode(record: &Value) -> Result<ReviewThread> {
-    let connection = record
-        .get("comments")
-        .context("thread comments are missing")?;
-    let nodes = connection
-        .get("nodes")
-        .and_then(Value::as_array)
-        .context("thread comment nodes are missing")?;
-    let total_comments = connection
-        .get("totalCount")
-        .and_then(Value::as_u64)
-        .context("thread comment count is missing")?;
+pub(super) fn decode(record: &ReviewThreadRecord) -> Result<ReviewThread> {
+    let connection = &record.comments;
+    let nodes = &connection.nodes;
+    let total_comments = connection.total_count;
     ensure!(
         total_comments > 0 && nodes.len() <= 100 && nodes.len() as u64 <= total_comments,
         "thread comment count exceeds limits"
     );
-    let more = connection
-        .pointer("/pageInfo/hasNextPage")
-        .and_then(Value::as_bool)
-        .context("thread comment completion is missing")?;
+    let more = connection.page_info.has_next_page;
     let next_cursor = if more {
-        Some(string(connection, "/pageInfo/endCursor", 4096)?)
+        let cursor = connection
+            .page_info
+            .end_cursor
+            .as_deref()
+            .context("thread comment cursor is missing")?;
+        Some(string(cursor, 4096)?)
     } else {
         None
     };
@@ -349,26 +348,26 @@ pub(super) fn decode(record: &Value) -> Result<ReviewThread> {
             .all(|comment| identity.insert(&comment.node_id)),
         "duplicate thread comment"
     );
-    let path = string(record, "/path", 4096)?;
+    let path = string(&record.path, 4096)?;
     forge_git::identity::RepositoryPath::new(path.as_bytes().to_vec())?;
-    let side = match record.get("diffSide").and_then(Value::as_str) {
-        Some("LEFT") => crate::comments::CommentSide::Left,
-        Some("RIGHT") => crate::comments::CommentSide::Right,
+    let side = match record.diff_side.as_str() {
+        "LEFT" => crate::comments::CommentSide::Left,
+        "RIGHT" => crate::comments::CommentSide::Right,
         _ => anyhow::bail!("thread diff side is missing"),
     };
     Ok(ReviewThread {
-        node_id: string(record, "/id", 256)?,
+        node_id: string(&record.id, 256)?,
         path,
-        resolved: boolean(record, "isResolved")?,
-        outdated: boolean(record, "isOutdated")?,
+        resolved: record.is_resolved,
+        outdated: record.is_outdated,
         side,
-        line: line(record, "line")?,
-        start_line: line(record, "startLine")?,
-        original_line: line(record, "originalLine")?,
-        original_start_line: line(record, "originalStartLine")?,
-        can_reply: boolean(record, "viewerCanReply")?,
-        can_resolve: boolean(record, "viewerCanResolve")?,
-        can_unresolve: boolean(record, "viewerCanUnresolve")?,
+        line: line(record.line)?,
+        start_line: line(record.start_line)?,
+        original_line: line(record.original_line)?,
+        original_start_line: line(record.original_start_line)?,
+        can_reply: record.viewer_can_reply,
+        can_resolve: record.viewer_can_resolve,
+        can_unresolve: record.viewer_can_unresolve,
         comment,
         next_cursor,
         total_comments: total_comments as usize,
@@ -376,76 +375,49 @@ pub(super) fn decode(record: &Value) -> Result<ReviewThread> {
     })
 }
 
-fn decode_comment(record: &Value) -> Result<ReviewThreadComment> {
-    let database_id = record
-        .get("databaseId")
-        .and_then(Value::as_u64)
-        .context("thread comment numeric identity is missing")?;
+fn decode_comment(record: &ThreadComment) -> Result<ReviewThreadComment> {
     ensure!(
-        database_id > 0,
+        record.database_id > 0,
         "thread comment numeric identity is invalid"
     );
-    let body = record
-        .get("body")
-        .and_then(Value::as_str)
-        .context("thread comment body is missing")?;
-    ensure!(!body.contains('\0'), "thread comment body exceeds limits");
-    let diff_hunk = record.get("diffHunk").and_then(Value::as_str).unwrap_or("");
+    ensure!(
+        !record.body.contains('\0'),
+        "thread comment body exceeds limits"
+    );
+    let diff_hunk = record.diff_hunk.as_deref().unwrap_or("");
     ensure!(
         !diff_hunk.contains('\0'),
         "thread diff context exceeds limits"
     );
-    let created_at = optional_timestamp(record, "createdAt")?;
-    let updated_at = optional_timestamp(record, "updatedAt")?;
+    for timestamp in record.created_at.iter().chain(&record.updated_at) {
+        ensure!(
+            !timestamp.contains('\0'),
+            "thread comment timestamp contains NUL"
+        );
+    }
+    let review = record.pull_request_review.as_ref();
     Ok(ReviewThreadComment {
-        node_id: string(record, "/id", 256)?,
-        database_id,
-        author: record
-            .pointer("/author/login")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        viewer_did_author: boolean(record, "viewerDidAuthor")?,
-        created_at,
-        updated_at,
-        body: body.into(),
-        url: string(record, "/url", 4096)?,
-        commit: commit(record, "/commit/oid")?,
-        original_commit: commit(record, "/originalCommit/oid")?,
-        line: line(record, "line")?,
-        original_line: line(record, "originalLine")?,
-        start_line: line(record, "startLine")?,
-        original_start_line: line(record, "originalStartLine")?,
+        node_id: string(&record.id, 256)?,
+        database_id: record.database_id,
+        author: record.author.as_ref().map(|author| author.login.clone()),
+        viewer_did_author: record.viewer_did_author,
+        created_at: record.created_at.clone(),
+        updated_at: record.updated_at.clone(),
+        body: record.body.clone(),
+        url: string(&record.url, 4096)?,
+        commit: commit(record.commit.as_ref())?,
+        original_commit: commit(record.original_commit.as_ref())?,
+        line: line(record.line)?,
+        original_line: line(record.original_line)?,
+        start_line: line(record.start_line)?,
+        original_start_line: line(record.original_start_line)?,
         diff_hunk: diff_hunk.into(),
-        review_node_id: record
-            .pointer("/pullRequestReview/id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        review_state: record
-            .pointer("/pullRequestReview/state")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        review_node_id: review.and_then(|review| review.id.clone()),
+        review_state: review.and_then(|review| review.state.clone()),
     })
 }
 
-fn optional_timestamp(record: &Value, key: &str) -> Result<Option<String>> {
-    let Some(value) = record.get(key) else {
-        return Ok(None);
-    };
-    let value = value
-        .as_str()
-        .context("thread comment timestamp is invalid")?;
-    ensure!(
-        !value.contains('\0'),
-        "thread comment timestamp contains NUL"
-    );
-    Ok(Some(value.into()))
-}
-
-fn string(record: &Value, pointer: &str, maximum: usize) -> Result<String> {
-    let value = record
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .context("thread string field is missing")?;
+fn string(value: &str, maximum: usize) -> Result<String> {
     ensure!(
         !value.is_empty() && value.len() <= maximum && !value.contains('\0'),
         "invalid thread string field"
@@ -453,63 +425,79 @@ fn string(record: &Value, pointer: &str, maximum: usize) -> Result<String> {
     Ok(value.into())
 }
 
-fn boolean(record: &Value, key: &str) -> Result<bool> {
-    record
-        .get(key)
-        .and_then(Value::as_bool)
-        .context("thread boolean field is missing")
+fn line(value: Option<u64>) -> Result<Option<u64>> {
+    if let Some(line) = value {
+        ensure!(
+            line > 0 && line <= forge_buffer::MAX_COUNTER,
+            "thread source line exceeds exact editor integer range"
+        );
+    }
+    Ok(value)
 }
 
-fn line(record: &Value, key: &str) -> Result<Option<u64>> {
-    match record.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => {
-            let line = value.as_u64().context("thread source line is invalid")?;
-            ensure!(
-                line > 0 && line <= forge_buffer::MAX_COUNTER,
-                "thread source line exceeds exact editor integer range"
-            );
-            Ok(Some(line))
-        }
-    }
-}
-
-fn commit(record: &Value, pointer: &str) -> Result<Option<String>> {
-    match record.pointer(pointer) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => {
-            let commit = value.as_str().context("thread commit is invalid")?;
-            ensure!(
-                (commit.len() == 40 || commit.len() == 64)
-                    && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                "thread commit requires a full immutable identity"
-            );
-            Ok(Some(commit.into()))
-        }
-    }
+fn commit(record: Option<&ThreadCommit>) -> Result<Option<String>> {
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let commit = &record.oid;
+    ensure!(
+        (commit.len() == 40 || commit.len() == 64)
+            && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "thread commit requires a full immutable identity"
+    );
+    Ok(Some(commit.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use forge_github::review_api::{ThreadComments, ThreadPageInfo, ThreadReview};
 
-    fn record() -> Value {
-        json!({"id":"THREAD_1","path":"src/lib.rs","isResolved":false,"isOutdated":true,
-            "viewerCanReply":true,"viewerCanResolve":false,"viewerCanUnresolve":false,
-            "diffSide":"RIGHT","line":null,"originalLine":5,"originalStartLine":3,
-            "comments":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"next"},
-                "nodes":[{"id":"COMMENT_1","databaseId":42,"body":"draft\r\n\n","viewerDidAuthor":true,
-                    "url":"https://github.com/owner/repo/pull/7#discussion_r42","author":null,
-                    "createdAt":"2026-09-08T10:00:00Z","updatedAt":"2026-09-08T11:00:00Z",
-                    "originalCommit":{"oid":"a".repeat(40)},"originalLine":5,"originalStartLine":3,
-                    "diffHunk":"@@ -3 +3 @@\n+source","pullRequestReview":{"id":"REVIEW_1","state":"PENDING"}}]}})
+    /// Model a partially loaded thread anchored to an earlier revision.
+    fn record() -> ReviewThreadRecord {
+        ReviewThreadRecord {
+            id: "THREAD_1".into(),
+            path: "src/lib.rs".into(),
+            is_outdated: true,
+            viewer_can_reply: true,
+            diff_side: "RIGHT".into(),
+            original_line: Some(5),
+            original_start_line: Some(3),
+            comments: ThreadComments {
+                total_count: 2,
+                page_info: ThreadPageInfo {
+                    has_next_page: true,
+                    end_cursor: Some("next".into()),
+                },
+                nodes: vec![ThreadComment {
+                    id: "COMMENT_1".into(),
+                    database_id: 42,
+                    body: "draft\r\n\n".into(),
+                    viewer_did_author: true,
+                    url: "https://github.com/owner/repo/pull/7#discussion_r42".into(),
+                    created_at: Some("2026-09-08T10:00:00Z".into()),
+                    updated_at: Some("2026-09-08T11:00:00Z".into()),
+                    original_commit: Some(ThreadCommit {
+                        oid: "a".repeat(40),
+                    }),
+                    original_line: Some(5),
+                    original_start_line: Some(3),
+                    diff_hunk: Some("@@ -3 +3 @@\n+source".into()),
+                    pull_request_review: Some(ThreadReview {
+                        id: Some("REVIEW_1".into()),
+                        state: Some("PENDING".into()),
+                    }),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        }
     }
 
     #[test]
     fn thread_rejects_hidden_truncation_and_nonimmutable_source_identity() {
         let mut truncated = record();
-        truncated["comments"]["pageInfo"]["hasNextPage"] = json!(false);
+        truncated.comments.page_info.has_next_page = false;
         assert!(
             decode(&truncated)
                 .unwrap_err()
@@ -517,7 +505,11 @@ mod tests {
                 .contains("incomplete")
         );
         let mut invalid = record();
-        invalid["comments"]["nodes"][0]["originalCommit"]["oid"] = json!("main");
+        invalid.comments.nodes[0]
+            .original_commit
+            .as_mut()
+            .unwrap()
+            .oid = "main".into();
         assert!(
             decode(&invalid)
                 .unwrap_err()

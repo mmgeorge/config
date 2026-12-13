@@ -2,7 +2,7 @@ use super::*;
 use forge_buffer::edit::{FieldRestoration, SaveRestoration};
 use serde::Deserialize;
 
-#[derive(Serialize, serde::Deserialize)]
+#[derive(Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PendingPrField {
     region: RegionId,
@@ -27,14 +27,50 @@ struct SavedReviewProgress {
     comparison: Option<crate::service::ReviewComparisonIdentity>,
 }
 
+#[derive(Deserialize)]
+struct PublishedFields {
+    #[serde(default, deserialize_with = "saved_fields")]
+    pr_fields: Option<SavedFields>,
+}
+
+#[derive(Deserialize)]
+struct SavedFields {
+    field: Vec<ReviewField>,
+}
+
+/// An omitted field set means this owner has never saved. A null field set is corrupt.
+fn saved_fields<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<SavedFields>, D::Error> {
+    SavedFields::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+struct PendingChanges<'a> {
+    #[serde(default)]
+    pr_pending: Vec<PendingPrField>,
+    pr_operation: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct BatchedReview {
+    batched: Option<BatchedDraft>,
+    batched_capture: Option<ReviewMutation>,
+}
+
+#[derive(Deserialize)]
+struct ViewedReview {
+    review_progress_v2: Option<SavedReviewProgress>,
+}
+
 impl ReviewDocument {
     pub(crate) fn reconciled_draft(
         &self,
         observed: &BTreeMap<String, String>,
         require_submission_match: bool,
     ) -> Result<OwnedDraftPatch> {
-        let mut patch = self.owned_patch(DraftOwner::Published)?;
-        let mut draft = serde_json::Value::Object(std::mem::take(patch.fields_mut()));
+        let mut draft = self.stored_review()?;
+        draft.native_comments.retain(|entry| !entry.authored());
         for submission in &self.pending {
             let text = observed
                 .get(&submission.region().0)
@@ -44,57 +80,42 @@ impl ReviewDocument {
                 !require_submission_match || text == submission.text(),
                 "remote PR text no longer matches the captured operation"
             );
-            let fields = draft
-                .pointer_mut("/pr_fields/field")
-                .and_then(serde_json::Value::as_array_mut)
-                .context("PR draft omitted fields")?;
-            let field = fields
+            let field = draft
+                .pr_fields
+                .field
                 .iter_mut()
-                .find(|field| {
-                    field.get("region").and_then(serde_json::Value::as_str)
-                        == Some(submission.region().0.as_str())
-                })
+                .find(|field| &field.region == submission.region())
                 .context("PR draft omitted captured field")?;
-            field["baseline"] = serde_json::json!(text);
-            field["dirty"] = serde_json::json!(field["text"].as_str() != Some(text));
-            field["uncertain"] = serde_json::json!(false);
+            field.baseline = text.to_owned();
+            field.dirty = field.text != text;
+            field.uncertain = false;
         }
-        draft["pr_fields"]["saving"] = serde_json::json!(false);
-        draft["pr_fields"]["uncertain"] = serde_json::json!(false);
-        draft["pr_pending"] = serde_json::json!([]);
-        draft["pr_operation"] = serde_json::Value::Null;
-        let serde_json::Value::Object(fields) = draft else {
-            unreachable!("reconciled draft stays an object")
-        };
-        *patch.fields_mut() = fields;
-        Ok(patch)
+        draft.pr_fields.saving = false;
+        draft.pr_fields.uncertain = false;
+        draft.pr_pending.clear();
+        draft.pr_operation = None;
+        draft.into_patch(DraftOwner::Published)
     }
 
-    pub(crate) fn restore_pr_fields(&mut self, draft: &serde_json::Value) -> Result<()> {
-        let Some(fields) = draft.pointer("/pr_fields/field") else {
+    pub(crate) fn restore_pr_fields(&mut self, draft: &DraftFields) -> Result<()> {
+        let Some(SavedFields { field: fields }) = draft.project::<PublishedFields>()?.pr_fields
+        else {
             return Ok(());
         };
         ensure!(
-            draft.get("repo").and_then(serde_json::Value::as_str)
-                == Some(self.target.repository.repository_name().as_str())
-                && draft.get("number").and_then(serde_json::Value::as_u64)
-                    == Some(self.target.number),
+            draft.repo.as_deref() == Some(self.target.repository.repository_name().as_str())
+                && draft.number == Some(self.target.number),
             "stored PR draft belongs to another resource"
         );
-        let fields = Vec::<ReviewField>::deserialize(fields)?;
         ensure!(
             (2..=3).contains(&fields.len()),
             "stored PR field set is incomplete"
         );
-        let pending: Vec<PendingPrField> = draft
-            .get("pr_pending")
-            .map(Vec::<PendingPrField>::deserialize)
-            .transpose()?
-            .unwrap_or_default();
+        let PendingChanges {
+            pr_pending: pending,
+            pr_operation: operation,
+        } = draft.project()?;
         ensure!(pending.len() <= 2, "stored PR pending field limit exceeded");
-        let operation = draft
-            .get("pr_operation")
-            .and_then(serde_json::Value::as_str);
         ensure!(
             pending.is_empty()
                 || operation.is_some_and(|operation| !operation.is_empty()
@@ -160,20 +181,19 @@ impl ReviewDocument {
         Ok(())
     }
 
-    pub(crate) fn restore_batched(&mut self, draft: &serde_json::Value) -> Result<()> {
-        let Some(stored) = draft.get("batched").filter(|stored| !stored.is_null()) else {
+    pub(crate) fn restore_batched(&mut self, draft: &DraftFields) -> Result<()> {
+        let operation = stored_submission_operation(draft)?;
+        let BatchedReview {
+            batched,
+            batched_capture: capture,
+        } = draft.project()?;
+        let Some(stored) = batched else {
             ensure!(
-                draft
-                    .get("batched_operation")
-                    .is_none_or(serde_json::Value::is_null)
-                    && draft
-                        .get("batched_capture")
-                        .is_none_or(serde_json::Value::is_null),
+                operation.is_none() && capture.is_none(),
                 "stored review submission operation requires batched state"
             );
             return Ok(());
         };
-        let stored = BatchedDraft::deserialize(stored)?;
         ensure!(
             stored.mode == ReviewMode::Batched,
             "stored review mode is invalid"
@@ -183,11 +203,9 @@ impl ReviewDocument {
             "stored review summary is invalid"
         );
         let viewed = draft
-            .get(REVIEW_PROGRESS_KEY)
-            .filter(|value| !value.is_null())
-            .map(SavedReviewProgress::deserialize)
-            .transpose()
+            .project::<ViewedReview>()
             .context("decode saved PR review progress")?
+            .review_progress_v2
             .unwrap_or_default();
         for path in viewed
             .progress
@@ -212,12 +230,6 @@ impl ReviewDocument {
                 pending: None,
             },
         )?;
-        let operation = draft
-            .get("batched_operation")
-            .and_then(serde_json::Value::as_str);
-        let capture = draft
-            .get("batched_capture")
-            .filter(|value| !value.is_null());
         ensure!(
             operation.is_some() == capture.is_some(),
             "stored review submission operation and capture differ"
@@ -227,7 +239,6 @@ impl ReviewDocument {
                 !operation.is_empty() && operation.bytes().all(|byte| byte.is_ascii_graphic()),
                 "stored review submission operation is invalid"
             );
-            let capture = ReviewMutation::deserialize(capture)?;
             ensure!(
                 matches!(capture, ReviewMutation::ReviewSubmit { .. }),
                 "stored review capture is not a submission"

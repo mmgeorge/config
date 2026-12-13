@@ -1,18 +1,21 @@
 use super::decode::*;
+use super::retry::Failure;
 use anyhow::Result;
 use forge_provider_api::compaction::CompactionResult;
 use forge_provider_runtime::error::now_ms;
 
 use forge_provider_api::*;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, hash_map::Entry};
 
 /// Classify terminal status once for transcript and retained native execution.
 pub(super) fn terminal_outcome(
-    turn: &Value,
+    turn: &NativeTurn<'_>,
+    failure: Option<&Failure<'_>>,
 ) -> std::result::Result<forge_provider_api::turn::TurnOutcome, ProviderError> {
     use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-    match turn.get("status").and_then(Value::as_str) {
+    match turn.status.text() {
         Some("completed") => Ok(TurnOutcome::Completed {
             stop_reason: TurnCompletionReason::Normal,
         }),
@@ -20,8 +23,7 @@ pub(super) fn terminal_outcome(
         Some("failed") => Ok(TurnOutcome::Failed {
             error: ProviderFailure::new(
                 ProviderOperation::TurnStart,
-                turn.get("error")
-                    .map_or(ProviderFailureKind::Unknown, super::retry::failure_kind),
+                failure.map_or(ProviderFailureKind::Unknown, Failure::kind),
             )
             .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
             retry: forge_provider_api::turn::RetryDecision::NotAllowed,
@@ -31,30 +33,93 @@ pub(super) fn terminal_outcome(
 }
 
 /// Validate every supplied spelling of one native error identity before resolving ownership.
-fn error_identity(
-    params: &Value,
-    paths: &[&str],
+fn error_identity<const N: usize>(
+    fields: [NativeField<'_>; N],
 ) -> std::result::Result<Option<String>, ProviderError> {
     let mut identity = None;
-    for path in paths {
-        match params.pointer(path) {
-            None | Some(Value::Null) => {}
-            Some(Value::String(value)) if !value.trim().is_empty() => {
-                if identity.as_ref().is_some_and(|retained| retained != value) {
+    for field in fields {
+        match field {
+            NativeField::Absent | NativeField::Null => {}
+            NativeField::Text(value) if !value.trim().is_empty() => {
+                if identity.is_some_and(|retained| retained != value) {
                     return Err(protocol_error());
                 }
-                identity = Some(value.clone());
+                identity = Some(value);
             }
-            Some(
-                Value::String(_)
-                | Value::Bool(_)
-                | Value::Number(_)
-                | Value::Array(_)
-                | Value::Object(_),
-            ) => return Err(protocol_error()),
+            NativeField::Text(_) | NativeField::Invalid(_) => return Err(protocol_error()),
         }
     }
-    Ok(identity)
+    Ok(identity.map(str::to_owned))
+}
+
+#[derive(Deserialize, Default)]
+struct MessageParts<'a> {
+    #[serde(borrow)]
+    content: Option<Vec<MessagePart<'a>>>,
+    #[serde(borrow)]
+    summary: Option<Vec<MessagePart<'a>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MessagePart<'a> {
+    Plain(&'a str),
+    Structured { text: &'a str },
+    Other(serde::de::IgnoredAny),
+}
+
+impl<'a> MessagePart<'a> {
+    fn text(&self) -> Option<&'a str> {
+        match self {
+            Self::Plain(text) | Self::Structured { text } => Some(text),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+/// Keep the method on malformed parameters so required turn and item events still fail validation.
+fn addressed_notice(message: &Value) -> (&str, NativeAddress<'_>) {
+    #[derive(Deserialize)]
+    struct Method<'a> {
+        method: &'a str,
+    }
+    match Notification::<NativeAddress<'_>>::deserialize(message) {
+        Ok(notice) => (notice.method.text().unwrap_or_default(), notice.params),
+        Err(_) => (
+            Method::deserialize(message)
+                .map(|notice| notice.method)
+                .unwrap_or_default(),
+            NativeAddress::default(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct MessageItem<'a> {
+    #[serde(borrow)]
+    item: MessageParts<'a>,
+}
+
+fn message_parts(message: &Value) -> MessageParts<'_> {
+    Notification::<MessageItem<'_>>::deserialize(message)
+        .map(|notice| notice.params.item)
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ErrorDetails<'a> {
+    Nested {
+        #[serde(borrow)]
+        error: Observation<Failure<'a>>,
+    },
+    Direct(#[serde(borrow)] Failure<'a>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryNotice {
+    will_retry: bool,
 }
 
 fn protocol_error() -> ProviderError {
@@ -229,11 +294,11 @@ impl CodexNormalization {
     }
 
     /// Identify a native turn that a host session operation, not an invocation, owns.
-    fn operation_turn(&self, params: &Value) -> bool {
-        let Some(thread) = pointer_string(params, &["/threadId", "/thread_id"]) else {
+    fn operation_turn(&self, params: &NativeAddress<'_>) -> bool {
+        let Some(thread) = params.primary_thread() else {
             return false;
         };
-        pointer_string(params, &["/turnId", "/turn_id", "/turn/id"])
+        first_identity(params.turn_fields())
             .is_some_and(|turn| self.operation_turns.contains(&(thread, turn)))
     }
 
@@ -242,7 +307,7 @@ impl CodexNormalization {
     fn compaction_id(
         &self,
         thread: &ThreadId,
-        params: &Value,
+        params: &NativeAddress<'_>,
     ) -> std::result::Result<String, ProviderError> {
         if let Some(EventScope::SessionOperation {
             thread_id: owner,
@@ -252,7 +317,11 @@ impl CodexNormalization {
         {
             return Ok(operation_id.as_str().to_owned());
         }
-        pointer_string(params, &["/item/id"]).ok_or_else(protocol_error)
+        params
+            .item
+            .as_ref()
+            .and_then(|item| first_identity([item.id]))
+            .ok_or_else(protocol_error)
     }
 
     /// Require a live callback to name the exact admitted invocation.
@@ -261,18 +330,9 @@ impl CodexNormalization {
         params: &Value,
         scope: &InvocationScope,
     ) -> std::result::Result<(), ProviderError> {
-        let thread = error_identity(
-            params,
-            &[
-                "/threadId",
-                "/thread_id",
-                "/turn/threadId",
-                "/turn/thread_id",
-            ],
-        )?
-        .ok_or_else(protocol_error)?;
-        let turn = error_identity(params, &["/turnId", "/turn_id", "/turn/id"])?
-            .ok_or_else(protocol_error)?;
+        let params = NativeAddress::deserialize(params).map_err(|_| protocol_error())?;
+        let thread = error_identity(params.thread_fields())?.ok_or_else(protocol_error)?;
+        let turn = error_identity(params.turn_fields())?.ok_or_else(protocol_error)?;
         let address = self
             .turns
             .get(&(thread.clone(), turn))
@@ -347,26 +407,19 @@ impl CodexNormalization {
     }
 
     /// Resolve only previously admitted native turns; current admission never supplies missing ownership.
-    fn address(&self, params: &Value) -> Option<TurnAddress> {
-        let thread = pointer_string(
-            params,
-            &[
-                "/threadId",
-                "/thread_id",
-                "/turn/threadId",
-                "/turn/thread_id",
-            ],
-        )?;
-        if let Some(turn) = pointer_string(params, &["/turnId", "/turn_id", "/turn/id"]) {
+    fn address(&self, params: &NativeAddress<'_>) -> Option<TurnAddress> {
+        let thread = first_identity(params.thread_fields())?;
+        if let Some(turn) = first_identity(params.turn_fields()) {
             return self.turns.get(&(thread, turn)).cloned();
         }
-        if ["/turnId", "/turn_id", "/turn/id"]
+        if params
+            .turn_fields()
             .iter()
-            .any(|path| params.pointer(path).is_some())
+            .any(|field| !matches!(field, NativeField::Absent))
         {
             return None;
         }
-        let item = pointer_string(params, &["/itemId", "/item_id", "/item/id"])?;
+        let item = params.item_identity()?;
         let mut owners = self
             .items
             .iter()
@@ -394,24 +447,44 @@ impl CodexNormalization {
     /// activity: attributing it would leave a failure on a turn that went on to recover.
     fn native_error(
         &self,
-        params: &Value,
+        message: &Value,
     ) -> std::result::Result<Vec<AdapterActivity>, ProviderError> {
-        let thread = error_identity(params, &["/threadId", "/thread_id", "/thread/id"])?
-            .ok_or_else(protocol_error)?;
-        let native = params.get("error").unwrap_or(params);
-        let kind = super::retry::failure_kind(native);
-        if super::retry::provider_retries(params) {
+        let params = Notification::<NativeAddress<'_>>::deserialize(message)
+            .map_err(|_| protocol_error())?
+            .params;
+        let thread = error_identity([
+            params.thread,
+            params.thread_id,
+            params
+                .owner
+                .as_ref()
+                .map(|owner| owner.id)
+                .unwrap_or_default(),
+        ])?
+        .ok_or_else(protocol_error)?;
+        let native = Notification::<ErrorDetails<'_>>::deserialize(message)
+            .ok()
+            .and_then(|notice| match notice.params {
+                ErrorDetails::Nested { error } => error.known(),
+                ErrorDetails::Direct(error) => Some(error),
+            });
+        let kind = native
+            .as_ref()
+            .map_or(ProviderFailureKind::Unknown, Failure::kind);
+        if Notification::<RetryNotice>::deserialize(message)
+            .is_ok_and(|notice| notice.params.will_retry)
+        {
             tracing::info!(target: "forge::provider", event_name = "provider.native_retry",
                 provider = "codex", kind = ?kind, "Codex is retrying a failed model request");
             return Ok(Vec::new());
         }
-        let message = native["message"]
-            .as_str()
+        let message = native
+            .and_then(|error| error.message)
             .filter(|text| !text.trim().is_empty())
             .map(str::to_owned);
         let error = ProviderFailure::new(ProviderOperation::TurnStart, kind)
             .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
-        let activity = match error_identity(params, &["/turnId", "/turn_id", "/turn/id"])? {
+        let activity = match error_identity(params.turn_fields())? {
             Some(turn)
                 if !self
                     .operation_turns
@@ -442,40 +515,27 @@ impl CodexNormalization {
         message: &Value,
         workspace: &str,
     ) -> Result<Option<Vec<AdapterActivity>>> {
-        let params = message.get("params").unwrap_or(&Value::Null);
-        if pointer_string(
-            params,
-            &[
-                "/threadId",
-                "/thread_id",
-                "/turn/threadId",
-                "/turn/thread_id",
-            ],
-        )
-        .is_some_and(|thread| !self.threads.contains_key(&thread))
+        let (method, params) = addressed_notice(message);
+        let params = &params;
+        if first_identity(params.thread_fields())
+            .is_some_and(|thread| !self.threads.contains_key(&thread))
         {
             return Ok(None);
         }
-        if message["method"]
-            .as_str()
-            .is_some_and(|method| method.eq_ignore_ascii_case("error"))
-        {
-            return Ok(Some(self.native_error(params)?));
+        if method.eq_ignore_ascii_case("error") {
+            return Ok(Some(self.native_error(message)?));
         }
         if self.operation_turn(params) {
             return self.activities(message, workspace).map(Some);
         }
-        if self.address(params).is_none() && message["method"] != "turn/started" {
-            if message["method"]
-                .as_str()
-                .is_some_and(|method| method.to_ascii_lowercase().contains("tokenusage"))
-            {
+        if self.address(params).is_none() && method != "turn/started" {
+            if method.to_ascii_lowercase().contains("tokenusage") {
                 return self.activities(message, workspace).map(Some);
             }
             return Ok(None);
         }
-        if message["method"] == "turn/started"
-            && pointer_string(params, &["/threadId", "/thread_id"]).is_some()
+        if method == "turn/started"
+            && params.primary_thread().is_some()
             && self.address(params).is_none()
         {
             return Err(protocol_error().into());
@@ -489,11 +549,12 @@ impl CodexNormalization {
         message: &Value,
         workspace: &str,
     ) -> Result<Option<Vec<AdapterActivity>>> {
-        let params = message.get("params").unwrap_or(&Value::Null);
+        let (_, params) = addressed_notice(message);
+        let params = &params;
         let Some(address) = self.address(params) else {
             return Ok(None);
         };
-        let Some(item) = pointer_string(params, &["/itemId", "/item_id", "/item/id"]) else {
+        let Some(item) = params.item_identity() else {
             return Ok(None);
         };
         if !self
@@ -627,16 +688,20 @@ impl CodexNormalization {
 
     /// Preserve typed item identity, content, outcome, and exact native error scope.
     fn activities(&mut self, message: &Value, workspace: &str) -> Result<Vec<AdapterActivity>> {
-        let method = message["method"].as_str().unwrap_or_default();
-        let params = message.get("params").unwrap_or(&Value::Null);
-        if method.eq_ignore_ascii_case("error")
-            || params.pointer("/item/type").and_then(Value::as_str) == Some("error")
-        {
-            return Ok(self.native_error(params)?);
+        let (method, params) = addressed_notice(message);
+        let params = &params;
+        let empty_item = NativeItemData::default();
+        let item_data = params.item.as_ref().unwrap_or(&empty_item);
+        let item_type = item_data.kind.text().unwrap_or_default();
+        if method.eq_ignore_ascii_case("error") || item_type == "error" {
+            return Ok(self.native_error(message)?);
         }
         let mut events = Vec::new();
-        let native_thread = pointer_string(params, &["/threadId", "/thread_id"]);
-        if let Some(usage) = context_usage(params) {
+        let native_thread = params.primary_thread();
+        let usage_report = Notification::<NativeUsageReport>::deserialize(message)
+            .map(|notice| notice.params)
+            .unwrap_or_default();
+        if let Some(usage) = context_usage(&usage_report) {
             let thread = native_thread
                 .as_ref()
                 .and_then(|thread| self.threads.get(thread))
@@ -646,10 +711,6 @@ impl CodexNormalization {
                 event: ThreadEvent::ContextUsage(usage),
             });
         }
-        let item_type = params
-            .pointer("/item/type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         if matches!(method, "item/started" | "item/completed") && item_type == "contextCompaction" {
             let thread = native_thread
                 .as_ref()
@@ -688,7 +749,7 @@ impl CodexNormalization {
         if method == "turn/started"
             && let (Some(thread), Some(turn)) = (
                 native_thread.as_ref(),
-                pointer_string(params, &["/turnId", "/turn/id"]),
+                first_identity([params.turn, params.turn_fields()[2]]),
             )
             && !self.turns.contains_key(&(thread.clone(), turn.clone()))
         {
@@ -722,9 +783,12 @@ impl CodexNormalization {
             return Ok(events);
         };
         if let Some(model) = params
-            .pointer("/turn/model")
-            .or_else(|| params.get("model"))
-            .and_then(Value::as_str)
+            .nested
+            .as_ref()
+            .map(|turn| turn.model)
+            .unwrap_or_default()
+            .or(params.model)
+            .text()
         {
             let model = ResolvedModel {
                 model_id: ModelId::new(model).map_err(|_| protocol_error())?,
@@ -735,14 +799,14 @@ impl CodexNormalization {
             }
         }
         if method == "rawResponseItem/completed" {
-            let raw = &params["item"];
+            let raw = item_data;
             if matches!(
-                raw["type"].as_str(),
+                raw.kind.text(),
                 Some("function_call_output" | "custom_tool_call_output")
             ) {
                 let call = raw
-                    .get("call_id")
-                    .and_then(Value::as_str)
+                    .call_id
+                    .text()
                     .filter(|call| !call.is_empty())
                     .ok_or_else(protocol_error)?;
                 if let Some(item) =
@@ -751,10 +815,7 @@ impl CodexNormalization {
                     && item.completed.is_none()
                     && let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
                 {
-                    let output = raw
-                        .get("output")
-                        .and_then(Value::as_str)
-                        .ok_or_else(protocol_error)?;
+                    let output = raw.output.text().ok_or_else(protocol_error)?;
                     match native_exec_reply(output)? {
                         NativeExecReply::Yielded {
                             process_id: observed,
@@ -777,22 +838,22 @@ impl CodexNormalization {
                 }
             }
         } else if method == "turn/completed" {
-            let outcome = terminal_outcome(&params["turn"])?;
+            let turn = params.nested.as_ref().ok_or_else(protocol_error)?;
+            let failure = match &turn.error {
+                Some(Observation::Known(failure)) => Some(failure),
+                _ => None,
+            };
+            let outcome = terminal_outcome(turn, failure)?;
             match self.terminal.entry(address.turn_id.clone()) {
                 Entry::Vacant(entry) => {
                     if let forge_provider_api::turn::TurnOutcome::Failed { error, .. } = outcome {
-                        let native = &params["turn"]["error"];
-                        let info = &native["codexErrorInfo"];
-                        let code = info.as_str().or_else(|| {
-                            let variant = info.as_object().filter(|value| value.len() == 1)?;
-                            variant.keys().next().map(String::as_str)
-                        });
+                        let code = failure.and_then(Failure::code);
                         tracing::error!(target: "forge::provider", event_name = "provider.turn.failed",
                             provider = "codex", method = "turn/completed", phase = "observation",
                             exchange_id = address.scope.exchange_id.as_str(),
                             turn_id = address.scope.turn_id.as_str(),
-                            thread_id = params["threadId"].as_str(), native_turn_id = params["turn"]["id"].as_str(),
-                            kind = ?error.kind(), code, error = native["message"].as_str());
+                            thread_id = params.thread.text(), native_turn_id = turn.id.text(),
+                            kind = ?error.kind(), code, error = failure.and_then(|failure|failure.message));
                     }
                     entry.insert((outcome, now_ms()));
                 }
@@ -867,7 +928,7 @@ impl CodexNormalization {
                 usage,
                 cumulative,
                 cumulative_total,
-            }) = usage_update(params)
+            }) = usage_update(&usage_report)
             {
                 // An unchanged cumulative total spends nothing, so a repeat that reaches a
                 // later turn belongs to the turn that first reported it.
@@ -907,7 +968,11 @@ impl CodexNormalization {
             }
         } else if matches!(method, "item/started" | "item/completed") && item_type == "userMessage"
         {
-            let native = pointer_string(params, &["/item/id"]).ok_or_else(protocol_error)?;
+            let native = params
+                .item
+                .as_ref()
+                .and_then(|item| first_identity([item.id]))
+                .ok_or_else(protocol_error)?;
             if !self.items.contains_key(&(
                 address.turn_id.clone(),
                 native.clone(),
@@ -915,31 +980,29 @@ impl CodexNormalization {
             )) {
                 self.abandon_streaming_drafts(&address, &mut events);
             }
-            let text = params
-                .pointer("/item/content")
-                .and_then(Value::as_array)
+            let parts = message_parts(message);
+            let text = parts
+                .content
                 .map(|content| {
                     content
                         .iter()
-                        .filter_map(|item| item.get("text").and_then(Value::as_str))
+                        .filter_map(|part| match part {
+                            MessagePart::Structured { text } => Some(*text),
+                            _ => None,
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 })
-                .or_else(|| {
-                    params
-                        .pointer("/item/text")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
+                .or_else(|| item_data.text.text().map(str::to_owned));
             self.message(
                 &address,
                 native,
                 ItemPart::Message,
                 ItemStart::UserMessage(UserMessageStart {
                     text: String::new(),
-                    submission_id: params
-                        .pointer("/item/clientId")
-                        .and_then(Value::as_str)
+                    submission_id: item_data
+                        .client_id
+                        .text()
                         .and_then(super::provider::submission_from_client_id),
                 }),
                 if method == "item/completed" {
@@ -952,20 +1015,16 @@ impl CodexNormalization {
         } else if method.eq_ignore_ascii_case("item/agentMessage/delta")
             || (matches!(method, "item/started" | "item/completed") && item_type == "agentMessage")
         {
-            let native = pointer_string(params, &["/itemId", "/item_id", "/item/id"])
-                .ok_or_else(protocol_error)?;
-            let classification = match params
-                .pointer("/item/phase")
-                .or_else(|| params.get("phase"))
-            {
-                None | Some(Value::Null) => MessageClassification::Unclassified,
-                Some(Value::String(phase)) if phase == "commentary" => {
+            let native = params.item_identity().ok_or_else(protocol_error)?;
+            let classification = match item_data.phase.or(params.phase) {
+                NativeField::Absent | NativeField::Null => MessageClassification::Unclassified,
+                NativeField::Text("commentary") => {
                     MessageClassification::Known(AgentMessageRole::Commentary)
                 }
-                Some(Value::String(phase)) if phase == "final_answer" => {
+                NativeField::Text("final_answer") => {
                     MessageClassification::Known(AgentMessageRole::Response)
                 }
-                Some(Value::String(_)) => {
+                NativeField::Text(_) => {
                     events.push(AdapterActivity::Warning(ProviderWarning {
                         scope: WarningScope::Turn {
                             thread_id: address.thread_id.clone(),
@@ -979,13 +1038,13 @@ impl CodexNormalization {
                     }));
                     MessageClassification::Unclassified
                 }
-                Some(_) => return Err(protocol_error().into()),
+                NativeField::Invalid(_) => return Err(protocol_error().into()),
             };
             let completed = method == "item/completed";
             let text = if method.ends_with("/delta") {
-                params["delta"].as_str()
+                params.delta.text()
             } else {
-                params.pointer("/item/text").and_then(Value::as_str)
+                item_data.text.text()
             };
             self.message(
                 &address,
@@ -1005,20 +1064,18 @@ impl CodexNormalization {
         } else if method.starts_with("item/reasoning/")
             || (matches!(method, "item/started" | "item/completed") && item_type == "reasoning")
         {
-            let native = pointer_string(params, &["/itemId", "/item_id", "/item/id"])
-                .ok_or_else(protocol_error)?;
+            let native = params.item_identity().ok_or_else(protocol_error)?;
             if method.ends_with("summaryTextDelta")
                 || method.ends_with("textDelta")
                 || method.ends_with("summaryPartAdded")
             {
                 let summary =
                     method.ends_with("summaryTextDelta") || method.ends_with("summaryPartAdded");
-                let index = params[if summary {
-                    "summaryIndex"
+                let index = if summary {
+                    params.summary_index
                 } else {
-                    "contentIndex"
-                }]
-                .as_u64()
+                    params.content_index
+                }
                 .ok_or_else(protocol_error)?;
                 self.message(
                     &address,
@@ -1036,17 +1093,13 @@ impl CodexNormalization {
                             ReasoningKind::Full
                         },
                     }),
-                    NativeTextObservation::Progress(params["delta"].as_str()),
+                    NativeTextObservation::Progress(params.delta.text()),
                     &mut events,
                 )?;
             } else if matches!(method, "item/started" | "item/completed") {
-                for (field, summary) in [("summary", true), ("content", false)] {
-                    for (index, text) in params["item"][field]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                    {
+                let parts = message_parts(message);
+                for (field, summary) in [(parts.summary, true), (parts.content, false)] {
+                    for (index, text) in field.into_iter().flatten().enumerate() {
                         let index = u64::try_from(index).map_err(|_| protocol_error())?;
                         self.message(
                             &address,
@@ -1065,13 +1118,9 @@ impl CodexNormalization {
                                 },
                             }),
                             if method == "item/completed" {
-                                NativeTextObservation::Completed(
-                                    text.as_str().or_else(|| text["text"].as_str()),
-                                )
+                                NativeTextObservation::Completed(text.text())
                             } else {
-                                NativeTextObservation::Progress(
-                                    text.as_str().or_else(|| text["text"].as_str()),
-                                )
+                                NativeTextObservation::Progress(text.text())
                             },
                             &mut events,
                         )?;
@@ -1080,14 +1129,11 @@ impl CodexNormalization {
             }
         } else if method == "item/commandExecution/terminalInteraction" {
             let native =
-                pointer_string(params, &["/itemId", "/item_id"]).ok_or_else(protocol_error)?;
-            let process = pointer_string(params, &["/processId", "/process_id"])
+                first_identity([params.item_key, params.item_id]).ok_or_else(protocol_error)?;
+            let process = first_identity([params.process, params.process_id])
                 .filter(|id| !id.is_empty())
                 .ok_or_else(protocol_error)?;
-            let stdin = params
-                .get("stdin")
-                .and_then(Value::as_str)
-                .ok_or_else(protocol_error)?;
+            let stdin = params.stdin.text().ok_or_else(protocol_error)?;
             let item = self
                 .items
                 .get_mut(&(address.turn_id.clone(), native, ItemPart::Tool))
@@ -1119,9 +1165,9 @@ impl CodexNormalization {
                     },
                 ));
             }
-        } else if is_tool_lifecycle_event(&method.to_ascii_lowercase(), params) {
+        } else if is_tool_lifecycle_event(&method.to_ascii_lowercase(), message) {
             let snapshot =
-                normalize_tool_activity(method, params, workspace)?.ok_or_else(protocol_error)?;
+                normalize_tool_activity(method, message, workspace)?.ok_or_else(protocol_error)?;
             // Replayed snapshots must derive the same outcome signature, so the answer stays.
             let declined_outcome = match self
                 .approval_refusals
@@ -1153,12 +1199,11 @@ impl CodexNormalization {
             if method == "item/started"
                 && snapshot.kind == NativeToolKind::Command
                 && snapshot.status == Some(ToolStatus::Running)
-                && params.pointer("/item/source").and_then(Value::as_str)
-                    == Some("unifiedExecStartup")
+                && item_data.source.text() == Some("unifiedExecStartup")
             {
-                let process_id = params
-                    .pointer("/item/processId")
-                    .and_then(Value::as_str)
+                let process_id = item_data
+                    .process_id
+                    .text()
                     .filter(|id| !id.is_empty())
                     .ok_or_else(protocol_error)?;
                 match &item.lifetime {
@@ -1178,19 +1223,13 @@ impl CodexNormalization {
             }
             if method == "item/started"
                 && snapshot.kind == NativeToolKind::Command
-                && params
-                    .pointer("/item/processId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !id.is_empty())
-                && params
-                    .pointer("/item/source")
-                    .and_then(Value::as_str)
-                    .is_none_or(|source| {
-                        !matches!(
-                            source,
-                            "agent" | "userShell" | "unifiedExecStartup" | "unifiedExecInteraction"
-                        )
-                    })
+                && item_data.process_id.text().is_some_and(|id| !id.is_empty())
+                && item_data.source.text().is_none_or(|source| {
+                    !matches!(
+                        source,
+                        "agent" | "userShell" | "unifiedExecStartup" | "unifiedExecInteraction"
+                    )
+                })
             {
                 item.lifetime = NativeItemLifetime::UnobservableProcess;
             }
@@ -1582,7 +1621,198 @@ fn finish_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    #[derive(serde::Serialize)]
+    struct Event<'a, P> {
+        method: &'a str,
+        params: P,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Delta<'a> {
+        thread_id: &'a str,
+        turn_id: &'a str,
+        item_id: &'a str,
+        delta: &'a str,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Interrupted {
+        thread_id: &'static str,
+        turn: End,
+    }
+
+    #[derive(serde::Serialize)]
+    struct End {
+        id: &'static str,
+        status: &'static str,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StreamError {
+        thread_id: &'static str,
+        turn_id: &'static str,
+        will_retry: bool,
+        error: Disconnect,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Disconnect {
+        message: &'static str,
+        codex_error_info: ErrorKind,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    enum ErrorKind {
+        ResponseStreamDisconnected {
+            #[serde(rename = "httpStatusCode")]
+            http_status_code: Option<u16>,
+        },
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ThreadError {
+        thread_id: &'static str,
+        message: &'static str,
+        error: NativeFailure,
+    }
+
+    #[derive(serde::Serialize)]
+    struct NativeFailure {
+        message: Explanation,
+        data: &'static str,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Explanation {
+        Text(&'static str),
+        Details { data: &'static str },
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename = "text")]
+    struct Text {
+        text: &'static str,
+    }
+
+    fn event(method: &str, params: impl serde::Serialize) -> Value {
+        serde_json::to_value(Event { method, params }).unwrap()
+    }
+
+    fn delta(method: &str, item_id: &str, delta: &str) -> Value {
+        event(
+            method,
+            Delta {
+                thread_id: "native",
+                turn_id: "turn",
+                item_id,
+                delta,
+            },
+        )
+    }
+
+    fn stream_error(will_retry: bool) -> Value {
+        event(
+            "error",
+            StreamError {
+                thread_id: "native",
+                turn_id: "turn",
+                will_retry,
+                error: Disconnect {
+                    message: "stream disconnected",
+                    codex_error_info: ErrorKind::ResponseStreamDisconnected {
+                        http_status_code: None,
+                    },
+                },
+            },
+        )
+    }
+
+    fn thread_error(message: Explanation) -> Value {
+        event(
+            "error",
+            ThreadError {
+                thread_id: "native",
+                message: "outer payload",
+                error: NativeFailure {
+                    message,
+                    data: "private payload",
+                },
+            },
+        )
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ItemEventParams<'a> {
+        thread_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<&'a str>,
+        item: Item<'a>,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "camelCase")]
+    enum Item<'a> {
+        ContextCompaction {
+            id: &'a str,
+        },
+        UserMessage {
+            id: &'a str,
+            content: [Text; 1],
+        },
+        #[serde(rename = "commandExecution")]
+        CommandEnded {
+            id: &'a str,
+            status: &'a str,
+            #[serde(rename = "aggregatedOutput")]
+            aggregated_output: &'a str,
+        },
+        #[serde(rename = "commandExecution")]
+        Process {
+            id: &'a str,
+            command: &'a str,
+            status: &'a str,
+            source: &'a str,
+            #[serde(rename = "processId")]
+            process_id: &'a str,
+        },
+        AgentMessage {
+            id: &'a str,
+            phase: Option<&'a str>,
+            text: Option<&'a str>,
+        },
+        CommandExecution {
+            id: &'a str,
+            command: String,
+            cwd: &'a str,
+            status: &'a str,
+            #[serde(rename = "exitCode")]
+            exit_code: Option<i32>,
+        },
+        #[serde(rename = "function_call_output")]
+        Output {
+            call_id: &'a str,
+            output: String,
+        },
+    }
+
+    fn item_event_frame(method: &str, item: Item<'_>) -> Value {
+        event(
+            method,
+            ItemEventParams {
+                thread_id: "native",
+                turn_id: Some("turn"),
+                item,
+            },
+        )
+    }
 
     /// Resolve in-turn compaction through its native turn even when the thread has older turns.
     #[test]
@@ -1597,22 +1827,29 @@ mod tests {
         let owner =
             normalization.admit_turn("native", "current", &InvocationScope::new(thread, "two"))?;
         for method in ["item/started", "item/completed"] {
-            let event = normalization.activities(
-                &json!({"method":method, "params":{
-                    "threadId":"native", "turnId":"current",
-                    "item":{"type":"contextCompaction","id":"compaction"}
-                }}),
-                "",
-            )?;
+            let frame = event(
+                method,
+                ItemEventParams {
+                    thread_id: "native",
+                    turn_id: Some("current"),
+                    item: Item::ContextCompaction { id: "compaction" },
+                },
+            );
+            let event = normalization.activities(&frame, "")?;
             assert_eq!(
                 normalization.activity_address(&event[0]),
                 Some(owner.clone())
             );
         }
         let event = normalization.activities(
-            &json!({"method":"item/completed", "params":{
-                "threadId":"native", "item":{"type":"contextCompaction","id":"unscoped"}
-            }}),
+            &event(
+                "item/completed",
+                ItemEventParams {
+                    thread_id: "native",
+                    turn_id: None,
+                    item: Item::ContextCompaction { id: "unscoped" },
+                },
+            ),
             "",
         )?;
         assert_eq!(normalization.activity_address(&event[0]), None);
@@ -1632,8 +1869,14 @@ mod tests {
     fn retained_message_refines_once_and_checks_terminal_replay() -> Result<()> {
         let (mut normalization, _) = admitted_turn()?;
         let notification = |method: &str, phase: Option<&str>, text: Option<&str>| {
-            json!({"method":method,"params":{"threadId":"native","turnId":"turn",
-                "item":{"type":"agentMessage","id":"message","phase":phase,"text":text}}})
+            item_event_frame(
+                method,
+                Item::AgentMessage {
+                    id: "message",
+                    phase,
+                    text,
+                },
+            )
         };
 
         let started = normalization.activities(&notification("item/started", None, None), "")?;
@@ -1690,9 +1933,16 @@ mod tests {
     fn tool_output_delta_retains_descriptor_and_terminal_output_is_authoritative() -> Result<()> {
         let (mut normalization, _) = admitted_turn()?;
         let start = normalization.activities(
-            &json!({"method":"item/started","params":{"threadId":"native","turnId":"turn",
-                "item":{"type":"commandExecution","id":"shell","command":"echo old","cwd":".",
-                    "status":"inProgress"}}}),
+            &item_event_frame(
+                "item/started",
+                Item::CommandExecution {
+                    id: "shell",
+                    command: "echo old".into(),
+                    cwd: ".",
+                    status: "inProgress",
+                    exit_code: None,
+                },
+            ),
             "",
         )?;
         let [
@@ -1714,8 +1964,7 @@ mod tests {
         };
 
         let delta = normalization.activities(
-            &json!({"method":"item/commandExecution/outputDelta","params":{
-                "threadId":"native","turnId":"turn","itemId":"shell","delta":"old"}}),
+            &delta("item/commandExecution/outputDelta", "shell", "old"),
             "",
         )?;
         assert!(
@@ -1727,9 +1976,14 @@ mod tests {
             "{delta:?}"
         );
 
-        let terminal = json!({"method":"item/completed","params":{"threadId":"native",
-            "turnId":"turn","item":{"type":"commandExecution","id":"shell","status":"completed",
-                "aggregatedOutput":""}}});
+        let terminal = item_event_frame(
+            "item/completed",
+            Item::CommandEnded {
+                id: "shell",
+                status: "completed",
+                aggregated_output: "",
+            },
+        );
         let completed = normalization.activities(&terminal, "")?;
         assert!(
             matches!(completed.as_slice(), [
@@ -1760,15 +2014,25 @@ mod tests {
         let (mut normalization, _) = admitted_turn()?;
         let mut output = CodexOutput::default();
         for notification in [
-            json!({"method":"item/started","params":{"threadId":"native","turnId":"turn",
-                "item":{"type":"agentMessage","id":"draft","phase":"final_answer","text":""}}}),
-            json!({"method":"item/agentMessage/delta","params":{"threadId":"native",
-                "turnId":"turn","itemId":"draft","delta":"A Bloom filter answers"}}),
-            json!({"method":"item/started","params":{"threadId":"native","turnId":"turn",
-                "item":{"type":"userMessage","id":"steer",
-                    "content":[{"type":"text","text":"Also mention the word anchor once."}]}}}),
-            json!({"method":"item/agentMessage/delta","params":{"threadId":"native",
-                "turnId":"turn","itemId":"draft","delta":" a narrow question"}}),
+            item_event_frame(
+                "item/started",
+                Item::AgentMessage {
+                    id: "draft",
+                    phase: Some("final_answer"),
+                    text: Some(""),
+                },
+            ),
+            delta("item/agentMessage/delta", "draft", "A Bloom filter answers"),
+            item_event_frame(
+                "item/started",
+                Item::UserMessage {
+                    id: "steer",
+                    content: [Text {
+                        text: "Also mention the word anchor once.",
+                    }],
+                },
+            ),
+            delta("item/agentMessage/delta", "draft", " a narrow question"),
         ] {
             normalization
                 .normalize(&notification, &mut output, None, "")
@@ -1796,11 +2060,6 @@ mod tests {
     #[test]
     fn only_an_error_codex_will_not_retry_is_attributed_to_the_turn() -> Result<()> {
         let (mut normalization, address) = admitted_turn()?;
-        let stream_error = |will_retry: bool| {
-            json!({"method":"error","params":{"threadId":"native","turnId":"turn",
-                "willRetry":will_retry,"error":{"message":"stream disconnected",
-                    "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}}})
-        };
         let retried = normalization.activities(&stream_error(true), "")?;
         assert!(retried.is_empty(), "{retried:#?}");
         let terminal = normalization.activities(&stream_error(false), "")?;
@@ -1815,21 +2074,20 @@ mod tests {
                 && error.kind() == ProviderFailureKind::Transport),
             "{terminal:#?}"
         );
-        for (message, expected) in [
+        for (frame, expected) in [
             (
-                json!("  unknown Ω\nsecond line "),
+                thread_error(Explanation::Text("  unknown Ω\nsecond line ")),
                 Some("  unknown Ω\nsecond line "),
             ),
-            (json!("  "), None),
-            (json!({"data": "private payload"}), None),
+            (thread_error(Explanation::Text("  ")), None),
+            (
+                thread_error(Explanation::Details {
+                    data: "private payload",
+                }),
+                None,
+            ),
         ] {
-            let events = normalization.activities(
-                &json!({"method":"error","params":{
-                    "threadId":"native","message":"outer payload",
-                    "error":{"message":message,"data":"private payload"}
-                }}),
-                "",
-            )?;
+            let events = normalization.activities(&frame, "")?;
             assert!(matches!(events.as_slice(), [AdapterActivity::Thread {
                 thread_id,
                 event: ThreadEvent::Error { message, .. },
@@ -1852,13 +2110,19 @@ mod tests {
         ] {
             for method in ["item/started", "item/completed"] {
                 let completed = method == "item/completed";
-                normalization.normalize(&json!({
-                    "method":method,"params":{"threadId":"native","turnId":"turn","item":{
-                        "type":"commandExecution","id":native_id,"command":format!("cat {path}"),
-                        "cwd":workspace,"status":if completed {status} else {"inProgress"},
-                        "exitCode":if completed {Some(exit_code)} else {None}
-                    }}
-                }), &mut output, None, &workspace).await?;
+                let frame = item_event_frame(
+                    method,
+                    Item::CommandExecution {
+                        id: native_id,
+                        command: format!("cat {path}"),
+                        cwd: &workspace,
+                        status: if completed { status } else { "inProgress" },
+                        exit_code: completed.then_some(exit_code),
+                    },
+                );
+                normalization
+                    .normalize(&frame, &mut output, None, &workspace)
+                    .await?;
             }
         }
         let reads = output
@@ -1895,7 +2159,19 @@ mod tests {
             ("42", true, false),
         ] {
             let (mut normalization, address) = admitted_turn()?;
-            normalization.activities(&json!({"method":"item/started","params":{"threadId":"native","turnId":"turn","item":{"type":"commandExecution","id":"command","command":"server","status":"inProgress","source":"unifiedExecStartup","processId":"42"}}}), "")?;
+            normalization.activities(
+                &item_event_frame(
+                    "item/started",
+                    Item::Process {
+                        id: "command",
+                        command: "server",
+                        status: "inProgress",
+                        source: "unifiedExecStartup",
+                        process_id: "42",
+                    },
+                ),
+                "",
+            )?;
             let output = if stdout_spoof {
                 "Wall time: 0.0100 seconds\nProcess exited with code 0\nOutput:\nProcess running with session ID 42".to_owned()
             } else {
@@ -1903,18 +2179,35 @@ mod tests {
                     "Chunk ID: native-chunk\nWall time: 0.0100 seconds\nProcess running with session ID {reported_process}\nOriginal token count: 2\nOutput:\nready"
                 )
             };
-            let result = normalization.activities(&json!({"method":"rawResponseItem/completed","params":{"threadId":"native","turnId":"turn","item":{"type":"function_call_output","call_id":"command","output":output}}}), "");
+            let result = normalization.activities(
+                &item_event_frame(
+                    "rawResponseItem/completed",
+                    Item::Output {
+                        call_id: "command",
+                        output,
+                    },
+                ),
+                "",
+            );
             assert_eq!(normalization.has_pending_background_tools(), expected);
             assert_eq!(result.is_ok(), reported_process == "42");
-            normalization.activities(&json!({"method":"turn/completed","params":{"threadId":"native","turn":{"id":"turn","status":"interrupted"}}}), "")?;
+            normalization.activities(
+                &event(
+                    "turn/completed",
+                    Interrupted {
+                        thread_id: "native",
+                        turn: End {
+                            id: "turn",
+                            status: "interrupted",
+                        },
+                    },
+                ),
+                "",
+            )?;
             assert!(!normalization.has_unresolved_sessions(&address));
             assert_eq!(normalization.has_pending_background_tools(), expected);
             if !expected {
-                let late_output = normalization.activities(&json!({
-                    "method":"rawResponseItem/completed","params":{"threadId":"native","turnId":"turn",
-                        "item":{"type":"function_call_output","call_id":"command",
-                            "output":"Chunk ID: native-chunk\nWall time: 0.0100 seconds\nProcess running with session ID 42\nOriginal token count: 2\nOutput:\nready"}}
-                }), "")?;
+                let late_output = normalization.activities(&item_event_frame("rawResponseItem/completed", Item::Output { call_id: "command", output: "Chunk ID: native-chunk\nWall time: 0.0100 seconds\nProcess running with session ID 42\nOriginal token count: 2\nOutput:\nready".into() }), "")?;
                 assert!(late_output.is_empty());
                 assert!(!normalization.has_pending_background_tools());
             }

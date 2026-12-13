@@ -4,6 +4,11 @@ use super::{
 };
 use anyhow::{Context, Result};
 use forge_buffer::{node::NodeKind, patch::BufferSnapshot};
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::configuration::ConfigureSession;
+use forge_harness::protocol::input::SessionStatus;
+use forge_harness::protocol::input::{ApplyInput, GetInput, InputAction, InputDelivery};
+use forge_harness::task::TaskStatus;
 use forge_harness::{
     exchange::{ExchangeOpening, ExchangeState},
     session::SessionStore,
@@ -16,7 +21,7 @@ use forge_test::Test;
 use forge_test::provider::step::{
     barrier, collection_barrier, commentary, read_file, response, tool,
 };
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 
 #[tokio::test]
 async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Result<()> {
@@ -54,10 +59,8 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         .await?;
     assert_saved_thought(&transcript.snapshot().await?);
     assert!(test.store.list_agent_task(&test.session)?.is_empty());
-    assert_eq!(
-        test.client.state(&test.session).await?["observed_agents"],
-        json!([])
-    );
+    let state = test.client.state(&test.session).await?;
+    assert!(state.observed_agents.is_empty());
     test.shutdown().await
 }
 
@@ -128,12 +131,9 @@ async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
     let store = &test.store;
     let first = client.hold(session).await?;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.command.apply",
-            json!({
-                "operation_id":"start","action":"goal","text":"Preserve the held provider"
-            }),
+            SessionCommand::goal("start", "Preserve the held provider"),
         )
         .await?;
     client.wait(session, &first).await?;
@@ -150,23 +150,21 @@ async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
         exchanges[1].opening,
         ExchangeOpening::TaskContinuation { .. }
     ));
-    let queue = client
-        .call(Some(session), "session.active.input.get", json!({}))
-        .await?;
-    let messages = queue["messages"]
-        .as_array()
-        .context("missing input queue")?;
+    let queue = client.rpc(Some(session), GetInput {}).await?;
+    let messages = queue.messages;
     assert_eq!(messages.len(), 1, "task input leaked into the shared queue");
-    assert_eq!(messages[0]["id"], "follow-up");
-    assert_eq!(messages[0]["delivery"], "queued");
+    assert_eq!(messages[0].id, "follow-up");
+    assert_eq!(messages[0].delivery(), InputDelivery::Queued);
     test.shutdown().await
 }
 
 #[tokio::test]
 async fn completed_goal_clears_the_task_after_collection() -> Result<()> {
-    let complete = tool("goal_complete", json!({"summary":"Goal finished"}));
+    let complete = GoalReport::Complete {
+        summary: "Goal finished",
+    };
     let (mut test, state) = collect_goal(complete, TestPromptTerminal::Completed).await?;
-    assert!(state["session"]["active_task"].is_null(), "{state}");
+    assert!(state.session.active_task.is_none());
     assert_eq!(
         test.chat("Continue after completion").await?.state(),
         ExchangeState::Complete
@@ -176,29 +174,46 @@ async fn completed_goal_clears_the_task_after_collection() -> Result<()> {
 
 #[tokio::test]
 async fn blocked_goal_reports_the_reason_after_collection() -> Result<()> {
-    let blocked = tool("goal_blocked", json!({"reason":"Needs external input"}));
+    let blocked = GoalReport::Blocked {
+        reason: "Needs external input",
+    };
     let (test, state) = collect_goal(blocked, TestPromptTerminal::Completed).await?;
-    assert_eq!(state["session"]["active_task"]["status"], "blocked");
-    assert_eq!(state["status"]["kind"], "blocked");
+    assert_eq!(state.task_status(), Some(TaskStatus::Blocked));
     assert_eq!(
-        state["status"]["reason"],
-        "the model reported: Needs external input"
+        state.status,
+        SessionStatus::Blocked {
+            reason: "the model reported: Needs external input".into(),
+        }
     );
     test.shutdown().await
 }
 
 #[tokio::test]
 async fn cancellation_discards_the_pending_goal_completion() -> Result<()> {
-    let complete = tool("goal_complete", json!({"summary":"Goal finished"}));
+    let complete = GoalReport::Complete {
+        summary: "Goal finished",
+    };
     let (test, state) = collect_goal(complete, TestPromptTerminal::Cancelled).await?;
-    assert_eq!(state["session"]["active_task"]["status"], "running");
+    assert_eq!(state.task_status(), Some(TaskStatus::Running));
     test.shutdown().await
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum GoalReport {
+    Complete { summary: &'static str },
+    Blocked { reason: &'static str },
+}
+
 async fn collect_goal(
-    request: TestPromptStep,
+    report: GoalReport,
     terminal: TestPromptTerminal,
-) -> Result<(Test, serde_json::Value)> {
+) -> Result<(Test, forge_harness::protocol::input::ActiveState)> {
+    let method = match report {
+        GoalReport::Complete { .. } => "goal_complete",
+        GoalReport::Blocked { .. } => "goal_blocked",
+    };
+    let request = tool(method, serde_json::to_value(report)?);
     let mut test = Test::new().await?;
     let expected = if terminal == TestPromptTerminal::Cancelled {
         ExchangeState::Interrupted
@@ -219,21 +234,15 @@ async fn collect_goal(
     let client = &mut test.client;
     let session = &test.session;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.goal.set",
-            json!({
-                "operation_id":"start","text":"Preserve the held provider"
-            }),
+            SessionCommand::goal("start", "Preserve the held provider"),
         )
         .await?;
     for barrier in ["goal-requested", "goal-collected"] {
         client.wait(session, barrier).await?;
         let state = client.state(session).await?;
-        assert_eq!(
-            state["session"]["active_task"]["status"], "running",
-            "{barrier}"
-        );
+        assert_eq!(state.task_status(), Some(TaskStatus::Running), "{barrier}");
         client.release(session, barrier).await?;
     }
     assert_eq!(settled(&test.store, session, 1).await?[0].state(), expected);
@@ -250,23 +259,24 @@ async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
     let first = client.hold_turn(session).await?;
     let last = client.hold(session).await?;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.input.apply",
-            json!({
-                "id":"submit-compact", "action":{"kind":"compact","id":"compact"}
-            }),
+            ApplyInput::new(
+                "submit-compact",
+                InputAction::Compact {
+                    id: "compact".into(),
+                },
+            ),
         )
         .await?;
     let queue = client
         .queue(session, "last", "Start after compaction")
         .await?;
-    let queued: Vec<_> = queue["messages"]
-        .as_array()
-        .context("missing input queue")?
+    let queued: Vec<_> = queue
+        .messages
         .iter()
-        .filter(|message| message["delivery"] == "queued")
-        .filter_map(|message| message["id"].as_str())
+        .filter(|message| message.delivery() == InputDelivery::Queued)
+        .map(|message| message.id.as_str())
         .collect();
     assert_eq!(queued, ["compact", "last"]);
     let successful_compactions = || -> Result<usize> {
@@ -296,39 +306,37 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
     let store = &test.store;
     let session = Some(id.as_str());
     client
-        .call(
-            session,
-            "session.active.configure",
-            json!({"subagent_tools":true}),
-        )
+        .rpc(session, ConfigureSession::default().subagent_tools(true))
         .await?;
-    client
-        .call(
-            session,
-            "session.active.agent.start",
-            json!({
-                "operation_id":"child-source-spawn", "profile":"worker", "text":"Inspect",
-                "attachments":["child & source.txt"], "selection":{"model":"mock-alternate"}
-            }),
-        )
-        .await?;
-    let child = store
-        .list_agent_task(id)?
-        .into_iter()
-        .next()
-        .context("spawn assignment missing")?
-        .agent_id;
+    use forge_harness::{
+        agent::{AgentPromptSelection, SpawnAgentRequest},
+        protocol::agent::{FollowUp, StartAgent},
+    };
+    let mut start = StartAgent::new(
+        "child-source-spawn",
+        SpawnAgentRequest {
+            profile: Some("worker".into()),
+            text: "Inspect".into(),
+            access: None,
+        },
+    );
+    start.attachments = vec!["child & source.txt".into()];
+    start.selection = Some(AgentPromptSelection {
+        model: Some("mock-alternate".into()),
+        ..Default::default()
+    });
+    let child = client.rpc(session, start).await?.agent.id;
     assert_ne!(
         store.load_session(id)?.context("parent missing")?.model,
         "mock-alternate"
     );
-    let followup = json!({
-        "operation_id":"child-source-followup","target":child,"message":"Use this source",
-        "attachments":["child & source.txt"],"selection":{"model":"mock-model"}
+    let mut followup = FollowUp::new("child-source-followup", &child, "Use this source");
+    followup.prompt.attachments = vec!["child & source.txt".into()];
+    followup.selection = Some(AgentPromptSelection {
+        model: Some("mock-model".into()),
+        ..Default::default()
     });
-    client
-        .call(session, "session.active.agent.followup", followup.clone())
-        .await?;
+    client.rpc(session, followup.clone()).await?;
     let assignments = store.list_agent_task(id)?;
     assert_eq!(assignments.len(), 2);
     for task in &assignments {
@@ -349,9 +357,7 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
         "mock-alternate"
     );
     std::fs::remove_file(source)?;
-    client
-        .call(session, "session.active.agent.followup", followup)
-        .await?;
+    client.rpc(session, followup).await?;
     assert_eq!(store.list_agent_task(id)?.len(), 2);
     test.shutdown().await
 }
@@ -360,18 +366,19 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
 async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
     let mut test = Test::new().await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"subagent_tools":true}),
+            ConfigureSession::default().subagent_tools(true),
         )
         .await?;
     test.provider()
         .turn([tool(
             "agent_spawn",
-            json!({
-                "profile":"worker","text":"Inspect the entry point."
-            }),
+            serde_json::to_value(forge_harness::agent::SpawnAgentRequest {
+                profile: Some("worker".into()),
+                text: "Inspect the entry point.".into(),
+                access: None,
+            })?,
         )])
         .await?;
     let parent = test.chat("Delegate an investigation.").await?;
@@ -383,7 +390,10 @@ async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
     test.shutdown().await?;
     let mut test = resume.await?;
     test.client
-        .call(Some(&test.session), "session.exchange.list", json!({}))
+        .rpc(
+            Some(&test.session),
+            forge_harness::protocol::history::ListExchanges {},
+        )
         .await?;
     let child = test
         .store
@@ -400,8 +410,13 @@ async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
     let action = transcript
         .activate(&main, &format!("{agents}:{}", child.id))
         .await?;
-    assert_eq!(action["kind"], "agent_exchange");
-    assert_eq!(action["exchange_id"], child.id);
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Selection {
+        AgentExchange { exchange_id: String },
+    }
+    let Selection::AgentExchange { exchange_id } = action;
+    assert_eq!(exchange_id, child.id);
     let prompt = format!("{}:prompt", child.id);
     let shows_child = |frame: &BufferSnapshot| frame.block.iter().any(|block| block.id.0 == prompt);
     assert!(!shows_child(&main));

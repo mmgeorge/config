@@ -58,7 +58,7 @@ pub(crate) enum SessionOwnerUnavailable {
 }
 
 /// Represents an active session lease held by another Neovim client.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SessionLeaseConflict {
     /// Identity of the session held by the other owner.
     pub session_id: String,

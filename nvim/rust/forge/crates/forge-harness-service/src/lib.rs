@@ -19,8 +19,37 @@ use forge_protocol::{
     outbound::MessageSender,
 };
 use forge_syntax::syntax::SourceAnalysis;
-use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{sync::Arc, time::Duration};
+
+#[derive(Serialize)]
+struct GeneratedText {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Empty {}
+
+#[derive(Serialize)]
+struct UnavailableTerminals {
+    supported: bool,
+    reason: &'static str,
+    terminal: [(); 0],
+}
+
+#[derive(Serialize)]
+struct ProviderRegistry {
+    default_provider: forge_provider_api::ProviderId,
+    providers: Vec<forge_provider_api::registration::ProviderRegistration>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ShutdownReply {
+    Shutdown(bool),
+    Stopped(bool),
+}
 
 /// Carry the validated question payload through transport admission.
 pub struct PreparedQuestionRequest(SessionQuestion);
@@ -112,21 +141,27 @@ impl HarnessService {
             return Ok(result);
         }
         match request {
-            PresentationRequest::Recap { model } => {
-                Ok(json!({"text":document.generate(TextGeneration::Recap, model).await?}))
-            }
+            PresentationRequest::Recap { model } => Ok(serde_json::to_value(GeneratedText {
+                text: document.generate(TextGeneration::Recap, model).await?,
+            })?),
             PresentationRequest::SessionName { model } => {
-                Ok(json!({"text":document.generate(TextGeneration::SessionName, model).await?}))
+                Ok(serde_json::to_value(GeneratedText {
+                    text: document
+                        .generate(TextGeneration::SessionName, model)
+                        .await?,
+                })?)
             }
             PresentationRequest::TerminateTerminal { id } => {
                 document.terminate_terminal(id).await?;
-                Ok(json!({}))
+                Ok(serde_json::to_value(Empty {})?)
             }
             PresentationRequest::BackgroundTerminals => match document.terminals().await? {
                 Some(snapshot) => Ok(serde_json::to_value(snapshot)?),
-                None => Ok(
-                    json!({"supported":false,"reason":"Provider does not expose background terminal inventory","terminal":[]}),
-                ),
+                None => Ok(serde_json::to_value(UnavailableTerminals {
+                    supported: false,
+                    reason: "Provider does not expose background terminal inventory",
+                    terminal: [],
+                })?),
             },
             request => document.render(request).await,
         }
@@ -156,42 +191,27 @@ impl HarnessService {
     ) -> Result<Option<PreparedQuestionRequest>> {
         let method = RuntimeMethod::decode(&request.method)?;
         if method == RuntimeMethod::SessionQuestionAnswerBatch {
-            let batch = SessionQuestion::batch(std::mem::take(&mut request.params))?;
-            request.method = "session.active.question.answer".into();
-            request.params = json!({"batch": &batch});
-            return Ok(Some(PreparedQuestionRequest(batch)));
-        }
-        if matches!(
-            method,
-            RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
-        ) && let Some(command) = request.params.get("command")
-        {
-            let command = SessionQuestion::command(command)?;
-            request.method = "session.active.question.answer".into();
-            return Ok(Some(PreparedQuestionRequest(command)));
+            return Ok(Some(PreparedQuestionRequest(
+                SessionQuestion::prepare_batch(request)?,
+            )));
         }
         if matches!(
             method,
             RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
         ) {
-            normalize_operation_id(&mut request.params);
-            return Ok(None);
-        }
-        let mut candidate = request.clone();
-        normalize_operation_id(&mut candidate.params);
-        if method == RuntimeMethod::SessionQuestionContinue {
-            request.params = candidate.params;
-            return Ok(None);
-        }
-        *request = match service::task_request(&candidate)? {
-            Some(mut task) => {
-                if let Some(identity) = candidate.params.get("_command") {
-                    task.params["_command"] = identity.clone();
-                }
-                task
+            if let Some(command) = SessionQuestion::prepare_command(request)? {
+                return Ok(Some(PreparedQuestionRequest(command)));
             }
-            None => candidate,
-        };
+            normalize_operation_id(request)?;
+            return Ok(None);
+        }
+        normalize_operation_id(request)?;
+        if method != RuntimeMethod::SessionQuestionContinue
+            && let Some(task) = service::task_request(request)?
+        {
+            // SessionCommand carries the command identity through canonicalization.
+            *request = task;
+        }
         Ok(None)
     }
 
@@ -241,7 +261,11 @@ impl HarnessService {
     ) -> Result<()> {
         let method = RuntimeMethod::decode(&request.method)?;
         // Commands must pass through the coordinator even when their method is host-scoped.
-        if request.params.get("_command").is_none() {
+        if CommandPresence::deserialize(&request.params)
+            .unwrap_or_default()
+            .command
+            .is_none()
+        {
             if method == RuntimeMethod::SessionPreview {
                 let history = self.sessions.history(sink).await?;
                 let preview = history.preview(request.id, request.params).await?;
@@ -263,18 +287,18 @@ impl HarnessService {
                 let initialized = self.sessions.initialized().await;
                 self.sessions.shutdown(Duration::from_secs(2)).await?;
                 let result = if initialized {
-                    json!({"shutdown":true})
+                    ShutdownReply::Shutdown(true)
                 } else {
-                    json!({"stopped":true})
+                    ShutdownReply::Stopped(true)
                 };
                 sink.send_terminal_response(Response::success(request.id, result)?)?;
                 return Ok(());
             }
             if method == RuntimeMethod::ProviderRegistryList {
-                let result = json!({
-                    "default_provider": self.sessions.providers.default_id(),
-                    "providers": self.sessions.providers.descriptors(),
-                });
+                let result = ProviderRegistry {
+                    default_provider: self.sessions.providers.default_id(),
+                    providers: self.sessions.providers.descriptors(),
+                };
                 sink.send_response(Response::success(request.id, result)?)
                     .await?;
                 return Ok(());
@@ -282,11 +306,14 @@ impl HarnessService {
             if matches!(
                 method,
                 RuntimeMethod::SettingsProviderGet | RuntimeMethod::SettingsProviderSet
-            ) && let Some(root) = request.params.get("data_root").and_then(Value::as_str)
+            ) && let Some(root) =
+                forge_harness::protocol::settings::GetProvider::deserialize(&request.params)
+                    .ok()
+                    .and_then(|query| query.data_root)
             {
-                let provider =
-                    self.sessions
-                        .provider_preference(Path::new(root), method, &request.params)?;
+                let provider = self
+                    .sessions
+                    .provider_preference(&root, method, &request.params)?;
                 sink.send_response(report_response(
                     request.id,
                     service::SharedReport::ProviderPreference(provider),
@@ -315,62 +342,119 @@ impl HarnessService {
     }
 }
 
+/// Presence includes null and malformed identities, which still require coordinator validation.
+#[derive(Default, Deserialize)]
+struct CommandPresence {
+    #[serde(default, rename = "_command", deserialize_with = "supplied")]
+    command: Option<serde::de::IgnoredAny>,
+}
+
+fn supplied<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
+    serde::de::IgnoredAny::deserialize(input).map(Some)
+}
+
 /// Use the caller's command identity unless the operation already has an explicit one.
-fn normalize_operation_id(params: &mut Value) {
-    if params.get("operation_id").is_none()
-        && let Some(id) = params.pointer("/_command/id").and_then(Value::as_str)
-    {
-        params["operation_id"] = json!(id);
+fn normalize_operation_id(request: &mut Request) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Command<'a> {
+        id: &'a str,
     }
+    #[derive(Deserialize)]
+    struct Operation<'a> {
+        #[serde(default, deserialize_with = "supplied")]
+        operation_id: Option<serde::de::IgnoredAny>,
+        #[serde(borrow, rename = "_command")]
+        command: Command<'a>,
+    }
+    #[derive(Serialize)]
+    struct IdentifiedOperation<'a> {
+        #[serde(flatten)]
+        params: &'a Value,
+        operation_id: &'a str,
+    }
+    if let Ok(Operation {
+        operation_id: None,
+        command,
+    }) = Operation::deserialize(&request.params)
+    {
+        request.params = serde_json::to_value(IdentifiedOperation {
+            params: &request.params,
+            operation_id: command.id,
+        })?;
+    }
+    Ok(())
 }
 
 /// Encode the report while Harness still holds admission and any command response observer.
 fn report_response(id: u64, report: service::SharedReport) -> Result<Response> {
+    use forge_harness::protocol::settings::{
+        FeatureReport, ProviderPreference, SettingsReceipt, SettingsState,
+    };
     use service::SharedReport;
     Ok(match report {
         SharedReport::Sessions(sessions) => Response::success(id, sessions)?,
         SharedReport::Usage(usage) => Response::success(id, usage)?,
         SharedReport::Performance(samples) => Response::success(id, samples)?,
         SharedReport::ProviderPreference(provider) => {
-            Response::success(id, json!({"provider":provider}))?
+            Response::success(id, ProviderPreference { provider })?
         }
         SharedReport::ProviderFeatures { revision, features } => Response::success(
             id,
-            json!({
-                "revision": revision,
-                "provider_features": features,
-            }),
+            FeatureReport {
+                revision,
+                provider_features: features,
+            },
         )?,
         SharedReport::SavedSettings {
             revision,
             operation,
-        } => {
-            let mut result = json!({"state":"saved","revision":revision});
-            if let Some(operation) = operation {
-                result["id"] = json!(operation);
-            }
-            Response::success(id, result)?
-        }
+        } => Response::success(
+            id,
+            SettingsReceipt {
+                state: SettingsState::Saved,
+                revision: Some(revision),
+                id: operation,
+            },
+        )?,
     })
 }
 
 /// Preserve legacy undo fields while attaching the complete durable receipt.
 fn command_response(method: RuntimeMethod, completion: service::CommandCompletion) -> Value {
-    let service::CommandCompletion {
-        id,
-        mut body,
-        receipt,
-    } = completion;
-    if method == RuntimeMethod::SessionCommandApply {
-        body["id"] = json!(id);
-        body["operation_id"] = json!(id);
-        body["state"] = json!("completed");
-        body["action"] = json!("undo");
+    #[derive(Serialize)]
+    struct UndoCompletion<'a> {
+        id: &'a str,
+        operation_id: &'a str,
+        #[serde(flatten)]
+        state: forge_harness::protocol::CommandCompletionState,
+        action: &'static str,
     }
-    if let Some(object) = body.as_object_mut() {
-        object.insert("command_result".into(), receipt);
+    #[derive(Serialize)]
+    struct CommandResponse<'a> {
+        #[serde(flatten)]
+        body: &'a Value,
+        #[serde(flatten)]
+        undo: Option<UndoCompletion<'a>>,
+        command_result: &'a Value,
     }
-    body
+    let service::CommandCompletion { id, body, receipt } = completion;
+    if !body.is_object() {
+        return body;
+    }
+    let undo = (method == RuntimeMethod::SessionCommandApply).then_some(UndoCompletion {
+        id: &id,
+        operation_id: &id,
+        state: forge_harness::protocol::CommandCompletionState::Completed,
+        action: "undo",
+    });
+    serde_json::to_value(CommandResponse {
+        body: &body,
+        undo,
+        command_result: &receipt,
+    })
+    .expect("completed command bodies and receipts already contain JSON")
 }
 
 fn initialize_failure(request_id: u64, error: &anyhow::Error) -> Response {
@@ -393,6 +477,6 @@ pub fn session_lease_conflict_response(request_id: u64, error: &anyhow::Error) -
         request_id,
         "session_lease_conflict",
         conflict.to_string(),
-        json!({"session_id": conflict.session_id}),
+        serde_json::to_value(conflict).expect("session lease conflicts contain a single identity"),
     ))
 }

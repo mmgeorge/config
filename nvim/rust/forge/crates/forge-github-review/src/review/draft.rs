@@ -10,8 +10,7 @@ use sha2::{Digest, Sha256};
 use super::ReviewDocument;
 use crate::comments::{CommentAnchor, CommentId, CommentRecord};
 
-/// Stored top-level draft fields, read under the draft-file lock.
-pub(crate) type DraftFields = serde_json::Map<String, serde_json::Value>;
+pub(crate) use forge_github::draft::DraftFields;
 
 /// Content identity of the authored draft and its submission state.
 /// It is the lowercase hexadecimal SHA-256 of the authored projection of the stored draft, so it
@@ -144,117 +143,183 @@ pub(crate) enum DraftWrite {
     Frozen,
 }
 
-/// Content revision of the authored projection of stored draft fields.
-/// The projection holds the summary text, every non-deleted authored comment's identity, anchor,
-/// reply parent, and text, and the retained submission operation identity.
+#[derive(Serialize)]
+struct AuthoredProjection<'a> {
+    summary: &'a str,
+    comments: Vec<AuthoredComment<'a>>,
+    submission: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AuthoredComment<'a> {
+    identity: Option<CommentId>,
+    anchor: Option<CommentAnchor>,
+    reply_to: Option<CommentId>,
+    text: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct SummaryText<'a> {
+    #[serde(borrow)]
+    summary: DraftText<'a>,
+}
+
+#[derive(Deserialize)]
+struct DraftText<'a> {
+    text: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RevisionEntry<'a> {
+    identity: Option<CommentId>,
+    record: RevisionRecord,
+    #[serde(borrow)]
+    field: Option<DraftText<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RevisionRecord {
+    remote: Option<serde::de::IgnoredAny>,
+    anchor: Option<CommentAnchor>,
+    reply_to: Option<CommentId>,
+    #[serde(default)]
+    deleted: bool,
+}
+
+#[derive(Deserialize)]
+struct RevisionSource<'a> {
+    #[serde(borrow)]
+    batched: Option<SummaryText<'a>>,
+    #[serde(default, borrow)]
+    native_comments: Vec<RevisionEntry<'a>>,
+    #[serde(borrow)]
+    batched_operation: Option<&'a str>,
+}
+
+/// Hash only the authored summary, live draft comments and retained submission identity.
+/// Other owners can publish progress or remote comments without invalidating an editor.
 pub(crate) fn draft_revision(stored: &DraftFields) -> Result<ReviewDraftRevision> {
-    let summary = stored
-        .get("batched")
-        .and_then(|batched| batched.get("summary"))
-        .and_then(|summary| summary.get("text"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let mut comments = Vec::new();
-    if let Some(entries) = stored
-        .get("native_comments")
-        .and_then(serde_json::Value::as_array)
-    {
-        for entry in entries {
-            let record = entry
-                .get("record")
-                .context("stored comment has no record")?;
-            let deleted = record
-                .get("deleted")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if !is_authored_entry(entry) || deleted {
-                continue;
+    let source: RevisionSource = stored.project()?;
+    let summary = source.batched.map_or("", |batched| batched.summary.text);
+    let comments = source
+        .native_comments
+        .into_iter()
+        .filter_map(|entry| {
+            let record = entry.record;
+            if record.remote.is_some() || record.anchor.is_none() || record.deleted {
+                return None;
             }
-            comments.push(serde_json::json!({
-                "identity": entry.get("identity"),
-                "anchor": record.get("anchor"),
-                "reply_to": record.get("reply_to"),
-                "text": entry.get("field").and_then(|field| field.get("text")),
-            }));
-        }
-    }
-    let projection = serde_json::json!({
-        "summary": summary,
-        "comments": comments,
-        "submission": stored.get("batched_operation").filter(|value| !value.is_null()),
-    });
+            Some(AuthoredComment {
+                identity: entry.identity,
+                anchor: record.anchor,
+                reply_to: record.reply_to,
+                text: entry.field.map(|field| field.text),
+            })
+        })
+        .collect();
+    // Preserve the historical JSON map key order, including keys inside comment anchors.
+    let projection = serde_json::to_value(AuthoredProjection {
+        summary,
+        comments,
+        submission: source.batched_operation,
+    })?;
     let bytes = serde_json::to_vec(&projection)?;
     Ok(ReviewDraftRevision(hex::encode(Sha256::digest(bytes))))
 }
 
-/// Report whether a stored `native_comments` entry is a draft inline comment or reply.
-fn is_authored_entry(entry: &serde_json::Value) -> bool {
-    let record = entry.get("record");
-    record
-        .and_then(|record| record.get("remote"))
-        .is_none_or(serde_json::Value::is_null)
-        && record
-            .and_then(|record| record.get("anchor"))
-            .is_some_and(|anchor| !anchor.is_null())
+#[derive(Deserialize, Serialize)]
+struct SavedSummary {
+    summary: super::ReviewField,
+    // Keep the original mode and all legacy markers when editing only the text.
+    #[serde(flatten)]
+    metadata: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct PublishedPatch {
+    pr_fields: super::ReviewSnapshot,
+    pr_pending: Vec<super::restore::PendingPrField>,
+    pr_operation: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AuthoredPatch<'a> {
+    batched: Option<super::StoredSummary>,
+    batched_operation: Option<String>,
+    batched_capture: Option<std::borrow::Cow<'a, super::ReviewMutation>>,
+}
+
+#[derive(Serialize)]
+struct ViewedPatch<'a> {
+    review_progress_v2: Option<super::StoredProgress<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SummaryPatch<T> {
+    batched: T,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+pub(super) struct Comments<T = super::StoredComment> {
+    #[serde(default)]
+    pub(super) native_comments: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct DocumentSource {
+    #[serde(default)]
+    pr_fields: SavedDocument,
+}
+
+#[derive(Default, Deserialize)]
+struct SavedDocument {
+    document: Option<super::DocumentId>,
 }
 
 /// Stored fields one owner replaces, applied under the draft-file lock without touching other owners.
 pub(crate) struct OwnedDraftPatch {
-    /// Owner whose stored fields this patch replaces.
     owner: DraftOwner,
-    /// Replacement values for that owner's fields.
     fields: DraftFields,
+    comments: Option<Vec<super::StoredComment>>,
 }
 
 impl OwnedDraftPatch {
-    /// Mutable owned fields, for adjusting one entry before the write.
-    pub(crate) fn fields_mut(&mut self) -> &mut DraftFields {
-        &mut self.fields
+    /// Settle the captured PR fields without replacing any comment or draft entry.
+    pub(crate) fn settled_fields(
+        resource: &forge_github::recovery::RecoveryResource,
+        snapshot: super::ReviewSnapshot,
+    ) -> Result<Self> {
+        let mut fields = DraftFields::new(resource.repository.repository_name(), resource.number);
+        fields.apply(PublishedPatch {
+            pr_fields: snapshot,
+            pr_pending: Vec::new(),
+            pr_operation: None,
+        })?;
+        Ok(Self {
+            owner: DraftOwner::Published,
+            fields,
+            comments: None,
+        })
     }
 
-    /// Replace this owner's stored fields and keep every other owner's fields.
-    /// `native_comments` holds both published and authored entries, so it is merged per entry.
+    /// Published comments and local drafts share one list. Replace only this owner's entries.
     pub(crate) fn apply(self, stored: &mut DraftFields) -> Result<()> {
-        let authored = self.owner == DraftOwner::Authored;
-        for (key, value) in self.fields {
-            if key == "native_comments" {
-                let incoming = value
-                    .as_array()
-                    .context("owned comment entries are not a list")?;
-                let replaced: std::collections::BTreeSet<u64> = incoming
-                    .iter()
-                    .filter_map(|entry| entry.get("identity").and_then(serde_json::Value::as_u64))
-                    .collect();
-                let mut entries: Vec<serde_json::Value> = stored
-                    .get("native_comments")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .filter(|entry| {
-                                is_authored_entry(entry) != authored
-                                    && !entry
-                                        .get("identity")
-                                        .and_then(serde_json::Value::as_u64)
-                                        .is_some_and(|identity| replaced.contains(&identity))
-                            })
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                entries.extend(incoming.iter().cloned());
-                entries.sort_by_key(|entry| {
-                    entry
-                        .get("identity")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                });
-                stored.insert(key, serde_json::Value::Array(entries));
-                continue;
-            }
-            stored.insert(key, value);
+        if let Some(incoming) = self.comments {
+            let authored = self.owner == DraftOwner::Authored;
+            let replaced: std::collections::BTreeSet<_> =
+                incoming.iter().map(|entry| entry.identity).collect();
+            let mut entries = stored.project::<Comments>()?.native_comments;
+            entries.retain(|entry| {
+                entry.authored() != authored && !replaced.contains(&entry.identity)
+            });
+            entries.extend(incoming);
+            entries.sort_by_key(|entry| entry.identity);
+            stored.apply(Comments {
+                native_comments: entries,
+            })?;
         }
-        Ok(())
+        stored.merge(self.fields)
     }
 }
 
@@ -296,84 +361,79 @@ impl PreparedDraftOperation {
         if draft_revision(stored)? != self.expected {
             return Ok(DraftWrite::Conflict);
         }
-        if stored_submission_operation(stored).is_some() {
+        if stored_submission_operation(stored)?.is_some() {
             return Ok(DraftWrite::Frozen);
         }
-        // Restoration ignores the stored field's document identity, which changes on every host
-        // start, so any recorded identity serves; a draft-only file has none yet.
-        let document = stored
-            .get("pr_fields")
-            .and_then(|fields| fields.get("document"))
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::String("review".into()));
         match &self.change {
             PreparedDraftChange::Summary { text } => {
-                let summary = stored
-                    .get_mut("batched")
-                    .and_then(|batched| batched.get_mut("summary"))
-                    .context("stored review has no summary")?;
-                summary["text"] = text.clone().into();
-                summary["baseline"] = text.clone().into();
-                summary["dirty"] = false.into();
+                let mut batched = stored
+                    .project::<SummaryPatch<SavedSummary>>()
+                    .context("stored review has no summary")?
+                    .batched;
+                let field = &mut batched.summary;
+                field.text.clone_from(text);
+                field.baseline.clone_from(text);
+                field.dirty = false;
+                stored.apply(SummaryPatch { batched })?;
             }
             PreparedDraftChange::Upsert {
                 comment,
                 record,
                 text,
             } => {
-                let entries = stored
-                    .entry("native_comments")
-                    .or_insert_with(|| serde_json::json!([]))
-                    .as_array_mut()
-                    .context("stored comments are not a list")?;
-                if let Some(existing) = entries.iter_mut().find(|candidate| {
-                    candidate
-                        .get("identity")
-                        .and_then(serde_json::Value::as_u64)
-                        == Some(comment.0)
-                }) {
-                    ensure!(is_authored_entry(existing), "stored comment is not a draft");
-                    existing["field"]["text"] = text.clone().into();
-                    existing["field"]["baseline"] = text.clone().into();
-                    existing["field"]["dirty"] = false.into();
+                let mut entries = stored.project::<Comments>()?.native_comments;
+                if let Some(existing) = entries.iter_mut().find(|entry| entry.identity == *comment)
+                {
+                    ensure!(existing.authored(), "stored comment is not a draft");
+                    existing.field.text.clone_from(text);
+                    existing.field.baseline.clone_from(text);
+                    existing.field.dirty = false;
                 } else {
-                    // The stored field is the pristine state `commit_local_draft` creates in memory.
-                    let region = format!("comment-{}/body", comment.0);
-                    let mut stored_record = serde_json::to_value(record)?;
-                    stored_record["region"] = region.clone().into();
-                    let entry = serde_json::json!({"identity": comment, "record": stored_record,
-                        "field": {"document": document, "comment": comment, "region": region,
-                            "revision": 0, "sequence": 0, "text": text, "baseline": text,
-                            "conflict": null, "dirty": false, "uncertain": false, "saving": false,
-                            "deleted": false, "viewer_did_author": true,
-                            "anchor": record.anchor, "reply_to": record.reply_to},
-                        "target": null});
-                    entries.push(entry);
-                    entries.sort_by_key(|entry| {
-                        entry
-                            .get("identity")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0)
+                    // Draft-only files have no prior document. Restoration assigns the live identity.
+                    let document = stored
+                        .project::<DocumentSource>()?
+                        .pr_fields
+                        .document
+                        .unwrap_or_else(|| super::DocumentId("review".into()));
+                    let field = super::ReviewCommentSnapshot {
+                        document,
+                        comment: *comment,
+                        region: record.region.clone(),
+                        revision: super::RegionRevision(0),
+                        sequence: super::EditSequence(0),
+                        text: text.clone(),
+                        baseline: text.clone(),
+                        conflict: None,
+                        dirty: false,
+                        uncertain: false,
+                        saving: false,
+                        deleted: false,
+                        viewer_did_author: true,
+                        anchor: record.anchor.clone(),
+                        reply_to: record.reply_to,
+                    };
+                    entries.push(super::StoredComment {
+                        identity: *comment,
+                        record: record.clone(),
+                        field,
+                        target: None,
                     });
+                    entries.sort_by_key(|entry| entry.identity);
                 }
+                stored.apply(Comments {
+                    native_comments: entries,
+                })?;
             }
             PreparedDraftChange::Delete { comment } => {
-                let entry = stored
-                    .get_mut("native_comments")
-                    .and_then(serde_json::Value::as_array_mut)
-                    .and_then(|entries| {
-                        entries.iter_mut().find(|candidate| {
-                            candidate
-                                .get("identity")
-                                .and_then(serde_json::Value::as_u64)
-                                == Some(comment.0)
-                        })
-                    })
+                let mut entries = stored.project::<Comments>()?.native_comments;
+                let entry = entries
+                    .iter_mut()
+                    .find(|entry| entry.identity == *comment)
                     .context("stored draft comment is missing")?;
-                entry["record"]["deleted"] = true.into();
-                entry["record"]["reply_to"] = serde_json::Value::Null;
-                entry["field"]["deleted"] = true.into();
-                entry["field"]["reply_to"] = serde_json::Value::Null;
+                entry.delete_draft();
+                stored.apply(Comments {
+                    native_comments: entries,
+                })?;
             }
         }
         Ok(DraftWrite::Saved(draft_revision(stored)?))
@@ -407,10 +467,11 @@ impl ReviewDocument {
                     !text.trim().is_empty(),
                     "review draft comment body is empty"
                 );
-                let record = self
+                let mut record = self
                     .comments
                     .prepare_local_draft(comment, anchor, reply_to)?;
                 let identity = self.comments.reserve_local_draft(comment)?;
+                record.region = RegionId(format!("comment-{}/body", identity.0));
                 PreparedDraftChange::Upsert {
                     comment: identity,
                     record,
@@ -452,49 +513,21 @@ impl ReviewDocument {
 
     /// Replace the in-memory authored draft with stored fields after a conflict or a reopen.
     pub(crate) fn adopt_authored_fields(&mut self, stored: &DraftFields) -> Result<()> {
-        if let Some(summary) = stored
-            .get("batched")
-            .and_then(|batched| batched.get("summary"))
-            .and_then(|summary| summary.get("baseline"))
-            .and_then(serde_json::Value::as_str)
+        if let Some(batched) = stored
+            .project::<SummaryPatch<Option<SavedSummary>>>()?
+            .batched
             && self.edits.contains(&RegionId("review_summary".into()))
         {
             self.edits.restore_confirmed_baseline(
                 &RegionId("review_summary".into()),
-                summary.to_owned(),
+                batched.summary.baseline,
             )?;
         }
         let mut drafts = Vec::new();
-        for entry in stored
-            .get("native_comments")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if !is_authored_entry(entry) {
-                continue;
+        for entry in stored.project::<Comments>()?.native_comments {
+            if entry.authored() && !entry.record.deleted {
+                drafts.push((entry.identity, entry.record, entry.field.baseline));
             }
-            let record: CommentRecord = serde_json::from_value(
-                entry
-                    .get("record")
-                    .cloned()
-                    .context("stored draft has no record")?,
-            )?;
-            if record.deleted {
-                continue;
-            }
-            let identity: CommentId = serde_json::from_value(
-                entry
-                    .get("identity")
-                    .cloned()
-                    .context("stored draft has no identity")?,
-            )?;
-            let text = entry
-                .pointer("/field/baseline")
-                .and_then(serde_json::Value::as_str)
-                .context("stored draft has no text")?
-                .to_owned();
-            drafts.push((identity, record, text));
         }
         self.comments
             .replace_local_drafts(&mut self.edits, drafts)?;
@@ -505,15 +538,10 @@ impl ReviewDocument {
 
     /// Restore `batched_operation` and `batched_capture` from stored fields without marking them running.
     fn restore_submission_capture(&mut self, stored: &DraftFields) -> Result<()> {
-        let operation = stored_submission_operation(stored).map(str::to_owned);
-        let capture = stored
-            .get("batched_capture")
-            .filter(|value| !value.is_null())
-            .map(|value| serde_json::from_value(value.clone()))
-            .transpose()?;
+        let submission: SubmissionCapture = stored.project()?;
         if !self.submission_running {
-            self.batched_operation = operation;
-            self.batched_capture = capture;
+            self.batched_operation = submission.batched_operation;
+            self.batched_capture = submission.batched_capture;
         }
         Ok(())
     }
@@ -590,111 +618,185 @@ impl ReviewDocument {
     /// Authored fields after a terminal submission outcome. A confirmed review clears the summary
     /// and every draft comment; any terminal outcome clears the capture.
     pub(crate) fn settled_authored_patch(&self, confirmed: bool) -> Result<OwnedDraftPatch> {
-        let mut patch = self.owned_patch(DraftOwner::Authored)?;
-        let fields = &mut patch.fields;
-        fields.insert("batched_operation".into(), serde_json::Value::Null);
-        fields.insert("batched_capture".into(), serde_json::Value::Null);
+        let mut draft = self.stored_review()?;
+        draft.native_comments.retain(super::StoredComment::authored);
+        draft.batched_operation = None;
+        draft.batched_capture = None;
         if confirmed {
-            if let Some(summary) = fields
-                .get_mut("batched")
-                .and_then(|batched| batched.get_mut("summary"))
-            {
-                summary["text"] = "".into();
-                summary["baseline"] = "".into();
-                summary["dirty"] = false.into();
+            if let Some(batched) = &mut draft.batched {
+                batched.summary.text.clear();
+                batched.summary.baseline.clear();
+                batched.summary.dirty = false;
             }
-            for entry in fields
-                .get_mut("native_comments")
-                .and_then(serde_json::Value::as_array_mut)
-                .into_iter()
-                .flatten()
-            {
-                entry["record"]["deleted"] = true.into();
-                entry["record"]["reply_to"] = serde_json::Value::Null;
-                entry["field"]["deleted"] = true.into();
-                entry["field"]["reply_to"] = serde_json::Value::Null;
+            for entry in &mut draft.native_comments {
+                entry.delete_draft();
             }
         }
-        Ok(patch)
+        draft.into_patch(DraftOwner::Authored)
     }
 
-    /// Stored fields one owner writes, built from in-memory state.
+    /// Select only comments belonging to this owner before publishing the patch.
     pub(crate) fn owned_patch(&self, owner: DraftOwner) -> Result<OwnedDraftPatch> {
-        let payload = self.draft_payload()?;
-        let mut source = match payload {
-            serde_json::Value::Object(fields) => fields,
-            _ => anyhow::bail!("review draft payload is not an object"),
-        };
-        let keys: &[&str] = match owner {
-            DraftOwner::Published => {
-                &["pr_fields", "pr_pending", "pr_operation", "native_comments"]
-            }
-            DraftOwner::Authored => &[
-                "batched",
-                "batched_operation",
-                "batched_capture",
-                "native_comments",
-            ],
-            DraftOwner::Viewed => &[super::REVIEW_PROGRESS_KEY],
-        };
-        let mut fields = DraftFields::new();
-        for key in ["repo", "number"].iter().chain(keys) {
-            let mut value = source.remove(*key).unwrap_or(serde_json::Value::Null);
-            if *key == "native_comments" {
-                let authored = owner == DraftOwner::Authored;
-                value = serde_json::Value::Array(
-                    value
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|entry| is_authored_entry(entry) == authored)
-                        .cloned()
-                        .collect(),
-                );
-            }
-            fields.insert((*key).to_owned(), value);
-        }
-        Ok(OwnedDraftPatch { owner, fields })
+        let mut draft = self.stored_review()?;
+        draft
+            .native_comments
+            .retain(|entry| entry.authored() == (owner == DraftOwner::Authored));
+        draft.into_patch(owner)
     }
 }
 
+impl super::StoredComment {
+    /// Identify a local draft independently of its deleted marker.
+    pub(super) fn authored(&self) -> bool {
+        self.record.remote.is_none() && self.record.anchor.is_some()
+    }
+
+    /// Clear both reply links when a draft is removed or successfully published.
+    fn delete_draft(&mut self) {
+        self.record.deleted = true;
+        self.record.reply_to = None;
+        self.field.deleted = true;
+        self.field.reply_to = None;
+    }
+}
+
+impl super::StoredReview<'_> {
+    /// Encode only the fields this owner replaces under the draft-file lock.
+    pub(super) fn into_patch(self, owner: DraftOwner) -> Result<OwnedDraftPatch> {
+        let mut fields = DraftFields::new(self.repo, self.number);
+        let comments = match owner {
+            DraftOwner::Published => {
+                fields.apply(PublishedPatch {
+                    pr_fields: self.pr_fields,
+                    pr_pending: self.pr_pending,
+                    pr_operation: self.pr_operation,
+                })?;
+                Some(self.native_comments)
+            }
+            DraftOwner::Authored => {
+                fields.apply(AuthoredPatch {
+                    batched: self.batched,
+                    batched_operation: self.batched_operation,
+                    batched_capture: self.batched_capture,
+                })?;
+                Some(self.native_comments)
+            }
+            DraftOwner::Viewed => {
+                fields.apply(ViewedPatch {
+                    review_progress_v2: self.review_progress_v2,
+                })?;
+                None
+            }
+        };
+        Ok(OwnedDraftPatch {
+            owner,
+            fields,
+            comments,
+        })
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct SubmissionCapture {
+    batched_operation: Option<String>,
+    batched_capture: Option<super::ReviewMutation>,
+}
+
+#[derive(Deserialize)]
+struct SubmissionIdentity<'a> {
+    #[serde(borrow)]
+    batched_operation: Option<&'a str>,
+}
+
+/// Release a submission whose durable journal no longer exists.
+pub(crate) fn clear_submission_capture(stored: &mut DraftFields) -> Result<()> {
+    stored.apply(SubmissionCapture::default())
+}
+
 /// Submission operation that freezes the stored draft, if one is retained.
-pub(crate) fn stored_submission_operation(stored: &DraftFields) -> Option<&str> {
-    stored
-        .get("batched_operation")
-        .and_then(serde_json::Value::as_str)
+pub(crate) fn stored_submission_operation(stored: &DraftFields) -> Result<Option<&str>> {
+    Ok(stored.project::<SubmissionIdentity>()?.batched_operation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[derive(Serialize)]
+    struct Summary {
+        summary: Text,
+    }
+    #[derive(Serialize)]
+    struct Text {
+        text: &'static str,
+    }
+    #[derive(Serialize)]
+    struct Comment {
+        identity: u64,
+        record: Record,
+        field: Text,
+    }
+    #[derive(Serialize)]
+    struct Record {
+        remote: Option<Remote>,
+        deleted: bool,
+    }
+    #[derive(Serialize)]
+    struct Remote {
+        node_id: &'static str,
+    }
+
     #[test]
     fn revision_tracks_summary_but_ignores_progress_and_inactive_comments() {
-        let mut stored = DraftFields::new();
-        stored.insert(
-            "batched".into(),
-            serde_json::json!({"summary": {"text": "first"}}),
-        );
+        let mut stored = DraftFields::default();
+        stored
+            .apply(SummaryPatch {
+                batched: Summary {
+                    summary: Text { text: "first" },
+                },
+            })
+            .unwrap();
         let first = draft_revision(&stored).unwrap();
-        stored.insert(
-            "review_progress_v2".into(),
-            serde_json::json!({"progress": {}}),
-        );
+        stored
+            .apply(ViewedPatch {
+                review_progress_v2: Some(super::super::StoredProgress {
+                    progress: std::borrow::Cow::Owned(Default::default()),
+                    comparison: None,
+                }),
+            })
+            .unwrap();
         assert_eq!(draft_revision(&stored).unwrap(), first);
-        stored.insert(
-            "batched".into(),
-            serde_json::json!({"summary": {"text": "second"}}),
-        );
+        stored
+            .apply(SummaryPatch {
+                batched: Summary {
+                    summary: Text { text: "second" },
+                },
+            })
+            .unwrap();
         assert_ne!(draft_revision(&stored).unwrap(), first);
         let base = draft_revision(&stored).unwrap();
-        stored.insert(
-            "native_comments".into(),
-            serde_json::json!([
-                {"identity": 1, "record": {"remote": {"node_id": "n"}, "deleted": false}, "field": {"text": "published"}},
-                {"identity": 2, "record": {"remote": null, "deleted": true}, "field": {"text": "gone"}}
-            ]),
-        );
+        stored
+            .apply(Comments {
+                native_comments: vec![
+                    Comment {
+                        identity: 1,
+                        record: Record {
+                            remote: Some(Remote { node_id: "n" }),
+                            deleted: false,
+                        },
+                        field: Text { text: "published" },
+                    },
+                    Comment {
+                        identity: 2,
+                        record: Record {
+                            remote: None,
+                            deleted: true,
+                        },
+                        field: Text { text: "gone" },
+                    },
+                ],
+            })
+            .unwrap();
         assert_eq!(draft_revision(&stored).unwrap(), base);
     }
 }

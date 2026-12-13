@@ -4,7 +4,7 @@ use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
 use forge_protocol::outbound::MessageSender;
-use serde_json::json;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,10 +24,7 @@ impl MockOwnerFixture {
         crate::checks::configure_fixture(root.path());
         let controller = SessionController::new(HarnessBroker::initialize(
             forge_test::provider::catalog(),
-            serde_json::from_value(json!({
-                "workspace":root.path(),"data_root":root.path().join("data"),"client_id":client_id,
-                "provider":{"kind":"mock","command":[]},
-            }))?,
+            super::super::mock_session(root.path(), client_id),
         )?)
         .await?;
         let session = controller.observer.session_id().to_owned();
@@ -164,12 +161,20 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
         }
         tokio::task::yield_now().await;
     }
+    #[derive(serde::Serialize)]
+    struct StopGoal<'a> {
+        operation_id: &'a str,
+        foreground_id: Option<&'a str>,
+    }
     super::super::cancellation::apply(
         &fixture.controller,
         &Request {
             id: 2,
             method: "session.active.turn.cancel".into(),
-            params: json!({"operation_id":"stop-waiting-goal","foreground_id":null}),
+            params: serde_json::to_value(StopGoal {
+                operation_id: "stop-waiting-goal",
+                foreground_id: None,
+            })?,
         },
         &fixture.sink,
     )
@@ -194,11 +199,11 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
 }
 
 fn write_scope_command(operation_id: &str) -> Result<crate::exchange::command::CommandRequest> {
-    super::super::native_permission::decode_command(&Request {
-        id: 1,
-        method: "session.active.permission.set".into(),
-        params: json!({"operation_id":operation_id,"change":{"kind":"toggle_write_enabled"}}),
-    })
+    use crate::protocol::configuration::{PermissionChange, SetPermission};
+    use forge_protocol::RpcRequest;
+    let request =
+        SetPermission::new(operation_id, PermissionChange::ToggleWriteEnabled).into_request(1)?;
+    super::super::native_permission::decode_command(&request)
 }
 
 /// A rolled-back storage commit cannot publish a new access limit or dispatch a replacement.

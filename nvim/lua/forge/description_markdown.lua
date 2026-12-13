@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 --- Draws an editable Markdown description as rendered text, the way
 --- render-markdown.nvim does, while the buffer keeps the authored source.
 ---
@@ -128,9 +129,8 @@ function M.refresh(handle)
   handle.requested = source
   -- The owners refresh from their render paths, so a request that cannot be sent is reported
   -- here rather than raised into those paths.
-  local sent, failure = pcall(require("forge.client").request, {
-    method = "markdown.source_style",
-    params = { id = handle.options.id, generation = generation, source = source },
+  local sent, failure = pcall(rpc.markdown_source_style, {
+    id = handle.options.id, generation = generation, source = source,
   }, function(result, failure)
     vim.schedule(function()
       if not handle.active or generation ~= handle.generation then return end

@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 --- Manages harness permissions document buffer and asynchronous RPC persistence.
 ---@class ForgePermissionsViewModule
 local M = {}
@@ -32,7 +33,7 @@ local function edit(result, window)
     callback = function()
       local source = table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n") .. "\n"
       local submitted_tick = vim.api.nvim_buf_get_changedtick(buffer)
-      client.request({ method = "permissions.document.save", params = { source = source } }, function(_, request_error)
+      rpc.permissions_document_save(nil, { source = source }, function(_, request_error)
         if request_error then
           notifications.error(request_error, "ForgePermissions")
           return
@@ -71,7 +72,7 @@ function M.open()
   local function current()
     return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == origin
   end
-  client.request({ method = "permissions.document.open", params = {} }, function(result, request_error)
+  rpc.permissions_document_open(nil, {}, function(result, request_error)
     if request_error then
       notifications.error(request_error, "ForgePermissions")
       return

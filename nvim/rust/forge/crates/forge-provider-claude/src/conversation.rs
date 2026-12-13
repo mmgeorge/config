@@ -9,15 +9,18 @@
 //! records the fork targets that have run no turn, whose copied history ends in the note that
 //! materialized them, and `launch_conversation` resumes such a target before that note.
 
-use super::process::{ClaudeCommand, ClaudeLauncher, LaunchSpec, McpConfig, SessionStart};
+use super::process::{
+    ClaudeCommand, ClaudeLauncher, LaunchSpec, McpConfig, McpServer, SessionStart,
+};
 use super::session::ClaudeSessionState;
 use super::transport::{ClaudeTransport, FrameHandler, TransportFailure};
 use super::wire::content::InputBlock;
 use super::wire::control::{
-    InboundControlRequest, Initialize, InitializeResponse, OutboundControl,
+    FlagSettings, Hook, Hooks, InboundControlRequest, Initialize, InitializeResponse,
+    OutboundControl,
 };
 use super::wire::stdin::UserInput;
-use super::wire::stdout::{ResultFrame, StdoutFrame};
+use super::wire::stdout::{RateLimit, ResultFrame, StdoutFrame, Window};
 use async_trait::async_trait;
 use forge_provider_api::context::{
     ContextBreakdown, ContextCategory, ContextCategoryKind, ContextEntry, ContextPresence,
@@ -32,7 +35,7 @@ use forge_provider_api::{
     ProviderOperation, ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,7 +138,7 @@ impl FrameHandler for ProcessFrames {
             StdoutFrame::RateLimit(event) => {
                 self.usage
                     .lock_unpoisoned()
-                    .observe_limits(&event["rate_limit_info"], unix_now());
+                    .observe_limits(event, unix_now());
                 return;
             }
             StdoutFrame::Result(result) if !self.serving.load(Ordering::Acquire) => {
@@ -176,7 +179,7 @@ pub(crate) struct ConversationOptions {
     pub process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
     pub workspace: String,
     pub system_instructions: String,
-    pub mcp_servers: Map<String, Value>,
+    pub mcp_servers: BTreeMap<String, McpServer>,
     pub plugin_dir: Option<std::path::PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -208,22 +211,22 @@ struct LimitFields {
 
 impl LimitFields {
     /// Read valid fields independently so unsupported values cannot discard a window.
-    fn decode(value: &Value) -> Self {
+    fn decode(value: &Window) -> Self {
         Self {
-            resets_at: unix_reset(&value["resetsAt"]),
-            remaining: value["utilization"]
-                .as_f64()
+            resets_at: unix_reset(value.resets_at),
+            remaining: value
+                .utilization
                 .filter(|used| (0.0..=1.0).contains(used))
                 .map(|used| 1.0 - used),
-            status: limit_status(&value["status"]),
+            status: limit_status(value.status.as_deref()),
         }
     }
 }
 
 impl ClaudeUsage {
     /// Merge fields from unified windows and the event's explicit subject.
-    fn observe_limits(&mut self, event: &Value, now: i64) {
-        let subject = event["rateLimitType"].as_str();
+    fn observe_limits(&mut self, event: &RateLimit, now: i64) {
+        let subject = event.rate_limit_type.as_deref();
         for (id, label, duration_minutes) in [
             ("five_hour", "5-hour", Some(300)),
             ("seven_day", "Weekly", Some(10_080)),
@@ -231,9 +234,13 @@ impl ClaudeUsage {
             ("seven_day_sonnet", "Weekly (Sonnet)", Some(10_080)),
             ("overage", "Extra usage", None),
         ] {
-            let mut fields = LimitFields::decode(&event["unifiedWindows"][id]);
+            let mut fields = event
+                .unified_windows
+                .get(id)
+                .map(LimitFields::decode)
+                .unwrap_or_default();
             if subject == Some(id) {
-                let subject = LimitFields::decode(event);
+                let subject = LimitFields::decode(&event.subject);
                 if let (Some(subject_reset), Some(unified_reset)) =
                     (subject.resets_at, fields.resets_at)
                     && subject_reset != unified_reset
@@ -248,9 +255,9 @@ impl ClaudeUsage {
             let mut overage_status = None;
             let mut in_use = None;
             if id == "overage" {
-                overage_status = limit_status(&event["overageStatus"]);
-                in_use = event["isUsingOverage"].as_bool();
-                if let Some(reset) = unix_reset(&event["overageResetsAt"]) {
+                overage_status = limit_status(event.overage_status.as_deref());
+                in_use = event.is_using_overage;
+                if let Some(reset) = unix_reset(event.overage_resets_at) {
                     if fields.resets_at.is_some_and(|previous| previous != reset) {
                         fields.remaining = None;
                         fields.status = None;
@@ -400,8 +407,8 @@ fn model_matches_family(model: &str, family: &str) -> bool {
 }
 
 /// Decode the recognized native rate limit states.
-fn limit_status(value: &Value) -> Option<UsageStatus> {
-    match value.as_str()? {
+fn limit_status(value: Option<&str>) -> Option<UsageStatus> {
+    match value? {
         "allowed" => Some(UsageStatus::Available),
         "allowed_warning" => Some(UsageStatus::NearLimit),
         "rejected" => Some(UsageStatus::Exhausted),
@@ -410,8 +417,8 @@ fn limit_status(value: &Value) -> Option<UsageStatus> {
 }
 
 /// Decode a provider reset expressed in Unix seconds.
-fn unix_reset(value: &Value) -> Option<i64> {
-    value.as_i64().filter(|reset| *reset > 0)
+fn unix_reset(value: Option<i64>) -> Option<i64> {
+    value.filter(|reset| *reset > 0)
 }
 
 /// Get the wall-clock time used to label an observation.
@@ -569,7 +576,7 @@ impl ClaudeConversation {
     /// a turn's `result`, which held the finished turn, and every interrupt of it, until the
     /// answer came. An abandoned request leaves its waiter registered, and the late answer then
     /// finds no receiver.
-    async fn context_accounting(&self, cancellation: &CancellationToken) -> Option<Value> {
+    async fn context_accounting(&self, cancellation: &CancellationToken) -> Option<Accounting> {
         let request = self.request(
             ProviderOperation::TurnStart,
             OutboundControl::GetContextUsage {},
@@ -580,7 +587,7 @@ impl ClaudeConversation {
             answer = tokio::time::timeout(CONTEXT_USAGE_DEADLINE, request) => answer,
         };
         match answer {
-            Ok(Ok(usage)) => Some(usage),
+            Ok(Ok(usage)) => serde_json::from_value(usage).ok(),
             Ok(Err(error)) => {
                 tracing::warn!(?error, "Claude context usage unavailable");
                 None
@@ -640,15 +647,9 @@ impl ClaudeConversation {
             return Vec::new();
         };
         usage
-            .get("memoryFiles")
-            .and_then(serde_json::Value::as_array)
+            .memory_files
             .into_iter()
-            .flatten()
-            .filter_map(|file| {
-                file.get("path")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
+            .filter_map(|file| file.path)
             .collect()
     }
 
@@ -682,7 +683,9 @@ impl ClaudeConversation {
             self.request(
                 operation,
                 OutboundControl::ApplyFlagSettings {
-                    settings: json!({"effortLevel": effort}),
+                    settings: FlagSettings {
+                        effort_level: effort.clone(),
+                    },
                 },
             )
             .await?;
@@ -704,7 +707,7 @@ impl ClaudeConversation {
     /// Replace the launch-time resources and restart the idle process on the same session.
     pub(crate) async fn reconfigure(
         &self,
-        mcp_servers: Map<String, Value>,
+        mcp_servers: BTreeMap<String, McpServer>,
         plugin_dir: Option<std::path::PathBuf>,
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<(), ProviderError> {
@@ -976,20 +979,110 @@ pub(crate) async fn fork_session(
     Ok(())
 }
 
-fn context_window(reply: &Value) -> Option<ContextUsage> {
-    ContextUsage::reported(reply["totalTokens"].as_u64()?, reply["maxTokens"].as_u64()?)
+/// Extract context accounting without making missing categories fatal.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Accounting {
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    total_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    max_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    skills: Option<SkillUsage>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    message_breakdown: Option<MessageUsage>,
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    categories: Vec<ContextRow>,
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    system_prompt_sections: Vec<ContextRow>,
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    memory_files: Vec<ContextRow>,
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    deferred_builtin_tools: Vec<ContextRow>,
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    system_tools: Vec<ContextRow>,
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    mcp_tools: Vec<ContextRow>,
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    mcp_instructions: Vec<ContextRow>,
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    agents: Vec<ContextRow>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillUsage {
+    #[serde(default, deserialize_with = "super::wire::optional_rows")]
+    skill_frontmatter: Vec<ContextRow>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageUsage {
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    user_message_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    assistant_message_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    tool_call_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    tool_result_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    attachment_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    redirected_context_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    unattributed_tokens: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextRow {
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    server_name: Option<String>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    agent_type: Option<String>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    tokens: Option<u64>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    is_deferred: Option<bool>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    is_loaded: Option<bool>,
+}
+
+enum ContextLabel {
+    Name,
+    Path,
+    Server,
+    Agent,
+}
+
+fn context_window(reply: &Accounting) -> Option<ContextUsage> {
+    ContextUsage::reported(reply.total_tokens?, reply.max_tokens?)
 }
 
 fn decode_context_breakdown(
     reply: Value,
     workspace: &str,
 ) -> Result<forge_provider_api::context::ContextBreakdown, ProviderError> {
+    let reply = serde_json::from_value(reply)
+        .map_err(|_| failure(ProviderOperation::Inspect, ProviderFailureKind::Protocol))?;
     let usage = context_window(&reply)
         .ok_or_else(|| failure(ProviderOperation::Inspect, ProviderFailureKind::Protocol))?;
-    let categories = context_rows(&reply["categories"])
+    let categories = reply
+        .categories
+        .iter()
         .filter_map(|row| {
-            let label = row["name"].as_str()?;
-            let key = row["id"].as_str().unwrap_or(label);
+            let label = row.name.as_deref()?;
+            let key = row.id.as_deref().unwrap_or(label);
             let section = match key {
                 "messages" | "Messages" => ContextSection::Conversation,
                 "system_prompt" | "System prompt" => ContextSection::SystemPrompt,
@@ -1008,12 +1101,12 @@ fn decode_context_breakdown(
                 "skills" | "Skills" => ContextSection::Skills,
                 _ => ContextSection::Other,
             };
-            let kind = match row["kind"].as_str() {
+            let kind = match row.kind.as_deref() {
                 Some("deferred") => ContextCategoryKind::Deferred,
                 Some("buffer") => ContextCategoryKind::Reserved,
                 Some("free") => ContextCategoryKind::Free,
                 Some("used") => ContextCategoryKind::Used,
-                _ if row["isDeferred"] == true
+                _ if row.is_deferred == Some(true)
                     || key.ends_with("_deferred")
                     || key.ends_with(" (deferred)")
                     || key.starts_with("Deferred ") =>
@@ -1033,7 +1126,7 @@ fn decode_context_breakdown(
                 section,
                 label: label.to_owned(),
                 kind,
-                tokens: row["tokens"].as_u64()?,
+                tokens: row.tokens?,
                 entries: claude_category_entries(key, kind, &reply, workspace),
             })
         })
@@ -1041,55 +1134,78 @@ fn decode_context_breakdown(
     Ok(ContextBreakdown { usage, categories })
 }
 
-fn context_rows(value: &Value) -> impl Iterator<Item = &Value> {
-    value.as_array().into_iter().flatten()
-}
-
 fn claude_category_entries(
     key: &str,
     kind: ContextCategoryKind,
-    reply: &Value,
+    reply: &Accounting,
     workspace: &str,
 ) -> Vec<ContextEntry> {
     use ContextPresence::{Attributed, Deferred, ListingIncluded, Loaded};
     use ContextSource::{Instruction, Other, Skill};
 
     let (rows, label_key, source, presence) = match key {
-        "system_prompt" | "System prompt" => {
-            (&reply["systemPromptSections"], "name", Other, Attributed)
+        "system_prompt" | "System prompt" => (
+            &reply.system_prompt_sections,
+            ContextLabel::Name,
+            Other,
+            Attributed,
+        ),
+        "memory_files" | "Memory files" => {
+            (&reply.memory_files, ContextLabel::Path, Instruction, Loaded)
         }
-        "memory_files" | "Memory files" => (&reply["memoryFiles"], "path", Instruction, Loaded),
-        "system_tools_deferred" | "Deferred system tools" | "System tools (deferred)" => {
-            (&reply["deferredBuiltinTools"], "name", Other, Deferred)
-        }
-        "system_tools" | "System tools" => (&reply["systemTools"], "name", Other, Loaded),
+        "system_tools_deferred" | "Deferred system tools" | "System tools (deferred)" => (
+            &reply.deferred_builtin_tools,
+            ContextLabel::Name,
+            Other,
+            Deferred,
+        ),
+        "system_tools" | "System tools" => (&reply.system_tools, ContextLabel::Name, Other, Loaded),
         "mcp_tools"
         | "mcp_tools_deferred"
         | "MCP tools"
         | "Deferred MCP tools"
         | "MCP tools (deferred)" => {
             return claude_mcp_tool_entries(
-                &reply["mcpTools"],
+                &reply.mcp_tools,
                 kind == ContextCategoryKind::Deferred,
             );
         }
-        "mcp_instructions" | "MCP instructions" => {
-            (&reply["mcpInstructions"], "serverName", Other, Attributed)
+        "mcp_instructions" | "MCP instructions" => (
+            &reply.mcp_instructions,
+            ContextLabel::Server,
+            Other,
+            Attributed,
+        ),
+        "custom_agents" | "Custom agents" => {
+            (&reply.agents, ContextLabel::Agent, Other, Attributed)
         }
-        "custom_agents" | "Custom agents" => (&reply["agents"], "agentType", Other, Attributed),
         "skills" | "Skills" => (
-            &reply["skills"]["skillFrontmatter"],
-            "name",
+            match &reply.skills {
+                Some(skills) => &skills.skill_frontmatter,
+                None => return Vec::new(),
+            },
+            ContextLabel::Name,
             Skill,
             ListingIncluded,
         ),
-        "messages" | "Messages" => return claude_message_entries(&reply["messageBreakdown"]),
+        "messages" | "Messages" => {
+            return reply
+                .message_breakdown
+                .as_ref()
+                .map(claude_message_entries)
+                .unwrap_or_default();
+        }
         _ => return Vec::new(),
     };
-    context_rows(rows)
+    rows.iter()
         .filter_map(|row| {
-            let name = row[label_key].as_str()?;
-            let path = row["path"].as_str().map(|path| {
+            let name = match label_key {
+                ContextLabel::Name => row.name.as_deref(),
+                ContextLabel::Path => row.path.as_deref(),
+                ContextLabel::Server => row.server_name.as_deref(),
+                ContextLabel::Agent => row.agent_type.as_deref(),
+            }?;
+            let path = row.path.as_deref().map(|path| {
                 Path::new(workspace)
                     .join(path)
                     .to_string_lossy()
@@ -1103,12 +1219,12 @@ fn claude_category_entries(
             } else {
                 name
             };
-            let presence = if presence == Deferred && row["isLoaded"] == true {
+            let presence = if presence == Deferred && row.is_loaded == Some(true) {
                 Loaded
             } else {
                 presence
             };
-            let source = if label_key == "serverName" {
+            let source = if matches!(label_key, ContextLabel::Server) {
                 ContextSource::McpServer {
                     name: name.to_owned(),
                 }
@@ -1119,7 +1235,7 @@ fn claude_category_entries(
                 source,
                 label: label.to_owned(),
                 path,
-                tokens: row["tokens"].as_u64(),
+                tokens: row.tokens,
                 presence,
                 entries: Vec::new(),
             })
@@ -1127,14 +1243,13 @@ fn claude_category_entries(
         .collect()
 }
 
-fn claude_mcp_tool_entries(tools: &Value, deferred: bool) -> Vec<ContextEntry> {
+fn claude_mcp_tool_entries(tools: &[ContextRow], deferred: bool) -> Vec<ContextEntry> {
     let mut servers: BTreeMap<&str, Vec<ContextEntry>> = BTreeMap::new();
-    for tool in context_rows(tools) {
-        let (Some(server), Some(name)) = (tool["serverName"].as_str(), tool["name"].as_str())
-        else {
+    for tool in tools {
+        let (Some(server), Some(name)) = (tool.server_name.as_deref(), tool.name.as_deref()) else {
             continue;
         };
-        let presence = match tool["isLoaded"].as_bool() {
+        let presence = match tool.is_loaded {
             Some(true) => ContextPresence::Loaded,
             Some(false) => ContextPresence::Deferred,
             None => ContextPresence::Unknown,
@@ -1154,7 +1269,7 @@ fn claude_mcp_tool_entries(tools: &Value, deferred: bool) -> Vec<ContextEntry> {
             },
             label: name.to_owned(),
             path: None,
-            tokens: tool["tokens"].as_u64(),
+            tokens: tool.tokens,
             presence,
             entries: Vec::new(),
         });
@@ -1188,15 +1303,15 @@ fn claude_mcp_tool_entries(tools: &Value, deferred: bool) -> Vec<ContextEntry> {
         .collect()
 }
 
-fn claude_message_entries(breakdown: &Value) -> Vec<ContextEntry> {
+fn claude_message_entries(breakdown: &MessageUsage) -> Vec<ContextEntry> {
     [
-        ("userMessageTokens", "User messages"),
-        ("assistantMessageTokens", "Assistant messages"),
-        ("toolCallTokens", "Tool calls"),
-        ("toolResultTokens", "Tool results"),
-        ("attachmentTokens", "Attachments"),
-        ("redirectedContextTokens", "Redirected context"),
-        ("unattributedTokens", "Unattributed"),
+        (breakdown.user_message_tokens, "User messages"),
+        (breakdown.assistant_message_tokens, "Assistant messages"),
+        (breakdown.tool_call_tokens, "Tool calls"),
+        (breakdown.tool_result_tokens, "Tool results"),
+        (breakdown.attachment_tokens, "Attachments"),
+        (breakdown.redirected_context_tokens, "Redirected context"),
+        (breakdown.unattributed_tokens, "Unattributed"),
     ]
     .into_iter()
     .filter_map(|(key, label)| {
@@ -1204,7 +1319,7 @@ fn claude_message_entries(breakdown: &Value) -> Vec<ContextEntry> {
             source: ContextSource::Other,
             label: label.to_owned(),
             path: None,
-            tokens: Some(breakdown[key].as_u64()?),
+            tokens: Some(key?),
             presence: ContextPresence::Attributed,
             entries: Vec::new(),
         })
@@ -1233,15 +1348,25 @@ fn launch_spec(
     if !matches!(start, SessionStart::Ephemeral) {
         servers.insert(
             super::tool_targets::HOST_TOOL_SERVER.to_owned(),
-            json!({"type": "sdk", "name": super::tool_targets::HOST_TOOL_SERVER}),
+            McpServer::Sdk {
+                name: super::tool_targets::HOST_TOOL_SERVER,
+            },
         );
     }
-    let config = json!({"mcpServers": servers});
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Config {
+        mcp_servers: BTreeMap<String, McpServer>,
+    }
+    let config = serde_json::to_string(&Config {
+        mcp_servers: servers,
+    })
+    .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
     // Selected servers can carry credentials; only the built-in host server may stay inline.
     let mcp_config = match &options.plugin_dir {
         Some(profile) => {
             let path = profile.join("forge-mcp-config.json");
-            std::fs::write(&path, config.to_string()).map_err(|_| {
+            std::fs::write(&path, config).map_err(|_| {
                 failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime)
             })?;
             McpConfig::File(path)
@@ -1267,10 +1392,10 @@ fn launch_spec(
 fn initialize(options: &ConversationOptions, start: &SessionStart) -> Initialize {
     let isolated = matches!(start, SessionStart::Ephemeral);
     Initialize {
-        hooks: (!isolated).then(|| {
-            serde_json::json!({
-                "InstructionsLoaded": [{"hookCallbackIds": ["forge-instructions"]}]
-            })
+        hooks: (!isolated).then_some(Hooks {
+            instructions_loaded: [Hook {
+                hook_callback_ids: ["forge-instructions"],
+            }],
         }),
         sdk_mcp_servers: if isolated {
             Vec::new()
@@ -1282,7 +1407,7 @@ fn initialize(options: &ConversationOptions, start: &SessionStart) -> Initialize
             .then(|| options.system_instructions.clone()),
         // Render current host instructions on every request, including after resume.
         system_prompt_snapshot: Some(false),
-        tool_aliases: Map::new(),
+        tool_aliases: BTreeMap::new(),
     }
 }
 
@@ -1330,7 +1455,7 @@ pub(crate) async fn workspace_models(
         process_owner: None,
         workspace: workspace.to_owned(),
         system_instructions: String::new(),
-        mcp_servers: Map::new(),
+        mcp_servers: BTreeMap::new(),
         plugin_dir: None,
         model: None,
         effort: None,
@@ -1475,24 +1600,47 @@ pub(crate) fn input_blocks(
 mod quota_tests {
     use super::*;
 
+    fn window(resets_at: i64, utilization: f64) -> Window {
+        Window {
+            resets_at: Some(resets_at),
+            utilization: Some(utilization),
+            status: None,
+        }
+    }
+
     fn rolling_windows() -> ClaudeUsage {
         let mut usage = ClaudeUsage::default();
         usage.observe_limits(
-            &json!({"overageStatus":"rejected","isUsingOverage":false}),
+            &RateLimit {
+                overage_status: Some("rejected".into()),
+                is_using_overage: Some(false),
+                ..RateLimit::default()
+            },
             10,
         );
         usage.observe_limits(
-            &json!({
-                "rateLimitType": "five_hour",
-                "status": "allowed",
-                "resetsAt": 100,
-                "unifiedWindows": {
-                    "five_hour": {"utilization": 0.25, "resetsAt": 100},
-                    "seven_day": {"utilization": 0.5, "resetsAt": 200},
-                    "seven_day_opus": {"utilization": 0.75, "resetsAt": 200},
-                    "seven_day_sonnet": {"utilization": -1, "status": 1}
-                }
-            }),
+            &RateLimit {
+                rate_limit_type: Some("five_hour".into()),
+                subject: Window {
+                    status: Some("allowed".into()),
+                    resets_at: Some(100),
+                    utilization: None,
+                },
+                unified_windows: [
+                    ("five_hour".into(), window(100, 0.25)),
+                    ("seven_day".into(), window(200, 0.5)),
+                    ("seven_day_opus".into(), window(200, 0.75)),
+                    (
+                        "seven_day_sonnet".into(),
+                        Window {
+                            utilization: Some(-1.0),
+                            ..Window::default()
+                        },
+                    ),
+                ]
+                .into(),
+                ..RateLimit::default()
+            },
             20,
         );
         usage
@@ -1502,7 +1650,15 @@ mod quota_tests {
     fn usage_merges_claude_partial_observations_by_window() {
         let mut usage = rolling_windows();
         usage.observe_limits(
-            &json!({"rateLimitType": "five_hour", "status": "allowed_warning", "resetsAt": 100}),
+            &RateLimit {
+                rate_limit_type: Some("five_hour".into()),
+                subject: Window {
+                    status: Some("allowed_warning".into()),
+                    resets_at: Some(100),
+                    utilization: None,
+                },
+                ..RateLimit::default()
+            },
             30,
         );
         let reading = usage.snapshot(None, Some("claude-opus-4-6"), 30).unwrap();
@@ -1531,7 +1687,17 @@ mod quota_tests {
         assert_eq!(elapsed.groups[0].windows[0].remaining_fraction, None);
         assert_eq!(elapsed.groups[0].windows[0].resets_at, Some(100));
         assert_eq!(elapsed.groups[0].windows[1].remaining_fraction, Some(0.5));
-        usage.observe_limits(&json!({"rateLimitType": "five_hour", "resetsAt": 170}), 110);
+        usage.observe_limits(
+            &RateLimit {
+                rate_limit_type: Some("five_hour".into()),
+                subject: Window {
+                    resets_at: Some(170),
+                    ..Window::default()
+                },
+                ..RateLimit::default()
+            },
+            110,
+        );
         let refreshed = usage.snapshot(None, None, 110).unwrap();
         assert_eq!(refreshed.groups[0].windows[0].remaining_fraction, None);
         assert_eq!(refreshed.groups[0].windows[0].resets_at, Some(170));
@@ -1539,26 +1705,38 @@ mod quota_tests {
 
     #[test]
     fn usage_keeps_latest_claude_cost_without_summing_results() {
-        let result = |session_id: &str, cost: Value, crash: bool| {
-            let StdoutFrame::Result(result) = StdoutFrame::from_value(json!({
-                "type": "result",
-                "subtype": if crash { "error_during_execution" } else { "success" },
-                "uuid": "fixture",
-                "is_error": crash,
-                "total_cost_usd": cost,
-                "session_id": session_id
-            }))
-            .unwrap() else {
-                panic!("expected a result frame");
-            };
-            result
-        };
         let mut usage = ClaudeUsage::default();
-        usage.observe_cost("active", &result("active", json!(0.12), false), 10);
-        usage.observe_cost("active", &result("active", json!(0.13), false), 20);
-        usage.observe_cost("active", &result("other", json!(14), false), 30);
-        usage.observe_cost("active", &result("active", json!(0), true), 40);
-        usage.observe_cost("active", &result("active", json!("invalid"), false), 50);
+        for (session, total_cost_usd, is_error, now) in [
+            ("active", Some(0.12), false, 10),
+            ("active", Some(0.13), false, 20),
+            ("other", Some(14.0), false, 30),
+            ("active", Some(0.0), true, 40),
+            ("active", None, false, 50),
+        ] {
+            let result = ResultFrame {
+                total_cost_usd,
+                subtype: if is_error {
+                    "error_during_execution"
+                } else {
+                    "success"
+                }
+                .into(),
+                is_error,
+                session_id: Some(session.into()),
+                uuid: "fixture".into(),
+                errors: Vec::new(),
+                result: None,
+                stop_reason: None,
+                terminal_reason: None,
+                num_turns: None,
+                duration_ms: None,
+                usage: None,
+                local_command: None,
+                api_error_status: None,
+                origin: None,
+            };
+            usage.observe_cost("active", &result, now);
+        }
         let amounts = usage.snapshot(None, None, 60).unwrap().session_usage;
         assert_eq!(
             amounts,

@@ -167,6 +167,7 @@ pub(super) mod fixture {
 
     /// Create a collected receipt for fixtures that seed indexed terminal rows directly.
     pub(in crate::storage::event_store) fn collected(
+        owner: TurnOwner<'_>,
         finish: &super::TurnFinish,
         timestamp: i64,
     ) -> Result<forge_provider_api::CompletedTurn> {
@@ -178,10 +179,14 @@ pub(super) mod fixture {
             Vec::new(),
             finish.checkpoint_id.clone(),
         )?;
-        Ok(serde_json::from_value(serde_json::json!({
-            "result": result,
-            "collected_at_ms": timestamp,
-        }))?)
+        let mut scope = forge_provider_api::InvocationScope::new(
+            crate::provider::ThreadOwner::root(owner.session_id),
+            owner.exchange_id,
+        );
+        scope.turn_id = forge_provider_api::TurnId::new(owner.turn_id)?;
+        Ok(crate::provider::test_support::completed_turn(
+            scope, result,
+        )?)
     }
 
     /// Admit a real turn while seeding its owning exchange's storage fixture.

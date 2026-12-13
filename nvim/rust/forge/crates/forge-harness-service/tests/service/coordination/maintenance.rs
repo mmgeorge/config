@@ -1,4 +1,6 @@
 use super::*;
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::configuration::ConfigureSession;
 use forge_provider_api::{
     ProviderFailureKind,
     testing::{TestPromptStep, TestPromptTerminal},
@@ -8,30 +10,31 @@ use forge_test::provider::step::{barrier, write_file};
 #[tokio::test]
 async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()> {
     let root = tempfile::tempdir()?;
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&root)?;
     let host = service();
     let mut client = Client::new(&host);
     let mut request = super::super::initialize(&root)?;
     request.provider.kind = forge_test::provider::catalog().select("antigravity")?;
     request.model = "mock-model".into();
     let opened = host.open_session(1, request).await?;
-    let id = opened.result().context("Antigravity failed to open")?["session"]["id"]
-        .as_str()
-        .context("missing session")?;
-    let configure = "session.active.configure";
+    let snapshot: forge_harness::protocol::session::SessionSnapshot = serde_json::from_value(
+        opened
+            .result()
+            .context("Antigravity failed to open")?
+            .clone(),
+    )?;
+    let id = snapshot.session.id.as_str();
     client
-        .call(Some(id), configure, json!({"effort":"high"}))
+        .rpc(Some(id), ConfigureSession::default().effort("high")?)
         .await?;
     assert!(
         client
-            .call(Some(id), configure, json!({"effort":"xhigh"}))
+            .rpc(Some(id), ConfigureSession::default().effort("xhigh")?)
             .await
             .is_err()
     );
-    let state = client
-        .call(Some(id), "session.active.state.get", json!({}))
-        .await?;
-    assert_eq!(state["session"]["effort"], "high");
+    let state = client.state(id).await?;
+    assert_eq!(state.session.effort, "high");
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
@@ -39,11 +42,11 @@ async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()
 async fn automatic_compaction_waits_for_fresh_context_usage() -> Result<()> {
     let mut test = Test::new().await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({
-                "auto_compaction":{"enabled":true,"threshold_tokens":40000}
+            ConfigureSession::default().auto_compaction(forge_harness::session::AutoCompaction {
+                enabled: true,
+                threshold_tokens: 40_000,
             }),
         )
         .await?;
@@ -90,10 +93,9 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
         .await?;
     let control = receiver.recv().await.context("missing mock controls")?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"approval_mode":"allow"}),
+            ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
         )
         .await?;
     let path = test.state.path().join("failed/deep/write.txt");
@@ -104,12 +106,9 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
         )
         .await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.goal.set",
-            json!({
-                "operation_id":"goal","objective":"Ship the paused feature"
-            }),
+            SessionCommand::goal("goal", "Ship the paused feature"),
         )
         .await?;
     let failed = settled(&test.store, &test.session, 1).await?.remove(0);
@@ -131,13 +130,10 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
             .any(|file| file.path == "failed/deep/write.txt")
     );
     loop {
-        let state = test
-            .client
-            .call(Some(&test.session), "session.active.state.get", json!({}))
-            .await?;
-        let status = &state["session"]["active_task"]["status"];
-        if status != "running" {
-            assert_eq!(status, "paused");
+        let state = test.client.state(&test.session).await?;
+        let status = state.task_status();
+        if status != Some(forge_harness::task::TaskStatus::Running) {
+            assert_eq!(status, Some(forge_harness::task::TaskStatus::Paused));
             break;
         }
         tokio::task::yield_now().await;
@@ -160,10 +156,9 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
 async fn workspace_edits_are_frozen_separately_from_provider_changes() -> Result<()> {
     let mut test = Test::new().state(TestState::from(workspace()?)).await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"approval_mode":"allow"}),
+            ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
         )
         .await?;
     let source = test.state.path().join("seed.txt");
@@ -211,7 +206,7 @@ async fn workspace_edits_are_frozen_separately_from_provider_changes() -> Result
 async fn unsupported_native_rewind_preserves_the_saved_conversation() -> Result<()> {
     let providers = crate::MockProvider::default();
     let root = tempfile::tempdir()?;
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&root)?;
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let mut request = super::super::initialize(&root)?;
@@ -230,18 +225,8 @@ async fn unsupported_native_rewind_preserves_the_saved_conversation() -> Result<
         },
     );
     providers.session(crate::with_models(native)?);
-    let opened = host.open_session(1, request).await?;
-    let session = opened.result().context("session did not open")?["session"]["id"]
-        .as_str()
-        .context("missing session")?;
-    host.sessions
-        .start_provider_session(session, &client.sink)
-        .await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "verify refused undo preserves native and saved history"
-    )]
-    let store = SqliteStore::read_only(&root.path().join("data"))?;
+    let (session, store) = client.open_with(request).await?;
+    let session = session.as_str();
     client.submit(session, "first", "Retain me").await?;
     settled(&store, session, 1).await?;
     client.submit(session, "second", "Try to undo me").await?;

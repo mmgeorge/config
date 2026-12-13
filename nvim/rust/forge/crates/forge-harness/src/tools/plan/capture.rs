@@ -10,9 +10,9 @@ pub(super) async fn execute(
     _output: crate::provider::ProviderCompletion,
 ) -> ToolResult<ControlToolResult> {
     runtime.require_editable_plan()?;
-    let path = invocation.arguments["path"]
-        .as_str()
-        .context("capture requires a source path")?;
+    let input: forge_tools::plan::Capture =
+        crate::tools::invocation::decode_arguments(&invocation)?;
+    let path = input.path.as_str();
     let scope = runtime
         .context
         .plan_authoring

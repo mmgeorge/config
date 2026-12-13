@@ -720,11 +720,8 @@ impl CopilotTurnEvent {
         {
             state.produced_output = true;
         }
-        let envelope_root = event.agent_id.is_none()
-            && event
-                .data
-                .get("parentToolCallId")
-                .is_none_or(serde_json::Value::is_null);
+        let identity: super::wire::Identity = super::wire::fields(&event.data);
+        let envelope_root = event.agent_id.is_none() && identity.parent_tool_call_id.is_none();
         let lifecycle = matches!(
             event.event_type.as_str(),
             "assistant.turn_start" | "assistant.turn_end"
@@ -735,11 +732,7 @@ impl CopilotTurnEvent {
                 .as_ref()
                 .is_some_and(|parent| state.child_events.contains(parent));
         let root = envelope_root && !child_lifecycle;
-        let native_turn = event
-            .data
-            .get("turnId")
-            .and_then(serde_json::Value::as_str)
-            .map(|id| NativeRootTurnId(id.to_owned()));
+        let native_turn = identity.turn_id.map(|id| NativeRootTurnId(id.to_owned()));
 
         // Validate immutable identities and ordered root lifecycle before mutation.
         if let Some(parent) = state.event_parents.get(&event.id) {
@@ -808,11 +801,7 @@ impl CopilotTurnEvent {
         // Bind consumption to an already-running instance, or retain the input for its later start.
         // Root inputs may carry parentAgentTaskId; only envelope/causal child ownership excludes them.
         if root && event.event_type == "user.message" {
-            if let Some(message_id) = event
-                .data
-                .get("messageId")
-                .and_then(serde_json::Value::as_str)
-            {
+            if let Some(message_id) = identity.message_id {
                 state.observed_inputs.insert(message_id.to_owned());
                 state
                     .input_events
@@ -1397,9 +1386,14 @@ mod tests {
         kind: &str,
         data: serde_json::Value,
     ) -> Result<SessionEvent> {
-        Ok(serde_json::from_value(serde_json::json!({
-            "id":id, "parentId":parent, "type":kind, "timestamp":"2026-11-02T17:33:08Z", "data":data
-        }))?)
+        Ok(crate::test_peer::event(
+            id,
+            parent,
+            None,
+            kind,
+            "2026-11-02T17:33:08Z",
+            data,
+        ))
     }
 
     /// Preserve host-to-native identity and require each completed turn in the idle chain.
@@ -1421,43 +1415,43 @@ mod tests {
                 "user-a",
                 None,
                 "user.message",
-                serde_json::json!({"messageId":"native-first","turnId":"a","content":"a","parentAgentTaskId":"first-task"}),
+                crate::fixture::task_input("native-first", "a", "first-task"),
             ),
             (
                 "start-a",
                 Some("user-a"),
                 "assistant.turn_start",
-                serde_json::json!({"turnId":"a"}),
+                crate::test_peer::turn("a"),
             ),
             (
                 "end-a",
                 Some("start-a"),
                 "assistant.turn_end",
-                serde_json::json!({"turnId":"a"}),
+                crate::test_peer::turn("a"),
             ),
             (
                 "user-b",
                 Some("end-a"),
                 "user.message",
-                serde_json::json!({"messageId":"native-second","turnId":"b","content":"b","parentAgentTaskId":"second-task"}),
+                crate::fixture::task_input("native-second", "b", "second-task"),
             ),
             (
                 "start-b",
                 Some("user-b"),
                 "assistant.turn_start",
-                serde_json::json!({"turnId":"b"}),
+                crate::test_peer::turn("b"),
             ),
             (
                 "end-b",
                 Some("start-b"),
                 "assistant.turn_end",
-                serde_json::json!({"turnId":"b"}),
+                crate::test_peer::turn("b"),
             ),
             (
                 "idle",
                 Some("end-b"),
                 "assistant.idle",
-                serde_json::json!({}),
+                serde_json::Value::Object(Default::default()),
             ),
         ];
         for (id, parent, kind, data) in events {
@@ -1484,7 +1478,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn abort_covers_discarded_inputs_and_waits_for_the_running_root() -> Result<()> {
         use forge_provider_api::SubmissionId;
-        use serde_json::json;
 
         for (queued, idle) in [(true, false), (true, true), (false, true)] {
             let turn = CopilotTurnEvent::default();
@@ -1504,35 +1497,34 @@ mod tests {
                 "user",
                 None,
                 "user.message",
-                json!({"messageId":"native-prompt", "turnId":"0"}),
+                crate::test_peer::message("native-prompt", Some("0")),
             )?)?;
             turn.observe(&live_event(
                 "start",
                 Some("user"),
                 "assistant.turn_start",
-                json!({"turnId":"0"}),
+                crate::test_peer::turn("0"),
             )?)?;
-            let abort = live_event(
-                "abort",
-                Some("start"),
-                "abort",
-                json!({"reason":"user_initiated"}),
-            )?;
+            let abort = live_event("abort", Some("start"), "abort", crate::fixture::abort())?;
             turn.observe(&abort)?;
             assert!(!turn.observe_abort_terminal(&abort, 1)?);
             let end = live_event(
                 "end",
                 Some("abort"),
                 "assistant.turn_end",
-                json!({"turnId":"0"}),
+                crate::test_peer::turn("0"),
             )?;
             turn.observe(&end)?;
             if idle {
                 if !queued {
                     assert!(!turn.observe_abort_terminal(&end, 2)?);
                 }
-                let event =
-                    live_event("idle", Some("end"), "session.idle", json!({"aborted":true}))?;
+                let event = live_event(
+                    "idle",
+                    Some("end"),
+                    "session.idle",
+                    crate::fixture::aborted(),
+                )?;
                 turn.observe(&event)?;
                 turn.observe_idle_at(&event, IdleOutcome::Aborted)?;
             } else {
@@ -1571,19 +1563,19 @@ mod tests {
             "user",
             None,
             "user.message",
-            serde_json::json!({"messageId":"message", "turnId":"0"}),
+            crate::test_peer::message("message", Some("0")),
         )?)?;
         turn.observe(&live_event(
             "start",
             Some("user"),
             "assistant.turn_start",
-            serde_json::json!({"turnId":"0"}),
+            crate::test_peer::turn("0"),
         )?)?;
         let idle = live_event(
             "idle",
             Some("start"),
             "session.idle",
-            serde_json::json!({"aborted":true}),
+            crate::fixture::aborted(),
         )?;
         turn.observe(&idle)?;
         turn.observe_idle_at(&idle, IdleOutcome::Aborted)?;

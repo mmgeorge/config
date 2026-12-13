@@ -2,19 +2,104 @@
 
 use crate::AcpStreams;
 use forge_provider_runtime::error::LockUnpoisoned;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Reply to one native message with zero or more messages for the client.
-pub(crate) type PeerHandler = Box<dyn FnMut(&Value) -> Vec<Value> + Send>;
+pub(crate) type PeerHandler = Box<dyn FnMut(&Request) -> Vec<Message> + Send>;
 
 /// Create the handler state for one connection, so each launch starts a fresh native session.
 pub(crate) type PeerHandlerFactory = Box<dyn Fn() -> PeerHandler + Send + Sync>;
 
+/// The peer can send replies, notifications and independent requests.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum Message {
+    Reply {
+        id: Value,
+        result: Value,
+    },
+    Failure {
+        id: Value,
+        error: Failure,
+    },
+    Call {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'static str>,
+        method: &'static str,
+        params: Value,
+    },
+}
+
+/// Capture the fields the tests observe on outbound requests and responses.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) id: Value,
+    pub(crate) params: Parameters,
+    pub(crate) result: Option<agent_client_protocol::schema::v1::RequestPermissionResponse>,
+}
+
+/// Inspect native requests independently of the adapter's request constructors.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Parameters {
+    pub(crate) session_id: String,
+    pub(crate) title: String,
+    pub(crate) config_id: String,
+    pub(crate) value: String,
+    pub(crate) prompt: Vec<agent_client_protocol::schema::v1::ContentBlock>,
+    pub(crate) system_prompt: Option<Value>,
+    #[serde(rename = "_meta")]
+    pub(crate) meta: Option<Metadata>,
+}
+
+/// Read appended instructions only at their native extension path.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Metadata<T = String> {
+    pub(crate) antigravity: Agent<T>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Agent<T> {
+    pub(crate) system_prompt: Instructions<T>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Instructions<T> {
+    pub(crate) append: T,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Failure {
+    code: i32,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<PrivateData>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Empty {}
+
+#[derive(Serialize)]
+struct PrivateData {
+    token: &'static str,
+}
+
+#[derive(Serialize)]
+struct Frame {
+    jsonrpc: &'static str,
+    #[serde(flatten)]
+    message: Message,
+}
+
 struct PeerDefinition {
-    requests: Mutex<Vec<Value>>,
+    requests: Mutex<Vec<Request>>,
     request_received: tokio::sync::Notify,
     handler_factory: PeerHandlerFactory,
 }
@@ -56,7 +141,7 @@ impl InMemoryPeer {
     }
 
     /// Get every native message the client has sent, across all connections, in arrival order.
-    pub(crate) fn requests(&self) -> Vec<Value> {
+    pub(crate) fn requests(&self) -> Vec<Request> {
         self.definition.requests.lock_unpoisoned().clone()
     }
 
@@ -69,7 +154,7 @@ impl InMemoryPeer {
                 .requests
                 .lock_unpoisoned()
                 .iter()
-                .any(|request| request["method"] == method)
+                .any(|request| request.method == method)
             {
                 return;
             }
@@ -90,14 +175,16 @@ impl InMemoryPeer {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(peer_reader).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let request: Value =
+                    let request: Request =
                         serde_json::from_str(&line).expect("client sends JSON lines");
                     definition.requests.lock_unpoisoned().push(request.clone());
                     definition.request_received.notify_waiters();
-                    for mut message in handler(&request) {
-                        message["jsonrpc"] = json!("2.0");
-                        let mut encoded =
-                            serde_json::to_vec(&message).expect("peer message serializes");
+                    for message in handler(&request) {
+                        let mut encoded = serde_json::to_vec(&Frame {
+                            jsonrpc: "2.0",
+                            message,
+                        })
+                        .expect("peer message serializes");
                         encoded.push(b'\n');
                         if peer_writer.write_all(&encoded).await.is_err() {
                             return;
@@ -107,5 +194,45 @@ impl InMemoryPeer {
             });
             Ok(AcpStreams::new(client_writer, client_reader))
         }
+    }
+}
+
+/// Send a serialized result for a single request.
+pub(crate) fn reply(id: &Value, result: impl Serialize) -> Message {
+    Message::Reply {
+        id: id.clone(),
+        result: serde_json::to_value(result).unwrap(),
+    }
+}
+
+/// Send an error with optional sensitive diagnostics.
+pub(super) fn failure(
+    id: &Value,
+    code: i32,
+    message: impl Into<String>,
+    sensitive: bool,
+) -> Message {
+    Message::Failure {
+        id: id.clone(),
+        error: Failure {
+            code,
+            message: message.into(),
+            data: sensitive.then_some(PrivateData {
+                token: "fixture-private",
+            }),
+        },
+    }
+}
+
+/// Send a notification or callback independent of the current request.
+pub(crate) fn call(
+    id: Option<&'static str>,
+    method: &'static str,
+    params: impl Serialize,
+) -> Message {
+    Message::Call {
+        id,
+        method,
+        params: serde_json::to_value(params).unwrap(),
     }
 }

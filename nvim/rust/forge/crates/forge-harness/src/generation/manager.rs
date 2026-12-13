@@ -6,7 +6,71 @@ use forge_protocol::{
     outbound::MessageSender,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+
+#[derive(serde::Serialize)]
+struct ObservationEnd {
+    reason: &'static str,
+}
+
+#[derive(serde::Serialize)]
+pub struct BackgroundTimeline<Session> {
+    sessions: Vec<Session>,
+    session: Option<Session>,
+    #[serde(skip_serializing_if = "Option::is_none", flatten)]
+    detail: Option<TimelineDetail>,
+}
+
+#[derive(serde::Serialize)]
+struct TimelineDetail {
+    settings: crate::settings::SettingsSnapshot,
+    result: Option<BackgroundPresentation>,
+}
+
+/// Select a saved conversation and optionally update its settings or presentation.
+#[derive(Default, Deserialize)]
+pub struct BackgroundTimelineRequest {
+    pub data_root: PathBuf,
+    pub workspace: String,
+    pub session_id: Option<String>,
+    pub presentation: Option<crate::buffer::session::PresentationRequest>,
+    pub auto_compaction: Option<crate::session::AutoCompaction>,
+    pub expected_revision: Option<u64>,
+}
+
+impl<Session> BackgroundTimeline<Session> {
+    pub fn presentation(&self) -> Option<&BackgroundPresentation> {
+        self.detail.as_ref()?.result.as_ref()
+    }
+}
+
+/// The selected operation defines the editor's reply shape.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum BackgroundPresentation {
+    Open(Box<crate::buffer::session::PresentationOpen>),
+    Sync(Box<crate::buffer::session::PresentationSync<forge_buffer::patch::BufferPatch>>),
+    Highlighted {},
+    Dispatched(Value),
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+enum DocumentProgress<'a> {
+    Status(&'a Value),
+}
+
+#[derive(serde::Serialize)]
+struct GenerationProgress<'a> {
+    session_id: &'a str,
+    event: Value,
+}
+
+#[derive(serde::Serialize)]
+struct CleanupFailure {
+    error: String,
+}
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore, oneshot};
@@ -360,7 +424,7 @@ impl BackgroundManager {
                                 broker.trace.record(
                                     &session_id,
                                     "background.observation_collected",
-                                    json!({"reason":reason}),
+                                    ObservationEnd { reason },
                                 );
                                 if matches!(observation, ObservationContinuity::Reliable) {
                                     observation = ObservationContinuity::Collected;
@@ -567,13 +631,26 @@ impl BackgroundManager {
         };
         let new_session_name = session_id.is_none().then_some("Background");
         // Explicit generation settings are validated before the broker commits them.
-        let initialize: InitializeRequest = serde_json::from_value(json!({
-            "data_root":request.config.data_root, "workspace":request.context.workspace,
-            "client_id":format!("background-{}", uuid::Uuid::new_v4()), "provider":request.config.provider,
-            "model":"default", "effort":"default",
-            "session_id":session_id, "background":true,
-            "new_session_name":new_session_name,
-        }))?;
+        let initialize = InitializeRequest {
+            data_root: request
+                .config
+                .data_root
+                .to_str()
+                .context("Background data root must be UTF-8")?
+                .into(),
+            workspace: request.context.workspace.clone(),
+            client_id: format!("background-{}", uuid::Uuid::new_v4()),
+            provider: request.config.provider.clone(),
+            model: "default".into(),
+            effort: "default".into(),
+            session_id,
+            background: true,
+            new_session_name: new_session_name.map(str::to_owned),
+            config_dir: None,
+            permission_file: None,
+            provider_launch_by_provider: Default::default(),
+            goal_max_turns: 20,
+        };
         let cached = {
             let cache = self.retained.lock().await;
             if let Some(retained) = cache.get(key) {
@@ -871,17 +948,10 @@ impl BackgroundManager {
     }
 
     /// Read or project Background history without acquiring provider ownership.
-    pub async fn timeline(&self, params: Value) -> Result<Value> {
-        #[derive(Deserialize)]
-        struct Query {
-            data_root: PathBuf,
-            workspace: String,
-            session_id: Option<String>,
-            presentation: Option<Value>,
-            auto_compaction: Option<crate::session::AutoCompaction>,
-            expected_revision: Option<u64>,
-        }
-        let query: Query = serde_json::from_value(params)?;
+    pub async fn timeline(
+        &self,
+        query: BackgroundTimelineRequest,
+    ) -> Result<BackgroundTimeline<impl serde::Serialize>> {
         #[expect(
             clippy::disallowed_methods,
             reason = "a Background query owns a store for its whole asynchronous preparation, and a writer lease cannot cross an await"
@@ -909,7 +979,11 @@ impl BackgroundManager {
             None => sessions.first(),
         };
         let Some(selected) = selected.cloned() else {
-            return Ok(json!({"sessions":sessions,"session":null}));
+            return Ok(BackgroundTimeline {
+                sessions,
+                session: None,
+                detail: None,
+            });
         };
         let mut settings = crate::settings::SettingsStore::open(&query.data_root)?;
         let mut snapshot = settings.get(&selected.workspace, &selected.id, &selected.provider)?;
@@ -937,7 +1011,7 @@ impl BackgroundManager {
         }
         let result = if let Some(request) = query.presentation {
             use crate::buffer::session::PresentationRequest;
-            let request = serde_json::from_value(request)?;
+
             let presentation = {
                 let mut presentations = self.presentation.lock().await;
                 presentations
@@ -959,7 +1033,7 @@ impl BackgroundManager {
             )
             .await?
             {
-                Some(result)
+                Some(BackgroundPresentation::Dispatched(result))
             } else if let PresentationRequest::Highlight { document } = request {
                 let job = presentation
                     .lock()
@@ -978,7 +1052,7 @@ impl BackgroundManager {
                         .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
                         .apply_syntax(&document, &job, highlighted)?;
                 }
-                Some(json!({}))
+                Some(BackgroundPresentation::Highlighted {})
             } else {
                 let mut presentation = presentation
                     .lock()
@@ -991,24 +1065,33 @@ impl BackgroundManager {
                     } => {
                         presentation.set_heading_display(snapshot.desired.heading_display())?;
                         let reader = crate::storage::HistoryReader::current(&query.data_root)?;
-                        serde_json::to_value(
+                        BackgroundPresentation::Open(Box::new(
                             presentation.open_with_history(&reader, document, view, width)?,
-                        )?
+                        ))
                     }
                     PresentationRequest::Sync { document, revision } => {
                         presentation.set_heading_display(snapshot.desired.heading_display())?;
                         let reader = crate::storage::HistoryReader::current(&query.data_root)?;
-                        serde_json::to_value(
-                            presentation.sync_with_history(&reader, &document, revision)?,
-                        )?
+                        BackgroundPresentation::Sync(Box::new(
+                            presentation
+                                .sync_with_history(&reader, &document, revision)?
+                                .into_owned(),
+                        ))
                     }
-                    request => presentation.dispatch(request)?,
+                    request => BackgroundPresentation::Dispatched(presentation.dispatch(request)?),
                 })
             }
         } else {
             None
         };
-        Ok(json!({"sessions":sessions,"session":selected,"settings":snapshot,"result":result}))
+        Ok(BackgroundTimeline {
+            sessions,
+            session: Some(selected),
+            detail: Some(TimelineDetail {
+                settings: snapshot,
+                result,
+            }),
+        })
     }
 }
 
@@ -1050,7 +1133,8 @@ async fn forward_progress(
             crate::broker::publication::SessionUpdate::DocumentChanged { patch } => patch
                 .notification()
                 .get("status")
-                .map(|status| json!({"kind":"status","data":status})),
+                .map(|status| serde_json::to_value(DocumentProgress::Status(status)))
+                .transpose()?,
             _ => None,
         };
         if let (Some((delivery, request_id)), Some(progress)) = (&delivery, progress) {
@@ -1061,7 +1145,10 @@ async fn forward_progress(
                 event: forge_protocol::contract::RequestEventName::RepositoryGenerationProgress
                     .as_str()
                     .into(),
-                payload: json!({"session_id":progress_session,"event":progress}),
+                payload: serde_json::to_value(GenerationProgress {
+                    session_id: &progress_session,
+                    event: progress,
+                })?,
             }))?;
         }
     }
@@ -1076,7 +1163,8 @@ async fn report(delivery: &Option<(MessageSender, u64)>, session: &str, error: S
             .send_event(SessionEvent {
                 session_id: session.into(),
                 event: "background_error".into(),
-                payload: json!({"error":error}),
+                payload: serde_json::to_value(CleanupFailure { error })
+                    .expect("failure message is text"),
             })
             .await;
     }

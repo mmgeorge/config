@@ -1,5 +1,6 @@
 local M = {}
 local client = require("forge.client")
+local input_rpc = require("forge.rpc.input")
 local notifications = require("forge.infra.notifications")
 local command = require("forge.command")
 
@@ -263,7 +264,7 @@ function M.refresh(state)
   end
   if input.refreshing then return end
   input.refreshing = true
-  client.request({ session_id = input.session_id, method = "session.active.input.get", params = {} }, function(result, failure)
+  input_rpc.get(input.session_id, function(result, failure)
     if state.input ~= input then return end
     input.refreshing = false
     if not owns_input(state, input) then return end
@@ -315,10 +316,7 @@ function M.perform(state, action, callback, target, restore, placement)
   -- A submission follows the queue control of the moment its key was pressed: the host resumes a
   -- paused queue only for a submission that follows the pause.
   local control = draft and input.submission_fence or input
-  client.request({ session_id = input.session_id, method = "session.active.input.apply", params = {
-    id = id, action = vim.deepcopy(action), control_revision = control.control_revision,
-    after_control = control.pause_operation_id, target = target and vim.deepcopy(target),
-  } }, function(result, failure, detail)
+  input_rpc.apply(input.session_id, input_rpc.operation(control, action, target, id), function(result, failure, detail)
     if completed then return end
     completed = true
     local waiters = {}

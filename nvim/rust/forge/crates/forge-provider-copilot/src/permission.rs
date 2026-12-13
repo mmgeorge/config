@@ -5,6 +5,48 @@ use forge_provider_runtime::permission_input::{
 };
 use serde_json::Value;
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Notification {
+    #[serde(deserialize_with = "super::wire::present")]
+    permission_request: Option<Value>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Permission<'a> {
+    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    kind: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    server_name: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::wire::present")]
+    full_command_text: Option<super::wire::TextField<'a>>,
+    #[serde(borrow, deserialize_with = "super::wire::present")]
+    command: Option<super::wire::TextField<'a>>,
+    #[serde(borrow, deserialize_with = "super::wire::present")]
+    full_command: Option<super::wire::TextField<'a>>,
+    #[serde(
+        rename = "full_command",
+        borrow,
+        deserialize_with = "super::wire::present"
+    )]
+    legacy_command: Option<super::wire::TextField<'a>>,
+    #[serde(borrow, deserialize_with = "super::wire::present")]
+    url: Option<super::wire::TextField<'a>>,
+    #[serde(borrow, deserialize_with = "super::wire::present")]
+    target: Option<super::wire::TextField<'a>>,
+    #[serde(borrow, deserialize_with = "super::wire::present")]
+    tool_name: Option<super::wire::TextField<'a>>,
+    #[serde(
+        rename = "tool_name",
+        borrow,
+        deserialize_with = "super::wire::present"
+    )]
+    legacy_tool_name: Option<super::wire::TextField<'a>>,
+    #[serde(borrow, deserialize_with = "super::wire::present")]
+    name: Option<super::wire::TextField<'a>>,
+}
+
 /// Normalize one Copilot SDK permission callback into the Harness permission model.
 pub fn permission_from_copilot(
     id: String,
@@ -13,16 +55,19 @@ pub fn permission_from_copilot(
     _workspace: &str,
 ) -> PermissionRequest {
     // Notifications wrap the same request that older RPC calls sent directly.
-    let params = params.get("permissionRequest").cloned().unwrap_or(params);
-    let kind = params.get("kind").and_then(Value::as_str).unwrap_or(kind);
+    let params = super::wire::fields::<Notification>(&params)
+        .permission_request
+        .unwrap_or(params);
+    let request: Permission = super::wire::fields(&params);
+    let kind = request.kind.unwrap_or(kind);
     let target_list = match kind {
         "shell" => vec![
-            params
-                .get("fullCommandText")
-                .or_else(|| params.get("command"))
-                .or_else(|| params.get("fullCommand"))
-                .or_else(|| params.get("full_command"))
-                .and_then(Value::as_str)
+            request
+                .full_command_text
+                .or(request.command)
+                .or(request.full_command)
+                .or(request.legacy_command)
+                .and_then(|field| field.0)
                 .filter(|command| !command.trim().is_empty())
                 .map_or(PermissionTarget::Unknown, |command| {
                     PermissionTarget::Command {
@@ -44,10 +89,10 @@ pub fn permission_from_copilot(
             |path| PermissionTarget::Read { path },
         )],
         "url" => vec![
-            params
-                .get("url")
-                .or_else(|| params.get("target"))
-                .and_then(Value::as_str)
+            request
+                .url
+                .or(request.target)
+                .and_then(|field| field.0)
                 .filter(|target| !target.trim().is_empty())
                 .map_or(PermissionTarget::Unknown, |target| {
                     PermissionTarget::Network {
@@ -56,12 +101,12 @@ pub fn permission_from_copilot(
                 }),
         ],
         "mcp" => vec![match (
-            params.get("serverName").and_then(Value::as_str),
-            params
-                .get("toolName")
-                .or_else(|| params.get("tool_name"))
-                .or_else(|| params.get("name"))
-                .and_then(Value::as_str),
+            request.server_name,
+            request
+                .tool_name
+                .or(request.legacy_tool_name)
+                .or(request.name)
+                .and_then(|field| field.0),
         ) {
             (Some(server), Some(tool)) if !server.trim().is_empty() && !tool.trim().is_empty() => {
                 PermissionTarget::Mcp {
@@ -71,9 +116,9 @@ pub fn permission_from_copilot(
             _ => PermissionTarget::Unknown,
         }],
         "custom-tool" | "hook" => vec![
-            params
-                .get("toolName")
-                .and_then(Value::as_str)
+            request
+                .tool_name
+                .and_then(|field| field.0)
                 .filter(|name| !name.trim().is_empty())
                 .map_or(PermissionTarget::Unknown, |name| {
                     if kind == "custom-tool" {
@@ -250,7 +295,6 @@ fn permission_kind(kind: Option<PermissionRequestKind>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     struct PermissionPolicy {
         response: PermissionResponse,
@@ -314,18 +358,24 @@ mod tests {
     #[tokio::test]
     async fn callback_maps_host_decisions_without_losing_feedback() {
         for (response, expected) in [
-            (PermissionResponse::Allow, json!({"kind":"approve-once"})),
+            (
+                PermissionResponse::Allow,
+                crate::fixture::decision("approve-once", None),
+            ),
             (
                 PermissionResponse::Deny {
                     reason: Some("Policy denied this write.".into()),
                 },
-                json!({"kind":"reject","feedback":"Policy denied this write."}),
+                crate::fixture::decision("reject", Some("Policy denied this write.")),
             ),
             (
                 PermissionResponse::Deny { reason: None },
-                json!({"kind":"reject"}),
+                crate::fixture::decision("reject", None),
             ),
-            (PermissionResponse::Cancelled, json!({"kind":"reject"})),
+            (
+                PermissionResponse::Cancelled,
+                crate::fixture::decision("reject", None),
+            ),
         ] {
             let callback = handler(Arc::new(PermissionPolicy {
                 response,
@@ -335,9 +385,20 @@ mod tests {
                 .handle(
                     SessionId::new("native"),
                     RequestId::new("request"),
-                    serde_json::from_value(
-                        json!({"kind":"write","path":"file.rs","toolCallId":"tool"}),
-                    )
+                    serde_json::from_value({
+                        #[derive(serde::Serialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct WriteRequest<'a> {
+                            kind: &'a str,
+                            path: &'a str,
+                            tool_call_id: &'a str,
+                        }
+                        crate::test_peer::encode(WriteRequest {
+                            kind: "write",
+                            path: "file.rs",
+                            tool_call_id: "tool",
+                        })
+                    })
                     .unwrap(),
                 )
                 .await;
@@ -359,10 +420,11 @@ mod tests {
             let result = callback
                 .on_hook_with_actor(
                     HookEvent::PreToolUse {
-                        input: serde_json::from_value(json!({
-                            "sessionId":"native", "timestamp":0.0, "cwd":".",
-                            "toolName":"read", "toolArgs":{}
-                        }))
+                        input: serde_json::from_value(crate::fixture::hook(
+                            "native",
+                            "read",
+                            Value::Object(Default::default()),
+                        ))
                         .unwrap(),
                         ctx: github_copilot_sdk::hooks::HookContext {
                             session_id: SessionId::new("native"),

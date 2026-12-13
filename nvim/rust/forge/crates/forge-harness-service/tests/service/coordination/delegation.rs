@@ -1,4 +1,5 @@
 use super::*;
+use forge_harness::protocol::configuration::ConfigureSession;
 use forge_test::provider::step::tool;
 
 use crate::descriptor;
@@ -33,7 +34,7 @@ async fn failed_native_copy_does_not_admit_a_fresh_child() -> Result<()> {
     );
     let failure = test
         .client
-        .call(Some(&test.session), START, assignment("cannot-copy"))
+        .rpc(Some(&test.session), assignment("cannot-copy"))
         .await
         .expect_err("copy failure was ignored");
     assert!(
@@ -67,12 +68,7 @@ async fn delegating_parent(
             start.observed(1).await?;
             if let Some(outcome) = initial {
                 for text in assignments {
-                    call_tool(
-                        &request,
-                        "agent_spawn",
-                        json!({"profile":"worker","text":text}),
-                    )
-                    .await?;
+                    call_tool(&request, "agent_spawn", worker(text)).await?;
                 }
                 return Ok(native_result(&request, outcome));
             }
@@ -93,7 +89,7 @@ async fn delegating_parent(
         }
     });
     providers.session(crate::with_models(native)?);
-    let test = open(Test::new().provider(providers), assignments.len() as u64).await?;
+    let test = open(Test::new().provider(providers), assignments.len()).await?;
     Ok((test, reports))
 }
 
@@ -111,10 +107,11 @@ async fn model_delegation_reports_each_interrupted_child_once() -> Result<()> {
     let _child = arrivals.recv().await.context("missing first child")?;
     let _sibling = arrivals.recv().await.context("missing sibling")?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.agent.interrupt_all",
-            json!({"operation_id":"cancel"}),
+            forge_harness::protocol::agent::InterruptAll {
+                operation_id: Some("cancel".into()),
+            },
         )
         .await?;
     assert_eq!(
@@ -175,21 +172,32 @@ async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()>
     std::fs::create_dir_all(&profiles)?;
     let profile = profiles.join("writer.md");
     let mut test = open(Test::new().state(state), 1).await?;
-    let mut access = test.client.state(&test.session).await?["session"]["access"].clone();
-    access["read_access"] = json!("workspace");
-    access["write_access"] = json!("workspace");
+    let mut access = test
+        .store
+        .load_session(&test.session)?
+        .context("missing parent")?
+        .access;
+    access.read_access = forge_provider_api::access::DirectoryScope::Workspace;
+    access.write_access = forge_provider_api::access::WriteScope::Workspace;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"access":access}),
+            ConfigureSession::default().access(access),
         )
         .await?;
 
     const WRITER: &str = "---\nname: writer\nforge:\n  write_access: write\n---\nFix it.\n";
     const READER: &str = "---\nname: writer\nforge:\n  write_access: read\n---\nInspect only.\n";
-    let request =
-        |operation: &str| json!({"operation_id":operation,"profile":"writer","text":"Fix it."});
+    let request = |operation: &str| {
+        StartAgent::new(
+            operation,
+            SpawnAgentRequest {
+                profile: Some("writer".into()),
+                text: "Fix it.".into(),
+                access: None,
+            },
+        )
+    };
     for operation in ["downgrade", "remove", "unchanged"] {
         let (catalog, _) = forge_test::provider::held_provider(descriptor());
         let (child, mut turns) = forge_test::provider::held_provider(descriptor());
@@ -210,7 +218,7 @@ async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()>
         });
         let result = test
             .client
-            .call(Some(&test.session), START, request(operation))
+            .rpc(Some(&test.session), request(operation))
             .await;
         if operation == "unchanged" {
             result?;
@@ -253,35 +261,36 @@ async fn child_writes_obey_the_admitted_profile_even_after_parent_changes() -> R
     )?;
     let mut test = open(Test::new().state(state), 1).await?;
     let session = Some(test.session.as_str());
-    let mut start =
-        json!({"operation_id":"escalation","profile":"reader","text":"Inspect","access":"write"});
-    assert!(
-        test.client
-            .call(session, START, start.clone())
-            .await
-            .is_err()
+    let mut start = StartAgent::new(
+        "escalation",
+        SpawnAgentRequest {
+            profile: Some("reader".into()),
+            text: "Inspect".into(),
+            access: Some(SpawnAccess::Write),
+        },
     );
+    assert!(test.client.rpc(session, start.clone()).await.is_err());
     assert!(test.store.list_agent_task(&test.session)?.is_empty());
     let mut arrivals = test.providers.hold_children();
-    start["access"] = json!("read");
-    start["operation_id"] = json!("read");
-    let receipt = test.client.call(session, START, start).await?;
+    start.assignment.access = Some(SpawnAccess::Read);
+    start.operation_id = Some("read".into());
+    let receipt = test.client.rpc(session, start).await?;
     let child = arrivals.recv().await.context("missing reader")?;
     test.client
-        .call(
+        .rpc(
             session,
-            "session.active.configure",
-            json!({"approval_mode":"deny"}),
+            ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Deny),
         )
         .await?;
-    let target = receipt["agent"]["id"]
-        .as_str()
-        .context("missing child identity")?;
+    let target = &receipt.agent.id;
     let reader = test
         .store
         .load_session(target)?
         .context("missing child session")?;
-    assert_eq!(serde_json::to_value(reader.access.write_access)?, "off");
+    assert_eq!(
+        reader.access.write_access,
+        forge_provider_api::access::WriteScope::Off
+    );
     child.release().await?;
     assert_eq!(
         wait_for_children(&test.store, &test.session, 1).await?[0].state,
@@ -293,11 +302,15 @@ async fn child_writes_obey_the_admitted_profile_even_after_parent_changes() -> R
 #[tokio::test]
 async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment() -> Result<()> {
     let mut test = open(Test::new(), 1).await?;
+    use forge_harness::agent::{ProfileOverride, SaveProfile};
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "agent.profile.save",
-            json!({"id":"builtin:worker","provider":"copilot"}),
+            SaveProfile::Override(ProfileOverride {
+                id: "builtin:worker".into(),
+                provider: Some("copilot".into()),
+                ..Default::default()
+            }),
         )
         .await?;
     test.chat("Finished discovery").await?;
@@ -305,9 +318,10 @@ async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment
     test.provider()
         .turn([tool(
             "agent_spawn",
-            json!({
-                "profile":"worker","access":"read","text":"Inspect the workspace."
-            }),
+            serde_json::to_value(SpawnAgentRequest {
+                access: Some(SpawnAccess::Read),
+                ..worker("Inspect the workspace.")
+            })?,
         )])
         .await?;
     test.client
@@ -330,10 +344,9 @@ async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment
         "copilot"
     );
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            FOLLOWUP,
-            json!({"operation_id":"continue","target":agent,"message":"Continue"}),
+            FollowUp::new("continue", agent, "Continue"),
         )
         .await?;
     wait_for_children(&test.store, &test.session, 2).await?;

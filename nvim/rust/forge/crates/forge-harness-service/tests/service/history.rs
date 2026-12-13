@@ -3,9 +3,13 @@ use super::{Client, initialize, service, settled};
 use anyhow::{Context, Result};
 use forge_harness::{
     exchange::{ExchangeState, HistoryDisposition},
+    protocol::{
+        input::GetInput,
+        session::{ForkSession, ListSessions, ResumeSession, SessionSnapshot},
+    },
     session::SessionStore,
 };
-use serde_json::json;
+use serde::Deserialize;
 use std::time::Duration;
 
 #[tokio::test]
@@ -13,28 +17,26 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
     let fixture = tempfile::tempdir()?;
     let earlier = service();
     let opened = earlier.open_session(1, initialize(&fixture)?).await?;
-    let session = opened.result().context("first open failed")?["session"]["id"]
-        .as_str()
-        .context("missing session")?;
+    let initial = SessionSnapshot::deserialize(opened.result().context("first open failed")?)?;
+    let session = initial.session.id.as_str();
     earlier.sessions.shutdown(Duration::from_secs(5)).await?;
 
     let host = service();
     let services = host.initialize_services(1, initialize(&fixture)?).await?;
     assert!(services.error().is_none(), "{services:?}");
     let mut client = Client::new(&host);
-    let resume = json!({"session_id":session});
-    let owned = client
-        .call(Some(session), "session.resume", resume.clone())
-        .await?;
-    let epoch = owned["runtime_epoch"]
-        .as_str()
-        .context("missing owner epoch")?;
+    let resume = ResumeSession {
+        session_id: session.into(),
+    };
+    let owned = client.rpc(Some(session), resume.clone()).await?;
+    let epoch = owned.runtime_epoch;
     let opened = host.open_session(2, initialize(&fixture)?).await?;
-    let snapshot = opened.result().context("could not adopt session")?;
-    assert_eq!(snapshot["session"]["id"], session);
-    assert_eq!(snapshot["runtime_epoch"], epoch);
-    let resumed = client.call(Some(session), "session.resume", resume).await?;
-    assert_eq!(resumed["runtime_epoch"], epoch);
+    let snapshot =
+        SessionSnapshot::deserialize(opened.result().context("could not adopt session")?)?;
+    assert_eq!(snapshot.session.id, session);
+    assert_eq!(snapshot.runtime_epoch, epoch);
+    let resumed = client.rpc(Some(session), resume).await?;
+    assert_eq!(resumed.runtime_epoch, epoch);
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
@@ -50,16 +52,16 @@ async fn forks_before_the_first_completed_turn_start_fresh() -> Result<()> {
     let mut source = session.to_owned();
     for _ in 0..2 {
         let fork = client
-            .call(Some(&source), "session.fork", json!({"session_id":source}))
+            .rpc(
+                Some(&source),
+                ForkSession {
+                    session_id: Some(source.clone()),
+                    ..ForkSession::default()
+                },
+            )
             .await?;
-        assert_eq!(
-            fork["fork_performance"]["provider_pending"], false,
-            "{fork}"
-        );
-        source = fork["session"]["id"]
-            .as_str()
-            .context("missing child")?
-            .to_owned();
+        assert!(!fork.fork_performance.provider_pending);
+        source = fork.snapshot.session.id;
         assert!(store.list_exchange(&source)?.is_empty());
     }
     client
@@ -97,10 +99,9 @@ async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()
         assert_eq!(name()?, prompt);
         if index == 1 {
             client
-                .call(
+                .rpc(
                     Some(session),
-                    "session.active.rename",
-                    json!({"session_id":session,"name":"Chosen name"}),
+                    forge_harness::protocol::session::RenameSession::new(session, "Chosen name"),
                 )
                 .await?;
         }
@@ -119,20 +120,15 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
     let store = &test.store;
     client.hold_turn(session).await?;
     let queue = client.queue(session, "queued", "Keep this queued").await?;
-    assert!(
-        queue["messages"]
-            .as_array()
-            .context("missing queue")?
-            .iter()
-            .any(|input| input["id"] == "queued")
-    );
+    assert!(queue.messages.iter().any(|input| input.id == "queued"));
     let stopped = client
-        .call(Some(session), "session.active.stop", json!({}))
+        .rpc(
+            Some(session),
+            forge_harness::protocol::session::StopSession {},
+        )
         .await?;
-    assert_eq!(stopped["stopped"], session);
-    let old_epoch = stopped["runtime_epoch"]
-        .as_str()
-        .context("missing stopped epoch")?;
+    assert_eq!(stopped.stopped, session);
+    let old_epoch = stopped.runtime_epoch.as_str();
     let exchanges = store.list_exchange(session)?;
     assert_eq!(exchanges.len(), 1);
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
@@ -140,39 +136,32 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
         .state(session)
         .await
         .expect_err("a late read must not reopen a stopped session");
-    let listed = client
-        .call(None, "session.list", json!({"scope":"all"}))
-        .await?;
+    let listed = client.rpc(None, ListSessions::all()).await?;
     let saved = listed
-        .as_array()
-        .context("session list")?
         .iter()
-        .find(|item| item["id"] == session)
+        .find(|item| item.listed.session.id == session)
         .context("stopped session missing")?;
-    assert_eq!(saved["active"], false);
+    assert!(!saved.active);
     assert_eq!(
         client
-            .call(Some(session), "session.active.stop", json!({}))
+            .rpc(
+                Some(session),
+                forge_harness::protocol::session::StopSession {}
+            )
             .await?,
         stopped
     );
     let resumed = client
-        .call(
+        .rpc(
             Some(session),
-            "session.resume",
-            json!({"session_id":session}),
+            ResumeSession {
+                session_id: session.into(),
+            },
         )
         .await?;
-    assert_ne!(
-        resumed["runtime_epoch"]
-            .as_str()
-            .context("missing resumed epoch")?,
-        old_epoch
-    );
-    let queue = client
-        .call(Some(session), "session.active.input.get", json!({}))
-        .await?;
-    assert_eq!(queue["messages"], json!([]));
+    assert_ne!(resumed.runtime_epoch, old_epoch);
+    let queue = client.rpc(Some(session), GetInput {}).await?;
+    assert!(queue.messages.is_empty());
     assert!(
         store
             .list_prompt_history()?
@@ -192,14 +181,20 @@ async fn conversation_undo_can_target_the_running_turn_or_its_predecessor() -> R
         let store = &test.store;
         client.hold_turn(session).await?;
         client
-            .call(Some(session), "session.active.exchange.recovery", json!({}))
+            .rpc(
+                Some(session),
+                forge_harness::protocol::rollback::RecoveryStatus {},
+            )
             .await?;
         let listed = client
-            .call(Some(session), "session.exchange.list", json!({}))
+            .rpc(
+                Some(session),
+                forge_harness::protocol::history::ListExchanges {},
+            )
             .await?;
-        assert_eq!(listed[1]["state"], "running", "{listed}");
-        let selected = listed[target]["id"].as_str().context("selected exchange")?;
-        let running = listed[1]["id"].as_str().context("running exchange")?;
+        assert_eq!(listed[1].state, ExchangeState::Running);
+        let selected = &listed[target].id;
+        let running = &listed[1].id;
         undo(client, session, selected, running).await?;
         let exchanges = store.list_exchange(session)?;
         assert_eq!(exchanges[1].state(), ExchangeState::Cancelled);
@@ -223,14 +218,20 @@ async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()>
     let store = &test.store;
     let result = test
         .client
-        .request(
+        .rpc_response(
             Some(session),
-            "session.active.question.continue",
-            json!({"operation_id":"untargeted"}),
+            forge_harness::protocol::question::ContinueQuestion {
+                operation_id: Some("untargeted".into()),
+                ..Default::default()
+            },
         )
         .await;
     let message = match result {
-        Ok(response) => response["error"].to_string(),
+        Ok(response) => response
+            .error()
+            .context("continuation unexpectedly succeeded")?
+            .message
+            .clone(),
         Err(error) => format!("{error:#}"),
     };
     assert!(
@@ -247,25 +248,9 @@ pub(super) async fn undo(
     selected: &str,
     latest: &str,
 ) -> Result<()> {
-    let response = client
-        .call(
-            Some(session),
-            "session.active.command.apply",
-            json!({
-                "operation_id":format!("undo-{selected}"), "action":"undo","rollback":{
-                    "scope":"conversation","exchange_id":selected,"latest_exchange_id":latest
-                }
-            }),
-        )
-        .await?;
-    assert_eq!(response["id"], format!("undo-{selected}"));
-    assert_eq!(response["operation_id"], response["id"]);
-    assert_eq!(response["state"], "completed");
-    assert_eq!(response["action"], "undo");
-    assert_eq!(response["restored"], true);
-    let receipt = &response["command_result"];
-    assert_eq!(receipt["id"], response["id"]);
-    assert!(receipt["sequence"].is_u64());
-    assert_eq!(receipt["outcome"]["outcome"], "rollback");
+    let request =
+        forge_harness::protocol::rollback::Undo::new(format!("undo-{selected}"), selected, latest);
+    let response = client.rpc(Some(session), request).await?;
+    assert!(response.restored);
     Ok(())
 }

@@ -4,7 +4,6 @@ use crate::input::{InputAction, InputMessage, InputOperation, InputRoute, Sessio
 use crate::provider::ScopeOwner;
 use crate::provider::test_support::host_fixture_provider;
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -46,8 +45,14 @@ fn admit_steering(
     id: &str,
     input: ProviderInput,
 ) -> Result<ProviderInput> {
-    let message: InputMessage =
-        serde_json::from_value(json!({"id": id, "text": input.text(), "intent": "auto"}))?;
+    let message = InputMessage::queued(crate::input::InputDraft {
+        id: id.into(),
+        text: input.text(),
+        purpose: crate::input::InputPurpose::User,
+        attachments: Vec::new(),
+        config: None,
+        intent: crate::input::InputIntent::Auto,
+    });
     let update = queue.apply(InputOperation {
         id: format!("submit-{id}"),
         control_revision: 0,

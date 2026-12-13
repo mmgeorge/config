@@ -5,7 +5,6 @@ use forge_provider_api::{
 };
 use forge_provider_api::{InspectableArguments, InvocationScope, ToolCompletion};
 use forge_provider_runtime::instructions::InstructionTracker;
-use serde_json::json;
 
 fn address(turn: &str) -> TurnAddress {
     let scope = InvocationScope::new(
@@ -34,7 +33,7 @@ fn read_activity(
             descriptor: Some(ToolDescriptor {
                 name: "read".into(),
                 title: "Read file".into(),
-                arguments: InspectableArguments::new(json!({})),
+                arguments: InspectableArguments::empty(),
                 semantics,
             }),
             output: None,

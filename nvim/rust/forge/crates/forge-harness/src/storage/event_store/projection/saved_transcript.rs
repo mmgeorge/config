@@ -25,8 +25,8 @@ use super::{Body, DocumentBodyPage, HistoryView, display};
 
 /// One block's saved continuation or expandable section in a transcript snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SavedTranscriptTarget {
-    block_id: BlockId,
+pub struct SavedTranscriptTarget {
+    pub block_id: BlockId,
     version: String,
     #[serde(flatten)]
     address: DetailAddress,
@@ -56,10 +56,24 @@ enum EntryOwner {
     Compaction(String),
 }
 
+impl SavedTranscriptTarget {
+    /// Read the byte offset and Markdown prefix retained for the next body page.
+    pub fn continuation(&self) -> Option<(usize, &str)> {
+        match &self.address {
+            DetailAddress::Body {
+                next_offset,
+                prefix,
+                ..
+            } => Some((*next_offset, prefix)),
+            DetailAddress::Section { .. } => None,
+        }
+    }
+}
+
 /// Result of validating and reading a single saved detail address.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum SavedTranscriptDetail {
+pub enum SavedTranscriptDetail {
     /// The visible section and replacement targets for its rows.
     Ok {
         block_id: BlockId,

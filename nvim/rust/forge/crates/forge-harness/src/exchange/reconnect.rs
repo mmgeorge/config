@@ -21,6 +21,15 @@ pub(crate) struct ReconnectConfirmation {
     lease: PublicationLease,
 }
 
+/// Bind the input revision to the notification boundary held by the publication lease.
+#[derive(serde::Serialize)]
+struct ReconnectResponse {
+    #[serde(flatten)]
+    snapshot: crate::broker::BrokerSnapshot,
+    input: crate::input::InputSnapshot,
+    live_publication: super::publication::LivePublication,
+}
+
 impl ReconnectConfirmation {
     /// Confirm that the admitted response still holds the current output lease.
     pub(super) fn confirm(self, services: &OwnerServices) -> Result<(), ReconnectError> {
@@ -79,13 +88,12 @@ pub(super) fn capture(
         .input
         .snapshot()
         .map_err(ReconnectError::Snapshot)?;
-    let mut response =
-        serde_json::to_value(snapshot).map_err(|error| ReconnectError::Snapshot(error.into()))?;
-    // Include current input state so the client can ignore older queued notifications.
-    response["input"] =
-        serde_json::to_value(input).map_err(|error| ReconnectError::Snapshot(error.into()))?;
-    response["live_publication"] = serde_json::to_value(live_boundary)
-        .map_err(|error| ReconnectError::Snapshot(error.into()))?;
+    let response = serde_json::to_value(ReconnectResponse {
+        snapshot,
+        input,
+        live_publication: live_boundary,
+    })
+    .map_err(|error| ReconnectError::Snapshot(error.into()))?;
     Ok(ReconnectSnapshot {
         response,
         confirmation: ReconnectConfirmation { lease },

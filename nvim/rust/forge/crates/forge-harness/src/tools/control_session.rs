@@ -419,7 +419,7 @@ mod binding_tests {
             item_id: None,
             id: ToolCallId::new("fixture-call").unwrap(),
             name: "fixture".into(),
-            arguments: serde_json::json!({}).into(),
+            arguments: serde_json::Value::Object(Default::default()).into(),
         };
         assert!(endpoint.call(call()).await.is_err());
 

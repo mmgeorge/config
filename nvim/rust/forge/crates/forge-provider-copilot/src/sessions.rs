@@ -10,10 +10,11 @@ use super::turn::CopilotTurnEvent;
 use anyhow::{Context, Result};
 use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
 use forge_provider_api::permissions::ProviderPermissions;
+use forge_provider_api::session::McpLaunch;
 use forge_provider_api::terminal::TerminalInventory;
 use forge_provider_api::trace::ProviderTrace;
 use forge_provider_api::{Compaction, ProviderError, ProviderEventSink, ThreadId};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -60,7 +61,7 @@ pub struct PreparedSession<P> {
     /// Reconcile selected skills only when the host manages resources.
     pub skills: Option<Vec<SkillSelection>>,
     /// Launch the selected MCP servers only for managed resources.
-    pub mcp: Option<Vec<(String, Map<String, Value>)>>,
+    pub mcp: Option<Vec<McpLaunch>>,
     /// Keep host resource files alive until the binding is retired.
     pub profile: Option<P>,
 }
@@ -130,10 +131,7 @@ impl McpStartup {
     }
 
     /// Start the selected servers in the background and record their settled failures.
-    fn spawn(
-        session: Arc<CopilotSession>,
-        launch: Vec<(String, serde_json::Map<String, Value>)>,
-    ) -> Self {
+    fn spawn(session: Arc<CopilotSession>, launch: Vec<McpLaunch>) -> Self {
         if launch.is_empty() {
             return Self::idle();
         }
@@ -340,8 +338,11 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                 session.reconcile_skills(&skills).await?;
             }
             if let Some(mcp) = &prepared.mcp {
-                super::mcp::exclude_unselected(&session, mcp.iter().map(|(name, _)| name.as_str()))
-                    .await?;
+                super::mcp::exclude_unselected(
+                    &session,
+                    mcp.iter().map(|launch| launch.name.as_str()),
+                )
+                .await?;
             }
             self.disconnect(&selection.execution_owner, &mut active)
                 .await?;

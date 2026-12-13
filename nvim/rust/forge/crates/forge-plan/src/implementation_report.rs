@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::DeclarationDesign;
 
 /// Compact, durable identity for report content stored outside session snapshots.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ImplementationReportRef {
     pub object_id: String,
     pub files: usize,

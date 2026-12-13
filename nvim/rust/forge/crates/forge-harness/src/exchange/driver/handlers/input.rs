@@ -41,10 +41,17 @@ impl ExchangeDriver {
         .expect("input event belongs to its retained delivery");
         let input = run.input.clone();
         let output = run.messages.clone();
-        trace.record(session_id, "exchange.event.read", serde_json::json!({
-                "source":"input_delivery","input_id":input.id.as_str(),"input_revision":input.revision,
-                "event":event.name(),"update_step":step,
-            }));
+        trace.record(
+            session_id,
+            "exchange.event.read",
+            ExchangeTrace::InputDelivery {
+                source: "input_delivery",
+                input_id: input.id.as_str(),
+                input_revision: input.revision,
+                event: event.name(),
+                update_step: step,
+            },
+        );
         let progress = run.update(
             event,
             foreground_status.clone(),
@@ -96,11 +103,19 @@ impl ExchangeDriver {
                     && let InputForegroundSource::Input(receipt) = &start.source
                     && run.input_foreground(&input, start.id, receipt.clone())
                 {
-                    trace.record(session_id, "exchange.command.effect_requested", serde_json::json!({
-                            "command_id":run.command.record.request.id.as_str(),"effect":"task_input_foreground",
-                            "input_id":input.id.as_str(),"input_revision":input.revision,
-                            "work_id":start.id,"submission_id":receipt.as_str(),"update_step":step,
-                        }));
+                    trace.record(
+                        session_id,
+                        "exchange.command.effect_requested",
+                        ExchangeTrace::Foreground {
+                            command_id: run.command.record.request.id.as_str(),
+                            effect: "task_input_foreground",
+                            input_id: input.id.as_str(),
+                            input_revision: input.revision,
+                            work_id: start.id,
+                            submission_id: receipt.as_str(),
+                            update_step: step,
+                        },
+                    );
                 }
                 publish_updates(
                     deferred_publications,
@@ -173,9 +188,15 @@ impl ExchangeDriver {
                     step,
                     input.id.as_str(),
                 );
-                trace.record(session_id, "exchange.input.completed", serde_json::json!({
-                        "input_id":input.id.as_str(),"input_revision":input.revision,"update_step":step,
-                    }));
+                trace.record(
+                    session_id,
+                    "exchange.input.completed",
+                    ExchangeTrace::Input {
+                        input_id: input.id.as_str(),
+                        input_revision: input.revision,
+                        update_step: step,
+                    },
+                );
                 services.input.changed.notify_one();
             }
             Err(error) => {
@@ -187,10 +208,18 @@ impl ExchangeDriver {
                     OperationFailure::Validation(_)
                         | OperationFailure::Transition(TransitionFailure::Rejected(_))
                 );
-                trace.record(session_id, "exchange.input.failed", serde_json::json!({
-                        "input_id":input.id.as_str(),"input_revision":input.revision,"update_step":step,
-                        "code":error.code(),"reason":error.diagnostic(),"collection_required":!safe,
-                    }));
+                trace.record(
+                    session_id,
+                    "exchange.input.failed",
+                    ExchangeTrace::DeliveryFailure {
+                        input_id: input.id.as_str(),
+                        input_revision: input.revision,
+                        update_step: step,
+                        code: error.code(),
+                        reason: error.diagnostic(),
+                        collection_required: !safe,
+                    },
+                );
                 // The record above keeps only metadata, and the published text names a code.
                 // The cause itself goes to the local log.
                 tracing::error!(session_id, input_id = input.id.as_str(), code = error.code(), error = ?error, "input delivery failed");
@@ -198,7 +227,14 @@ impl ExchangeDriver {
                     vec![forge_protocol::message::SessionEvent {
                         session_id: session_id.clone(),
                         event: "provider_event".into(),
-                        payload: serde_json::json!({"kind":"error","code":error.code(),"text":format!("Input delivery failed: {}", error.diagnostic())}),
+                        payload: serde_json::to_value(
+                            crate::exchange::notification::ProviderDiagnostic {
+                                code: Some(error.code()),
+                                text: &format!("Input delivery failed: {}", error.diagnostic()),
+                                data: None,
+                            },
+                        )
+                        .expect("provider diagnostic is serializable"),
                     }],
                     output.as_ref(),
                     services,
@@ -227,9 +263,15 @@ impl ExchangeDriver {
                     Ok(changed) => changed,
                     Err(failure) => {
                         self.execution_fail(services);
-                        trace.record(session_id, "exchange.input.failure_commit_failed", serde_json::json!({
-                                "input_id":input.id.as_str(),"update_step":step,"reason":failure.to_string(),
-                            }));
+                        trace.record(
+                            session_id,
+                            "exchange.input.failure_commit_failed",
+                            ExchangeTrace::InputError {
+                                input_id: input.id.as_str(),
+                                update_step: step,
+                                reason: failure.to_string(),
+                            },
+                        );
                         None
                     }
                 };
@@ -311,16 +353,23 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.input_receipt.observation_lost",
-                    serde_json::json!({
-                        "submission_id":id.as_str(),"update_step":step,
-                    }),
+                    ExchangeTrace::Submission {
+                        submission_id: id.as_str(),
+                        update_step: step,
+                    },
                 );
                 return WakeEnd::RestartStep;
             }
         };
-        trace.record(session_id, "exchange.event.read", serde_json::json!({
-                "source":"input_receipt_watch","submission_id":submission.as_str(),"update_step":step,
-            }));
+        trace.record(
+            session_id,
+            "exchange.event.read",
+            ExchangeTrace::ReceiptWatch {
+                source: "input_receipt_watch",
+                submission_id: submission.as_str(),
+                update_step: step,
+            },
+        );
         let carries_task_input = self.input_receipts.carries_task_input(&submission);
         match self.input_receipts.apply(
             InputReceiptFact::Acceptance {
@@ -329,9 +378,15 @@ impl ExchangeDriver {
             services,
         ) {
             Ok(update) => {
-                trace.record(session_id, "exchange.event.applied", serde_json::json!({
-                        "source":"input_receipt_watch","submission_id":submission.as_str(),"update_step":step,
-                    }));
+                trace.record(
+                    session_id,
+                    "exchange.event.applied",
+                    ExchangeTrace::ReceiptWatch {
+                        source: "input_receipt_watch",
+                        submission_id: submission.as_str(),
+                        update_step: step,
+                    },
+                );
                 if let Some(update) = update {
                     publish_input_observation(
                         update,
@@ -354,9 +409,15 @@ impl ExchangeDriver {
                 if error.fences_execution() {
                     services.execution.close();
                 }
-                trace.record(session_id, "exchange.input_receipt.apply_failed", serde_json::json!({
-                        "submission_id":submission.as_str(),"update_step":step,"reason":error.to_string(),
-                    }));
+                trace.record(
+                    session_id,
+                    "exchange.input_receipt.apply_failed",
+                    ExchangeTrace::SubmissionFailure {
+                        submission_id: submission.as_str(),
+                        update_step: step,
+                        reason: error.to_string(),
+                    },
+                );
             }
         }
         WakeEnd::Finished

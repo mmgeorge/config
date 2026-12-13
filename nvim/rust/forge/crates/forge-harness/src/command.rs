@@ -160,9 +160,12 @@ struct CommandRecord {
 }
 
 #[derive(Serialize)]
-struct CommandReceiptStatus<'receipt> {
-    state: &'static str,
-    response: Option<&'receipt Response>,
+#[serde(tag = "state", rename_all = "snake_case")]
+enum CommandReceiptStatus<'receipt> {
+    NotAdmitted,
+    Running { response: () },
+    OutcomeUnknown { response: () },
+    Completed { response: &'receipt Response },
 }
 
 /// Coordinates one session independently of every other session in the host.
@@ -270,19 +273,15 @@ impl SessionCoordinator {
         let Some(entry) = record.get(id) else {
             return Ok(Response::success(
                 request_id,
-                serde_json::json!({"state":"not_admitted"}),
+                CommandReceiptStatus::NotAdmitted,
             )?);
         };
-        let response = entry.response.as_ref();
-        let state = match (response, entry.running) {
-            (Some(_), _) => "completed",
-            (None, true) => "running",
-            (None, false) => "outcome_unknown",
+        let status = match (&entry.response, entry.running) {
+            (Some(response), _) => CommandReceiptStatus::Completed { response },
+            (None, true) => CommandReceiptStatus::Running { response: () },
+            (None, false) => CommandReceiptStatus::OutcomeUnknown { response: () },
         };
-        Ok(Response::success(
-            request_id,
-            CommandReceiptStatus { state, response },
-        )?)
+        Ok(Response::success(request_id, status)?)
     }
 }
 
@@ -300,7 +299,17 @@ impl Drop for CommandLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    #[derive(Serialize)]
+    struct Conflict {
+        owner: &'static str,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    enum Receipt {
+        Running,
+        Completed { response: Response },
+    }
 
     #[test]
     fn replay_rebinds_the_first_response_of_the_current_attempt() -> Result<()> {
@@ -326,10 +335,17 @@ mod tests {
         };
         coordinator.complete(&identity.id, first.attempt, &Response::success(1, ())?)?;
         let status = coordinator.status_response(&identity.id, 3)?;
-        assert_eq!(status.result().unwrap()["state"], "running");
+        assert!(matches!(
+            Receipt::deserialize(status.result().unwrap())?,
+            Receipt::Running
+        ));
 
-        let failure =
-            Response::failure_with_data(2, "conflict", "lease held", json!({"owner":"a"}));
+        let failure = Response::failure_with_data(
+            2,
+            "conflict",
+            "lease held",
+            serde_json::to_value(Conflict { owner: "a" })?,
+        );
         coordinator.complete(&identity.id, retry.attempt, &failure)?;
         coordinator.complete(&identity.id, retry.attempt, &Response::success(2, ())?)?;
 
@@ -338,15 +354,18 @@ mod tests {
             panic!("completed command must replay");
         };
         assert_eq!(replay.id, 4);
-        assert_eq!(
-            serde_json::to_value(replay.error())?,
-            serde_json::to_value(failure.error())?
-        );
         let status = coordinator.status_response(&identity.id, 5)?;
-        assert_eq!(
-            status.result().unwrap(),
-            &json!({"state":"completed","response":failure}),
-        );
+        let Receipt::Completed { response } = Receipt::deserialize(status.result().unwrap())?
+        else {
+            panic!("completed command must retain its receipt")
+        };
+        assert_eq!(response.id, 2);
+        for response in [&replay, &response] {
+            let error = response.error().context("missing conflict")?;
+            assert_eq!(error.code, "conflict");
+            assert_eq!(error.message, "lease held");
+            assert_eq!(error.data, failure.error().unwrap().data);
+        }
         Ok(())
     }
 }

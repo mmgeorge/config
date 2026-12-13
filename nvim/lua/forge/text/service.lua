@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local profiles = {}
@@ -21,7 +22,7 @@ local function initialize_profile(owner,config,allowed,callback)
   local profile={pending=true,callbacks={callback}}
   profiles[key]=profile
   local started=vim.uv.hrtime()
-  client.request({method="text.initialize",params={profile=key,terminology=prepared.terminology,assets=config.assets}},function(result,failure)
+  rpc.text_initialize({profile=key,terminology=prepared.terminology,assets=config.assets},function(result,failure)
     if profiles[key]~=profile then return end
     -- A host stopped or replaced after this request closes its text service; that is a lifecycle
     -- cancellation, so the next use initializes against the current host instead of reporting it.
@@ -62,8 +63,8 @@ function M.correct(owner,occurrence,current,callback)
     -- A profile superseded by a host stop yields neither a profile nor a failure.
     if not profile or not current() then return end
     occurrence.profile=profile
-    client.request({method="text.correct",params={profile=profile.profile,profile_revision=profile.profile_revision,
-      occurrence=occurrence.id,context=occurrence.context.text,target=occurrence.context.target,protected=occurrence.context.protected}},function(result,error)
+    rpc.text_correct({profile=profile.profile,profile_revision=profile.profile_revision,
+      occurrence=occurrence.id,context=occurrence.context.text,target=occurrence.context.target,protected=occurrence.context.protected},function(result,error)
       if not current() then
         require("forge.infra.perf").event("diff","text.correction",{elapsed_ms=(vim.uv.hrtime()-occurrence.started)/1e6,status="stale"})
         return

@@ -1,12 +1,19 @@
 //! Hand the committed native fork boundary to the provider owner.
 
+use super::ServiceError;
 use super::{
     MessageSender, ProviderForkGate, ProviderForkState, SessionController,
     SessionControllerRegistry, complete_fork_gate, run_provider_fork,
 };
 use anyhow::{Context, Result, ensure};
 use forge_protocol::message::SessionEvent;
-use serde_json::json;
+
+#[derive(serde::Serialize)]
+struct FailedFork {
+    snapshot: crate::broker::BrokerSnapshot,
+    timing: Vec<crate::provider::ProviderTimingRecord>,
+}
+
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
@@ -136,7 +143,9 @@ pub(super) fn spawn_waiting(
                 child.trace.record(
                     &child_id,
                     "service.fork.source_reopen_failed",
-                    json!({"error": format!("{error:#}")}),
+                    ServiceError {
+                        error: format!("{error:#}"),
+                    },
                 );
             }
         }
@@ -252,7 +261,9 @@ async fn install(
             child.trace.record(
                 child.observer.session_id(),
                 "service.fork.status_failed",
-                json!({"error": format!("{error:#}")}),
+                ServiceError {
+                    error: format!("{error:#}"),
+                },
             );
             Vec::new()
         });
@@ -260,7 +271,10 @@ async fn install(
             events.push(SessionEvent {
                 session_id: child.observer.session_id().to_owned(),
                 event: "session_fork_failed".into(),
-                payload: json!({"snapshot": broker.snapshot()?, "timing": []}),
+                payload: serde_json::to_value(FailedFork {
+                    snapshot: broker.snapshot()?,
+                    timing: Vec::new(),
+                })?,
             });
         }
         (request, events)
@@ -270,7 +284,9 @@ async fn install(
             child.trace.record(
                 child.observer.session_id(),
                 "service.fork.status_failed",
-                json!({"error": format!("{error:#}")}),
+                ServiceError {
+                    error: format!("{error:#}"),
+                },
             );
             break;
         }

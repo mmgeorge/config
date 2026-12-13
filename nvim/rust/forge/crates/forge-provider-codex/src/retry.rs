@@ -1,84 +1,108 @@
-use forge_provider_api::retry::RetryCategory;
-use serde_json::Value;
+use forge_provider_api::{ProviderFailureKind, retry::RetryCategory};
+use serde::Deserialize;
 
-/// Convert native failure metadata to the shared diagnostic category without message matching.
-pub fn failure_kind(error: &Value) -> forge_provider_api::ProviderFailureKind {
-    use forge_provider_api::ProviderFailureKind;
-    let Some(info) = error.get("codexErrorInfo") else {
-        return ProviderFailureKind::Unknown;
-    };
-    match info.as_str() {
-        Some("contextWindowExceeded") => return ProviderFailureKind::ContextLimit,
-        Some("usageLimitExceeded") => return ProviderFailureKind::Quota,
-        Some("rateLimitExceeded") => return ProviderFailureKind::RateLimited,
-        Some("unauthorized") => return ProviderFailureKind::Authentication,
-        Some("badRequest") => return ProviderFailureKind::Rejected,
-        Some("sandboxError") => return ProviderFailureKind::Policy,
-        Some("serverOverloaded" | "internalServerError") => return ProviderFailureKind::Transport,
-        _ => {}
-    }
-    let Some(variant) = info.as_object().filter(|variant| variant.len() == 1) else {
-        return ProviderFailureKind::Unknown;
-    };
-    let Some((code, detail)) = variant.iter().next() else {
-        return ProviderFailureKind::Unknown;
-    };
-    if !matches!(
-        code.as_str(),
-        "httpConnectionFailed" | "responseStreamConnectionFailed" | "responseStreamDisconnected"
-    ) {
-        return ProviderFailureKind::Unknown;
-    }
-    match detail.get("httpStatusCode") {
-        Some(Value::Null) => ProviderFailureKind::Transport,
-        Some(status) => match status.as_u64() {
-            Some(401) => ProviderFailureKind::Authentication,
-            Some(403) => ProviderFailureKind::Authorization,
-            Some(408 | 504) => ProviderFailureKind::Timeout,
-            Some(429) => ProviderFailureKind::RateLimited,
-            Some(400 | 422) => ProviderFailureKind::Rejected,
-            Some(500 | 502 | 503) => ProviderFailureKind::Transport,
-            _ => ProviderFailureKind::Unknown,
-        },
-        None => ProviderFailureKind::Unknown,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Failure<'a> {
+    pub(super) message: Option<&'a str>,
+    #[serde(borrow)]
+    codex_error_info: Option<ErrorInfo<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ErrorInfo<'a> {
+    Code(&'a str),
+    Connection(ConnectionError),
+    Extension(#[serde(borrow)] std::collections::BTreeMap<&'a str, serde::de::IgnoredAny>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ConnectionError {
+    HttpConnectionFailed(ConnectionFailure),
+    ResponseStreamConnectionFailed(ConnectionFailure),
+    ResponseStreamDisconnected(ConnectionFailure),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionFailure {
+    // A reported null denotes a transport failure. A missing field is not retry evidence.
+    #[serde(deserialize_with = "Option::deserialize")]
+    http_status_code: Option<u64>,
+}
+
+impl ErrorInfo<'_> {
+    fn kind(&self) -> ProviderFailureKind {
+        use ProviderFailureKind as Kind;
+        match self {
+            Self::Code("contextWindowExceeded") => Kind::ContextLimit,
+            Self::Code("usageLimitExceeded") => Kind::Quota,
+            Self::Code("rateLimitExceeded") => Kind::RateLimited,
+            Self::Code("unauthorized") => Kind::Authentication,
+            Self::Code("badRequest") => Kind::Rejected,
+            Self::Code("sandboxError") => Kind::Policy,
+            Self::Code("serverOverloaded" | "internalServerError") => Kind::Transport,
+            Self::Code(_) | Self::Extension(_) | Self::Other(_) => Kind::Unknown,
+            Self::Connection(
+                ConnectionError::HttpConnectionFailed(detail)
+                | ConnectionError::ResponseStreamConnectionFailed(detail)
+                | ConnectionError::ResponseStreamDisconnected(detail),
+            ) => match detail.http_status_code {
+                None | Some(500 | 502 | 503) => Kind::Transport,
+                Some(401) => Kind::Authentication,
+                Some(403) => Kind::Authorization,
+                Some(408 | 504) => Kind::Timeout,
+                Some(429) => Kind::RateLimited,
+                Some(400 | 422) => Kind::Rejected,
+                Some(_) => Kind::Unknown,
+            },
+        }
     }
 }
 
-/// Report whether an `error` notification announces a request Codex retries by itself.
-///
-/// The app-server sets `willRetry` on a transient model-request failure, such as a timed-out
-/// or disconnected response stream, that it retries within the same turn; such an error does
-/// not interrupt the turn. A missing field means Codex will not retry.
-pub fn provider_retries(notification_params: &Value) -> bool {
-    notification_params
-        .get("willRetry")
-        .and_then(Value::as_bool)
-        == Some(true)
+impl Failure<'_> {
+    /// Classify only typed codes, never provider message text.
+    pub(super) fn kind(&self) -> ProviderFailureKind {
+        self.codex_error_info
+            .as_ref()
+            .map_or(ProviderFailureKind::Unknown, ErrorInfo::kind)
+    }
+
+    /// Preserve the native variant label for diagnostics even for newer provider codes.
+    pub(super) fn code(&self) -> Option<&str> {
+        match self.codex_error_info.as_ref()? {
+            ErrorInfo::Code(code) => Some(code),
+            ErrorInfo::Connection(ConnectionError::HttpConnectionFailed(_)) => {
+                Some("httpConnectionFailed")
+            }
+            ErrorInfo::Connection(ConnectionError::ResponseStreamConnectionFailed(_)) => {
+                Some("responseStreamConnectionFailed")
+            }
+            ErrorInfo::Connection(ConnectionError::ResponseStreamDisconnected(_)) => {
+                Some("responseStreamDisconnected")
+            }
+            ErrorInfo::Extension(fields) if fields.len() == 1 => fields.keys().next().copied(),
+            _ => None,
+        }
+    }
 }
 
-/// Classifies only documented connection and capacity codes, never message text.
-pub fn transient_category(error: &Value) -> Option<RetryCategory> {
-    let info = error.get("codexErrorInfo")?;
-    if info.as_str() == Some("serverOverloaded") {
-        return Some(RetryCategory::TemporaryCapacity);
-    }
-    let variant = info.as_object()?;
-    if variant.len() != 1 {
-        return None;
-    }
-    let (code, detail) = variant.iter().next()?;
-    if !matches!(
-        code.as_str(),
-        "httpConnectionFailed" | "responseStreamConnectionFailed" | "responseStreamDisconnected"
-    ) {
-        return None;
-    }
-    let status = detail.get("httpStatusCode");
-    if status.is_some_and(|status| {
-        status.is_null() || matches!(status.as_u64(), Some(408 | 500 | 502 | 503 | 504))
-    }) {
-        Some(RetryCategory::TemporaryTransport)
-    } else {
-        None
+/// Classify only documented connection and capacity codes, never message text.
+pub fn transient_category(error: &Failure<'_>) -> Option<RetryCategory> {
+    let info = error.codex_error_info.as_ref()?;
+    match info {
+        ErrorInfo::Code("serverOverloaded") => Some(RetryCategory::TemporaryCapacity),
+        ErrorInfo::Connection(_)
+            if matches!(
+                info.kind(),
+                ProviderFailureKind::Transport | ProviderFailureKind::Timeout
+            ) =>
+        {
+            Some(RetryCategory::TemporaryTransport)
+        }
+        _ => None,
     }
 }

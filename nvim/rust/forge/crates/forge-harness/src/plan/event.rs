@@ -135,10 +135,11 @@ mod tests {
     use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineEvent, TimelineOwner};
 
     fn source_node(id: &str) -> ExchangeNode {
-        serde_json::from_value(serde_json::json!({
-            "kind":"turn_content","id":id,"turn_id":"turn","item":{"kind":"tool","id":id}
-        }))
-        .expect("fixture node is valid")
+        ExchangeNode::TurnContent {
+            id: id.into(),
+            turn_id: "turn".into(),
+            item: forge_exchange::turn::TurnItem::Tool { id: id.into() },
+        }
     }
 
     fn node_ids(exchange: &Exchange) -> Vec<&str> {
@@ -148,8 +149,10 @@ mod tests {
     fn projected_question(id: &str) -> ExchangeNode {
         ExchangeNode::projected_question(
             id,
-            serde_json::from_value(serde_json::json!({"id":id,"questions":[]}))
-                .expect("fixture question is valid"),
+            forge_plan::PlanQuestionSet {
+                id: id.into(),
+                questions: Vec::new(),
+            },
             None,
         )
     }

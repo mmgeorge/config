@@ -369,7 +369,9 @@ impl HarnessBroker {
                 Request {
                     id: 0,
                     method: "session.active.prompt.submit".into(),
-                    params: json!({"text":message.text}),
+                    params: serde_json::to_value(PromptParameters {
+                        text: &message.text,
+                    })?,
                 },
                 sink,
                 turn,
@@ -396,15 +398,25 @@ impl HarnessBroker {
         input: ProviderInput,
         sink: publication::SessionUpdateSink,
     ) -> Result<TurnTransaction> {
+        #[derive(Serialize)]
+        struct LocalPrompt<'a> {
+            text: &'a str,
+            #[serde(rename = "_prompt_admission", skip_serializing_if = "Option::is_none")]
+            admission: Option<LocalPromptAdmission>,
+        }
         let request = Request {
             id: 0,
             method: "session.active.prompt.submit".into(),
-            params: json!({"text":text}),
+            params: serde_json::to_value(LocalPrompt {
+                text: &text,
+                admission: self.prompt_admission.as_ref().map(|(document, token)| {
+                    LocalPromptAdmission {
+                        document: document.clone(),
+                        token: *token,
+                    }
+                }),
+            })?,
         };
-        let mut request = request;
-        if let Some((document, token)) = &self.prompt_admission {
-            request.params["_prompt_admission"] = json!({"document":document,"token":token});
-        }
         let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
         let TurnTransaction::Admitting(admission) = &mut dispatch else {
             unreachable!()
@@ -442,7 +454,7 @@ impl HarnessBroker {
             let request = Request {
                 id: 0,
                 method: "session.active.prompt.submit".into(),
-                params: json!({"text":text.clone()}),
+                params: serde_json::to_value(PromptParameters { text: &text })?,
             };
             let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
             let resume = self.prepare_selected_continuation(selected, text, steering)?;
@@ -997,8 +1009,18 @@ impl HarnessBroker {
             "foreground dispatch requires a prompt submission"
         );
         self.require_restore_recovered()?;
-        let text = required_text(&request.params, "text")?;
-        let submission = self.begin_prompt_submission(&request.params)?;
+        #[derive(Deserialize)]
+        struct ForegroundPrompt {
+            text: String,
+            #[serde(
+                default,
+                rename = "_prompt_admission",
+                deserialize_with = "present_parameter"
+            )]
+            admission: Option<LocalPromptAdmission>,
+        }
+        let ForegroundPrompt { text, admission } = ForegroundPrompt::deserialize(&request.params)?;
+        let submission = self.begin_prompt_submission(admission)?;
         let purpose = std::mem::take(&mut self.input_purpose);
         Ok(TurnTransaction::Admitting(Box::new(ForegroundAdmission {
             request,
@@ -1627,11 +1649,13 @@ impl HarnessBroker {
                     // per-invocation override would revert after the entry turn and leave the
                     // winbar showing a mode that no longer applied.
                     if self.session.approval_mode != preparation.approval_mode {
-                        let captured = self.prepare_permission_configuration(&json!({
-                            "change": crate::task::PermissionChange::SetApproval {
+                        let captured = self.prepare_permission_configuration(
+                            crate::task::PermissionChange::SetApproval {
                                 mode: preparation.approval_mode,
                             },
-                        }))?;
+                            None,
+                            None,
+                        )?;
                         let result = self.commit_permission_configuration(captured)?;
                         admission.phase = AdmissionPhase::PermissionPublishing;
                         return Ok(ForegroundAction::Effect(
@@ -1697,12 +1721,12 @@ impl HarnessBroker {
                         before.active_plan.as_deref().cloned().into_iter().collect(),
                         after.active_plan.as_deref().cloned().into_iter().collect(),
                         |plan| &plan.id,
-                    )?;
+                    );
                     submission.snapshot.execution = crate::broker::PromptArtifactChange::capture(
                         selected_execution(&before),
                         selected_execution(&after),
                         |execution| &execution.id,
-                    )?;
+                    );
                 }
             }
             let mut staged = match staged {
@@ -2071,7 +2095,7 @@ impl HarnessBroker {
                     let request = Request {
                         id: 0,
                         method: "session.active.prompt.submit".into(),
-                        params: json!({"text":feedback.clone()}),
+                        params: serde_json::to_value(PromptParameters { text: &feedback })?,
                     };
                     let mut owned = self.begin_foreground_dispatch(request, sink.clone())?;
                     let mut admission = ExchangeAdmission::chat(display.clone());
@@ -2503,15 +2527,16 @@ mod tests {
 
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
-        let initialize = |client, session: Option<&str>| {
-            serde_json::from_value(json!({
-                "client_id": client, "workspace": workspace.path(), "data_root": data.path(),
-                "session_id": session, "provider": {"kind":"mock", "command":[]},
-                "model": "mock-model", "effort": "low",
-            }))
+        let initialize = |client: &str, session: Option<&str>| {
+            let mut request =
+                crate::broker::test::initialize_request(workspace.path(), data.path(), client);
+            request.model = "mock-model".into();
+            request.effort = "low".into();
+            request.session_id = session.map(str::to_owned);
+            request
         };
         let mut broker =
-            HarnessBroker::initialize(forge_test::provider::catalog(), initialize("first", None)?)?;
+            HarnessBroker::initialize(forge_test::provider::catalog(), initialize("first", None))?;
         let session = broker.session.id.clone();
         let queue = broker.observer().input.clone();
         let input = crate::exchange::command::InputId::new("opening-input")?;
@@ -2605,7 +2630,7 @@ mod tests {
 
         let recovered = HarnessBroker::initialize(
             forge_test::provider::catalog(),
-            initialize("replacement", Some(&session))?,
+            initialize("replacement", Some(&session)),
         )?;
         let exchanges = recovered.store.list_exchange(&session)?;
         let [opening] = exchanges.as_slice() else {

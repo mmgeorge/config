@@ -1,19 +1,24 @@
 //! Undo through the editor router while native work is still in flight.
 use super::*;
 use crate::initialize;
-use forge_harness::exchange::HistoryDisposition;
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::input::SessionStatus;
+use forge_harness::{
+    exchange::HistoryDisposition,
+    protocol::session::{ForkSession, NewSessionRequest, SessionPreviewRequest},
+};
 use forge_test::provider::step;
 
-const RECOVERY: &str = "session.active.exchange.recovery";
-const PREPARE: &str = "session.active.exchange.rollback.prepare";
-const APPLY: &str = "session.active.exchange.rollback.apply";
+use forge_harness::protocol::rollback::{
+    ContinueRestore, PrepareRollback, RecoveryStatus, ReverseRestore,
+};
 
 async fn open(
     client: &Client,
     workspace: &tempfile::TempDir,
     data: &tempfile::TempDir,
 ) -> Result<(String, SqliteStore)> {
-    std::fs::write(workspace.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(workspace)?;
     let mut options = initialize(data)?;
     options.workspace = workspace.path().to_string_lossy().into_owned();
     client.open_with(options).await
@@ -23,30 +28,37 @@ async fn open(
 async fn fail_rewind(
     client: &mut Client,
     session: &str,
-    method: &str,
-    params: Value,
+    request: impl forge_protocol::RpcRequest,
 ) -> Result<()> {
     let mut observer = client.observer();
     let hold = observer.provider(session).hold_rewind().await?;
     let id = hold.as_str();
-    let (response, ()) = tokio::try_join!(client.request(Some(session), method, params), async {
+    let (response, ()) = tokio::try_join!(client.rpc_response(Some(session), request), async {
         observer.wait(session, id).await?;
-        let status = observer.call(Some(session), RECOVERY, json!({})).await?;
-        assert_eq!(status["pending"], false, "{status}");
-        assert_eq!(status["applying"], true, "{status}");
+        let status = observer
+            .rpc(Some(session), RecoveryStatus {})
+            .await?
+            .context("missing restore journal")?;
+        assert!(!status.pending && status.applying, "{status:?}");
         observer.provider(session).cancel_hold(id).await?;
         Ok::<_, anyhow::Error>(())
     })?;
-    let message = response["error"].to_string();
+    let message = &response
+        .error()
+        .context("rewind unexpectedly succeeded")?
+        .message;
     for expected in [
         "the files were restored, but the conversation was not rolled back",
         "Continue interrupted restore",
         "Restore pre-restore files",
     ] {
-        assert!(message.contains(expected), "{response}");
+        assert!(message.contains(expected), "{response:?}");
     }
-    let status = observer.call(Some(session), RECOVERY, json!({})).await?;
-    assert_eq!(status["pending"], true, "{status}");
+    let status = observer
+        .rpc(Some(session), RecoveryStatus {})
+        .await?
+        .context("missing restore journal")?;
+    assert!(status.pending, "{status:?}");
     Ok(())
 }
 
@@ -66,22 +78,10 @@ async fn interrupted_restore_offers_recovery_only_after_native_rewind_fails() ->
         .await?;
     let second = &settled(&store, &session, 2).await?[1];
     let preview = client
-        .call(Some(&session), PREPARE, json!({"exchange_id":second.id}))
+        .rpc(Some(&session), PrepareRollback::new(&second.id))
         .await?;
-    fail_rewind(
-        &mut client,
-        &session,
-        APPLY,
-        json!({"preview_id":preview["preview_id"]}),
-    )
-    .await?;
-    fail_rewind(
-        &mut client,
-        &session,
-        RECOVERY,
-        json!({"action":"continue"}),
-    )
-    .await?;
+    fail_rewind(&mut client, &session, preview.apply()).await?;
+    fail_rewind(&mut client, &session, ContinueRestore { preview_id: None }).await?;
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
@@ -102,24 +102,23 @@ async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result
             .submit(&session, &hold, "Running during undo")
             .await?;
         client.wait(&session, &hold).await?;
-        let status = client.call(Some(&session), RECOVERY, json!({})).await?;
+        let status = client.rpc(Some(&session), RecoveryStatus {}).await?;
         let list = client
-            .call(Some(&session), "session.exchange.list", json!({}))
+            .rpc(
+                Some(&session),
+                forge_harness::protocol::history::ListExchanges {},
+            )
             .await?;
         let preview = if reverse {
-            assert_eq!(status["pending"], false);
+            assert!(!status.context("expected a completed restore")?.pending);
             client
-                .call(Some(&session), RECOVERY, json!({"action":"undo"}))
+                .rpc(Some(&session), ReverseRestore { preview_id: None })
                 .await?
         } else {
-            assert!(status.is_null(), "{status}");
-            assert_eq!(list.as_array().context("missing exchanges")?.len(), 2);
+            assert!(status.is_none(), "{status:?}");
+            assert_eq!(list.len(), 2);
             let preview = client
-                .call(
-                    Some(&session),
-                    PREPARE,
-                    json!({"exchange_id":list[0]["id"]}),
-                )
+                .rpc(Some(&session), PrepareRollback::new(&list[0].id))
                 .await?;
             assert_eq!(
                 store.list_exchange(&session)?[1].state(),
@@ -127,13 +126,7 @@ async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result
             );
             preview
         };
-        client
-            .call(
-                Some(&session),
-                APPLY,
-                json!({"preview_id":preview["preview_id"]}),
-            )
-            .await?;
+        client.rpc(Some(&session), preview.apply()).await?;
         if !reverse {
             assert_eq!(
                 store.list_exchange(&session)?[0].disposition(),
@@ -158,12 +151,12 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
         tokio::task::yield_now().await;
     }
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.turn.cancel",
-            json!({
-                "operation_id":"cancel-second","restore_prompt_if_no_output":false
-            }),
+            forge_harness::protocol::input::CancelTurn {
+                operation_id: Some("cancel-second".into()),
+                restore_prompt_if_no_output: Some(false),
+            },
         )
         .await?;
     settled(&test.store, &test.session, 2).await?;
@@ -172,12 +165,12 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
         .await?;
     let exchanges = settled(&test.store, &test.session, 3).await?;
     assert_eq!(exchanges[1].state(), ExchangeState::Cancelled);
-    let native = test.provider().history().await?;
-    let checkpoints = native["checkpoints"]
-        .as_array()
-        .context("missing history")?;
+    let checkpoints = test.provider().history().await?;
     assert_eq!(checkpoints.len(), 3);
-    assert_eq!(exchanges[1].native_checkpoint(), checkpoints[1].as_str());
+    assert_eq!(
+        exchanges[1].native_checkpoint(),
+        Some(checkpoints[1].as_str())
+    );
     for i in [2, 1] {
         crate::history::undo(
             &mut test.client,
@@ -187,7 +180,7 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
         )
         .await?;
         let after = test.provider().history().await?;
-        assert_eq!(after["checkpoints"], json!(checkpoints[..i]));
+        assert_eq!(after, checkpoints[..i]);
     }
     test.shutdown().await
 }
@@ -196,22 +189,18 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
 async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Result<()> {
     let mut test = Test::new().await?;
     test.chat("Before the goal").await?;
-    for (index, method) in ["session.active.goal.set", "session.active.command.apply"]
-        .into_iter()
-        .enumerate()
+    for (index, command) in [
+        SessionCommand::goal("goal", "Finish the edits"),
+        SessionCommand::resume("resume"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let barrier = format!("output-{index}");
         test.provider()
             .turn([step::response("I updated a file"), step::barrier(&barrier)])
             .await?;
-        let params = if index == 0 {
-            json!({"operation_id":"goal","text":"Finish the edits"})
-        } else {
-            json!({"operation_id":"resume","action":"resume"})
-        };
-        test.client
-            .call(Some(&test.session), method, params)
-            .await?;
+        test.client.rpc(Some(&test.session), command).await?;
         test.client.wait(&test.session, &barrier).await?;
         while test
             .store
@@ -222,10 +211,9 @@ async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Re
             tokio::task::yield_now().await;
         }
         test.client
-            .call(
+            .rpc(
                 Some(&test.session),
-                "session.active.goal.pause",
-                json!({"operation_id":format!("pause-{index}")}),
+                SessionCommand::pause(format!("pause-{index}")),
             )
             .await?;
         settled(&test.store, &test.session, index + 2).await?;
@@ -238,12 +226,13 @@ async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Re
     assert_eq!(restored[2].disposition(), HistoryDisposition::RolledBack);
     let state = test.client.state(&test.session).await?;
     assert_eq!(
-        state["session"]["active_task"]["status"], "paused",
-        "{state}"
+        state.task_status(),
+        Some(forge_harness::task::TaskStatus::Paused),
+        "{state:?}"
     );
     crate::history::undo(&mut test.client, &test.session, &exchanges[1].id, current).await?;
     let state = test.client.state(&test.session).await?;
-    assert!(state["session"]["active_task"].is_null(), "{state}");
+    assert!(state.session.active_task.is_none(), "{state:?}");
     test.shutdown().await
 }
 
@@ -278,21 +267,30 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
         let mut client = Client::new(&host);
         host.initialize_services(1, options.clone()).await?;
         let preview = client
-            .call(None, "session.preview", json!({"session_id":session}))
+            .rpc(None, SessionPreviewRequest::new(&session))
             .await?;
         assert!(
-            preview["block"].to_string().contains("Interrupted"),
-            "{preview}"
+            preview
+                .transcript
+                .block
+                .iter()
+                .flat_map(|block| block.text.rows())
+                .any(|row| row.contains("Interrupted")),
+            "{preview:?}"
         );
         options.session_id = Some(session.clone());
         let reopened = host.open_session(3, options).await?;
         reopened.result().context("reopen failed")?;
         let response = client
-            .request(Some(&session), PREPARE, json!({"exchange_id":id}))
+            .rpc_response(Some(&session), PrepareRollback::new(id))
             .await?;
         assert_eq!(
-            response["error"]["code"], "rollback_missing_closing_checkpoint",
-            "{response}"
+            response
+                .error()
+                .context("rollback unexpectedly succeeded")?
+                .code,
+            "rollback_missing_closing_checkpoint",
+            "{response:?}"
         );
         assert_eq!(std::fs::read_to_string(&file)?, "Offline change");
         host.sessions.shutdown(Duration::from_secs(5)).await
@@ -306,11 +304,12 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
     test.chat("Remember the word harbor").await?;
     let (sink, receiver) = forge_protocol::outbound::channel();
     drop(receiver);
-    let request = forge_protocol::message::Request {
-        id: 2,
-        method: "session.fork".into(),
-        params: json!({"session_id":test.session}),
-    };
+    use forge_protocol::RpcRequest;
+    let request = ForkSession {
+        session_id: Some(test.session.clone()),
+        ..ForkSession::default()
+    }
+    .into_request(2)?;
     assert!(
         test.client
             .service
@@ -356,23 +355,21 @@ async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
     providers.record_turns("claude", "alternate-model")?;
     let mut test = Test::new().provider(providers).await?;
     let hold = test.client.hold_turn(&test.session).await?;
-    let other = test
-        .client
-        .call(
-            Some(&test.session),
-            "session.new",
-            json!({
-                "source_session_id": test.session, "provider": "claude",
-                "wait_for_provider": true, "model": "alternate-model", "reasoning_effort": "high"
-            }),
-        )
-        .await?;
-    assert_eq!(other["session"]["model"], "alternate-model");
-    assert_eq!(other["session"]["effort"], "high");
-    assert_eq!(
-        test.client.state(&test.session).await?["status"]["kind"],
-        "working"
-    );
+    let request = NewSessionRequest {
+        source_session_id: Some(test.session.clone()),
+        provider: Some("claude".into()),
+        wait_for_provider: true,
+        model: Some("alternate-model".into()),
+        reasoning_effort: Some("high".into()),
+        ..NewSessionRequest::default()
+    };
+    let other = test.client.rpc(Some(&test.session), request).await?;
+    assert_eq!(other.session.model, "alternate-model");
+    assert_eq!(other.session.effort, "high");
+    assert!(matches!(
+        test.client.state(&test.session).await?.status,
+        SessionStatus::Working { .. }
+    ));
     test.client.release(&test.session, &hold).await?;
     settled(&test.store, &test.session, 1).await?;
     assert_eq!(

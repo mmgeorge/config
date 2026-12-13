@@ -137,10 +137,6 @@ impl CheckAdapter for VitestAdapter {
     fn kind(&self) -> &'static str {
         "vitest"
     }
-
-    fn evidence_identity(&self) -> serde_json::Value {
-        serde_json::json!({ "command": forge_checks::adapter::VITEST_COMMAND })
-    }
 }
 
 #[async_trait::async_trait]
@@ -289,8 +285,12 @@ mod tests {
             "case:2_0".into(),
         ])?;
         assert_eq!(
-            serde_json::to_value(selection.ids)?,
-            serde_json::json!(["case:1_0", "case:2_0"])
+            selection
+                .ids
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>(),
+            ["case:1_0", "case:2_0"]
         );
         assert!(forge_checks::adapter::vitest_cases(&["module:1".into()]).is_err());
         assert!(forge_checks::adapter::vitest_cases(&[]).is_err());

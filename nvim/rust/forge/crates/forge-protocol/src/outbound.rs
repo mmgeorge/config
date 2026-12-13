@@ -10,10 +10,36 @@ use std::time::Instant;
 
 use crate::message::{Message, RequestEvent, Response, SessionEvent};
 use serde::Serialize;
-use serde_json::json;
+
 use tokio::sync::{mpsc, watch};
 
 use crate::{MAX_FRAME_BYTES, MAX_PENDING_FRAMES, RESERVED_CONTROL_RECORDS};
+
+#[derive(Serialize)]
+struct EventPart<'a, Part> {
+    transfer_id: &'a str,
+    part: Part,
+}
+
+#[derive(Serialize)]
+struct TransferComplete {
+    part_count: usize,
+    total_bytes: usize,
+}
+
+impl From<&crate::transfer::JsonTransfer> for TransferComplete {
+    fn from(transfer: &crate::transfer::JsonTransfer) -> Self {
+        Self {
+            part_count: transfer.part_count(),
+            total_bytes: transfer.total_bytes(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TransferFailure {
+    operation_completed: bool,
+}
 
 #[derive(Default)]
 struct Budget {
@@ -179,20 +205,27 @@ impl MessageSender {
             .event_sequence
             .fetch_add(1, Ordering::Relaxed)
             .to_string();
-        let completion =
-            json!({"part_count":transfer.part_count(), "total_bytes":transfer.total_bytes()});
+        let completion = TransferComplete::from(&transfer);
         for part in transfer {
             self.send_wait(Message::Event(SessionEvent {
                 session_id: session_id.clone(),
                 event: "event.part".into(),
-                payload: json!({"transfer_id":transfer_id, "part":part}),
+                payload: serde_json::to_value(EventPart {
+                    transfer_id: &transfer_id,
+                    part,
+                })
+                .map_err(io::Error::other)?,
             }))
             .await?;
         }
         self.send_wait(Message::Event(SessionEvent {
             session_id,
             event: "event.complete".into(),
-            payload: json!({"transfer_id":transfer_id, "part":completion}),
+            payload: serde_json::to_value(EventPart {
+                transfer_id: &transfer_id,
+                part: completion,
+            })
+            .map_err(io::Error::other)?,
         }))
         .await
     }
@@ -219,22 +252,25 @@ impl MessageSender {
         let prepared = self.begin_transfer().await.and_then(|permit| {
             crate::transfer::JsonTransfer::new(&response).map(|transfer| (permit, transfer))
         });
-        let (_permit, transfer) =
-            match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    self.send_wait(Message::Response(Response::failure_with_data(
-                request_id,
-                "result_encoding_failed",
-                format!("Forge operation completed, but its result cannot be transferred: {error}"),
-                json!({"operation_completed": true}),
-            )))
-            .await?;
-                    return Ok(());
-                }
-            };
-        let complete =
-            json!({"part_count":transfer.part_count(), "total_bytes":transfer.total_bytes()});
+        let (_permit, transfer) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.send_wait(Message::Response(Response::failure_with_data(
+                    request_id,
+                    "result_encoding_failed",
+                    format!(
+                        "Forge operation completed, but its result cannot be transferred: {error}"
+                    ),
+                    serde_json::to_value(TransferFailure {
+                        operation_completed: true,
+                    })
+                    .map_err(io::Error::other)?,
+                )))
+                .await?;
+                return Ok(());
+            }
+        };
+        let complete = TransferComplete::from(&transfer);
         for part in transfer {
             self.send_wait(Message::RequestEvent(RequestEvent {
                 request_id,
@@ -247,7 +283,7 @@ impl MessageSender {
         self.send_wait(Message::RequestEvent(RequestEvent {
             request_id,
             event: "result.complete".into(),
-            payload: complete,
+            payload: serde_json::to_value(complete).map_err(io::Error::other)?,
         }))
         .await?;
         Ok(())

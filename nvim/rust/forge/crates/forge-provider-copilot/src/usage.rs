@@ -87,7 +87,15 @@ pub(super) async fn token_credits(
 ) -> Result<Option<[f64; 2]>, ProviderError> {
     use forge_provider_api::{ProviderFailureKind, ProviderOperation};
     use github_copilot_sdk::rpc::EventsReadResult;
-    use serde_json::json;
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ReadEvents<'a> {
+        session_id: &'a str,
+        types: [&'static str; 1],
+        include_ephemeral: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cursor: Option<&'a str>,
+    }
 
     let failure =
         || super::error::native_failure(ProviderOperation::UsageRead, ProviderFailureKind::Runtime);
@@ -96,12 +104,12 @@ pub(super) async fn token_credits(
     let mut total = [0.0; 2];
     let mut itemized = false;
     loop {
-        let mut params = json!({
-            "sessionId": session_id, "types": ["assistant.usage"], "includeEphemeral": false,
-        });
-        if let Some(cursor) = &cursor {
-            params["cursor"] = json!(cursor);
-        }
+        let params = ReadEvents {
+            session_id,
+            types: ["assistant.usage"],
+            include_ephemeral: false,
+            cursor: cursor.as_deref(),
+        };
         let reply = super::operation::wait(super::request::call(
             client,
             "session.eventLog.read",
@@ -114,16 +122,36 @@ pub(super) async fn token_credits(
             return Ok(None);
         }
         for event in batch.events {
-            let identity = event
-                .data
-                .pointer("/accounting/usageId")
-                .or_else(|| event.data.get("apiCallId"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&event.id);
+            #[derive(Default, serde::Deserialize)]
+            #[serde(default, rename_all = "camelCase")]
+            struct ReceiptId<'a> {
+                #[serde(borrow, deserialize_with = "super::wire::optional")]
+                accounting: Option<Accounting<'a>>,
+                #[serde(borrow, deserialize_with = "super::wire::optional")]
+                api_call_id: Option<&'a str>,
+            }
+            #[derive(Default, serde::Deserialize)]
+            #[serde(default, rename_all = "camelCase")]
+            struct Accounting<'a> {
+                #[serde(borrow, deserialize_with = "super::wire::present")]
+                usage_id: Option<super::wire::TextField<'a>>,
+            }
+            let receipt: ReceiptId = super::wire::fields(&event.data);
+            let identity = match receipt
+                .accounting
+                .and_then(|accounting| accounting.usage_id)
+            {
+                Some(id) => id.0,
+                None => receipt.api_call_id,
+            }
+            .unwrap_or(&event.id);
             if event.event_type != "assistant.usage" || !seen.insert(identity.to_owned()) {
                 continue;
             }
-            let Some(split) = itemized_receipt(&event.data) else {
+            let Some(split) = serde_json::from_value::<UsageEvent>(event.data)
+                .ok()
+                .and_then(|event| itemized_receipt(&event.copilot_usage))
+            else {
                 continue;
             };
             itemized = true;
@@ -141,11 +169,22 @@ pub(super) async fn token_credits(
     }
 }
 
-fn itemized_receipt(usage: &serde_json::Value) -> Option<[f64; 2]> {
-    let charges = usage.get("copilotUsage")?;
-    let reported = charges.get("totalNanoAiu")?.as_f64()?;
-    let categories: Vec<BillingCategory> =
-        serde_json::from_value(charges.get("tokenDetails")?.clone()).ok()?;
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BillingReceipt {
+    total_nano_aiu: f64,
+    token_details: Vec<BillingCategory>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageEvent {
+    copilot_usage: BillingReceipt,
+}
+
+fn itemized_receipt(receipt: &BillingReceipt) -> Option<[f64; 2]> {
+    let reported = receipt.total_nano_aiu;
+    let categories = &receipt.token_details;
     if categories.is_empty() || !reported.is_finite() || reported < 0.0 {
         return None;
     }
@@ -201,25 +240,31 @@ async fn read_quota(
 
 async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
     use serde::Deserialize;
+    #[derive(serde::Serialize)]
+    struct CurrentAuth {}
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Account<'a> {
+        #[serde(borrow)]
+        auth_info: AccountIdentity<'a>,
+    }
 
     let client = session.client();
     // The generated SDK keeps the session's identity lookup private.
     let session_auth = super::request::call(
         client,
         "session.gitHubAuth.getCurrentAuthInfo",
-        Some(serde_json::json!({ "sessionId": session.id() })),
+        Some(super::request::SessionRequest {
+            session_id: session.id().as_ref(),
+        }),
     )
     .await
     .ok()?;
     let session_identity = AccountIdentity::deserialize(&session_auth).ok()?;
-    let client_auth = super::request::call(
-        client,
-        "account.getCurrentAuth",
-        Some(serde_json::json!({})),
-    )
-    .await
-    .ok()?;
-    let client_identity = AccountIdentity::deserialize(client_auth.get("authInfo")?).ok()?;
+    let client_auth = super::request::call(client, "account.getCurrentAuth", Some(CurrentAuth {}))
+        .await
+        .ok()?;
+    let client_identity = Account::deserialize(&client_auth).ok()?.auth_info;
     if !matches!(
         session_identity.kind,
         AuthInfoType::User
@@ -546,18 +591,19 @@ mod tests {
 
     #[test]
     fn usage_breakdown_accepts_only_reconciled_itemized_costs() {
-        let mut event = serde_json::json!({
-            "copilotUsage": {
-                "totalNanoAiu": 80,
-                "tokenDetails": [
-                    { "tokenType": "input", "tokenCount": 100, "batchSize": 10, "costPerBatch": 2 },
-                    { "tokenType": "output", "tokenCount": 50, "batchSize": 10, "costPerBatch": 12 }
-                ]
-            }
-        });
-        assert_eq!(itemized_receipt(&event), Some([20.0, 60.0]));
-        event["copilotUsage"]["totalNanoAiu"] = serde_json::json!(81);
-        assert_eq!(itemized_receipt(&event), None);
+        let category = |kind: &str, token_count, cost_per_batch| BillingCategory {
+            token_type: kind.into(),
+            token_count,
+            batch_size: 10_u64.try_into().unwrap(),
+            cost_per_batch,
+        };
+        let mut receipt = BillingReceipt {
+            total_nano_aiu: 80.0,
+            token_details: vec![category("input", 100, 2), category("output", 50, 12)],
+        };
+        assert_eq!(itemized_receipt(&receipt), Some([20.0, 60.0]));
+        receipt.total_nano_aiu = 81.0;
+        assert_eq!(itemized_receipt(&receipt), None);
     }
     use github_copilot_sdk::rpc::{AccountQuotaSnapshot, SessionQuotaSnapshot};
     use github_copilot_sdk::session_events::{ModelProviderRef, ProviderQuotaState};

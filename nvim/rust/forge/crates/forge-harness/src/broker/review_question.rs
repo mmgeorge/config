@@ -1,5 +1,16 @@
 use super::*;
 
+#[derive(Serialize)]
+struct DiscussionUsage<'a> {
+    exchange_id: &'a str,
+    turn_id: &'a crate::provider::TurnId,
+    sequence: usize,
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cached: Option<bool>,
+    duration_ms: &'a Option<u64>,
+}
+
 impl HarnessBroker {
     /// Record accepted prompt-cache measurements in the discussion fork's diagnostic log.
     pub(super) fn record_discussion_model_usage(
@@ -25,15 +36,15 @@ impl HarnessBroker {
         self.trace.record_info(
             &self.session.id,
             "discussion.model_usage",
-            &json!({
-                "exchange_id": exchange_id,
-                "turn_id": mutation.address().turn_id,
-                "sequence": sequence,
-                "input_tokens": usage.input,
-                "cached_input_tokens": usage.cached_input,
-                "cached": usage.cached_input.map(|tokens| tokens > 0),
-                "duration_ms": report.reported_duration_ms(),
-            }),
+            &DiscussionUsage {
+                exchange_id,
+                turn_id: &mutation.address().turn_id,
+                sequence,
+                input_tokens: usage.input,
+                cached_input_tokens: usage.cached_input,
+                cached: usage.cached_input.map(|tokens| tokens > 0),
+                duration_ms: report.reported_duration_ms(),
+            },
         );
     }
 }

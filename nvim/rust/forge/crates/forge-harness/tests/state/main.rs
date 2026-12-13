@@ -8,3 +8,13 @@ mod presentation;
 mod projection;
 mod timeline;
 mod transcript;
+
+fn running_exchange(id: &str, prompt: &str) -> anyhow::Result<forge_exchange::Exchange> {
+    let mut exchange = forge_exchange::test_support::running_exchange(id);
+    exchange.prompt = prompt.into();
+    exchange.opening = forge_exchange::ExchangeOpening::user_text(prompt.into());
+    exchange.created_at_ms = 0;
+    exchange.clock = forge_exchange::ExchangeClock::Paused { elapsed_ms: 0 };
+    exchange.resume(0)?;
+    Ok(exchange)
+}

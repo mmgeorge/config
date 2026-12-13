@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local SessionPicker = {}
 
 local client = require("forge.client")
@@ -82,7 +83,7 @@ local function request_preview(instance, entry, visible_height)
   local started = perf.enabled("harness") and perf.now() or nil
   local width = valid_window and require("forge.width").capture(window) or nil
   local request_id
-  request_id = client.request({ method = "session.preview", params = { session_id = entry.id, width = width } }, function(result, request_error)
+  request_id = rpc.session.preview({ session_id = entry.id, width = width }, function(result, request_error)
     local current = is_current()
     local timing
     if started then
@@ -156,7 +157,7 @@ local function stop_session(instance, entry)
   local session_id = entry.id
   local host_generation = client.host_get_generation()
   stopping[session_id] = true
-  client.request({ method = "session.active.stop", session_id = session_id }, function(result, failure)
+  rpc.active.stop(session_id, {}, function(result, failure)
     stopping[session_id] = nil
     if host_generation ~= client.host_get_generation() then return end
     if failure or not result or result.stopped ~= session_id then
@@ -180,7 +181,7 @@ local function toggle_pin(instance, context)
   -- Select the neighbor in the current order before the host returns the reordered list.
   local options = context.page.option_list
   if #options > 1 then picker.move_selection(options[#options].id == entry.id and -1 or 1) end
-  client.request({ method = "session.pin.set", params = { session_id = entry.id, pinned = not entry.pinned } },
+  rpc.session.pin_set({ session_id = entry.id, pinned = not entry.pinned },
     function(_, failure)
       instance.pinning[entry.id] = nil
       if failure then notifications.error(failure, "ForgeSessions") return end
@@ -193,7 +194,7 @@ end
 local function toggle_archive(instance, entry)
   if not entry or instance.archiving[entry.id] then return end
   instance.archiving[entry.id] = true
-  client.request({ method = "session.archive.set", params = { session_id = entry.id, archived = not entry.archived } },
+  rpc.session.archive_set({ session_id = entry.id, archived = not entry.archived },
     function(_, failure)
       instance.archiving[entry.id] = nil
       if failure then notifications.error(failure, "ForgeSessions") return end
@@ -264,7 +265,7 @@ local function delete_session(instance, entry)
     instance.entry_list_by_scope[scope] = vim.tbl_filter(function(listed) return listed.id ~= entry.id end, entry_list)
   end
   if picker.is_open("sessions") then picker.update(build_spec(instance)) end
-  client.request({ session_id = instance.owner_session_id, method = "session.delete", params = { session_id = entry.id } }, function(_, request_error)
+  rpc.session.delete(instance.owner_session_id, { session_id = entry.id }, function(_, request_error)
     instance.deleting[entry.id] = nil
     if request_error then
       if active ~= instance then return end
@@ -406,7 +407,7 @@ load_session_list = function(instance, refresh_only)
   instance.list_generation = instance.list_generation + 1
   local generation = instance.list_generation
   local workspace = refresh_only and instance.workspace or vim.fn.getcwd()
-  client.request({ method = "session.list", params = { scope = instance.scope, workspace = workspace } }, function(result, request_error)
+  rpc.session.list({ scope = instance.scope, workspace = workspace }, function(result, request_error)
     if active ~= instance or generation ~= instance.list_generation
       or (refresh_only and not picker.is_open("sessions")) then return end
     if request_error then

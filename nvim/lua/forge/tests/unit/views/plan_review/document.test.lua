@@ -116,6 +116,7 @@ T["file expansion waits for the body and a second toggle cancels it"] = function
 end
 
 T["document"] = function()
+  local rpc = require("forge.rpc")
   local encode_delivery = dofile("nvim/lua/forge/tests/support/plan_delivery.lua")
   local client = require("forge.client")
   local generation = 1
@@ -207,7 +208,7 @@ T["document"] = function()
   local settled = {}
   local before = #requests
   for _, name in ipairs({ "first", "second", "third" }) do
-    assert(owner.submit("session.active.plan.entity.rename", { name = name }, function(_, problem)
+    assert(owner.submit(rpc.active.plan_entity_rename, { name = name }, function(_, problem)
       assert(not problem, problem)
       settled[#settled + 1] = name
     end))
@@ -276,6 +277,7 @@ T["document"] = function()
 end
 
 T["drafts"] = function()
+  local rpc = require("forge.rpc")
   local encode_delivery = dofile("nvim/lua/forge/tests/support/plan_delivery.lua")
   local client = require("forge.client")
   local pending = {}
@@ -338,7 +340,7 @@ T["drafts"] = function()
   vim.cmd("write")
   eq(#pending, 4)
   local submitted
-  owner.submit("session.active.plan.changes.request", { comment = "revise" }, function(result, error_message)
+  owner.submit(rpc.active.plan_changes_request, { comment = "revise" }, function(result, error_message)
     assert(not error_message, error_message)
     submitted = result
   end)
@@ -366,7 +368,7 @@ T["drafts"] = function()
   assert(not vim.wo.number and not vim.wo.relativenumber and vim.wo.statuscolumn == "",
     "reopening the draft restored editor line numbers")
   eq(comments.capture(native_buffer)[1].source.body, "typing after submit", { fail_reason = "hide and reopen lost the draft" })
-  owner.submit("session.active.plan.changes.request", { comment = "reentrant completion" }, function(result, error_message)
+  owner.submit(rpc.active.plan_changes_request, { comment = "reentrant completion" }, function(result, error_message)
     assert(result and not error_message, error_message)
     vim.cmd("write")
   end)

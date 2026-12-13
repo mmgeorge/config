@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local attachment = require("forge.views.harness.attachment")
 local commands = require("forge.shared.view_command_set")
 local keymaps = require("forge.shared.keymaps")
@@ -179,9 +180,9 @@ function M.skills(editor, callback)
   end
   if editor.skill_catalog then callback(editor.skill_catalog) return end
   local current = M.capture_owner(editor)
-  require("forge.client").request({ method = "settings.get", params = {
+  rpc.settings_get(nil, {
     workspace = M.workspace(editor), provider = target.provider, include_skills = true,
-  } }, function(result, failure)
+  }, function(result, failure)
     if not current() then callback({}) return end
     if failure then callback(nil, failure) return end
     editor.skill_catalog = result and result.skill_catalog or {}
@@ -232,11 +233,10 @@ function M.models(editor, callback)
     callback(catalog.models or {})
   end
   if (target.profile or target.child_id) and target.session and target.session.session and target.provider then
-    client.request({ session_id = target.session.session.id, method = "session.active.agent.model.list",
-      params = { provider = target.provider } }, receive)
+    rpc.active.agent_model_list(target.session.session.id, { provider = target.provider }, receive)
   else
-    client.request({ method = "settings.get", params = { workspace = M.workspace(editor),
-      provider = target.provider, include_models = true } }, receive)
+    rpc.settings_get(nil, { workspace = M.workspace(editor),
+      provider = target.provider, include_models = true }, receive)
   end
 end
 

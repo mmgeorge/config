@@ -12,7 +12,7 @@ use forge_harness_storage::{
     artifact::record::{artifact_get, artifact_put, checkpoint_manifest},
     retention::sweep::OBJECT_RECLAMATION_PENDING,
 };
-use serde_json::json;
+use serde::Serialize;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -57,25 +57,21 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
         session_id: "goal".into(),
         ..baseline
     })?;
-    let mut task = serde_json::to_value(Task::goal("Finish".into(), Default::default(), 1))?;
-    task["goal"]["observed_checkpoint"] = json!(goal_id);
-    let transaction = rusqlite::Connection::open(state::database(root.path()))?;
-    transaction.execute(
-        "UPDATE session SET task = ?1 WHERE id = 'goal'",
-        [serde_json::to_string(&task)?],
-    )?;
-    transaction.execute(
-        "INSERT INTO plan (id, session_id, title, state, draft_revision)
-         VALUES ('live-plan', 'live-task', 'Live plan', 5, 1)",
-        [],
-    )?;
-    transaction.execute(
-        "INSERT INTO plan_execution
-             (id, plan_id, state, created_at_ms, baseline_checkpoint_id, record_json)
-         VALUES ('live-execution', 'live-plan', 'active', 2, ?1, '{}')",
-        [&baseline_id],
-    )?;
-    drop(transaction);
+    let mut snapshot = (*Task::goal("Finish".into(), Default::default(), 1)).clone();
+    let forge_harness::task::WorkflowSnapshot::Goal { goal } = &mut snapshot.workflow else {
+        unreachable!()
+    };
+    goal.observed_checkpoint = Some(goal_id.clone());
+    let task = Task::try_from(snapshot)?;
+    let mut connection = rusqlite::Connection::open(state::database(root.path()))?;
+    let transaction = connection.transaction()?;
+    forge_harness_storage::session::row::set_task(&transaction, "goal", Some(&task), 2)?;
+    transaction.commit()?;
+    drop(connection);
+    store.save_plan(&super::draft("live-plan", "live-task")?)?;
+    let mut execution = super::execution("live-task", "live-plan")?;
+    execution.baseline_checkpoint = Some(baseline_id.clone());
+    store.save_plan_execution(&execution)?;
     store.delete_session("unrelated")?;
     drop(store);
     let reopened = SqliteStore::open(root.path())?;
@@ -161,21 +157,34 @@ fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion()
     fs::create_dir_all(&draft)?;
     fs::create_dir_all(&amendment)?;
     let mut ids = Vec::new();
-    let mut record = |name: &str| -> Result<serde_json::Value> {
+    #[derive(Serialize)]
+    struct SavedCapture {
+        path: String,
+        source_digest: String,
+        declaration_object_id: String,
+    }
+    let mut record = |name: &str| -> Result<SavedCapture> {
         let id = objects.put(name.as_bytes())?;
         ids.push(id.clone());
-        Ok(json!({"path": name, "source_digest": id, "declaration_object_id": id}))
+        Ok(SavedCapture {
+            path: name.into(),
+            source_digest: id.clone(),
+            declaration_object_id: id,
+        })
     };
     fs::write(
         draft.join("file.rs.json"),
-        record("src/file.rs")?.to_string(),
+        serde_json::to_vec(&record("src/file.rs")?)?,
     )?;
     fs::write(
         amendment.join("capture-recovery.json"),
-        record("extra.rs")?.to_string(),
+        serde_json::to_vec(&record("extra.rs")?)?,
     )?;
-    let undo = json!({"old.rs": record("old.rs")?});
-    fs::write(plans.join("draft/refresh-recovery.json"), undo.to_string())?;
+    let undo = std::collections::BTreeMap::from([("old.rs", record("old.rs")?)]);
+    fs::write(
+        plans.join("draft/refresh-recovery.json"),
+        serde_json::to_vec(&undo)?,
+    )?;
     drop(objects);
     assert_eq!(reclaim(root.path())?, Some(0));
     let objects = objects::open(root.path())?;
@@ -291,22 +300,33 @@ fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_r
     let capture = objects.put(b"session check input snapshot")?;
     let orphan = path(root.path(), &objects.put(b"unreferenced content")?)?;
     fs::create_dir_all(&check_root)?;
-    fs::write(
-        check_root.join("change-baseline.json"),
-        serde_json::to_vec(&json!({"owner":"check-owner","checkpoint":manifest(&baseline)}))?,
-    )?;
+    fs::write(check_root.join("change-baseline.json"), {
+        #[derive(Serialize)]
+        struct CheckBaseline {
+            owner: &'static str,
+            checkpoint: CheckpointRecord,
+        }
+        serde_json::to_vec(&CheckBaseline {
+            owner: "check-owner",
+            checkpoint: manifest(&baseline),
+        })?
+    })?;
 
     let mut run = check_run("session-run", TimelineOwner::session(&session.id), &capture);
-    run.commands
-        .push(command(&capture, PathBuf::from("unused"))?);
+    run.commands.push(command(&capture));
     let run_directory = check_root.join(&run.id);
     fs::create_dir_all(&run_directory)?;
-    fs::write(
-        run_directory.join("record.json"),
-        serde_json::to_vec(&json!({
-            "version": state::VERSION, "run": run,
-        }))?,
-    )?;
+    fs::write(run_directory.join("record.json"), {
+        #[derive(Serialize)]
+        struct SavedRun {
+            version: u32,
+            run: CheckRun,
+        }
+        serde_json::to_vec(&SavedRun {
+            version: state::VERSION,
+            run,
+        })?
+    })?;
     drop(store);
     drop(objects);
 
@@ -345,14 +365,30 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
         },
         &cancellation,
     );
-    let mut command = serde_json::to_value(command(&evidence, PathBuf::new())?)?;
-    command["context"] = json!({
-        "purpose": "prepare", "definition_id": "prepare", "name": "Prepare", "area": "checks",
-        "reason": "preparation fixture", "matched_files": [], "category": "format", "directory": ".",
-        "selection": forge_harness::checks::CheckSelection::All, "depends_on": [],
-        "preparation": { "state": "captured", "before": manifest(&before), "after": manifest(&after) }
+    let mut command = command(&evidence);
+    command.context = Some(forge_exchange::checks::model::CheckCommand {
+        purpose: forge_checks::CheckPurpose::Prepare,
+        definition_id: "prepare".into(),
+        name: "Prepare".into(),
+        area: "checks".into(),
+        reason: "preparation fixture".into(),
+        matched_files: Vec::new(),
+        category: forge_checks::CheckCategory::Format,
+        directory: ".".into(),
+        selection: forge_checks::CheckSelection::All,
+        depends_on: Vec::new(),
+        outcome: None,
+        operation: None,
+        invocation: None,
+        resolved: None,
+        preparation: Some(
+            forge_exchange::checks::model::PreparationSnapshot::Captured {
+                before: Box::new(manifest(&before)),
+                after: Box::new(manifest(&after)),
+            },
+        ),
     });
-    run.commands.push(serde_json::from_value(command)?);
+    run.commands.push(command);
     assert!(
         forge_harness_storage::check::runtime::event_check_write(
             &mut connection,
@@ -401,12 +437,15 @@ fn check_run(id: &str, owner: TimelineOwner, checkpoint: &str) -> CheckRun {
     }
 }
 
-fn command(checkpoint: &str, output: PathBuf) -> Result<forge_harness::checks::CommandCheck> {
-    Ok(serde_json::from_value(json!({
-        "id": "command", "command": "fixture-command", "state": "pending",
-        "stdout": "", "stderr": "", "output": output, "output_bytes": 0, "preview": "",
-        "evidence": { "checkpoint": manifest(checkpoint), "signature": "fixture", "source_identity": "fixture" },
-    }))?)
+fn command(checkpoint: &str) -> forge_harness::checks::CommandCheck {
+    let mut command = forge_exchange::test_support::command_check("command");
+    command.command = "fixture-command".into();
+    command.evidence = Some(forge_exchange::checks::evidence::CheckEvidence {
+        checkpoint: manifest(checkpoint),
+        signature: "fixture".into(),
+        source_identity: "fixture".into(),
+    });
+    command
 }
 
 fn manifest(object_id: &str) -> CheckpointRecord {

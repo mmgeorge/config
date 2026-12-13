@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use github_copilot_sdk::{Tool, ToolInvocation, ToolResult, tool::ToolHandler};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::shell_session::ShellSession;
 
@@ -22,43 +22,111 @@ pub(super) enum ShellTool {
     ListBash,
 }
 
-#[derive(Deserialize)]
+/// Native syntax of each validated invocation.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum Arguments {
+    Launch(LaunchArguments),
+    Read(ReadArguments),
+    Stop(StopArguments),
+    List(ListArguments),
+}
+
+impl Arguments {
+    /// Get the terminal selected for native delivery.
+    pub(super) fn shell_id(&self) -> Option<&str> {
+        match self {
+            Self::Launch(args) => args.shell_id.as_deref(),
+            Self::Read(args) => Some(&args.shell_id),
+            Self::Stop(args) => Some(&args.shell_id),
+            Self::List(_) => None,
+        }
+    }
+    /// Get the requested wait before reading new output.
+    pub(super) fn delay(&self) -> Option<f64> {
+        match self {
+            Self::Read(args) => Some(args.delay),
+            _ => None,
+        }
+    }
+    /// Address the runtime's terminal, leaving the wait with the adapter.
+    pub(super) fn target(&mut self, id: String) {
+        match self {
+            Self::Read(args) => {
+                args.shell_id = id;
+                args.delay = 0.;
+            }
+            Self::Stop(args) => args.shell_id = id,
+            Self::Launch(_) | Self::List(_) => {
+                unreachable!("only reads and stops select an existing terminal")
+            }
+        }
+    }
+    /// Read the current output immediately after the launch wait ends.
+    pub(super) fn read(id: &str) -> Self {
+        Self::Read(ReadArguments {
+            shell_id: id.to_owned(),
+            delay: 0.,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum LaunchMode {
     Sync,
     Async,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LaunchArguments {
+pub(super) struct LaunchArguments {
     command: String,
     description: String,
     #[serde(rename = "shellId")]
     shell_id: Option<String>,
     mode: Option<LaunchMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     detach: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     initial_wait: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ReadArguments {
+pub(super) struct ReadArguments {
     #[serde(rename = "shellId")]
     shell_id: String,
     delay: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StopArguments {
+pub(super) struct StopArguments {
     #[serde(rename = "shellId")]
     shell_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ListArguments {}
+pub(super) struct ListArguments {}
+
+impl LaunchArguments {
+    /// Transfer the initial wait to the adapter before dispatching asynchronously.
+    pub(super) fn prepare(&mut self) -> (String, f64) {
+        let delay = self.initial_wait.take().unwrap_or(30.);
+        let wait = if matches!(self.mode, Some(LaunchMode::Async)) {
+            0.
+        } else {
+            delay
+        };
+        self.mode = Some(LaunchMode::Async);
+        let id = self
+            .shell_id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        (id.clone(), wait)
+    }
+}
 
 impl ShellTool {
     /// Parse the SDK tool name once at the external callback boundary.
@@ -101,20 +169,20 @@ impl ShellTool {
     }
 
     /// Reject malformed native arguments before allocating resources or entering permissions.
-    pub(super) fn validate(
+    pub(super) fn arguments(
         self,
-        arguments: &Value,
-    ) -> Result<(), forge_provider_api::ProviderError> {
+        arguments: Value,
+    ) -> Result<Arguments, forge_provider_api::ProviderError> {
         let invalid = || {
             forge_provider_api::ProviderError::from(forge_provider_api::ProviderFailure::new(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Rejected,
             ))
         };
-        match self {
+        Ok(match self {
             Self::PowerShell | Self::Bash => {
                 let args: LaunchArguments =
-                    serde_json::from_value(arguments.clone()).map_err(|_| invalid())?;
+                    serde_json::from_value(arguments).map_err(|_| invalid())?;
                 if args.command.trim().is_empty()
                     || args.description.trim().is_empty()
                     || args
@@ -128,27 +196,28 @@ impl ShellTool {
                 {
                     return Err(invalid());
                 }
+                Arguments::Launch(args)
             }
             Self::ReadPowerShell | Self::ReadBash => {
                 let args: ReadArguments =
-                    serde_json::from_value(arguments.clone()).map_err(|_| invalid())?;
+                    serde_json::from_value(arguments).map_err(|_| invalid())?;
                 if args.shell_id.trim().is_empty() || !args.delay.is_finite() || args.delay < 0.0 {
                     return Err(invalid());
                 }
+                Arguments::Read(args)
             }
             Self::StopPowerShell | Self::StopBash => {
                 let args: StopArguments =
-                    serde_json::from_value(arguments.clone()).map_err(|_| invalid())?;
+                    serde_json::from_value(arguments).map_err(|_| invalid())?;
                 if args.shell_id.trim().is_empty() {
                     return Err(invalid());
                 }
+                Arguments::Stop(args)
             }
             Self::ListPowerShell | Self::ListBash => {
-                let _: ListArguments =
-                    serde_json::from_value(arguments.clone()).map_err(|_| invalid())?;
+                Arguments::List(serde_json::from_value(arguments).map_err(|_| invalid())?)
             }
-        }
-        Ok(())
+        })
     }
 
     /// Get the matching nonblocking native reader after a launch's soft wait.
@@ -167,21 +236,94 @@ impl ShellTool {
 pub(super) fn tools(shell: Arc<ShellSession>) -> Vec<Tool> {
     let handler: Arc<dyn ToolHandler> = Arc::new(ShellHandler { shell });
     let name = if cfg!(windows) { "powershell" } else { "bash" };
-    let command = json!({"type":"object","properties":{
-        "command":{"type":"string"},"description":{"type":"string"},
-        "shellId":{"type":"string","description":"Optional fresh unique label. A label already issued by this conversation cannot be reused for another command."},"mode":{"type":"string","enum":["sync","async"]},
-        "detach":{"type":"boolean"},"initial_wait":{"type":"number","minimum":0}
-    },"required":["command","description"]});
-    let read = json!({"type":"object","properties":{"shellId":{"type":"string"},"delay":{"type":"number","minimum":0}},"required":["shellId","delay"]});
-    let stop =
-        json!({"type":"object","properties":{"shellId":{"type":"string"}},"required":["shellId"]});
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum Property {
+        String {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'static str>,
+            #[serde(rename = "enum", skip_serializing_if = "Option::is_none")]
+            choices: Option<[LaunchMode; 2]>,
+        },
+        Number {
+            minimum: u32,
+        },
+        Boolean,
+    }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Properties {
+        Launch {
+            command: Property,
+            description: Property,
+            #[serde(rename = "shellId")]
+            shell_id: Property,
+            mode: Property,
+            detach: Property,
+            initial_wait: Property,
+        },
+        Read {
+            #[serde(rename = "shellId")]
+            shell_id: Property,
+            delay: Property,
+        },
+        Stop {
+            #[serde(rename = "shellId")]
+            shell_id: Property,
+        },
+        List {},
+    }
+    #[derive(Serialize)]
+    struct Schema {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        properties: Properties,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        required: Vec<&'static str>,
+    }
+    let string = || Property::String {
+        description: None,
+        choices: None,
+    };
+    let schema = |properties, required| Schema {
+        kind: "object",
+        properties,
+        required,
+    };
+    let command = schema(
+        Properties::Launch {
+            command: string(),
+            description: string(),
+            shell_id: Property::String {
+                description: Some(
+                    "Optional fresh unique label. A label already issued by this conversation cannot be reused for another command.",
+                ),
+                choices: None,
+            },
+            mode: Property::String {
+                description: None,
+                choices: Some([LaunchMode::Sync, LaunchMode::Async]),
+            },
+            detach: Property::Boolean,
+            initial_wait: Property::Number { minimum: 0 },
+        },
+        vec!["command", "description"],
+    );
+    let read = schema(
+        Properties::Read {
+            shell_id: string(),
+            delay: Property::Number { minimum: 0 },
+        },
+        vec!["shellId", "delay"],
+    );
+    let stop = schema(Properties::Stop { shell_id: string() }, vec!["shellId"]);
     [
         (name.to_owned(), "Run a shell command. Sync waits up to initial_wait seconds (default 30) for initial output; the end of this soft wait never terminates the command, but a user interruption during it stops the command. Async returns a shellId immediately. Commands that outlive their wait and async commands remain available across turns. Use read to retrieve output and stop to terminate a command. Completion updates the terminal inventory without starting a new model turn.", command),
         (format!("read_{name}"), "Read output from a shellId returned by the shell command tool; delay controls how long to wait for new output.", read),
         (format!("stop_{name}"), "Stop the command identified by shellId.", stop),
-        (format!("list_{name}"), "List shell commands owned by this conversation.", json!({"type":"object","properties":{}})),
+        (format!("list_{name}"), "List shell commands owned by this conversation.", schema(Properties::List {}, vec![])),
     ].into_iter().map(|(name, description, schema)| {
-        Tool::new(name).with_description(description).with_parameters(schema)
+        Tool::new(name).with_description(description).with_parameters(serde_json::to_value(schema).expect("shell schema contains only JSON primitives"))
             .with_overrides_built_in_tool(true).with_skip_permission(true).with_handler(handler.clone())
     }).collect()
 }

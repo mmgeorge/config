@@ -15,10 +15,10 @@ use forge_provider_api::provider::Provider;
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{ProviderError, RecoveryToken, SubmissionId};
 use forge_provider_claude::{ClaudeCommand, ClaudeLauncher, ClaudeProvider, ProcessIo};
+use peer::{ControlResult, Frame, Reply};
 use peer::{
     PeerHandler, PeerLauncher, lifecycle, result_interrupted, result_success, success, text_message,
 };
-use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -383,8 +383,8 @@ fn classifications(events: &[forge_provider_api::ProviderEvent]) -> Vec<String> 
 }
 
 /// Treat a user frame Forge writes as a prompt, not a control or other input.
-fn user_uuid(frame: &Value) -> Option<Value> {
-    (frame["type"] == "user").then(|| frame["uuid"].clone())
+fn user_uuid(frame: &Frame) -> Option<String> {
+    (frame.kind == "user").then(|| frame.uuid.clone())
 }
 
 /// Answer each prompt with one streamed reply and a successful result.
@@ -451,7 +451,7 @@ async fn steer(
         .unwrap();
 }
 
-fn first_reply(uuids: &[Value]) -> Vec<Value> {
+fn first_reply(uuids: &[String]) -> Vec<Reply> {
     let mut frames = vec![
         lifecycle(&uuids[0], "queued"),
         lifecycle(&uuids[0], "started"),
@@ -480,7 +480,7 @@ async fn run_turn(
 fn noting_peer() -> PeerHandler {
     Box::new(|frame| {
         let uuid = user_uuid(frame)?;
-        if frame["shouldQuery"] == false {
+        if frame.should_query == Some(false) {
             return Some(vec![
                 lifecycle(&uuid, "queued"),
                 lifecycle(&uuid, "completed"),
@@ -495,7 +495,7 @@ fn noting_peer() -> PeerHandler {
 }
 
 /// Produces one user frame's replies from every input uuid written so far.
-type ScriptedReply = fn(&[Value]) -> Vec<Value>;
+type ScriptedReply = fn(&[String]) -> Vec<Reply>;
 
 /// Answer the nth user frame with `script[n]`, given every input uuid written so far, and end an
 /// interrupted turn the way the CLI does.
@@ -505,9 +505,9 @@ fn scripted_peer(script: Vec<ScriptedReply>) -> Arc<PeerLauncher> {
         let script = script.clone();
         let mut uuids = Vec::new();
         Box::new(move |frame| {
-            if frame["request"]["subtype"] == "interrupt" {
+            if frame.request.subtype == "interrupt" {
                 return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
+                    success(frame.request_id.clone(), ControlResult::Acknowledged {}),
                     result_interrupted(),
                 ]);
             }
@@ -589,6 +589,6 @@ fn context_queries(launcher: &PeerLauncher) -> usize {
     launcher
         .frames("control_request")
         .iter()
-        .filter(|frame| frame["request"]["subtype"] == "get_context_usage")
+        .filter(|frame| frame.request.subtype == "get_context_usage")
         .count()
 }

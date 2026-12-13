@@ -11,7 +11,6 @@ use forge_harness::{
     exchange::Exchange,
     timeline::TimelineEntry,
 };
-use serde_json::json;
 
 /// Keep live output behind each tool's expansion across updates and reflow.
 #[test]
@@ -164,7 +163,7 @@ fn live_commands(agent: &str) -> Result<(Exchange, forge_provider_api::TurnAddre
                 semantics: Default::default(),
                 name: "command".into(),
                 title: format!("Run {id}"),
-                arguments: forge_provider_api::InspectableArguments::new(json!({})),
+                arguments: forge_provider_api::InspectableArguments::empty(),
             }),
             [
                 ItemEvent::Tool {
@@ -192,7 +191,7 @@ fn denied_file_change_counts_as_denied_in_its_edits_group() -> Result<()> {
         semantics: Default::default(),
         name: "apply_patch".into(),
         title: "Edit notes.txt".into(),
-        arguments: forge_provider_api::InspectableArguments::new(json!({})),
+        arguments: forge_provider_api::InspectableArguments::empty(),
     });
     let updates = test_support::tool_updates(&start, ToolStatus::Denied, None, Default::default());
     test_support::tool(&mut exchange, &address, "change", start, updates, 1)?;
@@ -236,7 +235,7 @@ fn tool_rows_mark_each_terminal_outcome() -> Result<()> {
             semantics: Default::default(),
             name: "command".into(),
             title: format!("Run {index}"),
-            arguments: forge_provider_api::InspectableArguments::new(json!({})),
+            arguments: forge_provider_api::InspectableArguments::empty(),
         });
         let updates = test_support::tool_updates(&start, *status, None, Default::default());
         test_support::tool(
@@ -487,7 +486,7 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
         semantics: Default::default(),
         name: "command".into(),
         title: "Run".into(),
-        arguments: forge_provider_api::InspectableArguments::new(json!({})),
+        arguments: forge_provider_api::InspectableArguments::empty(),
     });
     let updates =
         test_support::tool_updates(&start, ToolStatus::Succeeded, None, Default::default());
@@ -521,42 +520,66 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
 #[test]
 fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
     let title = "Add one Vitest case to tests/tax.test.ts that checks taxCompute with a zero                      amount, then call check_run with apply set to true for the format check";
-    let event = |id: &str, mut detail: serde_json::Value| -> anyhow::Result<TimelineEntry> {
-        detail["id"] = id.into();
-        detail["session_id"] = "session".into();
-        detail["owner"] =
-            serde_json::to_value(forge_harness::timeline::TimelineOwner::session("session"))?;
-        detail["created_at_ms"] = 1.into();
-        Ok(TimelineEntry::SessionEvent {
+    use forge_exchange::task::{TaskId, TaskKind, TaskOutcome, TaskOutcomeState, TaskStart};
+    use forge_exchange::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
+    let event = |id: &str, detail| TimelineEntry::SessionEvent {
+        id: id.into(),
+        created_at_ms: 1,
+        event: SessionEventRecord {
             id: id.into(),
+            session_id: "session".into(),
+            owner: TimelineOwner::session("session"),
             created_at_ms: 1,
-            event: serde_json::from_value(detail)?,
-        })
+            detail,
+        },
     };
     let started = event(
         "started",
-        json!({"kind":"task_started","start":{"kind":"plan","title":title},
-            "prompt":"Harness instruction that stays folded"}),
-    )?;
+        SessionEventKind::TaskStarted {
+            start: TaskStart {
+                kind: TaskKind::Plan,
+                title: title.into(),
+            },
+            prompt: "Harness instruction that stays folded".into(),
+        },
+    );
     let cleared = event(
         "cleared",
-        json!({"kind":"task_finished","outcome":{"id":"task","kind":"plan","title":title,
-            "state":"cancelled","summary":"Task cleared"}}),
-    )?;
+        SessionEventKind::TaskFinished {
+            outcome: TaskOutcome {
+                id: TaskId::fresh(),
+                kind: TaskKind::Plan,
+                title: title.into(),
+                state: TaskOutcomeState::Cancelled,
+                summary: "Task cleared".into(),
+            },
+        },
+    );
     let mut exchange = running_exchange("plan-execution-title");
     for (id, event) in [
-        ("complete", json!({"kind":"completed","title":title})),
+        (
+            "complete",
+            forge_plan::PlanExecutionLifecycleEvent::Completed {
+                title: title.into(),
+            },
+        ),
         (
             "failed",
-            json!({"kind":"failed","title":title,"reason":"checks failed"}),
+            forge_plan::PlanExecutionLifecycleEvent::Failed {
+                title: title.into(),
+                reason: "checks failed".into(),
+            },
         ),
     ] {
-        exchange.node_list.push(serde_json::from_value(json!({
-            "kind":"plan_event","event":{
-                "id":id,"node_count":exchange.node_list.len(),
-                "content":{"kind":"execution","event":event}
+        exchange.append_projected_plan_event(
+            forge_plan::ExchangePlanEvent {
+                id: id.into(),
+                node_count: exchange.source_node_count(),
+                occurred_at_ms: None,
+                content: forge_plan::PlanEventContent::Execution { event },
             }
-        }))?);
+            .into(),
+        );
     }
     let execution = TimelineEntry::Exchange {
         id: exchange.id.clone(),

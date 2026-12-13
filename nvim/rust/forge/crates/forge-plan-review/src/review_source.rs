@@ -236,13 +236,19 @@ pub struct ReviewTrace {
 
 impl ReviewTrace {
     pub fn record(&self, event: &str, elapsed: std::time::Duration, count: usize) {
+        #[derive(serde::Serialize)]
+        struct ReviewTiming {
+            elapsed_ms: f64,
+            count: usize,
+        }
         self.store.record_ref(
             &self.session_id,
             event,
-            &serde_json::json!({
-                "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
-                "count": count,
-            }),
+            &serde_json::to_value(ReviewTiming {
+                elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+                count,
+            })
+            .expect("serialize review timing"),
         );
     }
 }

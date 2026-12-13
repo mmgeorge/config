@@ -21,11 +21,17 @@ async fn cancellation_before_start_acknowledgment_interrupts_after_admission() {
         result = &mut submitted => panic!("accepted without an acknowledgment: {result:?}"),
         frame = receive(&mut socket) => frame,
     };
-    assert_eq!(frame["method"], "turn/start");
-    assert_eq!(frame["params"]["summary"], "concise");
-    assert_eq!(frame["params"]["approvalPolicy"], "never");
-    assert_eq!(frame["params"]["sandboxPolicy"]["type"], "readOnly");
-    assert!(!frame["params"]["input"].to_string().contains("<forge>"));
+    assert_eq!(frame.method, "turn/start");
+    let start: peer::StartTurn = frame.parameters();
+    assert_eq!(start.summary.as_deref(), Some("concise"));
+    assert_eq!(start.approval_policy, "never");
+    assert_eq!(start.sandbox_policy.r#type, "readOnly");
+    assert!(
+        start
+            .input
+            .iter()
+            .all(|peer::Input::Text { text }| !text.contains("<forge>"))
+    );
     let interrupt = provider.turn_interrupt(
         context(),
         binding,
@@ -49,33 +55,54 @@ async fn cancellation_before_start_acknowledgment_interrupts_after_admission() {
     provider.shutdown(context()).await.unwrap();
 }
 
-async fn acknowledge_late_start(socket: &mut Socket, frame: Value) {
+async fn acknowledge_late_start(socket: &mut Socket, frame: Frame) {
     send(
         socket,
-        json!({"id":frame["id"],"result":{"turn":{"id":"late-ack-turn"}}}),
+        Envelope {
+            id: frame.id.unwrap(),
+            body: admitted("late-ack-turn"),
+        },
     )
     .await;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Interrupt {
+        turn_id: String,
+    }
     for notification in [
-        json!({"method":"turn/started","params":{"threadId":"compaction-thread","turn":{"id":"late-ack-turn","status":"inProgress"}}}),
-        json!({"method":"turn/diff/updated","params":{"threadId":"compaction-thread","turnId":"late-ack-turn","diff":""}}),
+        peer::started("late-ack-turn"),
+        peer::Event::Diff {
+            thread_id: peer::THREAD,
+            turn_id: "late-ack-turn",
+            diff: "",
+        },
     ] {
         let early = answer_native_request(
             socket,
             "turn/interrupt",
-            json!({"error":{"code":-32600,"message":"no active turn to interrupt"}}),
+            error(-32600, Some("no active turn to interrupt")),
         )
         .await;
-        assert_eq!(early["params"]["turnId"], "late-ack-turn");
+        assert_eq!(early.parameters::<Interrupt>().turn_id, "late-ack-turn");
         send(socket, notification).await;
     }
     let interrupt = receive(socket).await;
-    assert_eq!(interrupt["method"], "turn/interrupt");
-    assert_eq!(interrupt["params"]["turnId"], "late-ack-turn");
-    send(socket, json!({"method":"item/started","params":{"threadId":"compaction-thread","turnId":"late-ack-turn",
-                "item":{"type":"commandExecution","id":"command","command":"check-project",
-                    "status":"inProgress","source":"unifiedExecStartup","processId":"42"}}})).await;
-    send(socket, json!({"id":interrupt["id"],"result":{}})).await;
-    send(socket, json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":"late-ack-turn","status":"interrupted"}}})).await;
+    assert_eq!(interrupt.method, "turn/interrupt");
+    assert_eq!(interrupt.parameters::<Interrupt>().turn_id, "late-ack-turn");
+    send(
+        socket,
+        peer::command("late-ack-turn", "command", Some("42")),
+    )
+    .await;
+    send(
+        socket,
+        Envelope {
+            id: interrupt.id.unwrap(),
+            body: ACK,
+        },
+    )
+    .await;
+    send(socket, completed("late-ack-turn", "interrupted")).await;
     no_background_terminals(socket).await;
 }
 
@@ -84,10 +111,17 @@ async fn acknowledge_late_start(socket: &mut Socket, frame: Value) {
 async fn response_dispatch_keeps_unrelated_notifications_in_order() {
     let (provider, session, mut events, mut socket) = open_durable().await;
     let peer = async {
-        answer_native_request(&mut socket, "thread/inject_items", json!({"result":{}})).await;
+        answer_native_request(&mut socket, "thread/inject_items", ACK).await;
         let frame = receive(&mut socket).await;
-        assert_eq!(frame["method"], "turn/start");
-        send(&mut socket, json!({"method":"turn/started","params":{"threadId":"compaction-thread","turnId":"early-turn"}})).await;
+        assert_eq!(frame.method, "turn/start");
+        send(
+            &mut socket,
+            peer::Event::Early {
+                thread_id: peer::THREAD,
+                turn_id: "early-turn",
+            },
+        )
+        .await;
         frame
     };
     let (accepted, frame) = tokio::join!(
@@ -97,7 +131,12 @@ async fn response_dispatch_keeps_unrelated_notifications_in_order() {
     accepted.unwrap();
     send(
         &mut socket,
-        json!({"id":frame["id"], "result":{"turnId":"early-turn"}}),
+        Envelope {
+            id: frame.id.unwrap(),
+            body: Reply::Result(peer::TurnId {
+                turn_id: "early-turn",
+            }),
+        },
     )
     .await;
     let completed = finish(&mut socket, &mut events, "early-turn", "completed").await;
@@ -127,32 +166,16 @@ fn recovered_prompt(session: &Session) -> (PromptRequest, [forge_provider_api::C
 /// Precede the owning turn's failure with a retryable notification and a child failure.
 async fn fail_native_turn(socket: &mut Socket, code: &str, sensitive: bool, reason: Option<&str>) {
     if sensitive {
-        send(
-            socket,
-            json!({"method":"item/started","params":{
-                    "threadId":"compaction-thread","turnId":"failed-turn","item":{
-                        "type":"commandExecution","id":"shell","cwd":".",
-                        "command":"check-project","status":"inProgress"}}}),
-        )
-        .await;
+        send(socket, peer::command("failed-turn", "shell", None)).await;
         no_background_terminals(socket).await;
     }
     for message in [
-        json!({"method":"error","params":{
-            "threadId":"compaction-thread","turnId":"failed-turn",
-            "willRetry":true,"error":{"message":"superseded request"}
-        }}),
-        json!({"method":"turn/completed","params":{
-            "threadId":"child-thread","turn":{"id":"failed-turn","status":"failed",
-                "error":{"message":"child failure"}}
-        }}),
-        json!({"method":"turn/completed","params":{
-            "threadId":"compaction-thread","turn":{"id":"failed-turn","status":"failed",
-                "error":{"codexErrorInfo":code,"message":reason}}
-        }}),
+        peer::retry("failed-turn"),
+        peer::child_failure("failed-turn"),
     ] {
         send(socket, message).await;
     }
+    send(socket, peer::failed(code, reason, None)).await;
 }
 
 /// Canonical failure and legacy publication share the same retained retry permission.
@@ -211,18 +234,39 @@ async fn managed_coordination_codex_steers_one_parent_message() {
             attachments: Arc::from([]),
         },
     );
-    let wire = answer_native_request(&mut socket, "turn/steer", json!({"result": {}}));
+    let wire = answer_native_request(&mut socket, "turn/steer", ACK);
     let (result, frame) = tokio::join!(steer, wire);
     assert!(
         matches!(result, Ok(SteeringAcceptance::Context)),
         "{result:?}"
     );
-    assert_eq!(frame["params"]["threadId"], "compaction-thread");
-    assert_eq!(frame["params"]["expectedTurnId"], "child-turn");
-    assert!(frame["params"].get("clientUserMessageId").is_none());
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Steer {
+        thread_id: String,
+        expected_turn_id: String,
+        input: Vec<peer::Input>,
+        #[serde(default, deserialize_with = "reject_client_id")]
+        client_user_message_id: (),
+    }
+    fn reject_client_id<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+        Err(serde::de::Error::custom(
+            "steering must omit clientUserMessageId",
+        ))
+    }
+    let Steer {
+        thread_id,
+        expected_turn_id,
+        input,
+        client_user_message_id: (),
+    } = frame.parameters();
+    assert_eq!(thread_id, "compaction-thread");
+    assert_eq!(expected_turn_id, "child-turn");
     assert_eq!(
-        frame["params"]["input"],
-        json!([{"type":"text", "text":expected}])
+        input,
+        [peer::Input::Text {
+            text: expected.clone()
+        }]
     );
     assert!(expected.contains("type=\"message\" from=\"/root\""));
     assert_eq!(expected.matches("Read &lt;/agent_message> once").count(), 1);
@@ -260,18 +304,18 @@ async fn write_scope_updates_turn_start_without_replacing_the_codex_thread() {
                 .writable_roots(&session.workspace),
         };
         let start = reject_start(&provider, &session, &mut socket, input, index == 0).await;
-        assert_eq!(start["threadId"], "compaction-thread");
+        assert_eq!(start.thread_id, "compaction-thread");
         assert_eq!(
-            start["runtimeWorkspaceRoots"],
-            json!([root.unwrap_or(&session.workspace)])
+            start.runtime_workspace_roots.unwrap(),
+            [root.unwrap_or(&session.workspace)]
         );
-        assert_eq!(start["sandboxPolicy"]["type"], mode);
-        assert_eq!(start["approvalPolicy"], "untrusted");
-        let native_roots = &start["sandboxPolicy"]["writableRoots"];
+        assert_eq!(start.sandbox_policy.r#type, mode);
+        assert_eq!(start.approval_policy, "untrusted");
+        let native_roots = start.sandbox_policy.writable_roots;
         if mode == "workspaceWrite" {
-            assert_eq!(*native_roots, json!(roots));
+            assert_eq!(native_roots.unwrap(), roots);
         } else {
-            assert!(native_roots.is_null());
+            assert!(native_roots.is_none());
         }
     }
 
@@ -285,10 +329,12 @@ async fn cancellation_during_preparation_ends_the_unanswered_request() {
         let (provider, session, _events, mut socket) = open_durable().await;
         if method == "model/list" {
             // The terminal refresh proves the dispatcher processed the preceding cache invalidation.
-            send(&mut socket, json!({"method":"account/updated","params":{}})).await;
+            send(&mut socket, peer::Event::Account {}).await;
             send(
                 &mut socket,
-                json!({"method":"thread/status/changed","params":{"threadId":"compaction-thread"}}),
+                peer::Event::Status {
+                    thread_id: peer::THREAD,
+                },
             )
             .await;
             no_background_terminals(&mut socket).await;
@@ -299,7 +345,7 @@ async fn cancellation_during_preparation_ends_the_unanswered_request() {
         let submitting = provider.turn_start(context(), binding, input);
         tokio::pin!(submitting);
         tokio::select! {
-            frame = receive(&mut socket) => assert_eq!(frame["method"], method),
+            frame = receive(&mut socket) => assert_eq!(frame.method, method),
             result = &mut submitting => panic!("preparation ended without {method}: {result:?}"),
         }
 
@@ -339,17 +385,21 @@ async fn thread_rename_keeps_the_latest_name_for_the_native_thread() {
     )
     .await;
     finish(&mut socket, &mut events, "first-turn", "completed").await;
-    let first = answer_native_request(&mut socket, "thread/name/set", json!({"result": {}})).await;
-    assert_eq!(
-        first["params"],
-        json!({"threadId":"compaction-thread","name":"Explicit title"})
-    );
+    let first = answer_native_request(&mut socket, "thread/name/set", ACK).await;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Rename {
+        thread_id: String,
+        name: String,
+    }
+    let first: Rename = first.parameters();
+    assert_eq!(first.thread_id, peer::THREAD);
+    assert_eq!(first.name, "Explicit title");
     provider.thread_rename(binding, "Final title");
-    let last = answer_native_request(&mut socket, "thread/name/set", json!({"result": {}})).await;
-    assert_eq!(
-        last["params"],
-        json!({"threadId":"compaction-thread","name":"Final title"})
-    );
+    let last = answer_native_request(&mut socket, "thread/name/set", ACK).await;
+    let last: Rename = last.parameters();
+    assert_eq!(last.thread_id, peer::THREAD);
+    assert_eq!(last.name, "Final title");
     provider.shutdown(context()).await.unwrap();
 }
 
@@ -409,12 +459,7 @@ async fn failed_turn_records_native_reason_under_the_admitting_span() -> anyhow:
 
     let (provider, session, mut events, mut socket) = open_durable().await;
     let reason = "failed to load workspace requirements: invalid data";
-    let terminal = json!({"method": "turn/completed", "params": {
-        "threadId": "compaction-thread",
-        "turn": {"id": "failed-turn", "status": "failed", "error": {
-            "message": reason, "codexErrorInfo": "other", "additionalDetails": "private payload"
-        }}
-    }});
+    let terminal = peer::failed("other", Some(reason), Some("private payload"));
     let fields = Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::Registry::default().with(CapturedFields(fields.clone()));
     let completed = async {

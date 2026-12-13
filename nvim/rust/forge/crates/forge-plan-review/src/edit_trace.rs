@@ -1,6 +1,5 @@
 use anyhow::Result;
 use forge_plan::diagnostics::PlanTrace;
-use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,43 +8,57 @@ use std::time::Instant;
 pub struct PlanEditTrace {
     store: Arc<dyn PlanTrace>,
     session: Arc<str>,
-    identity: Value,
+    identity: Arc<EditIdentity>,
     enabled: bool,
+}
+
+#[derive(serde::Serialize)]
+struct EditIdentity {
+    method: String,
+    #[serde(flatten)]
+    selection: EditSelection,
+}
+
+/// Correlation fields shared by editor previews and owner-side edits.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+pub struct EditSelection {
+    pub operation_id: Option<String>,
+    pub plan_id: Option<String>,
+    pub document: Option<String>,
+    #[serde(rename(deserialize = "expected_version"))]
+    pub revision: Option<u64>,
 }
 
 impl PlanEditTrace {
     /// Shares an operation identity across the UI, service, and persistence stages.
-    pub fn new(store: Arc<dyn PlanTrace>, session: &str, method: &str, params: &Value) -> Self {
+    pub fn new(
+        store: Arc<dyn PlanTrace>,
+        session: &str,
+        method: &str,
+        selection: EditSelection,
+    ) -> Self {
         let enabled = store.is_enabled();
         Self {
             store,
             session: session.into(),
-            identity: json!({"method":method, "operation_id":params.get("operation_id"),
-                "plan_id":params.get("plan_id"), "document":params.get("document"),
-                "revision":params.get("expected_version")}),
+            identity: Arc::new(EditIdentity {
+                method: method.into(),
+                selection,
+            }),
             enabled,
         }
     }
 
     /// Records an unfinished stage even when its caller returns early or is cancelled.
     pub fn stage(&self, phase: &str) -> PlanEditStage {
-        let payload = if self.enabled {
-            let mut payload = self.identity.clone();
-            payload["phase"] = json!(phase);
-            payload["status"] = json!("started");
-            self.store.record_ref(&self.session, "plan.edit", &payload);
-            payload
-        } else {
-            Value::Null
-        };
-        PlanEditStage {
-            store: Arc::clone(&self.store),
-            session: Arc::clone(&self.session),
-            enabled: self.enabled,
-            payload,
+        let stage = PlanEditStage {
+            trace: self.clone(),
+            phase: phase.into(),
             started: Instant::now(),
             completed: false,
-        }
+        };
+        stage.record("started", None, ());
+        stage
     }
 }
 
@@ -60,44 +73,78 @@ pub fn measure<T>(
     };
     let stage = trace.stage(phase);
     let result = action();
-    stage.complete(json!({"status":if result.is_ok() { "completed" } else { "failed" }}));
+    stage.finish(
+        if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        },
+        (),
+    );
     result
 }
 
 /// Emits elapsed time when a synchronous or asynchronous review-edit stage ends.
 pub struct PlanEditStage {
-    store: Arc<dyn PlanTrace>,
-    session: Arc<str>,
-    enabled: bool,
-    payload: Value,
+    trace: PlanEditTrace,
+    phase: String,
     started: Instant,
     completed: bool,
 }
 
 impl PlanEditStage {
-    /// Adds bounded counts and marks the stage complete before its final record.
-    pub fn complete(mut self, details: Value) {
-        if !self.enabled {
+    /// Add bounded counts and mark the stage complete before its final record.
+    pub fn complete(self, details: impl serde::Serialize) {
+        self.finish("completed", details);
+    }
+
+    fn finish(mut self, status: &str, details: impl serde::Serialize) {
+        self.completed = true;
+        self.record(
+            status,
+            Some(self.started.elapsed().as_secs_f64() * 1000.0),
+            details,
+        );
+    }
+
+    fn record(&self, status: &str, duration_ms: Option<f64>, details: impl serde::Serialize) {
+        if !self.trace.enabled {
             return;
         }
-        self.payload["status"] = json!("completed");
-        if let Value::Object(details) = details {
-            self.payload.as_object_mut().unwrap().extend(details);
+        #[derive(serde::Serialize)]
+        struct EditEvent<'a, Details> {
+            #[serde(flatten)]
+            identity: &'a EditIdentity,
+            phase: &'a str,
+            status: &'a str,
+            #[serde(flatten)]
+            details: Details,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            duration_ms: Option<f64>,
         }
-        self.completed = true;
+        let event = EditEvent {
+            identity: &self.trace.identity,
+            phase: &self.phase,
+            status,
+            details,
+            duration_ms,
+        };
+        if let Ok(payload) = serde_json::to_value(event) {
+            self.trace
+                .store
+                .record_ref(&self.trace.session, "plan.edit", &payload);
+        }
     }
 }
 
 impl Drop for PlanEditStage {
     fn drop(&mut self) {
-        if !self.enabled {
-            return;
-        }
         if !self.completed {
-            self.payload["status"] = json!("interrupted");
+            self.record(
+                "interrupted",
+                Some(self.started.elapsed().as_secs_f64() * 1000.0),
+                (),
+            );
         }
-        self.payload["duration_ms"] = json!(self.started.elapsed().as_secs_f64() * 1000.0);
-        self.store
-            .record_ref(&self.session, "plan.edit", &self.payload);
     }
 }

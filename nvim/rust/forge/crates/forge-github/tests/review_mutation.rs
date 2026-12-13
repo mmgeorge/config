@@ -21,6 +21,17 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{future::Future, pin::Pin, sync::Arc};
 
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+struct RemoteIdentity {
+    id: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Milestone {
+    number: u64,
+    title: String,
+}
+
 struct Remote {
     store: forge_github::recovery::RecoveryStore,
     calls: AtomicUsize,
@@ -106,7 +117,7 @@ impl GithubReviewWriteRemote for Remote {
         _: ReviewMutationRequest,
         id: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Value, RemoteFailure>> + Send + '_>> {
-        Box::pin(async move { Ok(serde_json::json!({"id":id})) })
+        Box::pin(async move { Ok(serde_json::to_value(RemoteIdentity { id }).unwrap()) })
     }
     fn validate_review_write(
         &self,
@@ -132,13 +143,18 @@ impl GithubReviewWriteRemote for Remote {
             let record = self.store.inspect(&request.resource).unwrap().unwrap();
             assert!(matches!(record.state, RecoveryPhase::DispatchPossible));
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let grouped = record.capture.submitted["mutation"]["operation"] == "reviewer_change";
-            let milestone =
-                record.capture.submitted["mutation"]["operation"] == "milestone_create_and_assign";
+            let captured = record.capture.submitted.mutation;
+            let grouped = matches!(captured, ReviewMutation::ReviewerChange { .. });
+            let milestone = matches!(captured, ReviewMutation::MilestoneCreateAndAssign { .. });
             if milestone {
                 assert_eq!(record.confirmed_steps.len(), call);
                 if call == 1 {
-                    assert_eq!(record.confirmed_steps[0]["number"], 55);
+                    assert_eq!(
+                        <Milestone as serde::Deserialize>::deserialize(&record.confirmed_steps[0])
+                            .unwrap()
+                            .number,
+                        55
+                    );
                     assert!(matches!(
                         request.mutation,
                         ReviewMutation::MilestoneAssign {
@@ -149,12 +165,18 @@ impl GithubReviewWriteRemote for Remote {
             } else if grouped {
                 assert_eq!(record.confirmed_steps.len(), call);
                 if call == 1 {
-                    assert_eq!(record.confirmed_steps[0]["id"], 7);
+                    assert_eq!(
+                        <RemoteIdentity as serde::Deserialize>::deserialize(
+                            &record.confirmed_steps[0]
+                        )
+                        .unwrap()
+                        .id,
+                        7
+                    );
                 }
             } else {
-                assert_eq!(
-                    record.capture.submitted["mutation"]["body"],
-                    "exact\r\nbody"
+                assert!(
+                    matches!(captured,ReviewMutation::ConversationCreate {body} if body=="exact\r\nbody")
                 );
             }
             if self.uncertain && ((!grouped && !milestone) || call == 1) {
@@ -163,9 +185,17 @@ impl GithubReviewWriteRemote for Remote {
                     message: "connection lost".into(),
                 })
             } else if milestone && call == 0 {
-                ReviewMutationOutcome::Confirmed(serde_json::json!({"number":55,"title":"Release"}))
+                ReviewMutationOutcome::Confirmed(
+                    serde_json::to_value(Milestone {
+                        number: 55,
+                        title: "Release".into(),
+                    })
+                    .unwrap(),
+                )
             } else {
-                ReviewMutationOutcome::Confirmed(serde_json::json!({"id":7}))
+                ReviewMutationOutcome::Confirmed(
+                    serde_json::to_value(RemoteIdentity { id: 7 }).unwrap(),
+                )
             }
         })
     }
@@ -190,7 +220,11 @@ async fn second_step_uncertainty_retains_first_confirmation_and_never_replays() 
         .await
         .unwrap();
     assert!(matches!(result.state, RecoveryPhase::OutcomeUnknown { .. }));
-    assert_eq!(result.confirmed_steps, vec![serde_json::json!({"id":7})]);
+    assert_eq!(result.confirmed_steps.len(), 1);
+    assert_eq!(
+        <RemoteIdentity as serde::Deserialize>::deserialize(&result.confirmed_steps[0]).unwrap(),
+        RemoteIdentity { id: 7 }
+    );
     assert_eq!(remote.calls.load(Ordering::SeqCst), 2);
     assert!(
         service
@@ -249,7 +283,7 @@ async fn preflight_rejection_returns_durable_capture_without_dispatch() -> Resul
         .store
         .inspect(&resource)?
         .context("saved preflight rejection")?;
-    assert_eq!(serde_json::to_value(saved)?, serde_json::to_value(result)?);
+    assert_eq!(saved, result);
     Ok(())
 }
 
@@ -275,10 +309,31 @@ async fn durable_dispatch_precedes_one_attempt_and_confirmation_requires_exact_a
             .await
             .is_err()
     );
+    let mut draft = forge_github::draft::DraftFields::new("owner/repo".into(), 1);
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct ReviewDraft {
+        review_comments: Vec<String>,
+        review_comment_text: String,
+    }
+    draft
+        .apply(ReviewDraft {
+            review_comments: Vec::new(),
+            review_comment_text: "newer unsent text".into(),
+        })
+        .unwrap();
     service
-        .recovery_settle_draft(result.resource, result.capture.operation_id, serde_json::json!({"repo":"owner/repo","number":1,"review_comments":[],"review_comment_text":"newer unsent text"}))
+        .recovery_settle_draft(result.resource.clone(), result.capture.operation_id, draft)
         .await
         .unwrap();
+    let saved = service
+        .review_draft(result.resource)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.project::<ReviewDraft>().unwrap().review_comment_text,
+        "newer unsent text"
+    );
     assert!(remote.store.inspect(&request().resource).unwrap().is_none());
 }
 
@@ -325,8 +380,7 @@ async fn restart_never_reposts_unknown_creation_and_explicit_resolution_preserve
         resolved.state,
         RecoveryPhase::UserClosedUnknown { .. }
     ));
-    assert_eq!(
-        resolved.capture.submitted["mutation"]["body"],
-        "exact\r\nbody"
+    assert!(
+        matches!(resolved.capture.submitted.mutation,ReviewMutation::ConversationCreate {body} if body=="exact\r\nbody")
     );
 }

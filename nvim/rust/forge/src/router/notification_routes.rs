@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 
+use super::reply;
 use anyhow::Result;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     input::DocumentInput,
     width::WidthProfile,
 };
+use forge_protocol::message::{Request, Response};
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use crate::runtime::ForgeRuntime;
 
@@ -39,36 +40,40 @@ enum NotificationRequest {
     },
 }
 
-pub(super) async fn route(host: &ForgeRuntime, params: Value) -> Result<Value> {
-    Ok(match serde_json::from_value(params)? {
+pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Response> {
+    Ok(match serde_json::from_value(request.params)? {
         NotificationRequest::Open {
             document,
             workspace,
             hostname,
         } => {
             let remote = std::sync::Arc::clone(&host.github_remote);
-            serde_json::to_value(
+            Response::success(
+                request.id,
                 host.notifications
                     .open(document, workspace, hostname, remote)
                     .await?,
             )?
         }
         NotificationRequest::Snapshot { document } => {
-            serde_json::to_value(host.notifications.snapshot(&document)?)?
+            Response::success(request.id, host.notifications.snapshot(&document)?)?
         }
         NotificationRequest::View {
             document,
             view,
             width,
-        } => serde_json::to_value(host.notifications.view(&document, view, width)?)?,
+        } => Response::success(request.id, host.notifications.view(&document, view, width)?)?,
         NotificationRequest::CloseView { document, view } => {
-            serde_json::to_value(host.notifications.close_view(&document, &view)?)?
+            Response::success(request.id, host.notifications.close_view(&document, &view)?)?
         }
         NotificationRequest::Act { input } => {
-            serde_json::to_value(host.notifications.act(input).await?)?
+            Response::success(request.id, host.notifications.act(input).await?)?
         }
-        NotificationRequest::Close { document } => {
-            json!({"closed":host.notifications.close_collected(&document).await})
-        }
+        NotificationRequest::Close { document } => Response::success(
+            request.id,
+            reply::Closed {
+                closed: host.notifications.close_collected(&document).await,
+            },
+        )?,
     })
 }

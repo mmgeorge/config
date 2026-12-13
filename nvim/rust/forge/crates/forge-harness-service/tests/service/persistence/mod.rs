@@ -1,7 +1,23 @@
 //! Exercise persisted settings and saved history through the service router.
 use super::{Client, initialize, service};
 use anyhow::{Context, Result};
-use serde_json::json;
+use forge_harness::{
+    protocol::history::{DetailRequest, TokenUsage, TranscriptRequest},
+    storage::SavedTranscriptDetail,
+};
+use forge_harness::{
+    protocol::settings::ListMcp,
+    provider::{McpDefinition, McpStatus},
+};
+use forge_harness::{
+    protocol::settings::{
+        ApplyImport, GetSettings, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled,
+        SettingsReply, SettingsTarget, UpdateSettings,
+    },
+    settings::{PortableSettings, SettingScope},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[tokio::test]
@@ -11,32 +27,35 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
     let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
     let source = format!("{prefix}💡\n\nlast line");
     test.seed_paged_notice(&source)?;
-    let transcript = test
-        .client
-        .call(Some(&test.session), "session.transcript.get", json!({}))
-        .await?;
-    let target = transcript["target"]
-        .as_array()
-        .context("missing saved targets")?
-        .iter()
-        .find(|target| target["block_id"] == "notice:1")
+    let owner = Some(test.session.as_str());
+    let transcript = test.client.rpc(owner, TranscriptRequest::default()).await?;
+    let target = transcript
+        .target
+        .into_iter()
+        .find(|target| target.block_id.0 == "notice:1")
         .context("missing paged notice target")?;
-    let method = "session.transcript.detail.get";
-    let first = test
-        .client
-        .call(Some(&test.session), method, json!({"target":target}))
-        .await?;
-    assert_eq!(first["status"], "ok");
-    let next = &first["target"][0];
-    assert_eq!(next["next_offset"], edge);
-    assert_eq!(next["prefix"], prefix);
-    let last = test
-        .client
-        .call(Some(&test.session), method, json!({"target":next}))
-        .await?;
-    assert_eq!(last["status"], "ok");
-    assert_eq!(last["target"], serde_json::json!([]));
-    let rows = last["block"].to_string();
+    let detail = |target| DetailRequest {
+        target,
+        width: Default::default(),
+    };
+    let SavedTranscriptDetail::Ok { mut target, .. } =
+        test.client.rpc(owner, detail(target)).await?
+    else {
+        anyhow::bail!("could not read first page");
+    };
+    let next = target.pop().context("missing continuation")?;
+    assert_eq!(next.continuation(), Some((edge, prefix.as_str())));
+    let SavedTranscriptDetail::Ok { target, block, .. } =
+        test.client.rpc(owner, detail(next)).await?
+    else {
+        anyhow::bail!("could not read last page");
+    };
+    assert!(target.is_empty());
+    let rows = block
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(rows.contains("Beginning"));
     assert!(rows.contains("💡"));
     assert!(rows.contains("last line"));
@@ -72,21 +91,17 @@ async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_priva
         );
         assert!(!launch.mcp.iter().any(|server| server.name == "missing"));
 
-        let status = client
-            .call(
-                Some(&session),
-                "session.active.provider.mcp.list",
-                json!({}),
-            )
+        let response = client
+            .rpc_response(Some(&session), ListMcp::default())
             .await?;
-        assert!(!status.to_string().contains("private-fixture"));
-        let missing = status
-            .as_array()
-            .context("missing MCP catalog")?
+        assert!(!serde_json::to_string(&response)?.contains("private-fixture"));
+        let servers: Vec<McpDefinition> =
+            Deserialize::deserialize(response.result().context("missing MCP catalog")?)?;
+        let missing = servers
             .iter()
-            .find(|row| row["name"] == "missing")
+            .find(|row| row.name == "missing")
             .context("missing credential failure")?;
-        assert_eq!(missing["status"], "unavailable");
+        assert_eq!(missing.status, McpStatus::Unavailable);
         client
             .service
             .sessions
@@ -106,59 +121,114 @@ async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Resul
     // This adapter freezes its resources at open. Rejected edits must not
     // advance the persisted revision or change what the live catalog shows.
     let current = client
-        .call(Some(&session), "settings.get", json!({}))
-        .await?;
-    for (method, params) in [
-        (
-            "settings.mcp.set_enabled",
-            json!({"scope":"session","name":"supported","enabled":false}),
-        ),
-        (
-            "settings.update",
-            json!({"scope":"session","expected_revision":current["revision"],
-            "desired":{"skill":{"shared":false}}}),
-        ),
-    ] {
-        let error = client
-            .request(Some(&session), method, params)
+        .rpc(Some(&session), GetSettings::default())
+        .await?
+        .settings()?;
+    let server = SetMcpEnabled(ResourceSelection::new(
+        SettingScope::Session,
+        "supported",
+        None,
+        false,
+    ));
+    let skills = UpdateSettings::portable(
+        SettingScope::Session,
+        current.revision,
+        PortableSettings {
+            skill: [("shared".into(), false)].into(),
+            ..PortableSettings::default()
+        },
+    );
+    for error in [
+        client
+            .rpc_response(Some(&session), server)
             .await
-            .unwrap_err();
+            .unwrap_err(),
+        client
+            .rpc_response(Some(&session), skills)
+            .await
+            .unwrap_err(),
+    ] {
         assert!(
             format!("{error:#}").contains("unsupported provider capability: ResourceSelection"),
             "{error:#}"
         );
     }
     let saved = client
-        .call(Some(&session), "settings.get", json!({}))
-        .await?;
-    assert_eq!(saved["revision"], current["revision"]);
-    let catalog = client
-        .call(
-            Some(&session),
-            "session.active.provider.mcp.list",
-            json!({}),
-        )
-        .await?;
+        .rpc(Some(&session), GetSettings::default())
+        .await?
+        .settings()?;
+    assert_eq!(saved.revision, current.revision);
+    let catalog = client.rpc(Some(&session), ListMcp::default()).await?;
     assert!(
         catalog
-            .as_array()
-            .unwrap()
             .iter()
-            .any(|row| row["name"] == "supported" && row["enabled"] == true)
+            .any(|row| row.name == "supported" && row.enabled)
     );
     let legacy = catalog
-        .as_array()
-        .context("missing MCP catalog")?
         .iter()
-        .find(|row| row["name"] == "legacy")
+        .find(|row| row.name == "legacy")
         .context("missing SSE warning")?;
-    assert_eq!(legacy["status"], "unavailable");
-    assert!(legacy["status_detail"].to_string().contains("legacy SSE"));
+    assert_eq!(legacy.status, McpStatus::Unavailable);
+    assert!(
+        legacy
+            .status_detail
+            .as_ref()
+            .context("missing status detail")?
+            .as_str()
+            .contains("legacy SSE")
+    );
     client
         .service
         .sessions
         .shutdown(Duration::from_secs(2))
         .await
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeConfig {
+    mcp_servers: BTreeMap<&'static str, NativeServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum NativeServer {
+    Local {
+        command: std::path::PathBuf,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<&'static str, &'static str>,
+        #[serde(rename = "envVars", skip_serializing_if = "Vec::is_empty")]
+        env_vars: Vec<&'static str>,
+    },
+    Remote {
+        #[serde(rename = "type")]
+        transport: &'static str,
+        url: &'static str,
+    },
+}
+
+pub(super) fn local_mcp_config(name: &'static str, command: &'static str) -> Result<Vec<u8>> {
+    let server = NativeServer::Local {
+        command: command.into(),
+        env: BTreeMap::new(),
+        env_vars: Vec::new(),
+    };
+    Ok(serde_json::to_vec(&NativeConfig {
+        mcp_servers: [(name, server)].into(),
+        ..Default::default()
+    })?)
+}
+
+impl NativeServer {
+    fn with_token(command: impl Into<std::path::PathBuf>, token: &'static str) -> Self {
+        Self::Local {
+            command: command.into(),
+            env: [("TOKEN", token)].into(),
+            env_vars: vec![],
+        }
+    }
 }
 
 async fn resource_session(
@@ -179,20 +249,39 @@ async fn resource_session(
         skill.join("SKILL.md"),
         "---\nname: shared\ndescription: Shared fixture\n---\nFixture",
     )?;
-    let mut servers = json!({
-        "selected":{"command":std::env::current_exe()?, "env":{"TOKEN":"private-fixture"}},
-        "missing":{"command":"fixture","envVars":["FORGE_RESOURCE_TEST_MISSING_81D3"]}
-    });
+    let mut config = NativeConfig::default();
+    let servers = &mut config.mcp_servers;
+    servers.insert(
+        "selected",
+        NativeServer::with_token(std::env::current_exe()?, "private-fixture"),
+    );
+    servers.insert(
+        "missing",
+        NativeServer::Local {
+            command: "fixture".into(),
+            env: BTreeMap::new(),
+            env_vars: vec!["FORGE_RESOURCE_TEST_MISSING_81D3"],
+        },
+    );
     let antigravity = id.as_str() == "antigravity";
     if antigravity {
-        servers["legacy"] = json!({"type":"sse","url":"http://localhost/events"});
-        servers["supported"] = json!({"type":"http","url":"http://localhost/mcp"});
+        servers.insert(
+            "legacy",
+            NativeServer::Remote {
+                transport: "sse",
+                url: "http://localhost/events",
+            },
+        );
+        servers.insert(
+            "supported",
+            NativeServer::Remote {
+                transport: "http",
+                url: "http://localhost/mcp",
+            },
+        );
     }
-    std::fs::write(
-        rules.join("mcp.json"),
-        json!({"mcpServers":servers}).to_string(),
-    )?;
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    std::fs::write(rules.join("mcp.json"), serde_json::to_vec(&config)?)?;
+    forge_test::checks::empty_config(root)?;
     let mut options = initialize(root)?;
     options.provider.kind = id.clone();
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -220,26 +309,25 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
     test.seed_session_catalog()?;
     let listed = test
         .client
-        .call(None, "session.list", json!({"scope":"all"}))
+        .rpc(None, forge_harness::protocol::session::ListSessions::all())
         .await?;
     let rows = listed
-        .as_array()
-        .context("missing session rows")?
         .iter()
-        .filter(|row| row["id"] != test.session)
+        .map(|row| &row.listed)
+        .filter(|row| row.session.id != test.session)
         .collect::<Vec<_>>();
     assert_eq!(
         rows.iter()
-            .map(|row| row["id"].as_str().unwrap())
+            .map(|row| row.session.id.as_str())
             .collect::<Vec<_>>(),
         ["inherited", "newer", "older"]
     );
-    assert_eq!(rows[0]["has_conversation"], true);
-    assert_eq!(rows[1]["has_conversation"], false);
-    assert_eq!(rows[1]["last_activity_at_ms"], 20);
-    assert_eq!(rows[2]["has_conversation"], true);
-    assert_eq!(rows[2]["last_activity_at_ms"], 50);
-    assert_eq!(rows[2]["artifact_count"], 3);
+    assert!(rows[0].has_conversation);
+    assert!(!rows[1].has_conversation);
+    assert_eq!(rows[1].last_activity_at_ms, 20);
+    assert!(rows[2].has_conversation);
+    assert_eq!(rows[2].last_activity_at_ms, 50);
+    assert_eq!(rows[2].artifact_count, 3);
     test.shutdown().await
 }
 
@@ -338,10 +426,11 @@ async fn session_token_spend_matches_editor_recording() -> Result<()> {
         .result()
         .context("could not reopen history")?;
     let mut client = Client::new(&reader);
-    let result = client
-        .call(Some(&session), "session.usage.tokens.get", json!({}))
-        .await?;
-    forge_test_support::protocol::assert_matches_recording("session-token-spend.json", &result);
+    let result = client.rpc(Some(&session), TokenUsage {}).await?;
+    forge_test_support::protocol::assert_matches_recording(
+        "session-token-spend.json",
+        &serde_json::to_value(result)?,
+    );
     reader.sessions.shutdown(Duration::from_secs(2)).await
 }
 
@@ -355,68 +444,80 @@ async fn imports_are_atomic_scoped_and_disabled_until_selected() -> Result<()> {
         .result()
         .context("services failed to start")?;
     let source = root.path().join("native.json");
-    let original =
-        json!({"mcpServers":{"portable":{"command":"node","env":{"TOKEN":"native-token-fixture"}}},
-        "apiKey":"provider-authentication-fixture"})
-        .to_string();
+    let native = |command: &str| {
+        serde_json::to_string(&NativeConfig {
+            mcp_servers: [(
+                "portable",
+                NativeServer::with_token(command, "native-token-fixture"),
+            )]
+            .into(),
+            api_key: Some("provider-authentication-fixture"),
+        })
+    };
+    let original = native("node")?;
     std::fs::write(&source, &original)?;
-    let preview = client
-        .call(
-            None,
-            "settings.import.preview",
-            json!({"kind":"mcp","source":source}),
-        )
-        .await?;
-    assert!(!preview.to_string().contains("native-token-fixture"));
-    let id = preview["candidate"][0]["id"]
-        .as_str()
-        .context("missing import candidate")?;
-    let request = json!({"kind":"mcp","source":source, "operation_id":"import",
-        "fingerprint":preview["fingerprint"],"selected":[id],"expected_revision":preview["revision"]});
-    std::fs::write(&source, original.replace("node", "substitute"))?;
-    assert!(
-        client
-            .call(None, "settings.import.apply", request.clone())
-            .await
-            .is_err()
-    );
+    let preview = PreviewImport::mcp(&source);
+    let response = client.rpc_response(None, preview.clone()).await?;
+    assert!(!serde_json::to_string(&response)?.contains("native-token-fixture"));
+    let report = ImportPreview::deserialize(response.result().context("missing preview")?)?;
+    let id = report
+        .candidate
+        .first()
+        .context("missing import candidate")?
+        .id
+        .clone();
+    let request = ApplyImport {
+        preview,
+        operation_id: Some("import".into()),
+        fingerprint: report.fingerprint,
+        selected: vec![id.clone()],
+        expected_revision: report.revision,
+    };
+    std::fs::write(&source, native("substitute")?)?;
+    assert!(client.rpc(None, request.clone()).await.is_err());
     std::fs::write(&source, &original)?;
-    let applied = client
-        .call(None, "settings.import.apply", request.clone())
-        .await?;
-    let replay = client.call(None, "settings.import.apply", request).await?;
-    assert_eq!(replay["revision"], applied["revision"]);
-    let current = client.call(None, "settings.get", json!({})).await?;
+    let applied = client.rpc(None, request.clone()).await?;
+    let replay = client.rpc(None, request).await?;
     assert_eq!(
-        current["catalog"]["mcp"]
-            .as_array()
-            .context("server catalog")?
-            .len(),
-        1
+        replay.revision.context("missing replay revision")?,
+        applied.revision.context("missing revision")?
     );
-    assert_eq!(current["desired"]["mcp"][id], false);
-    assert!(!current.to_string().contains("native-token-fixture"));
-    assert!(
-        !current
-            .to_string()
-            .contains("provider-authentication-fixture")
-    );
+    let response = client.rpc_response(None, GetSettings::default()).await?;
+    let serialized = serde_json::to_string(&response)?;
+    assert!(!serialized.contains("native-token-fixture"));
+    assert!(!serialized.contains("provider-authentication-fixture"));
+    let current =
+        SettingsReply::deserialize(response.result().context("missing settings")?)?.settings()?;
+    assert_eq!(current.catalog.mcp.len(), 1);
+    assert!(!current.desired.mcp[&id]);
     let other = tempfile::tempdir()?;
     let unrelated = client
-        .call(None, "settings.get", json!({"workspace":other.path()}))
-        .await?;
-    assert_eq!(unrelated["catalog"]["mcp"], json!([]));
-    client
-        .call(
+        .rpc(
             None,
-            "settings.mcp.set_enabled",
-            json!({
-                "name":"portable","resource_id":id,"scope":"workspace","enabled":true
-            }),
+            GetSettings {
+                target: SettingsTarget {
+                    workspace: Some(other.path().into()),
+                    provider: None,
+                },
+                ..GetSettings::default()
+            },
+        )
+        .await?
+        .settings()?;
+    assert!(unrelated.catalog.mcp.is_empty());
+    client
+        .rpc(
+            None,
+            SetMcpEnabled(ResourceSelection::new(
+                SettingScope::Workspace,
+                "portable",
+                Some(id.clone()),
+                true,
+            )),
         )
         .await?;
-    let selected = client.call(None, "settings.get", json!({})).await?;
-    assert_eq!(selected["desired"]["mcp"][id], true);
+    let selected = client.rpc(None, GetSettings::default()).await?.settings()?;
+    assert!(selected.desired.mcp[&id]);
     assert_eq!(std::fs::read_to_string(source)?, original);
     host.sessions.shutdown(Duration::from_secs(2)).await?;
     Ok(())

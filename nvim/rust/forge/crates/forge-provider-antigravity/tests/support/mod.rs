@@ -1,13 +1,15 @@
 //! Share the native peer and host inputs across ACP lifecycle and submission tests.
 
-mod peer;
+pub(crate) mod peer;
 
 use crate::AcpProvider;
 use async_trait::async_trait;
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{ProviderError, RecoveryToken, SubmissionId};
 pub(crate) use peer::InMemoryPeer;
-use serde_json::{Value, json};
+use peer::{Empty, Message, failure, reply};
+use serde::Serialize;
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 /// Track which delivery transitions reached the host journal.
@@ -74,6 +76,182 @@ impl InputReceipt for FixtureReceipt {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Terminal<'a> {
+    stop_reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+}
+
+/// Send the native completion of a prompt.
+fn terminal(id: &Value, stop_reason: &str) -> Message {
+    reply(
+        id,
+        Terminal {
+            stop_reason,
+            usage: None,
+        },
+    )
+}
+
+/// Send a single piece of the current model response.
+fn chunk(message_id: Option<&str>, text: &str) -> Message {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Update<'a> {
+        session_id: &'static str,
+        update: Chunk<'a>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Chunk<'a> {
+        session_update: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_id: Option<&'a str>,
+        content: agent_client_protocol::schema::v1::ContentBlock,
+    }
+    peer::call(
+        None,
+        "session/update",
+        Update {
+            session_id: "fixture",
+            update: Chunk {
+                session_update: "agent_message_chunk",
+                message_id,
+                content: text.into(),
+            },
+        },
+    )
+}
+
+/// Advertise only the features negotiated for the current scenario.
+pub(crate) fn handshake(mode: &str) -> impl Serialize {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Handshake {
+        protocol_version: u8,
+        agent_info: AgentInfo,
+        agent_capabilities: Capabilities,
+    }
+
+    #[derive(Serialize)]
+    struct AgentInfo {
+        version: &'static str,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Capabilities {
+        session_capabilities: Sessions,
+        mcp_capabilities: Mcp,
+        #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+        meta: Option<peer::Metadata<bool>>,
+    }
+
+    #[derive(Serialize)]
+    struct Sessions {
+        resume: Empty,
+        close: Empty,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<Empty>,
+    }
+
+    #[derive(Serialize)]
+    struct Mcp {
+        http: bool,
+    }
+
+    Handshake {
+        protocol_version: 1,
+        agent_info: AgentInfo { version: "99.0.0" },
+        agent_capabilities: Capabilities {
+            session_capabilities: Sessions {
+                resume: Empty {},
+                close: Empty {},
+                title: (mode == "title").then_some(Empty {}),
+            },
+            mcp_capabilities: Mcp { http: true },
+            meta: (mode == "native_instructions").then_some(peer::Metadata {
+                antigravity: peer::Agent {
+                    system_prompt: peer::Instructions { append: true },
+                },
+            }),
+        },
+    }
+}
+
+/// Open the native session with a choice of effort levels and models.
+fn opened_session() -> impl Serialize {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Session {
+        session_id: &'static str,
+        models: Models,
+        config_options: [Control; 1],
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Models {
+        current_model_id: &'static str,
+        available_models: [Model; 2],
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Model {
+        model_id: &'static str,
+        name: Option<&'static str>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Control {
+        id: &'static str,
+        current_value: &'static str,
+        options: [Choice; 3],
+    }
+
+    #[derive(Serialize)]
+    struct Choice {
+        value: &'static str,
+    }
+
+    Session {
+        session_id: "fixture",
+        models: Models {
+            current_model_id: "default-model",
+            available_models: [
+                Model {
+                    model_id: "default-model",
+                    name: None,
+                },
+                Model {
+                    model_id: "other",
+                    name: Some("Other 1.0"),
+                },
+            ],
+        },
+        config_options: [Control {
+            id: "effort",
+            current_value: "medium",
+            options: ["low", "medium", "high"].map(|value| Choice { value }),
+        }],
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Usage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_read_tokens: u64,
+    cached_write_tokens: u64,
+    thought_tokens: u64,
+    total_tokens: u64,
+}
+
 /// Create the scripted agent for a single connection.
 pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
     let mut held_prompt: Option<Value> = None;
@@ -81,206 +259,156 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
     let mut cancelled = false;
     let mut prompt_count = 0;
     Box::new(move |request| {
-        let method = request["method"].as_str().unwrap_or_default();
+        let method = request.method.as_str();
         let mut outgoing = Vec::new();
-        let Some(request_id) = request.get("id").filter(|id| !id.is_null()).cloned() else {
+        if request.id.is_null() {
             if method == "session/cancel" && mode == "cancel_multiple" {
                 cancelled = true;
                 outgoing.extend(
-                    pending_cancellation.drain(..).map(
-                        |prompt_id| json!({"id":prompt_id,"result":{"stopReason":"cancelled"}}),
-                    ),
+                    pending_cancellation
+                        .drain(..)
+                        .map(|id| terminal(&id, "cancelled")),
                 );
             }
             if method == "session/cancel"
                 && mode != "held_cancel"
-                && let Some(prompt_id) = held_prompt.take()
+                && let Some(id) = held_prompt.take()
             {
-                outgoing.push(json!({"id":prompt_id,"result":{"stopReason":"cancelled"}}));
+                outgoing.push(terminal(&id, "cancelled"));
             }
             return outgoing;
-        };
-        let mut result = json!({});
-        if method == "fixture/release"
-            && let Some(prompt_id) = held_prompt.take()
-        {
-            // Antigravity reports the whole turn's token counts on the reply that ends it.
-            let result = if mode == "steering_split" {
-                json!({"stopReason":"end_turn","usage":{
-                    "inputTokens":16290,"outputTokens":3756,"cachedReadTokens":12485,
-                    "cachedWriteTokens":0,"thoughtTokens":2467,"totalTokens":32531}})
-            } else {
-                json!({"stopReason":"end_turn"})
-            };
-            outgoing.push(json!({"id":prompt_id,"result":result}));
         }
-        if method == "initialize" {
-            let mut capabilities = json!({"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}},"mcpCapabilities":{"http":true}});
-            if mode == "title" {
-                capabilities["sessionCapabilities"]["title"] = json!({});
-            }
-            if mode == "native_instructions" {
-                capabilities["_meta"] = json!({"antigravity":{"systemPrompt":{"append":true}}});
-            }
-            result = json!({
-                "protocolVersion":1,
-                "agentInfo":{"version":"99.0.0"},
-                "agentCapabilities":capabilities,
-            });
-        }
+        let id = &request.id;
         if (method == "initialize" && mode == "initialize_auth_required")
             || (matches!(method, "session/new" | "session/resume" | "session/load")
                 && mode == "auth_required")
         {
-            outgoing.push(json!({
-                "id":request_id,
-                "error":{"code":-32000,"message":"Authentication required with fixture detail",
-                    "data":{"token":"fixture-private"}},
-            }));
-            return outgoing;
+            return vec![failure(
+                id,
+                -32000,
+                "Authentication required with fixture detail",
+                true,
+            )];
         }
-        if method == "session/set_model" && mode == "model_rejected" {
-            return vec![json!({
-                "id":request_id,
-                "error":{"code":-32602,"message":"No quota for other",
-                    "data":{"token":"fixture-private"}},
-            })];
-        }
-        if method == "session/resume" && mode == "missing_history" {
-            let history = request["params"]["sessionId"].as_str().unwrap();
-            outgoing.push(json!({
-                "id":request_id,
-                "error":{
-                    "code":-32603,
-                    "message":format!("Failed to read session {history}; retry, or load it with session/load"),
-                },
-            }));
-            return outgoing;
-        }
-        if method == "session/close" {
-            match mode.as_str() {
-                "close_rejected" => {
-                    return vec![json!({
-                        "id":request_id,
-                        "error":{"code":-32603,"message":"native close failed"},
-                    })];
-                }
-                "close_unanswered" => return outgoing,
-                _ => {}
-            }
-        }
-        if method == "session/new" || method == "session/resume" || method == "session/load" {
-            let effort = json!({
-                "id":"effort","currentValue":"medium",
-                "options":[{"value":"low"},{"value":"medium"},{"value":"high"}],
-            });
-            result = json!({
-                "sessionId":"fixture",
-                "models":{
-                    "currentModelId":"default-model",
-                    "availableModels":[
-                        {"modelId":"default-model"},
-                        {"modelId":"other","name":"Other 1.0"},
-                    ],
-                },
-                "configOptions":[effort],
-            });
-        }
-        if method == "session/set_title" {
-            result = json!({"title":request["params"]["title"]});
-        }
-        if method == "session/prompt" {
-            if mode == "cancel_multiple" && !cancelled {
-                pending_cancellation.push(request_id);
-                return outgoing;
-            }
-            if mode == "steering_split" {
-                if let Some(previous) = held_prompt.replace(request_id) {
-                    outgoing.push(json!({"id":previous,"result":{"stopReason":"end_turn"}}));
-                }
-                return outgoing;
-            }
-            if mode == "steer_ends_first" {
-                prompt_count += 1;
-                if prompt_count == 1 {
-                    held_prompt = Some(request_id);
-                } else {
-                    outgoing.push(json!({"id":request_id,"result":{"stopReason":"cancelled"}}));
-                }
-                return outgoing;
-            }
-            if matches!(mode.as_str(), "steer_echo" | "cancelled_steer_echo") {
-                let original_chunk = |text: &str| {
-                    json!({"method":"session/update","params":{
-                        "sessionId":"fixture",
-                        "update":{"sessionUpdate":"agent_message_chunk","messageId":"original",
-                            "content":{"type":"text","text":text}},
-                    }})
-                };
-                if let Some(primary) = held_prompt.take() {
-                    let reason = if mode == "steer_echo" {
-                        "end_turn"
-                    } else {
-                        "cancelled"
-                    };
-                    outgoing.push(json!({"id":request_id,"result":{"stopReason":reason}}));
-                    outgoing.push(original_chunk(" answer"));
-                    outgoing.push(json!({"id":primary,"result":{"stopReason":"end_turn"}}));
-                } else {
-                    outgoing.push(original_chunk("Original"));
-                    held_prompt = Some(request_id);
-                }
-                return outgoing;
-            }
-            if mode == "attachment_steer" {
-                if let Some(primary) = held_prompt.take() {
-                    outgoing.push(json!({"id":primary,"result":{"stopReason":"end_turn"}}));
-                } else {
-                    outgoing.push(json!({"method":"session/update","params":{
-                        "sessionId":"fixture",
-                        "update":{
-                            "sessionUpdate":"agent_message_chunk",
-                            "content":{"type":"text","text":"answer"},
+        let result = match method {
+            "fixture/release" => {
+                if let Some(prompt_id) = held_prompt.take() {
+                    let usage = (mode == "steering_split").then_some(Usage {
+                        input_tokens: 16290,
+                        output_tokens: 3756,
+                        cached_read_tokens: 12485,
+                        cached_write_tokens: 0,
+                        thought_tokens: 2467,
+                        total_tokens: 32531,
+                    });
+                    outgoing.push(reply(
+                        &prompt_id,
+                        Terminal {
+                            stop_reason: "end_turn",
+                            usage,
                         },
-                    }}));
-                    held_prompt = Some(request_id);
+                    ));
+                }
+                reply(id, Empty {})
+            }
+            "initialize" => reply(id, handshake(&mode)),
+            "session/set_model" if mode == "model_rejected" => {
+                failure(id, -32602, "No quota for other", true)
+            }
+            "session/resume" if mode == "missing_history" => {
+                let history = &request.params.session_id;
+                failure(
+                    id,
+                    -32603,
+                    format!(
+                        "Failed to read session {history}; retry, or load it with session/load"
+                    ),
+                    false,
+                )
+            }
+            "session/close" if mode == "close_rejected" => {
+                failure(id, -32603, "native close failed", false)
+            }
+            "session/close" if mode == "close_unanswered" => return outgoing,
+            "session/new" | "session/resume" | "session/load" => reply(id, opened_session()),
+            "session/set_title" => {
+                #[derive(Serialize)]
+                struct Title<'a> {
+                    title: &'a str,
+                }
+                reply(
+                    id,
+                    Title {
+                        title: &request.params.title,
+                    },
+                )
+            }
+            "session/prompt" => match mode.as_str() {
+                "cancel_multiple" if !cancelled => {
+                    pending_cancellation.push(id.clone());
                     return outgoing;
                 }
-            }
-            if mode == "held" || mode == "held_cancel" {
-                outgoing.push(json!({"method":"session/update","params":{
-                    "sessionId":"fixture",
-                    "update":{
-                        "sessionUpdate":"agent_message_chunk",
-                        "content":{"type":"text","text":"answer"},
-                    },
-                }}));
-            }
-            if matches!(mode.as_str(), "held" | "held_cancel" | "held_no_start") {
-                held_prompt = Some(request_id);
-                return outgoing;
-            }
-            if matches!(mode.as_str(), "remote_error" | "unknown_error") {
-                let code = if mode == "unknown_error" {
-                    -32123
-                } else {
-                    -32603
-                };
-                outgoing.push(json!({
-                    "id":request_id,
-                    "error":{"code":code,"message":"Native prompt error λ\nsecond line",
-                        "data":{"token":"fixture-private"}},
-                }));
-                return outgoing;
-            }
-            let stop_reason = if mode == "cancelled" {
-                "cancelled"
-            } else {
-                "end_turn"
-            };
-            result = json!({"stopReason":stop_reason});
-        }
-        outgoing.push(json!({"id":request_id,"result":result}));
+                "steering_split" => {
+                    if let Some(previous) = held_prompt.replace(id.clone()) {
+                        outgoing.push(terminal(&previous, "end_turn"));
+                    }
+                    return outgoing;
+                }
+                "steer_ends_first" => {
+                    prompt_count += 1;
+                    if prompt_count == 1 {
+                        held_prompt = Some(id.clone());
+                        return outgoing;
+                    }
+                    terminal(id, "cancelled")
+                }
+                "steer_echo" | "cancelled_steer_echo" => {
+                    if let Some(primary) = held_prompt.take() {
+                        let reason = if mode == "steer_echo" {
+                            "end_turn"
+                        } else {
+                            "cancelled"
+                        };
+                        outgoing.push(terminal(id, reason));
+                        outgoing.push(chunk(Some("original"), " answer"));
+                        outgoing.push(terminal(&primary, "end_turn"));
+                    } else {
+                        outgoing.push(chunk(Some("original"), "Original"));
+                        held_prompt = Some(id.clone());
+                    }
+                    return outgoing;
+                }
+                "attachment_steer" => {
+                    if let Some(primary) = held_prompt.take() {
+                        outgoing.push(terminal(&primary, "end_turn"));
+                    } else {
+                        outgoing.push(chunk(None, "answer"));
+                        held_prompt = Some(id.clone());
+                        return outgoing;
+                    }
+                    terminal(id, "end_turn")
+                }
+                "held" | "held_cancel" | "held_no_start" => {
+                    if mode != "held_no_start" {
+                        outgoing.push(chunk(None, "answer"));
+                    }
+                    held_prompt = Some(id.clone());
+                    return outgoing;
+                }
+                "remote_error" | "unknown_error" => {
+                    let code = if mode == "unknown_error" {
+                        -32123
+                    } else {
+                        -32603
+                    };
+                    failure(id, code, "Native prompt error λ\nsecond line", true)
+                }
+                "cancelled" => terminal(id, "cancelled"),
+                _ => terminal(id, "end_turn"),
+            },
+            _ => reply(id, Empty {}),
+        };
+        outgoing.push(result);
         outgoing
     })
 }

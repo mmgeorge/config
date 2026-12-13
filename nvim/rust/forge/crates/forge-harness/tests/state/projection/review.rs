@@ -94,12 +94,20 @@ fn saved_comments_follow_moved_prose_and_renamed_rows() -> Result<()> {
             .unwrap() as u32
             + 1
     };
-    let comments = serde_json::from_value(serde_json::json!([{
-        "id":"totals", "source":{
-            "start_line":line("Keep the totals."), "end_line":line("`score` returns the round."),
-            "body":"Explain the result."
-        }
-    }]))?;
+    let comments = vec![forge_plan_review::review_annotation::ReviewAnnotation {
+        id: "totals".into(),
+        parent_id: None,
+        anchor: None,
+        attachments: Vec::new(),
+        source: forge_plan::PlanAnnotationInput {
+            start_line: line("Keep the totals."),
+            end_line: line("`score` returns the round."),
+            body: "Explain the result.".into(),
+            attachments: Vec::new(),
+            thread_context: None,
+            diff: None,
+        },
+    }];
     plan.design.as_mut().unwrap().document.design =
         "Keep the totals.\n\n`score` returns the round.\n\nRecord the winner.".into();
     let moved = render(&plan)?;

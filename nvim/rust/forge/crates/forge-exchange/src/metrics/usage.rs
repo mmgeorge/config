@@ -134,7 +134,7 @@ pub(super) struct UsageSample {
 /// a total owns its tokens, so the next exchange inherits the total as a baseline and charges
 /// nothing for a report that only repeats it. The baseline is durable because the repeat also
 /// follows a host restart, when no process remembers the earlier total.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ThreadUsageBaseline {
     pub(super) thread_id: forge_provider_api::ThreadId,
     pub(super) cumulative: TokenUsage,

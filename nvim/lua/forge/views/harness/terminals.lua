@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 
@@ -32,7 +33,7 @@ function M.watch(options)
     if type(capability) ~= "table" or capability.background_terminals ~= true then return end
     pending = true
     local requested_revision = revision
-    client.request({ session_id = options.session_id, method = "session.active.document", params = { operation = "background_terminals" } }, function(result, failure)
+    rpc.active.document(options.session_id, { operation = "background_terminals" }, function(result, failure)
       pending = false
       if closed or not options.alive() or revision ~= requested_revision then return end
       local current_capability = options.capability and options.capability()

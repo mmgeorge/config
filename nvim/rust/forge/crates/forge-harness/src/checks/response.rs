@@ -2,8 +2,181 @@ use super::{CheckRun, CheckState, CommandCheck};
 use crate::session::ShellCommand;
 use anyhow::{Context, Result, ensure};
 use forge_checks::OutputStream;
+use forge_checks::adapter::TestItemId;
 use forge_checks::request::{DetailCursor, DetailRequest, ResultCollection, ResultPageCursor};
-use serde_json::{Value, json};
+use forge_checks::results::{
+    CaseResult, Diagnostic, FormatFileResult, FormatOperation, Severity, TargetResult,
+};
+use forge_protocol::checks::{Operation, ProcessOutcome, Selector};
+use serde::Serialize;
+
+/// Report progress for every active run.
+#[derive(Serialize)]
+pub(super) struct ActiveRuns {
+    pub(super) runs: Vec<Summary>,
+}
+
+/// Report progress and execution counts for one run.
+#[derive(Serialize)]
+pub(super) struct Summary {
+    run_id: String,
+    state: CheckState,
+    completed: usize,
+    total: usize,
+    elapsed_ms: i64,
+    exit_code: Option<i32>,
+    latest_output: Option<String>,
+    progress: Option<forge_checks::adapter_result::AdapterProgress>,
+    error: Option<String>,
+    executed: usize,
+    reused: usize,
+}
+
+/// Describe one page of retained evidence or live output.
+#[derive(Serialize)]
+pub(super) struct Detail {
+    run_id: String,
+    state: CheckState,
+    #[serde(flatten)]
+    page: DetailPage,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DetailPage {
+    Running {
+        message: &'static str,
+    },
+    Empty {
+        command: (),
+        next_cursor: (),
+    },
+    NoResults {
+        results: [(); 0],
+        counts: EmptyCounts,
+        next_cursor: (),
+    },
+    Output {
+        command: Box<CommandDetail>,
+        stream: OutputStream,
+        offset: u64,
+        text: String,
+        next_cursor: Option<DetailCursor>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    Results(Box<ResultPage>),
+}
+
+#[derive(Serialize)]
+struct EmptyCounts {}
+
+#[derive(Serialize)]
+struct CommandDetail {
+    command_id: String,
+    check_id: Option<String>,
+    invocation: Option<Invocation>,
+    directory: std::path::PathBuf,
+    inputs: Option<forge_checks::CheckInputValues>,
+    state: CheckState,
+    exit_code: Option<i32>,
+    error: Option<String>,
+    elapsed_ms: Option<u64>,
+    reused_from: Option<(String, String)>,
+    #[serde(flatten)]
+    explicit: Option<ExplicitSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<ProcessOutcome>,
+}
+
+#[derive(Serialize)]
+struct ExplicitSelection {
+    operation: Operation,
+    select: Selector,
+}
+
+#[derive(Serialize)]
+struct Invocation {
+    program: String,
+    args: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ResultPage {
+    command_id: String,
+    command_state: CheckState,
+    offset: usize,
+    next_cursor: Option<DetailCursor>,
+    preview_omitted_bytes: usize,
+    widened: Option<String>,
+    error: Option<String>,
+    protocol_error: Option<String>,
+    #[serde(flatten)]
+    category: Category,
+    #[serde(flatten)]
+    entries: Entries,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "category", rename_all = "snake_case")]
+enum Category {
+    Tests {
+        output_truncated_bytes: u64,
+        counts: TestCounts,
+    },
+    Diagnostics {
+        truncated: std::collections::BTreeMap<Severity, usize>,
+        truncated_bytes: u64,
+        counts: DiagnosticCounts,
+    },
+    Format {
+        operation: FormatOperation,
+        truncated_bytes: u64,
+        counts: FormatCounts,
+    },
+}
+
+#[derive(Serialize)]
+struct TestCounts {
+    cases: usize,
+    not_found: usize,
+}
+
+#[derive(Serialize)]
+struct DiagnosticCounts {
+    diagnostics: usize,
+    retained_diagnostics: usize,
+    targets: usize,
+    artifacts: usize,
+}
+
+#[derive(Serialize)]
+struct FormatCounts {
+    files: usize,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "collection", rename_all = "snake_case")]
+enum Entries {
+    Cases {
+        results: Vec<CaseResult>,
+    },
+    NotFound {
+        not_found: Vec<TestItemId>,
+    },
+    Diagnostics {
+        results: Vec<Diagnostic>,
+    },
+    Targets {
+        targets: Vec<TargetResult>,
+    },
+    Artifacts {
+        artifacts: Vec<(String, Option<String>)>,
+    },
+    Files {
+        results: Vec<FormatFileResult>,
+    },
+}
 
 /// Resolve a cursor against the retained adapter result.
 trait ResultPages: Sized + 'static {
@@ -14,8 +187,7 @@ trait ResultPages: Sized + 'static {
         result: &super::adapter::AdapterResult,
         start: usize,
         end: usize,
-    ) -> Result<Value>;
-    fn field(self) -> &'static str;
+    ) -> Result<Entries>;
 }
 
 impl ResultPages for ResultCollection {
@@ -60,27 +232,27 @@ impl ResultPages for ResultCollection {
         result: &super::adapter::AdapterResult,
         start: usize,
         end: usize,
-    ) -> Result<Value> {
+    ) -> Result<Entries> {
         use super::adapter::AdapterResult;
         match (self, result) {
-            (Self::Cases, AdapterResult::Tests(result)) => {
-                Ok(serde_json::to_value(&result.cases[start..end])?)
-            }
-            (Self::NotFound, AdapterResult::Tests(result)) => {
-                Ok(serde_json::to_value(&result.not_found[start..end])?)
-            }
-            (Self::Diagnostics, AdapterResult::Diagnostics(result)) => {
-                Ok(serde_json::to_value(&result.diagnostics[start..end])?)
-            }
-            (Self::Targets, AdapterResult::Diagnostics(result)) => {
-                Ok(serde_json::to_value(&result.targets[start..end])?)
-            }
-            (Self::Artifacts, AdapterResult::Diagnostics(result)) => {
-                Ok(serde_json::to_value(&result.artifacts[start..end])?)
-            }
-            (Self::Files, AdapterResult::Format(result)) => {
-                Ok(serde_json::to_value(&result.files[start..end])?)
-            }
+            (Self::Cases, AdapterResult::Tests(result)) => Ok(Entries::Cases {
+                results: result.cases[start..end].to_vec(),
+            }),
+            (Self::NotFound, AdapterResult::Tests(result)) => Ok(Entries::NotFound {
+                not_found: result.not_found[start..end].to_vec(),
+            }),
+            (Self::Diagnostics, AdapterResult::Diagnostics(result)) => Ok(Entries::Diagnostics {
+                results: result.diagnostics[start..end].to_vec(),
+            }),
+            (Self::Targets, AdapterResult::Diagnostics(result)) => Ok(Entries::Targets {
+                targets: result.targets[start..end].to_vec(),
+            }),
+            (Self::Artifacts, AdapterResult::Diagnostics(result)) => Ok(Entries::Artifacts {
+                artifacts: result.artifacts[start..end].to_vec(),
+            }),
+            (Self::Files, AdapterResult::Format(result)) => Ok(Entries::Files {
+                results: result.files[start..end].to_vec(),
+            }),
             (
                 Self::Cases | Self::NotFound,
                 AdapterResult::Diagnostics(_) | AdapterResult::Format(_),
@@ -94,19 +266,10 @@ impl ResultPages for ResultCollection {
             }
         }
     }
-
-    /// Get the response field used for entries in this collection.
-    fn field(self) -> &'static str {
-        match self {
-            Self::Cases | Self::Diagnostics | Self::Files => "results",
-            Self::NotFound => "not_found",
-            Self::Targets => "targets",
-            Self::Artifacts => "artifacts",
-        }
-    }
 }
 
-pub(super) fn summary(run: &CheckRun) -> Value {
+/// Summarize progress without retaining live command handles.
+pub(super) fn summary(run: &CheckRun) -> Summary {
     let selected: Vec<_> = run
         .commands
         .iter()
@@ -158,22 +321,37 @@ pub(super) fn summary(run: &CheckRun) -> Value {
             .saturating_sub(run.execution_started_at_ms())
             .max(0)
     };
-    json!({
-        "run_id":run.id,
-        "state":run.state,
-        "completed":definition.values().filter(|complete| **complete).count(),
-        "total":definition.len(),
-        "elapsed_ms":elapsed_ms,
-        "exit_code":if selected.len() == 1 { selected[0].exit_code } else { None },
-        "latest_output":latest_output,
-        "progress":selected.iter().find(|command| command.state == CheckState::Running).or_else(|| (selected.len() == 1).then(|| &selected[0])).and_then(|command| command.adapter_progress.as_ref()),
-        "error":error,
-        "executed":selected.iter().filter(|command| command.started_at_ms.is_some() && command.reused_from.is_none()).count(),
-        "reused":selected.iter().filter(|command| command.reused_from.is_some()).count()
-    })
+    Summary {
+        run_id: run.id.clone(),
+        state: run.state,
+        completed: definition.values().filter(|complete| **complete).count(),
+        total: definition.len(),
+        elapsed_ms,
+        exit_code: if selected.len() == 1 {
+            selected[0].exit_code
+        } else {
+            None
+        },
+        latest_output,
+        progress: selected
+            .iter()
+            .find(|command| command.state == CheckState::Running)
+            .or_else(|| (selected.len() == 1).then(|| &selected[0]))
+            .and_then(|command| command.adapter_progress.clone()),
+        error,
+        executed: selected
+            .iter()
+            .filter(|command| command.started_at_ms.is_some() && command.reused_from.is_none())
+            .count(),
+        reused: selected
+            .iter()
+            .filter(|command| command.reused_from.is_some())
+            .count(),
+    }
 }
 
-fn invocation(run: &CheckRun, command: &CommandCheck) -> Result<Value> {
+/// Resolve the executable and arguments used for this command.
+fn invocation(run: &CheckRun, command: &CommandCheck) -> Result<Option<Invocation>> {
     let context = command.context.as_ref();
     if let Some(id) = context.map(|context| &context.definition_id)
         && let Some(definition) = run.context.as_ref().and_then(|context| {
@@ -187,26 +365,45 @@ fn invocation(run: &CheckRun, command: &CommandCheck) -> Result<Value> {
         && let super::CheckRunner::Adapter(super::adapter::AdapterConfig::Script(options)) =
             &definition.runner
     {
-        return Ok(json!({"program":options.command[0],"args":options.command[1..]}));
+        return Ok(Some(Invocation {
+            program: options.command[0].clone(),
+            args: options.command[1..].to_vec(),
+        }));
     }
     let operation = context.and_then(|context| context.operation.as_ref());
     if let Some(invocation) = context.and_then(|context| context.invocation.as_ref())
         && operation.is_some_and(|operation| operation.args.is_some())
     {
-        return Ok(json!({"program":invocation.program,"args":invocation.args}));
+        return Ok(Some(Invocation {
+            program: invocation.program.clone(),
+            args: invocation.args.clone(),
+        }));
     }
     let Some(executable) = run.executable.as_ref() else {
-        return Ok(Value::Null);
+        return Ok(None);
     };
     let process = run.shell.command(executable, &command.command, false)?;
     let process = process.as_std();
-    Ok(json!({
-        "program":process.get_program().to_string_lossy(),
-        "args":process.get_args().map(|argument| argument.to_string_lossy()).collect::<Vec<_>>()
+    Ok(Some(Invocation {
+        program: process.get_program().to_string_lossy().into_owned(),
+        args: process
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect(),
     }))
 }
 
-pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
+/// Read a page from the requested live log or retained adapter result.
+pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Detail> {
+    Ok(Detail {
+        run_id: run.id.clone(),
+        state: run.state,
+        page: detail_page(run, request)?,
+    })
+}
+
+/// Validate the request against the selected command and cursor.
+fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
     ensure!(
         request.run_id == run.id,
         "detail request does not match this run"
@@ -220,10 +417,9 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
         "result cursor requires results:true"
     );
     if request.results && matches!(run.state, CheckState::Pending | CheckState::Running) {
-        return Ok(json!({
-            "run_id":run.id,"state":run.state,
-            "message":"Still running. Use check_status to wait."
-        }));
+        return Ok(DetailPage::Running {
+            message: "Still running. Use check_status to wait.",
+        });
     }
     let selected: Vec<_> = run
         .commands
@@ -237,7 +433,10 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
                 && request.cursor.result.is_none(),
             "invalid detail cursor"
         );
-        return Ok(json!({"run_id":run.id,"state":run.state,"command":null,"next_cursor":null}));
+        return Ok(DetailPage::Empty {
+            command: (),
+            next_cursor: (),
+        });
     }
     if request.results {
         return result_detail(run, &selected, &request.cursor);
@@ -317,33 +516,37 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
             })
         })
     };
-    let mut page = json!({
-        "run_id":run.id,"state":run.state,
-        "command":{
-            "command_id":command.id,
-            "check_id":context.map(|context| &context.definition_id),
-            "invocation":invocation(run, command)?,
-            "directory":std::path::Path::new(&run.workspace).join(context.map_or(".", |context| context.directory.as_str())),
-            "inputs":context.and_then(|context| context.invocation.as_ref()).map(|invocation| &invocation.inputs),
-            "state":command.state,"exit_code":command.exit_code,"error":command.error,
-            "elapsed_ms":command.elapsed_ms(super::supervisor::now_ms()),
-            "reused_from":command.reused_from
-        },
-        "stream":request.stream,"offset":request.cursor.offset,"text":text,"next_cursor":next
-    });
-    if let Some(super::CheckSelection::Explicit { invocation }) =
-        context.map(|context| &context.selection)
-    {
-        page["command"]["operation"] = json!(invocation.operation);
-        page["command"]["select"] = json!(invocation.select);
-    }
-    if let Some(outcome) = context.and_then(|context| context.outcome.as_ref()) {
-        page["command"]["outcome"] = json!(outcome);
-    }
-    if let Some(note) = note {
-        page["note"] = Value::String(note);
-    }
-    Ok(page)
+    let explicit = match context.map(|context| &context.selection) {
+        Some(super::CheckSelection::Explicit { invocation }) => Some(ExplicitSelection {
+            operation: invocation.operation,
+            select: invocation.select.clone(),
+        }),
+        _ => None,
+    };
+    Ok(DetailPage::Output {
+        command: Box::new(CommandDetail {
+            command_id: command.id.clone(),
+            check_id: context.map(|context| context.definition_id.clone()),
+            invocation: invocation(run, command)?,
+            directory: std::path::Path::new(&run.workspace)
+                .join(context.map_or(".", |context| context.directory.as_str())),
+            inputs: context
+                .and_then(|context| context.invocation.as_ref())
+                .map(|invocation| invocation.inputs.clone()),
+            state: command.state,
+            exit_code: command.exit_code,
+            error: command.error.clone(),
+            elapsed_ms: command.elapsed_ms(super::supervisor::now_ms()),
+            reused_from: command.reused_from.clone(),
+            explicit,
+            outcome: context.and_then(|context| context.outcome.clone()),
+        }),
+        stream: request.stream,
+        offset: request.cursor.offset,
+        text,
+        next_cursor: next,
+        note,
+    })
 }
 
 /// Page one contract collection and bind continuation to its immutable run and command.
@@ -351,7 +554,7 @@ fn result_detail(
     run: &CheckRun,
     selected: &[&CommandCheck],
     cursor: &DetailCursor,
-) -> Result<Value> {
+) -> Result<DetailPage> {
     let (command_index, collection) = if let Some(identity) = &cursor.result {
         ensure!(
             identity.run_id == run.id,
@@ -371,9 +574,11 @@ fn result_detail(
             "result continuation requires the returned cursor"
         );
         let Some(index) = selected.iter().position(|command| command.result.is_some()) else {
-            return Ok(
-                json!({"run_id":run.id,"state":run.state,"results":[],"counts":{},"next_cursor":null}),
-            );
+            return Ok(DetailPage::NoResults {
+                results: [],
+                counts: EmptyCounts {},
+                next_cursor: (),
+            });
         };
         let result = selected[index]
             .result
@@ -428,39 +633,75 @@ fn result_detail(
             collection,
         }),
     });
-    let mut details = match result {
-        super::adapter::AdapterResult::Tests(result) => json!({
-            "category":"tests","widened":result.widened,"error":result.error,"protocol_error":result.protocol_error,
-            "output_truncated_bytes":result.output_truncated_bytes,
-            "counts":{"cases":result.cases.len(),"not_found":result.not_found.len()}
-        }),
-        super::adapter::AdapterResult::Diagnostics(result) => json!({
-            "category":"diagnostics","widened":result.widened,"error":result.error,"protocol_error":result.protocol_error,
-            "truncated":result.truncated,"truncated_bytes":result.truncated_bytes,
-            "counts":{"diagnostics":result.diagnostics.len() + result.truncated.values().sum::<usize>(),"retained_diagnostics":result.diagnostics.len(),"targets":result.targets.len(),"artifacts":result.artifacts.len()}
-        }),
-        super::adapter::AdapterResult::Format(result) => json!({
-            "category":"format","operation":result.operation,"widened":result.widened,"error":result.error,"protocol_error":result.protocol_error,
-            "truncated_bytes":result.truncated_bytes,"counts":{"files":result.files.len()}
-        }),
+    let (category, mut widened, mut error, mut protocol_error) = match result {
+        super::adapter::AdapterResult::Tests(result) => (
+            Category::Tests {
+                output_truncated_bytes: result.output_truncated_bytes,
+                counts: TestCounts {
+                    cases: result.cases.len(),
+                    not_found: result.not_found.len(),
+                },
+            },
+            result.widened.clone(),
+            result.error.clone(),
+            result.protocol_error.clone(),
+        ),
+        super::adapter::AdapterResult::Diagnostics(result) => (
+            Category::Diagnostics {
+                truncated: result.truncated.clone(),
+                truncated_bytes: result.truncated_bytes,
+                counts: DiagnosticCounts {
+                    diagnostics: result.diagnostics.len()
+                        + result.truncated.values().sum::<usize>(),
+                    retained_diagnostics: result.diagnostics.len(),
+                    targets: result.targets.len(),
+                    artifacts: result.artifacts.len(),
+                },
+            },
+            result.widened.clone(),
+            result.error.clone(),
+            result.protocol_error.clone(),
+        ),
+        super::adapter::AdapterResult::Format(result) => (
+            Category::Format {
+                operation: result.operation,
+                truncated_bytes: result.truncated_bytes,
+                counts: FormatCounts {
+                    files: result.files.len(),
+                },
+            },
+            result.widened.clone(),
+            result.error.clone(),
+            result.protocol_error.clone(),
+        ),
     };
-    details[collection.field()] = collection.page(result, start, end)?;
-    details["collection"] = json!(collection);
-    details["run_id"] = json!(run.id);
-    details["state"] = json!(run.state);
-    details["command_state"] = json!(command.state);
-    details["command_id"] = json!(command.id);
-    details["offset"] = json!(start);
-    details["next_cursor"] = json!(next);
-
-    // Limit human text at the response boundary without altering retained results or identity.
+    let mut entries = collection.page(result, start, end)?;
     let mut preview = TextPreview {
         remaining: 64 * 1024,
         omitted: 0,
     };
-    preview.bound(&mut details);
-    details["preview_omitted_bytes"] = json!(preview.omitted);
-    Ok(details)
+    // Preserve the previous field order when several values compete for the preview budget.
+    if let Entries::Artifacts { artifacts } = &mut entries {
+        for (_, kind) in artifacts {
+            preview.optional(kind);
+        }
+    }
+    preview.optional(&mut error);
+    preview.optional(&mut protocol_error);
+    preview.bound(&mut entries);
+    preview.optional(&mut widened);
+    Ok(DetailPage::Results(Box::new(ResultPage {
+        category,
+        entries,
+        widened,
+        error,
+        protocol_error,
+        command_id: command.id.clone(),
+        command_state: command.state,
+        offset: start,
+        next_cursor: next,
+        preview_omitted_bytes: preview.omitted,
+    })))
 }
 
 /// Bound free-form result text while keeping identifiers and pagination coordinates intact.
@@ -471,45 +712,47 @@ struct TextPreview {
 
 impl TextPreview {
     /// Trim text fields at UTF-8 boundaries and count bytes omitted from this response only.
-    fn bound(&mut self, value: &mut Value) {
-        match value {
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    if matches!(
-                        key.as_str(),
-                        "message"
-                            | "rendered"
-                            | "diff"
-                            | "replacement"
-                            | "widened"
-                            | "error"
-                            | "protocol_error"
-                            | "label"
-                            | "name"
-                            | "code"
-                            | "source"
-                    ) && let Value::String(text) = value
-                    {
-                        self.text(text);
-                    } else if key == "artifacts"
-                        && let Value::Array(artifacts) = value
-                    {
-                        for artifact in artifacts {
-                            if let Some(Value::String(kind)) = artifact.get_mut(1) {
-                                self.text(kind);
-                            }
-                        }
-                    } else {
-                        self.bound(value);
+    fn bound(&mut self, entries: &mut Entries) {
+        match entries {
+            Entries::Cases { results } => {
+                for case in results {
+                    for failure in &mut case.failures {
+                        self.text(&mut failure.message);
+                    }
+                    if let Some(item) = &mut case.item {
+                        self.text(&mut item.label);
+                        self.optional(&mut item.name);
                     }
                 }
             }
-            Value::Array(values) => {
-                for value in values {
-                    self.bound(value);
+            Entries::Diagnostics { results } => {
+                for diagnostic in results {
+                    self.optional(&mut diagnostic.code);
+                    for fix in &mut diagnostic.fixes {
+                        for edit in &mut fix.edits {
+                            self.text(&mut edit.replacement);
+                        }
+                        self.text(&mut fix.message);
+                    }
+                    self.text(&mut diagnostic.message);
+                    self.optional(&mut diagnostic.rendered);
+                    self.optional(&mut diagnostic.source);
                 }
             }
-            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {}
+            Entries::Files { results } => {
+                for file in results {
+                    self.optional(&mut file.diff);
+                    self.optional(&mut file.message);
+                }
+            }
+            Entries::NotFound { .. } | Entries::Targets { .. } | Entries::Artifacts { .. } => {}
+        }
+    }
+
+    /// Charge optional text only when the adapter supplied it.
+    fn optional(&mut self, text: &mut Option<String>) {
+        if let Some(text) = text {
+            self.text(text);
         }
     }
 

@@ -12,7 +12,7 @@ pub(super) fn handles(request: &Request) -> bool {
         request.method.as_str(),
         "session.active.turn.cancel" | "session.active.turn.interrupt"
     ) || request.method == "session.active.command.apply"
-        && matches!(request.params["action"].as_str(), Some("cancel" | "stop"))
+        && matches!(requested_action(request), Some("cancel" | "stop"))
 }
 
 /// Acknowledge the committed Stop outcome.
@@ -21,51 +21,69 @@ pub(super) async fn apply(
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {
-    validate_root_control(request.params.get("target"))?;
-    let id = match request.params.get("operation_id") {
-        Some(value) => CommandId::new(value.as_str().context("operation_id must be a string")?)?,
-        None => CommandId::new(uuid::Uuid::new_v4().to_string())?,
-    };
+    #[derive(Deserialize)]
+    struct Control {
+        target: Option<Value>,
+        #[serde(default, deserialize_with = "supplied")]
+        operation_id: Option<String>,
+    }
+    let control = Control::deserialize(&request.params).context("operation_id must be a string")?;
+    validate_root_control(control.target.as_ref())?;
+    let id = CommandId::new(
+        control
+            .operation_id
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    )?;
     if request.method == "session.active.turn.interrupt" {
         return interrupt_for_steering(controller, request.id, id, messages).await;
     }
+    #[derive(Deserialize)]
+    struct Stop {
+        #[serde(default, deserialize_with = "supplied")]
+        steering_input_ids: Option<serde::de::IgnoredAny>,
+        restore_prompt_if_no_output: Option<bool>,
+        #[serde(default, deserialize_with = "supplied")]
+        foreground_id: Option<Option<uuid::Uuid>>,
+        #[serde(default, deserialize_with = "advisory")]
+        check_run_id: Option<String>,
+        #[serde(default, deserialize_with = "advisory")]
+        runtime_epoch: Option<String>,
+        #[serde(default, deserialize_with = "advisory")]
+        terminals_visible: bool,
+    }
+    let stop = Stop::deserialize(&request.params)?;
     ensure!(
-        request.params.get("steering_input_ids").is_none(),
+        stop.steering_input_ids.is_none(),
         "use session.active.turn.interrupt for steering"
     );
-    let input = match request.params.get("restore_prompt_if_no_output") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => CancelledInputPolicy::Retain,
-        Some(Value::Bool(true)) => CancelledInputPolicy::RestoreIfUnconsumed,
-        Some(_) => anyhow::bail!("restore_prompt_if_no_output must be a boolean"),
+    let input = if stop.restore_prompt_if_no_output.unwrap_or(false) {
+        CancelledInputPolicy::RestoreIfUnconsumed
+    } else {
+        CancelledInputPolicy::Retain
     };
-    let supplied = request.params.get("foreground_id");
-    let exact = supplied
-        .filter(|value| !value.is_null())
-        .map(|value| serde_json::from_value(value.clone()).context("invalid foreground_id"))
-        .transpose()?;
-    let foreground = if let Some(run) = request.params.get("check_run_id").and_then(Value::as_str) {
+    let exact = stop.foreground_id.flatten();
+    let foreground = if let Some(run) = stop.check_run_id {
         StopForeground::Checks {
             foreground: exact,
-            run: run.to_owned(),
+            run,
         }
-    } else if let Some(epoch) = request.params.get("runtime_epoch").and_then(Value::as_str)
-        && (matches!(supplied, Some(Value::Null)) || request.params["terminals_visible"] == true)
+    } else if let Some(runtime_epoch) = stop.runtime_epoch
+        && (stop.foreground_id == Some(None) || stop.terminals_visible)
     {
+        #[derive(Deserialize)]
+        struct IdleObservation {
+            last_foreground_id: Option<uuid::Uuid>,
+        }
+        let IdleObservation { last_foreground_id } =
+            IdleObservation::deserialize(&request.params).context("invalid last_foreground_id")?;
         StopForeground::ObservedIdle {
-            runtime_epoch: epoch.to_owned(),
-            last_foreground_id: request
-                .params
-                .get("last_foreground_id")
-                .filter(|value| !value.is_null())
-                .map(|value| {
-                    serde_json::from_value(value.clone()).context("invalid last_foreground_id")
-                })
-                .transpose()?,
+            runtime_epoch,
+            last_foreground_id,
             foreground_with_terminals: exact,
         }
     } else if let Some(id) = exact {
         StopForeground::Exact(id)
-    } else if supplied.is_none() {
+    } else if stop.foreground_id.is_none() {
         StopForeground::Unspecified
     } else {
         StopForeground::Absent
@@ -88,36 +106,38 @@ pub(super) async fn apply(
     let response = match result {
         Ok(result) => {
             let input = controller.coordinator.submissions.snapshot()?;
-            let restored_drafts = input
+            use crate::protocol::input::{CancelReceipt, RestoredDraft, RestoredDraftId};
+            let (restored_drafts, restored_draft_ids) = input
                 .restored_stop_drafts(result.id.as_str())
-                .collect::<Vec<_>>();
-            let mut payload = json!({
-                "cancel_requested":true,
-                "command_id":result.id.as_str(),"sequence":result.sequence,"revision":result.revision,
-                "outcome":result.outcome,
-                "input_control_revision":input.control_revision,
-                "input_control_operation_id":input.control_operation_id,
-                "input_suspended":input.suspended,
-                // Reconcile the current queue even when the input change arrives later.
-                "input":input,
-            });
-            if !restored_drafts.is_empty() {
-                payload["restored_drafts"] = json!(
-                    restored_drafts
-                        .iter()
-                        .map(|draft| {
-                            json!({"text":draft.text, "attachments":draft.attachments})
-                        })
-                        .collect::<Vec<_>>()
-                );
-                payload["restored_draft_ids"] = json!(
-                    restored_drafts
-                        .iter()
-                        .map(|draft| { json!({"id":draft.id, "revision":draft.revision}) })
-                        .collect::<Vec<_>>()
-                );
-            }
-            Response::success(request.id, payload)?
+                .map(|draft| {
+                    (
+                        RestoredDraft {
+                            text: draft.text.clone(),
+                            attachments: draft.attachments.clone(),
+                        },
+                        RestoredDraftId {
+                            id: draft.id.clone(),
+                            revision: draft.revision,
+                        },
+                    )
+                })
+                .unzip();
+            Response::success(
+                request.id,
+                CancelReceipt {
+                    cancel_requested: true,
+                    command_id: result.id.as_str().to_owned(),
+                    sequence: result.sequence,
+                    revision: result.revision,
+                    outcome: result.outcome,
+                    input_control_revision: input.control_revision,
+                    input_control_operation_id: input.control_operation_id.clone(),
+                    input_suspended: input.suspended,
+                    input,
+                    restored_drafts,
+                    restored_draft_ids,
+                },
+            )?
         }
         Err(error) => Response::failure(request.id, error.code(), error.to_string()),
     };
@@ -145,21 +165,27 @@ async fn interrupt_for_steering(
             input_control: InputControl::default(),
         })
     };
+    use crate::protocol::input::InterruptReceipt;
     let response = if let Some(command) = command {
         match controller
             .exchange_owner
             .execute_identified(command, messages.clone())
             .await
         {
-            Ok(result) => Response::success(request_id, json!({ "outcome": result.outcome }))?,
+            Ok(result) => Response::success(
+                request_id,
+                InterruptReceipt {
+                    outcome: result.outcome,
+                },
+            )?,
             Err(error) => Response::failure(request_id, error.code(), error.to_string()),
         }
     } else {
         Response::success(
             request_id,
-            json!({
-                "outcome": CommandOutcome::Cancelled(CancellationOutcome::NoWork),
-            }),
+            InterruptReceipt {
+                outcome: CommandOutcome::Cancelled(CancellationOutcome::NoWork),
+            },
         )?
     };
     messages.send_control_response(response).await?;

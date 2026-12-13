@@ -4,22 +4,35 @@ use crate::session::SessionStore;
 use crate::storage::SqliteStore;
 
 fn session(id: &str, workspace: &Path) -> HarnessSession {
-    serde_json::from_value(json!({
-        "id":id,"primary_agent_id":forge_thread_identity::primary_agent_id(id),"name":id,
-        "workspace":workspace,"provider":"fixture-beta","model":"default","effort":"medium",
-        "provider_fork_state":{"state":"ready"},"approval_mode":"ask",
-        "created_at_ms":1,"updated_at_ms":1
-    }))
-    .unwrap()
+    crate::storage::test::session(id, workspace.to_str().unwrap())
 }
 
 fn exchange(session: &HarnessSession, id: &str, text: &str) -> Exchange {
-    serde_json::from_value(json!({
-        "id":id,"session_id":session.id,"agent_id":session.primary_agent_id,"ordinal":1,
-        "prompt":text,"state":"running","created_at_ms":0,
-        "attributed_matches_checkpoint":true,"node_list":[]
-    }))
-    .unwrap()
+    let mut exchange = crate::storage::test::running_exchange(id);
+    exchange.session_id = session.id.clone();
+    exchange.agent_id = session.primary_agent_id.clone();
+    exchange.prompt = text.into();
+    exchange.opening = ExchangeOpening::user_text(text.into());
+    exchange.created_at_ms = 0;
+    exchange.clock = forge_exchange::ExchangeClock::Paused { elapsed_ms: 0 };
+    exchange.attributed_matches_checkpoint = true;
+    exchange
+}
+
+#[derive(Serialize)]
+struct SelectExchange<'a> {
+    exchange_id: &'a str,
+}
+#[derive(Serialize)]
+struct SearchMessages {
+    query: &'static str,
+    search_in: [&'static str; 1],
+}
+#[derive(Serialize)]
+struct SelectTool<'a> {
+    exchange_id: &'a str,
+    turn_id: &'a str,
+    tool_call_id: &'a str,
 }
 
 fn save_completed(
@@ -119,7 +132,7 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
             semantics: Default::default(),
             name: "shell".into(),
             title: "echo parity".into(),
-            arguments: InspectableArguments::new(json!({})),
+            arguments: InspectableArguments::empty(),
         });
         let reply = format!("{name} parity answer");
         record_indexed_inspection_turn(store, source, address, command, &output, &reply, at)
@@ -132,7 +145,12 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
         store.save_event_exchange_close(&source)?;
     }
 
-    let list = || fixture.invoke("harness_session_exchange_list", json!({}));
+    let list = || {
+        fixture.invoke(
+            "harness_session_exchange_list",
+            Value::Object(Default::default()),
+        )
+    };
     let listed = list()?;
     let rows = listed["items"].as_array().context("listed rows")?;
     assert_eq!(rows.len(), 2);
@@ -156,7 +174,9 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
     for row in &rows[1..] {
         let selected = fixture.invoke(
             "harness_session_exchange",
-            json!({"exchange_id":row["exchange_id"]}),
+            serde_json::to_value(SelectExchange {
+                exchange_id: row["exchange_id"].as_str().unwrap(),
+            })?,
         )?;
         assert_eq!(&selected["items"][0], row);
     }
@@ -164,7 +184,10 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
     let search = || {
         fixture.invoke(
             "harness_session_search",
-            json!({"query":"parity","search_in":["messages"]}),
+            serde_json::to_value(SearchMessages {
+                query: "parity",
+                search_in: ["messages"],
+            })?,
         )
     };
     let matches = search()?;
@@ -184,7 +207,11 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
         let turn = source.turn_by_address(address).context("tool turn")?;
         let detail = fixture.invoke(
             "harness_session_tool",
-            json!({"exchange_id":source.id,"turn_id":turn.id(),"tool_call_id":"tool"}),
+            serde_json::to_value(SelectTool {
+                exchange_id: &source.id,
+                turn_id: turn.id(),
+                tool_call_id: "tool",
+            })?,
         )?;
         assert_eq!(detail["items"][0]["name"], "echo parity");
         assert!(!detail.to_string().contains("parity output"));
@@ -199,7 +226,12 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
             .len(),
         1
     );
-    let direct = fixture.invoke("harness_session_exchange", json!({"exchange_id":source.id}))?;
+    let direct = fixture.invoke(
+        "harness_session_exchange",
+        serde_json::to_value(SelectExchange {
+            exchange_id: &source.id,
+        })?,
+    )?;
     assert_eq!(direct["items"][0]["history"], "rolled_back");
     let retired = search()?;
     let retired = retired["items"].as_array().context("retired search hits")?;

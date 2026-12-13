@@ -1,5 +1,10 @@
 use super::{Client, initialize, service, settled};
 use anyhow::{Context, Result};
+use forge_harness::protocol::CommandCompletionState;
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::configuration::{
+    ConfigurationState, ConfigureSession, PermissionChange, SetPermission,
+};
 use forge_harness::{
     exchange::{Exchange, ExchangeState},
     storage::SqliteStore,
@@ -13,7 +18,12 @@ use forge_test::{
 const COMPLETED: TurnOutcome = TurnOutcome::Completed {
     stop_reason: TurnCompletionReason::Normal,
 };
-use serde_json::{Value, json};
+use forge_checks::explicit::{Builtin, Definition};
+use forge_harness::protocol::{
+    session::SessionSnapshot,
+    settings::{DeleteCheck, SetCheckIgnored},
+};
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -141,10 +151,11 @@ async fn parent_with_pending_child()
     let client = &mut test.client;
     let session = &test.session;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.configure",
-            json!({"subagent_tools":true,"subagent_limit":1}),
+            ConfigureSession::default()
+                .subagent_tools(true)
+                .subagent_limit(1)?,
         )
         .await?;
     let mut arrivals = test.providers.hold_children();
@@ -153,8 +164,7 @@ async fn parent_with_pending_child()
         .await?;
     let parent = turns.recv().await.context("missing parent")?;
     let parent_id = parent.request.scope.exchange_id.as_str().to_owned();
-    let started = call_tool(&parent.request, "check_run", step::check_request("first")).await?;
-    assert!(started["run_id"].is_string(), "{started}");
+    call_tool(&parent.request, "check_run", step::check_request("first")).await?;
     test.checks.started("first").await?.exit(0)?;
 
     // Collection reopens child admission. Declining the steer keeps the result owed to this parent.
@@ -162,13 +172,16 @@ async fn parent_with_pending_child()
         .recv()
         .await
         .context("check result was not offered")?;
-    let spawned = call_tool(
+    call_tool(
         &parent.request,
         "agent_spawn",
-        json!({"profile":"worker","text":"Inspect the sources"}),
+        forge_harness::agent::SpawnAgentRequest {
+            profile: Some("worker".into()),
+            text: "Inspect the sources".into(),
+            access: None,
+        },
     )
     .await?;
-    assert!(spawned["agent"]["id"].is_string(), "{spawned}");
     let child = arrivals.recv().await.context("missing child")?;
     parent.finish(COMPLETED)?;
     Ok((test, turns, parent_id, child))
@@ -198,19 +211,14 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
     let store = &test.store;
     let first = client.hold(session).await?;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.goal.set",
-            json!({"operation_id":"start","text":"Resume over the checked chat turn"}),
+            SessionCommand::goal("start", "Resume over the checked chat turn"),
         )
         .await?;
     client.wait(session, &first).await?;
     client
-        .call(
-            Some(session),
-            "session.active.goal.pause",
-            json!({"operation_id":"pause"}),
-        )
+        .rpc(Some(session), SessionCommand::pause("pause"))
         .await?;
     let mut check = checked_chat(client, session, &mut test.checks).await?;
     let chat = store
@@ -218,23 +226,25 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
         .pop()
         .context("missing chat")?;
     let resumed = client.hold(session).await?;
-    let resume = client.call(
-        Some(session),
-        "session.active.command.apply",
-        json!({"operation_id":"resume-over-check","action":"resume"}),
-    );
+    let resume = client.rpc(Some(session), SessionCommand::resume("resume-over-check"));
     let collect = async {
         check.cancelled().await?;
         check.exit(0)?;
         Ok::<_, anyhow::Error>(())
     };
     let (response, ()) = tokio::try_join!(resume, collect)?;
-    assert_ne!(response["state"], "failed", "{response}");
-    client.wait(session, &resumed).await?;
     assert_eq!(
-        client.state(session).await?["session"]["active_task"]["status"],
-        "running"
+        response.state,
+        CommandCompletionState::Completed,
+        "{response:?}"
     );
+    client.wait(session, &resumed).await?;
+    let snapshot = client.state(session).await?;
+    let task = snapshot
+        .session
+        .active_task
+        .context("missing resumed task")?;
+    assert_eq!(task.status(), forge_harness::task::TaskStatus::Running);
     assert_ne!(
         store
             .load_exchange(&chat.id)?
@@ -255,24 +265,72 @@ async fn write_scope_restart_does_not_wait_for_check_collection() -> Result<()> 
 
     let check = checked_chat(client, session, &mut test.checks).await?;
     let replacement = client.hold(session).await?;
-    let change = client.call(Some(session),"session.active.permission.set",
-        json!({"operation_id":"write-scope-while-check-runs","change":{"kind":"toggle_write_enabled"}})).await?;
-    assert_eq!(change["state"], "completed");
+    let change = client
+        .rpc(
+            Some(session),
+            SetPermission::new(
+                "write-scope-while-check-runs",
+                PermissionChange::ToggleWriteEnabled,
+            ),
+        )
+        .await?;
+    assert_eq!(change.state, ConfigurationState::Completed);
     let replay = client.wait(session, &replacement).await?;
-    assert!(
-        replay["prompt"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Inspect startup"),
-        "{replay}"
-    );
+    assert!(replay.contains("Inspect startup"), "{replay}");
+    let snapshot = client.state(session).await?;
     assert_eq!(
-        client.state(session).await?["session"]["access"]["write_access"],
-        "off"
+        snapshot.session.access.write_access,
+        forge_harness::session::WriteScope::Off
     );
     check.exit(0)?;
     client.cancel_turn(session).await?;
     test.shutdown().await
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct CheckFile {
+    checks: Vec<LegacyCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other: Option<OtherSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_prefix: Option<String>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct OtherSettings {
+    setting: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct LegacyCheck {
+    #[serde(flatten)]
+    definition: Definition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignore: Option<bool>,
+}
+
+impl CheckFile {
+    fn new(first: Definition, second: &str) -> Result<Self> {
+        Ok(Self {
+            checks: vec![
+                LegacyCheck {
+                    definition: first,
+                    ignore: None,
+                },
+                LegacyCheck {
+                    definition: Definition::for_builtin(second, Builtin::RustNextest)?,
+                    ignore: Some(true),
+                },
+            ],
+            other: None,
+            branch_prefix: None,
+        })
+    }
+
+    // The check writer hashes the document in map order.
+    fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)
+    }
 }
 
 /// Delete only the named check at the revision the editor confirmed.
@@ -281,21 +339,19 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
     let fixture = tempfile::tempdir()?;
     let path = fixture.path().join(forge_checks::config::CHECK_CONFIG_PATH);
     std::fs::create_dir(fixture.path().join(".forge"))?;
-    let original = json!({
-        "checks": [
-            {"name": "keep", "builtin": "rust-nextest"},
-            {"name": "remove", "builtin": "rust-nextest", "ignore": true}
-        ],
-        "other": {"setting": true}
-    });
-    let source = serde_json::to_vec(&original)?;
+    let mut original = CheckFile::new(
+        Definition::for_builtin("keep", Builtin::RustNextest)?,
+        "remove",
+    )?;
+    original.other = Some(OtherSettings { setting: true });
+    let source = original.canonical_bytes()?;
     let revision = forge_plan::digest(&source);
     std::fs::write(&path, &source)?;
     let service = service();
     let opened = service.open_session(1, initialize(&fixture)?).await?;
-    let session_id = opened.result().context("session result missing")?["session"]["id"]
-        .as_str()
-        .context("session id missing")?;
+    let snapshot: SessionSnapshot =
+        serde_json::from_value(opened.result().context("session result missing")?.clone())?;
+    let session_id = &snapshot.session.id;
     let mut client = Client::new(&service);
     for (check_id, expected_revision, error) in [
         (
@@ -306,25 +362,26 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
         ("missing", revision.as_str(), Some("unknown check")),
         ("remove", revision.as_str(), None),
     ] {
-        let response = client
-            .request(
+        let result = client
+            .rpc(
                 Some(session_id),
-                "session.active.check.delete",
-                json!({"check_id":check_id, "expected_revision":expected_revision}),
+                DeleteCheck {
+                    check_id: check_id.into(),
+                    expected_revision: expected_revision.into(),
+                },
             )
-            .await?;
+            .await;
         if let Some(error) = error {
-            let message = response["error"]["message"].as_str().unwrap_or("");
-            assert!(message.contains(error), "{response}");
+            let failure = result.err().context("unexpected deletion")?;
+            assert!(format!("{failure:#}").contains(error), "{failure:#}");
             assert_eq!(std::fs::read(&path)?, source);
         } else {
-            assert!(response.get("error").is_none(), "{response}");
+            result?;
         }
     }
-    let mut expected = original;
-    expected["checks"].as_array_mut().unwrap().remove(1);
-    let saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    assert_eq!(saved, expected);
+    original.checks.remove(1);
+    let saved: CheckFile = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(saved, original);
     service.sessions.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }
@@ -335,47 +392,41 @@ async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> 
     let fixture = tempfile::tempdir()?;
     let legacy = fixture.path().join(".forge.json");
     let path = fixture.path().join(forge_checks::config::CHECK_CONFIG_PATH);
-    let expected = json!({
-        "checks": [
-            {"name": "build", "command": {"type": "build", "run": {
-                "select": [{"type": "all", "argv": ["unused"]}]
-            }}},
-            {"name": "tests", "builtin": "rust-nextest", "ignore": true}
-        ]
-    });
-    let legacy_source = serde_json::to_vec(&json!({
-        "checks": expected["checks"], "branch_prefix": "work/"
-    }))?;
+    let mut file = CheckFile::new(Definition::build("build", vec!["unused".into()])?, "tests")?;
+    let shared_config = file.canonical_bytes()?;
+    file.branch_prefix = Some("work/".into());
+    let legacy_source = file.canonical_bytes()?;
     std::fs::write(&legacy, &legacy_source)?;
     let service = service();
     let mut client = Client::new(&service);
     let (session, _) = client.open_with(initialize(&fixture)?).await?;
     let session = session.as_str();
     let hold = client.hold_turn(session).await?;
-    let revision = forge_plan::digest(&serde_json::to_vec(&expected)?);
-    let method = "session.active.check.ignore.set";
-    let params =
-        |ignore: bool| json!({"check_id":"build","expected_revision":revision,"ignore":ignore});
+    let revision = forge_plan::digest(&shared_config);
+    let toggle = |ignore| SetCheckIgnored {
+        check_id: "build".into(),
+        expected_revision: revision.clone(),
+        ignore,
+    };
     for ignore in [true, false, true] {
-        let catalog = client.call(Some(session), method, params(ignore)).await?;
-        assert_eq!(catalog["definitions"][0]["ignore"], ignore);
-        assert_eq!(catalog["definitions"][1]["ignore"], false);
+        let catalog = client.rpc(Some(session), toggle(ignore)).await?;
+        assert_eq!(catalog.definitions[0].ignore, ignore);
+        assert!(!catalog.definitions[1].ignore);
         assert_eq!(
-            catalog["snapshot"]["explicit"].as_array().unwrap().len(),
+            catalog.snapshot.explicit.context("missing checks")?.len(),
             if ignore { 1 } else { 2 }
         );
-        assert_eq!(catalog["revision"], revision);
+        assert_eq!(catalog.revision, revision);
         assert!(!path.exists());
         assert_eq!(std::fs::read(&legacy)?, legacy_source);
     }
     #[cfg(unix)]
     {
         let shared = tempfile::tempdir()?;
-        let shared_config = serde_json::to_vec(&expected)?;
         std::fs::write(shared.path().join("checks.json"), &shared_config)?;
         std::os::unix::fs::symlink(shared.path(), fixture.path().join(".forge"))?;
-        let catalog = client.call(Some(session), method, params(false)).await?;
-        assert_eq!(catalog["definitions"][0]["ignore"], false);
+        let catalog = client.rpc(Some(session), toggle(false)).await?;
+        assert!(!catalog.definitions[0].ignore);
         assert_eq!(std::fs::read(&path)?, shared_config);
     }
     client.release(session, &hold).await?;

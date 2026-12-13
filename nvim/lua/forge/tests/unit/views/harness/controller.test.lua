@@ -2118,7 +2118,7 @@ T["steering_interrupt_uses_the_current_session_without_editor_input_ids"] = func
   controller.interrupt_turn()
 
   eq(#requests, 1)
-  eq(requests[1].spec, { session_id = "interrupt", method = "session.active.turn.interrupt" })
+  eq(requests[1].spec, { session_id = "interrupt", method = "session.active.turn.interrupt", params = {} })
 end
 
 -- Nothing sends a paused queue's messages until it is resumed, so every frame between the stop and

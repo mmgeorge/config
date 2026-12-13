@@ -9,6 +9,84 @@ use forge_git::read_pool::ReadCancellation;
 use forge_git::store::RepositoryStore;
 use serde::{Deserialize, Serialize};
 
+#[derive(Default, Deserialize, Serialize)]
+struct RepositoryConfig {
+    #[serde(default, deserialize_with = "issue_numbers")]
+    issues: Vec<u64>,
+    #[serde(default, skip_serializing_if = "BranchPrefix::missing")]
+    branch_prefix: BranchPrefix,
+    // Updating issues must preserve settings supplied by other tools.
+    #[serde(flatten)]
+    other: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// The status view ignores non-text prefixes but must retain them across issue edits.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(untagged)]
+enum BranchPrefix {
+    Text(String),
+    Other(serde_json::Value),
+    #[default]
+    #[serde(skip)]
+    Missing,
+}
+
+impl BranchPrefix {
+    fn missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
+impl RepositoryConfig {
+    fn read(source: Option<&[u8]>, diagnostic: &'static str) -> Result<Self> {
+        let Some(bytes) = source.filter(|source| !source.iter().all(u8::is_ascii_whitespace))
+        else {
+            return Ok(Self::default());
+        };
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Document {
+            Repository(RepositoryConfig),
+            Other(serde::de::IgnoredAny),
+        }
+        match serde_json::from_slice(bytes).context(diagnostic)? {
+            Document::Repository(config) => Ok(config),
+            Document::Other(_) => anyhow::bail!(".forge.json must contain an object"),
+        }
+    }
+}
+
+fn issue_numbers<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Issue {
+        Number(u64),
+        Text(String),
+        Other(serde::de::IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Issues {
+        List(Vec<Issue>),
+        Other(serde::de::IgnoredAny),
+    }
+    let Issues::List(values) = Issues::deserialize(input)? else {
+        return Ok(Vec::new());
+    };
+    let mut issues: Vec<_> = values
+        .into_iter()
+        .filter_map(|value| match value {
+            Issue::Number(number) => Some(number),
+            Issue::Text(text) => text.parse().ok(),
+            Issue::Other(_) => None,
+        })
+        .filter(|number| *number > 0 && *number <= forge_buffer::MAX_COUNTER)
+        .collect();
+    issues.sort_unstable();
+    issues.dedup();
+    Ok(issues)
+}
+
 pub struct StatusContextService {
     repository: Arc<RepositoryStore>,
 }
@@ -144,17 +222,10 @@ impl StatusContext {
         }
         numbers.sort_unstable();
         numbers.dedup();
-        let mut config: serde_json::Value = match self.config_source.as_deref() {
-            Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
-                serde_json::from_slice(bytes).context("invalid saved .forge.json")?
-            }
-            _ => serde_json::json!({}),
-        };
-        let object = config
-            .as_object_mut()
-            .context(".forge.json must contain an object")?;
-        object.insert("issues".into(), serde_json::to_value(numbers)?);
-        let mut replacement = serde_json::to_vec_pretty(&config)?;
+        let mut config =
+            RepositoryConfig::read(self.config_source.as_deref(), "invalid saved .forge.json")?;
+        config.issues = numbers;
+        let mut replacement = serde_json::to_vec_pretty(&serde_json::to_value(config)?)?;
         replacement.push(b'\n');
         Ok(replacement)
     }
@@ -236,32 +307,15 @@ fn collect_native(
     }
     cancellation.check()?;
     let config_source = read_config(workspace)?;
-    let config: serde_json::Value = match config_source.as_deref() {
-        Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
-            serde_json::from_slice(bytes).context("invalid .forge.json")?
-        }
-        _ => serde_json::json!({}),
+    let RepositoryConfig {
+        issues,
+        branch_prefix,
+        ..
+    } = RepositoryConfig::read(config_source.as_deref(), "invalid .forge.json")?;
+    let branch_prefix = match branch_prefix {
+        BranchPrefix::Text(value) if !value.is_empty() => Some(value),
+        _ => None,
     };
-    ensure!(config.is_object(), ".forge.json must contain an object");
-    let mut issues = Vec::new();
-    if let Some(values) = config.get("issues").and_then(serde_json::Value::as_array) {
-        for value in values {
-            if let Some(number) = value
-                .as_u64()
-                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-                .filter(|number| *number > 0 && *number <= forge_buffer::MAX_COUNTER)
-            {
-                issues.push(number);
-            }
-        }
-        issues.sort_unstable();
-        issues.dedup();
-    }
-    let branch_prefix = config
-        .get("branch_prefix")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
     Ok(StatusContext {
         workspace: workspace.to_owned(),
         merge: merge_context(repository, cancellation)?,

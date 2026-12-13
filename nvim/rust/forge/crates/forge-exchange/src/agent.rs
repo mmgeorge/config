@@ -131,7 +131,7 @@ impl AgentMessage {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Separates one child task's execution and parent delivery from the reusable identity.
 pub struct AgentTask {
     /// Identifies the child exchange that owns this task's complete timeline.

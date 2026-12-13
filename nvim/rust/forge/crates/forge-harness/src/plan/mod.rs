@@ -62,6 +62,7 @@ use self::edit_trace::{PlanEditTrace, measure};
 use crate::session::{ApprovalMode, continuation::ContinuationBudget};
 
 pub(crate) mod analysis;
+pub use analysis::PlanCacheCounts;
 mod artifact_recovery;
 mod authoring;
 pub(crate) mod capture_store;
@@ -72,7 +73,7 @@ use crate::codec;
 pub use forge_plan_review::{DefinitionLocation, WorkspaceDefinition};
 use implementation_report::ReportStore;
 mod entry;
-mod question_answer;
+pub(crate) mod question_answer;
 pub(crate) mod submission_trace;
 pub(crate) use question_answer::{
     PlanQuestionAnswerCommit, PlanQuestionAnswerError, PlanQuestionAnswerRequest, PlanQuestionOwner,
@@ -108,7 +109,7 @@ pub(crate) use prompt::{
 
 pub use forge_plan::PlanState;
 /// Represents one durable plan and the exact digest under review.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PlanRecord {
     pub id: String,
     pub session_id: String,
@@ -149,6 +150,35 @@ pub struct PlanRecord {
     pub validation_warning: Vec<PlanViolation>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// Build a generating plan with no submitted revision or pending review changes.
+#[cfg(test)]
+pub(crate) fn fixture_plan(id: &str, request: &str) -> PlanRecord {
+    PlanRecord {
+        id: id.into(),
+        session_id: "session".into(),
+        request: request.into(),
+        title: String::new(),
+        state: PlanState::Generating,
+        working_path: "working.json".into(),
+        document_version: 0,
+        model_revision: 0,
+        submitted_version: None,
+        accepted_revision: None,
+        user_revision: 0,
+        manual_changes: Vec::new(),
+        unplaced_review_comments: Vec::new(),
+        review_digest: None,
+        accepted_digest: None,
+        elicitation: None,
+        review: None,
+        question_ledger: Default::default(),
+        generation: Default::default(),
+        validation_warning: Vec::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    }
 }
 
 /// Append review edits to a plan's manual change list, keeping check selections as the net
@@ -223,7 +253,7 @@ impl PlanGeneration {
 pub use forge_plan::PlanElicitation;
 
 /// Retain revision-scoped reviewer evidence and questions; presence is not a lifecycle state.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "StoredPlanReview")]
 pub struct PlanReview {
     pub review_digest: String,
@@ -1376,7 +1406,7 @@ impl PlanFileStore {
                 .replace(retained)?;
         }
         if let Some(stage) = reanchor {
-            stage.complete(serde_json::json!({}));
+            stage.complete(());
         }
         Ok((document, rendered, checksum))
     }

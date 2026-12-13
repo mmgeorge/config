@@ -1,5 +1,19 @@
 use super::*;
-use crate::input::{InputDelivery, InputOperation, InputRoute, InputUpdate};
+
+#[derive(serde::Serialize)]
+struct LostObservation {
+    job_id: String,
+    cancelled: bool,
+    panicked: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+enum AcceptanceStopped<'a> {
+    OperationAlreadyFinished { command_id: &'a str },
+}
+
+use crate::input::{InputDelivery, InputRoute, InputUpdate};
 
 impl SessionController {
     /// Classify a submit that has no applied delivery claim using the owner's published state.
@@ -46,7 +60,12 @@ impl SessionController {
         );
         let result = match method {
             RuntimeMethod::SessionTurnSteer => {
-                crate::protocol::validate_root_control(request.params.get("target"))?;
+                #[derive(Deserialize)]
+                struct SteeringTarget {
+                    target: Option<Value>,
+                }
+                let target = SteeringTarget::deserialize(&request.params)?;
+                crate::protocol::validate_root_control(target.target.as_ref())?;
                 let command =
                     crate::exchange::command::CommandRequest::from_steering(request.params)?;
                 match self.execute_command(command, sink).await {
@@ -63,13 +82,8 @@ impl SessionController {
                 }
             }
             RuntimeMethod::SessionInputApply => {
-                let target = request
-                    .params
-                    .get("target")
-                    .cloned()
-                    .map(serde_json::from_value::<crate::exchange::command::InputSubmissionTarget>)
-                    .transpose()?;
-                let operation: InputOperation = crate::codec::from_value(request.params)?;
+                let crate::protocol::input::ApplyInput { operation, target } =
+                    crate::codec::from_value(request.params)?;
                 let command = match target {
                     Some(target) => crate::exchange::command::CommandRequest::from_targeted_input(
                         operation, target,
@@ -102,13 +116,15 @@ impl SessionController {
                         .context("committed input command has no domain receipt")?,
                 )?
             }
-            RuntimeMethod::SessionInputOperationGet => serde_json::to_value(
-                self.input_operation_receipt(
-                    request.params["id"]
-                        .as_str()
-                        .context("input operation identity is required")?,
-                )?,
-            )?,
+            RuntimeMethod::SessionInputOperationGet => {
+                #[derive(Deserialize)]
+                struct OperationQuery<'a> {
+                    id: &'a str,
+                }
+                let query = OperationQuery::deserialize(&request.params)
+                    .context("input operation identity is required")?;
+                serde_json::to_value(self.input_operation_receipt(query.id)?)?
+            }
             RuntimeMethod::SessionInputGet => {
                 serde_json::to_value(self.coordinator.submissions.snapshot()?)?
             }
@@ -177,11 +193,21 @@ impl SessionController {
                     Err(error) if inbox.is_terminal_failure(&error) => false,
                     Err(error) => {
                         let reason = crate::storage::error_message(&error);
-                        let _ = sink.send_event(SessionEvent {
-                            session_id: controller.catalog_request.read().await.harness_session_id.clone(),
-                            event: "provider_event".into(),
-                            payload: json!({"kind":"error","text":format!("Input delivery failed: {reason}")}),
-                        }).await;
+                        let _ = sink
+                            .send_event(SessionEvent {
+                                session_id: controller
+                                    .catalog_request
+                                    .read()
+                                    .await
+                                    .harness_session_id
+                                    .clone(),
+                                event: "provider_event".into(),
+                                payload: ProviderNotice::error(
+                                    format!("Input delivery failed: {reason}"),
+                                    None,
+                                ),
+                            })
+                            .await;
                         false
                     }
                 };
@@ -195,11 +221,11 @@ impl SessionController {
                             Some(Ok(_)) => {}
                             Some(Err(error)) => {
                                 let Some(controller) = owner.upgrade() else { break };
-                                controller.trace.record(controller.observer.session_id(), "local_work.observation_lost", json!({"job_id":error.id().to_string(),"cancelled":error.is_cancelled(),"panicked":error.is_panic()}));
+                                controller.trace.record(controller.observer.session_id(), "local_work.observation_lost", LostObservation { job_id:error.id().to_string(),cancelled:error.is_cancelled(),panicked:error.is_panic() });
                                 let _ = sink.send_event(SessionEvent {
                                     session_id: controller.catalog_request.read().await.harness_session_id.clone(),
                                     event: "provider_event".into(),
-                                    payload: json!({"kind":"error","code":"local_work_observation_lost","text":"Queued local work ended before its outcome could be observed"}),
+                                    payload: ProviderNotice::error("Queued local work ended before its outcome could be observed".into(),Some("local_work_observation_lost")),
                                 }).await;
                             }
                             None => {}
@@ -359,17 +385,15 @@ impl SessionController {
         self.trace.record(
             self.observer.session_id(),
             "plan.automatic_acceptance_stopped",
-            json!({"command_id":operation_id,"reason":"operation_already_finished"}),
+            AcceptanceStopped::OperationAlreadyFinished {
+                command_id: operation_id,
+            },
         );
         let _ = sink
             .send_event(SessionEvent {
                 session_id: self.observer.session_id().to_owned(),
                 event: "provider_event".into(),
-                payload: json!({
-                    "kind":"error",
-                    "code":"automatic_acceptance_stopped",
-                    "text":"Automatic plan acceptance stopped: this revision's acceptance already finished, so it was not submitted again. Accept the plan from the review, or run /plan accept off and /plan accept on to accept it as a new decision.",
-                }),
+                payload: ProviderNotice::error("Automatic plan acceptance stopped: this revision's acceptance already finished, so it was not submitted again. Accept the plan from the review, or run /plan accept off and /plan accept on to accept it as a new decision.".into(),Some("automatic_acceptance_stopped")),
             })
             .await;
     }
@@ -395,15 +419,22 @@ impl SessionController {
             match sender.complete().await {
                 Ok(outcome) => {
                     for event in outcome.events {
-                        if sink.send_event(event).await.is_err() { break; }
+                        if sink.send_event(event).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 Err(error) => {
-                    let _ = sink.send_event(SessionEvent {
-                        session_id: controller.observer.session_id().to_owned(),
-                        event: "provider_event".into(),
-                        payload: json!({"kind":"error","text":format!("Queue completion checks failed: {error}")}),
-                    }).await;
+                    let _ = sink
+                        .send_event(SessionEvent {
+                            session_id: controller.observer.session_id().to_owned(),
+                            event: "provider_event".into(),
+                            payload: ProviderNotice::error(
+                                format!("Queue completion checks failed: {error}"),
+                                None,
+                            ),
+                        })
+                        .await;
                 }
             }
             controller.coordinator.submissions.changed.notify_one();

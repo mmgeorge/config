@@ -271,7 +271,6 @@ fn stored_outcome(outcome: &ToolOutcome) -> activity::ToolOutcome {
 #[cfg(test)]
 mod tests {
     use forge_provider_api::InspectableArguments;
-    use serde_json::Value;
 
     use super::*;
 
@@ -303,7 +302,7 @@ mod tests {
             name: "read".to_owned(),
             title: "Read".to_owned(),
             semantics: Default::default(),
-            arguments: InspectableArguments::new(Value::Null),
+            arguments: InspectableArguments::absent(),
         };
         let opening = ToolOpening {
             native_item_id: ItemId::new("native-tool")?,

@@ -1840,30 +1840,42 @@ fn fixture_error(operation: ProviderOperation, kind: ProviderFailureKind) -> Pro
     ProviderError::failure(operation, kind)
 }
 
-/// Invoke one host-owned test tool through the normalized per-invocation callback.
+/// Read a structured tool result through the same provider callback as a live turn.
+pub async fn query_tool<T: serde::de::DeserializeOwned>(
+    request: &PromptRequest,
+    name: &str,
+    arguments: impl serde::Serialize,
+) -> anyhow::Result<T> {
+    let reply = call_tool(request, name, arguments).await?;
+    anyhow::ensure!(!reply.is_failure(), "{name} failed: {}", reply.text);
+    Ok(serde_json::from_str(&reply.text)?)
+}
+
+/// Return the host outcome and model-visible text without interpreting the output.
 pub async fn call_tool(
     request: &PromptRequest,
     name: &str,
-    arguments: serde_json::Value,
-) -> Result<serde_json::Value, ProviderError> {
+    arguments: impl serde::Serialize,
+) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
     if !request.tools.iter().any(|tool| tool.name == name) {
         return Err(fixture_error(
             ProviderOperation::TurnStart,
             ProviderFailureKind::Authorization,
         ));
     }
-    let output = request
+    request
         .provider_tools
-        .call(
+        .call_reply(
             &request.scope,
             forge_provider_api::control::ToolCall {
                 item_id: None,
                 id: forge_provider_api::control::ToolCallId::new(uuid::Uuid::new_v4().to_string())
                     .expect("fixture call identity is nonempty"),
                 name: name.to_owned(),
-                arguments: arguments.into(),
+                arguments: serde_json::to_value(arguments)
+                    .expect("mock tool arguments must serialize")
+                    .into(),
             },
         )
-        .await?;
-    Ok(serde_json::from_str(&output).unwrap_or_else(|_| serde_json::Value::String(output)))
+        .await
 }

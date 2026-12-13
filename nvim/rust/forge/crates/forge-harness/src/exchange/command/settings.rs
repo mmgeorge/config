@@ -3,6 +3,104 @@
 use super::SelectionChange;
 use serde::{Deserialize, Serialize};
 
+/// Apply a partial update using the same field types as the durable owner command.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigureSession {
+    /// Identify retries without persisting transport metadata in the patch.
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub operation_id: Option<String>,
+    #[serde(flatten)]
+    fields: SettingsFields,
+}
+
+impl ConfigureSession {
+    /// Select a model by its provider catalog identity.
+    pub fn model(mut self, model: &str) -> anyhow::Result<Self> {
+        self.fields.model = Some(ModelSelection::try_from(model.to_owned())?);
+        Ok(self)
+    }
+
+    /// Select a reasoning level by its provider catalog identity.
+    pub fn effort(mut self, effort: &str) -> anyhow::Result<Self> {
+        self.fields.effort = Some(EffortSelection::try_from(effort.to_owned())?);
+        Ok(self)
+    }
+
+    /// Apply the update to the active session's policy.
+    pub fn session_policy(mut self) -> Self {
+        self.fields.session_policy = true;
+        self
+    }
+
+    /// Replace the requested filesystem access policy.
+    pub fn access(mut self, access: crate::session::AccessPolicy) -> Self {
+        self.fields.access = Some(access);
+        self
+    }
+
+    /// Choose how to handle actions that have no matching permission rule.
+    pub fn approval_mode(mut self, mode: crate::session::ApprovalMode) -> Self {
+        self.fields.approval_mode = Some(mode);
+        self
+    }
+
+    /// Set deadlines for new tool calls and approval requests.
+    pub fn timeouts(
+        mut self,
+        tool: crate::session::InputTimeout,
+        approval: crate::session::InputTimeout,
+    ) -> Self {
+        self.fields.tool_timeout = Some(tool);
+        self.fields.approval_timeout = Some(approval);
+        self
+    }
+
+    /// Choose when the session should compact its context.
+    pub fn auto_compaction(mut self, policy: crate::session::AutoCompaction) -> Self {
+        self.fields.auto_compaction = Some(policy);
+        self
+    }
+
+    /// Control the availability of child delegation tools.
+    pub fn subagent_tools(mut self, enabled: bool) -> Self {
+        self.fields.subagent_tools = Some(enabled);
+        self
+    }
+
+    /// Select a positive limit on concurrent managed children.
+    pub fn subagent_limit(mut self, limit: usize) -> anyhow::Result<Self> {
+        self.fields.subagent_limit = Some(std::num::NonZeroUsize::try_from(limit)?.into());
+        Ok(self)
+    }
+
+    /// Control the availability of language server tools.
+    pub fn lsp_tools(mut self, enabled: bool) -> Self {
+        self.fields.lsp_tools = Some(enabled);
+        self
+    }
+
+    /// Control guide visibility in the transcript.
+    pub fn show_transcript_guides(mut self, enabled: bool) -> Self {
+        self.fields.show_transcript_guides = Some(enabled);
+        self
+    }
+
+    /// Validate the complete patch before allowing it to enter the owner's queue.
+    pub(crate) fn into_patch(self) -> anyhow::Result<(Option<String>, SessionConfigurationPatch)> {
+        Ok((self.operation_id, self.fields.try_into()?))
+    }
+}
+
+impl forge_protocol::RpcRequest for ConfigureSession {
+    const METHOD: &'static str = "session.active.configure";
+    type Response = crate::protocol::configuration::ConfigurationReceipt;
+}
+
 /// Retain an explicit, nonempty settings patch without caller-selected restart authority.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "SettingsFields", into = "SettingsFields")]
@@ -12,8 +110,27 @@ impl SessionConfigurationPatch {
     /// Normalize the restricted queued model selection without caller application/restart authority.
     pub(crate) fn queued_model(
         settings: super::QueuedModelSettings,
-    ) -> Result<Self, serde_json::Error> {
-        serde_json::from_value(settings.encode())
+    ) -> Result<Self, SettingsPatchError> {
+        let super::QueuedModelSettings {
+            model,
+            effort,
+            service_tier,
+            context_window,
+        } = settings;
+        SettingsFields {
+            model: model.map(ModelSelection::try_from).transpose()?,
+            effort: effort.map(EffortSelection::try_from).transpose()?,
+            service_tier,
+            context_window: match context_window {
+                SelectionChange::Keep => SelectionChange::Keep,
+                SelectionChange::Clear => SelectionChange::Clear,
+                SelectionChange::Set(value) => {
+                    SelectionChange::Set(ContextWindowSelection::try_from(value)?)
+                }
+            },
+            ..SettingsFields::default()
+        }
+        .try_into()
     }
     /// Require native authority only for invocation changes or provider-backed validation.
     pub(crate) fn requires_native_authority(&self) -> bool {
@@ -91,9 +208,17 @@ impl SessionConfigurationPatch {
         }
     }
 
-    /// Encode the existing host reducer's configuration shape during its migration.
-    pub(crate) fn encode_legacy(&self) -> Result<serde_json::Value, serde_json::Error> {
-        serde_json::to_value(&self.0)
+    /// Hand the reducer an independent copy, leaving the recorded request unchanged.
+    pub(crate) fn fields(&self) -> SettingsFields {
+        self.0.clone()
+    }
+
+    /// Retry only the latest authoritative settings revision.
+    pub(crate) fn application(revision: u64) -> Self {
+        Self(SettingsFields {
+            settings_revision: Some(revision),
+            ..Default::default()
+        })
     }
 }
 
@@ -221,7 +346,7 @@ macro_rules! catalog_selection {
         #[doc = $description]
         #[derive(Clone, Debug, Deserialize, Serialize)]
         #[serde(try_from = "String", into = "String")]
-        struct $name(String);
+        pub(crate) struct $name(pub(crate) String);
 
         impl TryFrom<String> for $name {
             type Error = SettingsPatchError;
@@ -260,7 +385,7 @@ catalog_selection!(
 /// Retain a validated override for future review-question interactions, independent of root execution.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "QuestionModelFields")]
-struct QuestionModelSelection {
+pub(crate) struct QuestionModelSelection {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<ModelSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,7 +396,7 @@ struct QuestionModelSelection {
 
 impl QuestionModelSelection {
     /// Encode already-validated open catalog identities for the existing question-model store.
-    fn to_legacy(&self) -> crate::settings::AskModel {
+    pub(crate) fn to_legacy(&self) -> crate::settings::AskModel {
         crate::settings::AskModel {
             model: self.model.clone().map(String::from),
             effort: self.effort.clone().map(String::from),
@@ -316,146 +441,176 @@ struct QuestionModelFields {
 /// Decode only supported settings; restart/resume and native payloads are never accepted.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-struct SettingsFields {
+pub(crate) struct SettingsFields {
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    model: Option<ModelSelection>,
+    pub(crate) model: Option<ModelSelection>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    effort: Option<EffortSelection>,
+    pub(crate) effort: Option<EffortSelection>,
     #[serde(
         deserialize_with = "decode_selection",
         serialize_with = "encode_selection",
         skip_serializing_if = "keep_selection"
     )]
-    context_window: SelectionChange<ContextWindowSelection>,
+    pub(crate) context_window: SelectionChange<ContextWindowSelection>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    service_tier: Option<crate::provider::ServiceTier>,
+    pub(crate) service_tier: Option<crate::provider::ServiceTier>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    access: Option<crate::session::AccessPolicy>,
+    pub(crate) access: Option<crate::session::AccessPolicy>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    approval_mode: Option<crate::session::ApprovalMode>,
+    pub(crate) approval_mode: Option<crate::session::ApprovalMode>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    shell: Option<crate::session::CheckShell>,
+    pub(crate) shell: Option<crate::session::CheckShell>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    auto_compaction: Option<crate::session::AutoCompaction>,
+    pub(crate) auto_compaction: Option<crate::session::AutoCompaction>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    check_timing: Option<crate::checks::CheckTiming>,
+    pub(crate) check_timing: Option<crate::checks::CheckTiming>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    automatic_checks: Option<bool>,
+    pub(crate) automatic_checks: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    approval_timeout: Option<crate::session::InputTimeout>,
+    pub(crate) approval_timeout: Option<crate::session::InputTimeout>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    tool_timeout: Option<crate::session::InputTimeout>,
+    pub(crate) tool_timeout: Option<crate::session::InputTimeout>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    subagent_tools: Option<bool>,
+    pub(crate) subagent_tools: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    subagent_limit: Option<crate::agent::SubagentLimit>,
+    pub(crate) subagent_limit: Option<crate::agent::SubagentLimit>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    lsp_tools: Option<bool>,
+    pub(crate) lsp_tools: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    session_tools: Option<bool>,
+    pub(crate) session_tools: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    status_thoughts: Option<bool>,
+    pub(crate) status_thoughts: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    show_token_usage: Option<bool>,
+    pub(crate) show_token_usage: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    show_context_growth: Option<bool>,
+    pub(crate) show_context_growth: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    show_transcript_guides: Option<bool>,
+    pub(crate) show_transcript_guides: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    plan_executor_enabled: Option<bool>,
+    pub(crate) plan_executor_enabled: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    plan_executor_model: Option<ModelSelection>,
+    pub(crate) plan_executor_model: Option<ModelSelection>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    plan_executor_effort: Option<EffortSelection>,
+    pub(crate) plan_executor_effort: Option<EffortSelection>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    plan_compact: Option<bool>,
+    pub(crate) plan_compact: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    settings_revision: Option<u64>,
+    pub(crate) settings_revision: Option<u64>,
     #[serde(
         deserialize_with = "decode_selection",
         serialize_with = "encode_selection",
         skip_serializing_if = "keep_selection"
     )]
-    ask_model: SelectionChange<QuestionModelSelection>,
+    pub(crate) ask_model: SelectionChange<QuestionModelSelection>,
     /// Audit labels are presentation metadata, never authority for replacement decisions.
     #[serde(
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    setting_fields: Option<Vec<String>>,
-    session_policy: bool,
+    pub(crate) setting_fields: Option<Vec<String>>,
+    pub(crate) session_policy: bool,
+}
+
+impl SettingsFields {
+    /// Overlay a saved workspace configuration on an explicit update, preserving unselected fields.
+    pub(crate) fn apply_defaults(
+        &mut self,
+        desired: &crate::settings::PortableSettings,
+        native_compact: bool,
+    ) {
+        self.shell = Some(desired.shell.unwrap_or_default());
+        self.plan_compact = Some(desired.plan_compact.unwrap_or(false) && native_compact);
+        self.approval_timeout = Some(desired.approval_timeout.unwrap_or_default());
+        self.tool_timeout = Some(desired.tool_timeout.unwrap_or_default());
+        self.subagent_limit = Some(desired.subagent_limit.unwrap_or_default());
+        self.approval_mode = desired.approval_mode.or(self.approval_mode);
+        if let Some(policy) = &desired.auto_compaction {
+            self.auto_compaction = Some(policy.clone());
+        }
+        self.check_timing = desired.check_timing.or(self.check_timing);
+        self.automatic_checks = desired.automatic_checks.or(self.automatic_checks);
+        self.subagent_tools = desired.subagent_tools.or(self.subagent_tools);
+        self.lsp_tools = desired.lsp_tools.or(self.lsp_tools);
+        self.session_tools = desired.session_tools.or(self.session_tools);
+        self.status_thoughts = desired.status_thoughts.or(self.status_thoughts);
+        self.show_token_usage = desired.show_token_usage.or(self.show_token_usage);
+        self.show_context_growth = desired.show_context_growth.or(self.show_context_growth);
+        self.show_transcript_guides = desired
+            .show_transcript_guides
+            .or(self.show_transcript_guides);
+    }
 }
 
 /// Reject explicit null for settings that have no clear/inherit operation.

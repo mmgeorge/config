@@ -762,13 +762,35 @@ fn serialize_recovery<Serializer: serde::Serializer>(
     record: &Option<RecoveryRecord>,
     serializer: Serializer,
 ) -> std::result::Result<Serializer::Ok, Serializer::Error> {
-    match record {
-        None => serializer.serialize_none(),
-        Some(record) => {
-            let mut wire = serde_json::to_value(record).map_err(serde::ser::Error::custom)?;
-            wire["resource"]["number"] =
-                serde_json::Value::String(record.resource.number.to_string());
-            wire.serialize(serializer)
-        }
+    use serde::ser::SerializeStruct;
+    #[derive(Serialize)]
+    struct NotificationResource<'a> {
+        repository: &'a forge_github::model::GithubRepositoryId,
+        kind: RecoveryResourceKind,
+        number: String,
     }
+    let Some(RecoveryRecord {
+        version,
+        resource,
+        capture,
+        reserved_bytes,
+        state,
+        confirmed_steps,
+    }) = record
+    else {
+        return serializer.serialize_none();
+    };
+    let resource = NotificationResource {
+        repository: &resource.repository,
+        kind: resource.kind,
+        number: resource.number.to_string(),
+    };
+    let mut wire = serializer.serialize_struct("RecoveryRecord", 6)?;
+    wire.serialize_field("version", version)?;
+    wire.serialize_field("resource", &resource)?;
+    wire.serialize_field("capture", capture)?;
+    wire.serialize_field("reserved_bytes", reserved_bytes)?;
+    wire.serialize_field("state", state)?;
+    wire.serialize_field("confirmed_steps", confirmed_steps)?;
+    wire.end()
 }

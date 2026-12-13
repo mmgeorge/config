@@ -34,10 +34,20 @@ pub(super) struct Target {
 #[derive(Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
-    #[serde(default)]
-    metadata: serde_json::Value,
+    metadata: Option<WorkspaceMetadata>,
     workspace_members: Vec<String>,
     packages: Vec<RawPackage>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceMetadata {
+    forge: Option<ForgeMetadata>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct ForgeMetadata {
+    package_scoped_nextest: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +75,14 @@ impl WorkspaceModel {
     ) -> Result<Self, AdapterError> {
         let metadata: Metadata = serde_json::from_str(json)
             .map_err(|error| AdapterError::Protocol(format!("Cargo metadata: {error}")))?;
+        Self::from_metadata(metadata, build, read)
+    }
+
+    fn from_metadata(
+        metadata: Metadata,
+        build: &BuildArguments,
+        read: &impl Fn(&Path) -> Result<String, std::io::Error>,
+    ) -> Result<Self, AdapterError> {
         let mut packages = Vec::new();
         for package in metadata.packages {
             if !metadata.workspace_members.contains(&package.id) {
@@ -113,8 +131,8 @@ impl WorkspaceModel {
             root: metadata.workspace_root,
             package_scoped_nextest: metadata
                 .metadata
-                .pointer("/forge/package-scoped-nextest")
-                .and_then(serde_json::Value::as_bool)
+                .and_then(|workspace| workspace.forge)
+                .and_then(|forge| forge.package_scoped_nextest)
                 .unwrap_or(false),
             packages,
         })
@@ -221,12 +239,23 @@ mod tests {
     fn library_output_kinds_share_one_binary_identity() {
         let build = BuildArguments::parse(&["--lib".into()]).unwrap();
         for kind in ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"] {
-            let json = serde_json::json!({
-                "workspace_root":"repo", "workspace_members":["id"],
-                "packages":[{"id":"id", "name":"package", "manifest_path":"repo/Cargo.toml",
-                    "targets":[{"name":"custom_name", "kind":[kind], "src_path":"repo/src/lib.rs", "test":false}]}]
-            });
-            let workspace = WorkspaceModel::parse(&json.to_string(), &build, &|_| {
+            let metadata = Metadata {
+                workspace_root: "repo".into(),
+                metadata: Default::default(),
+                workspace_members: vec!["id".into()],
+                packages: vec![RawPackage {
+                    id: "id".into(),
+                    name: "package".into(),
+                    manifest_path: "repo/Cargo.toml".into(),
+                    targets: vec![RawTarget {
+                        name: "custom_name".into(),
+                        kind: vec![kind.into()],
+                        src_path: "repo/src/lib.rs".into(),
+                        test: false,
+                    }],
+                }],
+            };
+            let workspace = WorkspaceModel::from_metadata(metadata, &build, &|_| {
                 panic!("no manifest read needed")
             })
             .unwrap();

@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
@@ -115,9 +116,7 @@ function M.new(view, result, render)
     local host_generation = client.host_is_accepting() and client.host_get_generation() or nil
     local token = {}
     pending[id] = token
-    client.request({ session_id = view.session.id, method = "session.transcript.detail.get",
-      params = { target = target, width = width.capture(window) },
-    }, function(detail, failure)
+    rpc.session.transcript_detail_get(view.session.id, { target = target, width = width.capture(window) }, function(detail, failure)
       if not displayed() or request_generation ~= revision
         or (host_generation and client.host_get_generation() ~= host_generation)
         or pending[id] ~= token or target_by_block[id] ~= target then return end

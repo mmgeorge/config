@@ -1,13 +1,34 @@
 use super::{Client, initialize, service};
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use forge_harness::protocol::configuration::{
+    ConfigurationState, ConfigureSession, PermissionChange, PermissionCommand,
+};
+use forge_harness::protocol::settings::{
+    ConfigureTimeouts, GetSettings, ProviderDefaults, SettingsReply, SettingsTarget, UpdateSettings,
+};
+use forge_harness::settings::{PortableSettings, SettingScope};
+use forge_harness::{
+    protocol::session::{ListSessions, NewSessionRequest, ResumeSession},
+    session::{ApprovalMode, WriteScope},
+};
+use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 /// A feature edit is visible immediately but takes effect only on the next host launch.
 #[tokio::test]
 async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()> {
     let fixture = tempfile::tempdir()?;
-    let query = json!({"provider_features_only":true});
+    let enable = |provider, feature: &str| {
+        UpdateSettings::provider(
+            provider,
+            0,
+            ProviderDefaults {
+                features: Some([(feature.to_owned(), true)].into()),
+                ..ProviderDefaults::default()
+            },
+        )
+    };
     for restarted in [false, true] {
         let host = service();
         host.initialize_services(1, initialize(&fixture)?).await?;
@@ -15,14 +36,7 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
         if !restarted {
             for (provider, feature) in [("copilot", "async_compaction"), ("codex", "goals")] {
                 let error = client
-                    .call(
-                        None,
-                        "settings.update",
-                        json!({
-                            "provider":provider, "expected_revision":0,
-                            "provider_settings":{"features":{(feature):true}}
-                        }),
-                    )
+                    .rpc(None, enable(provider, feature))
                     .await
                     .unwrap_err();
                 assert!(
@@ -31,49 +45,55 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
                 );
             }
             client
-                .call(
-                    None,
-                    "settings.update",
-                    json!({
-                        "provider":"codex","expected_revision":0,
-                        "provider_settings":{"features":{"async_compaction":true}}
-                    }),
-                )
+                .rpc(None, enable("codex", "async_compaction"))
                 .await?;
         }
-        let settings = client.call(None, "settings.get", query.clone()).await?;
-        assert_eq!(settings["revision"], 1);
-        let feature = settings["provider_features"]
-            .as_array()
-            .context("missing features")?
+        let query = GetSettings {
+            provider_features_only: true,
+            ..GetSettings::default()
+        };
+        let SettingsReply::Features(settings) = client.rpc(None, query).await? else {
+            anyhow::bail!("missing features")
+        };
+        assert_eq!(settings.revision, 1);
+        let feature = settings
+            .provider_features
             .iter()
-            .find(|row| row["provider"] == "codex" && row["feature"]["id"] == "async_compaction")
+            .find(|row| row.provider == "codex" && row.feature.id == "async_compaction")
             .context("missing compaction feature")?;
-        assert_eq!(feature["saved"], true);
-        assert_eq!(feature["running"], restarted);
+        assert!(feature.saved);
+        assert_eq!(feature.running, restarted);
         host.sessions.shutdown(Duration::from_secs(5)).await?;
     }
     Ok(())
 }
 
+fn mock_defaults() -> GetSettings {
+    GetSettings {
+        target: SettingsTarget {
+            provider: Some("mock".into()),
+            workspace: None,
+        },
+        ..GetSettings::default()
+    }
+}
+
 async fn set_defaults(
     client: &mut Client,
-    revision: &Value,
-    desired: Value,
-    provider: Value,
+    revision: u64,
+    desired: PortableSettings,
+    provider: ProviderDefaults,
 ) -> Result<()> {
     let saved = client
-        .call(
+        .rpc(
             None,
-            "settings.update",
-            json!({
-                "scope":"global", "expected_revision":revision, "desired":desired
-            }),
+            UpdateSettings::portable(SettingScope::Global, revision, desired),
         )
         .await?;
-    client.call(None, "settings.update", json!({
-        "provider":"mock", "expected_revision":saved["revision"], "provider_settings":provider
-    })).await?;
+    let revision = saved.revision.context("missing saved revision")?;
+    client
+        .rpc(None, UpdateSettings::provider("mock", revision, provider))
+        .await?;
     Ok(())
 }
 
@@ -83,32 +103,38 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     let host = service();
     host.initialize_services(1, initialize(&fixture)?).await?;
     let mut client = Client::new(&host);
-    let defaults = client
-        .call(
-            None,
-            "settings.get",
-            json!({"provider":"mock","include_models":true}),
-        )
-        .await?;
-    assert!(defaults["model_catalog"]["models"].is_array());
+    let query = GetSettings {
+        include_models: true,
+        ..mock_defaults()
+    };
+    let defaults = client.rpc(None, query).await?.settings()?;
+    assert!(defaults.model_catalog.is_some());
     set_defaults(
         &mut client,
-        &defaults["revision"],
-        json!({"approval_mode":"deny","subagent_limit":12,"show_token_usage":false}),
-        json!({"model":"mock-model","effort":"low"}),
+        defaults.revision,
+        PortableSettings {
+            approval_mode: Some(ApprovalMode::Deny),
+            subagent_limit: Some(NonZeroUsize::try_from(12usize)?.into()),
+            show_token_usage: Some(false),
+            ..PortableSettings::default()
+        },
+        ProviderDefaults {
+            model: Some("mock-model".into()),
+            effort: Some("low".into()),
+            ..ProviderDefaults::default()
+        },
     )
     .await?;
-    let sessions = client
-        .call(None, "session.list", json!({"scope":"all"}))
-        .await?;
-    assert_eq!(sessions, json!([]));
+    let sessions = client.rpc(None, ListSessions::all()).await?;
+    assert!(sessions.is_empty());
     let opened = host.open_session(2, initialize(&fixture)?).await?;
-    let initial = opened.result().context("missing initial snapshot")?;
-    assert_eq!(initial["subagent_limit"], 12);
-    assert_eq!(initial["show_token_usage"], false);
-    assert_eq!(initial["session"]["approval_mode"], "deny");
-    assert_eq!(initial["session"]["model"], "mock-model");
-    assert_eq!(initial["session"]["effort"], "low");
+    let initial: forge_harness::protocol::session::SessionSnapshot =
+        serde_json::from_value(opened.result().context("missing initial snapshot")?.clone())?;
+    assert_eq!(initial.subagent_limit, 12);
+    assert_eq!(initial.show_token_usage, Some(false));
+    assert_eq!(initial.session.approval_mode, ApprovalMode::Deny);
+    assert_eq!(initial.session.model, "mock-model");
+    assert_eq!(initial.session.effort, "low");
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
@@ -117,49 +143,71 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
     let mut test = forge_test::Test::new().await?;
     let client = &mut test.client;
     let session = test.session.as_str();
-    let defaults = client
-        .call(None, "settings.get", json!({"provider":"mock"}))
-        .await?;
+    let defaults = client.rpc(None, mock_defaults()).await?.settings()?;
     set_defaults(
         client,
-        &defaults["revision"],
-        json!({"approval_mode":"deny"}),
-        json!({"effort":"low"}),
+        defaults.revision,
+        PortableSettings {
+            approval_mode: Some(ApprovalMode::Deny),
+            ..PortableSettings::default()
+        },
+        ProviderDefaults {
+            effort: Some("low".into()),
+            ..ProviderDefaults::default()
+        },
     )
     .await?;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.configure",
-            json!({"approval_mode":"deny","effort":"high"}),
+            ConfigureSession::default()
+                .approval_mode(forge_harness::session::ApprovalMode::Deny)
+                .effort("high")?,
         )
         .await?;
-    let inherited = client.call(Some(session), "session.new", json!({})).await?;
-    assert_eq!(inherited["session"]["effort"], "high");
-    let global = client
-        .call(None, "settings.get", json!({"provider":"mock"}))
+    let inherited = client
+        .rpc(Some(session), NewSessionRequest::default())
         .await?;
-    assert_eq!(global["provider"]["effort"], "low");
+    assert_eq!(inherited.session.effort, "high");
+    let global = client.rpc(None, mock_defaults()).await?.settings()?;
+    assert_eq!(
+        global
+            .provider
+            .context("missing provider")?
+            .effort
+            .as_deref(),
+        Some("low")
+    );
     set_defaults(
         client,
-        &global["revision"],
-        json!({"approval_mode":"ask","subagent_limit":20}),
-        json!({"effort":"medium"}),
+        global.revision,
+        PortableSettings {
+            approval_mode: Some(ApprovalMode::Ask),
+            subagent_limit: Some(NonZeroUsize::try_from(20usize)?.into()),
+            ..PortableSettings::default()
+        },
+        ProviderDefaults {
+            effort: Some("medium".into()),
+            ..ProviderDefaults::default()
+        },
     )
     .await?;
     let resumed = client
-        .call(
+        .rpc(
             Some(session),
-            "session.resume",
-            json!({"session_id":session}),
+            ResumeSession {
+                session_id: session.to_owned(),
+            },
         )
         .await?;
-    assert_eq!(resumed["session"]["approval_mode"], "deny");
-    assert_eq!(resumed["session"]["effort"], "high");
-    let next = client.call(Some(session), "session.new", json!({})).await?;
-    assert_eq!(next["subagent_limit"], 20);
-    assert_eq!(next["session"]["approval_mode"], "ask");
-    assert_eq!(next["session"]["effort"], "medium");
+    assert_eq!(resumed.session.approval_mode, ApprovalMode::Deny);
+    assert_eq!(resumed.session.effort, "high");
+    let next = client
+        .rpc(Some(session), NewSessionRequest::default())
+        .await?;
+    assert_eq!(next.subagent_limit, 20);
+    assert_eq!(next.session.approval_mode, ApprovalMode::Ask);
+    assert_eq!(next.session.effort, "medium");
     test.shutdown().await
 }
 
@@ -170,69 +218,79 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     let client = &mut test.client;
     let id = test.session.as_str();
     let session = Some(id);
-    let timeout = json!({"amount":45,"unit":"s"});
+    let timeout = InputTimeout {
+        amount: 45,
+        unit: TimeoutUnit::S,
+    };
     client
-        .call(
+        .rpc(
             session,
-            "session.active.input.timeout.configure",
-            json!({"approval_timeout":timeout}),
+            ConfigureTimeouts {
+                approval_timeout: Some(timeout),
+                tool_timeout: None,
+            },
         )
         .await?;
-    let permission = "session.active.command.apply";
-    let toggle = json!({"action":"permission","change":{"kind":"enable_yolo"}});
+    let toggle = PermissionCommand::new(PermissionChange::ToggleYolo);
     for _ in 0..2 {
-        let changed = client.call(session, permission, toggle.clone()).await?;
-        assert_eq!(changed["state"], "completed", "{changed}");
+        let changed = client.rpc(session, toggle.clone()).await?;
+        assert_eq!(changed.state, ConfigurationState::Completed, "{changed:?}");
     }
-    let resume = json!({"session_id":id});
-    let snapshot = client
-        .call(session, "session.resume", resume.clone())
-        .await?;
-    let mut access = snapshot["session"]["access"].clone();
-    access["write_access"] = json!("workspace");
+    let resume = ResumeSession {
+        session_id: id.into(),
+    };
+    let snapshot = client.rpc(session, resume.clone()).await?;
+    let mut access = snapshot.session.access;
+    access.write_access = WriteScope::Workspace;
     client
-        .call(
+        .rpc(
             session,
-            "session.active.configure",
-            json!({
-                "access":access,"subagent_limit":24,"show_transcript_guides":false
-            }),
+            ConfigureSession::default()
+                .access(access)
+                .subagent_limit(24)?
+                .show_transcript_guides(false),
         )
         .await?;
     let changed = client
-        .call(
+        .rpc(
             session,
-            permission,
-            json!({
-                "action":"permission","change":{"kind":"set_approval","mode":"ask"}
+            PermissionCommand::new(PermissionChange::SetApproval {
+                mode: ApprovalMode::Ask,
             }),
         )
         .await?;
-    assert_eq!(changed["state"], "completed", "{changed}");
-    let current = client.call(session, "session.resume", resume).await?;
-    assert_eq!(current["session"]["access"]["write_access"], "workspace");
-    assert_eq!(current["access_preference"]["write_access"], "workspace");
-    assert_eq!(current["session"]["approval_timeout"], timeout);
-    assert_eq!(current["subagent_limit"], 24);
-    assert_eq!(current["show_transcript_guides"], false);
-    let saved = client.call(session, "settings.get", json!({})).await?;
-    for (key, expected) in [
-        ("subagent_limit", json!(24)),
-        ("show_transcript_guides", json!(false)),
-        ("approval_timeout", timeout),
-    ] {
-        assert_eq!(saved["layers"]["session"][key], expected, "{key}");
-        assert!(saved["layers"]["global"][key].is_null(), "{key}");
-    }
-    let sibling = client.call(session, "session.new", json!({})).await?;
-    assert_eq!(sibling["show_transcript_guides"], true);
-    assert_eq!(sibling["subagent_limit"], 8);
-    let sibling_id = sibling["session"]["id"]
-        .as_str()
-        .context("missing sibling ID")?;
+    assert_eq!(changed.state, ConfigurationState::Completed, "{changed:?}");
+    let current = client.rpc(session, resume).await?;
+    assert_eq!(current.session.access.write_access, WriteScope::Workspace);
+    assert_eq!(
+        current.access_preference.write_access,
+        WriteScope::Workspace
+    );
+    assert_eq!(current.session.approval_timeout, timeout);
+    assert_eq!(current.subagent_limit, 24);
+    assert!(!current.show_transcript_guides);
+    let saved = client
+        .rpc(session, GetSettings::default())
+        .await?
+        .settings()?;
+    let layers = saved.layers;
+    assert_eq!(
+        layers.session.subagent_limit,
+        Some(NonZeroUsize::try_from(24usize)?.into())
+    );
+    assert_eq!(layers.session.show_transcript_guides, Some(false));
+    assert_eq!(layers.session.approval_timeout, Some(timeout));
+    assert!(layers.global.subagent_limit.is_none());
+    assert!(layers.global.show_transcript_guides.is_none());
+    assert!(layers.global.approval_timeout.is_none());
+    let sibling = client.rpc(session, NewSessionRequest::default()).await?;
+    assert!(sibling.show_transcript_guides);
+    assert_eq!(sibling.subagent_limit, 8);
+    let sibling_id = sibling.session.id.as_str();
     let other = client
-        .call(Some(sibling_id), "settings.get", json!({}))
-        .await?;
-    assert!(other["desired"]["approval_timeout"].is_null());
+        .rpc(Some(sibling_id), GetSettings::default())
+        .await?
+        .settings()?;
+    assert!(other.desired.approval_timeout.is_none());
     test.shutdown().await
 }

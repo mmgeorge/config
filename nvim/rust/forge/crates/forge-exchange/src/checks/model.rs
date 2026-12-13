@@ -756,13 +756,6 @@ impl PreparedCheckRun {
     }
 }
 
-#[cfg(test)]
-impl CommandCheck<CheckCommand> {
-    pub fn into_record(self) -> CommandCheck {
-        self.map_context(Some)
-    }
-}
-
 impl TryFrom<CheckRun> for PreparedCheckRun {
     type Error = anyhow::Error;
     fn try_from(mut run: CheckRun) -> anyhow::Result<Self> {

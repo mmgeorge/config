@@ -18,6 +18,12 @@ use forge_github::remote::{
 use forge_github::service::{GithubService, IssueOperation};
 use forge_github::sync::SyncRequest;
 
+#[derive(serde::Deserialize)]
+struct PublishedSnapshot {
+    issue_count: usize,
+    revision: u64,
+}
+
 #[derive(Default)]
 struct RemoteFixture {
     page: Mutex<VecDeque<Result<IssuePage, RemoteFailure>>>,
@@ -71,9 +77,9 @@ impl GithubRemote for RemoteFixture {
             let count = std::fs::read(path)
                 .ok()
                 .map(|bytes| {
-                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["issue_count"]
-                        .as_u64()
-                        .unwrap() as usize
+                    serde_json::from_slice::<PublishedSnapshot>(&bytes)
+                        .unwrap()
+                        .issue_count
                 })
                 .unwrap_or(0);
             self.observed_count.lock().unwrap().push(count);
@@ -258,11 +264,8 @@ async fn automatic_refresh_restores_missing_snapshot_without_network_access() ->
         assert!(!outcome.refreshed);
         assert_eq!(remote.request.lock().unwrap().len(), 1);
     }
-    let published: serde_json::Value = serde_json::from_slice(&std::fs::read(&request.snapshot)?)?;
-    assert_eq!(
-        published["revision"].as_u64(),
-        Some(store.read_state()?.revision)
-    );
+    let published: PublishedSnapshot = serde_json::from_slice(&std::fs::read(&request.snapshot)?)?;
+    assert_eq!(published.revision, store.read_state()?.revision);
     assert_drained(&service).await;
     Ok(())
 }

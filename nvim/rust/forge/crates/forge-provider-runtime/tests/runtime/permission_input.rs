@@ -1,14 +1,59 @@
 use forge_provider_api::permissions::PermissionTarget;
 use forge_provider_runtime::permission_input::normalize_permission_payload;
-use serde_json::json;
+#[derive(serde::Serialize)]
+struct AccessRequest {
+    permissions: Permissions,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Permissions {
+    file_system: FileSystem,
+    network: bool,
+}
+
+#[derive(serde::Serialize)]
+struct FileSystem {
+    read: Vec<&'static str>,
+    write: Vec<Option<&'static str>>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolRequest {
+    tool_call: ToolCall,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ToolCall {
+    Execute {
+        #[serde(rename = "rawInput")]
+        raw_input: Command,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct Command {
+    command: &'static str,
+}
 
 /// Preserve known operations and reject any malformed member of a permission set.
 #[test]
 fn structured_targets_preserve_complete_operations() {
     assert_eq!(
-        normalize_permission_payload(&json!({
-            "permissions":{"fileSystem":{"read":["one"],"write":["two",null]},"network":true}
-        })),
+        normalize_permission_payload(
+            &serde_json::to_value(AccessRequest {
+                permissions: Permissions {
+                    file_system: FileSystem {
+                        read: vec!["one"],
+                        write: vec![Some("two"), None]
+                    },
+                    network: true,
+                }
+            })
+            .unwrap()
+        ),
         vec![
             PermissionTarget::Read { path: "one".into() },
             PermissionTarget::Write { path: "two".into() },
@@ -17,9 +62,16 @@ fn structured_targets_preserve_complete_operations() {
         ]
     );
     assert_eq!(
-        normalize_permission_payload(&json!({
-            "toolCall":{"kind":"execute","rawInput":{"command":"echo safe"}}
-        })),
+        normalize_permission_payload(
+            &serde_json::to_value(ToolRequest {
+                tool_call: ToolCall::Execute {
+                    raw_input: Command {
+                        command: "echo safe"
+                    },
+                }
+            })
+            .unwrap()
+        ),
         vec![PermissionTarget::Command {
             command: "echo safe".into(),
             shell: None

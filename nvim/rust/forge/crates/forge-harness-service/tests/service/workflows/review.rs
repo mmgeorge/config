@@ -1,4 +1,5 @@
 //! Exercise saved plan projection through editor document requests.
+use super::super::plan_review::OpenReview;
 use super::*;
 use forge_buffer::{
     block::{BufferBlock, TextPosition},
@@ -10,6 +11,7 @@ use forge_harness::{
     buffer::session::PresentationRequest,
     plan::{PlanFileStore, PlanRecord, PlanState},
 };
+use serde::{Deserialize, Serialize};
 
 use forge_plan::{DeclarationDesign, DeclarationFile, FunctionBehavior, FunctionBody};
 
@@ -22,11 +24,30 @@ fn save_revision(
     let files = PlanFileStore::new(&data, root.path())?;
     let path = files.create_working_document(session, "review", plan)?;
     let (_, _, digest) = files.submit_document_revision(session, "review", 1, 1)?;
-    let saved: PlanRecord = serde_json::from_value(json!({
-        "id":"review","session_id":session,"request":plan.prompt,"state":PlanState::AwaitingReview,
-        "working_path":path,"document_version":1,"model_revision":1,"submitted_version":1,
-        "user_revision":0,"review_digest":digest,"created_at_ms":1,"updated_at_ms":1
-    }))?;
+    let saved = PlanRecord {
+        id: "review".into(),
+        session_id: session.into(),
+        request: plan.prompt.clone(),
+        title: String::new(),
+        state: PlanState::AwaitingReview,
+        working_path: path.to_string_lossy().into_owned(),
+        document_version: 1,
+        model_revision: 1,
+        submitted_version: Some(1),
+        user_revision: 0,
+        review_digest: Some(digest.clone()),
+        accepted_revision: None,
+        accepted_digest: None,
+        manual_changes: Vec::new(),
+        unplaced_review_comments: Vec::new(),
+        elicitation: None,
+        review: None,
+        question_ledger: Default::default(),
+        generation: Default::default(),
+        validation_warning: Vec::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
     #[expect(
         clippy::disallowed_methods,
         reason = "seed one saved revision without running a model turn"
@@ -61,6 +82,17 @@ fn open(
     }
 }
 
+#[derive(Deserialize)]
+struct ReviewUpdate {
+    jump: Option<Jump>,
+    patch: Option<BufferPatch>,
+}
+
+#[derive(Deserialize)]
+struct Jump {
+    block: BlockId,
+}
+
 struct Review {
     test: Test,
     digest: String,
@@ -75,8 +107,12 @@ impl Review {
         Ok(Self { test, digest, plan })
     }
 
-    async fn request(&self, request: PresentationRequest) -> Result<Value> {
-        self.test
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        request: PresentationRequest,
+    ) -> Result<T> {
+        let response = self
+            .test
             .client
             .service
             .document(
@@ -84,12 +120,13 @@ impl Review {
                 request,
                 &self.test.client.sink,
             )
-            .await
+            .await?;
+        Ok(serde_json::from_value(response)?)
     }
 
     async fn snapshot(&self, name: &str) -> Result<BufferSnapshot> {
-        let result = self.request(open(name, &self.digest, &self.plan)).await?;
-        Ok(serde_json::from_value(result["snapshot"].clone())?)
+        let result: OpenReview = self.request(open(name, &self.digest, &self.plan)).await?;
+        Ok(result.snapshot)
     }
 
     async fn mark(
@@ -105,7 +142,7 @@ impl Review {
         {
             input.position = target.range.start;
         }
-        self.request(PresentationRequest::PlanAction {
+        self.request::<serde::de::IgnoredAny>(PresentationRequest::PlanAction {
             input,
             selected_blocks: Some(blocks.iter().map(|block| block.id.clone()).collect()),
         })
@@ -267,7 +304,7 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
     let review = Review::save(Test::new().await?, narrative_example()?)?;
     let snapshot = review.snapshot("fence-review").await?;
     let before = highlighted_fence(&snapshot)?;
-    let response = review
+    let response: ReviewUpdate = review
         .request(PresentationRequest::PlanView {
             document: snapshot.document.clone(),
             view: ViewId("plan".into()),
@@ -277,7 +314,7 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
             }),
         })
         .await?;
-    let patch: BufferPatch = serde_json::from_value(response["patch"].clone())?;
+    let patch = response.patch.context("missing reflow patch")?;
     assert_ne!(patch.next_rows, patch.base_rows);
     let reflowed = apply_snapshot_reference(&snapshot, &patch)?;
     let after = highlighted_fence(&reflowed)?;
@@ -409,12 +446,18 @@ async fn saved_signature_retains_the_baseline_comment_anchor() -> Result<()> {
             .count(),
         1
     );
+    #[derive(Serialize)]
+    struct Signature<'a> {
+        baseline: &'a [forge_buffer::block::Conceal],
+        signature: &'a [forge_buffer::block::Gutter],
+    }
+    let signature = Signature {
+        baseline: &baseline.metadata.conceal,
+        signature: &app.metadata.gutter,
+    };
     forge_test_support::protocol::assert_matches_recording(
         "plan-review-behavior-signature.json",
-        &json!({
-            "baseline": baseline.metadata.conceal,
-            "signature": app.metadata.gutter,
-        }),
+        &serde_json::to_value(signature)?,
     );
     review.test.shutdown().await
 }
@@ -459,13 +502,16 @@ async fn change_navigation_jumps_to_the_revised_parameter() -> Result<()> {
         .find(|target| target.range.start <= input.position && input.position < target.range.end)
         .context("missing Change navigation target")?;
     input.target = Some(target.id.clone());
-    let destination = review
+    let destination: ReviewUpdate = review
         .request(PresentationRequest::PlanAction {
             input,
             selected_blocks: None,
         })
         .await?;
-    assert_eq!(destination["jump"]["block"], parameter.id.0);
+    assert_eq!(
+        destination.jump.context("missing navigation")?.block,
+        parameter.id
+    );
     review.test.shutdown().await
 }
 
@@ -565,14 +611,17 @@ fn expanded_bodies() -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 async fn toggle(review: &Review, input: &mut DocumentInput) -> Result<BufferPatch> {
-    let result = review
+    let result: ReviewUpdate = review
         .request(PresentationRequest::PlanAction {
             input: input.clone(),
             selected_blocks: None,
         })
         .await?;
-    assert_eq!(result["jump"]["block"], input.block.0);
-    let patch: BufferPatch = serde_json::from_value(result["patch"].clone())?;
+    assert_eq!(
+        result.jump.context("missing fold destination")?.block,
+        input.block
+    );
+    let patch = result.patch.context("missing fold update")?;
     input.revision = patch.next;
     input.sequence = input.sequence.next()?;
     Ok(patch)

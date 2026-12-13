@@ -181,3 +181,34 @@ pub fn validate_context(inputs: &DiscoveryInputs, context: &CheckRunContext) -> 
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Detect discovery evidence borrowed from another task or a changed configuration.
+    #[test]
+    fn restored_discovery_must_match_the_verified_snapshot() {
+        let execution = crate::checks::PlannedTestExecution::resolved_fixture(&["new_case"]);
+        let reject = |edit: fn(&mut DiscoveryInputs)| {
+            let ResolutionInputs {
+                source_snapshot,
+                mut discovery,
+                context,
+                test_scopes,
+                verification,
+            } = execution.inputs().unwrap().clone();
+            edit(&mut discovery);
+            let raw = RawInputs {
+                source_snapshot,
+                discovery,
+                context,
+                test_scopes,
+                verification,
+            };
+            assert!(ResolutionInputs::try_from(raw).is_err());
+        };
+        reject(|discovery| discovery.task_id = Some("other-task".into()));
+        reject(|discovery| discovery.snapshot.digest = "wrong".into());
+    }
+}

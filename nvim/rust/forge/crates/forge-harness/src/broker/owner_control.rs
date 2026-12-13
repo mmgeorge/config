@@ -318,13 +318,22 @@ impl HarnessBroker {
                 crate::task::TaskChange::Pause,
                 self.clock.now_ms(),
             )?;
-            self.trace.record_info(&self.session.id, "task.paused", &json!({
-                "pause_cause":"user_cancel", "exchange_id":target, "task_id":task.id, "phase":task.phase(),
-                "previous_revision":task.revision, "current_revision":paused.as_ref().map(|task| &task.revision),
-            }));
+            self.trace.record_info(
+                &self.session.id,
+                "task.paused",
+                &TaskPaused::UserCancel {
+                    exchange_id: target,
+                    task_id: &task.id,
+                    phase: task.phase(),
+                    previous_revision: &task.revision,
+                    current_revision: paused.as_ref().map(|task| &task.revision),
+                },
+            );
             events.push(self.event(
                 "session_changed",
-                json!({"snapshot":self.observer.publish_resident(self)?}),
+                SessionChanged {
+                    snapshot: &self.observer.publish_resident(self)?,
+                },
             )?);
             // With no exchange to settle, nothing else republishes the live status, and the
             // hand-off it predicted, such as the `Working` that reads until a reserved check run
@@ -352,7 +361,10 @@ impl HarnessBroker {
                 self.save_session_completion_metadata()?;
                 events.push(self.event(
                     "exchange_complete",
-                    json!({"id":exchange.id,"state":exchange.state()}),
+                    ExchangeStatus {
+                        id: &exchange.id,
+                        state: exchange.state(),
+                    },
                 )?);
                 {
                     self.publish_indexed_settlement(exchange, &mut events)?;
@@ -433,7 +445,7 @@ impl HarnessBroker {
             Some(patch) => patch,
             None => self.reconcile_committed_live_interaction(parked)?,
         };
-        events.push(self.event("input_changed", serde_json::to_value(update)?)?);
+        events.push(self.event("input_changed", update)?);
         if !patch.is_empty() {
             events.push(self.event("document_changed", patch.notification())?);
         }
@@ -515,7 +527,10 @@ impl HarnessBroker {
                 self.interrupt_chat_questions(&exchange.id)?;
                 events.push(self.event(
                     "exchange_complete",
-                    json!({"id":exchange.id,"state":exchange.state()}),
+                    ExchangeStatus {
+                        id: &exchange.id,
+                        state: exchange.state(),
+                    },
                 )?);
                 if defer_close {
                     self.stopped_exchange = Some(Box::new(exchange.clone()));
@@ -688,14 +703,23 @@ impl HarnessBroker {
             None,
         )?;
         if let crate::exchange::command::TaskCommandOutcome::Paused { task: selected } = &outcome {
-            self.trace.record_info(&self.session.id, "task.paused", &json!({
-                "pause_cause":"user_pause", "command_id":id.as_str(), "task_id":selected.id(),
-                "phase":task.phase(), "previous_revision":task.revision, "current_revision":selected.revision(),
-            }));
+            self.trace.record_info(
+                &self.session.id,
+                "task.paused",
+                &TaskPaused::UserPause {
+                    command_id: id.as_str(),
+                    task_id: selected.id(),
+                    phase: task.phase(),
+                    previous_revision: &task.revision,
+                    current_revision: selected.revision(),
+                },
+            );
         }
         events.push(self.event(
             "session_changed",
-            json!({"snapshot":self.observer.publish_resident(self)?}),
+            SessionChanged {
+                snapshot: &self.observer.publish_resident(self)?,
+            },
         )?);
         events.extend(self.owner_refresh_idle_status()?);
         Ok(outcome)
@@ -876,7 +900,10 @@ impl HarnessBroker {
             } else {
                 "exchange_updated"
             },
-            json!({"id":exchange.id,"state":exchange.state()}),
+            ExchangeStatus {
+                id: &exchange.id,
+                state: exchange.state(),
+            },
         )?);
         self.publish_indexed_settlement(exchange, &mut events)?;
         Ok(events)

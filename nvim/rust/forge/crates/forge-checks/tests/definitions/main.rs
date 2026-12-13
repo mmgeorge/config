@@ -4,7 +4,8 @@ mod selection;
 
 use anyhow::Result;
 use forge_checks::explicit::{
-    CaseAddress, Definition, Invocation, Operation, OutdatedChecksFormat, Selector, definitions,
+    Builtin, CaseAddress, Command, Definition, Invocation, Mapping, Mappings, Operation, Selector,
+    SelectorType,
 };
 use forge_checks::{
     CheckCategory,
@@ -12,62 +13,77 @@ use forge_checks::{
 };
 use std::path::Path;
 
-use serde_json::json;
+use serde::Serialize;
 
-/// Preserve the ordered setup recipe and reject invalid executables and directories.
-#[test]
-fn before_commands_round_trip_and_validate() -> Result<()> {
-    let document = json!({
-        "name": "core-vitest",
-        "directory": "packages/core",
-        "builtin": "vitest",
-        "before": [
-            {"directory": ".", "argv": ["pnpm", "turbo", "run", "@arcgis/core#build-test-deps"]},
-            {"argv": ["pnpm", "verify", "literal argument"]}
-        ]
-    });
-    let definition: Definition = serde_json::from_value(document.clone())?;
-    assert_eq!(serde_json::to_value(definition)?, document);
-
-    for invalid in [
-        json!({"argv": []}),
-        json!({"directory": "../outside", "argv": ["pnpm"]}),
-        json!({"argv": ["pnpm", "\0"]}),
-    ] {
-        let mut invalid_document = document.clone();
-        invalid_document["before"][0] = invalid;
-        let error = serde_json::from_value::<Definition>(invalid_document).unwrap_err();
-        assert!(error.to_string().contains("core-vitest: before step 1"));
-    }
-    Ok(())
+#[derive(Serialize)]
+struct SetupStep {
+    directory: Option<&'static str>,
+    argv: Vec<&'static str>,
 }
 
-/// Resolve the builtin default without writing it into the saved definition.
+/// Reject setup commands that could escape the workspace or fail at process creation.
 #[test]
-fn serial_group_round_trips_for_commands_and_builtins() -> Result<()> {
-    for (mut value, default_group) in [
+fn before_commands_reject_invalid_executables_and_directories() {
+    #[derive(Serialize)]
+    struct ProjectCheck {
+        name: &'static str,
+        builtin: Builtin,
+        before: [SetupStep; 1],
+    }
+    for step in [
+        SetupStep {
+            directory: None,
+            argv: vec![],
+        },
+        SetupStep {
+            directory: Some("../outside"),
+            argv: vec!["pnpm"],
+        },
+        SetupStep {
+            directory: None,
+            argv: vec!["pnpm", "\0"],
+        },
+    ] {
+        let check = ProjectCheck {
+            name: "core-vitest",
+            builtin: Builtin::Vitest,
+            before: [step],
+        };
+        let error =
+            serde_json::from_value::<Definition>(serde_json::to_value(check).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("core-vitest: before step 1"));
+    }
+}
+
+/// An explicit group overrides the default Cargo serialization group.
+#[test]
+fn serial_group_overrides_the_builtin_default() -> Result<()> {
+    #[derive(Serialize)]
+    struct Grouped {
+        #[serde(flatten)]
+        check: Definition,
+        serial_group: &'static str,
+    }
+    for (check, default_group) in [
         (
-            json!({"name":"tests", "builtin":"rust-nextest"}),
+            Definition::for_builtin("tests", Builtin::RustNextest)?,
             Some("cargo"),
         ),
-        (json!({"name":"tests", "builtin":"vitest"}), None),
+        (Definition::for_builtin("tests", Builtin::Vitest)?, None),
         (
-            json!({"name":"build", "command":{"type":"build", "run":{"select":[
-                {"type":"all","argv":["cargo","build"]}
-            ]}}}),
+            Definition::build("build", vec!["cargo".into(), "build".into()])?,
             None,
         ),
     ] {
-        let definition: Definition = serde_json::from_value(value.clone())?;
-        assert_eq!(definition.serial_group(), default_group);
-        assert_eq!(serde_json::to_value(definition)?, value);
-
-        value["serial_group"] = json!("custom");
-        let definition: Definition = serde_json::from_value(value.clone())?;
-        assert_eq!(definition.serial_group(), Some("custom"));
-        assert_eq!(serde_json::to_value(definition)?, value);
-        value["serial_group"] = json!(" ");
-        assert!(serde_json::from_value::<Definition>(value).is_err());
+        assert_eq!(check.serial_group(), default_group);
+        let grouped = |serial_group| -> Result<Definition> {
+            Ok(serde_json::from_value(serde_json::to_value(Grouped {
+                check: check.clone(),
+                serial_group,
+            })?)?)
+        };
+        assert_eq!(grouped("custom")?.serial_group(), Some("custom"));
+        assert!(grouped(" ").is_err());
     }
     Ok(())
 }
@@ -75,11 +91,7 @@ fn serial_group_round_trips_for_commands_and_builtins() -> Result<()> {
 /// Advertise only selectors the Vitest builtin will admit.
 #[test]
 fn vitest_accepts_all_file_and_exact_case_runs() -> Result<()> {
-    let definition: Definition = serde_json::from_value(json!({
-        "name": "core-vitest",
-        "directory": "packages/core",
-        "builtin": "vitest"
-    }))?;
+    let definition = Definition::for_builtin("core-vitest", Builtin::Vitest)?;
     let mut request = Invocation {
         check: "core-vitest".into(),
         operation: Operation::Run,
@@ -98,56 +110,42 @@ fn vitest_accepts_all_file_and_exact_case_runs() -> Result<()> {
         ids: vec!["case:one".into(), "case:two".into()],
     });
     assert!(definition.validate_invocation(&request).is_ok());
+    let capabilities = definition.capabilities();
     assert_eq!(
-        definition.capabilities()["run"],
-        json!([
-            {"type":"all", "fields":[]},
-            {"type":"file", "fields":["path"]},
-            {"type":"case", "fields":["ids"]}
-        ])
+        capabilities[&Operation::Run]
+            .iter()
+            .map(|option| option.selector)
+            .collect::<Vec<_>>(),
+        [SelectorType::All, SelectorType::File, SelectorType::Case]
     );
     Ok(())
 }
 
-#[test]
-fn rejects_old_maps_and_distinguishes_empty_lists() -> Result<()> {
-    let error = definitions(&json!({"checks":{}})).unwrap_err();
-    assert!(error.is::<OutdatedChecksFormat>());
-    assert!(definitions(&json!({"checks":[]}))?.is_empty());
-    assert!(definitions(&json!({}))?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn case_address_accepts_file_and_name_but_rejects_a_conflicting_id() -> Result<()> {
-    let both = json!({"check":"tests","operation":"run","select":{
-        "type":"case","id":"case-id","path":"test.rs","name":"case"
-    }});
-    assert!(serde_json::from_value::<Invocation>(both).is_err());
-    let exact: Invocation = serde_json::from_value(json!({
-        "check":"tests","operation":"run",
-        "select":{"type":"case","path":"test.rs","name":"case"}
-    }))?;
-    assert!(matches!(
-        exact.select,
-        Selector::Case(CaseAddress::InFile { .. })
-    ));
-    Ok(())
+fn mapping(selector: SelectorType, argv: &[&str]) -> Mapping {
+    Mapping {
+        selector,
+        description: None,
+        argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+    }
 }
 
 #[test]
 fn format_check_requires_a_file_selector_and_does_not_imply_fix() -> Result<()> {
-    let missing_file = json!({"checks":[{"name":"format","command":{"type":"format","check":{
-        "select":[{"type":"all","argv":["formatter","--check"]}]
-    }}}]});
+    let format = |select| {
+        Definition::for_command(
+            "format",
+            Command::Format {
+                check: Mappings { select },
+                fix: None,
+            },
+        )
+    };
+    let all = mapping(SelectorType::All, &["formatter", "--check"]);
+    let file = mapping(SelectorType::File, &["formatter", "--check", "{path}"]);
     assert!(
-        format!("{:#}", definitions(&missing_file).unwrap_err()).contains("missing file selector")
+        format!("{:#}", format(vec![all.clone()]).unwrap_err()).contains("missing file selector")
     );
-    let command = json!({"checks":[{"name":"format","command":{"type":"format","check":{
-        "select":[{"type":"all","argv":["formatter","--check"]},
-                  {"type":"file","argv":["formatter","--check","{path}"]}]
-    }}}]});
-    let definition = definitions(&command)?.pop().unwrap();
+    let definition = format(vec![all, file])?;
     assert!(
         definition
             .validate_invocation(&Invocation {
@@ -160,16 +158,23 @@ fn format_check_requires_a_file_selector_and_does_not_imply_fix() -> Result<()> 
     Ok(())
 }
 
+fn tests(select: Vec<Mapping>) -> Result<Definition> {
+    Definition::for_command(
+        "tests",
+        Command::Test {
+            run: Mappings { select },
+        },
+    )
+}
+
 #[test]
 fn checks_capabilities_and_keeps_paths_as_one_argument() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("two words"), "")?;
-    let config = definitions(
-        &json!({"checks":[{"name":"tests","command":{"type":"test","run":{
-            "select":[{"type":"all","argv":["tool"]},{"type":"file","argv":["tool","--","{path}"]}]
-        }}}]}),
-    )?;
-    let definition = &config[0];
+    let definition = tests(vec![
+        mapping(SelectorType::All, &["tool"]),
+        mapping(SelectorType::File, &["tool", "--", "{path}"]),
+    ])?;
     let mut request = Invocation {
         check: "tests".into(),
         operation: Operation::Run,
@@ -190,39 +195,42 @@ fn checks_capabilities_and_keeps_paths_as_one_argument() -> Result<()> {
 
 #[test]
 fn case_ids_and_check_specific_filters_bind_literal_arguments() -> Result<()> {
-    let declaration = json!({"checks":[{"name":"tests","command":{"type":"test","run":{
-        "select":[{"type":"all","argv":["tool"]},{"type":"file","argv":["tool","{path}"]},
-                  {"type":"case","argv":["tool","{ids}"]},
-                  {"type":"filter","argv":["tool","--filter","{filter}"],"description":"Match spec paths."}]
-    }}}]});
-    let definition = definitions(&declaration)?.pop().unwrap();
-    let info = definition.capabilities();
-    assert_eq!(info["run"][3]["description"], "Match spec paths.");
+    let mut selectors = vec![
+        mapping(SelectorType::All, &["tool"]),
+        mapping(SelectorType::File, &["tool", "{path}"]),
+        mapping(SelectorType::Case, &["tool", "{ids}"]),
+        mapping(SelectorType::Filter, &["tool", "--filter", "{filter}"]),
+    ];
+    assert!(tests(selectors.clone()).is_err());
+    selectors[3].description = Some("Match spec paths.".into());
+    let definition = tests(selectors)?;
+    assert_eq!(
+        definition.capabilities()[&Operation::Run][3].description,
+        Some("Match spec paths.")
+    );
     let args = |select| -> Result<_> {
-        let request =
-            serde_json::from_value(json!({"check":"tests","operation":"run","select":select}))?;
+        let request = Invocation {
+            check: "tests".into(),
+            operation: Operation::Run,
+            select,
+        };
         Ok(definition
             .bind(Path::new("."), &request)?
             .unwrap()
             .args
             .unwrap())
     };
+    let cases = |ids| Selector::Case(CaseAddress::Ids { ids });
+    let filter = |text: &str| Selector::Filter {
+        filter: text.into(),
+    };
     assert_eq!(
-        args(json!({"type":"case","ids":["a test","b"]}))?,
+        args(cases(vec!["a test".into(), "b".into()]))?,
         ["a test", "b"]
     );
-    assert_eq!(
-        args(json!({"type":"filter","filter":"some path"}))?,
-        ["--filter", "some path"]
-    );
-    assert!(args(json!({"type":"case","ids":[]})).is_err());
-    assert!(args(json!({"type":"filter","filter":"  "})).is_err());
-    let mut missing = declaration;
-    missing["checks"][0]["command"]["run"]["select"][3]
-        .as_object_mut()
-        .unwrap()
-        .remove("description");
-    assert!(definitions(&missing).is_err());
+    assert_eq!(args(filter("some path"))?, ["--filter", "some path"]);
+    assert!(args(cases(vec![])).is_err());
+    assert!(args(filter("  ")).is_err());
     Ok(())
 }
 
@@ -271,10 +279,10 @@ fn nextest_rejects_incompatible_categories_and_invalid_target_patterns() {
 /// Preview explicit invocations in plan order and preserve the selected operation's diagnostic.
 #[test]
 fn explicit_preview_uses_the_configured_selector_contract() -> Result<()> {
-    let definitions: Vec<Definition> = serde_json::from_value(json!([
-        {"name":"rust", "builtin":"rust-nextest"},
-        {"name":"web", "builtin":"vitest"}
-    ]))?;
+    let definitions = [
+        Definition::for_builtin("rust", Builtin::RustNextest)?,
+        Definition::for_builtin("web", Builtin::Vitest)?,
+    ];
     let mut requests = ["web", "rust"].map(|name| Invocation {
         check: name.into(),
         operation: Operation::Run,

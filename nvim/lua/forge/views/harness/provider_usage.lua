@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local client = require("forge.client")
 local picker = require("forge.views.picker")
 local session = require("forge.session")
@@ -580,7 +581,7 @@ local function open_usage(target, host, valid, live, saved)
     if requested[view] or not current() then return end
     requested[view] = true
     if view ~= "overview" then
-      client.request({ session_id = id, method = "session.usage.breakdown.get", params = { view = view } },
+      rpc.session.usage_breakdown_get(id, { view = view },
         function(result, failure)
           if not current() then return end
           if failure then
@@ -594,7 +595,7 @@ local function open_usage(target, host, valid, live, saved)
         end)
     end
     if copilot_billing then
-      client.request({ session_id = id, method = "session.active.usage.billing.get", params = { view = view } },
+      rpc.active.usage_billing_get(id, { view = view },
         function(result, failure)
           if not current() or failure or type(result) ~= "table" then return end
           billing[view] = result
@@ -605,7 +606,7 @@ local function open_usage(target, host, valid, live, saved)
   local function request_session_tokens()
     if requested.session or not current() then return end
     requested.session = true
-    client.request({ session_id = id, method = "session.usage.tokens.get" }, function(result, failure)
+    rpc.session.usage_tokens_get(id, {}, function(result, failure)
       if not current() then return end
       if failure then
         token_status = "Could not read token usage · " .. failure:gsub("%s+", " ")
@@ -690,7 +691,7 @@ local function open_usage(target, host, valid, live, saved)
       redraw()
     end
   end))
-  client.request({ session_id = id, method = "session.active.provider.usage.get" }, function(result, failure)
+  rpc.active.provider_usage_get(id, {}, function(result, failure)
     if not current() then return end
     if failure then
       status = "Refresh failed · " .. failure:gsub("%s+", " ")

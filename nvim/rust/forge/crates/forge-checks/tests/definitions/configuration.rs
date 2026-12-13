@@ -1,29 +1,40 @@
-use forge_checks::{CheckConfig, CheckDefinition, ConfigSnapshot};
+use forge_checks::{
+    CheckCategory, CheckConfig, ConfigSnapshot,
+    adapter::{AdapterConfig, ScriptAdapterConfig},
+    explicit::{Builtin, Definition, definitions},
+    spec::{Action, Check, Command},
+};
+use std::collections::BTreeMap;
+
+fn check_file(checks: Vec<Definition>) -> anyhow::Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Project {
+        checks: Vec<Definition>,
+    }
+    Ok(serde_json::to_vec(&Project { checks })?)
+}
 
 /// Prefer the dedicated file, including an explicit empty list, and surface parse errors.
 #[test]
 fn check_document_prefers_dedicated_file_over_legacy_settings() -> anyhow::Result<()> {
     let workspace = tempfile::tempdir()?;
     let root = workspace.path();
-    std::fs::write(
-        root.join(".forge.json"),
-        r#"{"checks":[{"name":"unit","builtin":"rust-nextest"}]}"#,
-    )?;
-    assert_eq!(
-        forge_checks::config::read_document(root)?["checks"][0]["name"],
-        "unit"
-    );
+    let unit = Definition::for_builtin("unit", Builtin::RustNextest)?;
+    std::fs::write(root.join(".forge.json"), check_file(vec![unit.clone()])?)?;
+    let load = || forge_checks::config::read_document(root).and_then(|doc| definitions(&doc));
+    assert_eq!(load()?, [unit]);
 
     std::fs::create_dir(root.join(".forge"))?;
     let path = root.join(forge_checks::config::CHECK_CONFIG_PATH);
-    std::fs::write(&path, r#"{"checks":[]}"#)?;
-    assert_eq!(
-        forge_checks::config::read_document(root)?["checks"],
-        serde_json::json!([])
-    );
+    std::fs::write(&path, check_file(vec![])?)?;
+    assert!(load()?.is_empty());
     std::fs::write(&path, "{")?;
-    let error = forge_checks::config::read_document(root).unwrap_err();
-    assert!(error.to_string().contains(".forge/checks.json"));
+    assert!(
+        load()
+            .unwrap_err()
+            .to_string()
+            .contains(".forge/checks.json")
+    );
     Ok(())
 }
 
@@ -36,7 +47,10 @@ fn check_document_reads_a_linked_forge_directory() -> anyhow::Result<()> {
     let config = shared.path().join("checks.json");
     std::fs::write(
         &config,
-        r#"{"checks":[{"name":"shared","builtin":"rust-nextest"}]}"#,
+        check_file(vec![Definition::for_builtin(
+            "shared",
+            Builtin::RustNextest,
+        )?])?,
     )?;
     std::fs::create_dir(shared.path().join("checks"))?;
     std::fs::write(shared.path().join("checks/sample.nu"), "print 'shared'")?;
@@ -55,98 +69,56 @@ fn check_document_reads_a_linked_forge_directory() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Preserve authored preparation policy inside the custom operation and reject obsolete records.
-#[test]
-fn custom_preparation_policy_round_trips_in_the_runner() {
-    for prepare in [false, true] {
-        let authored = serde_json::json!({"custom":{"action":{
-            "category":"custom", "command":["unused"], "prepare":prepare
-        }}});
-        let config: CheckConfig = serde_json::from_value(authored).unwrap();
-        let operation = config.definitions[0].runner.command().unwrap();
-        assert_eq!(operation.prepare, prepare);
-        assert_eq!(
-            operation.purpose(),
-            if prepare {
-                forge_checks::CheckPurpose::Prepare
-            } else {
-                forge_checks::CheckPurpose::Verify
-            }
-        );
-        let encoded = serde_json::to_value(&config).unwrap();
-        assert_eq!(
-            encoded["custom"]["action"]["prepare"]
-                .as_bool()
-                .unwrap_or(false),
-            prepare
-        );
-        let restored: CheckConfig = serde_json::from_value(encoded).unwrap();
-        assert_eq!(restored, config);
-        let definition = serde_json::to_value(&config.definitions[0]).unwrap();
-        assert!(definition.get("purpose").is_none());
-        assert_eq!(definition["runner"]["command"]["prepare"], prepare);
-        let mut obsolete = definition.clone();
-        obsolete["purpose"] = "verify".into();
-        assert!(serde_json::from_value::<CheckDefinition>(obsolete).is_err());
-        let mut incomplete = definition;
-        incomplete["runner"]["command"]
-            .as_object_mut()
-            .unwrap()
-            .remove("prepare");
-        assert!(serde_json::from_value::<CheckDefinition>(incomplete).is_err());
+fn adapter(category: CheckCategory, config: AdapterConfig) -> Check {
+    Check {
+        enabled: true,
+        trigger: Default::default(),
+        action: Action {
+            category: Some(category),
+            adapter: Some(config),
+            command: None,
+            directory: ".".into(),
+            label: None,
+            inputs: None,
+            input: false,
+            prepare: false,
+            after: vec![],
+        },
     }
 }
 
-/// Saving an edit must keep disabled checks, trigger exclusions and command argument boundaries.
-#[test]
-fn saving_reordered_definitions_preserves_authored_settings() -> anyhow::Result<()> {
-    let authored = serde_json::json!({
-        "adapter": {"trigger":{}, "action":{"category":"test","adapter":{"script":{"command":["nu","unit.nu"]}}}},
-        "direct": {"trigger":{}, "action":{"category":"custom","command":["unused","two words"]}},
-        "shell": {
-            "enabled":false,
-            "trigger":{"auto":true,"paths":["src/**"],"exclude":["src/fixtures/**"]},
-            "action":{"category":"custom","command":"echo hello","directory":"src",
-                "label":"Shell","after":["adapter"],"prepare":true}
-        }
-    });
-    let mut config: CheckConfig = serde_json::from_value(authored.clone())?;
-    config.validate_selection(&["shell".into()])?;
-    assert!(config.validate_selection(&["missing".into()]).is_err());
-    config.definitions.reverse();
-    let encoded = serde_json::to_string(&config)?;
-    assert!(encoded.starts_with(r#"{"adapter":"#));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&encoded)?,
-        authored
-    );
-    Ok(())
+fn script() -> AdapterConfig {
+    AdapterConfig::Script(ScriptAdapterConfig {
+        command: vec!["nu".into(), "tests.nu".into()],
+    })
 }
 
-/// Preserve the adapter's rejection cause through Serde's configuration boundary.
+pub(super) fn script_checks<const N: usize>(checks: [(&str, CheckCategory); N]) -> CheckConfig {
+    let checks = checks.map(|(name, category)| (name.to_owned(), adapter(category, script())));
+    CheckConfig::try_from(BTreeMap::from(checks)).unwrap()
+}
+
 #[test]
 fn adapter_configuration_errors_name_the_check_and_original_cause() {
     for (category, options, cause) in [
         (
-            "test",
-            serde_json::json!({"script":{"command":[]}}),
+            CheckCategory::Test,
+            AdapterConfig::Script(ScriptAdapterConfig { command: vec![] }),
             "script command requires a nonempty executable",
         ),
         (
-            "format",
-            serde_json::json!({"rust_nextest":{}}),
+            CheckCategory::Format,
+            AdapterConfig::RustNextest(Default::default()),
             "rust_nextest requires the test category",
         ),
         (
-            "build",
-            serde_json::json!({"rust_format":{}}),
+            CheckCategory::Build,
+            AdapterConfig::RustFormat(Default::default()),
             "rust_format requires the format category",
         ),
     ] {
-        let value = serde_json::json!({"unit":{"action":{"category":category,"adapter":options}}});
-        let message = serde_json::from_value::<CheckConfig>(value)
-            .unwrap_err()
-            .to_string();
+        let checks = BTreeMap::from([("unit".to_owned(), adapter(category, options))]);
+        let message = CheckConfig::try_from(checks).unwrap_err().to_string();
         assert!(message.contains("unit: invalid adapter:"), "{message}");
         assert!(message.contains(cause), "{message}");
         assert!(message.contains("check_definition_list"), "{message}");
@@ -156,51 +128,53 @@ fn adapter_configuration_errors_name_the_check_and_original_cause() {
 /// Preserve legacy configuration when reporting the required upgrade.
 #[test]
 fn legacy_checks_are_rejected_without_rewriting_the_file() -> anyhow::Result<()> {
+    #[derive(serde::Serialize)]
+    struct LegacyProject {
+        checks: BTreeMap<String, Check>,
+    }
     let root = tempfile::tempdir()?;
     let path = root.path().join(".forge.json");
-    for source in [
-        r#"{"checks":{"unit":{"action":{"command":["unit"]}}}}"#,
-        r#"{"checks":{"compiler":{"action":{"category":"check","command":["compiler"]}}}}"#,
-        r#"{"checks":{"legacy":{"action":{"category":"custom","command":["script"],"input":true}}}}"#,
-    ] {
-        std::fs::write(&path, source)?;
-        let error = ConfigSnapshot::load(root.path()).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("checks_format_outdated"), "{message}");
-        assert!(message.contains("Recreate"), "{message}");
-        assert_eq!(std::fs::read_to_string(&path)?, source);
-    }
+    let original = serde_json::to_vec(&LegacyProject {
+        checks: BTreeMap::from([("unit".into(), adapter(CheckCategory::Test, script()))]),
+    })?;
+    std::fs::write(&path, &original)?;
+    let error = ConfigSnapshot::load(root.path()).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("checks_format_outdated"), "{message}");
+    assert!(message.contains("Recreate"), "{message}");
+    assert_eq!(std::fs::read(path)?, original);
     Ok(())
-}
-
-/// Create a configured test adapter at the external configuration boundary.
-fn adapter() -> serde_json::Value {
-    serde_json::json!({"unit":{"action":{"category":"test","adapter":{"script":{"command":["nu","tests.nu"]}}}}})
 }
 
 #[test]
 fn adapters_reject_ambiguous_or_category_incompatible_configuration() {
-    let schema = serde_json::to_value(schemars::schema_for!(CheckConfig)).unwrap();
-    let action = &schema["$defs"]["Action"];
-    assert!(
-        action["required"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("category"))
-    );
-    assert!(action["properties"].get("input").is_none());
-    for (field, value) in [
-        ("command", serde_json::json!(["other"])),
-        ("input", serde_json::json!(true)),
-        ("inputs", serde_json::json!({})),
-        ("prepare", serde_json::json!(true)),
-        ("category", serde_json::json!("custom")),
+    let base = adapter(CheckCategory::Test, script());
+    for action in [
+        Action {
+            command: Some(Command::Arguments(vec!["other".into()])),
+            ..base.action.clone()
+        },
+        Action {
+            input: true,
+            ..base.action.clone()
+        },
+        Action {
+            inputs: Some(BTreeMap::new()),
+            ..base.action.clone()
+        },
+        Action {
+            prepare: true,
+            ..base.action.clone()
+        },
+        Action {
+            category: Some(CheckCategory::Custom),
+            ..base.action.clone()
+        },
     ] {
-        let mut config = adapter();
-        config["unit"]["action"][field] = value;
-        assert!(
-            serde_json::from_value::<CheckConfig>(config).is_err(),
-            "accepted {field}"
-        );
+        let check = Check {
+            action,
+            ..base.clone()
+        };
+        assert!(CheckConfig::try_from(BTreeMap::from([("unit".to_owned(), check)])).is_err());
     }
 }

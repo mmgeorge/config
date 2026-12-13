@@ -199,10 +199,10 @@ fn expanded_history_preserves_local_action_targets() -> Result<()> {
     Ok(())
 }
 
-/// Decode only the saved wire identity. Keep the version and body address opaque.
+/// Find the selected block. Keep the version and body address opaque.
 fn target(targets: Vec<SavedTranscriptTarget>, block: &str) -> Result<SavedTranscriptTarget> {
     for target in targets {
-        if serde_json::to_value(&target)?["block_id"] == block {
+        if target.block_id.0 == block {
             return Ok(target);
         }
     }

@@ -21,7 +21,18 @@ pub fn build(
 
 fn legacy(document: &PlanDocument, workspace: &std::path::Path) -> Result<PlanReferenceIndex> {
     let rendered = super::render_plan_at(document, workspace)?;
-    let canonical = forge_protocol::codec::to_value(document)?;
+    let mut subtasks = std::collections::BTreeMap::new();
+    for entry in document.task_entries() {
+        for (file_index, file) in entry.task().files.iter().enumerate() {
+            for (subtask_index, subtask) in file.subtasks.iter().enumerate() {
+                let path = format!(
+                    "{}/files/{file_index}/subtasks/{subtask_index}",
+                    entry.path()
+                );
+                subtasks.insert(path, subtask);
+            }
+        }
+    }
     let mut output = PlanReferenceIndex::default();
     let mut seen = BTreeSet::new();
     for anchor in rendered.navigation.anchor {
@@ -64,18 +75,13 @@ fn legacy(document: &PlanDocument, workspace: &std::path::Path) -> Result<PlanRe
                 (target_name.clone(), identity, true)
             }
             PlanReviewTarget::Subtask { .. } | PlanReviewTarget::Test { .. } => {
-                let value = canonical.pointer(&anchor.json_path);
-                let names = value
-                    .and_then(|value| {
-                        value
-                            .get("entities")
-                            .or_else(|| value.get("covers_entities"))
-                    })
-                    .and_then(serde_json::Value::as_array);
-                for name in names
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
+                let Some(subtask) = subtasks.get(&anchor.json_path) else {
+                    continue;
+                };
+                for name in subtask
+                    .owned_entities()
+                    .iter()
+                    .chain(subtask.covered_entities())
                 {
                     if !seen.insert((anchor.json_path.clone(), name.to_owned())) {
                         continue;

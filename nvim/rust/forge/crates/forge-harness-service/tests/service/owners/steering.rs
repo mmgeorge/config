@@ -1,5 +1,5 @@
 //! Recover steers only when the replacement never crossed the native dispatch boundary.
-use super::{Client, Context, Duration, EventFixtureProvider, Result, descriptor, json, settled};
+use super::{Client, Context, Duration, EventFixtureProvider, Result, descriptor, settled};
 use forge_harness::exchange::ExchangeState;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::provider::{native_result, wait_gate};
@@ -126,19 +126,8 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     let mut client = Client::new(&service);
     let mut options = super::super::initialize(&root)?;
     options.workspace = workspace.path().to_string_lossy().into_owned();
-    let opened = service.open_session(1, options).await?;
-    let session = opened.result().context("session did not open")?["session"]["id"]
-        .as_str()
-        .context("missing session")?;
-    service
-        .sessions
-        .start_provider_session(session, &client.sink)
-        .await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "verify durable delivery boundaries independently of editor status"
-    )]
-    let store = forge_harness::storage::SqliteStore::read_only(&root.path().join("data"))?;
+    let (session, store) = client.open_with(options).await?;
+    let session = session.as_str();
     client.submit(session, "opening", "Opening request").await?;
     let opening = tokio::time::timeout(Duration::from_secs(5), starts.recv())
         .await
@@ -147,29 +136,38 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Request the interrupt at intake, before the adapter can return NotConsumed.
     let (sink, mut frames) = forge_protocol::outbound::channel();
+    use forge_harness::{
+        attachment::PromptDraft,
+        protocol::input::{ApplyInput, GetInput, InputDelivery, InputIntent},
+    };
+    use forge_protocol::RpcRequest;
     let first = service.dispatch(
         Some(session.to_owned()),
-        forge_protocol::message::Request {
-            id: 45,
-            method: "session.active.input.apply".into(),
-            params: json!({"id":"before interrupt", "action":{"kind":"submit", "message":{
-                "id":"before interrupt","text":"before interrupt","intent":"auto","attachments":[]
-            }}}),
-        },
+        ApplyInput::submit("before interrupt", "before interrupt", InputIntent::Auto)
+            .into_request(45)?,
         &sink,
     );
     let mut controls = Client::new(&service);
     let interrupt = async {
         loop {
             let frame = frames.recv().await?.context("intake closed")?;
-            if serde_json::from_slice::<serde_json::Value>(frame.bytes())?["event"]
-                == "input_received"
+            #[derive(serde::Deserialize)]
+            struct Notification {
+                event: Option<String>,
+            }
+            if serde_json::from_slice::<Notification>(frame.bytes())?
+                .event
+                .as_deref()
+                == Some("input_received")
             {
                 break;
             }
         }
         controls
-            .request(Some(session), "session.active.turn.interrupt", json!({}))
+            .rpc_response(
+                Some(session),
+                forge_harness::protocol::input::InterruptTurn {},
+            )
             .await
     };
     tokio::pin!(interrupt);
@@ -189,11 +187,18 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     let mut editor = Client::new(&service);
     let queued = editor.queue(session, "separate exchange", "separate exchange");
     let mut intake = Client::new(&service);
-    let later = intake.call(Some(session), "session.active.input.apply", json!({
-        "id":"during interrupt","action":{"kind":"submit","message":{
-            "id":"during interrupt","text":"during interrupt","intent":"auto","attachments":[attachment]
-        }}
-    }));
+    let draft = PromptDraft {
+        text: "during interrupt".into(),
+        attachments: vec![attachment],
+    };
+    let request = ApplyInput::submit_draft(
+        "during interrupt",
+        "during interrupt",
+        InputIntent::Auto,
+        draft,
+        None,
+    );
+    let later = intake.rpc(Some(session), request);
     let handoff = async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         collect.add_permits(1);
@@ -208,7 +213,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
             .context("replacement missing")?;
         if replacement_start == ReplacementStart::Stopped {
             let response = client.stop(session, "replacement-stop").await?;
-            assert!(response["restored_drafts"].is_null(), "{response}");
+            assert!(response.restored_drafts.is_empty(), "{response:?}");
         } else {
             start_replacement.add_permits(1);
         }
@@ -219,11 +224,11 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     })
     .await
     .context("intake or interrupt did not settle after handoff")??;
-    assert!(later["error"].is_null(), "{later}");
+    assert!(later.error.is_none(), "{later:?}");
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     if replacement_start == ReplacementStart::Success {
-        assert!(response["error"].is_null(), "{response}");
+        assert!(response.error().is_none(), "{response:?}");
         let replacement = starts.recv().await.context("replacement never started")?;
         assert_eq!(replacement.scope.exchange_id, opening.scope.exchange_id);
         assert_eq!(
@@ -261,33 +266,30 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         assert_eq!(completed[0].checkpoint_before.as_deref(), Some(baseline));
         assert!(completed[0].checkpoint_after.is_some());
     } else {
-        let queue = client
-            .call(Some(session), "session.active.input.get", json!({}))
-            .await?;
-        let retained: Vec<_> = queue["messages"]
-            .as_array()
-            .context("missing queue")?
+        let queue = client.rpc(Some(session), GetInput {}).await?;
+        let retained: Vec<_> = queue
+            .messages
             .iter()
             .filter(|message| {
                 matches!(
-                    message["text"].as_str(),
-                    Some("before interrupt" | "during interrupt")
+                    message.text.as_str(),
+                    "before interrupt" | "during interrupt"
                 )
             })
             .collect();
         if replacement_start == ReplacementStart::Rejected {
-            assert_eq!(retained.len(), 2, "{queue}");
+            assert_eq!(retained.len(), 2, "{queue:?}");
             assert!(
                 retained
                     .iter()
-                    .all(|message| message["delivery"] == "failed"
-                        && message["error"]
-                            .as_str()
+                    .all(|message| message.delivery() == InputDelivery::Failed
+                        && message
+                            .error()
                             .is_some_and(|error| error.contains("not sent"))),
-                "{queue}"
+                "{queue:?}"
             );
         } else {
-            assert!(retained.is_empty(), "{queue}");
+            assert!(retained.is_empty(), "{queue:?}");
         }
     }
     service.sessions.shutdown(Duration::from_secs(5)).await
@@ -304,7 +306,10 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
     } = super::echo_on_interrupt(descriptor()).await?;
     let session = &test.session;
     test.client
-        .call(Some(session), "session.active.turn.interrupt", json!({}))
+        .rpc(
+            Some(session),
+            forge_harness::protocol::input::InterruptTurn {},
+        )
         .await?;
     let replacement = starts
         .recv()

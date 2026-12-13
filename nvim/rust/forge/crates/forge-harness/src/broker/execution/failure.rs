@@ -5,6 +5,39 @@ use crate::provider::lifecycle_error::display;
 use crate::broker::checkpoint_settlement::FinalCheckpointJob;
 use crate::broker::*;
 
+#[derive(Serialize)]
+struct TurnFailure<'a> {
+    exchange_id: &'a crate::provider::ExchangeId,
+    error_code: &'static str,
+    storage_cause: Option<&'static str>,
+    error: String,
+}
+#[derive(Serialize)]
+struct AdmissionFailure<'a> {
+    error_code: &'static str,
+    exchange_id: Option<&'a str>,
+}
+#[derive(Serialize)]
+struct FailureProgress<'a> {
+    exchange_id: &'a str,
+    cause: String,
+    cleanup: Option<String>,
+    checkpoint_pending: bool,
+    checkpoint_done: bool,
+    baseline_pending: bool,
+    tools_blocked: bool,
+    retraction_eligible: bool,
+    native_rollback: bool,
+    restore_unconsumed_prompt: bool,
+}
+#[derive(Serialize)]
+struct SettledFailure<'a> {
+    reason: String,
+    cleanup: Option<String>,
+    secondary: &'a [String],
+    owner_collected: bool,
+}
+
 /// Preserve the first failure and any distinct cleanup or presentation failure.
 pub(crate) struct ForegroundFailure {
     original: anyhow::Error,
@@ -380,15 +413,27 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
         error: anyhow::Error,
     ) -> Result<ForegroundAction> {
-        self.trace.record(&self.session.id, "exchange.turn.failure_classified", json!({
-            "exchange_id":transaction.state.scope.exchange_id,
-            "error_code": if error.is::<crate::task::StaleTask>() { "task_authority_revoked" }
-                else if error.is::<TurnCancelled>() { "turn_cancelled" }
-                else if error.downcast_ref::<ProviderError>().is_some_and(ProviderError::is_clean_cancellation) { "provider_cancelled" }
-                else { "foreground_failure" },
-            "storage_cause": crate::storage::database::storage_cause(&error),
-            "error": display(&error),
-        }));
+        self.trace.record(
+            &self.session.id,
+            "exchange.turn.failure_classified",
+            TurnFailure {
+                exchange_id: &transaction.state.scope.exchange_id,
+                error_code: if error.is::<crate::task::StaleTask>() {
+                    "task_authority_revoked"
+                } else if error.is::<TurnCancelled>() {
+                    "turn_cancelled"
+                } else if error
+                    .downcast_ref::<ProviderError>()
+                    .is_some_and(ProviderError::is_clean_cancellation)
+                {
+                    "provider_cancelled"
+                } else {
+                    "foreground_failure"
+                },
+                storage_cause: crate::storage::database::storage_cause(&error),
+                error: display(&error),
+            },
+        );
         // Cancellation revokes the old task authority before its final worker results drain.
         // Preserve scoped cancellation instead of closing the binding for that expected revocation.
         let error = if matches!(
@@ -657,17 +702,17 @@ impl HarnessBroker {
                     self.trace.record_info(
                         &self.session.id,
                         "foreground.admission.failed",
-                        &json!({
-                            "error_code": if error.is::<crate::task::StaleTask>() {
+                        &AdmissionFailure {
+                            error_code: if error.is::<crate::task::StaleTask>() {
                                 "task_authority_revoked"
                             } else {
                                 "admission_failed"
                             },
-                            "exchange_id": admission
+                            exchange_id: admission
                                 .staged_interaction
                                 .as_ref()
-                                .map(|staged| staged.exchange.id.clone()),
-                        }),
+                                .map(|staged| staged.exchange.id.as_str()),
+                        },
                     );
                     tracing::warn!(target: "forge::harness",
                         event_name = "foreground.admission.failed", error = %text,
@@ -1184,18 +1229,39 @@ impl HarnessBroker {
             None
         };
         let failure = transaction.failure.as_mut().unwrap();
-        self.trace.record(&self.session.id, "foreground.failure.advance", json!({
-            "exchange_id":transaction.state.interaction.record().id,
-            "cause":display(&failure.original),
-            "cleanup":failure.cleanup.as_ref().map(ToString::to_string),
-            "checkpoint_pending":failure.checkpoint_pending,
-            "checkpoint_done":failure.checkpoint_done,
-            "baseline_pending":transaction.state.runtime.as_ref().is_some_and(|runtime| runtime.checkpoint.is_some()),
-            "tools_blocked":transaction.state.runtime.as_ref().is_some_and(ExchangeRuntime::tools_blocked),
-            "retraction_eligible":transaction.state.runtime.as_ref().is_some_and(|runtime| runtime.retraction_eligibility.is_output_free()),
-            "native_rollback":self.capability.native_turn_rollback,
-            "restore_unconsumed_prompt":matches!(transaction.collection, Some(ForegroundCollection::Cancel(crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed))),
-        }));
+        self.trace.record(
+            &self.session.id,
+            "foreground.failure.advance",
+            FailureProgress {
+                exchange_id: &transaction.state.interaction.record().id,
+                cause: display(&failure.original),
+                cleanup: failure.cleanup.as_ref().map(ToString::to_string),
+                checkpoint_pending: failure.checkpoint_pending,
+                checkpoint_done: failure.checkpoint_done,
+                baseline_pending: transaction
+                    .state
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.checkpoint.is_some()),
+                tools_blocked: transaction
+                    .state
+                    .runtime
+                    .as_ref()
+                    .is_some_and(ExchangeRuntime::tools_blocked),
+                retraction_eligible: transaction
+                    .state
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.retraction_eligibility.is_output_free()),
+                native_rollback: self.capability.native_turn_rollback,
+                restore_unconsumed_prompt: matches!(
+                    transaction.collection,
+                    Some(ForegroundCollection::Cancel(
+                        crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed
+                    ))
+                ),
+            },
+        );
         if matches!(failure.baseline_cleanup, FailureBaselinePhase::Pending) {
             return Ok(ForegroundAction::Wait);
         }
@@ -1530,7 +1596,7 @@ impl HarnessBroker {
         let action = self.prepare_foreground_agent_interrupt(
             unfinished,
             request,
-            json!({"status":"interrupting"}),
+            serde_json::to_value(AgentToolReply::Interrupting { target: None })?,
         )?;
         transaction.agent_command_active = matches!(
             &action,
@@ -1826,24 +1892,18 @@ impl HarnessBroker {
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .retract_submission(&document, token)
                     } else {
-                        Ok(Some(
-                            json!({"document":null,"token":token,"state":"retracted"}),
-                        ))
+                        Ok(Some(publication::SubmissionUpdate {
+                            document: None,
+                            token,
+                            state: publication::SendAttemptState::Retracted,
+                        }))
                     }
                 })();
                 match transition {
                     Ok(Some(transition)) => {
-                        match serde_json::from_value(transition) {
-                            Ok(transition) => effects.push(AppliedProviderEvent::Update(
-                                SessionUpdate::Submission { transition },
-                            )),
-                            Err(error) => admission
-                                .failure
-                                .as_mut()
-                                .unwrap()
-                                .secondary
-                                .push(format!("decode retracted submission: {error}")),
-                        }
+                        effects.push(AppliedProviderEvent::Update(SessionUpdate::Submission {
+                            transition,
+                        }))
                     }
                     Ok(None) => {}
                     Err(error) => admission
@@ -1996,12 +2056,14 @@ impl HarnessBroker {
             self.trace.record_info(
                 &self.session.id,
                 "task.paused",
-                &json!({
-                    "pause_cause":"foreground_failure", "exchange_id":scope.map(|s| &s.exchange_id),
-                    "turn_id":scope.map(|s| &s.turn_id),
-                    "task_id":paused.id, "phase":paused.phase(), "previous_revision":previous_revision,
-                    "current_revision":paused.revision,
-                }),
+                &TaskPaused::ForegroundFailure {
+                    exchange_id: scope.map(|s| &s.exchange_id),
+                    turn_id: scope.map(|s| &s.turn_id),
+                    task_id: &paused.id,
+                    phase: paused.phase(),
+                    previous_revision: &previous_revision,
+                    current_revision: &paused.revision,
+                },
             );
         }
         let settlement = match &*dispatch {
@@ -2045,12 +2107,12 @@ impl HarnessBroker {
         self.trace.record(
             &self.session.id,
             "exchange.turn.failure_settled",
-            json!({
-                "reason": display(&failure.original),
-                "cleanup": failure.cleanup.as_ref().map(ToString::to_string),
-                "secondary": failure.secondary,
-                "owner_collected": admission.owner_collection_complete(),
-            }),
+            SettledFailure {
+                reason: display(&failure.original),
+                cleanup: failure.cleanup.as_ref().map(ToString::to_string),
+                secondary: &failure.secondary,
+                owner_collected: admission.owner_collection_complete(),
+            },
         );
         // Positive owner collection makes admission cancellation, and the output-free
         // retraction it authorized, a settled result. An elapsed tool deadline is settled by the
@@ -2069,7 +2131,7 @@ impl HarnessBroker {
                     admission.request.id,
                     "turn_retracted",
                     retracted.to_string(),
-                    json!({"prompt":retracted.prompt}),
+                    serde_json::to_value(retracted).expect("retracted prompt contains only text"),
                 ))
             } else if failure.original.is::<TurnCancelled>() {
                 Some(Response::failure(

@@ -69,9 +69,18 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
         DiffPresentation::Full
     );
     assert_eq!(opened.diff_view.unwrap().visibility, DiffVisibility::All);
-    let initial = serde_json::to_value(&opened)?;
-    let mut frame = opened.snapshot;
-    let mut transition = Vec::new();
+    #[derive(serde::Serialize)]
+    struct SavedControls {
+        initial: forge_source_view::source_document::SourceOpen,
+        transition: Vec<ControlChange>,
+    }
+    #[derive(serde::Serialize)]
+    struct ControlChange {
+        action: &'static str,
+        delivery: forge_source_view::source_document::SourceDelivery,
+        expected: BufferSnapshot,
+    }
+    let mut transition: Vec<ControlChange> = Vec::new();
     use DiffPresentation::{Full, Semantic};
     use DiffVisibility::{All, Public};
     for (sequence, (action, presentation, visibility)) in [
@@ -84,12 +93,18 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
     .enumerate()
     {
         let delivery = service
-            .demand(control(&frame, sequence as u64 + 1, action))
+            .demand(control(
+                transition
+                    .last()
+                    .map_or(&opened.snapshot, |previous| &previous.expected),
+                sequence as u64 + 1,
+                action,
+            ))
             .await?;
         if let Some(patch) = &delivery.patch {
             patch.validate()?;
         }
-        frame = service.snapshot(&id).await?;
+        let frame = service.snapshot(&id).await?;
         let raw = frame
             .block
             .iter()
@@ -113,13 +128,20 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
         let options = delivery.diff_view.unwrap();
         assert_eq!(options.presentation, presentation);
         assert_eq!(options.visibility, visibility);
-        transition.push(serde_json::json!({"action":action,"delivery":delivery,"expected":frame}));
+        transition.push(ControlChange {
+            action,
+            delivery,
+            expected: frame,
+        });
     }
     assert_eq!(syntax.usage().active_jobs, 0);
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
     forge_test_support::protocol::assert_matches_recording(
         "saved-diff-controls.json",
-        &serde_json::json!({"initial":initial,"transition":transition}),
+        &SavedControls {
+            initial: opened,
+            transition,
+        },
     );
     Ok(())
 }

@@ -112,6 +112,16 @@ pub enum ToolSemantics {
 pub struct InspectableArguments(Arc<serde_json::Value>);
 
 impl InspectableArguments {
+    /// Capture an explicit empty argument object for a tool that takes no parameters.
+    pub fn empty() -> Self {
+        Self::new(serde_json::Value::Object(Default::default()))
+    }
+
+    /// Record a native call that did not supply an argument snapshot.
+    pub fn absent() -> Self {
+        Self::new(serde_json::Value::Null)
+    }
+
     /// Create an inspection-only native argument snapshot.
     pub fn new(value: serde_json::Value) -> Self {
         Self(Arc::new(value))

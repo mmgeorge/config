@@ -83,45 +83,46 @@ struct ForgeDefaults {
 }
 
 /// Model settings scoped to one definition and provider.
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ModelSettings {
-    model: Option<String>,
+pub struct ModelSettings {
+    pub model: Option<String>,
     #[serde(alias = "model_reasoning_effort", alias = "reasoning_effort")]
-    effort: Option<String>,
-    context_window: Option<String>,
-    service_tier: Option<String>,
+    pub effort: Option<String>,
+    pub context_window: Option<String>,
+    pub service_tier: Option<String>,
 }
 
-#[derive(Clone, Copy, Serialize, Eq, PartialEq)]
+/// Identify where a profile was discovered.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum Scope {
+pub enum Scope {
     Builtin,
     User,
     Workspace,
 }
 
 /// Picker row with source identity and the selected provider's saved model override.
-#[derive(Serialize)]
-pub(super) struct Source {
-    id: String,
-    name: String,
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Source {
+    pub id: String,
+    pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<PathBuf>,
-    scope: Scope,
-    description: String,
-    enabled: bool,
+    pub path: Option<PathBuf>,
+    pub scope: Scope,
+    pub description: String,
+    pub enabled: bool,
     /// `inherit`, `default`, or a specific provider ID.
-    provider: String,
-    provider_choices: Vec<String>,
-    effective_provider: ProviderId,
-    history: ProfileHistory,
-    history_overridden: bool,
+    pub provider: String,
+    pub provider_choices: Vec<String>,
+    pub effective_provider: ProviderId,
+    pub history: ProfileHistory,
+    pub history_overridden: bool,
     /// Provider that `default` selects for a Markdown definition.
     #[serde(skip_serializing_if = "Option::is_none")]
-    default_provider: Option<String>,
+    pub default_provider: Option<String>,
     /// Saved model override, present only while a specific provider is selected.
-    model_override: Option<ModelSettings>,
+    pub model_override: Option<ModelSettings>,
 }
 
 /// Provider choice that copies the parent's provider and its model settings.
@@ -141,33 +142,33 @@ struct ProfileContent {
 }
 
 /// The available names used by completion, spawn, and the tool schema.
-#[derive(Serialize)]
-pub(super) struct ProfileDocument {
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProfileDocument {
     pub default_profile: Option<String>,
     pub profiles: BTreeMap<String, ProfileSummary>,
 }
 
 /// Describe whether a named profile can be used for a new child.
-#[derive(Serialize)]
-pub(super) struct ProfileSummary {
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProfileSummary {
     pub enabled: bool,
     pub description: String,
 }
 
 /// Publish source rows separately from the effective catalog of names.
-#[derive(Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AgentProfileSnapshot {
-    mode: ProfileMode,
-    sources: Vec<Source>,
-    pub(super) document: ProfileDocument,
-    pub(crate) error: Option<String>,
+    pub mode: ProfileMode,
+    pub sources: Vec<Source>,
+    pub document: ProfileDocument,
+    pub error: Option<String>,
 }
 
 const PROFILE_MODE_KEY: &str = "subagent-profile-mode";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ProfileMode {
+pub enum ProfileMode {
     #[default]
     Global,
     Provider,
@@ -181,24 +182,63 @@ pub struct AgentProfileStore {
     root_provider: ProviderId,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Update {
-    id: String,
-    #[serde(default)]
-    mode: ProfileMode,
-    enabled: Option<bool>,
-    history: Option<ProfileHistory>,
-    reset_history: Option<bool>,
-    provider: Option<String>,
-    model_provider: Option<String>,
-    model_override: Option<ModelSettings>,
+/// Save one setting in the scope the picker observed. History changes must supply
+/// the scope explicitly and cannot be combined with other fields, even null ones.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SaveProfile {
+    /// Change the scope used by the picker and by child admission.
+    Mode { set_mode: ProfileMode },
+    /// Select the initial history for assignments on this source.
+    History {
+        id: String,
+        mode: ProfileMode,
+        history: ProfileHistory,
+    },
+    /// Remove the history override and restore the source default.
+    ResetHistory {
+        id: String,
+        mode: ProfileMode,
+        reset_history: bool,
+    },
+    /// Apply an enablement, provider or model change.
+    Override(ProfileOverride),
 }
 
-#[derive(Deserialize)]
+impl forge_protocol::RpcRequest for SaveProfile {
+    const METHOD: &'static str = "agent.profile.save";
+    type Response = AgentProfileSnapshot;
+}
+
+/// Preserve the original global default for settings authored without a picker scope.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ModeUpdate {
-    set_mode: ProfileMode,
+pub struct ProfileOverride {
+    /// Identify the selected source, including its origin.
+    pub id: String,
+    /// Choose shared or provider-specific preferences.
+    #[serde(default)]
+    pub mode: ProfileMode,
+    /// Control whether a definition can spawn children.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Select a provider, inherit the root, or restore the definition default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Guard a model change against concurrent provider selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
+    /// Clear the selected provider's override when no model is supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<ModelSettings>,
+}
+
+/// Property suffixes used by both global and root-provider profile preferences.
+enum ProfilePreference<'a> {
+    Provider,
+    History,
+    Disabled,
+    ModelOverride(&'a str),
 }
 
 impl AgentProfileStore {
@@ -217,7 +257,13 @@ impl AgentProfileStore {
         }
     }
 
-    fn key(&self, mode: ProfileMode, id: &str, field: &str) -> String {
+    fn key(&self, mode: ProfileMode, id: &str, preference: ProfilePreference<'_>) -> String {
+        let field = match preference {
+            ProfilePreference::Provider => "provider",
+            ProfilePreference::History => "history",
+            ProfilePreference::Disabled => "disabled",
+            ProfilePreference::ModelOverride(provider) => provider,
+        };
         match mode {
             ProfileMode::Global => format!("subagent:{id}:{field}"),
             ProfileMode::Provider => {
@@ -382,9 +428,11 @@ impl AgentProfileStore {
         mode: ProfileMode,
         mut source: Source,
     ) -> Result<Source> {
-        if let Some(provider) =
-            preferences::host_get_on::<String>(settings, &self.key(mode, &source.id, "provider"))?
-                .filter(|provider| source.provider_choices.contains(provider))
+        if let Some(provider) = preferences::host_get_on::<String>(
+            settings,
+            &self.key(mode, &source.id, ProfilePreference::Provider),
+        )?
+        .filter(|provider| source.provider_choices.contains(provider))
         {
             source.provider = provider;
         }
@@ -396,20 +444,30 @@ impl AgentProfileStore {
             },
             provider => self.providers.select(provider)?,
         };
-        if let Some(history) =
-            preferences::host_get_on(settings, &self.key(mode, &source.id, "history"))?
-        {
+        if let Some(history) = preferences::host_get_on(
+            settings,
+            &self.key(mode, &source.id, ProfilePreference::History),
+        )? {
             source.history = history;
             source.history_overridden = true;
         }
         source.model_override = if is_specific(&source.provider) {
-            preferences::host_get_on(settings, &self.key(mode, &source.id, &source.provider))?
+            preferences::host_get_on(
+                settings,
+                &self.key(
+                    mode,
+                    &source.id,
+                    ProfilePreference::ModelOverride(&source.provider),
+                ),
+            )?
         } else {
             None
         };
-        source.enabled =
-            !preferences::host_get_on::<bool>(settings, &self.key(mode, &source.id, "disabled"))?
-                .unwrap_or(false);
+        source.enabled = !preferences::host_get_on::<bool>(
+            settings,
+            &self.key(mode, &source.id, ProfilePreference::Disabled),
+        )?
+        .unwrap_or(false);
         Ok(source)
     }
 
@@ -494,30 +552,16 @@ impl AgentProfileStore {
     }
 
     /// Save the active mode or one profile override without editing its source file.
-    pub fn save(&self, params: serde_json::Value) -> Result<AgentProfileSnapshot> {
-        if params.get("set_mode").is_some() {
-            let ModeUpdate { set_mode } = serde_json::from_value(params)?;
-            preferences::host_set(&self.data_root, PROFILE_MODE_KEY, &set_mode)?;
-            return self.snapshot();
-        }
-        if params.get("history").is_some() || params.get("reset_history").is_some() {
-            // Count supplied keys before serde turns an explicit null into None.
-            ensure!(
-                params.get("mode").is_some()
-                    && params.as_object().is_some_and(|fields| fields.len() == 3),
-                "save one history setting with the current subagent profile scope"
-            );
-        }
-        let Update {
-            id,
-            mode,
-            enabled,
-            history,
-            reset_history,
-            provider,
-            model_provider,
-            model_override,
-        } = serde_json::from_value(params)?;
+    pub fn save(&self, change: SaveProfile) -> Result<AgentProfileSnapshot> {
+        let (id, mode) = match &change {
+            SaveProfile::Mode { set_mode } => {
+                preferences::host_set(&self.data_root, PROFILE_MODE_KEY, set_mode)?;
+                return self.snapshot();
+            }
+            SaveProfile::History { id, mode, .. }
+            | SaveProfile::ResetHistory { id, mode, .. }
+            | SaveProfile::Override(ProfileOverride { id, mode, .. }) => (id.clone(), *mode),
+        };
         let snapshot = self.snapshot()?;
         ensure!(
             snapshot.mode == mode,
@@ -528,41 +572,62 @@ impl AgentProfileStore {
             .into_iter()
             .find(|source| source.id == id)
             .context("subagent definition is no longer available")?;
-        match (
-            enabled,
-            provider,
-            model_provider,
-            model_override,
-            history,
-            reset_history,
-        ) {
-            (None, None, None, None, Some(history), None) => {
-                preferences::host_set(&self.data_root, &self.key(mode, &id, "history"), &history)?;
+        match change {
+            SaveProfile::History { history, .. } => {
+                preferences::host_set(
+                    &self.data_root,
+                    &self.key(mode, &id, ProfilePreference::History),
+                    &history,
+                )?;
             }
-            (None, None, None, None, None, Some(true)) => {
-                preferences::host_remove(&self.data_root, &self.key(mode, &id, "history"))?;
+            SaveProfile::ResetHistory {
+                reset_history: true,
+                ..
+            } => {
+                preferences::host_remove(
+                    &self.data_root,
+                    &self.key(mode, &id, ProfilePreference::History),
+                )?;
             }
-            (Some(enabled), None, None, None, None, None) => {
-                let key = self.key(mode, &id, "disabled");
+            SaveProfile::Override(ProfileOverride {
+                enabled: Some(enabled),
+                provider: None,
+                model_provider: None,
+                model_override: None,
+                ..
+            }) => {
+                let key = self.key(mode, &id, ProfilePreference::Disabled);
                 if enabled {
                     preferences::host_remove(&self.data_root, &key)?;
                 } else {
                     preferences::host_set(&self.data_root, &key, &true)?;
                 }
             }
-            (None, Some(provider), None, None, None, None) => {
+            SaveProfile::Override(ProfileOverride {
+                enabled: None,
+                provider: Some(provider),
+                model_provider: None,
+                model_override: None,
+                ..
+            }) => {
                 ensure!(
                     source.provider_choices.contains(&provider),
                     "provider is not available for this agent"
                 );
-                let key = self.key(mode, &id, "provider");
+                let key = self.key(mode, &id, ProfilePreference::Provider);
                 if provider == DEFAULT {
                     preferences::host_remove(&self.data_root, &key)?;
                 } else {
                     preferences::host_set(&self.data_root, &key, &provider)?;
                 }
             }
-            (None, None, Some(provider), model, None, None) => {
+            SaveProfile::Override(ProfileOverride {
+                enabled: None,
+                provider: None,
+                model_provider: Some(provider),
+                model_override: model,
+                ..
+            }) => {
                 ensure!(
                     is_specific(&source.provider),
                     "model overrides require a specific provider, not {}",
@@ -573,7 +638,11 @@ impl AgentProfileStore {
                     provider.as_str() == source.provider,
                     "the agent provider changed before the model was saved"
                 );
-                let key = self.key(mode, &id, &source.provider);
+                let key = self.key(
+                    mode,
+                    &id,
+                    ProfilePreference::ModelOverride(&source.provider),
+                );
                 if let Some(model) = model {
                     ensure!(
                         model
@@ -588,8 +657,7 @@ impl AgentProfileStore {
                         "a model override cannot inherit individual fields"
                     );
                     if let Some(tier) = &model.service_tier {
-                        let _: crate::provider::ServiceTier =
-                            serde_json::from_value(serde_json::json!(tier))?;
+                        super::selection::service_tier(tier)?;
                     }
                     preferences::host_set(&self.data_root, &key, &model)?;
                 } else {

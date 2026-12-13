@@ -88,7 +88,7 @@ mod tests {
             name: "exec".into(),
             title: "command".into(),
             semantics: Default::default(),
-            arguments: InspectableArguments::new(serde_json::Value::Null),
+            arguments: InspectableArguments::absent(),
         };
         {
             store.save_event_exchange_opening(&exchange)?;

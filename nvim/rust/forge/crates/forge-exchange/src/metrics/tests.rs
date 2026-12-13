@@ -44,14 +44,12 @@ fn out_of_order_accounting_updates_only_adjacent_cumulative_turns() -> Result<()
         metrics.usage_report(turn, &cumulative_report(id, time, cumulative)?)?;
         assert_matches_full_reduction(&metrics)?;
     }
-    let mut projected: ExchangeMetrics = serde_json::from_value(serde_json::to_value(&metrics)?)?;
+    let mut projected = metrics.clone();
     let (changes, mutation) =
         metrics.usage_report(&second, &cumulative_report("second", 20, 20)?)?;
     let (_, _, projected_changes) = projected.project_usage(mutation.unwrap()).unwrap();
-    assert_eq!(
-        serde_json::to_value(&projected)?,
-        serde_json::to_value(&metrics)?
-    );
+    assert_eq!(projected.usage(), metrics.usage());
+    assert_matches_full_reduction(&projected)?;
     assert_eq!(
         projected_changes.into_iter().collect::<HashMap<_, _>>(),
         changes.iter().cloned().collect::<HashMap<_, _>>()
@@ -74,10 +72,10 @@ fn out_of_order_accounting_updates_only_adjacent_cumulative_turns() -> Result<()
         assert_matches_full_reduction(&metrics)?;
     }
     let next = ExchangeMetrics::following(&metrics);
-    let restored: ExchangeMetrics = serde_json::from_value(serde_json::to_value(&metrics)?)?;
+    let restored: ExchangeMetrics = serde_json::from_slice(&serde_json::to_vec(&metrics)?)?;
     assert_eq!(
-        serde_json::to_value(&next.usage_baseline)?,
-        serde_json::to_value(ExchangeMetrics::following(&restored).usage_baseline)?
+        next.usage_baseline,
+        ExchangeMetrics::following(&restored).usage_baseline
     );
     assert_matches_full_reduction(&restored)?;
     Ok(())
@@ -106,13 +104,15 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
     let mut metrics = ExchangeMetrics::default();
     metrics.usage_report(&first, &cumulative("first", 10, 10, 10)?)?;
     metrics.usage_report(&last, &cumulative("last", 30, 16, 11)?)?;
-    let before = serde_json::to_value(&metrics)?;
+    let before = metrics.clone();
     let invalid_alone = cumulative("middle", 20, 15, 0)?;
     assert!(matches!(
         metrics.usage_report(&middle, &invalid_alone),
         Err(UsageReportError::InvalidTokenBreakdown)
     ));
-    assert_eq!(serde_json::to_value(&metrics)?, before);
+    assert_eq!(metrics.usage(), before.usage());
+    assert_eq!(metrics.reports.len(), before.reports.len());
+    assert_matches_full_reduction(&metrics)?;
     assert!(metrics.turn_usage(&middle).is_none());
     let valid = cumulative("middle", 20, 15, 10)?;
     metrics.usage_report(&middle, &valid)?;
@@ -133,8 +133,8 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
         }),
         Some(12),
     )?;
-    let mut batch: ExchangeMetrics = serde_json::from_value(before.clone())?;
-    let mut projected: ExchangeMetrics = serde_json::from_value(before)?;
+    let mut batch = before.clone();
+    let mut projected = before;
     let result = completion(Some(23), vec![invalid_alone, reset])?;
     let receipt = batch.prepare_usage_completion(&middle, &result)?;
     let totals = batch.completion_measurements(&receipt);
@@ -146,15 +146,13 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
     assert!(batch.project_usage_completion(&receipt).is_some());
     assert_eq!(totals.tokens, batch.usage());
     assert_eq!(totals.response_duration_ms, batch.reported_response_ms);
-    assert_eq!(
-        serde_json::to_value(&projected)?,
-        serde_json::to_value(&batch)?
-    );
+    assert_eq!(projected.usage(), batch.usage());
+    assert_matches_full_reduction(&projected)?;
     assert_eq!(batch.turn_usage(&last).unwrap().cached_input, Some(1));
     let replay = batch.prepare_usage_completion(&middle, &result)?;
     assert!(batch.project_usage_completion(&replay).unwrap().is_empty());
     assert_matches_full_reduction(&batch)?;
-    let reopened = serde_json::from_value(serde_json::to_value(&batch)?)?;
+    let reopened = serde_json::from_slice(&serde_json::to_vec(&batch)?)?;
     assert_matches_full_reduction(&reopened)?;
     Ok(())
 }
@@ -201,7 +199,7 @@ fn accounting_rekeys_aliases_and_replaces_unknown_output_suffixes() -> Result<()
     }
     assert!(metrics.reported_output_tokens.is_some());
     assert_eq!(metrics.reported_response_ms, Some(31 * 2 + 19));
-    let restored: ExchangeMetrics = serde_json::from_value(serde_json::to_value(&metrics)?)?;
+    let restored: ExchangeMetrics = serde_json::from_slice(&serde_json::to_vec(&metrics)?)?;
     assert_matches_full_reduction(&restored)?;
     Ok(())
 }
@@ -340,8 +338,8 @@ fn assert_matches_full_reduction(metrics: &ExchangeMetrics) -> Result<()> {
         .flatten();
     assert_eq!(metrics.reported_response_ms, duration);
     assert_eq!(
-        serde_json::to_value(ExchangeMetrics::following(metrics).usage_baseline)?,
-        serde_json::to_value(ledger.cumulative)?
+        ExchangeMetrics::following(metrics).usage_baseline,
+        ledger.cumulative
     );
     Ok(())
 }

@@ -34,8 +34,8 @@ function M.read(cwd)
     end
   end
   if not content or content == "" then return {} end
-  local ok, decoded = pcall(vim.json.decode, content)
-  if ok and type(decoded) == "table" then return decoded end
+  local decoded = require("forge.json").decode_table(content)
+  if decoded then return decoded end
   return {}
 end
 

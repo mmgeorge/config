@@ -4,7 +4,23 @@ use std::{
 };
 
 use anyhow::Result;
-use serde_json::json;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Started<'a> {
+    operation_id: &'a str,
+    phase: &'a str,
+}
+
+#[derive(Serialize)]
+struct Finished<'a> {
+    operation_id: &'a str,
+    phase: &'a str,
+    status: &'a str,
+    elapsed_ms: f64,
+    busy_ms: f64,
+    poll_count: u64,
+}
 
 use super::TraceStore;
 
@@ -34,7 +50,10 @@ impl TraceStore {
         self.record(
             session_id,
             "future.started",
-            json!({"operation_id":operation_id,"phase":phase}),
+            Started {
+                operation_id,
+                phase,
+            },
         );
         let mut observation = FutureTrace {
             trace: self,
@@ -69,12 +88,18 @@ impl Drop for FutureTrace<'_> {
         self.trace.record(
             self.session_id,
             "future.finished",
-            json!({
-                "operation_id":self.operation_id,"phase":self.phase,
-                "status":if std::thread::panicking() { "panicked" } else { self.status },
-                "elapsed_ms":self.started.elapsed().as_secs_f64() * 1000.0,
-                "busy_ms":self.busy.as_secs_f64() * 1000.0,"poll_count":self.poll_count,
-            }),
+            Finished {
+                operation_id: self.operation_id,
+                phase: self.phase,
+                status: if std::thread::panicking() {
+                    "panicked"
+                } else {
+                    self.status
+                },
+                elapsed_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+                busy_ms: self.busy.as_secs_f64() * 1000.0,
+                poll_count: self.poll_count,
+            },
         );
     }
 }

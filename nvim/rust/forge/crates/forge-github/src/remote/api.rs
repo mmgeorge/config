@@ -7,8 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, LINK, USER_AGENT};
 use reqwest::{Method, StatusCode};
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::{
@@ -90,14 +89,38 @@ pub(super) struct ApiRequest {
     all_pages: bool,
 }
 
+#[derive(Serialize)]
+struct GraphQuery<'a, Variables> {
+    query: &'a str,
+    variables: Variables,
+}
+
+#[derive(Serialize)]
+struct MutationVariables<Input> {
+    input: Input,
+}
+
+#[derive(Serialize)]
+struct NodeVariables<'a> {
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct IssuePageVariables<'a> {
+    owner: &'a str,
+    name: &'a str,
+    states: &'a [&'a str],
+    cursor: Option<&'a str>,
+}
+
 impl ApiRequest {
     /// Posts one GraphQL document with its variables.
-    pub(super) fn graphql(hostname: &str, payload: &Value) -> Self {
+    pub(super) fn graphql(hostname: &str, payload: &impl Serialize) -> Self {
         Self {
             hostname: hostname.into(),
             method: Method::POST,
             endpoint: ApiEndpoint::Graphql,
-            body: Some(payload.to_string().into_bytes()),
+            body: Some(serde_json::to_vec(payload).expect("serialize GraphQL request")),
             accept: DEFAULT_ACCEPT,
             all_pages: false,
         }
@@ -120,8 +143,8 @@ impl ApiRequest {
         self
     }
 
-    pub(super) fn with_json(mut self, body: &Value) -> Self {
-        self.body = Some(body.to_string().into_bytes());
+    pub(super) fn with_json(mut self, body: &impl Serialize) -> Self {
+        self.body = Some(serde_json::to_vec(body).expect("serialize GitHub REST request"));
         self
     }
 
@@ -226,8 +249,8 @@ struct GraphFailures {
 }
 
 #[derive(Deserialize)]
-struct GraphResponse {
-    data: Option<GraphData>,
+struct GraphResponse<Data = GraphData> {
+    data: Option<Data>,
 }
 
 #[derive(Deserialize)]
@@ -541,9 +564,15 @@ impl GithubClient {
         } else {
             &["OPEN"]
         };
-        let payload = serde_json::json!({
-            "query": ISSUE_QUERY, "variables": {"owner": owner, "name": repository, "states": states, "cursor": request.cursor}
-        });
+        let payload = GraphQuery {
+            query: ISSUE_QUERY,
+            variables: IssuePageVariables {
+                owner,
+                name: repository,
+                states,
+                cursor: request.cursor.as_deref(),
+            },
+        };
         self.send(
             ApiRequest::graphql(request.repository.hostname(), &payload),
             move |response| decode_page(response, &name),

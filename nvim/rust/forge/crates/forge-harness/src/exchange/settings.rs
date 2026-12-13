@@ -39,7 +39,7 @@ impl SettingsRun {
     /// Prepare restricted per-input settings as internal work without a synthetic caller command.
     pub(super) fn for_input(
         settings: super::command::QueuedModelSettings,
-    ) -> Result<Self, serde_json::Error> {
+    ) -> Result<Self, super::command::SettingsPatchError> {
         Ok(Self {
             patch: SessionConfigurationPatch::queued_model(settings)?,
             owner: SettingsOwner::Input,
@@ -151,13 +151,9 @@ impl SettingsRun {
             SettingsEvent::Ready => match stage {
                 SettingsStage::Preparing(purpose) => {
                     let preparation = broker
-                        .prepare_configuration(
-                            self.patch
-                                .encode_legacy()
-                                .map_err(|error| OperationFailure::Domain(error.into()))?,
-                        )
+                        .prepare_configuration(self.patch.fields())
                         .map_err(OperationFailure::Domain)?;
-                    if preparation.needs_catalog(broker) {
+                    if preparation.needs_catalog() {
                         let mut job = broker
                             .prepare_configuration_catalog()
                             .map_err(OperationFailure::Domain)?;
@@ -194,10 +190,15 @@ impl SettingsRun {
                         }
                         _ => None,
                     };
-                    if let SettingsOwner::Command(command) = &self.owner {
-                        let action = serde_json::json!({"operation_id":command.as_str(),"config":self.patch.encode_legacy().map_err(|error| OperationFailure::Domain(error.into()))?});
+                    if let SettingsOwner::Command(command) = &self.owner
+                        && let Some(revision) = self.patch.application_revision()
+                    {
                         broker
-                            .confirm_configuration_application(&action, immutable_resources)
+                            .confirm_configuration_application(
+                                command.as_str(),
+                                revision,
+                                immutable_resources,
+                            )
                             .map_err(OperationFailure::Domain)?;
                     }
                     let resources = match &self.resources {

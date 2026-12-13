@@ -419,7 +419,7 @@ pub(super) async fn confirm_isolated_instructions(
 mod tests {
     use super::*;
     use crate::{handle::CopilotClient, test_peer};
-    use serde_json::{Value, json};
+    use serde_json::Value;
 
     struct Host;
 
@@ -475,7 +475,7 @@ mod tests {
     /// Keep the SDK framing and the production session handshake in the same fixture.
     async fn start(
         options: SessionOptions,
-        handler: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
+        handler: impl FnMut(&crate::test_peer::Request) -> Vec<Value> + Send + 'static,
     ) -> (
         Result<crate::handle::CopilotSession, ProviderError>,
         CopilotClient,
@@ -534,51 +534,79 @@ include = ["../../shared/.github/instructions"]
                     .map(|path| workspace.join(path).to_string_lossy().into_owned())
                     .collect();
                 }
+                #[derive(serde::Serialize)]
+                struct Server {
+                    name: &'static str,
+                    source: &'static str,
+                    enabled: bool,
+                }
+                #[derive(serde::Serialize)]
+                struct Servers {
+                    servers: [Server; 3],
+                }
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Source {
+                    id: &'static str,
+                    source_path: String,
+                    label: &'static str,
+                    location: &'static str,
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                    content: &'static str,
+                    apply_to: Option<[&'static str; 1]>,
+                }
+                #[derive(serde::Serialize)]
+                struct Sources {
+                    sources: [Source; 5],
+                }
                 let shared_source = shared.join("general.instructions.md");
                 let (session, client, peer) = start(options, move |request| {
-                    let result = match request["method"].as_str().unwrap() {
-                        "mcp.discover" => json!({"servers":[
-                            {"name":"github","source":"builtin","enabled":true},
-                            {"name":"selected","source":"user","enabled":true},
-                            {"name":"workspace-extra","source":"workspace","enabled":true}
-                        ]}),
+                    let result = match request.method.as_str() {
+                        "mcp.discover" => test_peer::encode(Servers {
+                            servers: [
+                                ("github", "builtin"),
+                                ("selected", "user"),
+                                ("workspace-extra", "workspace"),
+                            ]
+                            .map(|(name, source)| Server {
+                                name,
+                                source,
+                                enabled: true,
+                            }),
+                        }),
                         "session.create" | "session.resume" => {
-                            json!({"sessionId":request["params"]["sessionId"]})
+                            crate::test_peer::opened(request, None)
                         }
-                        "session.skills.reload" => json!({}),
+                        "session.skills.reload" => serde_json::Value::Object(Default::default()),
                         "session.instructions.getSources" => {
                             let sources = [
-                                (
-                                    "root",
-                                    ".github/copilot-instructions.md".into(),
-                                    json!(null),
-                                ),
+                                ("root", ".github/copilot-instructions.md".into(), None),
                                 (
                                     "scoped",
                                     ".github/instructions/nested/code.instructions.md".into(),
-                                    json!(["**/*.ts"]),
+                                    Some(["**/*.ts"]),
                                 ),
                                 (
                                     "top",
                                     ".github/instructions/general.instructions.md".into(),
-                                    json!(null),
+                                    None,
                                 ),
-                                (
-                                    "shared",
-                                    shared_source.to_string_lossy().into_owned(),
-                                    json!(null),
-                                ),
-                                ("agents", "AGENTS.md".into(), json!(null)),
+                                ("shared", shared_source.to_string_lossy().into_owned(), None),
+                                ("agents", "AGENTS.md".into(), None),
                             ]
-                            .map(|(id, path, apply_to)| {
-                                json!({
-                                    "id":id,"sourcePath":path,"label":id,"location":"repository",
-                                    "type":"path-specific","content":"","applyTo":apply_to
-                                })
+                            .map(|(id, path, apply_to)| Source {
+                                id,
+                                source_path: path,
+                                label: id,
+                                location: "repository",
+                                kind: "path-specific",
+                                content: "",
+                                apply_to,
                             });
-                            json!({"sources":sources})
+                            test_peer::encode(Sources { sources })
                         }
-                        "session.options.update" | "session.detach" => json!({"success":true}),
+                        "session.options.update" | "session.detach" => crate::test_peer::success(),
                         method => panic!("unexpected session setup request: {method}"),
                     };
                     vec![test_peer::response(request, result)]
@@ -589,39 +617,52 @@ include = ["../../shared/.github/instructions"]
                 session.disconnect().await.unwrap();
                 client.stop().await.unwrap();
                 let requests = peer.collected().await;
-                assert_eq!(requests[0]["method"], "mcp.discover");
+                assert_eq!(requests[0].method, "mcp.discover");
                 let open = &requests[1];
                 assert_eq!(
-                    open["method"],
+                    open.method,
                     if resumed {
                         "session.resume"
                     } else {
                         "session.create"
                     }
                 );
-                let params = &open["params"];
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Open {
+                    disabled_mcp_servers: Vec<String>,
+                    enable_config_discovery: bool,
+                    instruction_directories: Option<Vec<std::path::PathBuf>>,
+                    enable_on_demand_instruction_discovery: Option<bool>,
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Update {
+                    disabled_instruction_sources: Vec<String>,
+                }
+                let params = open.params::<Open>();
                 let expected = if isolated || !selected {
-                    json!(["github", "selected", "workspace-extra"])
+                    vec!["github", "selected", "workspace-extra"]
                 } else {
-                    json!(["github", "workspace-extra"])
+                    vec!["github", "workspace-extra"]
                 };
-                assert_eq!(params["disabledMcpServers"], expected);
-                assert_eq!(params["enableConfigDiscovery"], false);
+                assert_eq!(params.disabled_mcp_servers, expected);
+                assert!(!params.enable_config_discovery);
                 if isolated {
-                    assert!(params.get("instructionDirectories").is_none());
+                    assert!(params.instruction_directories.is_none());
                 } else {
-                    assert_eq!(params["instructionDirectories"], json!([shared]));
-                    assert_eq!(params["enableOnDemandInstructionDiscovery"], true);
+                    assert_eq!(params.instruction_directories, Some(vec![shared.clone()]));
+                    assert_eq!(params.enable_on_demand_instruction_discovery, Some(true));
                     let update = requests
                         .iter()
-                        .find(|request| request["method"] == "session.options.update")
+                        .find(|request| request.method == "session.options.update")
                         .unwrap();
                     assert_eq!(
-                        update["params"]["disabledInstructionSources"],
-                        json!(["root", "top"])
+                        update.params::<Update>().disabled_instruction_sources,
+                        ["root", "top"]
                     );
                 }
-                assert_eq!(requests.last().unwrap()["method"], "session.detach");
+                assert_eq!(requests.last().unwrap().method, "session.detach");
             }
         }
     }

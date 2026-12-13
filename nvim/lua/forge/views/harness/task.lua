@@ -1,5 +1,6 @@
 local M = {}
 local client = require("forge.client")
+local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local notifications = require("forge.infra.notifications")
 local diagnostic = require("forge.views.harness.diagnostic")
@@ -75,8 +76,8 @@ function M.title(task)
 end
 
 local task_method = {
-  goal = "session.active.goal.set", pause = "session.active.goal.pause", resume = "session.active.goal.resume",
-  clear = "session.active.goal.clear", execute = "session.active.plan.accept",
+  goal = rpc.active.goal_set, pause = rpc.active.goal_pause, resume = rpc.active.goal_resume,
+  clear = rpc.active.goal_clear, execute = rpc.active.plan_accept,
 }
 
 ---@param state table
@@ -84,18 +85,18 @@ local task_method = {
 ---@param refresh fun()
 ---@param settled fun(failure: string?, background: boolean?, detail: table?) `detail` carries the
 ---  host's structured error, whose `code` tells a committed change from a rejected one.
----@param method? string
+---@param method? function
 function M.transition(state, action, refresh, settled, method)
   if state.host_error then settled(state.host_error) return end
   local session_id, generation = state.session.id, client.host_get_generation()
   action = vim.deepcopy(action)
   action.operation_id = require("forge.command").identity()
   if action.action == "pause" and state.input then state.input.pause_operation_id = action.operation_id end
-  method = method or task_method[action.action] or "session.active.command.apply"
-  if task_method[action.action] == method or method == "session.active.permission.set" or method == "session.active.compact" then
+  method = method or task_method[action.action] or rpc.active.command_apply
+  if task_method[action.action] == method or method == rpc.active.permission_set or method == rpc.active.compact then
     action.action = nil
   end
-  client.request({ session_id = session_id, method = method, params = action }, function(result, failure, detail)
+  method(session_id, action, function(result, failure, detail)
     if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then
       settled(failure or "The session changed before command completion", true)
       return
@@ -195,7 +196,7 @@ end
 ---@param transition fun(action: table)
 function M.plans(state, host, execute, transition)
   local session_id = state.session.id
-  client.request({ session_id = session_id, method = "session.plan.list", params = {} }, function(result, failure)
+  rpc.session.plan_list(session_id, {}, function(result, failure)
     if failure then notifications.error(failure, "Harness plans") return end
     if not state.session or state.session.id ~= session_id then return end
     local options = {}

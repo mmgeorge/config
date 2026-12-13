@@ -5,7 +5,6 @@ use forge_harness::{
     storage::state,
     timeline::TimelineOwner,
 };
-use serde_json::json;
 use std::{
     fs,
     sync::{Arc, Mutex},
@@ -13,6 +12,11 @@ use std::{
 
 #[test]
 fn reopening_checks_skips_incompatible_and_torn_runs_without_erasing_them() -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct RetainedRun {
+        version: u32,
+        run: CheckRun,
+    }
     let root = tempfile::tempdir()?;
     let workspace = tempfile::tempdir()?;
     let data = root.path();
@@ -22,38 +26,26 @@ fn reopening_checks_skips_incompatible_and_torn_runs_without_erasing_them() -> R
     presentation.initialize(Vec::new())?;
     let torn = checks.join("torn");
     fs::create_dir_all(&torn)?;
-    fs::write(torn.join("record.json"), br#"{"version":"#)?;
+    fs::write(torn.join("record.json"), b"{")?;
     for (id, version) in [
         ("old", state::VERSION - 1),
         ("current", state::VERSION),
         ("new", state::VERSION + 1),
     ] {
-        let run: CheckRun = CheckRun {
-            id: id.into(),
+        let run = CheckRun {
             owner: Box::new(TimelineOwner::session("session")),
             revision: 1,
-            context: None,
-            lifecycle: Vec::new(),
-            shell: Default::default(),
-            executable: None,
             workspace: "workspace".into(),
             environment_digest: String::new(),
-            started_at_ms: 1,
             completed_at_ms: Some(2),
-            cancelled_inputs: None,
-            cancelled_run_id: None,
             state: CheckState::Passed,
-            progress: Default::default(),
-            planned_tests: None,
-            workspace_identity: None,
-            workspace_digest: Default::default(),
-            commands: Vec::new(),
+            ..forge_exchange::test_support::check_run(id, "session", "1", 1)
         };
         let directory = checks.join(id);
         fs::create_dir_all(&directory)?;
         fs::write(
             directory.join("record.json"),
-            serde_json::to_vec(&json!({"version":version,"run":run}))?,
+            serde_json::to_vec(&RetainedRun { version, run })?,
         )?;
     }
     let supervisor = CheckSupervisor::open(

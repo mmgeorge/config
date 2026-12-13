@@ -24,6 +24,26 @@ pub enum SelectorType {
     Filter,
 }
 
+/// Advertise the arguments that a selector accepts for one operation.
+#[derive(Debug, Serialize)]
+pub struct SelectorCapability<'a> {
+    #[serde(rename = "type")]
+    pub selector: SelectorType,
+    pub fields: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<&'a str>,
+}
+
+impl<'a> SelectorCapability<'a> {
+    fn new(selector: SelectorType, fields: Vec<&'a str>) -> Self {
+        Self {
+            selector,
+            fields,
+            description: None,
+        }
+    }
+}
+
 /// Own one check definition independently of the execution backend.
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(with = "RawDefinition")]
@@ -135,18 +155,18 @@ pub enum Command {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mappings {
-    select: Vec<Mapping>,
+    pub select: Vec<Mapping>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Mapping {
+pub struct Mapping {
     #[serde(rename = "type")]
-    selector: SelectorType,
+    pub selector: SelectorType,
     /// Meaning of the filter string for this check, required for filter mappings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    argv: Vec<String>,
+    pub description: Option<String>,
+    pub argv: Vec<String>,
 }
 
 /// Distinguish an unsupported historical configuration from a malformed new one.
@@ -345,6 +365,35 @@ impl ScopeBinding for Selector {
 }
 
 impl Definition {
+    /// A build command that accepts only the whole-workspace selector.
+    pub fn build(name: impl Into<String>, argv: Vec<String>) -> Result<Self> {
+        Self::for_command(
+            name,
+            Command::Build {
+                run: Mappings {
+                    select: vec![Mapping {
+                        selector: SelectorType::All,
+                        description: None,
+                        argv,
+                    }],
+                },
+            },
+        )
+    }
+
+    /// Validate the selector contracts before publishing a named command.
+    pub fn for_command(name: impl Into<String>, command: Command) -> Result<Self> {
+        Self::try_from(RawDefinition {
+            name: name.into(),
+            serial_group: None,
+            directory: None,
+            before: Vec::new(),
+            _legacy_ignore: None,
+            builtin: None,
+            command: Some(command),
+        })
+    }
+
     /// Create a builtin with the same defaults and validation as a project definition.
     pub fn for_builtin(name: impl Into<String>, builtin: Builtin) -> Result<Self> {
         Self::try_from(RawDefinition {
@@ -548,35 +597,53 @@ impl Definition {
     }
 
     /// Get the supported operations and scopes without starting a process.
-    pub fn capabilities(&self) -> serde_json::Value {
-        use serde_json::json;
-        match &self.backend {
-            Backend::Command { command } => serde_json::to_value(
-                command
+    pub fn capabilities(&self) -> BTreeMap<Operation, Vec<SelectorCapability<'_>>> {
+        use SelectorType::{All, Case, File, Filter, Package};
+        let options = match &self.backend {
+            Backend::Command { command } => {
+                return command
                     .operations()
                     .map(|(operation, mappings)| {
-                        (operation, mappings.select.iter().map(|mapping| {
-                        let mut info = json!({"type":mapping.selector,"fields":mapping.placeholders().into_iter()
-                            .map(|field| field.trim_matches(['{', '}'])).collect::<Vec<_>>()});
-                        if let Some(description) = &mapping.description {
-                            info["description"] = json!(description);
-                        }
-                        info
-                    }).collect::<Vec<_>>())
+                        let selectors = mappings
+                            .select
+                            .iter()
+                            .map(|mapping| SelectorCapability {
+                                selector: mapping.selector,
+                                fields: mapping
+                                    .placeholders()
+                                    .into_iter()
+                                    .map(|field| field.trim_matches(['{', '}']))
+                                    .collect(),
+                                description: mapping.description.as_deref(),
+                            })
+                            .collect();
+                        (operation, selectors)
                     })
-                    .collect::<BTreeMap<_, _>>(),
-            )
-            .expect("capability table is serializable"),
+                    .collect();
+            }
             Backend::Builtin {
                 builtin: Builtin::RustNextest,
-            } => json!({
-                "run":[{"type":"all","fields":[]},{"type":"package","fields":["package"]},{"type":"case","fields":["ids"]},
-                {"type":"filter","fields":["filter"],"description":"Match fully qualified Rust test names by case-sensitive literal substring across test binaries. Example: checks::owner::. Does not match file paths."}]
-            }),
+            } => vec![
+                SelectorCapability::new(All, vec![]),
+                SelectorCapability::new(Package, vec!["package"]),
+                SelectorCapability::new(Case, vec!["ids"]),
+                SelectorCapability {
+                    selector: Filter,
+                    fields: vec!["filter"],
+                    description: Some(
+                        "Match fully qualified Rust test names by case-sensitive literal substring across test binaries. Example: checks::owner::. Does not match file paths.",
+                    ),
+                },
+            ],
             Backend::Builtin {
                 builtin: Builtin::Vitest,
-            } => json!({"run":[{"type":"all","fields":[]},{"type":"file","fields":["path"]},{"type":"case","fields":["ids"]}]}),
-        }
+            } => vec![
+                SelectorCapability::new(All, vec![]),
+                SelectorCapability::new(File, vec!["path"]),
+                SelectorCapability::new(Case, vec!["ids"]),
+            ],
+        };
+        BTreeMap::from([(Operation::Run, options)])
     }
 }
 

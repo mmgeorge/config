@@ -4,15 +4,25 @@ use forge_buffer::{
     identity::{DocumentId, DocumentRevision, InputSequence, ViewId},
     input::DocumentInput,
     node::NodeState,
-    patch::BufferSnapshot,
+    patch::{BufferPatch, BufferSnapshot},
     width::WidthProfile,
 };
-use forge_harness::buffer::session::PresentationRequest;
+use forge_harness::buffer::{NodeAction, NodeRequest, session::PresentationRequest};
 use forge_harness_service::HarnessService;
 use forge_protocol::outbound::MessageSender;
 use forge_test::Test;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use std::sync::Arc;
+
+/// The status pane accompanies both initial attachment and incremental sync.
+#[derive(Deserialize)]
+pub(crate) struct TranscriptUpdate {
+    pub status: BufferSnapshot,
+    #[serde(default)]
+    pub patch: Vec<BufferPatch>,
+    pub snapshot: Option<BufferSnapshot>,
+}
 
 pub(crate) struct Transcript {
     host: Arc<HarnessService>,
@@ -37,13 +47,15 @@ impl Transcript {
         Ok(transcript)
     }
 
-    async fn call(&self, request: PresentationRequest) -> Result<Value> {
-        self.host
+    async fn call<T: DeserializeOwned>(&self, request: PresentationRequest) -> Result<T> {
+        let reply = self
+            .host
             .document(Some(self.session.clone()), request, &self.sink)
-            .await
+            .await?;
+        Ok(serde_json::from_value(reply)?)
     }
 
-    async fn attach(&self) -> Result<Value> {
+    async fn attach(&self) -> Result<TranscriptUpdate> {
         self.call(PresentationRequest::Open {
             document: self.document.clone(),
             view: self.view.clone(),
@@ -52,8 +64,8 @@ impl Transcript {
         .await
     }
 
-    pub async fn reopen(&self) -> Result<Value> {
-        self.call(PresentationRequest::Close {
+    pub async fn reopen(&self) -> Result<TranscriptUpdate> {
+        self.call::<IgnoredAny>(PresentationRequest::Close {
             document: self.document.clone(),
         })
         .await?;
@@ -61,15 +73,13 @@ impl Transcript {
     }
 
     pub async fn snapshot(&self) -> Result<BufferSnapshot> {
-        let value = self
-            .call(PresentationRequest::Snapshot {
-                document: self.document.clone(),
-            })
-            .await?;
-        Ok(serde_json::from_value(value)?)
+        self.call(PresentationRequest::Snapshot {
+            document: self.document.clone(),
+        })
+        .await
     }
 
-    pub async fn sync(&self, revision: DocumentRevision) -> Result<Value> {
+    pub async fn sync(&self, revision: DocumentRevision) -> Result<TranscriptUpdate> {
         self.call(PresentationRequest::Sync {
             document: self.document.clone(),
             revision,
@@ -88,26 +98,50 @@ impl Transcript {
             .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| matches(node))
             .context("missing transcript heading")?;
-        self.call(serde_json::from_value(json!({
-            "operation":"node", "document":self.document, "view":self.view,
-            "sequence":1, "node":node.id, "generation":node.generation,
-            "action":"set_expansion", "expanded":true, "rows":80, "width":self.width,
-        }))?)
-        .await?;
-        Ok(())
+        self.node(
+            &node.id.0,
+            node.generation,
+            1,
+            NodeAction::SetExpansion { expanded: true },
+            80,
+        )
+        .await
     }
 
     pub async fn load_more(&self, section: &str, generation: u64, sequence: u64) -> Result<()> {
-        self.call(serde_json::from_value(json!({
-            "operation":"node", "document":self.document, "view":self.view,
-            "sequence":sequence, "node":section, "generation":generation,
-            "action":"load_more", "rows":40, "width":self.width,
-        }))?)
+        self.node(section, generation, sequence, NodeAction::LoadMore, 40)
+            .await
+    }
+
+    async fn node(
+        &self,
+        id: &str,
+        generation: u64,
+        sequence: u64,
+        action: NodeAction,
+        rows: usize,
+    ) -> Result<()> {
+        self.call::<IgnoredAny>(PresentationRequest::Node {
+            request: NodeRequest {
+                document: self.document.clone(),
+                view: self.view.clone(),
+                sequence,
+                node: id.into(),
+                generation,
+                action,
+                rows,
+                width: self.width.clone(),
+            },
+        })
         .await?;
         Ok(())
     }
 
-    pub async fn activate(&self, frame: &BufferSnapshot, block: &str) -> Result<Value> {
+    pub async fn activate<T: DeserializeOwned>(
+        &self,
+        frame: &BufferSnapshot,
+        block: &str,
+    ) -> Result<T> {
         let leaf = frame
             .block
             .iter()
@@ -138,7 +172,7 @@ impl Transcript {
         sequence: u64,
         child: Option<&forge_harness::agent::AgentTask>,
     ) -> Result<BufferSnapshot> {
-        self.call(PresentationRequest::SelectAgent {
+        self.call::<IgnoredAny>(PresentationRequest::SelectAgent {
             document: self.document.clone(),
             sequence,
             run_id: child.map(|task| task.agent_id.clone()),

@@ -32,7 +32,7 @@ pub enum ResultCollection {
     Files,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetailRequest {
     pub run_id: String,

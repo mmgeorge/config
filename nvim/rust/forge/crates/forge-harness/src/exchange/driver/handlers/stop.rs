@@ -78,9 +78,15 @@ impl ExchangeDriver {
                                 .await
                             }
                             Err(error) => {
-                                trace.record(session_id, "exchange.stop.history_commit_failed", serde_json::json!({
-                                    "command_id":command_id.as_str(),"update_step":step,"reason":error.to_string(),
-                                }));
+                                trace.record(
+                                    session_id,
+                                    "exchange.stop.history_commit_failed",
+                                    ExchangeTrace::CommandFailure {
+                                        command_id: command_id.as_str(),
+                                        update_step: step,
+                                        reason: error.to_string(),
+                                    },
+                                );
                             }
                         }
                         // The turn hears both results: a turn that waits for this collection
@@ -97,9 +103,15 @@ impl ExchangeDriver {
                             Ok(()) => retained.apply_collected(&mut *broker.lock().await),
                             Err(_) => Err(TransitionFailure::Uncertain),
                         };
-                        trace.record(session_id, "exchange.stop.finished", serde_json::json!({
-                                "command_id":command_id.as_str(),"update_step":step,"succeeded":outcome.is_ok(),
-                            }));
+                        trace.record(
+                            session_id,
+                            "exchange.stop.finished",
+                            ExchangeTrace::Stopped {
+                                command_id: command_id.as_str(),
+                                update_step: step,
+                                succeeded: outcome.is_ok(),
+                            },
+                        );
                         let collected = outcome.is_ok();
                         if let Ok(events) = outcome {
                             publish_control(events, None, env.context(step), &command_id);
@@ -115,9 +127,15 @@ impl ExchangeDriver {
                     }
                     CancellationCleanupPhase::HostDrained { collected } => {
                         if let Err(error) = retained.abandon_settlement(&mut *broker.lock().await) {
-                            trace.record(session_id, "exchange.stop.settlement_release_failed", serde_json::json!({
-                                "command_id":command_id.as_str(),"update_step":step,"reason":error.to_string(),
-                            }));
+                            trace.record(
+                                session_id,
+                                "exchange.stop.settlement_release_failed",
+                                ExchangeTrace::CommandFailure {
+                                    command_id: command_id.as_str(),
+                                    update_step: step,
+                                    reason: error.to_string(),
+                                },
+                            );
                         }
                         retained.release_legacy_control();
                         *retained_cancellation = Some(retained);
@@ -212,9 +230,15 @@ impl ExchangeDriver {
                         services.publications.expedite_document();
                     }
                     Err(error) => {
-                        trace.record(session_id, "exchange.rollback.recovery_failed", serde_json::json!({
-                                "command_id":id.as_str(),"error_code":error.code(),"update_step":step,
-                            }));
+                        trace.record(
+                            session_id,
+                            "exchange.rollback.recovery_failed",
+                            ExchangeTrace::StopFailure {
+                                command_id: id.as_str(),
+                                error_code: error.code(),
+                                update_step: step,
+                            },
+                        );
                         self.execution_fail(services);
                         retained_rollbacks.push(recovery);
                         return WakeEnd::RestartStep;
@@ -228,7 +252,7 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.rollback.recovery_observation_lost",
-                    serde_json::json!({"update_step":step}),
+                    ExchangeTrace::Step { update_step: step },
                 );
             }
             None => {}
@@ -287,9 +311,15 @@ impl ExchangeDriver {
                                 !self.commands.storage_unavailable()
                             }
                             Err(error) => {
-                                trace.record(session_id, "exchange.input.stop_fact_commit_failed", serde_json::json!({
-                                    "input_id":input.id.as_str(),"update_step":step,"reason":error.to_string(),
-                                }));
+                                trace.record(
+                                    session_id,
+                                    "exchange.input.stop_fact_commit_failed",
+                                    ExchangeTrace::InputError {
+                                        input_id: input.id.as_str(),
+                                        update_step: step,
+                                        reason: error.to_string(),
+                                    },
+                                );
                                 false
                             }
                         };

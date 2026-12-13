@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 /// Describe whether the session owner currently retains executable or cleanup work.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityPhase {
     /// No command, invocation, or cleanup currently owns execution.
@@ -16,7 +16,7 @@ pub enum ActivityPhase {
 }
 
 /// Identify an ordered activity projection within one runtime epoch.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub struct ActivitySnapshot {
     pub revision: u64,
     pub phase: ActivityPhase,

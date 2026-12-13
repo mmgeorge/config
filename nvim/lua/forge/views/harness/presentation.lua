@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local replica = require("forge.buffer")
@@ -224,7 +225,7 @@ function M.open(options, callback)
     else
       local dispatched, failure = pcall(function()
         if options.request then options.request(current.params, receive)
-        else client.request({ session_id = options.session_id, method = "session.active.document", params = current.params }, receive) end
+        else rpc.active.document(options.session_id, current.params, receive) end
       end)
       if not dispatched then receive(nil, tostring(failure), { code = "invalid_state" }) end
     end

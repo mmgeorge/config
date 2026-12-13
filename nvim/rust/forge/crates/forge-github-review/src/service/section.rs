@@ -4,9 +4,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use forge_buffer::identity::DocumentId;
 use forge_diff_view::presentation::file_review::{FileReviewSection, ReviewProgress};
-use forge_github::review_api::{GithubReviewRemote, ReviewReadRequest, ReviewSection};
+use forge_github::review_api::{
+    GithubReviewRemote, ReviewId, ReviewReadRequest, ReviewRecord, ReviewSection,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::ReviewService;
 
@@ -76,9 +77,24 @@ pub struct ReviewFileSource {
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
+pub struct ReviewSectionTiming {
+    #[serde(flatten)]
+    measured: Option<SectionMeasurement>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct SectionMeasurement {
+    admission_us: u64,
+    remote_us: u64,
+    analysis_us: u64,
+    publication_wait_us: u64,
+    total_us: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ReviewSectionState {
     /// Durations in microseconds for the latest section request.
-    pub timing: std::collections::BTreeMap<&'static str, u64>,
+    pub timing: ReviewSectionTiming,
     pub item: Vec<Arc<ReviewSectionItem>>,
     pub next_cursor: Option<String>,
     pub complete: bool,
@@ -202,8 +218,7 @@ impl ReviewService {
     pub fn section_timings(
         &self,
         id: &DocumentId,
-    ) -> Result<std::collections::BTreeMap<String, std::collections::BTreeMap<&'static str, u64>>>
-    {
+    ) -> Result<std::collections::BTreeMap<String, ReviewSectionTiming>> {
         let owner = self.owner(id)?;
         let document = owner.document.lock().expect("review document poisoned");
         Ok(document
@@ -376,22 +391,14 @@ impl ReviewService {
                 permit.submit(move |_| {
                     let result = (|| {
                         let bytes = serde_json::to_vec(&page.records)?.len();
-                        let fields = if refresh_fields {
-                            page.records
-                                .first()
-                                .map(|record| forge_github::pull_request::PullRequestEdit {
-                                    title: record
-                                        .get("title")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned),
-                                    body: record
-                                        .get("body")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned),
+                        let fields = match page.records.first() {
+                            Some(ReviewRecord::Overview(record)) if refresh_fields => {
+                                Some(forge_github::pull_request::PullRequestEdit {
+                                    title: Some(record.title.clone()),
+                                    body: record.body.clone(),
                                 })
-                                .filter(|text| text.title.is_some() || text.body.is_some())
-                        } else {
-                            None
+                            }
+                            _ => None,
                         };
                         let item = page
                             .records
@@ -420,19 +427,15 @@ impl ReviewService {
             let analysis_us = analysis_started.elapsed().as_micros() as u64;
             let publication_started = std::time::Instant::now();
             let _section_projection = owner.section_projection.lock().await;
-            let timing = std::collections::BTreeMap::from([
-                (
-                    "admission_us",
-                    remote_started.duration_since(started).as_micros() as u64,
-                ),
-                ("remote_us", remote_us),
-                ("analysis_us", analysis_us),
-                (
-                    "publication_wait_us",
-                    publication_started.elapsed().as_micros() as u64,
-                ),
-                ("total_us", started.elapsed().as_micros() as u64),
-            ]);
+            let timing = ReviewSectionTiming {
+                measured: Some(SectionMeasurement {
+                    admission_us: remote_started.duration_since(started).as_micros() as u64,
+                    remote_us,
+                    analysis_us,
+                    publication_wait_us: publication_started.elapsed().as_micros() as u64,
+                    total_us: started.elapsed().as_micros() as u64,
+                }),
+            };
             let result = (|| {
                 let mut document = owner.document.lock().expect("review document poisoned");
                 document.section_revision = document
@@ -541,28 +544,22 @@ impl ReviewService {
     }
 }
 
-fn required(record: &Value, key: &str) -> Result<String> {
-    record
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.contains('\0'))
-        .map(str::to_owned)
-        .with_context(|| format!("review record omitted {key}"))
+fn required(value: String, key: &str) -> Result<String> {
+    ensure!(!value.contains('\0'), "review record omitted {key}");
+    Ok(value)
 }
 
-fn identity(record: &Value) -> Result<String> {
-    match record.get("id") {
-        Some(Value::String(value)) if !value.is_empty() => Ok(value.clone()),
-        Some(Value::Number(value)) if value.as_u64().is_some_and(|value| value > 0) => {
-            Ok(value.to_string())
-        }
+fn identity(id: ReviewId) -> Result<String> {
+    match id {
+        ReviewId::String(value) if !value.is_empty() => Ok(value),
+        ReviewId::Number(value) if value > 0 => Ok(value.to_string()),
         _ => anyhow::bail!("review record omitted stable identity"),
     }
 }
 
 fn normalize(
     kind: ReviewSectionKind,
-    record: Value,
+    record: ReviewRecord,
     number: u64,
     node_id: &str,
 ) -> Result<ReviewSectionItem> {
@@ -579,160 +576,146 @@ fn normalize(
         review: None,
         thread: None,
     };
-    match kind {
-        ReviewSectionKind::Overview => {
-            ensure!(
-                record.get("number").and_then(Value::as_u64) == Some(number),
-                "PR section identity changed"
-            );
-            item.commit = record
-                .get("head_commit")
-                .filter(|value| !value.is_null())
-                .map(|value| serde_json::from_value(value.clone()))
-                .transpose()?;
+    match (kind, record) {
+        (ReviewSectionKind::Overview, ReviewRecord::Overview(record)) => {
+            ensure!(record.number == number, "PR section identity changed");
+            item.commit = record.head_commit.map(|commit| ReviewCommitPresentation {
+                sha: commit.sha,
+                headline: commit.headline,
+                committed_at: commit.committed_at,
+            });
             item.identity = node_id.into();
-            required(&record, "title")?;
+            required(record.title, "title")?;
             item.title = format!("PR #{number}");
-            if let (Some(base_commit), Some(head_commit)) = (
-                record.pointer("/base/sha").and_then(Value::as_str),
-                record.pointer("/head/sha").and_then(Value::as_str),
-            ) {
+            item.url = record.html_url;
+            let base = record.base.as_ref();
+            let head = record.head.as_ref();
+            let base_commit = base.and_then(|branch| branch.sha.as_ref());
+            let head_commit = head.and_then(|branch| branch.sha.as_ref());
+            if let (Some(base_commit), Some(head_commit)) = (base_commit, head_commit) {
                 item.comparison = Some(ReviewComparisonIdentity {
-                    base_commit: base_commit.into(),
-                    head_commit: head_commit.into(),
+                    base_commit: base_commit.clone(),
+                    head_commit: head_commit.clone(),
                 });
             }
-            for (label, pointer) in [
-                ("State", "/state"),
-                ("Author", "/user/login"),
-                ("Base", "/base/ref"),
-                ("Head", "/head/ref"),
-                ("Base commit", "/base/sha"),
-                ("Head commit", "/head/sha"),
-                ("Milestone", "/milestone/title"),
-                ("Created", "/created_at"),
-                ("Updated", "/updated_at"),
+            for (label, value) in [
+                ("State", record.state.as_ref()),
+                (
+                    "Author",
+                    record.user.as_ref().and_then(|user| user.login.as_ref()),
+                ),
+                ("Base", base.and_then(|branch| branch.r#ref.as_ref())),
+                ("Head", head.and_then(|branch| branch.r#ref.as_ref())),
+                ("Base commit", base_commit),
+                ("Head commit", head_commit),
+                (
+                    "Milestone",
+                    record.milestone.as_ref().map(|milestone| &milestone.title),
+                ),
+                ("Created", record.created_at.as_ref()),
+                ("Updated", record.updated_at.as_ref()),
             ] {
-                if let Some(value) = record.pointer(pointer).and_then(Value::as_str) {
-                    item.detail.push((label.into(), value.into()));
+                if let Some(value) = value {
+                    item.detail.push((label.into(), value.clone()));
                 }
             }
-            if record.get("draft").and_then(Value::as_bool) == Some(true) {
+            if record.draft == Some(true) {
                 item.detail.push(("Draft".into(), "Yes".into()));
             }
-            for (key, field, label) in [
-                ("labels", "name", "Label"),
-                ("assignees", "login", "Assignee"),
-            ] {
-                for value in record
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    item.detail.push((label.into(), required(value, field)?));
-                }
+            for label in record.labels {
+                item.detail
+                    .push(("Label".into(), required(label.name, "name")?));
+            }
+            for assignee in record.assignees {
+                item.detail
+                    .push(("Assignee".into(), required(assignee.login, "login")?));
             }
         }
-        ReviewSectionKind::Commits => {
-            let sha = required(&record, "sha")?;
-            let message = record
-                .pointer("/commit/message")
-                .and_then(Value::as_str)
-                .context("commit message is missing")?;
+        (ReviewSectionKind::Commits, ReviewRecord::Commit(record)) => {
+            let sha = required(record.sha, "sha")?;
+            let message = record.commit.message;
             ensure!(!message.contains('\0'), "commit message contains NUL");
             let headline = message.lines().next().unwrap_or("").trim_end().to_owned();
             let committed_at = record
-                .pointer("/commit/committer/date")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    record
-                        .pointer("/commit/author/date")
-                        .and_then(Value::as_str)
-                })
+                .commit
+                .committer
+                .or(record.commit.author)
                 .context("commit date is missing")?
-                .to_owned();
+                .date;
             item.identity = sha.clone();
             item.title = headline.clone();
+            item.url = record.html_url;
             item.commit = Some(ReviewCommitPresentation {
                 sha,
                 headline,
                 committed_at,
             });
         }
-        ReviewSectionKind::Files => {
-            let path = required(&record, "filename")?;
+        (ReviewSectionKind::Files, ReviewRecord::File(record)) => {
+            let path = required(record.filename, "filename")?;
             ensure!(
                 !path.is_empty() && !path.contains(['\r', '\n']),
                 "invalid review file path"
             );
             item.identity = path.clone();
             item.title = path.clone();
+            item.url = record.html_url;
+            let status = required(record.status, "status")?;
+            item.detail.push(("status".into(), status.clone()));
             item.source = Some(ReviewFileSource {
                 path,
-                status: required(&record, "status")?,
-                previous_path: record
-                    .get("previous_filename")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                blob: required(&record, "sha")?,
-                patch: record
-                    .get("patch")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                status,
+                previous_path: record.previous_filename,
+                blob: required(record.sha, "sha")?,
+                patch: record.patch,
             });
-            for key in ["status", "additions", "deletions"] {
-                if let Some(value) = record.get(key) {
-                    item.detail.push((
-                        key.into(),
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| value.to_string()),
-                    ));
+            for (key, count) in [
+                ("additions", record.additions),
+                ("deletions", record.deletions),
+            ] {
+                if let Some(count) = count {
+                    item.detail.push((key.into(), count.to_string()));
                 }
             }
         }
-        ReviewSectionKind::RequestedReviewers => {
+        (ReviewSectionKind::RequestedReviewers, ReviewRecord::RequestedReviewers(record)) => {
             item.identity = "requested-reviewers".into();
             item.title = kind.label().into();
-            for (key, field) in [("users", "login"), ("teams", "slug")] {
-                for value in record
-                    .get(key)
-                    .and_then(Value::as_array)
-                    .context("reviewer collection is missing")?
-                {
-                    item.detail.push((key.into(), required(value, field)?));
-                }
-            }
+            item.detail = super::snapshot::reviewer_details(record)?;
         }
-        ReviewSectionKind::Checks => {
-            item.identity = identity(&record)?;
+        (ReviewSectionKind::Checks, ReviewRecord::Check(record)) => {
+            item.identity = identity(record.id)?;
             item.title = record
-                .get("name")
-                .or_else(|| record.get("context"))
-                .and_then(Value::as_str)
-                .context("check name is missing")?
-                .into();
-            for key in ["status", "conclusion", "state"] {
-                if let Some(value) = record.get(key).and_then(Value::as_str) {
-                    item.detail.push((key.into(), value.into()));
+                .name
+                .or(record.context)
+                .context("check name is missing")?;
+            item.url = record.details_url.or(record.target_url);
+            for (key, value) in [
+                ("status", &record.status),
+                ("conclusion", &record.conclusion),
+                ("state", &record.state),
+            ] {
+                if let Some(value) = value {
+                    item.detail.push((key.into(), value.clone()));
                 }
             }
             let state = record
-                .get("conclusion")
-                .and_then(Value::as_str)
+                .conclusion
                 .filter(|value| !value.is_empty())
-                .or_else(|| record.get("state").and_then(Value::as_str))
-                .or_else(|| record.get("status").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_owned();
+                .or(record.state)
+                .or(record.status)
+                .unwrap_or_default();
             let workflow = record
-                .get("workflow_name")
-                .or_else(|| record.get("workflowName"))
-                .or_else(|| record.pointer("/workflow/name"))
-                .or_else(|| record.pointer("/checkSuite/workflowRun/workflow/name"))
-                .and_then(Value::as_str)
+                .workflow_name
+                .or_else(|| record.workflow.map(|workflow| workflow.name))
+                .or_else(|| {
+                    record
+                        .check_suite?
+                        .workflow_run?
+                        .workflow
+                        .map(|workflow| workflow.name)
+                })
+                .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty() && *value != item.title)
                 .map(str::to_owned);
@@ -742,79 +725,64 @@ fn normalize(
                 workflow,
             });
         }
-        ReviewSectionKind::Threads => {
+        (ReviewSectionKind::Threads, ReviewRecord::Thread(record)) => {
             item.thread = Some(Arc::new(super::thread::decode(&record)?));
-            item.identity = identity(&record)?;
-            item.title = required(&record, "path")?;
-            for key in ["isResolved", "isOutdated", "line", "startLine"] {
-                if let Some(value) = record.get(key) {
-                    item.detail.push((key.into(), value.to_string()));
-                }
+            item.identity = record.id;
+            item.title = record.path;
+            item.detail
+                .push(("isResolved".into(), record.is_resolved.to_string()));
+            item.detail
+                .push(("isOutdated".into(), record.is_outdated.to_string()));
+            for (key, line) in [("line", record.line), ("startLine", record.start_line)] {
+                item.detail.push((
+                    key.into(),
+                    line.map_or_else(|| "null".into(), |line| line.to_string()),
+                ));
             }
         }
-        ReviewSectionKind::Reviews
-        | ReviewSectionKind::Conversation
-        | ReviewSectionKind::ReviewComments => {
-            item.identity = identity(&record)?;
+        (
+            ReviewSectionKind::Reviews
+            | ReviewSectionKind::Conversation
+            | ReviewSectionKind::ReviewComments,
+            ReviewRecord::Review(record),
+        ) => {
+            item.identity = identity(record.id)?;
             item.title = record
-                .pointer("/user/login")
-                .and_then(Value::as_str)
-                .context("comment author is missing")?
-                .into();
-            item.body = Some(
-                record
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .into(),
-            );
+                .user
+                .and_then(|user| user.login)
+                .context("comment author is missing")?;
+            item.body = Some(record.body.unwrap_or_default());
+            item.url = record.html_url;
             if kind == ReviewSectionKind::Reviews {
                 item.review = Some(ReviewSummaryPresentation {
                     author: item.title.clone(),
-                    state: record
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                    state: record.state.clone().unwrap_or_default(),
                     submitted_at: record
-                        .get("submitted_at")
-                        .or_else(|| record.get("submittedAt"))
-                        .or_else(|| record.get("updated_at"))
-                        .or_else(|| record.get("updatedAt"))
-                        .or_else(|| record.get("created_at"))
-                        .or_else(|| record.get("createdAt"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                        .submitted_at
+                        .or_else(|| record.updated_at.clone())
+                        .or_else(|| record.created_at.clone())
+                        .unwrap_or_default(),
                 });
             }
-            for key in [
-                "state",
-                "path",
-                "line",
-                "side",
-                "commit_id",
-                "in_reply_to_id",
-                "created_at",
-                "updated_at",
+            for (key, value) in [
+                ("state", record.state),
+                ("path", record.path),
+                ("line", record.line.map(|line| line.to_string())),
+                ("side", record.side),
+                ("commit_id", record.commit_id),
+                (
+                    "in_reply_to_id",
+                    record.in_reply_to_id.map(|id| id.to_string()),
+                ),
+                ("created_at", record.created_at),
+                ("updated_at", record.updated_at),
             ] {
-                if let Some(value) = record.get(key) {
-                    item.detail.push((
-                        key.into(),
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| value.to_string()),
-                    ));
+                if let Some(value) = value {
+                    item.detail.push((key.into(), value));
                 }
             }
         }
+        _ => anyhow::bail!("review response does not match the requested section"),
     }
-    item.url = record
-        .get("html_url")
-        .or_else(|| record.get("detailsUrl"))
-        .or_else(|| record.get("targetUrl"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     Ok(item)
 }

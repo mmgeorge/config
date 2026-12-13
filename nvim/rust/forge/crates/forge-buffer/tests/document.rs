@@ -19,11 +19,21 @@ fn block(id: usize, rows: &[&str]) -> BufferBlock {
 #[test]
 fn node_enum_spelling_matches_the_editor_contract() {
     use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle};
-    let contract: serde_json::Value = serde_json::from_str(include_str!(
+    #[derive(serde::Deserialize)]
+    struct EditorContract {
+        node: NodeContract,
+    }
+    #[derive(serde::Deserialize)]
+    struct NodeContract {
+        kind: Vec<NodeKind>,
+        lifecycle: Vec<NodeLifecycle>,
+        display: Vec<NodeDisplay>,
+    }
+    let contract: EditorContract = serde_json::from_str(include_str!(
         "../../../../../lua/forge/protocol_contract.json"
     ))
     .unwrap();
-    let mut kind = serde_json::json!([
+    let kind = [
         NodeKind::Exchange,
         NodeKind::Message,
         NodeKind::Thought,
@@ -32,35 +42,23 @@ fn node_enum_spelling_matches_the_editor_contract() {
         NodeKind::Changes,
         NodeKind::File,
         NodeKind::Hunk,
-        NodeKind::Group
-    ]);
-    let mut lifecycle = serde_json::json!([NodeLifecycle::Live, NodeLifecycle::Settled]);
-    let mut display = serde_json::json!([
+        NodeKind::Group,
+    ];
+    let lifecycle = [NodeLifecycle::Live, NodeLifecycle::Settled];
+    let display = [
         NodeDisplay::Heading,
         NodeDisplay::Preview,
-        NodeDisplay::Full
-    ]);
-    for (name, actual) in [
-        ("kind", &mut kind),
-        ("lifecycle", &mut lifecycle),
-        ("display", &mut display),
-    ] {
-        let mut expected: Vec<_> = contract["node"][name]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|value| value.as_str().unwrap())
-            .collect();
-        let mut actual: Vec<_> = actual
-            .as_array_mut()
-            .unwrap()
-            .iter()
-            .map(|value| value.as_str().unwrap())
-            .collect();
-        expected.sort_unstable();
-        actual.sort_unstable();
-        assert_eq!(actual, expected, "{name}");
+        NodeDisplay::Full,
+    ];
+    fn matches_contract<T: PartialEq + std::fmt::Debug>(expected: &[T], actual: &[T]) {
+        assert_eq!(actual.len(), expected.len());
+        for item in expected {
+            assert!(actual.contains(item), "missing {item:?}");
+        }
     }
+    matches_contract(&kind, &contract.node.kind);
+    matches_contract(&lifecycle, &contract.node.lifecycle);
+    matches_contract(&display, &contract.node.display);
 }
 
 #[test]

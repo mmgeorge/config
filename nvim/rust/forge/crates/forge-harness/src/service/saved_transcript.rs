@@ -1,5 +1,4 @@
-use forge_buffer::{identity::BlockId, patch::BufferSnapshot, width::WidthProfile};
-use serde::{Deserialize, Serialize};
+use crate::protocol::history::{DetailRequest, TranscriptRequest, TranscriptResponse};
 
 use super::{
     Arc, Instant, MessageSender, PathBuf, Request, Response, Result, RuntimeMethod,
@@ -7,39 +6,7 @@ use super::{
 };
 use crate::broker::SessionNotFound;
 use crate::session::SessionStore;
-use crate::storage::{HistoryReader, SavedTranscriptTarget};
-
-#[derive(Deserialize)]
-struct TranscriptRequest {
-    #[serde(default)]
-    width: WidthProfile,
-    focus: Option<TranscriptFocus>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TranscriptFocus {
-    exchange_id: String,
-    stream_id: String,
-}
-
-#[derive(Deserialize)]
-struct DetailRequest {
-    #[serde(default)]
-    width: WidthProfile,
-    target: SavedTranscriptTarget,
-}
-
-#[derive(Serialize)]
-struct TranscriptResponse {
-    #[serde(flatten)]
-    snapshot: BufferSnapshot,
-    session: crate::session::HarnessSession,
-    show_transcript_guides: bool,
-    target: Vec<SavedTranscriptTarget>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    focus_block: Option<BlockId>,
-}
+use crate::storage::HistoryReader;
 
 /// Keep shutdown behind the saved-history read and its response publication.
 pub struct SessionHistory<'runtime> {

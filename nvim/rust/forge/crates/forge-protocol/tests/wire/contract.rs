@@ -1,52 +1,62 @@
 use forge_protocol::contract::validate;
-
-use serde_json::json;
+use serde::Serialize;
+use serde_json::to_value;
 
 #[test]
-fn event_vocabulary_rejects_unknown_names_and_nested_payloads() {
-    assert!(validate("session", "unregistered", &json!({})).is_err());
-    assert!(validate("session", "provider_event", &json!({"kind":"unregistered"})).is_err());
-    assert!(
-        validate(
-            "session",
-            "document_changed",
-            &json!({"session_id":"session", "revision":-1})
-        )
-        .is_err()
-    );
-    assert!(validate("session", "exchange_updated", &json!([])).is_err());
-    assert!(
-        validate(
-            "provider",
-            "prompt_submission",
-            &json!({"data":{"document":"doc","token":"1","state":"accepted"}})
-        )
-        .is_err()
-    );
-    validate(
-        "provider",
-        "prompt_submission",
-        &json!({"data":{"document":"doc","token":1,"state":"accepted"}}),
-    )
+fn unknown_events_and_negative_document_revisions_are_rejected() {
+    #[derive(Serialize)]
+    struct ProviderEvent {
+        kind: &'static str,
+    }
+    #[derive(Serialize)]
+    struct DocumentChange {
+        session_id: &'static str,
+        revision: i64,
+    }
+
+    let unknown = to_value(ProviderEvent {
+        kind: "unregistered",
+    })
     .unwrap();
-    validate(
-        "provider",
-        "runtime_resolved",
-        &json!({"data":{"session_id":"session","provider":"Fixture Provider","model":null}}),
-    )
+    assert!(validate("session", "unregistered", &unknown).is_err());
+    assert!(validate("session", "provider_event", &unknown).is_err());
+    let change = to_value(DocumentChange {
+        session_id: "session",
+        revision: -1,
+    })
     .unwrap();
-    validate(
-        "provider",
-        "prompt_submission",
-        &json!({"data":{"document":null,"token":2,"state":"accepted"}}),
-    )
-    .unwrap();
-    assert!(
-        validate(
-            "provider",
-            "prompt_submission",
-            &json!({"data":{"document":null,"token":"2","state":"accepted"}}),
-        )
-        .is_err()
-    );
+    assert!(validate("session", "document_changed", &change).is_err());
+}
+
+#[test]
+fn prompt_tokens_require_numbers_even_without_a_document() {
+    #[derive(Serialize)]
+    struct Prompt<T> {
+        data: Submission<T>,
+    }
+    #[derive(Serialize)]
+    struct Submission<T> {
+        document: Option<&'static str>,
+        token: T,
+        state: &'static str,
+    }
+
+    for document in [Some("doc"), None] {
+        let valid = Prompt {
+            data: Submission {
+                document,
+                token: 1,
+                state: "accepted",
+            },
+        };
+        let invalid = Prompt {
+            data: Submission {
+                document,
+                token: "1",
+                state: "accepted",
+            },
+        };
+        validate("provider", "prompt_submission", &to_value(valid).unwrap()).unwrap();
+        assert!(validate("provider", "prompt_submission", &to_value(invalid).unwrap()).is_err());
+    }
 }

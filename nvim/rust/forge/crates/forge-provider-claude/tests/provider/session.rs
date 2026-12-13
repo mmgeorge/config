@@ -43,7 +43,7 @@ async fn thread_rename_uses_claude_control() {
     let launcher = PeerLauncher::new(move || {
         let signal = signal.clone();
         Box::new(move |frame| {
-            if frame["request"]["subtype"] == "rename_session" {
+            if frame.request.subtype == "rename_session" {
                 signal.notify_one();
             }
             None
@@ -53,10 +53,10 @@ async fn thread_rename_uses_claude_control() {
     provider.thread_rename(&opened.binding.id, "Release notes");
     received.notified().await;
     let frames = launcher.frames("control_request");
-    assert_eq!(
-        frames.last().unwrap()["request"],
-        json!({"subtype":"rename_session","title":"Release notes","source":"host"})
-    );
+    let rename = &frames.last().unwrap().request;
+    assert_eq!(rename.subtype, "rename_session");
+    assert_eq!(rename.title, "Release notes");
+    assert_eq!(rename.source, "host");
     assert!(launcher.frames("user").is_empty());
     provider.shutdown(operation_context()).await.unwrap();
 }
@@ -128,7 +128,7 @@ async fn mcp_status_reads_the_native_reply_on_each_refresh() {
     let launcher = PeerLauncher::new(|| {
         let mut pending = true;
         Box::new(move |frame| {
-            if frame["request"]["subtype"] != "mcp_status" {
+            if frame.request.subtype != "mcp_status" {
                 return None;
             }
             let status = if std::mem::take(&mut pending) {
@@ -137,11 +137,8 @@ async fn mcp_status_reads_the_native_reply_on_each_refresh() {
                 "connected"
             };
             Some(vec![success(
-                frame["request_id"].clone(),
-                json!({"mcpServers":[
-                    {"name":"sample","status":status,"tools":[{"name":"search"}]},
-                    {"name":"inherited","status":"connected"}
-                ]}),
+                frame.request_id.clone(),
+                ControlResult::servers(status),
             )])
         })
     });
@@ -297,9 +294,44 @@ struct SavedBranch {
     latest: uuid::Uuid,
 }
 
+#[derive(serde::Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+enum Entry {
+    Assistant {
+        uuid: uuid::Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent_uuid: Option<uuid::Uuid>,
+    },
+    User {
+        uuid: uuid::Uuid,
+        parent_uuid: uuid::Uuid,
+    },
+    LastPrompt {
+        leaf_uuid: uuid::Uuid,
+    },
+    #[serde(rename = "last-prompt")]
+    Cut {
+        leaf_uuid: uuid::Uuid,
+        rewound: bool,
+        cut_uuid: uuid::Uuid,
+    },
+}
+
+fn transcript_lines(entries: &[Entry]) -> anyhow::Result<String> {
+    Ok(entries
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n"))
+}
+
 impl SavedBranch {
     fn publish(&self, leaf: uuid::Uuid) -> anyhow::Result<()> {
-        let marker = json!({"type":"last-prompt","leafUuid":leaf});
+        let marker = serde_json::to_string(&Entry::LastPrompt { leaf_uuid: leaf })?;
         std::fs::write(&self.transcript, format!("{}\n{marker}\n", self.entries))?;
         Ok(())
     }
@@ -316,17 +348,25 @@ async fn saved_branch(root: &tempfile::TempDir) -> anyhow::Result<SavedBranch> {
     let latest = uuid::Uuid::new_v4();
     let discarded = uuid::Uuid::new_v4();
     let transcript = project.join(format!("{native_session}.jsonl"));
-    let entries = [
-        json!({"type":"assistant","uuid":initial}),
-        json!({"type":"assistant","uuid":inherited,"parentUuid":initial}),
-        json!({"type":"assistant","uuid":latest,"parentUuid":inherited}),
-        json!({"type":"assistant","uuid":discarded,"parentUuid":initial}),
-    ]
-    .iter()
-    .map(ToString::to_string)
-    .collect::<Vec<_>>()
-    .join("\n");
-    let marker = json!({"type":"last-prompt","leafUuid":latest});
+    let entries = transcript_lines(&[
+        Entry::Assistant {
+            uuid: initial,
+            parent_uuid: None,
+        },
+        Entry::Assistant {
+            uuid: inherited,
+            parent_uuid: Some(initial),
+        },
+        Entry::Assistant {
+            uuid: latest,
+            parent_uuid: Some(inherited),
+        },
+        Entry::Assistant {
+            uuid: discarded,
+            parent_uuid: Some(initial),
+        },
+    ])?;
+    let marker = serde_json::to_string(&Entry::LastPrompt { leaf_uuid: latest })?;
     std::fs::write(&transcript, format!("{entries}\n{marker}\n"))?;
     let peer = PeerLauncher::new(noting_peer);
     let provider = ClaudeProvider::with_launcher(
@@ -450,41 +490,56 @@ async fn reopened_binding_repairs_a_pending_stop_before_admission() -> anyhow::R
     let retained = uuid::Uuid::new_v4();
     let stopped = uuid::Uuid::new_v4();
     let transcript = workspace.join(format!("{session}.jsonl"));
-    let saved = [
-        json!({"type":"assistant","uuid":retained,"parentUuid":null}),
-        json!({"type":"user","uuid":stopped,"parentUuid":retained}),
-        json!({"type":"last-prompt","leafUuid":stopped}),
-    ]
-    .iter()
-    .map(ToString::to_string)
-    .collect::<Vec<_>>()
-    .join("\n");
+    let saved = transcript_lines(&[
+        Entry::Assistant {
+            uuid: retained,
+            parent_uuid: None,
+        },
+        Entry::User {
+            uuid: stopped,
+            parent_uuid: retained,
+        },
+        Entry::LastPrompt { leaf_uuid: stopped },
+    ])?;
     std::fs::write(&transcript, format!("{saved}\n"))?;
     let mut request = session_request(root.path());
     let directory = runtime.join("claude-repair");
     std::fs::create_dir_all(&directory)?;
     let journal = directory.join(format!("{session}.json"));
-    let intent = json!({
-        "scope": forge_provider_api::InvocationScope::new(request.thread_id.clone(), "cancelled"),
-        "inputs": [stopped],
-        "retained": retained,
-        "unanswered": true,
-    });
+    #[derive(serde::Serialize)]
+    struct RepairIntent {
+        scope: forge_provider_api::InvocationScope,
+        inputs: [uuid::Uuid; 1],
+        retained: uuid::Uuid,
+        unanswered: bool,
+    }
+    let intent = RepairIntent {
+        scope: forge_provider_api::InvocationScope::new(request.thread_id.clone(), "cancelled"),
+        inputs: [stopped],
+        retained,
+        unanswered: true,
+    };
     std::fs::write(&journal, serde_json::to_vec(&intent)?)?;
     let native = PeerLauncher::new(move || {
         let mut answer = answering_peer(&["ready"]);
         let transcript = transcript.clone();
         let saved = saved.clone();
         Box::new(move |frame| {
-            if frame["request"]["subtype"] == "rewind_conversation" {
-                assert_eq!(frame["request"]["target_message_uuid"], stopped.to_string());
-                let marker = json!({"type":"last-prompt","leafUuid":retained,"rewound":true,"cutUuid":stopped});
+            if frame.request.subtype == "rewind_conversation" {
+                assert_eq!(frame.request.target_message_uuid, stopped.to_string());
+                let marker = serde_json::to_string(&Entry::Cut {
+                    leaf_uuid: retained,
+                    rewound: true,
+                    cut_uuid: stopped,
+                })
+                .unwrap();
                 std::fs::write(&transcript, format!("{saved}\n{marker}\n")).unwrap();
                 return Some(vec![success(
-                    frame["request_id"].clone(),
-                    json!({
-                        "rewound":true,"targetMessageUuid":stopped,
-                    }),
+                    frame.request_id.clone(),
+                    ControlResult::Rewound {
+                        rewound: true,
+                        target_message_uuid: stopped.to_string(),
+                    },
                 )]);
             }
             answer(frame)
@@ -640,12 +695,14 @@ async fn startup_diagnostic_claude_control_rejection() {
     for message in ["Working directory does not exist", "unexpected Ω", "  "] {
         let launcher = PeerLauncher::new(move || {
             Box::new(move |frame| {
-                (frame["request"]["subtype"] == "initialize").then(|| {
-                    vec![json!({
-                        "type":"control_response",
-                        "response":{"subtype":"error","request_id":frame["request_id"],
-                            "error":message, "data":"payload-marker"},
-                    })]
+                (frame.request.subtype == "initialize").then(|| {
+                    vec![Reply::ControlResponse {
+                        response: peer::Control::Error {
+                            request_id: frame.request_id.clone(),
+                            error: message.into(),
+                            data: "payload-marker",
+                        },
+                    }]
                 })
             })
         });

@@ -12,18 +12,21 @@ pub(super) async fn execute(
         .questions
         .as_ref()
         .context("question revision requires a session question controller")?;
-    let mut draft: crate::question::QuestionDraft =
-        serde_json::from_value(invocation.arguments["draft"].clone())?;
-    draft.requirement = controller
+    let input: forge_tools::questions::Revise =
+        crate::tools::invocation::decode_arguments(&invocation)?;
+    let requirement = controller
         .snapshot()?
         .questions
         .iter()
-        .find(|question| Some(question.id.as_str()) == invocation.arguments["question_id"].as_str())
+        .find(|question| question.id.as_str() == input.question_id)
         .context("question does not belong to this session")?
         .requirement;
+    let draft = crate::question::QuestionDraft::from_input(input.draft, requirement);
     super::state::apply(
         runtime,
         invocation,
+        input.question_id,
+        input.revision,
         crate::question::QuestionAction::Revise { draft },
     )
     .await

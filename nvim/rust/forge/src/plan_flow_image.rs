@@ -7,7 +7,7 @@ use merman::{
     Renderer, SourcePresentationConfig, SvgRequest,
     svg::export::{NativeFontOptions, RasterFitBox, RasterOptions},
 };
-use serde_json::json;
+use serde::Serialize;
 use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
 
 pub(super) struct InlineGrid {
@@ -30,6 +30,60 @@ impl InlineGrid {
     }
 }
 
+/// Translate the editor palette at Merman's site configuration boundary.
+fn diagram_theme() -> Result<SourcePresentationConfig> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Theme {
+        theme: &'static str,
+        font_family: &'static str,
+        theme_variables: Palette,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Palette {
+        background: &'static str,
+        primary_color: &'static str,
+        primary_border_color: &'static str,
+        primary_text_color: &'static str,
+        line_color: &'static str,
+        secondary_color: &'static str,
+        tertiary_color: &'static str,
+        actor_bkg: &'static str,
+        actor_border: &'static str,
+        actor_text_color: &'static str,
+        signal_color: &'static str,
+        signal_text_color: &'static str,
+        note_bkg_color: &'static str,
+        note_text_color: &'static str,
+    }
+
+    let theme = Theme {
+        theme: "dark",
+        font_family: "Arial, Helvetica, sans-serif",
+        theme_variables: Palette {
+            background: "#000000",
+            primary_color: "#171717",
+            primary_border_color: "#737373",
+            primary_text_color: "#eeeeee",
+            line_color: "#a3a3a3",
+            secondary_color: "#202020",
+            tertiary_color: "#101010",
+            actor_bkg: "#171717",
+            actor_border: "#737373",
+            actor_text_color: "#eeeeee",
+            signal_color: "#a3a3a3",
+            signal_text_color: "#eeeeee",
+            note_bkg_color: "#202020",
+            note_text_color: "#eeeeee",
+        },
+    };
+    Ok(SourcePresentationConfig::from_value(serde_json::to_value(
+        theme,
+    )?))
+}
+
 /// Render one UTF-8 Mermaid flow and write a complete PNG after rendering succeeds.
 pub(super) fn write(
     mut input: impl Read,
@@ -45,26 +99,7 @@ pub(super) fn write(
         .context("Load fonts for the plan diagram")?;
     let environment =
         merman::svg::SvgEnvironment::deterministic().with_native_font_context(fonts)?;
-    let config = SourcePresentationConfig::from_value(json!({
-        "theme": "dark",
-        "fontFamily": "Arial, Helvetica, sans-serif",
-        "themeVariables": {
-            "background": "#000000",
-            "primaryColor": "#171717",
-            "primaryBorderColor": "#737373",
-            "primaryTextColor": "#eeeeee",
-            "lineColor": "#a3a3a3",
-            "secondaryColor": "#202020",
-            "tertiaryColor": "#101010",
-            "actorBkg": "#171717",
-            "actorBorder": "#737373",
-            "actorTextColor": "#eeeeee",
-            "signalColor": "#a3a3a3",
-            "signalTextColor": "#eeeeee",
-            "noteBkgColor": "#202020",
-            "noteTextColor": "#eeeeee"
-        }
-    }));
+    let config = diagram_theme()?;
     let renderer = Renderer::new()
         .with_presentation_engine(MermaidEngine::new().with_site_config(config))
         .with_parse_options(ParseOptions::strict());

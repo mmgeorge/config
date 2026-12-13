@@ -1,6 +1,16 @@
 use std::collections::{HashMap, HashSet};
 
+use serde::Deserialize;
 use serde_json::Value;
+
+use super::decode::{NativeAddress, NativeField};
+
+#[derive(Deserialize)]
+struct Notification<'a> {
+    method: Option<&'a str>,
+    #[serde(borrow)]
+    params: Option<NativeAddress<'a>>,
+}
 
 /// Track child ownership only after Codex reports a trusted parent relationship.
 #[derive(Default)]
@@ -26,10 +36,21 @@ impl ObservedTurn {
 impl DescendantTracker {
     /// Retain early turns but admit a child only through an explicit trusted relationship.
     pub(super) fn observe(&mut self, message: &Value, parent_thread: &str) {
-        if let (Some(thread), Some(turn)) = (thread_id(message), turn_id(message))
+        let Ok(notification) = Notification::deserialize(message) else {
+            return;
+        };
+        let params = notification.params.unwrap_or_default();
+        let thread_id = params
+            .thread_fields()
+            .into_iter()
+            .reduce(NativeField::or)
+            .and_then(NativeField::text);
+        let [turn, turn_id, nested] = params.turn_fields();
+        let turn_id = nested.or(turn).or(turn_id).text();
+        if let (Some(thread), Some(turn)) = (thread_id, turn_id)
             && thread != parent_thread
         {
-            match message.get("method").and_then(Value::as_str) {
+            match notification.method {
                 Some("turn/started") => {
                     self.observed_turn
                         .insert(thread.into(), ObservedTurn::Active(turn.into()));
@@ -47,9 +68,13 @@ impl DescendantTracker {
             }
         }
 
-        // Normalization rejects a malformed collaboration item from this same message as a
-        // protocol failure, so ownership tracking only admits validated records.
-        let lifecycle_list = super::decode::agent_lifecycle_list(message).unwrap_or_default();
+        // Malformed collaboration items cannot establish ownership.
+        let lifecycle_list = super::decode::agent_lifecycle_list(
+            message,
+            notification.method.unwrap_or_default(),
+            &params,
+        )
+        .unwrap_or_default();
         for lifecycle in lifecycle_list {
             if !lifecycle
                 .parent_thread_id
@@ -95,24 +120,20 @@ impl DescendantTracker {
             }
         }
 
-        if message.get("method").and_then(Value::as_str) == Some("turn/started")
-            && let (Some(thread), Some(turn)) = (thread_id(message), turn_id(message))
+        if notification.method == Some("turn/started")
+            && let (Some(thread), Some(turn)) = (thread_id, turn_id)
             && thread != parent_thread
             && self.owned_thread.contains(thread)
         {
             self.active_turn_by_thread
                 .insert(thread.into(), Some(turn.into()));
         }
-        if message.get("method").and_then(Value::as_str) == Some("turn/completed")
-            && let Some(thread) = thread_id(message).filter(|thread| *thread != parent_thread)
+        if notification.method == Some("turn/completed")
+            && let Some(thread) = thread_id.filter(|thread| *thread != parent_thread)
             && self
                 .active_turn_by_thread
                 .get(thread)
-                .is_some_and(|active| {
-                    active
-                        .as_deref()
-                        .is_none_or(|turn| Some(turn) == turn_id(message))
-                })
+                .is_some_and(|active| active.as_deref().is_none_or(|turn| Some(turn) == turn_id))
         {
             self.active_turn_by_thread.remove(thread);
         }
@@ -124,21 +145,4 @@ impl DescendantTracker {
             .map(|(thread, turn)| (thread.clone(), turn.clone()))
             .collect()
     }
-}
-
-fn thread_id(message: &Value) -> Option<&str> {
-    message
-        .pointer("/params/threadId")
-        .or_else(|| message.pointer("/params/thread_id"))
-        .or_else(|| message.pointer("/params/turn/threadId"))
-        .or_else(|| message.pointer("/params/turn/thread_id"))
-        .and_then(Value::as_str)
-}
-
-fn turn_id(message: &Value) -> Option<&str> {
-    message
-        .pointer("/params/turn/id")
-        .or_else(|| message.pointer("/params/turnId"))
-        .or_else(|| message.pointer("/params/turn_id"))
-        .and_then(Value::as_str)
 }

@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 
 local client = require("forge.client")
@@ -147,7 +148,7 @@ local function advance_recall(harness, browse)
   local last = browse.entries[#browse.entries]
   local before = last and last.cursor
   browse.pending = true
-  client.request({ method = "session.prompt.history.recall", params = { before = before } },
+  rpc.session.prompt_history_recall({ before = before },
     function(result, request_error)
       if not owns_recall(harness, browse) then return end
       browse.pending = false
@@ -214,8 +215,7 @@ function M.record(entry)
     table.insert(harness.prompt_history, 1, draft)
     reset_navigation(harness)
   end
-  client.request({ session_id = harness.session.id, method = "session.active.prompt.history.record",
-    params = { text = draft.text, attachments = draft.attachments } }, function(result, request_error)
+  rpc.active.prompt_history_record(harness.session.id, { text = draft.text, attachments = draft.attachments }, function(result, request_error)
     if settled and not settled() then return end
     if request_error then
       notifications.error(request_error, "Harness prompt history")

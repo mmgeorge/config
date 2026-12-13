@@ -1,43 +1,53 @@
 use super::*;
+use forge_harness::protocol::configuration::{PermissionChange, SetPermission};
+use forge_harness::protocol::session::{
+    DeleteSession, ForkSession, ForkTurn, ListForkTurns, ResumeSession,
+};
+use forge_harness::protocol::thread::{
+    GetThreadStatus, ListStatusChanges, ListThreadExchanges, ListThreads, OpenThread, Reservation,
+    SourceAnchor, SourceScope,
+};
 use forge_harness::session::{ProviderForkState, SessionPurpose, WriteScope};
+use forge_harness::{
+    attachment::PromptDraft,
+    protocol::input::{ApplyInput, InputIntent, InputSubmissionTarget},
+};
+use forge_provider_api::forge::{
+    StatusDiffAction, StatusDiffContext, StatusDiffExchange, StatusDiffSource,
+};
 use forge_test::provider::step;
 
-async fn history(client: &mut Client, session: &str) -> Result<Vec<Value>> {
-    client.provider(session).history().await?["checkpoints"]
-        .as_array()
-        .cloned()
-        .context("history checkpoints missing")
+async fn history(client: &mut Client, session: &str) -> Result<Vec<String>> {
+    client.provider(session).history().await
 }
 
-async fn fork_choices(client: &mut Client, session: &str) -> Result<Vec<Value>> {
-    let options = client
-        .call(Some(session), "session.fork.turn.list", json!({}))
-        .await?;
-    serde_json::from_value(options).context("missing fork choices")
+async fn fork_choices(client: &mut Client, session: &str) -> Result<Vec<ForkTurn>> {
+    client.rpc(Some(session), ListForkTurns {}).await
 }
 
-fn at_turn(turn: &Value) -> Value {
-    json!({"exchange_id":turn["id"],"turn_id":turn["turn_id"]})
+fn at_turn(turn: &ForkTurn) -> ForkSession {
+    ForkSession {
+        exchange_id: Some(turn.id.clone()),
+        turn_id: Some(turn.turn_id.clone()),
+        ..ForkSession::default()
+    }
 }
 
 async fn fork(
     client: &mut Client,
     store: &SqliteStore,
     source: &str,
-    mut params: Value,
+    mut params: ForkSession,
 ) -> Result<String> {
-    params["session_id"] = json!(source);
-    let response = client.call(Some(source), "session.fork", params).await?;
-    let child = response["session"]["id"]
-        .as_str()
-        .context("missing child")?;
+    params.session_id = Some(source.into());
+    let child = client.rpc(Some(source), params).await?.snapshot.session.id;
     loop {
         match store
-            .load_session(child)?
+            .load_session(&child)?
             .context("missing saved child")?
             .provider_fork_state
         {
-            ProviderForkState::Ready => return Ok(child.to_owned()),
+            ProviderForkState::Ready => return Ok(child),
             ProviderForkState::Preparing { .. } => tokio::task::yield_now().await,
             state => anyhow::bail!("failed to copy checkpoint: {state:?}"),
         }
@@ -51,29 +61,48 @@ async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> 
     let completed = history(&mut test.client, &test.session).await?;
     assert_eq!(completed.len(), 1);
     let hold = test.client.hold_turn(&test.session).await?;
-    let branch = fork(&mut test.client, &test.store, &test.session, json!({})).await?;
+    let branch = fork(
+        &mut test.client,
+        &test.store,
+        &test.session,
+        ForkSession::default(),
+    )
+    .await?;
     test.client.release(&test.session, &hold).await?;
     settled(&test.store, &test.session, 2).await?;
     assert_eq!(history(&mut test.client, &branch).await?, completed);
     let held = test.client.hold_turn(&branch).await?;
-    let nested = fork(&mut test.client, &test.store, &branch, json!({})).await?;
+    let nested = fork(
+        &mut test.client,
+        &test.store,
+        &branch,
+        ForkSession::default(),
+    )
+    .await?;
     assert_eq!(history(&mut test.client, &nested).await?, completed);
     test.client.release(&branch, &held).await?;
     settled(&test.store, &branch, 1).await?;
-    let latest = fork(&mut test.client, &test.store, &branch, json!({})).await?;
+    let latest = fork(
+        &mut test.client,
+        &test.store,
+        &branch,
+        ForkSession::default(),
+    )
+    .await?;
     let options = fork_choices(&mut test.client, &latest).await?;
     assert_eq!(options.len(), 2);
-    assert_eq!(options[0]["prompt"], "Remember the word harbor");
-    assert_eq!(options[1]["prompt"], "Hold the turn");
+    assert_eq!(options[0].prompt, "Remember the word harbor");
+    assert_eq!(options[1].prompt, "Hold the turn");
     assert_eq!(
         history(&mut test.client, &latest).await?,
         history(&mut test.client, &branch).await?
     );
     test.client
-        .call(
+        .rpc(
             Some(&latest),
-            "session.delete",
-            json!({"session_id":test.session}),
+            DeleteSession {
+                session_id: test.session.clone(),
+            },
         )
         .await?;
     let retained = fork(&mut test.client, &test.store, &latest, at_turn(&options[0])).await?;
@@ -88,14 +117,18 @@ async fn selected_fork_prefix_survives_undo_and_limits_future_choices() -> Resul
         test.chat(prompt).await?;
     }
     let expected = history(&mut test.client, &test.session).await?;
-    let branch = fork(&mut test.client, &test.store, &test.session, json!({})).await?;
+    let branch = fork(
+        &mut test.client,
+        &test.store,
+        &test.session,
+        ForkSession::default(),
+    )
+    .await?;
     let options = fork_choices(&mut test.client, &branch).await?;
     assert_eq!(options.len(), 3);
-    test.client.call(Some(&test.session), "session.active.command.apply", json!({
-        "operation_id":"undo-source","action":"undo","rollback":{
-            "scope":"conversation","exchange_id":options[1]["id"],"latest_exchange_id":options[2]["id"]
-        }
-    })).await?;
+    let request =
+        forge_harness::protocol::rollback::Undo::new("undo-source", &options[1].id, &options[2].id);
+    test.client.rpc(Some(&test.session), request).await?;
     assert_eq!(
         history(&mut test.client, &test.session).await?,
         expected[..1]
@@ -105,38 +138,50 @@ async fn selected_fork_prefix_survives_undo_and_limits_future_choices() -> Resul
     let listed = fork_choices(&mut test.client, &nested).await?;
     assert_eq!(listed, &options[..2]);
     for (exchange, turn, error) in [(2, 2, "outside session"), (0, 1, "visible history")] {
-        let refusal = test.client.call(Some(&nested), "session.fork", json!({
-            "session_id":nested, "exchange_id":options[exchange]["id"], "turn_id":options[turn]["turn_id"]
-        })).await.unwrap_err();
+        let request = ForkSession {
+            session_id: Some(nested.clone()),
+            exchange_id: Some(options[exchange].id.clone()),
+            turn_id: Some(options[turn].turn_id.clone()),
+            ..ForkSession::default()
+        };
+        let refusal = test.client.rpc(Some(&nested), request).await.unwrap_err();
         assert!(format!("{refusal:#}").contains(error), "{refusal:#}");
     }
     test.shutdown().await
 }
 
-fn discussion(root: &tempfile::TempDir) -> Value {
-    json!({
-        "fork_session_id": "ad47f254-77da-4fce-b629-c9f89ad8b859",
-        "source_label": "Standalone discussion",
-        "reservation": {
-            "scope": {"kind": "status", "workspace": root.path(), "base": "base"},
-            "anchor": {"kind": "status", "path": "source.txt", "fingerprint": "raw:new:0", "line_range": [12, 14]},
-            "opening_input_id": "standalone-opening"
-        }
-    })
+fn discussion(root: &tempfile::TempDir) -> OpenThread {
+    OpenThread {
+        fork_session_id: "ad47f254-77da-4fce-b629-c9f89ad8b859".parse().unwrap(),
+        source_label: "Standalone discussion".into(),
+        reservation: Reservation {
+            scope: SourceScope::Status {
+                workspace: root.path().to_string_lossy().into_owned(),
+                base: "base".into(),
+            },
+            anchor: SourceAnchor::Status {
+                path: "source.txt".into(),
+                fingerprint: "raw:new:0".into(),
+                line_range: Some([12, 14]),
+            },
+            opening_input_id: "standalone-opening".into(),
+        },
+    }
 }
 
 #[tokio::test]
 async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> {
     let root = tempfile::tempdir()?;
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    forge_test::checks::empty_config(&root)?;
     let host = service();
     host.initialize_services(1, initialize(&root)?).await?;
     let mut client = Client::new(&host);
     let opening = discussion(&root);
-    let id = opening["fork_session_id"].as_str().unwrap();
+    let fork_id = opening.fork_session_id.to_string();
+    let id = fork_id.as_str();
     for _ in 0..2 {
-        let response = client.call(None, "thread.open", opening.clone()).await?;
-        assert_eq!(response["fork_session_id"], id);
+        let response = client.rpc(None, opening.clone()).await?;
+        assert_eq!(response.fork_session_id, id);
     }
     #[expect(
         clippy::disallowed_methods,
@@ -147,11 +192,8 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
     assert_eq!(saved.access.write_access, WriteScope::Off);
     assert_eq!(saved.purpose, SessionPurpose::InlineDiscussion);
     let mut conflicting = opening.clone();
-    conflicting["reservation"]["opening_input_id"] = json!("different-opening");
-    let refusal = client
-        .call(None, "thread.open", conflicting)
-        .await
-        .unwrap_err();
+    conflicting.reservation.opening_input_id = "different-opening".into();
+    let refusal = client.rpc(None, conflicting).await.unwrap_err();
     assert!(
         format!("{refusal:#}").contains("conflicts with the existing"),
         "{refusal:#}"
@@ -161,16 +203,20 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
         .await?;
     settled(&store, id, 1).await?;
     let listed = client
-        .call(None, "thread.list", opening["reservation"]["scope"].clone())
+        .rpc(None, ListThreads(opening.reservation.scope))
         .await?;
-    assert_eq!(listed[0]["fork_session_id"], id);
-    forge_test_support::protocol::assert_matches_recording("standalone-thread-link.json", &listed);
+    assert_eq!(listed[0].fork_session_id, id);
+    forge_test_support::protocol::assert_matches_recording(
+        "standalone-thread-link.json",
+        &serde_json::to_value(&listed)?,
+    );
     client
-        .call(
+        .rpc(
             Some(id),
-            "session.active.permission.set",
-            json!({"operation_id":"enable-discussion-writes",
-        "change":{"kind":"enable_workspace_writes"}}),
+            SetPermission::new(
+                "enable-discussion-writes",
+                PermissionChange::EnableWorkspaceWrites,
+            ),
         )
         .await?;
     let writable = store
@@ -182,9 +228,14 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
     let reopened = service();
     reopened.initialize_services(1, initialize(&root)?).await?;
     let resumed = Client::new(&reopened)
-        .call(Some(id), "session.resume", json!({"session_id":id}))
+        .rpc(
+            Some(id),
+            ResumeSession {
+                session_id: id.into(),
+            },
+        )
         .await?;
-    assert_eq!(resumed["session"]["access"]["write_access"], "workspace");
+    assert_eq!(resumed.session.access.write_access, WriteScope::Workspace);
     reopened.sessions.shutdown(Duration::from_secs(5)).await
 }
 
@@ -192,7 +243,7 @@ struct InlineDiscussion {
     test: Test,
     hold: String,
     id: String,
-    scope: Value,
+    scope: SourceScope,
 }
 
 async fn inline_discussion() -> Result<InlineDiscussion> {
@@ -200,30 +251,41 @@ async fn inline_discussion() -> Result<InlineDiscussion> {
     test.chat("Remember the word harbor").await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let opening = discussion(&test.state);
-    let id = opening["fork_session_id"].as_str().unwrap();
+    let fork_id = opening.fork_session_id.to_string();
+    let id = fork_id.as_str();
     for _ in 0..2 {
         let response = test
             .client
-            .call(Some(&test.session), "thread.open", opening.clone())
+            .rpc(Some(&test.session), opening.clone())
             .await?;
-        assert_eq!(response["fork_session_id"], id);
+        assert_eq!(response.fork_session_id, id);
     }
     assert_eq!(
         history(&mut test.client, id).await?,
         history(&mut test.client, &test.session).await?
     );
-    test.client.call(Some(id), "session.active.input.apply", json!({
-        "id":"discussion-submit", "control_revision":0, "action":{"kind":"submit","message":{
-            "id":"standalone-opening","text":"Explain this change.\n\nSource context\n+example",
-            "authored":{"text":"Explain this change.","attachments":[]}, "intent":"auto","attachments":[]
-        }}
-    })).await?;
+    let original = PromptDraft {
+        text: "Explain this change.".into(),
+        attachments: Vec::new(),
+    };
+    let expanded = PromptDraft {
+        text: "Explain this change.\n\nSource context\n+example".into(),
+        attachments: Vec::new(),
+    };
+    let request = ApplyInput::submit_draft(
+        "discussion-submit",
+        "standalone-opening",
+        InputIntent::Auto,
+        expanded,
+        Some(original),
+    );
+    test.client.rpc(Some(id), request).await?;
     settled(&test.store, id, 1).await?;
     Ok(InlineDiscussion {
         test,
         hold,
-        id: id.to_owned(),
-        scope: opening["reservation"]["scope"].clone(),
+        id: fork_id,
+        scope: opening.reservation.scope,
     })
 }
 
@@ -236,29 +298,27 @@ async fn discussion_status_tracks_the_live_followup_and_hides_context_by_default
     let followup = test.client.hold_turn(id).await?;
     let rows = test
         .client
-        .call(Some(id), "thread.exchange.list", json!({}))
+        .rpc(Some(id), ListThreadExchanges::default())
         .await?;
-    assert_eq!(rows[0]["prompt"], "Explain this change.");
-    assert!(rows[0]["opening_context"].is_null());
-    assert_eq!(rows[1]["active_state"], "running");
+    assert_eq!(rows[0].prompt.as_deref(), Some("Explain this change."));
+    assert!(rows[0].opening_context.is_none());
+    assert_eq!(rows[1].active_state, Some(ExchangeState::Running));
     let status = test
         .client
-        .call(
-            Some(id),
-            "thread.status.get",
-            json!({"width":forge_buffer::width::WidthProfile::default()}),
-        )
-        .await?;
-    assert_eq!(status["exchange_id"], rows[1]["exchange_id"]);
+        .rpc(Some(id), GetThreadStatus::default())
+        .await?
+        .context("missing live discussion status")?;
+    assert_eq!(status.exchange_id, rows[1].exchange_id);
     let context = test
         .client
-        .call(
+        .rpc(
             Some(id),
-            "thread.exchange.list",
-            json!({"include_handoff":true}),
+            ListThreadExchanges {
+                include_handoff: true,
+            },
         )
         .await?;
-    assert_eq!(context[0]["opening_context"], "+example");
+    assert_eq!(context[0].opening_context.as_deref(), Some("+example"));
     test.client.release(id, &followup).await?;
     settled(&test.store, id, 2).await?;
     test.client.release(&test.session, &hold).await?;
@@ -273,39 +333,67 @@ async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Resul
         id,
         scope,
     } = inline_discussion().await?;
-    test.client.call(Some(&test.session), "session.active.input.apply", json!({
-        "id":"change-submit", "control_revision":0, "target":{"owner":"status_diff","action":"request_changes","context":{
-            "location":"source.txt","excerpt":["+example"],
-            "thread":[{"request":"Explain this change.","replies":["Explanation"]}],
-            "source":{"workspace":test.state.path(),"base":"base","path":"source.txt","fingerprint":"raw:new:0","discussion_session_id":id}
-        }},
-        "action":{"kind":"submit","message":{
-            "id":"status-change","text":"Make the change.","intent":"queue","attachments":[],
-            "authored":{"text":"Make the change.","attachments":[]}
-        }}
-    })).await?;
+    let draft = PromptDraft {
+        text: "Make the change.".into(),
+        attachments: Vec::new(),
+    };
+    let mut request = ApplyInput::submit_draft(
+        "change-submit",
+        "status-change",
+        InputIntent::Queue,
+        draft.clone(),
+        Some(draft),
+    );
+    request.target = Some(InputSubmissionTarget::StatusDiff {
+        action: StatusDiffAction::RequestChanges,
+        context: Box::new(StatusDiffContext {
+            location: "source.txt".into(),
+            excerpt: vec!["+example".into()],
+            quote: None,
+            thread: vec![StatusDiffExchange {
+                request: "Explain this change.".into(),
+                replies: vec!["Explanation".into()],
+            }],
+            source: Some(StatusDiffSource {
+                workspace: test.state.path().to_string_lossy().into_owned(),
+                base: "base".into(),
+                path: "source.txt".into(),
+                fingerprint: "raw:new:0".into(),
+                discussion_session_id: Some(id.clone()),
+            }),
+        }),
+    });
+    test.client.rpc(Some(&test.session), request).await?;
     let queued = test
         .client
-        .call(None, "status.change.list", scope.clone())
+        .rpc(None, ListStatusChanges(scope.clone()))
         .await?;
-    assert_eq!(queued[0]["input_id"], "status-change");
-    assert!(queued[0]["exchange_id"].is_null());
+    assert_eq!(queued[0].input_id, "status-change");
+    assert!(queued[0].exchange_id.is_none());
     test.client.release(&test.session, &hold).await?;
     settled(&test.store, &test.session, 3).await?;
-    let link = test.client.call(None, "status.change.list", scope).await?;
-    assert_eq!(link.as_array().unwrap().len(), 1);
-    assert_eq!(link[0]["source"]["discussion_session_id"], id);
+    let link = test.client.rpc(None, ListStatusChanges(scope)).await?;
+    assert_eq!(link.len(), 1);
+    assert_eq!(
+        link[0].source.discussion_session_id.as_deref(),
+        Some(id.as_str())
+    );
+    use forge_harness::protocol::history::{TranscriptFocus, TranscriptRequest};
+    let focus = TranscriptFocus {
+        exchange_id: link[0].exchange_id.clone().context("missing exchange")?,
+        stream_id: link[0].stream_id.clone().context("missing stream")?,
+    };
     let timeline = test
         .client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.transcript.get",
-            json!({"focus":{
-                "exchange_id":link[0]["exchange_id"], "stream_id":link[0]["stream_id"]
-            }}),
+            TranscriptRequest {
+                width: Default::default(),
+                focus: Some(focus),
+            },
         )
         .await?;
-    assert!(timeline["focus_block"].is_string(), "{timeline}");
+    assert!(timeline.focus_block.is_some());
     test.shutdown().await
 }
 
@@ -316,10 +404,11 @@ async fn failed_discussion_fork_reports_an_unavailable_native_checkpoint() -> Re
     let hold = test.client.hold_turn(&test.session).await?;
     test.seed_missing_native_checkpoint()?;
     let open = discussion(&test.state);
-    let id = open["fork_session_id"].as_str().unwrap();
+    let fork_id = open.fork_session_id.to_string();
+    let id = fork_id.as_str();
     let failure = test
         .client
-        .call(Some(&test.session), "thread.open", open.clone())
+        .rpc(Some(&test.session), open.clone())
         .await
         .unwrap_err();
     let saved = test
@@ -343,10 +432,19 @@ async fn nested_aside_keeps_its_original_session() -> Result<()> {
         &mut test.client,
         &test.store,
         &test.session,
-        json!({"aside":true}),
+        ForkSession {
+            aside: true,
+            ..ForkSession::default()
+        },
     )
     .await?;
-    let nested = fork(&mut test.client, &test.store, &aside, json!({})).await?;
+    let nested = fork(
+        &mut test.client,
+        &test.store,
+        &aside,
+        ForkSession::default(),
+    )
+    .await?;
     let saved = test
         .store
         .load_session(&nested)?
@@ -363,7 +461,10 @@ async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()
         &mut test.client,
         &test.store,
         &test.session,
-        json!({"aside":true}),
+        ForkSession {
+            aside: true,
+            ..ForkSession::default()
+        },
     )
     .await?;
     let hold = test.client.hold_turn(&test.session).await?;
@@ -371,18 +472,9 @@ async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()
     test.client
         .provider(&aside)
         .turn([
-            step::tool(
-                "harness_session_exchange",
-                json!({"session_id":test.session,"exchange_id":running}),
-            ),
-            step::tool(
-                "origin_message",
-                json!({"message":"Check the cache.","delivery":"steer"}),
-            ),
-            step::tool(
-                "origin_message",
-                json!({"message":"Use the settled cache key."}),
-            ),
+            step::inspect_exchange(&test.session, &running),
+            step::origin_message("Check the cache.", step::OriginDelivery::Steer),
+            step::origin_message("Use the settled cache key.", step::OriginDelivery::Queue),
         ])
         .await?;
     test.client
@@ -390,12 +482,19 @@ async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()
         .await?;
     let exchanges = settled(&test.store, &aside, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
-    let queue = test.client.state(&test.session).await?["input"]["messages"].clone();
+    let queue = test
+        .client
+        .rpc(
+            Some(&test.session),
+            forge_harness::protocol::input::GetInput {},
+        )
+        .await?;
     assert!(
-        queue.as_array().unwrap().iter().any(|m| m["text"]
-            .as_str()
-            .is_some_and(|text| text.ends_with("Use the settled cache key."))),
-        "{queue}"
+        queue
+            .messages
+            .iter()
+            .any(|message| message.text.ends_with("Use the settled cache key.")),
+        "{queue:?}"
     );
     test.submit("Check the index.").await?;
     loop {

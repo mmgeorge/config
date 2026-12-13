@@ -49,7 +49,7 @@ fn shared_writer_initializes_once_and_drains_after_the_final_lease() {
     assert_eq!(second.status().level, LogLevel::Trace);
     first.close().unwrap();
     assert!(lease.upgrade().is_some());
-    second.record("session", "after.close", serde_json::json!({}));
+    second.record("session", "after.close", serde_json::Map::new());
     let path = second.session_status("session").path;
     second.close().unwrap();
     assert!(lease.upgrade().is_none());

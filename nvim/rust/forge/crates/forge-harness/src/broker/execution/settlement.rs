@@ -1208,7 +1208,9 @@ impl HarnessBroker {
                         .context("automatic compaction result is missing")?;
                     events.push(self.event(
                         "background_error",
-                        json!({"error":format!("Automatic compaction failed: {error:#}")}),
+                        FailureTrace {
+                            error: format!("Automatic compaction failed: {error:#}"),
+                        },
                     )?);
                 }
                 finalization.phase = FinalizationPhase::AutoCompactionEnd;
@@ -1254,13 +1256,17 @@ impl HarnessBroker {
                 let trace = self.trace.clone();
                 let session_id = self.session.id.clone();
                 let settlement_stage = |phase: &'static str| {
-                    trace.record(
-                        &session_id,
-                        "exchange.turn.settlement",
-                        json!({
-                            "phase":phase, "outcome":native_outcome,
-                        }),
-                    );
+                    trace.record(&session_id, "exchange.turn.settlement", {
+                        #[derive(Serialize)]
+                        struct SettlementStage {
+                            phase: &'static str,
+                            outcome: &'static str,
+                        }
+                        SettlementStage {
+                            phase,
+                            outcome: native_outcome,
+                        }
+                    });
                 };
                 settlement_stage("native_commit");
                 let action = finalization.settlement_committed(
@@ -1306,10 +1312,19 @@ impl HarnessBroker {
                                         pending.request_id(),
                                         &reason,
                                     )?;
-                                    admission.events.push(self.event(
-                                        "provider_event",
-                                        json!({"kind":"error","code":"plan_completion_refused","text":reason}),
-                                    )?);
+                                    admission.events.push(self.event("provider_event", {
+                                        #[derive(Serialize)]
+                                        struct CompletionRefused<'a> {
+                                            kind: &'static str,
+                                            code: &'static str,
+                                            text: &'a str,
+                                        }
+                                        CompletionRefused {
+                                            kind: "error",
+                                            code: "plan_completion_refused",
+                                            text: &reason,
+                                        }
+                                    })?);
                                     None
                                 }
                             }
@@ -1369,18 +1384,19 @@ impl HarnessBroker {
                     }
                     admission.events.push(self.event(
                         "exchange_complete",
-                        json!({
-                            "id": interaction.record().id, "state": interaction.record().state(),
-                        }),
+                        ExchangeStatus {
+                            id: &interaction.record().id,
+                            state: interaction.record().state(),
+                        },
                     )?);
                     if let Some(response) = finalization.prepared_response.as_mut()
                         && let Some(mut result) = response.result().cloned()
                     {
                         if let Some(state) = result.pointer_mut("/exchange/state") {
-                            *state = json!(interaction.record().state());
+                            *state = serde_json::to_value(interaction.record().state())?;
                         }
                         if let Some(session) = result.get_mut("session") {
-                            *session = json!(self.resident_session_view()?);
+                            *session = serde_json::to_value(self.resident_session_view()?)?;
                         }
                         *response = Response::success(response.id, result)?;
                     }
@@ -1524,10 +1540,10 @@ impl HarnessBroker {
             self.trace.record(
                 &self.session.id,
                 "goal.request_rejected",
-                json!({
-                    "exchange_id": transaction.state.interaction.record().id,
-                    "reason": "the original turn did not complete normally or was stopped",
-                }),
+                ExchangeReason {
+                    exchange_id: &transaction.state.interaction.record().id,
+                    reason: "the original turn did not complete normally or was stopped",
+                },
             );
         }
         output.dispatched_task_permit = transaction.dispatched_task_permit.clone();
@@ -1657,8 +1673,20 @@ impl HarnessBroker {
             finalization.admission_postprocessed = true;
         }
         let interaction = transaction.state.interaction.record();
-        let value = json!({ "exchange": {"id": interaction.id, "state": interaction.state()},
-            "session": self.resident_session_view()?, "capability": self.capability });
+        #[derive(Serialize)]
+        struct SettledExchange<'a> {
+            exchange: ExchangeStatus<'a>,
+            session: HarnessSession,
+            capability: &'a ProviderCapability,
+        }
+        let value = serde_json::to_value(SettledExchange {
+            exchange: ExchangeStatus {
+                id: &interaction.id,
+                state: interaction.state(),
+            },
+            session: self.resident_session_view()?,
+            capability: &self.capability,
+        })?;
         let mut events = std::mem::take(&mut finalization.events);
         if !finalization.exchange_event_published && !finalization.exchange_event_staged {
             events.push(self.event(
@@ -1667,7 +1695,10 @@ impl HarnessBroker {
                 } else {
                     "exchange_complete"
                 },
-                json!({"id": interaction.id, "state": interaction.state()}),
+                ExchangeStatus {
+                    id: &interaction.id,
+                    state: interaction.state(),
+                },
             )?);
             finalization.exchange_event_staged = true;
         }
@@ -1949,7 +1980,9 @@ impl HarnessBroker {
                 Ok(None) => {}
                 Err(error) => result.1.push(self.event(
                     "background_error",
-                    json!({"error":format!("Automatic compaction failed: {error:#}")}),
+                    FailureTrace {
+                        error: format!("Automatic compaction failed: {error:#}"),
+                    },
                 )?),
             }
         }
@@ -2340,7 +2373,7 @@ impl HarnessBroker {
                         id,
                         Some(crate::provider::session_execution::HostEffectOutput {
                             nodes: Vec::new(),
-                            events: vec![self.event("goal_changed", serde_json::to_value(goal)?)?],
+                            events: vec![self.event("goal_changed", goal)?],
                             elicitation: None,
                             awaiting_input: false,
                             publication_drained: false,
@@ -2713,7 +2746,7 @@ mod cancellation_tests {
     #[tokio::test]
     async fn indexed_mock_exchange_closes_after_interrupted_check_and_native_ack() -> Result<()> {
         use crate::{
-            checks::{CheckRun, CheckState, ConfigSnapshot},
+            checks::{CheckState, ConfigSnapshot},
             provider::{mock_response::MockResponseCommand, session_execution::OwnerObservation},
             storage::test::event_history,
         };
@@ -2726,10 +2759,11 @@ mod cancellation_tests {
         crate::checks::configure_fixture(workspace.path());
         let mut broker = HarnessBroker::initialize(
             forge_test::provider::catalog(),
-            serde_json::from_value(json!({
-                "workspace": workspace.path(), "data_root": data.path(),
-                "client_id": "indexed-check-owner", "provider": {"kind":"mock","command":[]}
-            }))?,
+            crate::broker::test::initialize_request(
+                workspace.path(),
+                data.path(),
+                "indexed-check-owner",
+            ),
         )?;
         let id = broker.session.id.clone();
         broker.checkpoint = None;
@@ -2754,7 +2788,7 @@ mod cancellation_tests {
             Request {
                 id: 1,
                 method: "session.active.prompt.submit".into(),
-                params: json!({"text":"finish"}),
+                params: serde_json::to_value(PromptParameters { text: "finish" })?,
             },
             publication,
         )?
@@ -2775,14 +2809,19 @@ mod cancellation_tests {
         let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
 
         let exchange_id = transaction.state.interaction.record().id.clone();
-        let mut check: CheckRun = serde_json::from_value(json!({
-            "id":"explicit-run", "owner":{"kind":"exchange","session_id":id,"exchange_id":exchange_id,"node_count":0},
-            "revision":0, "shell":"system", "workspace":workspace.path(), "environment_digest":"fixture",
-            "started_at_ms":2, "state":"running", "progress":crate::plan::execution::SemanticProgress::default(),
-            "workspace_digest":{}, "commands":[],
-            "context":{"automatic":false,"trigger":"Explicit project checks","snapshot":ConfigSnapshot::load(workspace.path())?,
-                "overrides":{},"task_overrides":{},"changed_files":[]}
-        }))?;
+        let mut check =
+            forge_exchange::test_support::check_run("explicit-run", &id, &exchange_id, 2);
+        check.workspace = workspace.path().to_string_lossy().into_owned();
+        check.state = CheckState::Running;
+        check.context = Some(forge_exchange::checks::model::CheckRunContext {
+            automatic: false,
+            trigger: "Explicit project checks".into(),
+            task_id: None,
+            snapshot: ConfigSnapshot::load(workspace.path())?,
+            overrides: Default::default(),
+            task_overrides: Default::default(),
+            changed_files: Vec::new(),
+        });
         assert!(broker.store.event_check_write(&check, None)?.is_some());
 
         let attempt = transaction
@@ -2939,7 +2978,7 @@ mod cancellation_tests {
             Request {
                 id: 1,
                 method: "session.active.prompt.submit".into(),
-                params: json!({"text":"finish"}),
+                params: serde_json::to_value(PromptParameters { text: "finish" })?,
             },
             publication,
         )?

@@ -1,5 +1,5 @@
+use forge_exchange::input::{AttachmentSelection, InputConfig};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 pub(crate) use forge_exchange::input::InputDraft;
 pub use forge_exchange::input::{
@@ -252,8 +252,8 @@ pub struct InputEdit {
     pub revision: u64,
     pub text: String,
     #[serde(default)]
-    pub attachments: Vec<Value>,
-    pub config: Option<Value>,
+    pub attachments: Vec<AttachmentSelection>,
+    pub config: Option<InputConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

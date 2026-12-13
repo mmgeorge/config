@@ -187,8 +187,8 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
         |row| row.get(0),
     )?;
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&revisions)?,
-        serde_json::json!({"1": 1, "3": 3})
+        serde_json::from_str::<std::collections::BTreeMap<u32, u32>>(&revisions)?,
+        std::collections::BTreeMap::from([(1, 1), (3, 3)])
     );
     Ok(())
 }

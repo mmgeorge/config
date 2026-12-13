@@ -22,7 +22,14 @@ pub enum ConfigurationFormat {
 impl ConfigurationFormat {
     /// Decode JSONC values, ignoring one leading encoding marker without changing source text.
     pub fn json_value(text: &str) -> Result<serde_json::Value, SyntaxError> {
-        jsonc_parser::parse_to_serde_value::<serde_json::Value>(
+        Self::decode_json(text)
+    }
+
+    /// Decode a JSONC configuration into the fields a particular tool understands.
+    pub fn decode_json<Config: serde::de::DeserializeOwned>(
+        text: &str,
+    ) -> Result<Config, SyntaxError> {
+        jsonc_parser::parse_to_serde_value::<Config>(
             json_source(text),
             &jsonc_parser::ParseOptions::default(),
         )

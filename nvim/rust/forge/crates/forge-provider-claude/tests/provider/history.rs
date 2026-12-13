@@ -25,21 +25,21 @@ fn unanswered_interrupt_peer(
         }
         let chain = peer_chain.clone();
         let requests = peer_requests.clone();
-        let handler: PeerHandler = Box::new(move |frame: &Value| {
-            if frame["request"]["subtype"] == "interrupt" {
+        let handler: PeerHandler = Box::new(move |frame: &Frame| {
+            if frame.request.subtype == "interrupt" {
                 chain
                     .lock()
                     .unwrap()
                     .push(NativeEntry::Note(uuid::Uuid::new_v4().to_string()));
                 return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
+                    success(frame.request_id.clone(), ControlResult::Acknowledged {}),
                     result_interrupted(),
                 ]);
             }
             let uuid = user_uuid(frame)?;
-            let entry_uuid = uuid.as_str().unwrap().to_owned();
+            let entry_uuid = uuid.clone();
             let mut chain = chain.lock().unwrap();
-            if frame["shouldQuery"] == false {
+            if frame.should_query == Some(false) {
                 chain.push(NativeEntry::Note(entry_uuid));
                 return Some(vec![
                     lifecycle(&uuid, "queued"),
@@ -65,12 +65,7 @@ fn unanswered_interrupt_peer(
                 frames.extend(answer.into_iter().take(3));
                 return Some(frames);
             }
-            let answer_uuid = answer
-                .iter()
-                .find(|frame| frame["type"] == "assistant")
-                .and_then(|frame| frame["uuid"].as_str())
-                .unwrap()
-                .to_owned();
+            let answer_uuid = answer.iter().find_map(Reply::assistant_id).unwrap();
             chain.push(NativeEntry::Answer(answer_uuid));
             frames.extend(answer);
             frames.push(lifecycle(&uuid, "completed"));
@@ -139,24 +134,19 @@ async fn unanswered_first_interrupt_is_withdrawn_by_a_note() {
     let withdrawal = launcher
         .frames("user")
         .into_iter()
-        .find(|frame| frame["shouldQuery"] == false)
+        .find(|frame| frame.should_query == Some(false))
         .expect("a note withdrew the interrupted request");
     assert!(
         matches!(&entries[next_prompt - 1], NativeEntry::Note(uuid) if frame_uuid(&withdrawal) == uuid),
         "the withdrawal note directly precedes the next prompt: {entries:?}"
     );
-    assert!(
-        withdrawal["message"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("withdrew")
-    );
+    assert!(withdrawal.message.content[0].text().contains("withdrew"));
     provider.shutdown(operation_context()).await.unwrap();
 }
 
 /// Read a written frame's client-stamped uuid.
-fn frame_uuid(frame: &Value) -> &str {
-    frame["uuid"].as_str().unwrap()
+fn frame_uuid(frame: &Frame) -> &str {
+    &frame.uuid
 }
 
 /// Cut at the first discarded prompt and continue through the same binding.
@@ -166,13 +156,13 @@ async fn rewind_keeps_the_live_cli_when_the_cut_is_known() {
     let launcher = PeerLauncher::new(|| {
         let mut answer = answering_peer(&["ok"]);
         Box::new(move |frame| {
-            if frame["request"]["subtype"] == "rewind_conversation" {
+            if frame.request.subtype == "rewind_conversation" {
                 return Some(vec![success(
-                    frame["request_id"].clone(),
-                    json!({
-                        "rewound": true,
-                        "targetMessageUuid": frame["request"]["target_message_uuid"],
-                    }),
+                    frame.request_id.clone(),
+                    ControlResult::Rewound {
+                        rewound: true,
+                        target_message_uuid: frame.request.target_message_uuid.clone(),
+                    },
                 )]);
             }
             answer(frame)
@@ -193,16 +183,13 @@ async fn rewind_keeps_the_live_cli_when_the_cut_is_known() {
     let rewinds: Vec<_> = launcher
         .frames("control_request")
         .into_iter()
-        .filter(|frame| frame["request"]["subtype"] == "rewind_conversation")
+        .filter(|frame| frame.request.subtype == "rewind_conversation")
         .collect();
     assert_eq!(rewinds.len(), 1);
+    assert_eq!(rewinds[0].request.target_message_uuid, prompts[1].uuid);
     assert_eq!(
-        rewinds[0]["request"]["target_message_uuid"],
-        prompts[1]["uuid"]
-    );
-    assert_eq!(
-        rewinds[0]["request"]["last_seen_user_message_uuid"],
-        prompts[2]["uuid"]
+        rewinds[0].request.last_seen_user_message_uuid,
+        prompts[2].uuid
     );
     provider.shutdown(operation_context()).await.unwrap();
 }
@@ -220,14 +207,14 @@ async fn provider_error_message_claude_rewind() {
         let launcher = PeerLauncher::new(move || {
             let mut answer = answering_peer(&["ok"]);
             Box::new(move |frame| {
-                if frame["request"]["subtype"] == "rewind_conversation" {
+                if frame.request.subtype == "rewind_conversation" {
                     return Some(vec![success(
-                        frame["request_id"].clone(),
-                        json!({
-                            "rewound": false,
-                            "reason": reason,
-                            "error": "unseen later turn",
-                        }),
+                        frame.request_id.clone(),
+                        ControlResult::Refused {
+                            rewound: false,
+                            reason,
+                            error: "unseen later turn",
+                        },
                     )]);
                 }
                 answer(frame)
@@ -361,11 +348,11 @@ fn transcript_peer(hold_second: bool) -> (Arc<PeerLauncher>, NativeChain) {
             return None;
         }
         let chain = peer_chain.clone();
-        let mut held_prompt: Option<Value> = None;
-        let handler: PeerHandler = Box::new(move |frame: &Value| {
+        let mut held_prompt: Option<String> = None;
+        let handler: PeerHandler = Box::new(move |frame: &Frame| {
             let uuid = user_uuid(frame)?;
-            let entry_uuid = uuid.as_str().unwrap().to_owned();
-            if frame["shouldQuery"] == false {
+            let entry_uuid = uuid.clone();
+            if frame.should_query == Some(false) {
                 chain.lock().unwrap().push(NativeEntry::Note(entry_uuid));
                 return Some(vec![
                     lifecycle(&uuid, "queued"),
@@ -373,12 +360,7 @@ fn transcript_peer(hold_second: bool) -> (Arc<PeerLauncher>, NativeChain) {
                 ]);
             }
             let answer = text_message("msg-1", &["ok"]);
-            let answer_uuid = answer
-                .iter()
-                .find(|frame| frame["type"] == "assistant")
-                .and_then(|frame| frame["uuid"].as_str())
-                .unwrap()
-                .to_owned();
+            let answer_uuid = answer.iter().find_map(Reply::assistant_id).unwrap();
             let steered = hold_second && chain.lock().unwrap().len() == 2;
             if let Some(original) = held_prompt.take() {
                 chain.lock().unwrap().extend([
@@ -722,17 +704,17 @@ fn branching_transcript_peer(unanswered_request: usize) -> (Arc<PeerLauncher>, S
             tip,
         };
         let requests = requests.clone();
-        let handler: PeerHandler = Box::new(move |frame: &Value| {
-            if frame["request"]["subtype"] == "interrupt" {
+        let handler: PeerHandler = Box::new(move |frame: &Frame| {
+            if frame.request.subtype == "interrupt" {
                 process.append(uuid::Uuid::new_v4().to_string());
                 return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
+                    success(frame.request_id.clone(), ControlResult::Acknowledged {}),
                     result_interrupted(),
                 ]);
             }
             let uuid = user_uuid(frame)?;
-            process.append(uuid.as_str().unwrap().to_owned());
-            if frame["shouldQuery"] == false {
+            process.append(uuid.clone());
+            if frame.should_query == Some(false) {
                 return Some(vec![
                     lifecycle(&uuid, "queued"),
                     lifecycle(&uuid, "completed"),
@@ -747,12 +729,7 @@ fn branching_transcript_peer(unanswered_request: usize) -> (Arc<PeerLauncher>, S
                 frames.extend(answer.into_iter().take(3));
                 return Some(frames);
             }
-            let answer_uuid = answer
-                .iter()
-                .find(|frame| frame["type"] == "assistant")
-                .and_then(|frame| frame["uuid"].as_str())
-                .unwrap()
-                .to_owned();
+            let answer_uuid = answer.iter().find_map(Reply::assistant_id).unwrap();
             process.append(answer_uuid);
             frames.extend(answer);
             frames.push(lifecycle(&uuid, "completed"));
@@ -859,9 +836,15 @@ enum PromptReply {
 
 /// Build the notice the modelled CLI sends once it started an input that it will not answer,
 /// which tells a test that the adapter has read every frame before it.
-fn retry_notice() -> Value {
-    json!({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 3,
-        "error": "overloaded"})
+fn retry_notice() -> Reply {
+    Reply::System {
+        uuid: uuid::Uuid::new_v4(),
+        update: peer::System::ApiRetry {
+            attempt: 1,
+            max_retries: 3,
+            error: "overloaded",
+        },
+    }
 }
 
 /// Collect events until the modelled CLI's retry notice arrives.
@@ -909,24 +892,24 @@ fn stopped_steer_peer(
         let chain = peer_chain.clone();
         let requests = peer_requests.clone();
         let answered_prompts = answered_prompts.clone();
-        let mut held_prompt: Option<Value> = None;
-        let handler: PeerHandler = Box::new(move |frame: &Value| {
-            if frame["request"]["subtype"] == "interrupt" {
+        let mut held_prompt: Option<String> = None;
+        let handler: PeerHandler = Box::new(move |frame: &Frame| {
+            if frame.request.subtype == "interrupt" {
                 chain
                     .lock()
                     .unwrap()
                     .push(NativeEntry::Note(uuid::Uuid::new_v4().to_string()));
                 let mut interrupted = result_interrupted();
-                interrupted["duration_ms"] = json!(1);
+                interrupted.turn_result().duration_ms = Some(1);
                 return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
+                    success(frame.request_id.clone(), ControlResult::Acknowledged {}),
                     interrupted,
                 ]);
             }
             let uuid = user_uuid(frame)?;
-            let entry_uuid = uuid.as_str().unwrap().to_owned();
+            let entry_uuid = uuid.clone();
             let mut chain = chain.lock().unwrap();
-            if frame["shouldQuery"] == false {
+            if frame.should_query == Some(false) {
                 chain.push(NativeEntry::Note(entry_uuid));
                 return Some(vec![
                     lifecycle(&uuid, "queued"),
@@ -960,12 +943,7 @@ fn stopped_steer_peer(
                 return Some(frames);
             }
             let answer = text_message(&format!("msg-{}", requests.len()), &["ok"]);
-            let answer_uuid = answer
-                .iter()
-                .find(|frame| frame["type"] == "assistant")
-                .and_then(|frame| frame["uuid"].as_str())
-                .unwrap()
-                .to_owned();
+            let answer_uuid = answer.iter().find_map(Reply::assistant_id).unwrap();
             chain.push(NativeEntry::Answer(answer_uuid));
             frames.extend(answer);
             if matches!(reply, PromptReply::AnsweredAwaitingSteer) {

@@ -48,7 +48,10 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.failed_work.retained",
-                    serde_json::json!({"work_id":runtime.id,"update_step":step}),
+                    ExchangeTrace::Work {
+                        work_id: runtime.id,
+                        update_step: step,
+                    },
                 );
             }
             self.commands.close(trace, session_id, step);
@@ -56,9 +59,10 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.publication.shutdown_uncommitted",
-                    serde_json::json!({
-                        "remaining_updates":deferred_publications.updates.len(),"update_step":step,
-                    }),
+                    ExchangeTrace::Deferred {
+                        remaining_updates: deferred_publications.updates.len(),
+                        update_step: step,
+                    },
                 );
             }
             drop(retained_cancellation.take());
@@ -149,7 +153,10 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "exchange.turn.started",
-                serde_json::json!({"work_id":prepared.id,"update_step":step}),
+                ExchangeTrace::Work {
+                    work_id: prepared.id,
+                    update_step: step,
+                },
             );
             state.foreground = Some(if closed {
                 ActiveTurn::stopping(prepared, services.publications.clone())
@@ -229,8 +236,14 @@ impl ExchangeDriver {
                                 Err(ExecuteCommandError::QueueFull) => {}
                                 Err(error) => {
                                     self.deferred_configuration = None;
-                                    trace.record(session_id, "exchange.configuration.retry_failed",
-                                        serde_json::json!({"update_step":step,"reason":error.to_string()}));
+                                    trace.record(
+                                        session_id,
+                                        "exchange.configuration.retry_failed",
+                                        ExchangeTrace::StepFailure {
+                                            update_step: step,
+                                            reason: error.to_string(),
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -238,7 +251,10 @@ impl ExchangeDriver {
                             trace.record(
                                 session_id,
                                 "exchange.configuration.retry_failed",
-                                serde_json::json!({"update_step":step,"reason":error.to_string()}),
+                                ExchangeTrace::StepFailure {
+                                    update_step: step,
+                                    reason: error.to_string(),
+                                },
                             );
                             self.commands.retention_failed(trace, session_id, step);
                         }
@@ -287,9 +303,11 @@ impl ExchangeDriver {
             Err(error) => env.trace.record(
                 &env.session_id,
                 "exchange.parked_release_failed",
-                serde_json::json!({
-                    "command_id":command.as_str(),"update_step":step,"reason":error.to_string(),
-                }),
+                ExchangeTrace::CommandFailure {
+                    command_id: command.as_str(),
+                    update_step: step,
+                    reason: error.to_string(),
+                },
             ),
         }
     }
@@ -597,14 +615,13 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.stop.path",
-                    serde_json::json!({
-                        "update_step": step,
-                        "route": if interrupt { "interrupt" } else { "terminate" },
-                        "kind": blockers,
-                        "stage": foreground.map(|runtime| {
-                            format!("{:?}", runtime.transaction.dispatch_stage())
-                        }),
-                    }),
+                    ExchangeTrace::StopPath {
+                        update_step: step,
+                        route: if interrupt { "interrupt" } else { "terminate" },
+                        kind: blockers,
+                        stage: foreground
+                            .map(|runtime| format!("{:?}", runtime.transaction.dispatch_stage())),
+                    },
                 );
                 if provider_work || child_work {
                     services.cancellation.request();
@@ -892,11 +909,17 @@ impl ExchangeDriver {
                 cleanup_events.push(forge_protocol::message::SessionEvent {
                     session_id: session_id.clone(),
                     event: "provider_event".into(),
-                    payload: serde_json::json!({
-                        "kind":"error",
-                        "code":"stop_check_cleanup_failed",
-                        "text":format!("Forge could not stop every check. {}", failures.join(". ")),
-                    }),
+                    payload: serde_json::to_value(
+                        crate::exchange::notification::ProviderDiagnostic {
+                            code: Some("stop_check_cleanup_failed"),
+                            text: &format!(
+                                "Forge could not stop every check. {}",
+                                failures.join(". ")
+                            ),
+                            data: None,
+                        },
+                    )
+                    .expect("provider diagnostic is serializable"),
                 });
             }
         }
@@ -976,7 +999,10 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "exchange.restart.requested",
-                serde_json::json!({"update_step":step,"kind":"observation_closed"}),
+                ExchangeTrace::Restart {
+                    update_step: step,
+                    kind: "observation_closed",
+                },
             );
         }
         if self.observation_recovery.active() {
@@ -1049,9 +1075,10 @@ impl ExchangeDriver {
                     trace.record(
                         session_id,
                         "exchange.question_input.applied",
-                        serde_json::json!({
-                            "question_revision":progress.revision,"update_step":step,
-                        }),
+                        ExchangeTrace::QuestionInput {
+                            question_revision: progress.revision,
+                            update_step: step,
+                        },
                     );
                 }
                 Ok(None) => {}
@@ -1059,9 +1086,11 @@ impl ExchangeDriver {
                     trace.record(
                         session_id,
                         "exchange.question_input.failed",
-                        serde_json::json!({
-                            "error_code":error.code(),"reason":error.to_string(),"update_step":step,
-                        }),
+                        ExchangeTrace::QuestionInputFailure {
+                            error_code: error.code(),
+                            reason: error.to_string(),
+                            update_step: step,
+                        },
                     );
                 }
             }
@@ -1079,18 +1108,25 @@ impl ExchangeDriver {
                     PublicationProgress::Admitted(sequence) => (sequence, "admitted"),
                     PublicationProgress::Uncertain(sequence) => (sequence, "uncertain"),
                 };
-                trace.record(session_id, "exchange.publication.delivery", serde_json::json!({
-                    "publication_sequence":sequence.get(),"delivery":delivery,"update_step":step,
-                }));
+                trace.record(
+                    session_id,
+                    "exchange.publication.delivery",
+                    ExchangeTrace::Delivery {
+                        publication_sequence: sequence.get(),
+                        delivery,
+                        update_step: step,
+                    },
+                );
             }
             Ok(None) => {}
             Err(error) => {
                 trace.record(
                     session_id,
                     "exchange.publication.delivery_failed",
-                    serde_json::json!({
-                        "update_step":step,"reason":error.to_string(),
-                    }),
+                    ExchangeTrace::StepFailure {
+                        update_step: step,
+                        reason: error.to_string(),
+                    },
                 );
             }
         }
@@ -1134,7 +1170,10 @@ impl ExchangeDriver {
         env.trace.record(
             &env.session_id,
             "exchange.storage.write_behind_failed",
-            serde_json::json!({"update_step":step,"reason":failure.to_string()}),
+            ExchangeTrace::StepFailure {
+                update_step: step,
+                reason: failure.to_string(),
+            },
         );
         self.commands
             .retention_failed(&env.trace, &env.session_id, step);
@@ -1286,7 +1325,10 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.publication.recovery_failed",
-                    serde_json::json!({"reason":error.to_string(),"update_step":step}),
+                    ExchangeTrace::StepFailure {
+                        reason: error.to_string(),
+                        update_step: step,
+                    },
                 );
             }
             *publication_recovery_at = services
@@ -1453,7 +1495,10 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "exchange.activity.publication_failed",
-                serde_json::json!({"reason":error.to_string(),"update_step":step}),
+                ExchangeTrace::StepFailure {
+                    reason: error.to_string(),
+                    update_step: step,
+                },
             );
         }
         if closed && command.is_none() && shutdown.is_none() && !self.observation_recovery.active()
@@ -1479,9 +1524,16 @@ impl ExchangeDriver {
                 self.commands.retention_failed(trace, session_id, step);
                 services.execution.close();
             }
-            trace.record(session_id, "exchange.question_wait.retirement_failed", serde_json::json!({
-                "wait_id":error.wait_id().to_string(),"error_code":error.error().code(),"reason":error.to_string(),"update_step":step,
-            }));
+            trace.record(
+                session_id,
+                "exchange.question_wait.retirement_failed",
+                ExchangeTrace::RetirementFailure {
+                    wait_id: error.wait_id().to_string(),
+                    error_code: error.error().code(),
+                    reason: error.to_string(),
+                    update_step: step,
+                },
+            );
         }
     }
 }

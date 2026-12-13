@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 
 ---@class ForgeMarkdownPreviewBlock
@@ -33,7 +34,7 @@ local function release(id, base)
   if not base then return end
   local client = require("forge.client")
   if client.host_is_accepting() then
-    client.request({ method = "markdown.preview", params = { id = id, release_generation = base } }, function() end)
+    rpc.markdown_preview({ id = id, release_generation = base }, function() end)
   end
 end
 
@@ -67,10 +68,7 @@ function M.request(id, source, width, apply, progress, suggestion)
       and type(result.block.text) == "table" and type(result.block.metadata) == "table"
   end
 
-  require("forge.client").request({
-    method = "markdown.preview",
-    params = { id = id, generation = requested, source = source, width = width, suggestion = suggestion },
-  }, function(result, failure)
+  rpc.markdown_preview({ id = id, generation = requested, source = source, width = width, suggestion = suggestion }, function(result, failure)
     if pending[id] ~= requested then
       if accept(result) and has_more(result) then release(id, requested) end
       return

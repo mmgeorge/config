@@ -48,11 +48,14 @@ async fn interrupt_ends_the_turn_as_interrupted() {
                 frames.extend(text_message("msg-1", &["partial"]));
                 return Some(frames);
             }
-            if frame["request"]["subtype"] == "interrupt" {
+            if frame.request.subtype == "interrupt" {
                 let mut interrupted = result_interrupted();
-                interrupted["errors"] = json!(["interrupted failure"]);
+                interrupted
+                    .turn_result()
+                    .errors
+                    .push("interrupted failure".into());
                 return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
+                    success(frame.request_id.clone(), ControlResult::Acknowledged {}),
                     interrupted,
                 ]);
             }
@@ -86,9 +89,9 @@ async fn interrupt_ends_the_turn_as_interrupted() {
     let interrupt = launcher
         .frames("control_request")
         .into_iter()
-        .find(|frame| frame["request"]["subtype"] == "interrupt")
+        .find(|frame| frame.request.subtype == "interrupt")
         .unwrap();
-    assert_eq!(interrupt["request"]["cancel_queued"], true);
+    assert!(interrupt.request.cancel_queued);
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -106,22 +109,15 @@ async fn interrupted_tool_result_ends_the_tool_as_interrupted() {
                 return Some(vec![
                     lifecycle(&uuid, "queued"),
                     lifecycle(&uuid, "started"),
-                    json!({"type": "assistant", "message": {"id": "msg-1", "model": "claude-haiku-5-5",
-                        "type": "message", "role": "assistant", "content": [{"type": "tool_use",
-                            "id": "toolu_1", "name": "Bash", "input": {"command": "sleep 60"}}],
-                        "usage": {"input_tokens": 1, "output_tokens": 2}},
-                        "parent_tool_use_id": null, "uuid": uuid::Uuid::new_v4().to_string()}),
+                    Reply::tool_start(),
                 ]);
             }
-            if frame["request"]["subtype"] == "interrupt" {
+            if frame.request.subtype == "interrupt" {
                 let mut aborted = result_interrupted();
-                aborted["terminal_reason"] = json!("aborted_tools");
+                aborted.turn_result().terminal_reason = Some("aborted_tools");
                 return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
-                    json!({"type": "user", "message": {"role": "user", "content": [{
-                        "type": "tool_result", "tool_use_id": "toolu_1", "is_error": true,
-                        "content": "[Request interrupted by user for tool use]"}]},
-                        "parent_tool_use_id": null, "uuid": uuid::Uuid::new_v4().to_string()}),
+                    success(frame.request_id.clone(), ControlResult::Acknowledged {}),
+                    Reply::tool_interrupted(),
                     aborted,
                 ]);
             }
@@ -179,7 +175,7 @@ async fn unanswered_interrupt_ends_the_turn() {
                 return Some(frames);
             }
             // The wedged CLI ignores the interrupt request entirely.
-            (frame["request"]["subtype"] == "interrupt").then(Vec::new)
+            (frame.request.subtype == "interrupt").then(Vec::new)
         })
     });
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
@@ -223,7 +219,7 @@ fn context_query_hangs_after_startup(prompt: PeerHandler) -> PeerHandler {
     let mut prompt = prompt;
     let mut answered = false;
     Box::new(move |frame| {
-        if frame["request"]["subtype"] == "get_context_usage" {
+        if frame.request.subtype == "get_context_usage" {
             if std::mem::replace(&mut answered, true) {
                 return Some(Vec::new());
             }
@@ -274,7 +270,7 @@ async fn interrupt_after_the_result_abandons_the_context_query() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
         context_query_hangs_after_startup(Box::new(|frame| {
-            if frame["request"]["subtype"] == "interrupt" {
+            if frame.request.subtype == "interrupt" {
                 return Some(Vec::new());
             }
             answering_peer(&["ready"])(frame)
@@ -305,7 +301,7 @@ async fn interrupt_after_the_result_abandons_the_context_query() {
         launcher
             .frames("control_request")
             .iter()
-            .all(|frame| frame["request"]["subtype"] != "interrupt")
+            .all(|frame| frame.request.subtype != "interrupt")
     );
     provider.shutdown(operation_context()).await.unwrap();
 }
@@ -321,9 +317,9 @@ async fn unacknowledged_steer_cannot_outlive_its_interrupt() {
     let launcher = PeerLauncher::new(|| {
         let mut prompted = false;
         Box::new(move |frame| {
-            if frame["request"]["subtype"] == "interrupt" {
+            if frame.request.subtype == "interrupt" {
                 return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
+                    success(frame.request_id.clone(), ControlResult::Acknowledged {}),
                     result_interrupted(),
                 ]);
             }
@@ -380,7 +376,7 @@ async fn unacknowledged_steer_cannot_outlive_its_interrupt() {
 async fn interrupting_a_queued_input_ends_the_turn_and_keeps_the_binding() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
-        let mut queued_input: Option<Value> = None;
+        let mut queued_input: Option<String> = None;
         let mut cancelled = false;
         Box::new(move |frame| {
             if let Some(uuid) = user_uuid(frame) {
@@ -394,7 +390,7 @@ async fn interrupting_a_queued_input_ends_the_turn_and_keeps_the_binding() {
                 frames.push(lifecycle(&uuid, "completed"));
                 return Some(frames);
             }
-            if frame["request"]["subtype"] == "interrupt" {
+            if frame.request.subtype == "interrupt" {
                 cancelled = true;
                 let uuid = queued_input
                     .clone()
@@ -402,8 +398,11 @@ async fn interrupting_a_queued_input_ends_the_turn_and_keeps_the_binding() {
                 return Some(vec![
                     lifecycle(&uuid, "cancelled"),
                     success(
-                        frame["request_id"].clone(),
-                        json!({"still_queued": [], "cancelled": [uuid]}),
+                        frame.request_id.clone(),
+                        ControlResult::Cancelled {
+                            still_queued: [],
+                            cancelled: [uuid],
+                        },
                     ),
                 ]);
             }
@@ -494,8 +493,7 @@ async fn unacknowledged_input_cannot_outlive_its_interrupt() {
     let launcher = PeerLauncher::new(|| {
         Box::new(move |frame| {
             // The frozen CLI reads the prompt and the interrupt and answers neither.
-            (user_uuid(frame).is_some() || frame["request"]["subtype"] == "interrupt")
-                .then(Vec::new)
+            (user_uuid(frame).is_some() || frame.request.subtype == "interrupt").then(Vec::new)
         })
     });
     let (provider, _opened) = open(launcher.clone(), directory.path()).await;

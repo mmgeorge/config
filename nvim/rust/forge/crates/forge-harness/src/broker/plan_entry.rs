@@ -91,23 +91,34 @@ impl HarnessBroker {
     pub(super) fn dispatch_session_command(
         &mut self,
         method: &str,
-        mut params: Value,
+        params: Value,
     ) -> Result<(Value, Vec<SessionEvent>)> {
-        if params.is_null() {
-            params = json!({});
+        #[derive(Deserialize, Default)]
+        struct Operation {
+            #[serde(default, deserialize_with = "supplied")]
+            operation_id: Option<serde::de::IgnoredAny>,
         }
-        if params.get("operation_id").is_none()
-            && let Some(id) = &self.active_operation_id
-        {
-            params["operation_id"] = json!(id);
+        fn supplied<'de, D: serde::Deserializer<'de>>(
+            input: D,
+        ) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
+            serde::de::IgnoredAny::deserialize(input).map(Some)
         }
+        let inherited_id = self.active_operation_id.as_ref().filter(|_| {
+            Operation::deserialize(&params)
+                .unwrap_or_default()
+                .operation_id
+                .is_none()
+        });
         let request = Request {
             id: 0,
             method: method.into(),
             params,
         };
-        let command = crate::task::command::SessionCommand::parse_request(&request)?
+        let mut command = crate::task::command::SessionCommand::parse_request(&request)?
             .context("request is not a session task command")?;
+        if let Some(id) = inherited_id.filter(|id| !id.is_empty()) {
+            command.operation_id.clone_from(id);
+        }
         self.commit_session_command(command)
     }
 
@@ -115,7 +126,6 @@ impl HarnessBroker {
         &mut self,
         command: crate::task::command::SessionCommand,
     ) -> Result<(Value, Vec<SessionEvent>)> {
-        let payload = command.action.to_params()?;
         let current = self.task_controller.current()?;
         let now_ms = self.clock.now_ms();
         let prepared = self.observer.prepare_task_change(
@@ -140,15 +150,34 @@ impl HarnessBroker {
         self.session.active_task = self.task_controller.current()?;
         let snapshot = serde_json::to_value(self.snapshot()?)?;
         let events = event_name
-            .map(|name| self.event(name, json!({"plan":plan,"lifecycle":lifecycle})))
+            .map(|name| {
+                self.event(
+                    name,
+                    PlanLifecycle {
+                        plan: plan.as_ref(),
+                        lifecycle: lifecycle.as_ref(),
+                    },
+                )
+            })
             .transpose()?
             .into_iter()
             .collect();
         let response = match command.response {
             crate::task::command::CommandResponse::Snapshot => snapshot,
-            crate::task::command::CommandResponse::Receipt => json!({
-                "id":command.operation_id,"state":"completed","action":payload.get("action")
-            }),
+            crate::task::command::CommandResponse::Receipt => {
+                #[derive(Serialize)]
+                struct CommandReceipt<'a> {
+                    id: &'a str,
+                    #[serde(flatten)]
+                    state: crate::protocol::CommandCompletionState,
+                    action: &'static str,
+                }
+                serde_json::to_value(CommandReceipt {
+                    id: &command.operation_id,
+                    state: crate::protocol::CommandCompletionState::Completed,
+                    action: command.action.name(),
+                })?
+            }
         };
         Ok((response, events))
     }

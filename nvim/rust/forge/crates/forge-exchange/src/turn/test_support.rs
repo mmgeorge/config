@@ -208,15 +208,17 @@ pub struct TestTurn {
 
 impl TestTurn {
     pub fn new(id: String, address: TurnAddress, now_ms: i64) -> Self {
-        let mut exchange: Exchange = serde_json::from_value(serde_json::json!({
-            "id":address.scope.exchange_id, "session_id":address.scope.owner().session_id(),
-            "agent_id":address.scope.owner().agent_id(), "ordinal":1,
-            "prompt":"Work", "state":"running", "created_at_ms":now_ms,
-            "attributed_matches_checkpoint":false, "node_list":[]
-        }))
+        let mut exchange = Exchange::retained_root(
+            address.scope.exchange_id.to_string(),
+            address.scope.owner().session_id().as_str().to_owned(),
+            1,
+            "Work".into(),
+            Default::default(),
+            crate::ExchangeState::Running,
+            now_ms,
+        )
         .unwrap();
-        // Production exchanges start their active clock at admission; tool timers read it.
-        exchange.clock.resume(now_ms);
+        exchange.agent_id = address.scope.owner().agent_id().as_str().to_owned();
         exchange.turn.push(Turn::new(id, address, now_ms));
         exchange.index_turns();
         Self { exchange }

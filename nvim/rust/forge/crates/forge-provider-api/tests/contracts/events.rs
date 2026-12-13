@@ -5,6 +5,34 @@ use forge_provider_api::{AdapterActivity, TurnAddress, TurnEvent};
 use forge_provider_api::{BindingId, BoundProviderEvent, InvocationScope, ProviderEvent};
 use std::time::{Duration, Instant};
 
+/// Replaying partial compaction evidence fills nested counters without rewriting earlier observations.
+#[test]
+fn compaction_replay_preserves_confirmed_metrics() {
+    use forge_provider_api::compaction::{CompactionContext, CompactionResult, CompactionUsage};
+    let mut first = CompactionResult::default();
+    let context = first.context_window.get_or_insert_default();
+    context.current_tokens = Some(12);
+    let usage = first.compaction_tokens_used.get_or_insert_default();
+    usage.input = Some(500);
+
+    let mut replay = CompactionResult::default();
+    let context = replay.context_window.get_or_insert_default();
+    context.current_tokens = Some(99);
+    context.token_limit = Some(1000);
+    let usage = replay.compaction_tokens_used.get_or_insert_default();
+    usage.input = Some(100);
+    usage.output = Some(7);
+    first.retain_missing(replay);
+    let CompactionContext {
+        current_tokens,
+        token_limit,
+        ..
+    } = first.context_window.unwrap();
+    let CompactionUsage { input, output, .. } = first.compaction_tokens_used.unwrap();
+    assert_eq!((current_tokens, token_limit), (Some(12), Some(1000)));
+    assert_eq!((input, output), (Some(500), Some(7)));
+}
+
 /// Create one exact host registration before native dispatch.
 fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
     let scope = InvocationScope::new(
@@ -199,7 +227,7 @@ async fn native_wait_intervals_survive_terminal_delivery() -> anyhow::Result<()>
         Some(waits.as_slice())
     );
     let stored: forge_provider_api::CompletedTurn =
-        serde_json::from_value(serde_json::to_value(&completed)?)?;
+        serde_json::from_slice(&serde_json::to_vec(&completed)?)?;
     assert_eq!(stored, completed);
     assert_eq!(stored.result().native_tool_waits(), None);
     Ok(())

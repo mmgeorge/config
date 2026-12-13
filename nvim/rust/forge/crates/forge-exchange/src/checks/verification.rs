@@ -157,3 +157,26 @@ impl RequirementsRecord {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prevent a verification ledger from an unsupported version from certifying the run.
+    #[test]
+    fn incompatible_verification_ledger_is_rejected() -> Result<()> {
+        let mut saved = ResolutionRequirements::capture("session", &std::env::temp_dir(), "run")?;
+        saved.record.version = 0;
+        let raw = RawResolutionRequirements {
+            record: saved.record,
+            source_identity: saved.source_identity,
+        };
+        let error = ResolutionRequirements::try_from(raw).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported verification ledger version")
+        );
+        Ok(())
+    }
+}

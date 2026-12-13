@@ -1,48 +1,82 @@
 use super::ForgeRuntime;
 
+#[derive(serde::Serialize)]
+pub(crate) struct CacheUsage {
+    syntax: SyntaxEntries,
+    diff: DiffEntries,
+    git: GitEntries,
+    plan: forge_harness::plan::PlanCacheCounts,
+}
+
+#[derive(serde::Serialize)]
+struct SyntaxEntries {
+    root_trees: usize,
+    outlines: usize,
+    highlights: usize,
+    injected_trees: usize,
+    repaired_trees: usize,
+    captures: usize,
+    evidence_sets: usize,
+    signatures: usize,
+    declarations: usize,
+    declaration_indexes: usize,
+    layouts: usize,
+    protected_ranges: usize,
+    overviews: usize,
+    formatted: usize,
+    validated: usize,
+    callables: usize,
+    comments: usize,
+    contracts: usize,
+}
+
+#[derive(serde::Serialize)]
+struct DiffEntries {
+    analyses: usize,
+}
+
+#[derive(serde::Serialize)]
+struct GitEntries {
+    repositories: usize,
+    line_counts: usize,
+}
+
 impl ForgeRuntime {
     /// Count resident entries without loading a repository or starting a session.
-    pub(crate) async fn cache_usage(&self) -> serde_json::Value {
+    pub(crate) async fn cache_usage(&self) -> CacheUsage {
         let plan = self.harness.sessions.plan_cache_counts().await;
         let syntax = self.syntax.usage();
         let (repositories, line_counts) = self.repositories.cache_counts();
-        serde_json::json!({
-            "syntax": {
-                "root_trees": syntax.root_trees,
-                "outlines": syntax.outlines,
-                "highlights": syntax.highlights,
-                "injected_trees": syntax.injected_trees,
-                "repaired_trees": syntax.repaired_trees,
-                "captures": syntax.captures,
-                "evidence_sets": syntax.evidence_sets,
-                "signatures": syntax.signatures,
-                "declarations": syntax.declarations,
-                "declaration_indexes": syntax.declaration_indexes,
-                "layouts": syntax.layouts,
-                "protected_ranges": syntax.protected_ranges,
-                "overviews": syntax.overviews,
-                "formatted": syntax.formatted,
-                "validated": syntax.validated,
-                "callables": syntax.callables,
-                "comments": syntax.comments,
-                "contracts": syntax.contracts,
+        CacheUsage {
+            syntax: SyntaxEntries {
+                root_trees: syntax.root_trees,
+                outlines: syntax.outlines,
+                highlights: syntax.highlights,
+                injected_trees: syntax.injected_trees,
+                repaired_trees: syntax.repaired_trees,
+                captures: syntax.captures,
+                evidence_sets: syntax.evidence_sets,
+                signatures: syntax.signatures,
+                declarations: syntax.declarations,
+                declaration_indexes: syntax.declaration_indexes,
+                layouts: syntax.layouts,
+                protected_ranges: syntax.protected_ranges,
+                overviews: syntax.overviews,
+                formatted: syntax.formatted,
+                validated: syntax.validated,
+                callables: syntax.callables,
+                comments: syntax.comments,
+                contracts: syntax.contracts,
             },
-            "diff": {
-                "analyses": self.repositories.analysis.usage().cached_entries,
+            diff: DiffEntries {
+                analyses: self.repositories.analysis.usage().cached_entries,
             },
-            "git": {
-                "repositories": repositories,
-                "line_counts": line_counts,
+            git: GitEntries {
+                repositories,
+                line_counts,
             },
-            "plan": {
-                "presentations": plan.presentations,
-                "resolvers": plan.resolvers,
-                "analyses": plan.analyses,
-                "inputs": plan.inputs,
-                "drafts": plan.drafts,
-                "objects": plan.objects,
-            },
-        })
+            plan,
+        }
     }
 }
 

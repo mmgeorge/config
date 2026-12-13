@@ -38,11 +38,15 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
         .as_str()
         .unwrap()
         .to_owned();
-    let request: super::ConfigureChecks = serde_json::from_value(serde_json::json!({
-        "expected_revision": revision,
-        "config": [],
-        "helpers": [{"path": ".forge/checks/sample.nu", "source": "print 'shared'"}],
-    }))?;
+    let request = super::ConfigureChecks {
+        expected_revision: revision,
+        config: Vec::new(),
+        helpers: vec![forge_checks::request::CheckHelper {
+            path: ".forge/checks/sample.nu".into(),
+            source: "print 'shared'".into(),
+            expected_digest: None,
+        }],
+    };
     let directory = super::config::checks_directory(workspace.path())?;
 
     // Identical config bytes at a different destination do not authorize a retargeted link.
@@ -78,9 +82,8 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
     runner
         .configure_with_authority(owner(), request, directory, None, None, None)
         .await?;
-    assert_eq!(
-        super::config::read_document(workspace.path())?["checks"],
-        serde_json::json!([])
+    assert!(
+        super::explicit::definitions(&super::config::read_document(workspace.path())?)?.is_empty()
     );
     assert_eq!(
         std::fs::read_to_string(shared.path().join("checks/sample.nu"))?,

@@ -23,7 +23,7 @@ pub mod request;
 pub mod results;
 pub use output::{LiveCheckOutput, OutputFormat, OutputStream};
 mod selection;
-mod spec;
+pub mod spec;
 pub mod targets;
 
 pub use applicability::{ChangeInventory, CheckApplicability, CheckTrigger};
@@ -33,4 +33,4 @@ pub use config::{
 };
 pub use inputs::{CheckInput, CheckInputMap, CheckInputSource, CheckInputType, CheckInputValues};
 pub use preview::CheckPreview;
-pub use selection::{CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};
+pub use selection::{CheckNames, CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};

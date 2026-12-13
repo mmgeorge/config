@@ -3,7 +3,9 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::registry::ProviderCatalog;
 
-use super::{AgentProfileAccess, AgentSelection, SpawnAccess, SpawnAgentRequest};
+use super::{
+    AgentProfileAccess, AgentSelection, SpawnAccess, SpawnAgentRequest, selection::service_tier,
+};
 use crate::provider::{
     PromptMode, Provider, ProviderForkRequest, ProviderId, ProviderInput, ProviderLaunch,
     ProviderRequest, ThreadOwner,
@@ -114,7 +116,7 @@ impl AgentProviderFactory {
             })
             .filter(|value| value.as_str() != "default");
         let tier = explicit(prompt.service_tier.as_ref())
-            .map(|tier| serde_json::from_value(serde_json::json!(tier)))
+            .map(|tier| service_tier(tier))
             .transpose()?
             .unwrap_or(selection.service_tier);
         tier.validate(&catalog.capability)?;
@@ -284,7 +286,7 @@ impl AgentProviderFactory {
                 profile.model,
                 profile.reasoning_effort,
                 profile.context_window,
-                serde_json::from_value(serde_json::json!(profile.service_tier))?,
+                service_tier(&profile.service_tier)?,
             )
         };
         let selection = AgentSelection {

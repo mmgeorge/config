@@ -1,6 +1,24 @@
 use crate::tools::error::ToolContext;
 pub(super) use forge_tools::questions::ASK as NAME;
+use forge_tools::questions::Ask;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+#[derive(Serialize)]
+pub(in crate::tools) struct Answers {
+    pub(in crate::tools) answers: Vec<crate::question::QuestionRecord>,
+}
+
+#[derive(Serialize)]
+struct Asked {
+    question_ids: Vec<crate::question::QuestionId>,
+}
+
+#[derive(Deserialize)]
+struct WaitPolicy {
+    #[serde(default)]
+    wait: bool,
+}
 
 /// Decide whether a `question_ask` call with `arguments`, made in a turn of `mode`, keeps its
 /// tool pending until the user answers.
@@ -10,7 +28,8 @@ use serde_json::Value;
 /// so the planning loop ran continuation turns that had nothing to plan with until its
 /// no-progress limit stopped planning with the question still waiting.
 pub fn question_ask_waits(arguments: &Value, mode: crate::provider::PromptMode) -> bool {
-    mode == crate::provider::PromptMode::Plan || arguments["wait"].as_bool() == Some(true)
+    mode == crate::provider::PromptMode::Plan
+        || WaitPolicy::deserialize(arguments).is_ok_and(|policy| policy.wait)
 }
 
 /// Ask persistent questions through their owner before returning a result.
@@ -28,16 +47,18 @@ pub(super) async fn execute(
             .expect("the question controller was checked above");
         let task = super::state::current_task(runtime)?;
 
-        let mut drafts: Vec<crate::question::QuestionDraft> =
-            serde_json::from_value(invocation.arguments["questions"].clone())?;
-        let wait = question_ask_waits(&invocation.arguments, runtime.context.mode);
-        for draft in &mut drafts {
-            draft.requirement = if wait {
-                crate::question::QuestionRequirement::Required
-            } else {
-                crate::question::QuestionRequirement::Optional
-            };
-        }
+        let input: Ask = crate::tools::invocation::decode_arguments(&invocation)?;
+        let wait = runtime.context.mode == crate::provider::PromptMode::Plan || input.wait;
+        let requirement = if wait {
+            crate::question::QuestionRequirement::Required
+        } else {
+            crate::question::QuestionRequirement::Optional
+        };
+        let drafts = input
+            .questions
+            .into_iter()
+            .map(|draft| crate::question::QuestionDraft::from_input(draft, requirement))
+            .collect();
         let call = super::state::tool_call(runtime, &invocation)?;
         #[cfg(test)]
         let operation_id = call
@@ -96,7 +117,7 @@ pub(super) async fn execute(
             }
             return Ok(crate::tools::ControlToolResult {
                 invocation: None,
-                message: serde_json::json!({"answers":answers}).to_string(),
+                message: serde_json::to_string(&Answers { answers })?,
             });
         }
         let ids = if let Some(events) = &runtime.context.question_events {
@@ -145,7 +166,7 @@ pub(super) async fn execute(
         };
         return Ok(crate::tools::ControlToolResult {
             invocation: None,
-            message: serde_json::json!({"question_ids":ids}).to_string(),
+            message: serde_json::to_string(&Asked { question_ids: ids })?,
         });
     }
 
@@ -195,11 +216,17 @@ pub(in crate::tools) fn prepare_wait(
         .as_ref()
         .expect("the question controller was validated above");
     let task = super::state::current_task(runtime)?;
-    let mut drafts: Vec<crate::question::QuestionDraft> =
-        serde_json::from_value(invocation.arguments["questions"].clone())?;
-    for draft in &mut drafts {
-        draft.requirement = crate::question::QuestionRequirement::Required;
-    }
+    let input: Ask = crate::tools::invocation::decode_arguments(invocation)?;
+    let drafts = input
+        .questions
+        .into_iter()
+        .map(|draft| {
+            crate::question::QuestionDraft::from_input(
+                draft,
+                crate::question::QuestionRequirement::Required,
+            )
+        })
+        .collect();
     let authority = crate::tools::TaskAuthority::capture(&runtime.context);
     let exchange = runtime
         .context

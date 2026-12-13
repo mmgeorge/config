@@ -7,7 +7,15 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::json;
+#[derive(Serialize)]
+struct SubmissionTrace<'a> {
+    submission_id: &'a str,
+    attempt_id: &'a DeliveryAttemptId,
+    owner: Option<&'a super::ThreadOwner>,
+    delivery: SubmissionPhase,
+    included: &'a [String],
+    error: Option<&'a str>,
+}
 
 use super::ProviderRequest;
 use super::contract::SubmissionInvocation;
@@ -582,10 +590,14 @@ impl SubmissionStore {
         self.trace.record(
             &record.request.harness_session_id,
             "provider.submission",
-            json!({
-                "submission_id": record.id, "attempt_id": record.attempt_id, "owner": record.request.execution_owner,
-                "delivery": SubmissionPhase::from(&record.delivery), "included": record.included, "error": record.error,
-            }),
+            SubmissionTrace {
+                submission_id: &record.id,
+                attempt_id: &record.attempt_id,
+                owner: record.request.execution_owner.as_ref(),
+                delivery: SubmissionPhase::from(&record.delivery),
+                included: &record.included,
+                error: record.error.as_deref(),
+            },
         );
     }
 }

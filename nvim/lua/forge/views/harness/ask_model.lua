@@ -1,5 +1,5 @@
+local rpc = require("forge.rpc")
 local M = {}
-local client = require("forge.client")
 local model_options = require("forge.views.harness.model_options")
 
 ---@class ForgeAskModelSelection
@@ -25,7 +25,7 @@ end
 ---@param callback fun(failure?: string)
 function M.configure(state, selection, callback)
   local id, provider = state.session.id, state.session.provider
-  client.request({ session_id = id, method = "session.active.configure", params = { ask_model = selection } }, function(result, failure)
+  rpc.active.configure(id, { ask_model = selection }, function(result, failure)
     if not state.session or state.session.id ~= id or state.session.provider ~= provider then
       callback("The source session changed while applying Ask settings")
       return

@@ -21,7 +21,6 @@ use forge_transcript::{
     tool_group::ToolGroupSummary,
     transcript::{ToolHeading, TranscriptRenderer},
 };
-use serde_json::json;
 
 /// Style a prompt from its admitted policy while keeping its semantic marker.
 #[test]
@@ -252,7 +251,7 @@ fn row_append_patch_matches_editor_recording() -> Result<()> {
     );
     forge_test_support::protocol::assert_matches_recording(
         "buffer-row-append.json",
-        &serde_json::to_value(&patch.text_edit)?,
+        &patch.text_edit,
     );
     Ok(())
 }
@@ -269,10 +268,7 @@ fn mapped_markdown_matches_editor_recording() -> Result<()> {
             "| A | B |\n| --- | --- |\n| red | one two |",
         )?
         .block;
-    forge_test_support::protocol::assert_matches_recording(
-        "mapped-markdown.json",
-        &serde_json::to_value(block)?,
-    );
+    forge_test_support::protocol::assert_matches_recording("mapped-markdown.json", &block);
     Ok(())
 }
 
@@ -487,50 +483,71 @@ fn settling_keeps_an_opened_tools_group_open_and_clears_live_commentary() -> any
 /// A planned test that is missing is the only cause the heading names: a present planned
 /// test without a result is not reported as "not run", whether or not any check executed.
 #[test]
-fn a_missing_planned_test_is_the_only_named_gate_failure() -> Result<()> {
-    let command = |id: &str, category: &str, state: &str| {
-        json!({
-            "id":id,"command":"fixture","state":state,"selected":true,
-            "started_at_ms":if state == "skipped" { json!(null) } else { json!(1) },
-            "completed_at_ms":if state == "skipped" { json!(null) } else { json!(2) },
-            "exit_code":null,"error":null,
-            "stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,
-            "preview":"","result":null,
-            "context":{"purpose":"verify","definition_id":id,"name":id,"area":".",
-                "reason":"selected","matched_files":[],"category":category,"directory":".",
-                "selection":{"kind":"all"},"resolved":null,"depends_on":[]}
-        })
+fn a_missing_planned_test_is_the_only_named_gate_failure() {
+    use forge_checks::{CheckCategory, CheckPurpose, CheckSelection, CheckState};
+    use forge_exchange::{
+        checks::model::CheckCommand,
+        test_support::{check_run, command_check},
+        timeline::TimelineOwner,
     };
-    let run = |state: &str| -> Result<CheckRun> {
-        let mut run: CheckRun = serde_json::from_value(json!({
-            "id":"plan-run","owner":{"kind":"session","session_id":"session"},"revision":1,
-            "shell":"system","executable":null,"workspace":".","environment_digest":"test",
-            "started_at_ms":10,"completed_at_ms":20,"state":"failed",
-            "progress":forge_plan::verification::SemanticProgress::default(),
-            "workspace_identity":null,"workspace_digest":{},
-            "commands":[command("typecheck", "typecheck", state), command("lint", "lint", state)]
-        }))?;
+    let command = |id: &str, category, state| {
+        let mut command = command_check(id);
+        command.state = state;
+        command.command = "fixture".into();
+        if state != CheckState::Skipped {
+            command.started_at_ms = Some(1);
+            command.completed_at_ms = Some(2);
+        }
+        command.context = Some(CheckCommand {
+            purpose: CheckPurpose::Verify,
+            definition_id: id.into(),
+            name: id.into(),
+            area: ".".into(),
+            reason: "selected".into(),
+            matched_files: Vec::new(),
+            category,
+            directory: ".".into(),
+            selection: CheckSelection::All,
+            resolved: None,
+            depends_on: Vec::new(),
+            outcome: None,
+            preparation: None,
+            operation: None,
+            invocation: None,
+        });
+        command
+    };
+    let run = |state| -> CheckRun {
+        let mut run = check_run("plan-run", "session", "exchange", 10);
+        run.owner = Box::new(TimelineOwner::session("session"));
+        run.revision = 1;
+        run.environment_digest = "test".into();
+        run.completed_at_ms = Some(20);
+        run.state = CheckState::Failed;
+        run.commands = vec![
+            command("typecheck", CheckCategory::TypeCheck, state),
+            command("lint", CheckCategory::Lint, state),
+        ];
         run.planned_tests = Some(
             forge_exchange::checks::PlannedTestExecution::resolved_fixture(&[
                 "new_case",
                 "reused_case",
             ]),
         );
-        Ok(run)
+        run
     };
-    for state in ["skipped", "passed"] {
-        let summary = check_summary(&run(state)?);
+    for state in [CheckState::Skipped, CheckState::Passed] {
+        let summary = check_summary(&run(state));
         assert!(
             summary.starts_with("failed · planned test modified_case"),
             "{summary}"
         );
-        if state == "passed" {
+        if state == CheckState::Passed {
             assert!(summary.ends_with("2 runs · 2/2 checks passed"), "{summary}");
         }
         assert!(!summary.contains("not run"), "{summary}");
         assert!(!summary.contains("new_case"), "{summary}");
     }
-    Ok(())
 }
 
 /// Tool rows and headings agree on either side of each second boundary.

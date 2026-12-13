@@ -4000,7 +4000,7 @@ pub(crate) mod tests {
     use super::{HeadingDisplay, live_measurements, settled_exchange_heading};
 
     use forge_buffer::{identity::BlockId, width::WidthProfile};
-    use serde_json::json;
+
     use std::collections::HashMap;
 
     use crate::{exchange::ExchangeState, timeline::TimelineEntry};
@@ -4138,22 +4138,21 @@ pub(crate) mod tests {
 
     /// Build a delegated child record for agent presentation fixtures.
     pub(crate) fn child_agent(id: &str, task_name: &str) -> crate::agent::Agent {
-        serde_json::from_value(json!({
-            "id": id,
-            "session_id": "session",
-            "provider_thread_id": null,
-            "definition": "code-explorer",
-            "nickname": null,
-            "task_name": task_name,
-            "task_path": format!("/root/{task_name}"),
-            "source": "model",
-            "selection": null,
-            "inbox": [],
-            "state": "ready",
-            "created_at_ms": 10,
-            "updated_at_ms": 10,
-        }))
-        .expect("child agent fixture")
+        crate::agent::Agent {
+            id: id.into(),
+            session_id: "session".into(),
+            provider_thread_id: None,
+            definition: "code-explorer".into(),
+            nickname: None,
+            task_name: task_name.into(),
+            task_path: format!("/root/{task_name}"),
+            source: crate::agent::AgentSource::Model,
+            selection: None,
+            inbox: Vec::new(),
+            state: crate::agent::AgentState::Ready,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        }
     }
 
     /// Build a parent exchange that delegated one child per task name, returning the timeline

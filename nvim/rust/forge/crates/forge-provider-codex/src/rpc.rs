@@ -4,7 +4,8 @@ use forge_provider_api::{
     error::{ProviderFailureKind, ProviderOperation},
 };
 use forge_provider_runtime::request_trace::RequestTrace;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{
@@ -14,6 +15,39 @@ use std::{
 };
 use tokio::sync::{Mutex, OnceCell, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+
+#[derive(Serialize)]
+struct Request<'a, P> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    method: &'a str,
+    params: P,
+}
+
+#[derive(Serialize)]
+struct Reply<'a, T> {
+    id: &'a Value,
+    result: T,
+}
+
+#[derive(Serialize)]
+struct Rejection<'a> {
+    id: &'a Value,
+    error: NativeError<'a>,
+}
+
+#[derive(Serialize)]
+struct NativeError<'a> {
+    code: i32,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameThread<'a> {
+    thread_id: &'a str,
+    name: &'a str,
+}
 
 /// Distinguish a runtime that lacks a request method from every answered reply.
 pub(super) enum MethodReply {
@@ -58,9 +92,13 @@ impl RpcHandle {
         let Ok(rpc) = self.current.try_read() else {
             return;
         };
-        let Ok((_, encoded)) =
-            rpc.encode_request("thread/name/set", json!({"threadId": thread, "name": name}))
-        else {
+        let Ok((_, encoded)) = rpc.encode_request(
+            "thread/name/set",
+            RenameThread {
+                thread_id: thread,
+                name,
+            },
+        ) else {
             return;
         };
         if let Err(error) = rpc.connection.enqueue(encoded) {
@@ -246,13 +284,14 @@ impl NativeRpc {
                         break;
                     }
                 };
-                if let Some(id) = response_id(value) {
+                let header = Header::deserialize(value).ok();
+                if let Some(id) = header.as_ref().and_then(Header::response_id) {
                     if let Some(waiter) = reader_waiters.lock().await.remove(&id) {
                         let _ = waiter.send(decode_frame(received));
                     }
                     continue;
                 }
-                if uncorrelated_error(value) {
+                if header.as_ref().is_some_and(Header::uncorrelated_error) {
                     // Codex rejects an unparseable request, such as an unknown method, before it
                     // reads the request id. Only a sole waiter can own that rejection; with
                     // several in flight the owner is unknowable, so every waiter fails.
@@ -269,23 +308,26 @@ impl NativeRpc {
                     }
                     continue;
                 }
-                if terminal_inventory_changed(value) {
+                let method = header.and_then(|header| header.method);
+                if terminal_inventory_changed(method) {
                     terminal_updates.send_replace(());
                 }
-                if value["method"] == "account/updated" {
+                if method == Some("account/updated") {
                     model_updates.0.send_replace(Arc::new(OnceCell::new()));
                 }
-                if value["method"] == "mcpServer/startupStatus/updated" {
+                if method == Some("mcpServer/startupStatus/updated") {
                     if let Ok(update) =
-                        serde_json::from_value::<McpStartup>(value["params"].clone())
+                        Notification::<McpStartup>::deserialize(value).map(|notice| notice.params)
                     {
                         update.apply(&mut *mcp_updates.lock().await);
                     }
                     continue;
                 }
-                if value.get("method").and_then(Value::as_str) == Some("thread/closed")
-                    && let Some(id) = value.pointer("/params/threadId").and_then(Value::as_str)
-                    && let Ok(id) = forge_provider_api::ProviderSessionId::try_from(id.to_owned())
+                if method == Some("thread/closed")
+                    && let Ok(Notification {
+                        params: ClosedThread { thread_id: id },
+                    }) = Notification::<ClosedThread>::deserialize(value)
+                    && let Ok(id) = forge_provider_api::ProviderSessionId::try_from(id)
                 {
                     mcp_updates.lock().await.remove(id.as_str());
                     thread_updates.send_modify(|closed| {
@@ -322,8 +364,10 @@ impl NativeRpc {
             let catalog = self.models.0.borrow().clone();
             let models = catalog
                 .get_or_try_init(|| async {
-                    let response = self.request("model/list", json!({}), operation).await?;
-                    Ok::<_, ProviderError>(super::catalog::parse_model_catalog(&response))
+                    let response = self
+                        .request_typed("model/list", crate::requests::Empty {}, operation)
+                        .await?;
+                    Ok::<_, ProviderError>(super::catalog::parse_model_catalog(response))
                 })
                 .await?;
             if Arc::ptr_eq(&catalog, &self.models.0.borrow()) {
@@ -371,11 +415,23 @@ impl NativeRpc {
         self.closed_threads.subscribe()
     }
 
+    /// Decode a correlated reply against the method's response contract.
+    pub(super) async fn request_typed<Response: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        operation: ProviderOperation,
+    ) -> Result<Response, ProviderError> {
+        let response = self.request(method, params, operation).await?;
+        serde_json::from_value(response)
+            .map_err(|_| failure(operation, ProviderFailureKind::Protocol))
+    }
+
     /// Send a correlated request while the dispatcher routes its response independently.
     pub(super) async fn request(
         &self,
         method: &str,
-        params: Value,
+        params: impl Serialize,
         operation: ProviderOperation,
     ) -> Result<Value, ProviderError> {
         match self.method_request(method, params, operation).await? {
@@ -394,7 +450,7 @@ impl NativeRpc {
     pub(super) async fn method_request(
         &self,
         method: &str,
-        params: Value,
+        params: impl Serialize,
         operation: ProviderOperation,
     ) -> Result<MethodReply, ProviderError> {
         let request = self.send_request(method, params).await?;
@@ -470,12 +526,15 @@ impl NativeRpc {
         let response = receiver.await;
         self.waiters.lock().await.remove(&id);
         let result = response.map_err(|_| failure(operation, ProviderFailureKind::Transport))??;
-        if unknown_method(&result, &method) {
+        let rejection = RejectedRequest::deserialize(&result).ok();
+        if rejection
+            .as_ref()
+            .is_some_and(|reply| reply.unknown_method(&method))
+        {
             return Ok(MethodReply::UnknownMethod);
         }
         if method == "account/rateLimits/read"
-            && result.get("result").is_none()
-            && let Some(reply) = usage_rejection(&result)
+            && let Some(reply) = rejection.and_then(RejectedRequest::usage_rejection)
         {
             return Ok(reply);
         }
@@ -491,9 +550,17 @@ impl NativeRpc {
     }
 
     /// Write one native notification without adding a JSON-RPC request identity.
-    pub(super) async fn notify(&self, method: &str, params: Value) -> Result<(), ProviderError> {
-        let encoded = serde_json::to_string(&json!({"method":method,"params":params}))
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+    pub(super) async fn notify(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<(), ProviderError> {
+        let encoded = serde_json::to_string(&Request {
+            id: None,
+            method,
+            params,
+        })
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
         self.connection
             .send(encoded)
             .await
@@ -501,14 +568,22 @@ impl NativeRpc {
     }
 
     /// Allocate an ID from the same sequence for awaited and best-effort requests.
-    fn encode_request(&self, method: &str, params: Value) -> Result<(u64, String), ProviderError> {
+    fn encode_request(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<(u64, String), ProviderError> {
         let id = self
             .next_id
             .fetch_add(1, Ordering::Relaxed)
             .checked_add(1)
             .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown))?;
-        let encoded = serde_json::to_string(&json!({"id":id,"method":method,"params":params}))
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        let encoded = serde_json::to_string(&Request {
+            id: Some(id),
+            method,
+            params,
+        })
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
         Ok((id, encoded))
     }
 
@@ -516,7 +591,7 @@ impl NativeRpc {
     pub(super) async fn send_request(
         &self,
         method: &str,
-        params: Value,
+        params: impl Serialize,
     ) -> Result<PendingRequest, ProviderError> {
         super::operations::check()?;
         let mutates = !matches!(
@@ -584,8 +659,12 @@ impl NativeRpc {
     }
 
     /// Respond to a native server request without exposing its identity to Harness.
-    pub(super) async fn respond(&self, id: &Value, result: Value) -> Result<(), ProviderError> {
-        let encoded = serde_json::to_string(&json!({"id":id,"result":result}))
+    pub(super) async fn respond(
+        &self,
+        id: &Value,
+        result: impl Serialize,
+    ) -> Result<(), ProviderError> {
+        let encoded = serde_json::to_string(&Reply { id, result })
             .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
         self.connection
             .send(encoded)
@@ -595,9 +674,13 @@ impl NativeRpc {
 
     /// Reject a native server request when no foreground invocation owns its callbacks.
     pub(super) async fn reject_request(&self, id: &Value) -> Result<(), ProviderError> {
-        let encoded = serde_json::to_string(&json!({
-            "id":id,"error":{"code":-32001,"message":"No active provider invocation"}
-        }))
+        let encoded = serde_json::to_string(&Rejection {
+            id,
+            error: NativeError {
+                code: -32001,
+                message: "No active provider invocation",
+            },
+        })
         .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
         self.connection
             .send(encoded)
@@ -647,9 +730,9 @@ impl NativeRpc {
 }
 
 /// Select native lifecycle notifications without copying streamed output into another queue.
-fn terminal_inventory_changed(message: &Value) -> bool {
+fn terminal_inventory_changed(method: Option<&str>) -> bool {
     matches!(
-        message.get("method").and_then(Value::as_str),
+        method,
         Some(
             "item/started"
                 | "item/completed"
@@ -667,58 +750,132 @@ fn decode_frame(received: ReceivedMessage) -> Result<Value, ProviderError> {
         .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
 }
 
-/// Recognize an error response whose request id the native runtime could not recover.
-fn uncorrelated_error(message: &Value) -> bool {
-    message.get("method").is_none()
-        && message.get("error").is_some()
-        && message.get("id").is_none_or(Value::is_null)
+#[derive(Deserialize)]
+struct Notification<T> {
+    params: T,
 }
 
-/// Recognize the serde rejection Codex sends when its request enum has no variant for `method`.
-fn unknown_method(message: &Value, method: &str) -> bool {
-    !method.is_empty()
-        && message.pointer("/error/code").and_then(Value::as_i64) == Some(-32600)
-        && message
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.contains(&format!("unknown variant `{method}`")))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosedThread {
+    thread_id: String,
 }
 
-fn response_id(message: &Value) -> Option<u64> {
-    if message.get("method").is_some() {
-        return None;
+#[derive(Deserialize)]
+struct Header<'a> {
+    method: Option<&'a str>,
+    id: Option<Identifier>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Identifier {
+    Request(u64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl Header<'_> {
+    fn response_id(&self) -> Option<u64> {
+        match (&self.id, self.method) {
+            (Some(Identifier::Request(id)), None) => Some(*id),
+            _ => None,
+        }
     }
-    message.get("id").and_then(Value::as_u64)
+    fn uncorrelated_error(&self) -> bool {
+        self.method.is_none() && self.error.is_some() && self.id.is_none()
+    }
 }
 
-fn usage_rejection(message: &Value) -> Option<MethodReply> {
-    let code = message.pointer("/error/code")?.as_i64()?;
-    let detail = message.pointer("/error/message").and_then(Value::as_str);
-    if code == -32600 {
-        if message
-            .pointer("/error/data/reason")
-            .and_then(Value::as_str)
-            == Some("usageUnavailable")
-            || matches!(
-                detail,
-                Some(
-                    "codex account authentication required to read rate limits"
-                        | "chatgpt authentication required to read rate limits"
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RejectedRequest<'a> {
+    #[serde(default, deserialize_with = "present")]
+    result: Option<serde::de::IgnoredAny>,
+    #[serde(borrow)]
+    error: RequestError<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct RequestError<'a> {
+    code: Option<i64>,
+    #[serde(default, borrow, deserialize_with = "error_message")]
+    message: Option<&'a str>,
+    #[serde(default, borrow, deserialize_with = "error_data")]
+    data: Option<ErrorData<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ErrorData<'a> {
+    reason: Option<&'a str>,
+}
+
+// A malformed optional explanation must not discard the native error code.
+fn error_message<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<&'de str>, D::Error> {
+    Ok(<&str>::deserialize(input)
+        .ok()
+        .filter(|text| !text.trim().is_empty()))
+}
+
+fn error_data<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<ErrorData<'de>>, D::Error> {
+    Ok(ErrorData::deserialize(input).ok())
+}
+
+impl RejectedRequest<'_> {
+    fn unknown_method(&self, method: &str) -> bool {
+        !method.is_empty()
+            && self.error.code == Some(-32600)
+            && self
+                .error
+                .message
+                .is_some_and(|text| text.contains(&format!("unknown variant `{method}`")))
+    }
+
+    fn usage_rejection(self) -> Option<MethodReply> {
+        if self.result.is_some() {
+            return None;
+        }
+        let code = self.error.code?;
+        let detail = self.error.message;
+        if code == -32600 {
+            if self.error.data.and_then(|data| data.reason) == Some("usageUnavailable")
+                || matches!(
+                    detail,
+                    Some(
+                        "codex account authentication required to read rate limits"
+                            | "chatgpt authentication required to read rate limits"
+                    )
                 )
-            )
+            {
+                return Some(MethodReply::UsageUnavailable);
+            }
+            if detail.is_some_and(|detail| detail.starts_with("invalid thread id: ")) {
+                return Some(MethodReply::InvalidUsageThread);
+            }
+        }
+        if matches!(code, -32600 | -32602)
+            && detail.is_some_and(|detail| detail.contains("invalid type: map, expected unit"))
         {
-            return Some(MethodReply::UsageUnavailable);
+            return Some(MethodReply::LegacyUsageParameters);
         }
-        if detail.is_some_and(|detail| detail.starts_with("invalid thread id: ")) {
-            return Some(MethodReply::InvalidUsageThread);
-        }
+        None
     }
-    if matches!(code, -32600 | -32602)
-        && detail.is_some_and(|detail| detail.contains("invalid type: map, expected unit"))
-    {
-        return Some(MethodReply::LegacyUsageParameters);
-    }
-    None
+}
+
+#[derive(Deserialize)]
+struct NativeResponse<'a> {
+    #[serde(default, deserialize_with = "present")]
+    result: Option<Value>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    error: Option<Option<RequestError<'a>>>,
 }
 
 fn decode_result(
@@ -726,14 +883,15 @@ fn decode_result(
     operation: ProviderOperation,
     method: &str,
 ) -> Result<Value, ProviderError> {
-    if message.get("result").is_some() == message.get("error").is_some() {
-        return Err(failure(operation, ProviderFailureKind::Protocol));
-    }
-    let Some(error) = message.get("error") else {
-        return Ok(message["result"].clone());
+    let response = NativeResponse::deserialize(message)
+        .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
+    let error = match (response.result, response.error) {
+        (Some(result), None) => return Ok(result),
+        (None, Some(error)) => error.unwrap_or_default(),
+        _ => return Err(failure(operation, ProviderFailureKind::Protocol)),
     };
-    let code = error.get("code").and_then(Value::as_i64);
-    let native_message = error.get("message").and_then(Value::as_str);
+    let code = error.code;
+    let native_message = error.message;
     let detail = if operation == ProviderOperation::UsageRead {
         "Native usage request failed"
     } else {
@@ -797,7 +955,6 @@ fn observation_failure(operation: ProviderOperation, kind: ProviderFailureKind) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     use ProviderFailureKind::{Protocol, Rejected, ResourceConflict, SessionMissing, Unknown};
     use ProviderOperation::{McpList, ThreadFork, ThreadOpen, TurnStart, UsageRead};
@@ -805,6 +962,43 @@ mod tests {
         FailureDisposition::{self, Uncertain, Unchanged},
         ProviderPhase::{self, Observation, Preparation},
     };
+
+    #[derive(Serialize)]
+    struct MalformedReply {
+        id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<()>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<MalformedError>,
+    }
+
+    #[derive(Serialize)]
+    struct MalformedError {
+        code: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<InvalidMessage>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum InvalidMessage {
+        Null,
+        Blank(&'static str),
+        Details { reason: &'static str },
+    }
+
+    #[derive(Serialize)]
+    struct FailureFrame<'a> {
+        id: u64,
+        error: FailureDetails<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct FailureDetails<'a> {
+        code: i32,
+        message: &'a str,
+        data: &'a str,
+    }
 
     fn assert_rpc_failure(
         operation: ProviderOperation,
@@ -814,9 +1008,19 @@ mod tests {
         expected: (ProviderFailureKind, ProviderPhase, FailureDisposition),
     ) {
         let error = decode_result(
-            &json!({"id":17,"error":{"code":code,"message":message,"data":"private-native-payload"}}),
-            operation, method,
-        ).unwrap_err();
+            &serde_json::to_value(FailureFrame {
+                id: 17,
+                error: FailureDetails {
+                    code,
+                    message,
+                    data: "private-native-payload",
+                },
+            })
+            .unwrap(),
+            operation,
+            method,
+        )
+        .unwrap_err();
         let failure = error.primary_failure().unwrap();
         assert_eq!(failure.operation(), operation, "{method}");
         assert_eq!(
@@ -940,18 +1144,25 @@ mod tests {
     /// Use the typed fallback when the provider supplied no usable explanation.
     #[test]
     fn provider_error_message_excludes_payload_and_log_placeholders() {
-        for reply in [
-            json!({"code": -32602}),
-            json!({"code": -32602, "message": null}),
-            json!({"code": -32602, "message": " \n "}),
-            json!({"code": -32602, "message": {"reason": "payload-marker"}}),
+        for message in [
+            None,
+            Some(InvalidMessage::Null),
+            Some(InvalidMessage::Blank(" \n ")),
+            Some(InvalidMessage::Details {
+                reason: "payload-marker",
+            }),
         ] {
-            let error = decode_result(
-                &json!({"error":reply}),
-                ProviderOperation::ThreadOpen,
-                "thread/resume",
-            )
-            .unwrap_err();
+            let reply = serde_json::to_value(MalformedReply {
+                id: 17,
+                result: None,
+                error: Some(MalformedError {
+                    code: -32602,
+                    message,
+                }),
+            })
+            .unwrap();
+            let error =
+                decode_result(&reply, ProviderOperation::ThreadOpen, "thread/resume").unwrap_err();
             assert_eq!(error.message(), None);
             let failure = error.primary_failure().unwrap();
             assert_eq!(failure.kind(), ProviderFailureKind::Rejected);
@@ -963,24 +1174,56 @@ mod tests {
     /// Reject ambiguous envelopes before selecting a provider message.
     #[test]
     fn provider_error_message_requires_an_error_envelope() {
+        let callback = Request {
+            id: Some(17),
+            method: "item/tool/call",
+            params: crate::requests::Empty {},
+        };
         assert_eq!(
-            response_id(&json!({"id":17,"method":"item/tool/call"})),
+            Header::deserialize(&serde_json::to_value(callback).unwrap())
+                .unwrap()
+                .response_id(),
             None
         );
         assert_eq!(
             decode_result(
-                &json!({"id":17,"result":null}),
+                &serde_json::to_value(Reply {
+                    id: &Value::from(17),
+                    result: ()
+                })
+                .unwrap(),
                 ProviderOperation::TurnStart,
                 "turn/start"
             )
             .unwrap(),
             Value::Null
         );
-        for malformed in [
-            json!({"id":17}),
-            json!({"id":17,"result":null,"error":{}}),
-            json!({"id":17,"result":null,"error":{"message":"payload-marker"}}),
+        for frame in [
+            MalformedReply {
+                id: 17,
+                result: None,
+                error: None,
+            },
+            MalformedReply {
+                id: 17,
+                result: Some(()),
+                error: Some(MalformedError {
+                    code: -32602,
+                    message: None,
+                }),
+            },
+            MalformedReply {
+                id: 17,
+                result: Some(()),
+                error: Some(MalformedError {
+                    code: -32602,
+                    message: Some(InvalidMessage::Details {
+                        reason: "payload-marker",
+                    }),
+                }),
+            },
         ] {
+            let malformed = serde_json::to_value(frame).unwrap();
             let error =
                 decode_result(&malformed, ProviderOperation::TurnStart, "turn/start").unwrap_err();
             assert_eq!(error.message(), None);
@@ -996,15 +1239,19 @@ mod tests {
         use forge_provider_api::catalog::McpStatus;
         let mut threads = HashMap::new();
         for (thread, name, status) in [
-            (Some("first"), "a", "starting"),
-            (Some("first"), "b", "starting"),
-            (Some("first"), "a", "ready"),
-            (Some("other"), "a", "failed"),
-            (None, "b", "ready"),
+            (Some("first"), "a", StartupState::Starting),
+            (Some("first"), "b", StartupState::Starting),
+            (Some("first"), "a", StartupState::Ready),
+            (Some("other"), "a", StartupState::Failed),
+            (None, "b", StartupState::Ready),
         ] {
-            let update: McpStartup =
-                serde_json::from_value(json!({"threadId":thread,"name":name,"status":status}))
-                    .unwrap();
+            let update = McpStartup {
+                thread_id: thread.map(str::to_owned),
+                name: name.to_owned(),
+                status,
+                error: None,
+                failure_reason: None,
+            };
             update.apply(&mut threads);
         }
         assert_eq!(threads["first"]["a"].0, McpStatus::Connected);

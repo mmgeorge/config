@@ -1,28 +1,63 @@
 use super::*;
+use crate::plan::{
+    PlanQuestionResponse,
+    question_answer::{AnswerPlanQuestion, PlanQuestionOwner, PlanQuestionTarget},
+};
 use forge_protocol::outbound::MessageReceiver;
 
 const OWNER_TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Install normalized plan questions without depending on a provider's question protocol.
-async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionController>, Value)> {
+async fn fixture() -> Result<(
+    tempfile::TempDir,
+    Arc<SessionController>,
+    AnswerPlanQuestion,
+)> {
     let (root, controller) = super::question_event_test::controller_fixture().await?;
     let session = controller.observer.session_id();
     let questions =
         crate::plan::PlanQuestionSet::freeform("Which scope should be implemented?".into())
             .normalize()?;
     let elicitation = crate::plan::PlanElicitation::new(questions);
-    let request = json!({
-        "operation_id":"plan-answer",
-        "target":{"owner":"plan","id":"owner-plan","set_id":elicitation.question_set.id,"revision":elicitation.revision},
-        "question_id":elicitation.question_set.questions[0].id,
-        "response":{"kind":"other","text":"Keep the current public API"},
-        "answer_order":["view",1],
-    });
-    let plan: crate::plan::PlanRecord = serde_json::from_value(json!({
-        "id":"owner-plan","session_id":session,"request":"Clarify the scope","state":"awaiting_input",
-        "working_path":"","model_revision":1,"user_revision":0,"created_at_ms":1,"updated_at_ms":1,
-        "elicitation":elicitation,
-    }))?;
+    let request = AnswerPlanQuestion {
+        operation_id: "plan-answer".into(),
+        target: PlanQuestionTarget {
+            owner: PlanQuestionOwner::Plan,
+            id: "owner-plan".into(),
+            set_id: elicitation.question_set.id.clone(),
+            revision: elicitation.revision,
+        },
+        question_id: elicitation.question_set.questions[0].id.clone(),
+        response: PlanQuestionResponse::Other {
+            text: "Keep the current public API".into(),
+        },
+        answer_order: Some(("view".into(), 1)),
+        attachments: Vec::new(),
+    };
+    let plan = crate::plan::PlanRecord {
+        id: "owner-plan".into(),
+        session_id: session.into(),
+        request: "Clarify the scope".into(),
+        title: String::new(),
+        state: crate::plan::PlanState::AwaitingInput,
+        working_path: String::new(),
+        model_revision: 1,
+        user_revision: 0,
+        document_version: 0,
+        submitted_version: None,
+        accepted_revision: None,
+        manual_changes: Vec::new(),
+        unplaced_review_comments: Vec::new(),
+        review_digest: None,
+        accepted_digest: None,
+        elicitation: Some(elicitation),
+        review: None,
+        question_ledger: Default::default(),
+        generation: Default::default(),
+        validation_warning: Vec::new(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
     let mut store = SqliteStore::open(&controller.data_root)?;
     let current = controller.task_controller.current()?;
     controller.task_controller.change(
@@ -57,7 +92,7 @@ async fn published_answers(
         forge_protocol::message::SessionEvent {
             session_id: controller.observer.session_id().into(),
             event: "provider_event".into(),
-            payload: json!({"kind":"error","text":boundary,"data":{"kind":"unknown"}}),
+            payload: ProviderNotice::error(boundary.into(), None),
         },
         Some(sink),
     )?;
@@ -104,7 +139,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let error = tokio::time::timeout(
         OWNER_TEST_BOUND,
         events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            request.clone(),
+            serde_json::to_value(&request)?,
         )?),
     )
     .await
@@ -139,7 +174,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let first = tokio::time::timeout(
         OWNER_TEST_BOUND,
         events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            request.clone(),
+            serde_json::to_value(&request)?,
         )?),
     )
     .await
@@ -147,12 +182,16 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let first_update = first.notification_payload()?;
     let first = serde_json::to_value(first)?;
     let mut newer = request.clone();
-    newer["operation_id"] = json!("newer-plan-answer");
-    newer["answer_order"] = json!(["view", 2]);
-    newer["response"] = json!({"kind":"other","text":"Extend the public API"});
+    newer.operation_id = "newer-plan-answer".into();
+    newer.answer_order = Some(("view".into(), 2));
+    newer.response = PlanQuestionResponse::Other {
+        text: "Extend the public API".into(),
+    };
     let second_update = tokio::time::timeout(
         OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(newer)?),
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
+            serde_json::to_value(&newer)?,
+        )?),
     )
     .await
     .context("the owner did not commit the newer plan answer")??
@@ -160,7 +199,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let replay = tokio::time::timeout(
         OWNER_TEST_BOUND,
         events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            request.clone(),
+            serde_json::to_value(&request)?,
         )?),
     )
     .await
@@ -171,15 +210,16 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
         .unwrap();
     let answers = plan.elicitation.unwrap();
     assert_eq!(answers.answer_revision, 2);
-    assert_eq!(
-        serde_json::to_value(&answers.answer[0].response)?,
-        json!({"kind":"other","text":"Extend the public API"})
-    );
+    assert_eq!(answers.answer[0].response, newer.response);
     let mut conflict = request;
-    conflict["response"] = json!({"kind":"other","text":"Different retry content"});
+    conflict.response = PlanQuestionResponse::Other {
+        text: "Different retry content".into(),
+    };
     assert!(matches!(
         events
-            .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(conflict)?)
+            .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
+                serde_json::to_value(conflict)?
+            )?)
             .await,
         Err(crate::exchange::QuestionEventError::PlanAnswer(
             crate::plan::PlanQuestionAnswerError::IdentityConflict

@@ -56,7 +56,9 @@ impl SessionController {
                     controller.trace.record(
                         &session_id,
                         "session.inherited_model_settings_unchecked",
-                        json!({"reason": format!("{error:#}")}),
+                        ServiceFailure {
+                            reason: format!("{error:#}"),
+                        },
                     );
                     return;
                 }
@@ -73,14 +75,20 @@ impl SessionController {
                     controller.trace.record(
                         &session_id,
                         "session.inherited_model_settings_rejected",
-                        json!({"reason": format!("{error:#}")}),
+                        ServiceFailure {
+                            reason: format!("{error:#}"),
+                        },
                     );
                     SessionEvent {
                         session_id: session_id.clone(),
                         event: "provider_event".into(),
-                        payload: json!({"kind": "error", "text": format!(
-                            "The saved model settings do not match the provider's model list: \
-                             {error:#}. Choose a model with /model.")}),
+                        payload: ProviderNotice::error(
+                            format!(
+                                "The saved model settings do not match the provider's model list: \
+                             {error:#}. Choose a model with /model."
+                            ),
+                            None,
+                        ),
                     }
                 }
             };
@@ -88,7 +96,9 @@ impl SessionController {
                 controller.trace.record(
                     &session_id,
                     "session.inherited_model_settings_publication_failed",
-                    json!({"reason": publication.to_string()}),
+                    ServiceFailure {
+                        reason: publication.to_string(),
+                    },
                 );
             }
         }));

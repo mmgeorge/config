@@ -104,7 +104,7 @@ pub enum CommentBrowserTarget<'store> {
     Code(&'store CommentAnchor),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CommentRecord {
     pub region: RegionId,
     pub remote: Option<RemoteCommentIdentity>,

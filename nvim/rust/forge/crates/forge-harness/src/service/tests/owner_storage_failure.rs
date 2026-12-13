@@ -1,10 +1,10 @@
 use super::super::native_permission;
 use super::super::{HarnessBroker, SessionController, prompt};
 use super::bootstrap::initialize;
+use crate::protocol::configuration::{PermissionChange, PermissionCommand};
 use crate::storage::writer::{HistoryWriter, WriteScope};
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
-use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -61,10 +61,20 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
             }
         }
     });
-    native.with_models(vec![serde_json::from_value(json!({
-        "id":"mock-model", "reasoning":["low","medium","high"],
-        "context_window":[], "vision":false, "is_default":true,
-    }))?]);
+    native.with_models(vec![forge_provider_api::ProviderModel {
+        id: "mock-model".into(),
+        reasoning: vec!["low".into(), "medium".into(), "high".into()],
+        context_window: Vec::new(),
+        vision: false,
+        is_default: true,
+        label: None,
+        service_tiers: Vec::new(),
+        default_reasoning: None,
+        selected_reasoning: None,
+        default_context_window: None,
+        selected_context_window: None,
+        description: None,
+    }]);
     let mut broker =
         HarnessBroker::initialize(forge_test::provider::catalog(), initialize(&root, "mock"))?;
     broker.set_provider_for_test(crate::provider::test_support::host_fixture_provider(
@@ -89,7 +99,10 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         Request {
             id: 50,
             method: "session.active.prompt.submit".into(),
-            params: json!({"operation_id":"cleanup-live-input","text":"Wait for cleanup"}),
+            params: serde_json::to_value(crate::protocol::input::SubmitPrompt::identified(
+                "cleanup-live-input",
+                "Wait for cleanup",
+            )?)?,
         },
         &sink,
     )
@@ -99,7 +112,10 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     let command = native_permission::decode_command(&Request {
         id: 51,
         method: "session.active.command.apply".into(),
-        params: json!({"operation_id":"owner-cleanup-timeout","action":"permission","change":{"kind":"toggle_write_enabled"}}),
+        params: serde_json::to_value(PermissionCommand::identified(
+            "owner-cleanup-timeout",
+            PermissionChange::ToggleWriteEnabled,
+        ))?,
     })?;
     let mut operation = Box::pin(
         controller

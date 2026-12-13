@@ -58,13 +58,4 @@ impl SessionReader {
         forge_harness_storage::inspection::exchange(&self.connection, &self.root, session, id)?
             .context("exchange does not belong to the selected session")
     }
-
-    pub(crate) fn task(&self, session: &HarnessSession) -> Result<serde_json::Value> {
-        let Some(task) = &session.active_task else {
-            return Ok(serde_json::Value::Null);
-        };
-        Ok(
-            serde_json::json!({"revision":task.revision,"kind":task.kind(),"status":task.status(),"title":task.title()}),
-        )
-    }
 }

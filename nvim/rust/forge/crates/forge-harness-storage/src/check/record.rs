@@ -508,7 +508,7 @@ mod tests {
         admit(&transaction, check("second"), 20, "lint")?;
         admit(&transaction, check("first"), 20, "format")?;
         admit(&transaction, check("earliest"), 10, "compile")?;
-        let run = check_run("earliest", CheckState::Interrupted, Some(21))?;
+        let run = check_run("earliest", CheckState::Interrupted, Some(21));
         let artifact = artifact_put(
             &transaction,
             &objects,
@@ -569,11 +569,8 @@ mod tests {
         admit(&transaction, owner, 10, "lint")?;
         start(&transaction, owner, 10)?;
         collect(&transaction, owner, 11, Some(1))?;
-        let mut admitted = check_run(owner.check_id, CheckState::Running, None)?;
-        let command: forge_exchange::checks::CommandCheck =
-            serde_json::from_value(serde_json::json!({
-                "id":"lint", "command":"lint", "selected":true, "state":"pending", "output_bytes":0
-            }))?;
+        let mut admitted = check_run(owner.check_id, CheckState::Running, None);
+        let command = forge_exchange::test_support::command_check("lint");
         let mut next = command.clone();
         next.id = "tests".into();
         admitted.commands.extend([command.clone(), next]);
@@ -629,7 +626,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let objects = crate::objects::open(directory.path())?;
         let owner = check("lint");
-        let mut run = check_run(owner.check_id, CheckState::Running, None)?;
+        let mut run = check_run(owner.check_id, CheckState::Running, None);
         let transaction = connection.transaction()?;
         super::super::runtime::write(&transaction, &objects, &run)?;
         record_tool_receipt(&transaction, &objects, owner)?;
@@ -709,20 +706,18 @@ mod tests {
         }
     }
 
-    fn check_run(id: &str, state: CheckState, completed_at_ms: Option<i64>) -> Result<CheckRun> {
-        Ok(serde_json::from_value(serde_json::json!({
-            "id": id,
-            "owner": {
-                "kind": "exchange",
-                "session_id": EXCHANGE.session_id,
-                "exchange_id": EXCHANGE.exchange_id,
-                "node_count": 0
-            },
-            "revision": 0, "shell": "system", "workspace": ".", "environment_digest": "fixture",
-            "started_at_ms": 10, "completed_at_ms": completed_at_ms, "state": state,
-            "workspace_digest": {}, "commands": [],
-            "progress": forge_plan::SemanticProgress::default()
-        }))?)
+    /// Place a check at the lifecycle point exercised by a recovery case.
+    fn check_run(id: &str, state: CheckState, completed_at_ms: Option<i64>) -> CheckRun {
+        CheckRun {
+            state,
+            completed_at_ms,
+            ..forge_exchange::test_support::check_run(
+                id,
+                EXCHANGE.session_id,
+                EXCHANGE.exchange_id,
+                10,
+            )
+        }
     }
 
     fn record_tool_receipt(

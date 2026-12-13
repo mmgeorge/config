@@ -32,12 +32,34 @@ pub fn normalize_invocation(
         invocation.arguments = decoded;
     }
     let arguments = &invocation.arguments;
-    let string = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| arguments.get(*key).and_then(Value::as_str))
-            .map(str::to_owned)
-    };
-    let directory = string(&["cwd", "workdir"]);
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Command<'a> {
+        #[serde(borrow, deserialize_with = "super::wire::optional")]
+        cwd: Option<&'a str>,
+        #[serde(borrow, deserialize_with = "super::wire::optional")]
+        workdir: Option<&'a str>,
+        #[serde(borrow, deserialize_with = "super::wire::optional")]
+        command: Option<&'a str>,
+        #[serde(borrow, deserialize_with = "super::wire::optional")]
+        cmd: Option<&'a str>,
+        #[serde(
+            rename = "commandLine",
+            borrow,
+            deserialize_with = "super::wire::optional"
+        )]
+        command_line: Option<&'a str>,
+        #[serde(
+            rename = "CommandLine",
+            borrow,
+            deserialize_with = "super::wire::optional"
+        )]
+        legacy_command_line: Option<&'a str>,
+        #[serde(borrow, deserialize_with = "super::wire::optional")]
+        shell: Option<&'a str>,
+    }
+    let input: Command = super::wire::fields(arguments);
+    let directory = input.cwd.or(input.workdir).map(str::to_owned);
     let name = invocation
         .name
         .split('(')
@@ -48,7 +70,12 @@ pub fn normalize_invocation(
         .next()
         .unwrap_or(&invocation.name)
         .to_ascii_lowercase();
-    let command = string(&["command", "cmd", "commandLine", "CommandLine"])
+    let command = input
+        .command
+        .or(input.cmd)
+        .or(input.command_line)
+        .or(input.legacy_command_line)
+        .map(str::to_owned)
         .or_else(|| (invocation.kind == NativeToolKind::Command).then(|| invocation.title.clone()));
     if let Some(text) = command.filter(|_| {
         invocation.kind == NativeToolKind::Command
@@ -57,10 +84,13 @@ pub fn normalize_invocation(
                 "bash" | "powershell" | "shell" | "exec_command" | "run_shell_command"
             )
     }) {
-        let shell = string(&["shell"]).or_else(|| match name.as_str() {
-            "bash" | "powershell" => Some(name.clone()),
-            _ => None,
-        });
+        let shell = input
+            .shell
+            .map(str::to_owned)
+            .or_else(|| match name.as_str() {
+                "bash" | "powershell" => Some(name.clone()),
+                _ => None,
+            });
         invocation.kind = NativeToolKind::Command;
         invocation.title = text.clone();
         invocation.semantics = ToolSemantics::Command {

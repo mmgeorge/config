@@ -38,7 +38,8 @@ pub(super) fn record(
     invocation: &crate::tools::ControlToolInvocation,
     output: &mut crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<()> {
-    output.plan_read = invocation.arguments["plan_id"].as_str().map(str::to_owned);
-    output.structured_plan = output.plan_read.is_some();
+    let input: forge_tools::plan::Status = crate::tools::invocation::decode_arguments(invocation)?;
+    output.plan_read = Some(input.plan_id);
+    output.structured_plan = true;
     Ok(())
 }

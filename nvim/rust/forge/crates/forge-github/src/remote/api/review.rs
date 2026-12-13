@@ -1,10 +1,13 @@
 use std::{future::Future, pin::Pin};
 
-use serde_json::{Value, json};
+use serde::Deserialize;
 
-use super::{ApiRequest, GithubClient, remote_result};
+use super::{ApiRequest, ApiResponse, GithubClient, GraphPageInfo, GraphResponse, remote_result};
 use crate::remote::{RemoteFailure, RemoteFailureKind};
-use crate::review_api::{GithubReviewRemote, ReviewPage, ReviewReadRequest, ReviewSection};
+use crate::review_api::{
+    Check, GithubReviewRemote, ReviewPage, ReviewReadRequest, ReviewRecord, ReviewSection,
+    ReviewThreadRecord, ThreadComment,
+};
 
 impl GithubReviewRemote for GithubClient {
     fn read_commit_detail(
@@ -63,9 +66,15 @@ enum GraphReview {
     Checks,
 }
 
+type ObjectDecoder = fn(ApiResponse) -> Result<ReviewRecord, RemoteFailure>;
+type CollectionDecoder = fn(ApiResponse) -> Result<Vec<ReviewRecord>, RemoteFailure>;
+
 enum RestReview {
-    Object,
-    Collection { filter: &'static str },
+    Object(ObjectDecoder),
+    Collection {
+        filter: &'static str,
+        decode: CollectionDecoder,
+    },
     Diff,
 }
 
@@ -74,8 +83,8 @@ struct RestPage(std::num::NonZeroU32);
 
 enum ReviewResponse {
     Graph(GraphReview),
-    Object,
-    Collection(RestPage),
+    Object(ObjectDecoder),
+    Collection(RestPage, CollectionDecoder),
     Diff,
 }
 
@@ -90,43 +99,68 @@ impl ReviewOperation {
                 });
             }
             ReviewSection::Checks => return Self::Graph(GraphReview::Checks),
-            ReviewSection::Overview => (format!("pulls/{number}"), RestReview::Object),
-            ReviewSection::Issue => (format!("issues/{number}"), RestReview::Object),
+            ReviewSection::Overview => (
+                format!("pulls/{number}"),
+                RestReview::Object(|response| response.into_json().map(ReviewRecord::Overview)),
+            ),
+            ReviewSection::Issue => (
+                format!("issues/{number}"),
+                RestReview::Object(|response| response.into_json().map(ReviewRecord::Issue)),
+            ),
             ReviewSection::RequestedReviewers => (
                 format!("pulls/{number}/requested_reviewers"),
-                RestReview::Object,
+                RestReview::Object(|response| {
+                    response.into_json().map(ReviewRecord::RequestedReviewers)
+                }),
             ),
             ReviewSection::Diff => (format!("pulls/{number}"), RestReview::Diff),
             ReviewSection::Commits => (
                 format!("pulls/{number}/commits"),
-                RestReview::Collection { filter: "" },
+                RestReview::Collection {
+                    filter: "",
+                    decode: |response| collection(response, ReviewRecord::Commit),
+                },
             ),
             ReviewSection::Files => (
                 format!("pulls/{number}/files"),
-                RestReview::Collection { filter: "" },
+                RestReview::Collection {
+                    filter: "",
+                    decode: |response| collection(response, ReviewRecord::File),
+                },
             ),
             ReviewSection::Reviews => (
                 format!("pulls/{number}/reviews"),
-                RestReview::Collection { filter: "" },
+                RestReview::Collection {
+                    filter: "",
+                    decode: |response| collection(response, ReviewRecord::Review),
+                },
             ),
             ReviewSection::ReviewComments => (
                 format!("pulls/{number}/comments"),
-                RestReview::Collection { filter: "" },
+                RestReview::Collection {
+                    filter: "",
+                    decode: |response| collection(response, ReviewRecord::Review),
+                },
             ),
             ReviewSection::Conversation => (
                 format!("issues/{number}/comments"),
-                RestReview::Collection { filter: "" },
+                RestReview::Collection {
+                    filter: "",
+                    decode: |response| collection(response, ReviewRecord::Review),
+                },
             ),
             ReviewSection::Milestones => (
                 "milestones".into(),
                 RestReview::Collection {
                     filter: "&state=all",
+                    decode: |response| collection(response, ReviewRecord::Milestone),
                 },
             ),
             ReviewSection::Notifications => (
                 "notifications".into(),
                 RestReview::Collection {
                     filter: "&all=true",
+                    decode: |response| collection(response, ReviewRecord::Notification),
                 },
             ),
         };
@@ -164,6 +198,26 @@ impl RestPage {
     }
 }
 
+#[derive(serde::Serialize)]
+struct ReviewVariables<'a> {
+    owner: &'a str,
+    name: &'a str,
+    number: u64,
+    cursor: Option<&'a str>,
+    thread: Option<&'a str>,
+}
+
+fn collection<Record: serde::de::DeserializeOwned>(
+    response: ApiResponse,
+    wrap: fn(Record) -> ReviewRecord,
+) -> Result<Vec<ReviewRecord>, RemoteFailure> {
+    Ok(response
+        .into_json::<Vec<Record>>()?
+        .into_iter()
+        .map(wrap)
+        .collect())
+}
+
 impl GithubClient {
     async fn read_review_at(
         &self,
@@ -177,13 +231,21 @@ impl GithubClient {
             match ReviewOperation::from_section(&request.view, request.number) {
                 ReviewOperation::Graph(view) => {
                     let thread = match &view {
-                        GraphReview::ThreadComments { thread_node_id } => json!(thread_node_id),
-                        _ => Value::Null,
+                        GraphReview::ThreadComments { thread_node_id } => {
+                            Some(thread_node_id.as_str())
+                        }
+                        _ => None,
                     };
-                    let payload = json!({"query":view.query(),"variables":{
-                        "owner":request.repository.owner(), "name":request.repository.name(),
-                        "number":request.number, "cursor":request.cursor, "thread":thread
-                    }});
+                    let payload = super::GraphQuery {
+                        query: view.query(),
+                        variables: ReviewVariables {
+                            owner: request.repository.owner(),
+                            name: request.repository.name(),
+                            number: request.number,
+                            cursor: request.cursor.as_deref(),
+                            thread,
+                        },
+                    };
                     (
                         ApiRequest::graphql(hostname, &payload),
                         ReviewResponse::Graph(view),
@@ -193,15 +255,16 @@ impl GithubClient {
                     let page = RestPage::parse(request.cursor.as_deref())?;
                     let prefix = format!("repos/{}/{path}", request.repository.repository_name());
                     match kind {
-                        RestReview::Object => {
-                            (ApiRequest::get(hostname, prefix), ReviewResponse::Object)
-                        }
-                        RestReview::Collection { filter } => (
+                        RestReview::Object(decode) => (
+                            ApiRequest::get(hostname, prefix),
+                            ReviewResponse::Object(decode),
+                        ),
+                        RestReview::Collection { filter, decode } => (
                             ApiRequest::get(
                                 hostname,
                                 format!("{prefix}?per_page=100&page={}{filter}", page.0),
                             ),
-                            ReviewResponse::Collection(page),
+                            ReviewResponse::Collection(page, decode),
                         ),
                         RestReview::Diff => (
                             ApiRequest::get(hostname, prefix)
@@ -217,33 +280,30 @@ impl GithubClient {
                     let diff = String::from_utf8(api_response.into_success()?)
                         .map_err(|error| invalid(error.to_string()))?;
                     Ok(ReviewPage {
-                        records: vec![json!({"diff":diff})],
+                        records: vec![ReviewRecord::Diff { diff }],
                         next_cursor: None,
                         complete: true,
                     })
                 }
-                ReviewResponse::Object => Ok(ReviewPage {
-                    records: vec![api_response.into_json()?],
+                ReviewResponse::Object(decode) => Ok(ReviewPage {
+                    records: vec![decode(api_response)?],
                     next_cursor: None,
                     complete: true,
                 }),
-                ReviewResponse::Collection(page) => {
-                    decode_collection(api_response.into_json()?, page)
+                ReviewResponse::Collection(page, decode) => {
+                    decode_collection(decode(api_response)?, page)
                 }
-                ReviewResponse::Graph(view) => {
-                    decode_graph(api_response.into_json()?, &request, view)
-                }
+                ReviewResponse::Graph(view) => decode_graph(api_response, &request, view),
             })
             .await,
         )
     }
 }
 
-fn decode_collection(value: Value, page: RestPage) -> Result<ReviewPage, RemoteFailure> {
-    let records = value
-        .as_array()
-        .cloned()
-        .ok_or_else(|| invalid("REST collection is not an array"))?;
+fn decode_collection(
+    records: Vec<ReviewRecord>,
+    page: RestPage,
+) -> Result<ReviewPage, RemoteFailure> {
     let next_cursor = if records.len() >= crate::review_api::REVIEW_PAGE_SIZE {
         Some(page.next()?.0.to_string())
     } else {
@@ -256,89 +316,170 @@ fn decode_collection(value: Value, page: RestPage) -> Result<ReviewPage, RemoteF
     })
 }
 
+#[derive(Deserialize)]
+struct RepositoryQuery<PullRequest> {
+    repository: Option<Repository<PullRequest>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Repository<PullRequest> {
+    pull_request: Option<PullRequest>,
+}
+
+fn pull_request<Fields: serde::de::DeserializeOwned>(
+    response: ApiResponse,
+) -> Result<Option<Fields>, RemoteFailure> {
+    Ok(response
+        .into_json::<GraphResponse<RepositoryQuery<Fields>>>()?
+        .data
+        .and_then(|data| data.repository)
+        .and_then(|repository| repository.pull_request))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Threads {
+    review_threads: Option<ReviewConnection<ReviewThreadRecord>>,
+}
+
+#[derive(Deserialize)]
+struct ThreadQuery {
+    node: Option<Thread>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Thread {
+    pull_request: Option<ThreadParent>,
+    comments: Option<ReviewConnection<ThreadComment>>,
+}
+
+#[derive(Deserialize)]
+struct ThreadParent {
+    number: u64,
+    repository: ThreadRepository,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadRepository {
+    name_with_owner: String,
+}
+
+#[derive(Deserialize)]
+struct Checks {
+    commits: Commits,
+}
+
+#[derive(Deserialize)]
+struct Commits {
+    nodes: Vec<CommitNode>,
+}
+
+#[derive(Deserialize)]
+struct CommitNode {
+    commit: Commit,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Commit {
+    // GitHub returns null for commits without checks. A missing field is a malformed response.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    status_check_rollup: Option<CheckRollup>,
+}
+
+#[derive(Deserialize)]
+struct CheckRollup {
+    contexts: Option<ReviewConnection<Check>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewConnection<Node> {
+    nodes: Option<Vec<Node>>,
+    page_info: Option<GraphPageInfo>,
+}
+
 fn decode_graph(
-    value: Value,
+    response: ApiResponse,
     request: &ReviewReadRequest,
     view: GraphReview,
 ) -> Result<ReviewPage, RemoteFailure> {
-    if value
-        .get("errors")
-        .and_then(Value::as_array)
-        .is_some_and(|errors| !errors.is_empty())
-    {
-        return Err(invalid("GitHub GraphQL returned errors"));
-    }
-    let connection = match view {
+    match view {
         GraphReview::ThreadComments { .. } => {
-            let thread = value
-                .pointer("/data/node")
+            let thread = response
+                .into_json::<GraphResponse<ThreadQuery>>()?
+                .data
+                .and_then(|data| data.node)
                 .ok_or_else(|| invalid("review thread is missing"))?;
             let parent = thread
-                .get("pullRequest")
+                .pull_request
                 .ok_or_else(|| invalid("thread parent is missing"))?;
-            if parent.get("number").and_then(Value::as_u64) != Some(request.number)
-                || parent
-                    .pointer("/repository/nameWithOwner")
-                    .and_then(Value::as_str)
-                    .is_none_or(|name| {
-                        !name.eq_ignore_ascii_case(&request.repository.repository_name())
-                    })
+            if parent.number != request.number
+                || !parent
+                    .repository
+                    .name_with_owner
+                    .eq_ignore_ascii_case(&request.repository.repository_name())
             {
                 return Err(invalid("thread belongs to another pull request"));
             }
-            thread.get("comments")
+            graph_page(thread.comments, ReviewRecord::ThreadComment)
         }
-        GraphReview::Threads => value.pointer("/data/repository/pullRequest/reviewThreads"),
+        GraphReview::Threads => graph_page(
+            pull_request::<Threads>(response)?.and_then(|fields| fields.review_threads),
+            ReviewRecord::Thread,
+        ),
         GraphReview::Checks => {
-            let rollup = value
-                .pointer("/data/repository/pullRequest/commits/nodes/0/commit/statusCheckRollup");
-            if rollup == Some(&Value::Null) {
+            let node = pull_request::<Checks>(response)?
+                .and_then(|fields| fields.commits.nodes.into_iter().next())
+                .ok_or_else(|| invalid("GitHub review connection is missing"))?;
+            let Some(rollup) = node.commit.status_check_rollup else {
                 return Ok(ReviewPage {
-                    records: vec![],
+                    records: Vec::new(),
                     next_cursor: None,
                     complete: true,
                 });
-            }
-            rollup.and_then(|rollup| rollup.get("contexts"))
+            };
+            graph_page(rollup.contexts, ReviewRecord::Check)
         }
         GraphReview::EditableFields => {
-            return value
-                .pointer("/data/repository/pullRequest")
-                .filter(|record| record.is_object())
-                .map(|record| ReviewPage {
-                    records: vec![record.clone()],
-                    next_cursor: None,
-                    complete: true,
-                })
-                .ok_or_else(|| invalid("GitHub pull request is missing"));
+            let fields = pull_request::<crate::pull_request::PullRequestState>(response)?
+                .ok_or_else(|| invalid("GitHub pull request is missing"))?;
+            Ok(ReviewPage {
+                records: vec![ReviewRecord::EditableFields(fields)],
+                next_cursor: None,
+                complete: true,
+            })
         }
     }
-    .ok_or_else(|| invalid("GitHub review connection is missing"))?;
+}
+
+fn graph_page<Node>(
+    connection: Option<ReviewConnection<Node>>,
+    wrap: fn(Node) -> ReviewRecord,
+) -> Result<ReviewPage, RemoteFailure> {
+    let connection = connection.ok_or_else(|| invalid("GitHub review connection is missing"))?;
     let records = connection
-        .get("nodes")
-        .and_then(Value::as_array)
-        .cloned()
+        .nodes
         .ok_or_else(|| invalid("GitHub connection nodes are missing"))?;
-    let has_next = connection
-        .pointer("/pageInfo/hasNextPage")
-        .and_then(Value::as_bool)
+    let page = connection
+        .page_info
         .ok_or_else(|| invalid("GitHub page completion is missing"))?;
-    let next_cursor = if has_next {
+    let next_cursor = if page.has_next_page {
         Some(
-            connection
-                .pointer("/pageInfo/endCursor")
-                .and_then(Value::as_str)
+            page.end_cursor
                 .filter(|cursor| !cursor.is_empty())
-                .ok_or_else(|| invalid("GitHub incomplete page has no cursor"))?
-                .to_owned(),
+                .ok_or_else(|| invalid("GitHub incomplete page has no cursor"))?,
         )
     } else {
         None
     };
     Ok(ReviewPage {
-        records,
+        records: records.into_iter().map(wrap).collect(),
         next_cursor,
-        complete: !has_next,
+        complete: !page.has_next_page,
     })
 }
 

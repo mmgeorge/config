@@ -1,20 +1,14 @@
-use crate::schema::strict_object_input_schema;
-use serde_json::{Value, json};
+use crate::schema::{choices, integer, pattern, strict_object_input_schema};
+use serde_json::Value;
 
 /// Build shared repository pagination and diff selection inputs.
 pub(super) fn input_schema(diff: bool, file: bool) -> Value {
-    let mut properties = vec![("offset", json!({ "type": "integer", "minimum": 0 }))];
+    let mut properties = vec![("offset", integer(Some(0), None, None))];
     if diff {
-        properties.push((
-            "side",
-            json!({ "type": "string", "enum": ["staged", "unstaged"] }),
-        ));
+        properties.push(("side", choices(&["staged", "unstaged"], None)));
     }
     if file {
-        properties.push((
-            "path_hex",
-            json!({ "type": "string", "pattern": "^([0-9a-fA-F]{2})+$" }),
-        ));
+        properties.push(("path_hex", pattern("^([0-9a-fA-F]{2})+$")));
     }
     strict_object_input_schema(properties, if file { &["path_hex"] } else { &[] })
 }

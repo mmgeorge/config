@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = {}
 
 local sections = {
@@ -49,7 +50,7 @@ function M.open()
   local function refresh()
     generation = generation + 1
     local current = generation
-    require("forge.client").request({ method = "cache.usage", params = {} }, function(result, failure)
+    rpc.cache_usage({}, function(result, failure)
       if current ~= generation or not vim.api.nvim_buf_is_valid(buffer) then return end
       if failure or not result then
         local message = failure or "Missing cache snapshot"

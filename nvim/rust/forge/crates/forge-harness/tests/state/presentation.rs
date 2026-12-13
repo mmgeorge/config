@@ -140,12 +140,20 @@ fn submission_admission_rejects_stale_tokens_and_closed_lifetimes() -> Result<()
     owner.begin_submission(&document, 2, "next draft")?;
     assert_eq!(
         owner.complete_submission(&document, 2, true)?,
-        Some(serde_json::json!({"document":document,"token":2,"state":"accepted"}))
+        Some(forge_harness::broker::publication::SubmissionUpdate {
+            document: Some(document.0.clone()),
+            token: 2,
+            state: forge_harness::broker::publication::SendAttemptState::Accepted
+        })
     );
     assert!(owner.complete_submission(&document, 2, true)?.is_none());
     assert_eq!(
         owner.retract_submission(&document, 2)?,
-        Some(serde_json::json!({"document":document,"token":2,"state":"retracted"}))
+        Some(forge_harness::broker::publication::SubmissionUpdate {
+            document: Some(document.0.clone()),
+            token: 2,
+            state: forge_harness::broker::publication::SendAttemptState::Retracted
+        })
     );
     assert!(owner.retract_submission(&document, 2)?.is_none());
     owner.begin_submission(&document, 3, "pending at close")?;

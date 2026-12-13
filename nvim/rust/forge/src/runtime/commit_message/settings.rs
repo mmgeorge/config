@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use forge_harness::{provider::ServiceTier, session::AutoCompaction, settings::SettingsStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 /// Select independently saved model settings for persistent or isolated generation.
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -24,7 +23,7 @@ impl Purpose {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ModelChoice {
     model: String,
@@ -37,7 +36,7 @@ struct ModelChoice {
 ///
 /// `provider` selects the Background provider independently of any interactive chat. Saved
 /// settings written before it existed decode without it and fall back to the defaults.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Preferences {
     auto_compaction: AutoCompaction,
@@ -92,7 +91,7 @@ impl Preferences {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SettingsRequest {
+pub(crate) struct SettingsRequest {
     #[serde(default)]
     purpose: Purpose,
     data_root: PathBuf,
@@ -101,7 +100,13 @@ struct SettingsRequest {
     settings: Option<Preferences>,
 }
 
-fn apply(request: SettingsRequest) -> Result<Value> {
+#[derive(Debug, Serialize)]
+pub(crate) struct SettingsSnapshot {
+    revision: u64,
+    settings: Preferences,
+}
+
+fn apply(request: SettingsRequest) -> Result<SettingsSnapshot> {
     request.defaults.validate(request.purpose)?;
     let mut store = SettingsStore::open(&request.data_root)?;
     let mut snapshot = store.get("", "", request.purpose.key())?;
@@ -132,12 +137,14 @@ fn apply(request: SettingsRequest) -> Result<Value> {
             .background_default_id()
             .map(|provider| provider.as_str().to_owned());
     }
-    Ok(json!({"revision": snapshot.revision, "settings": settings}))
+    Ok(SettingsSnapshot {
+        revision: snapshot.revision,
+        settings,
+    })
 }
 
 /// Read or atomically save global Background preferences without acquiring a conversation lease.
-pub async fn dispatch(params: Value) -> Result<Value> {
-    let request: SettingsRequest = serde_json::from_value(params)?;
+pub(crate) async fn dispatch(request: SettingsRequest) -> Result<SettingsSnapshot> {
     tokio::task::spawn_blocking(move || apply(request)).await?
 }
 
@@ -147,20 +154,36 @@ mod tests {
 
     fn request(
         data_root: &std::path::Path,
-        defaults: Value,
-        settings: Option<Value>,
-        revision: Option<u64>,
+        defaults: Preferences,
+        settings: Option<Preferences>,
+        expected_revision: Option<u64>,
     ) -> SettingsRequest {
-        serde_json::from_value(json!({
-            "data_root": data_root, "defaults": defaults,
-            "expected_revision": revision, "settings": settings,
-        }))
-        .unwrap()
+        SettingsRequest {
+            purpose: Purpose::Background,
+            data_root: data_root.to_owned(),
+            defaults,
+            settings,
+            expected_revision,
+        }
     }
 
-    fn defaults() -> Value {
-        json!({"auto_compaction": {"enabled": true, "threshold_tokens": 128000},
-            "models": {"codex": {"model": "gpt-6-luna", "thinking": "low"}}})
+    fn choice(model: &str, thinking: Option<&str>) -> ModelChoice {
+        ModelChoice {
+            model: model.into(),
+            thinking: thinking.map(str::to_owned),
+            service_tier: Default::default(),
+        }
+    }
+
+    fn defaults() -> Preferences {
+        Preferences {
+            auto_compaction: AutoCompaction {
+                enabled: true,
+                threshold_tokens: 128000,
+            },
+            provider: None,
+            models: BTreeMap::from([("codex".into(), choice("gpt-6-luna", Some("low")))]),
+        }
     }
 
     /// Commit selections seed from earlier preferences and then save independently.
@@ -177,26 +200,29 @@ mod tests {
         let mut commit = request(directory.path(), defaults(), None, None);
         commit.purpose = Purpose::Commit;
         let seeded = apply(commit).unwrap();
-        assert_eq!(seeded["settings"]["models"], original["settings"]["models"]);
-        let mut selected = seeded["settings"].clone();
-        selected["models"]["codex"]["model"] = json!("another-model");
+        assert_eq!(
+            seeded.settings.models["codex"].model,
+            original.settings.models["codex"].model
+        );
+        let mut selected = seeded.settings.clone();
+        selected.models.get_mut("codex").unwrap().model = "another-model".into();
         let mut commit = request(
             directory.path(),
             defaults(),
             Some(selected),
-            seeded["revision"].as_u64(),
+            Some(seeded.revision),
         );
         commit.purpose = Purpose::Commit;
         apply(commit).unwrap();
         let background = apply(request(directory.path(), defaults(), None, None)).unwrap();
         assert_eq!(
-            background["settings"]["models"],
-            original["settings"]["models"]
+            background.settings.models["codex"].model,
+            original.settings.models["codex"].model
         );
         let mut commit = request(directory.path(), defaults(), None, None);
         commit.purpose = Purpose::Commit;
         assert_eq!(
-            apply(commit).unwrap()["settings"]["models"]["codex"]["model"],
+            apply(commit).unwrap().settings.models["codex"].model,
             "another-model"
         );
     }
@@ -206,26 +232,30 @@ mod tests {
     fn commit_preferences_accept_every_provider() {
         let directory = tempfile::tempdir().unwrap();
         let mut baseline = defaults();
-        baseline["models"]["claude"] = json!({"model": "haiku"});
-        baseline["models"]["antigravity"] = json!({"model": "default"});
+        baseline
+            .models
+            .insert("claude".into(), choice("haiku", None));
+        baseline
+            .models
+            .insert("antigravity".into(), choice("default", None));
         let mut read = request(directory.path(), baseline.clone(), None, None);
         read.purpose = Purpose::Commit;
         let mut snapshot = apply(read).unwrap();
         for provider in ["claude", "antigravity", "codex", "copilot"] {
-            let mut selected = snapshot["settings"].clone();
-            selected["provider"] = json!(provider);
+            let mut selected = snapshot.settings.clone();
+            selected.provider = Some(provider.into());
             let mut save = request(
                 directory.path(),
                 baseline.clone(),
                 Some(selected),
-                snapshot["revision"].as_u64(),
+                Some(snapshot.revision),
             );
             save.purpose = Purpose::Commit;
             apply(save).unwrap();
             let mut read = request(directory.path(), baseline.clone(), None, None);
             read.purpose = Purpose::Commit;
             snapshot = apply(read).unwrap();
-            assert_eq!(snapshot["settings"]["provider"], provider);
+            assert_eq!(snapshot.settings.provider.as_deref(), Some(provider));
         }
     }
 
@@ -233,12 +263,18 @@ mod tests {
     #[test]
     fn saved_settings_without_provider_resolve_the_registry_default() {
         let directory = tempfile::tempdir().unwrap();
-        let legacy =
-            json!({"auto_compaction": {"enabled": false, "threshold_tokens": 64000}, "models": {}});
+        let legacy = Preferences {
+            auto_compaction: AutoCompaction {
+                enabled: false,
+                threshold_tokens: 64000,
+            },
+            models: BTreeMap::new(),
+            provider: None,
+        };
         apply(request(directory.path(), defaults(), Some(legacy), Some(0))).unwrap();
         let result = apply(request(directory.path(), defaults(), None, None)).unwrap();
-        assert_eq!(result["settings"]["provider"], "codex");
-        assert_eq!(result["settings"]["auto_compaction"]["enabled"], false);
+        assert_eq!(result.settings.provider.as_deref(), Some("codex"));
+        assert!(!result.settings.auto_compaction.enabled);
     }
 
     /// A chosen Background provider survives later saves that change other preferences.
@@ -246,12 +282,12 @@ mod tests {
     fn saved_provider_survives_later_saves() {
         let directory = tempfile::tempdir().unwrap();
         let mut chosen = defaults();
-        chosen["provider"] = json!("copilot");
+        chosen.provider = Some("copilot".into());
         let saved = apply(request(directory.path(), defaults(), Some(chosen), Some(0))).unwrap();
-        let mut changed = saved["settings"].clone();
-        changed["auto_compaction"]["enabled"] = json!(false);
-        changed.as_object_mut().unwrap().remove("provider");
-        let revision = saved["revision"].as_u64();
+        let mut changed = saved.settings.clone();
+        changed.auto_compaction.enabled = false;
+        changed.provider = None;
+        let revision = Some(saved.revision);
         let result = apply(request(
             directory.path(),
             defaults(),
@@ -259,7 +295,7 @@ mod tests {
             revision,
         ))
         .unwrap();
-        assert_eq!(result["settings"]["provider"], "copilot");
+        assert_eq!(result.settings.provider.as_deref(), Some("copilot"));
     }
 
     /// A provider that cannot run Background sessions fails loudly instead of being reset.
@@ -267,7 +303,7 @@ mod tests {
     fn unsupported_provider_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let mut chosen = defaults();
-        chosen["provider"] = json!("antigravity");
+        chosen.provider = Some("antigravity".into());
         let error = apply(request(directory.path(), defaults(), Some(chosen), Some(0)))
             .expect_err("antigravity cannot run Background sessions");
         assert!(

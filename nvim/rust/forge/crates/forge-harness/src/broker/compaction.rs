@@ -328,18 +328,25 @@ impl HarnessBroker {
             id: compaction.id.clone(),
             request: self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
         };
-        self.trace.record(
-            &self.session.id,
-            "compaction.started",
-            json!({
-                "operation_id":compaction.id,
-                "manual":compaction.manual,
-                "background":self.session.background,
-                "context_tokens":compaction.result.context_tokens_before,
-                "context_capacity":self.session.context_usage.as_ref().map(|usage| usage.size),
-                "threshold_tokens":self.session.auto_compaction.threshold_tokens,
-            }),
-        );
+        self.trace.record(&self.session.id, "compaction.started", {
+            #[derive(Serialize)]
+            struct CompactionStarted<'a> {
+                operation_id: &'a str,
+                manual: bool,
+                background: bool,
+                context_tokens: Option<u64>,
+                context_capacity: Option<u64>,
+                threshold_tokens: u64,
+            }
+            CompactionStarted {
+                operation_id: &compaction.id,
+                manual: compaction.manual,
+                background: self.session.background,
+                context_tokens: compaction.result.context_tokens_before,
+                context_capacity: self.session.context_usage.as_ref().map(|usage| usage.size),
+                threshold_tokens: self.session.auto_compaction.threshold_tokens,
+            }
+        });
         let interrupted = if let Some(id) = interrupted {
             let presentation = self
                 .presentation

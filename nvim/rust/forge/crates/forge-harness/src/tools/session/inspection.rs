@@ -18,7 +18,7 @@ use crate::storage::inspection::SessionReader;
 use crate::turn::{MessageDelivery, MessageKind, MessageState};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
@@ -27,6 +27,165 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+
+#[derive(Serialize)]
+struct SessionListing<'a> {
+    session_id: &'a str,
+    title: &'a str,
+    workspace: &'a str,
+    repository_id: Option<String>,
+    updated_at_ms: i64,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "matched_field", rename_all = "snake_case")]
+enum SearchMatch<'a> {
+    Title {
+        session_id: &'a str,
+        workspace: &'a str,
+        excerpt: String,
+    },
+    Messages {
+        session_id: &'a str,
+        workspace: &'a str,
+        exchange_id: &'a str,
+        excerpt: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        history: Option<HistoryDisposition>,
+    },
+}
+
+#[derive(Serialize)]
+struct Unavailable<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    unavailable: &'static str,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ExchangeActivity<'a> {
+    Commentary {
+        turn_id: &'a str,
+        text: &'a str,
+    },
+    Tool {
+        turn_id: &'a str,
+        tool_call_id: &'a str,
+        name: &'a str,
+        status: &'a str,
+    },
+    Approval {
+        event: &'a forge_exchange::approval::PermissionApprovalEvent,
+    },
+    Check {
+        run_id: &'a str,
+        state: &'a forge_checks::CheckState,
+    },
+    SessionEvent {
+        id: &'a str,
+        detail: &'a forge_exchange::timeline::SessionEventKind,
+    },
+    Agent {
+        agent_id: &'a str,
+        exchange_id: &'a str,
+        task: &'a str,
+    },
+    Question {
+        id: &'a str,
+        question: &'a forge_plan::PlanQuestionSet,
+        answer: Option<&'a str>,
+    },
+}
+
+#[derive(Serialize)]
+struct ToolDetail<'a> {
+    session_id: &'a str,
+    exchange_id: &'a str,
+    turn_id: &'a str,
+    tool_call_id: &'a str,
+    name: &'a str,
+    status: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<&'a forge_provider_api::ToolDiagnostic>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "field", rename_all = "snake_case")]
+enum ToolField<'a> {
+    Input {
+        unavailable: bool,
+        reason: &'static str,
+    },
+    NormalizedChanges {
+        value: &'a forge_provider_api::ProviderChangeSet,
+    },
+}
+
+#[derive(Serialize)]
+struct InspectionStatus<'a> {
+    session_id: &'a str,
+    workspace: &'a str,
+    approval_mode: crate::session::ApprovalMode,
+    access: &'a crate::session::AccessPolicy,
+    task: Option<TaskSummary<'a>>,
+    observation: &'static str,
+}
+
+#[derive(Serialize)]
+struct TaskSummary<'a> {
+    revision: &'a crate::task::TaskRevision,
+    kind: crate::task::TaskKind,
+    status: crate::task::TaskStatus,
+    title: &'a str,
+}
+
+#[derive(Serialize)]
+struct SessionConfig<'a> {
+    #[serde(flatten)]
+    status: InspectionStatus<'a>,
+    settings: crate::settings::PortableSettings,
+    input_timeouts: InputTimeouts,
+    permissions: &'a crate::permissions::document::PermissionDocument,
+    locations: Locations<'a>,
+}
+
+#[derive(Serialize)]
+struct InputTimeouts {
+    approval_timeout: crate::session::InputTimeout,
+    tool_timeout: crate::session::InputTimeout,
+}
+
+#[derive(Serialize)]
+struct Locations<'a> {
+    config_directory: Option<PathBuf>,
+    forge_rust: Option<PathBuf>,
+    forge_lua: Option<PathBuf>,
+    documentation: Option<PathBuf>,
+    permissions: &'a str,
+    sessions_database: PathBuf,
+    settings_database: PathBuf,
+    project_checks: PathBuf,
+    session_log: String,
+}
+
+#[derive(Serialize)]
+struct ExchangeSummary<'a> {
+    session_id: &'a str,
+    exchange_id: Cow<'a, str>,
+    messages: Vec<ConversationMessage<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<ExchangeState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_answer_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<HistoryDisposition>,
+}
+
+fn removed_history(disposition: HistoryDisposition) -> Option<HistoryDisposition> {
+    (disposition != HistoryDisposition::Current).then_some(disposition)
+}
 
 /// Owns authenticated history reads and immutable continuation files for one root turn.
 pub(crate) struct HarnessInspectionScope {
@@ -248,39 +407,68 @@ impl HarnessInspectionScope {
             let mut unavailable_inputs = false;
             reader.sessions(|session| {
                 self.check(name)?;
-                if !self.allowed(&session.workspace)? { return Ok(()); }
-                if input.session_id.as_ref().is_some_and(|id| id!=&session.id)
-                    || input.workspace.as_ref().is_some_and(|workspace|!crate::workspace::same(workspace,&session.workspace)) {
+                if !self.allowed(&session.workspace)? {
                     return Ok(());
                 }
-                let repository_id=repository_id(&session.workspace)?;
-                if input.repository_id.as_ref().is_some_and(|id|Some(id)!=repository_id.as_ref()) { return Ok(()); }
+                if input
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| id != &session.id)
+                    || input.workspace.as_ref().is_some_and(|workspace| {
+                        !crate::workspace::same(workspace, &session.workspace)
+                    })
+                {
+                    return Ok(());
+                }
+                let repository_id = repository_id(&session.workspace)?;
+                if input
+                    .repository_id
+                    .as_ref()
+                    .is_some_and(|id| Some(id) != repository_id.as_ref())
+                {
+                    return Ok(());
+                }
                 page.workspace.push(session.workspace.clone());
-                if name=="harness_session_list" {
-                    page.push(json!({"session_id":session.id,"title":session.name,
-                        "workspace":session.workspace,"repository_id":repository_id,"updated_at_ms":session.updated_at_ms}))?;
+                if name == "harness_session_list" {
+                    page.push(SessionListing {
+                        session_id: &session.id,
+                        title: &session.name,
+                        workspace: &session.workspace,
+                        repository_id,
+                        updated_at_ms: session.updated_at_ms,
+                    })?;
                 } else {
-                    let query=input.query.as_deref().context("search requires query")?;
-                    ensure!(!query.trim().is_empty(),"search query must not be empty");
-                    let search=input.search_in.clone().unwrap_or_else(||vec!["messages".into()]);
-                    unavailable_inputs|=search.iter().any(|field|field=="tool_inputs");
-                    if search.iter().any(|field|field=="messages")
-                        && let Some(excerpt)=excerpt(&session.name,query) {
-                        page.push(json!({"session_id":session.id,"workspace":session.workspace,
-                            "matched_field":"title","excerpt":excerpt}))?;
+                    let query = input.query.as_deref().context("search requires query")?;
+                    ensure!(!query.trim().is_empty(), "search query must not be empty");
+                    let search = input
+                        .search_in
+                        .clone()
+                        .unwrap_or_else(|| vec!["messages".into()]);
+                    unavailable_inputs |= search.iter().any(|field| field == "tool_inputs");
+                    if search.iter().any(|field| field == "messages")
+                        && let Some(excerpt) = excerpt(&session.name, query)
+                    {
+                        page.push(SearchMatch::Title {
+                            session_id: &session.id,
+                            workspace: &session.workspace,
+                            excerpt,
+                        })?;
                     }
                     reader.exchanges(&session, |section| {
                         self.check(name)?;
                         let section_id = section.id();
                         let disposition = section.exchange.disposition();
-                        if search.iter().any(|field|field=="messages") {
+                        if search.iter().any(|field| field == "messages") {
                             let (messages, _) = conversation(&section);
                             for message in messages {
-                                if let Some(excerpt)=excerpt(message.text(),query) {
-                                    let mut hit=json!({"session_id":session.id,"exchange_id":section_id,
-                                        "workspace":session.workspace,"matched_field":"messages","excerpt":excerpt});
-                                    mark_history(&mut hit, disposition);
-                                    page.push(hit)?;
+                                if let Some(excerpt) = excerpt(message.text(), query) {
+                                    page.push(SearchMatch::Messages {
+                                        session_id: &session.id,
+                                        workspace: &session.workspace,
+                                        exchange_id: &section_id,
+                                        excerpt,
+                                        history: removed_history(disposition),
+                                    })?;
                                 }
                             }
                         }
@@ -290,14 +478,14 @@ impl HarnessInspectionScope {
                 Ok(())
             })?;
             if unavailable_inputs {
-                page.push(json!({"unavailable":"tool_inputs","reason":"Structured tool inputs are not retained in exchange storage. Use session logs for diagnostic metadata."}))?;
+                page.push(Unavailable{session_id:None,unavailable:"tool_inputs",reason:"Structured tool inputs are not retained in exchange storage. Use session logs for diagnostic metadata."})?;
             }
         } else {
             let session = self.selected(&reader, input.session_id.as_deref())?;
             page.workspace.push(session.workspace.clone());
             match name {
-                "harness_config" => page.push(self.config(&reader, &session)?)?,
-                "harness_session_status" => page.push(self.status(&reader, &session)?)?,
+                "harness_config" => page.push(self.config(&session)?)?,
+                "harness_session_status" => page.push(self.status(&session))?,
                 // A rolled-back exchange left the conversation, so the list omits it; a direct
                 // read or a search still finds it, marked with its history disposition.
                 "harness_session_exchange_list" => reader.exchanges(&session, |section| {
@@ -305,7 +493,7 @@ impl HarnessInspectionScope {
                     if section.exchange.disposition() != HistoryDisposition::Current {
                         return Ok(());
                     }
-                    page.push(exchange_summary(section))
+                    page.push(exchange_summary(&section))
                 })?,
                 "harness_session_exchange" => {
                     let exchange = reader.exchange(
@@ -315,7 +503,7 @@ impl HarnessInspectionScope {
                             .as_deref()
                             .context("exchange_id is required")?,
                     )?;
-                    page.push(exchange_summary(ConversationSection::whole(&exchange)))?;
+                    page.push(exchange_summary(&ConversationSection::whole(&exchange)))?;
                     let response = exchange.response().map(|(_, message)| message);
                     for turn in &exchange.turn {
                         for message in turn.messages() {
@@ -328,39 +516,63 @@ impl HarnessInspectionScope {
                                 && (earlier_answer || live_commentary)
                                 && !message.text().trim().is_empty()
                             {
-                                page.push(json!({"kind":"commentary","turn_id":turn.id(),
-                                    "text":message.text()}))?;
+                                page.push(ExchangeActivity::Commentary {
+                                    turn_id: turn.id(),
+                                    text: message.text(),
+                                })?;
                             }
                         }
                     }
                     for turn in &exchange.turn {
                         for tool in exchange.tools_for_turn(turn.id()) {
-                            page.push(
-                                json!({"kind":"tool","turn_id":turn.id(),"tool_call_id":tool.id,
-                            "name":tool.title,"status":tool.status}),
-                            )?;
+                            page.push(ExchangeActivity::Tool {
+                                turn_id: turn.id(),
+                                tool_call_id: &tool.id,
+                                name: &tool.title,
+                                status: &tool.status,
+                            })?;
                         }
                     }
                     for decision in &exchange.approval_resolution {
-                        page.push(json!({"kind":"approval","event":decision}))?;
+                        page.push(ExchangeActivity::Approval { event: decision })?;
                     }
                     for run in exchange.checks() {
-                        page.push(json!({"kind":"check","run_id":run.id,"state":run.state}))?;
+                        page.push(ExchangeActivity::Check {
+                            run_id: &run.id,
+                            state: &run.state,
+                        })?;
                     }
                     for node in &exchange.node_list {
                         match node {
                             ExchangeNode::TimelineEvent { event } => match event.as_ref() {
-                                crate::timeline::TimelineEvent::Check { .. } =>
-                                    anyhow::bail!("exchange checks must belong to commentary"),
-                                crate::timeline::TimelineEvent::Session { event } =>
-                                    page.push(json!({"kind":"session_event","id":event.id,"detail":event.detail}))?,
+                                crate::timeline::TimelineEvent::Check { .. } => {
+                                    anyhow::bail!("exchange checks must belong to commentary")
+                                }
+                                crate::timeline::TimelineEvent::Session { event } => {
+                                    page.push(ExchangeActivity::SessionEvent {
+                                        id: &event.id,
+                                        detail: &event.detail,
+                                    })?
+                                }
                             },
-                            ExchangeNode::AgentReference { agent } =>
-                                page.push(json!({"kind":"agent","agent_id":agent.child_agent_id,
-                                    "exchange_id":agent.child_exchange_id,"task":agent.task}))?,
-                            ExchangeNode::QuestionPresented { id,question,answer } =>
-                                page.push(json!({"kind":"question","id":id,"question":question,"answer":answer}))?,
-                            _=>{}
+                            ExchangeNode::AgentReference { agent } => {
+                                page.push(ExchangeActivity::Agent {
+                                    agent_id: &agent.child_agent_id,
+                                    exchange_id: &agent.child_exchange_id,
+                                    task: &agent.task,
+                                })?
+                            }
+
+                            ExchangeNode::QuestionPresented {
+                                id,
+                                question,
+                                answer,
+                            } => page.push(ExchangeActivity::Question {
+                                id,
+                                question,
+                                answer: answer.as_deref(),
+                            })?,
+                            _ => {}
                         }
                     }
                 }
@@ -392,13 +604,21 @@ impl HarnessInspectionScope {
                         "tool occurrence is missing or ambiguous. Select its turn_id"
                     );
                     let (turn, tool) = candidates[0];
-                    let mut detail = json!({"session_id":session.id,"exchange_id":exchange.id,
-                        "turn_id":turn.id(),"tool_call_id":tool.id,"name":tool.title,"status":tool.status});
+                    let mut detail = ToolDetail {
+                        session_id: &session.id,
+                        exchange_id: &exchange.id,
+                        turn_id: turn.id(),
+                        tool_call_id: &tool.id,
+                        name: &tool.title,
+                        status: &tool.status,
+                        diagnostic: None,
+                    };
+
                     if let Some(crate::provider::ToolOutcome::Failed { diagnostic }) = exchange
                         .tool_execution(turn.id(), &tool.id)
                         .and_then(|execution| execution.outcome.as_ref())
                     {
-                        detail["diagnostic"] = serde_json::to_value(diagnostic)?;
+                        detail.diagnostic = Some(diagnostic);
                     }
                     page.push(detail)?;
                     for field in input
@@ -407,8 +627,14 @@ impl HarnessInspectionScope {
                         .unwrap_or_else(|| vec!["normalized_changes".into()])
                     {
                         match field.as_str() {
-                            "input" => page.push(json!({"field":"input","unavailable":true,"reason":"Structured input was not retained"}))?,
-                            "normalized_changes" => page.push(json!({"field":"normalized_changes","value":tool.change}))?,
+                            "input" => page.push(ToolField::Input {
+                                unavailable: true,
+                                reason: "Structured input was not retained",
+                            })?,
+                            "normalized_changes" => page.push(ToolField::NormalizedChanges {
+                                value: &tool.change,
+                            })?,
+
                             _ => anyhow::bail!("unknown tool field"),
                         }
                     }
@@ -436,17 +662,9 @@ impl HarnessInspectionScope {
     }
 
     fn page_response(&self, id: &str, page: &mut InspectionPage, offset: u64) -> Result<String> {
-        let mut value = page.read(offset, || self.check_active())?;
+        let response = page.read(id, offset, || self.check_active())?;
         self.check_active()?;
-        let next = value
-            .as_object_mut()
-            .unwrap()
-            .remove("next_offset")
-            .and_then(|offset| offset.as_u64());
-        if let Some(offset) = next {
-            value["next_cursor"] = json!(format!("{id}:{offset}"));
-        }
-        Ok(serde_json::to_string(&value)?)
+        Ok(response)
     }
 
     fn selected(&self, reader: &SessionReader, id: Option<&str>) -> Result<HarnessSession> {
@@ -463,41 +681,63 @@ impl HarnessInspectionScope {
         Ok(session)
     }
 
-    fn status(&self, reader: &SessionReader, session: &HarnessSession) -> Result<Value> {
-        Ok(
-            json!({"session_id":session.id,"workspace":session.workspace,
-            "approval_mode":session.approval_mode,"access":session.access,
-            "task":reader.task(session)?,"observation":if session.id==self.session.id {"authenticated_turn_start"} else {"last_persisted"}}),
-        )
+    fn status<'a>(&self, session: &'a HarnessSession) -> InspectionStatus<'a> {
+        InspectionStatus {
+            session_id: &session.id,
+            workspace: &session.workspace,
+            approval_mode: session.approval_mode,
+            access: &session.access,
+            task: session.active_task.as_ref().map(|task| TaskSummary {
+                revision: &task.revision,
+                kind: task.kind(),
+                status: task.status(),
+                title: task.title(),
+            }),
+            observation: if session.id == self.session.id {
+                "authenticated_turn_start"
+            } else {
+                "last_persisted"
+            },
+        }
     }
 
-    fn config(&self, reader: &SessionReader, session: &HarnessSession) -> Result<Value> {
+    fn config<'a>(&'a self, session: &'a HarnessSession) -> Result<SessionConfig<'a>> {
         let settings = SettingsStore::read_only(&self.data_root)?;
         let snapshot = settings.get(&session.workspace, &session.id, &session.provider)?;
         let root = settings.catalog_root()?;
         let source = root.as_ref().map(|root| root.join("nvim"));
-        let mut result = self.status(reader, session)?;
-        result["settings"] = serde_json::to_value(&snapshot.desired)?;
-        result["settings"]["session_tools"] = json!(snapshot.desired.session_tools.unwrap_or(true));
-        result["settings"]["automatic_checks"] = json!(snapshot.desired.automatic_checks_enabled());
-        result["settings"]["check_timing"] =
-            json!(snapshot.desired.check_timing.unwrap_or_default());
-        result["settings"]["check_editing"] =
-            json!(snapshot.desired.check_editing.unwrap_or(false));
-        result["settings"]["lsp_tools"] = json!(snapshot.desired.lsp_tools.unwrap_or(false));
-        result["settings"]["subagent_tools"] =
-            json!(snapshot.desired.subagent_tools.unwrap_or(false));
-        result["settings"]["subagent_limit"] =
-            json!(snapshot.desired.subagent_limit.unwrap_or_default());
-        result["input_timeouts"] = json!({"approval_timeout":session.approval_timeout,"tool_timeout":snapshot.desired.tool_timeout.unwrap_or(session.tool_timeout)});
-        result["permissions"] = serde_json::to_value(&self.policy.document)?;
-        result["locations"] = json!({"config_directory":root,"forge_rust":source.as_ref().map(|root|root.join("rust/forge")),
-            "forge_lua":source.as_ref().map(|root|root.join("lua/forge")),
-            "documentation":source.as_ref().map(|root|root.join("contributing/forge/README.md")),
-            "permissions":self.permission_path,"sessions_database":crate::storage::state::database(&self.data_root),
-            "settings_database":self.data_root.join("settings.db"),"project_checks":Path::new(&session.workspace).join(crate::checks::CHECK_CONFIG_PATH),
-            "session_log":self.trace.session_status(&session.id).path});
-        Ok(result)
+        let mut settings = snapshot.desired;
+        settings.session_tools.get_or_insert(true);
+        settings.automatic_checks = Some(settings.automatic_checks_enabled());
+        settings.check_timing.get_or_insert_default();
+        settings.check_editing.get_or_insert(false);
+        settings.lsp_tools.get_or_insert(false);
+        settings.subagent_tools.get_or_insert(false);
+        settings.subagent_limit.get_or_insert_default();
+        let input_timeouts = InputTimeouts {
+            approval_timeout: session.approval_timeout,
+            tool_timeout: settings.tool_timeout.unwrap_or(session.tool_timeout),
+        };
+        let locations = Locations {
+            config_directory: root,
+            forge_rust: source.as_ref().map(|root| root.join("rust/forge")),
+            forge_lua: source.as_ref().map(|root| root.join("lua/forge")),
+            documentation: source
+                .as_ref()
+                .map(|root| root.join("contributing/forge/README.md")),
+            permissions: &self.permission_path,
+            sessions_database: crate::storage::state::database(&self.data_root),
+            settings_database: self.data_root.join("settings.db"),
+            project_checks: Path::new(&session.workspace).join(crate::checks::CHECK_CONFIG_PATH),
+            session_log: self.trace.session_status(&session.id).path,
+        };
+        Ok(SessionConfig {
+            status: self.status(session),
+            settings,
+            input_timeouts,
+            permissions: &self.policy.document,
+            locations,
+        })
     }
 
     /// Retain finite log segments for incremental reads of at most the requested entry count.
@@ -524,7 +764,11 @@ impl HarnessInspectionScope {
                     .unwrap_or(NonZeroUsize::new(1000).expect("default log page size is positive")),
             );
         } else {
-            page.push(json!({"session_id":session.id,"unavailable":"logs","reason":"No retained session log"}))?;
+            page.push(Unavailable {
+                session_id: Some(&session.id),
+                unavailable: "logs",
+                reason: "No retained session log",
+            })?;
         }
         Ok(())
     }
@@ -602,29 +846,17 @@ fn conversation<'source>(
     (std::iter::once(opening).chain(messages), response.is_some())
 }
 
-fn exchange_summary(section: ConversationSection<'_>) -> Value {
-    let (messages, has_response) = conversation(&section);
-    let mut value = json!({
-        "session_id": section.exchange.session_id,
-        "exchange_id": section.id(),
-        "messages": messages.collect::<Vec<_>>(),
-    });
-    mark_history(&mut value, section.exchange.disposition());
-    if section.state() != ExchangeState::Complete {
-        value["state"] = json!(section.state());
-    }
-    if !has_response {
-        value["final_answer_available"] = json!(false);
-    }
-    value
-}
-
-/// Mark a result that describes an exchange a rollback removed from the conversation.
-fn mark_history(value: &mut Value, disposition: HistoryDisposition) {
-    match disposition {
-        HistoryDisposition::Current => {}
-        HistoryDisposition::RolledBack => value["history"] = json!("rolled_back"),
-        HistoryDisposition::Superseded => value["history"] = json!("superseded"),
+fn exchange_summary<'source>(
+    section: &'source ConversationSection<'source>,
+) -> ExchangeSummary<'source> {
+    let (messages, has_response) = conversation(section);
+    ExchangeSummary {
+        session_id: &section.exchange.session_id,
+        exchange_id: section.id(),
+        messages: messages.collect(),
+        state: (section.state() != ExchangeState::Complete).then(|| section.state()),
+        final_answer_available: (!has_response).then_some(false),
+        history: removed_history(section.exchange.disposition()),
     }
 }
 

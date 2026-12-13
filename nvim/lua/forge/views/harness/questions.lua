@@ -1,8 +1,8 @@
+local rpc = require("forge.rpc")
 local M = {}
 
 local picker = require("forge.views.picker")
 local config = require("forge.infra.config")
-local client = require("forge.client")
 
 ---@class ForgeQuestionView
 ---@field revision integer
@@ -77,10 +77,10 @@ local function submit(state, question, action, attachments)
       apply_answer_reply(state, result)
     end
   end
-  client.request({ session_id = session_id, method = "session.active.question.answer", params = {
+  rpc.active.question_answer(session_id, {
     command = { operation_id = operation, question_id = question.id, revision = question.content.revision,
       action = action, attachments = attachments },
-  } }, receive)
+  }, receive)
 end
 
 ---Answer every pending question with a composer message, as an **Other…** answer.
@@ -107,8 +107,7 @@ function M.answer_pending_from_composer(state, text, attachments, completed)
   state.question_answer_state = { answers = {} }
   local session_id = state.session.id
   if picker.is_open("questions") and active_state == state then picker.close(true, "user") end
-  client.request({ session_id = session_id, method = "session.active.question.answer_batch",
-    params = { operation_id = require("forge.command").identity(), answers = answers } }, function(result, failure)
+  rpc.active.question_answer_batch(session_id, { operation_id = require("forge.command").identity(), answers = answers }, function(result, failure)
     if not state.session or state.session.id ~= session_id then return completed(failure) end
     if failure then
       require("forge.infra.notifications").error(failure, "Harness questions")
@@ -169,7 +168,7 @@ local function stage_answer(state, question, action, attachments)
   -- keys: those typed right after the submit key reach the window and mode it returns to. A
   -- failed save keeps the drafts, and reopening the questions shows the failure beside them.
   if picker.is_open("questions") and active_state == state then picker.close(true, "user") end
-  client.request({ session_id = session_id, method = "session.active.question.answer_batch", params = request }, function(result, failure)
+  rpc.active.question_answer_batch(session_id, request, function(result, failure)
     drafts.saving = false
     if failure then drafts.failure = failure end
     if not state.session or state.session.id ~= session_id or state.question_answer_state ~= drafts then return end

@@ -8,9 +8,9 @@ use crate::broker::{ActiveElicitation, ElicitationOwner};
 use super::{PlanElicitation, PlanQuestionResponse};
 
 /// Select the persisted question source without exposing storage paths to callers.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PlanQuestionOwner {
+pub enum PlanQuestionOwner {
     /// The question set belongs to one exchange's persisted workflow state.
     Interaction,
     /// The question set belongs to the selected plan's planning decisions.
@@ -101,14 +101,14 @@ enum AnswerReceipt {
 /// Retain one validated answer and the exact old receipt representation for safe retries.
 #[derive(Clone)]
 pub(crate) struct PlanQuestionAnswerRequest {
-    request: RawPlanQuestionAnswer,
+    request: AnswerPlanQuestion,
     receipt: Value,
 }
 
 impl PlanQuestionAnswerRequest {
     /// Parse immutable target authority once while preserving existing request-receipt identity.
     pub(crate) fn parse(receipt: Value) -> Result<Self, PlanQuestionAnswerError> {
-        let request = RawPlanQuestionAnswer::deserialize(&receipt)
+        let request = AnswerPlanQuestion::deserialize(&receipt)
             .map_err(PlanQuestionAnswerError::InvalidRequest)?;
         if [
             request.operation_id.as_str(),
@@ -288,7 +288,7 @@ impl PlanQuestionAnswerCommit {
     ) -> Result<Self, PlanQuestionAnswerError> {
         let receipt: Value =
             serde_json::from_str(encoded).map_err(PlanQuestionAnswerError::ReceiptCodec)?;
-        let stored: StoredAnswerCommit = serde_json::from_value(receipt.clone())
+        let stored = PlanAnswerReceipt::deserialize(&receipt)
             .map_err(PlanQuestionAnswerError::ReceiptCodec)?;
         let expected = Self::new(request, stored.active_elicitation.elicitation.clone())
             .map_err(|_| PlanQuestionAnswerError::ReceiptMismatch)?;
@@ -310,7 +310,13 @@ impl PlanQuestionAnswerCommit {
     pub(crate) fn notification_payload(&self) -> Result<Value, serde_json::Error> {
         match &self.receipt {
             AnswerReceipt::Current => serde_json::to_value(&self.active_elicitation),
-            AnswerReceipt::Historical(receipt) => Ok(receipt["active_elicitation"].clone()),
+            AnswerReceipt::Historical(receipt) => {
+                #[derive(Deserialize)]
+                struct HistoricalNotification {
+                    active_elicitation: Value,
+                }
+                HistoricalNotification::deserialize(receipt).map(|notice| notice.active_elicitation)
+            }
         }
     }
 }
@@ -341,28 +347,36 @@ struct AnswerCommitFields<'answer> {
     active_elicitation: &'answer ActiveElicitation,
 }
 
-#[derive(Clone, Deserialize)]
-struct RawPlanQuestionAnswer {
-    operation_id: String,
-    target: RawQuestionTarget,
-    question_id: String,
-    response: PlanQuestionResponse,
-    #[serde(default)]
-    attachments: Vec<crate::attachment::AttachmentSelection>,
-    #[serde(default)]
-    answer_order: Option<(String, u64)>,
+/// Send an answer to a specific review, plan or interaction revision.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct AnswerPlanQuestion {
+    pub operation_id: String,
+    pub target: PlanQuestionTarget,
+    pub question_id: String,
+    pub response: PlanQuestionResponse,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachment::AttachmentSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_order: Option<(String, u64)>,
 }
 
-#[derive(Clone, Deserialize)]
-struct RawQuestionTarget {
-    owner: PlanQuestionOwner,
-    id: String,
-    set_id: String,
-    revision: u32,
+impl forge_protocol::RpcRequest for AnswerPlanQuestion {
+    const METHOD: &'static str = "session.active.question.answer";
+    type Response = PlanAnswerReceipt;
 }
 
+/// Address the exact question set shown to the user.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct PlanQuestionTarget {
+    pub owner: PlanQuestionOwner,
+    pub id: String,
+    pub set_id: String,
+    pub revision: u32,
+}
+
+/// Read the original response without rewriting historical receipt fields.
 #[derive(Deserialize)]
-struct StoredAnswerCommit {
-    operation_id: String,
-    active_elicitation: ActiveElicitation,
+pub struct PlanAnswerReceipt {
+    pub operation_id: String,
+    pub active_elicitation: ActiveElicitation,
 }

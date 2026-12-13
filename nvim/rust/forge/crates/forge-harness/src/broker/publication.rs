@@ -1,6 +1,6 @@
 use crate::provider::ScopeOwner;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::provider::PermissionApprovalEvent;
 use crate::provider::{HarnessEvent, ProviderEvent};
@@ -20,14 +20,20 @@ impl super::HarnessBroker {
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .complete_submission(&document, token, admitted)?
         } else {
-            Some(
-                json!({"document":null,"token":token,"state":if admitted { "accepted" } else { "rejected" }}),
-            )
+            Some(SubmissionUpdate {
+                document: None,
+                token,
+                state: if admitted {
+                    SendAttemptState::Accepted
+                } else {
+                    SendAttemptState::Rejected
+                },
+            })
         };
         Ok(match transition {
-            Some(transition) => super::AppliedProviderEvent::Update(SessionUpdate::Submission {
-                transition: serde_json::from_value(transition)?,
-            }),
+            Some(transition) => {
+                super::AppliedProviderEvent::Update(SessionUpdate::Submission { transition })
+            }
             None => super::AppliedProviderEvent::None,
         })
     }
@@ -148,20 +154,7 @@ pub enum SessionUpdate {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SubmissionUpdate {
-    pub document: Option<String>,
-    pub token: u64,
-    pub state: SendAttemptState,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SendAttemptState {
-    Accepted,
-    Rejected,
-    Retracted,
-}
+pub use forge_session_view::presentation::{SendAttemptState, SubmissionUpdate};
 
 #[derive(Clone, Debug)]
 pub enum TimelineUpdate {
@@ -306,136 +299,213 @@ impl SessionUpdate {
     }
 }
 
-/// Add immutable host control ownership to the canonical permission payload.
-fn approval_payload(
-    owner: &crate::provider::ThreadOwner,
-    execution_kind: crate::provider::ApprovalExecutionKind,
-    request: &impl Serialize,
-) -> Result<Value, serde_json::Error> {
-    let mut value = serde_json::to_value(request)?;
-    value["execution_owner"] = serde_json::to_value(owner)?;
-    value["execution_kind"] = serde_json::to_value(execution_kind)?;
-    Ok(value)
+/// Serialize the client-facing envelope once, after selecting the update's concrete data.
+#[derive(Serialize)]
+struct Notification<'a, Data> {
+    kind: &'static str,
+    text: Option<&'a str>,
+    data: Data,
 }
 
+#[derive(Serialize)]
+struct Approval<'a, Request> {
+    execution_owner: &'a crate::provider::ThreadOwner,
+    execution_kind: crate::provider::ApprovalExecutionKind,
+    #[serde(flatten)]
+    request: &'a Request,
+}
+
+#[derive(Serialize)]
+struct ConfigurationApplied<'a> {
+    snapshot: &'a super::BrokerSnapshot,
+    operation_id: &'a Option<String>,
+}
+
+#[derive(Serialize)]
+struct ResolvedRuntime<'a> {
+    session_id: &'a str,
+    provider: &'a str,
+    model: &'a Option<String>,
+}
+
+#[derive(Serialize)]
+struct TimelineNode<'a> {
+    node: PromptNode<'a>,
+}
+#[derive(Serialize)]
+struct PromptNode<'a> {
+    prompt: &'a Option<Box<crate::exchange::ExchangeInput>>,
+}
+#[derive(Serialize)]
+struct TimelineWait<'a> {
+    exchange_id: &'a str,
+    wait: &'a Option<crate::exchange::ActiveWait>,
+}
+
+#[derive(Serialize)]
+struct CleanupNotice<'a> {
+    operation_id: &'a str,
+    policy: &'static str,
+    state: &'static str,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct DiagnosticDetails<'a> {
+    kind: forge_provider_api::ProviderFailureKind,
+    severity: DiagnosticSeverity,
+    scope: &'a crate::provider::EventScope,
+    native_scope: &'a forge_provider_api::WarningScope,
+}
+
+#[derive(Serialize)]
+struct CheckFailure<'a> {
+    run_id: &'a str,
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChecksChanged {}
+
 pub fn encode_session_update(update: &SessionUpdate) -> Result<Value, serde_json::Error> {
-    let (kind, text, data) = match update {
-        SessionUpdate::ChecksChanged => ("checks_changed", None, json!({})),
-        SessionUpdate::Terminals { inventory } => (
+    fn notify(
+        kind: &'static str,
+        text: Option<&str>,
+        data: impl Serialize,
+    ) -> Result<Value, serde_json::Error> {
+        serde_json::to_value(Notification { kind, text, data })
+    }
+    match update {
+        SessionUpdate::ChecksChanged => notify("checks_changed", None, ChecksChanged {}),
+        SessionUpdate::Terminals { inventory } => notify(
             "terminals_changed",
             None,
-            serde_json::to_value(
-                crate::provider::terminal_status::BackgroundTerminalStatus::from_inventory(
-                    inventory.clone(),
-                ),
-            )?,
+            crate::provider::terminal_status::BackgroundTerminalStatus::from_inventory(
+                inventory.clone(),
+            ),
         ),
         SessionUpdate::ExecutionState { snapshot } => {
-            ("execution_state", None, json!({"snapshot":snapshot}))
+            notify("execution_state", None, super::SessionChanged { snapshot })
         }
-        SessionUpdate::Submission { transition } => {
-            ("prompt_submission", None, serde_json::to_value(transition)?)
-        }
+        SessionUpdate::Submission { transition } => notify("prompt_submission", None, transition),
         SessionUpdate::Approval {
             execution_owner,
             execution_kind,
             update,
         } => match update.as_ref() {
-            PermissionApprovalEvent::Requested(request) => (
+            PermissionApprovalEvent::Requested(request) => notify(
                 "approval_requested",
                 None,
-                approval_payload(execution_owner, *execution_kind, request)?,
+                Approval {
+                    execution_owner,
+                    execution_kind: *execution_kind,
+                    request,
+                },
             ),
-            PermissionApprovalEvent::Resolved(request) => (
+            PermissionApprovalEvent::Resolved(request) => notify(
                 "approval_resolved",
                 None,
-                approval_payload(execution_owner, *execution_kind, request)?,
+                Approval {
+                    execution_owner,
+                    execution_kind: *execution_kind,
+                    request,
+                },
             ),
-            PermissionApprovalEvent::Cancelled(request) => (
+            PermissionApprovalEvent::Cancelled(request) => notify(
                 "approval_cancelled",
                 None,
-                approval_payload(execution_owner, *execution_kind, request)?,
+                Approval {
+                    execution_owner,
+                    execution_kind: *execution_kind,
+                    request,
+                },
             ),
         },
-        SessionUpdate::Agent { snapshot } => {
-            ("agent_updated", None, serde_json::to_value(snapshot)?)
-        }
+        SessionUpdate::Agent { snapshot } => notify("agent_updated", None, snapshot),
         SessionUpdate::Runtime {
             session_id,
             runtime,
-        } => (
+        } => notify(
             "runtime_resolved",
             None,
-            json!({"session_id":session_id,"provider":runtime.provider,"model":runtime.model}),
+            ResolvedRuntime {
+                session_id,
+                provider: &runtime.provider,
+                model: &runtime.model,
+            },
         ),
-        SessionUpdate::ContextUsage { usage } => {
-            ("context_usage", None, serde_json::to_value(usage)?)
-        }
-        SessionUpdate::ContextCompacted { snapshot } => {
-            ("context_compacted", None, serde_json::to_value(snapshot)?)
-        }
-        SessionUpdate::TurnStarted { address } => {
-            ("turn_started", None, serde_json::to_value(address)?)
-        }
+        SessionUpdate::ContextUsage { usage } => notify("context_usage", None, usage),
+        SessionUpdate::ContextCompacted { snapshot } => notify("context_compacted", None, snapshot),
+        SessionUpdate::TurnStarted { address } => notify("turn_started", None, address),
         SessionUpdate::Timeline { update } => match update {
-            TimelineUpdate::Node { prompt } => (
+            TimelineUpdate::Node { prompt } => notify(
                 "timeline_node_updated",
                 None,
-                json!({"node":{"prompt":prompt}}),
+                TimelineNode {
+                    node: PromptNode { prompt },
+                },
             ),
-            TimelineUpdate::Wait { exchange_id, wait } => (
+            TimelineUpdate::Wait { exchange_id, wait } => notify(
                 "timeline_wait_updated",
                 None,
-                json!({"exchange_id":exchange_id,"wait":wait}),
+                TimelineWait { exchange_id, wait },
             ),
         },
-        SessionUpdate::PlanProgress { progress } => (
-            "plan_execution_progress",
-            None,
-            serde_json::to_value(progress)?,
-        ),
-        SessionUpdate::DocumentChanged { patch } => return Ok(patch.notification()),
+        SessionUpdate::PlanProgress { progress } => {
+            notify("plan_execution_progress", None, progress)
+        }
+        SessionUpdate::DocumentChanged { patch } => Ok(patch.notification()),
         SessionUpdate::Configuration {
             snapshot,
             operation_id,
-            catalog: _,
-        } => (
+            ..
+        } => notify(
             "configuration_applied",
             None,
-            json!({"snapshot":snapshot,"operation_id":operation_id}),
+            ConfigurationApplied {
+                snapshot,
+                operation_id,
+            },
         ),
         SessionUpdate::CleanupProgress {
             operation_id,
             policy,
             progress,
-        } => (
-            "cleanup_progress",
-            Some(policy.message(*progress).to_owned()),
-            json!({
-                "operation_id": operation_id,
-                "policy": match policy {
-                    forge_provider_api::CleanupPolicy::Cancellation => "cancellation",
-                    forge_provider_api::CleanupPolicy::Close => "close",
+        } => {
+            let message = policy.message(*progress);
+            notify(
+                "cleanup_progress",
+                Some(message),
+                CleanupNotice {
+                    operation_id,
+                    policy: match policy {
+                        forge_provider_api::CleanupPolicy::Cancellation => "cancellation",
+                        forge_provider_api::CleanupPolicy::Close => "close",
+                    },
+                    state: match progress {
+                        forge_provider_api::CleanupProgress::Pending => "pending",
+                        forge_provider_api::CleanupProgress::TimedOut => "timed_out",
+                    },
+                    message,
                 },
-                "state": match progress {
-                    forge_provider_api::CleanupProgress::Pending => "pending",
-                    forge_provider_api::CleanupProgress::TimedOut => "timed_out",
-                },
-                "message": policy.message(*progress),
-            }),
-        ),
-        SessionUpdate::Diagnostic { diagnostic } => (
+            )
+        }
+        SessionUpdate::Diagnostic { diagnostic } => notify(
             "error",
-            Some(diagnostic.message.to_string()),
-            json!({"kind":diagnostic.kind,"severity":diagnostic.severity,"scope":diagnostic.scope,"native_scope":diagnostic.native_scope}),
+            Some(&diagnostic.message.to_string()),
+            DiagnosticDetails {
+                kind: diagnostic.kind,
+                severity: diagnostic.severity,
+                scope: &diagnostic.scope,
+                native_scope: &diagnostic.native_scope,
+            },
         ),
-        SessionUpdate::CheckFailure { run_id, error } => (
+        SessionUpdate::CheckFailure { run_id, error } => notify(
             "checks_configuration_error",
             None,
-            json!({"run_id":run_id,"error":error}),
+            CheckFailure { run_id, error },
         ),
-    };
-    Ok(json!({"kind":kind,"text":text,"data":data}))
+    }
 }
 
 /// Translate one committed update into its client event without parsing its encoded kind.
@@ -443,13 +513,27 @@ pub(crate) fn encode_session_event(
     session: &str,
     update: &SessionUpdate,
 ) -> Result<forge_protocol::message::SessionEvent, serde_json::Error> {
-    let payload = encode_session_update(update)?;
     let (event, payload) = match update {
-        SessionUpdate::ContextCompacted { .. } => ("context_compacted", payload["data"].clone()),
-        SessionUpdate::ExecutionState { .. } => ("session_changed", payload["data"].clone()),
-        SessionUpdate::Configuration { .. } => ("session_configured", payload["data"].clone()),
-        SessionUpdate::DocumentChanged { .. } => ("document_changed", payload),
-        SessionUpdate::ChecksChanged => ("checks_changed", json!({})),
+        SessionUpdate::ContextCompacted { snapshot } => {
+            ("context_compacted", serde_json::to_value(snapshot)?)
+        }
+        SessionUpdate::ExecutionState { snapshot } => (
+            "session_changed",
+            serde_json::to_value(super::SessionChanged { snapshot })?,
+        ),
+        SessionUpdate::Configuration {
+            snapshot,
+            operation_id,
+            ..
+        } => (
+            "session_configured",
+            serde_json::to_value(ConfigurationApplied {
+                snapshot,
+                operation_id,
+            })?,
+        ),
+        SessionUpdate::DocumentChanged { patch } => ("document_changed", patch.notification()),
+        SessionUpdate::ChecksChanged => ("checks_changed", serde_json::to_value(ChecksChanged {})?),
         SessionUpdate::Terminals { .. }
         | SessionUpdate::Submission { .. }
         | SessionUpdate::Approval { .. }
@@ -461,7 +545,7 @@ pub(crate) fn encode_session_event(
         | SessionUpdate::PlanProgress { .. }
         | SessionUpdate::CleanupProgress { .. }
         | SessionUpdate::Diagnostic { .. }
-        | SessionUpdate::CheckFailure { .. } => ("provider_event", payload),
+        | SessionUpdate::CheckFailure { .. } => ("provider_event", encode_session_update(update)?),
     };
     Ok(forge_protocol::message::SessionEvent {
         session_id: session.to_owned(),

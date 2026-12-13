@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+
+mod record;
+pub use record::*;
 
 use crate::model::GithubRepositoryId;
 use crate::remote::{GithubRemote, RemoteFailure};
@@ -44,12 +46,25 @@ pub struct ReviewReadRequest {
     pub cursor: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ReviewPage {
-    pub records: Vec<Value>,
+    pub records: Vec<ReviewRecord>,
     pub next_cursor: Option<String>,
     pub complete: bool,
+}
+
+impl ReviewPage {
+    /// Decode the single complete field observation required to open a pull request.
+    pub fn into_editable_fields(self) -> Result<crate::pull_request::PullRequestState> {
+        ensure!(
+            self.complete && self.records.len() == 1,
+            "PR discovery omitted editable fields"
+        );
+        match self.records.into_iter().next() {
+            Some(ReviewRecord::EditableFields(fields)) => Ok(fields),
+            _ => anyhow::bail!("PR discovery omitted editable fields"),
+        }
+    }
 }
 
 pub trait GithubReviewRemote: GithubRemote {

@@ -10,9 +10,9 @@ use crate::session::{
     SessionStore,
 };
 
+use crate::protocol::session::ForkSession;
 use anyhow::{Context, Result};
 use forge_protocol::message::SessionEvent;
-use serde_json::{Value, json};
 
 use std::time::Instant;
 use uuid::Uuid;
@@ -202,19 +202,16 @@ impl HarnessBroker {
     }
 
     /// Parse the optional exact historical boundary shared by preflight and admission.
-    pub(crate) fn selected_fork_turn(params: &Value) -> Result<Option<(&str, &str)>> {
-        match (params.get("exchange_id"), params.get("turn_id")) {
+    pub(crate) fn selected_fork_turn(params: &ForkSession) -> Result<Option<(&str, &str)>> {
+        match (params.exchange_id.as_deref(), params.turn_id.as_deref()) {
             (None, None) => Ok(None),
             (Some(exchange), Some(turn)) => {
-                let exchange_id = exchange
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .context("exchange_id must be a nonempty string")?;
-                let turn_id = turn
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .context("turn_id must be a nonempty string")?;
-                Ok(Some((exchange_id, turn_id)))
+                anyhow::ensure!(
+                    !exchange.is_empty(),
+                    "exchange_id must be a nonempty string"
+                );
+                anyhow::ensure!(!turn.is_empty(), "turn_id must be a nonempty string");
+                Ok(Some((exchange, turn)))
             }
             _ => anyhow::bail!("historical fork requires both exchange_id and turn_id"),
         }
@@ -228,15 +225,12 @@ impl HarnessBroker {
         configured_provider: &str,
         capability: &ProviderCapability,
         default_source: &str,
-        params: &Value,
+        params: &ForkSession,
         target: ForkTarget,
         source_execution: Option<&crate::command::ExecutionAdmission>,
     ) -> Result<(ForkPreparation, Option<crate::command::ExecutionPermit>)> {
         let started = Instant::now();
-        let source_id = params
-            .get("session_id")
-            .and_then(Value::as_str)
-            .unwrap_or(default_source);
+        let source_id = params.session_id.as_deref().unwrap_or(default_source);
         let source = store
             .load_session(source_id)?
             .context("source session not found")?;
@@ -255,7 +249,7 @@ impl HarnessBroker {
             ForkTarget::Conversation => (
                 SessionPurpose::Conversation,
                 Uuid::new_v4(),
-                if params.get("aside").and_then(Value::as_bool) == Some(true) {
+                if params.aside {
                     ForkCreation::Aside {
                         stops_at_compaction: capability.conversation_rewind_stops_at_compaction,
                     }
@@ -280,7 +274,7 @@ impl HarnessBroker {
         child.id = target_id.to_string();
         child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
         child.purpose = purpose;
-        child.name = resolve_fork_name(params, &source.name, &names);
+        child.name = resolve_fork_name(params.name.as_deref(), &source.name, &names);
         if purpose == SessionPurpose::InlineDiscussion {
             child.access.write_access = crate::session::WriteScope::Off;
             child.access.writable_directory.clear();
@@ -538,6 +532,11 @@ impl HarnessBroker {
             self.session.provider_session_id = committed.provider_session_id;
             self.session.provider_fork_state = committed.provider_fork_state;
             self.session.updated_at_ms = committed.updated_at_ms;
+            #[derive(serde::Serialize)]
+            struct ForkSettlement {
+                snapshot: super::BrokerSnapshot,
+                timing: Vec<ProviderTimingRecord>,
+            }
             Ok(SessionEvent {
                 session_id: self.session.id.clone(),
                 event: if result.is_ok() {
@@ -546,7 +545,10 @@ impl HarnessBroker {
                     "session_fork_failed"
                 }
                 .into(),
-                payload: json!({ "snapshot": self.snapshot()?, "timing": timing }),
+                payload: serde_json::to_value(ForkSettlement {
+                    snapshot: self.snapshot()?,
+                    timing,
+                })?,
             })
         }
     }

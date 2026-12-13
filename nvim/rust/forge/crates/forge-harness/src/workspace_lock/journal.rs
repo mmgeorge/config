@@ -794,18 +794,40 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
         let original = std::fs::read(&journal.path)?;
-        let mut value: serde_json::Value = serde_json::from_slice(&original)?;
-        value["version"] = serde_json::json!(VERSION + 1);
+        let mut value: OperationRecord = serde_json::from_slice(&original)?;
+        value.version = VERSION + 1;
         std::fs::write(&journal.path, serde_json::to_vec(&value)?)?;
         assert!(matches!(
             RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
             Err(JournalError::Version { .. })
         ));
         assert_eq!(std::fs::read(&journal.path)?, serde_json::to_vec(&value)?);
-        for required in ["owner", "containment"] {
-            value = serde_json::from_slice(&original)?;
-            value.as_object_mut().unwrap().remove(required);
-            let bytes = serde_json::to_vec(&value)?;
+        #[derive(Serialize)]
+        struct IncompleteRecord<'a> {
+            version: u32,
+            repository: &'a Path,
+            operation: uuid::Uuid,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            owner: Option<&'a OwnerIdentity>,
+            access: &'a RepositoryAccess,
+            phase: &'a OperationPhase,
+            borrowers: &'a [BorrowedOwner],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            containment: Option<uuid::Uuid>,
+            outcomes: &'a BTreeMap<uuid::Uuid, PublicationState>,
+        }
+        for (owner, containment) in [(None, Some(value.containment)), (Some(&value.owner), None)] {
+            let bytes = serde_json::to_vec(&IncompleteRecord {
+                version: VERSION,
+                repository: &value.repository,
+                operation: value.operation,
+                owner,
+                access: &value.access,
+                phase: &value.phase,
+                borrowers: &value.borrowers,
+                containment,
+                outcomes: &value.outcomes,
+            })?;
             std::fs::write(&journal.path, &bytes)?;
             assert!(matches!(
                 RepositoryJournal::recover(directory.path(), "repository", workspace.path()),

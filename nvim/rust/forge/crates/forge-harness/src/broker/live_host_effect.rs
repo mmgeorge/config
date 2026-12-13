@@ -59,9 +59,21 @@ impl LiveHostState {
     /// Resolve the current callback from its committed evidence when the foreground fails.
     pub(super) fn fail_observer(&mut self, trace: &forge_trace::TraceStore, session: &str) {
         if let Some(reply) = self.reply.take() {
-            trace.record(session, "host_effect.lifecycle", json!({"scope":self.scope,"call_id":self.call_id,
-                "batch_revision":self.batch.revision,"stage":"replied",
-                "outcome":if self.committed { "committed_publication_pending" } else { "recovery_required" }}));
+            trace.record(
+                session,
+                "host_effect.lifecycle",
+                HostEffectTrace {
+                    scope: &self.scope,
+                    call_id: &self.call_id,
+                    batch_revision: self.batch.revision,
+                    stage: "replied",
+                    outcome: if self.committed {
+                        "committed_publication_pending"
+                    } else {
+                        "recovery_required"
+                    },
+                },
+            );
             let _ = reply.send(if self.committed {
                 Ok(self.commit_result())
             } else {
@@ -84,10 +96,13 @@ impl HarnessBroker {
         self.trace.record(
             &self.session.id,
             "host_effect.lifecycle",
-            json!({
-                "scope":live.scope,"call_id":live.call_id,"batch_revision":live.batch.revision,
-                "stage":stage,"outcome":outcome,
-            }),
+            HostEffectTrace {
+                scope: &live.scope,
+                call_id: &live.call_id,
+                batch_revision: live.batch.revision,
+                stage,
+                outcome,
+            },
         );
     }
 
@@ -101,7 +116,17 @@ impl HarnessBroker {
             return Ok(ForegroundAction::Wait);
         };
         if transaction.state.scope != request.scope || transaction.collection.is_some() {
-            self.trace.record(&self.session.id, "host_effect.lifecycle", json!({"scope":request.scope,"call_id":request.call_id,"batch_revision":request.batch.revision,"stage":"rejected","outcome":"retired"}));
+            self.trace.record(
+                &self.session.id,
+                "host_effect.lifecycle",
+                HostEffectTrace {
+                    scope: &request.scope,
+                    call_id: &request.call_id,
+                    batch_revision: request.batch.revision,
+                    stage: "rejected",
+                    outcome: "retired",
+                },
+            );
             request.reject(ProviderError::Cancelled);
             return Ok(ForegroundAction::Wait);
         }
@@ -250,7 +275,17 @@ impl HarnessBroker {
         })();
         match prepared {
             Ok((job, plan, permit, id)) => {
-                self.trace.record(&self.session.id, "host_effect.lifecycle", json!({"scope":request.scope,"call_id":request.call_id,"batch_revision":request.batch.revision,"stage":"admitted","outcome":"plan"}));
+                self.trace.record(
+                    &self.session.id,
+                    "host_effect.lifecycle",
+                    HostEffectTrace {
+                        scope: &request.scope,
+                        call_id: &request.call_id,
+                        batch_revision: request.batch.revision,
+                        stage: "admitted",
+                        outcome: "plan",
+                    },
+                );
                 transaction.live_host = Some(LiveHostState {
                     scope: request.scope,
                     call_id: request.call_id,
@@ -266,7 +301,17 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Effect(job))
             }
             Err(error) => {
-                self.trace.record(&self.session.id, "host_effect.lifecycle", json!({"scope":request.scope,"call_id":request.call_id,"batch_revision":request.batch.revision,"stage":"rejected","outcome":"plan_preparation_failed"}));
+                self.trace.record(
+                    &self.session.id,
+                    "host_effect.lifecycle",
+                    HostEffectTrace {
+                        scope: &request.scope,
+                        call_id: &request.call_id,
+                        batch_revision: request.batch.revision,
+                        stage: "rejected",
+                        outcome: "plan_preparation_failed",
+                    },
+                );
                 request.reject(live_host_failure(&error));
                 Err(error)
             }

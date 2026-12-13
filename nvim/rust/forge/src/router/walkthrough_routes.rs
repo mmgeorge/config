@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 
+use super::reply;
 use anyhow::Result;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     input::DocumentInput,
     width::WidthProfile,
 };
+use forge_protocol::message::{Request, Response};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::runtime::ForgeRuntime;
 
@@ -80,27 +81,28 @@ struct WalkthroughSource {
     review_diff_view: Option<forge_diff_view::view::DiffViewOptions>,
 }
 
-pub(super) async fn route(host: &ForgeRuntime, params: Value) -> Result<Value> {
-    Ok(match serde_json::from_value(params)? {
+pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Response> {
+    Ok(match serde_json::from_value(request.params)? {
         WalkthroughRequest::Open {
             document,
             workspace,
             inventory,
-        } => serde_json::to_value(
+        } => Response::success(
+            request.id,
             host.walkthrough
                 .open(document, workspace, inventory.unwrap_or(true))
                 .await?,
         )?,
         WalkthroughRequest::Snapshot { document } => {
-            serde_json::to_value(host.walkthrough.snapshot(&document)?)?
+            Response::success(request.id, host.walkthrough.snapshot(&document)?)?
         }
         WalkthroughRequest::View {
             document,
             view,
             width,
-        } => serde_json::to_value(host.walkthrough.view(&document, view, width)?)?,
+        } => Response::success(request.id, host.walkthrough.view(&document, view, width)?)?,
         WalkthroughRequest::CloseView { document, view } => {
-            serde_json::to_value(host.walkthrough.close_view(&document, &view)?)?
+            Response::success(request.id, host.walkthrough.close_view(&document, &view)?)?
         }
         WalkthroughRequest::Change {
             input,
@@ -142,27 +144,34 @@ pub(super) async fn route(host: &ForgeRuntime, params: Value) -> Result<Value> {
                     return Err(failure);
                 }
             };
-            serde_json::to_value(WalkthroughSource {
-                review_diff_view: if review.unwrap_or(false) {
-                    Some(
-                        host.walkthrough
-                            .review_snapshot(&parent, &annotation_document)?
-                            .diff_view,
-                    )
-                } else {
-                    None
+            Response::success(
+                request.id,
+                WalkthroughSource {
+                    review_diff_view: if review.unwrap_or(false) {
+                        Some(
+                            host.walkthrough
+                                .review_snapshot(&parent, &annotation_document)?
+                                .diff_view,
+                        )
+                    } else {
+                        None
+                    },
+                    source,
+                    annotation: change.annotation,
+                    source_row: change.row,
+                    stale: change.stale,
+                    review: review.unwrap_or(false),
                 },
-                source,
-                annotation: change.annotation,
-                source_row: change.row,
-                stale: change.stale,
-                review: review.unwrap_or(false),
-            })?
+            )?
         }
-        WalkthroughRequest::AnnotationSource { document, input } => {
-            json!({"source_row": host.walkthrough.annotation_source(&document, input)?})
-        }
-        WalkthroughRequest::ReviewInput { document, input } => serde_json::to_value(
+        WalkthroughRequest::AnnotationSource { document, input } => Response::success(
+            request.id,
+            reply::AnnotationSource {
+                source_row: host.walkthrough.annotation_source(&document, input)?,
+            },
+        )?,
+        WalkthroughRequest::ReviewInput { document, input } => Response::success(
+            request.id,
             host.walkthrough
                 .review_input(&document, input, &host.diff)
                 .await?,
@@ -170,36 +179,43 @@ pub(super) async fn route(host: &ForgeRuntime, params: Value) -> Result<Value> {
         WalkthroughRequest::AnnotationSnapshot {
             document,
             annotation,
-        } => serde_json::to_value(host.walkthrough.review_snapshot(&document, &annotation)?)?,
+        } => Response::success(
+            request.id,
+            host.walkthrough.review_snapshot(&document, &annotation)?,
+        )?,
         WalkthroughRequest::AnnotationView {
             document,
             annotation,
             view,
             width,
-        } => serde_json::to_value(host.walkthrough.annotation_view(
-            &document,
-            &annotation,
-            view,
-            Some(width),
-        )?)?,
+        } => Response::success(
+            request.id,
+            host.walkthrough
+                .annotation_view(&document, &annotation, view, Some(width))?,
+        )?,
         WalkthroughRequest::AnnotationCloseView {
             document,
             annotation,
             view,
-        } => serde_json::to_value(host.walkthrough.annotation_view(
-            &document,
-            &annotation,
-            view,
-            None,
-        )?)?,
+        } => Response::success(
+            request.id,
+            host.walkthrough
+                .annotation_view(&document, &annotation, view, None)?,
+        )?,
         WalkthroughRequest::AnnotationClose {
             document,
             annotation,
-        } => {
-            json!({"closed":host.walkthrough.close_annotation(&document, &annotation)?})
-        }
-        WalkthroughRequest::Close { document } => {
-            json!({"closed":host.walkthrough.close_collected(&document).await})
-        }
+        } => Response::success(
+            request.id,
+            reply::Closed {
+                closed: host.walkthrough.close_annotation(&document, &annotation)?,
+            },
+        )?,
+        WalkthroughRequest::Close { document } => Response::success(
+            request.id,
+            reply::Closed {
+                closed: host.walkthrough.close_collected(&document).await,
+            },
+        )?,
     })
 }

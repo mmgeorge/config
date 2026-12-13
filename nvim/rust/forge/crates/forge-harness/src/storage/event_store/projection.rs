@@ -20,7 +20,7 @@ use forge_harness_storage::projection::{self as persisted, Body};
 
 pub(super) mod display;
 mod saved_transcript;
-pub(crate) use saved_transcript::SavedTranscriptTarget;
+pub use saved_transcript::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod summary_plan;
 pub use summary_plan::IndexedPlanPatch;
 

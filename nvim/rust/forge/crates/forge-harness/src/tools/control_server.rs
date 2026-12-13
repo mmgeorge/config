@@ -4,7 +4,7 @@ use crate::tools::mcp::{CallResult, Empty, Initialization, Response};
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::control::{ToolCall, ToolCallId, ToolOutcome};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -532,7 +532,7 @@ async fn tool_result(
                 name,
                 arguments: params
                     .remove("arguments")
-                    .unwrap_or_else(|| json!({}))
+                    .unwrap_or_else(|| Value::Object(Default::default()))
                     .into(),
             },
         )
@@ -651,12 +651,44 @@ mod tests {
             command,
             session_id: Some(identity.to_string()),
         };
-        let call = json!({"jsonrpc": "2.0", "method": "tools/call", "id": 2, "params": {"name": "fixture"}});
-        let mut changed = call.clone();
-        changed["params"]["arguments"] = json!({"change": true});
-        let batch =
-            json!([call, call, changed, {"jsonrpc": "2.0", "method": "notifications/initialized"}]);
-        let body = serde_json::to_string(&batch)?;
+        #[derive(serde::Serialize)]
+        struct Call {
+            jsonrpc: &'static str,
+            method: &'static str,
+            id: u32,
+            params: CallParameters,
+        }
+        #[derive(serde::Serialize)]
+        struct CallParameters {
+            name: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            arguments: Option<Arguments>,
+        }
+        #[derive(serde::Serialize)]
+        struct Arguments {
+            change: bool,
+        }
+        #[derive(serde::Serialize)]
+        struct Initialized {
+            jsonrpc: &'static str,
+            method: &'static str,
+        }
+        let request_call = |arguments| Call {
+            jsonrpc: "2.0",
+            method: "tools/call",
+            id: 2,
+            params: CallParameters {
+                name: "fixture",
+                arguments,
+            },
+        };
+        let call = request_call(None);
+        let changed = request_call(Some(Arguments { change: true }));
+        let initialized = Initialized {
+            jsonrpc: "2.0",
+            method: "notifications/initialized",
+        };
+        let body = serde_json::to_string(&(&call, &call, changed, initialized))?;
         let (first, rest) = body.split_at(1);
         let wire = format!(
             "POST /fixture HTTP/1.1\r\nMcp-Session-Id: {identity}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{first}\r\n{:x}\r\n{rest}\r\n0\r\nMcp-Session-Id: trailer\r\n\r\n",
@@ -684,7 +716,13 @@ mod tests {
         let deleted = respond(request(HttpCommand::Delete), &handler, &sessions, &stop).await?;
         assert_eq!(deleted.status, "200 OK");
         assert!(sessions.lock().unwrap().is_empty());
-        let old = respond(request(HttpCommand::Post(call)), &handler, &sessions, &stop).await?;
+        let old = respond(
+            request(HttpCommand::Post(serde_json::to_value(call)?)),
+            &handler,
+            &sessions,
+            &stop,
+        )
+        .await?;
         assert_eq!(old.status, "404 Not Found");
         Ok(())
     }

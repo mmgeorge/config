@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local function create(purpose)
   local M = {}
   local client = require("forge.client")
@@ -39,10 +40,10 @@ local function create(purpose)
     client.generation_config(function(generation, failure)
       if not generation then callback(nil, failure) return end
       local baseline = defaults()
-      client.request({ method = "background.settings", params = {
+      rpc.background_settings({
         data_root = generation.data_root, defaults = baseline, purpose = purpose,
         expected_revision = snapshot and snapshot.revision, settings = preferences,
-      } }, function(result, request_failure)
+      }, function(result, request_failure)
         if request_failure then callback(nil, request_failure)
         elseif type(result) ~= "table" or type(result.settings) ~= "table" or type(result.settings.provider) ~= "string" then
           callback(nil, "Invalid Background settings response")

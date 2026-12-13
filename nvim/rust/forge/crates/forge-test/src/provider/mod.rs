@@ -12,7 +12,7 @@ pub use events::{
     FailedRestart, activity, address, failed_restart, message, native_result, wait_gate,
 };
 pub use factory::{ChildPrompt, MockProvider, scripted};
-pub use fixture::{EventFixtureProvider, call_tool};
+pub use fixture::{EventFixtureProvider, call_tool, query_tool};
 pub use turns::{HeldTurn, held_provider, recording_provider};
 
 use forge_provider_api::{registration::ProviderDefinition, registry::ProviderCatalog};
@@ -34,4 +34,11 @@ pub fn catalog() -> ProviderCatalog {
             .expect("fixture definitions must have distinct names and aliases")
     });
     *CATALOG
+}
+
+/// Represent a tool invocation with no arguments.
+pub fn empty_arguments() -> impl serde::Serialize {
+    #[derive(serde::Serialize)]
+    struct NoArguments {}
+    NoArguments {}
 }

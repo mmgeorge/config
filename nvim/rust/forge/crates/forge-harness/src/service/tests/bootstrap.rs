@@ -1,8 +1,10 @@
+use crate::protocol::settings::{
+    FeatureReport, ProviderPreference, SettingsReceipt, SettingsState,
+};
 use forge_diff::cache::CacheLimits;
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_syntax::syntax::SourceAnalysis;
-use serde_json::json;
 use std::sync::Arc;
 
 use super::super::{InitializationMode, InitializeRequest, SessionQuestion, SessionRuntime};
@@ -72,7 +74,7 @@ impl SessionFixture {
                     .pointer("/_command/id")
                     .and_then(serde_json::Value::as_str)
             {
-                request.params["operation_id"] = json!(id);
+                request.params["operation_id"] = serde_json::Value::String(id.to_owned());
             }
             if let Some(mut task) = super::super::task_request(&request)? {
                 if let Some(identity) = request.params.get("_command") {
@@ -115,10 +117,7 @@ impl SessionFixture {
 }
 
 pub(super) fn prepare_batch(request: &mut Request) -> Result<SessionQuestion> {
-    let batch = SessionQuestion::batch(std::mem::take(&mut request.params))?;
-    request.method = "session.active.question.answer".into();
-    request.params = json!({"batch": &batch});
-    Ok(batch)
+    SessionQuestion::prepare_batch(request)
 }
 
 /// Retain the saved facts inspected by controller tests. Host response shape is tested in the service.
@@ -129,23 +128,26 @@ fn fixture_report(id: u64, report: super::super::SharedReport) -> Result<Respons
         SharedReport::Usage(usage) => Response::success(id, usage)?,
         SharedReport::Performance(samples) => Response::success(id, samples)?,
         SharedReport::ProviderPreference(provider) => {
-            Response::success(id, json!({"provider":provider}))?
+            Response::success(id, ProviderPreference { provider })?
         }
         SharedReport::ProviderFeatures { revision, features } => Response::success(
             id,
-            json!({"revision":revision,"provider_features":features}),
+            FeatureReport {
+                revision,
+                provider_features: features,
+            },
         )?,
         SharedReport::SavedSettings {
             revision,
-            operation: Some(operation),
+            operation,
         } => Response::success(
             id,
-            json!({"id":operation,"revision":revision,"state":"saved"}),
+            SettingsReceipt {
+                id: operation,
+                revision: Some(revision),
+                state: SettingsState::Saved,
+            },
         )?,
-        SharedReport::SavedSettings {
-            revision,
-            operation: None,
-        } => Response::success(id, json!({"revision":revision,"state":"saved"}))?,
     })
 }
 
@@ -177,11 +179,7 @@ pub(super) fn service_with(providers: &forge_test::provider::MockProvider) -> Se
 
 /// Create mock session settings rooted in the scenario directory.
 pub(super) fn initialize(fixture: &tempfile::TempDir, command: &str) -> InitializeRequest {
-    serde_json::from_value(json!({
-        "workspace":fixture.path(),
-        "data_root":fixture.path().join("data"),
-        "client_id":"service-test",
-        "provider":{"kind":"mock","command":[command]},
-    }))
-    .unwrap()
+    let mut request = super::super::mock_session(fixture.path(), "service-test");
+    request.provider.command.push(command.into());
+    request
 }

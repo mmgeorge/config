@@ -17,6 +17,7 @@ use response::PromptOutcome;
 mod runtime;
 
 mod submission;
+mod wire;
 
 mod permission;
 mod session;

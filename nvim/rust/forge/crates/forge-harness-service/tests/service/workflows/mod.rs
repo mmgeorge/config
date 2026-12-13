@@ -7,7 +7,6 @@ use forge_buffer::{
 use forge_harness::buffer::session::PresentationRequest;
 use forge_harness::{exchange::ExchangeState, session::SessionStore, storage::SqliteStore};
 use forge_test::Test;
-use serde_json::{Value, json};
 use std::time::Duration;
 
 mod branches;
@@ -37,8 +36,12 @@ async fn open_transcript(test: &Test) -> Result<DocumentId> {
     Ok(document)
 }
 
-async fn transcript_snapshot(test: &Test, document: &DocumentId) -> Result<Value> {
-    test.client
+async fn transcript_snapshot(
+    test: &Test,
+    document: &DocumentId,
+) -> Result<forge_buffer::patch::BufferSnapshot> {
+    let snapshot = test
+        .client
         .service
         .document(
             Some(test.session.clone()),
@@ -47,5 +50,6 @@ async fn transcript_snapshot(test: &Test, document: &DocumentId) -> Result<Value
             },
             &test.client.sink,
         )
-        .await
+        .await?;
+    Ok(serde_json::from_value(snapshot)?)
 }

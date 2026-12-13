@@ -577,19 +577,28 @@ impl ProviderBridge {
         if acquired && waited < ADMISSION_WAIT_REPORT {
             return;
         }
+        #[derive(serde::Serialize)]
+        struct AdmissionWait<'a> {
+            operation: ProviderOperation,
+            agent_id: Option<&'a str>,
+            kind: &'static str,
+            phase: &'static str,
+            elapsed_ms: u64,
+            succeeded: bool,
+        }
         let (kind, phase) = lock.describe();
         let session_id = owner.map_or("", |owner| owner.session_id().as_str());
         self.trace.record_info(
             session_id,
             "provider.admission.wait",
-            &serde_json::json!({
-                "operation": operation,
-                "agent_id": owner.map(|owner| owner.agent_id().as_str()),
-                "kind": kind,
-                "phase": phase,
-                "elapsed_ms": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                "succeeded": acquired,
-            }),
+            &AdmissionWait {
+                operation,
+                agent_id: owner.map(|owner| owner.agent_id().as_str()),
+                kind,
+                phase,
+                elapsed_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                succeeded: acquired,
+            },
         );
     }
 
@@ -2849,11 +2858,26 @@ impl ProviderBridge {
             Ok(())
         };
         let collection = self.collect_host_effects(scope).await;
-        self.trace.record(scope.owner().session_id().as_str(), "provider.preparation.collected", serde_json::json!({
-            "scope":scope,
-            "native_requested":matches!(native_input, super::host_invocation::NativeInputAdmission::Requested),
-            "native_collected":result.is_ok(), "host_collected":collection.is_ok(),
-        }));
+        #[derive(serde::Serialize)]
+        struct Preparation<'a> {
+            scope: &'a forge_provider_api::InvocationScope,
+            native_requested: bool,
+            native_collected: bool,
+            host_collected: bool,
+        }
+        self.trace.record(
+            scope.owner().session_id().as_str(),
+            "provider.preparation.collected",
+            Preparation {
+                scope,
+                native_requested: matches!(
+                    native_input,
+                    super::host_invocation::NativeInputAdmission::Requested
+                ),
+                native_collected: result.is_ok(),
+                host_collected: collection.is_ok(),
+            },
+        );
         match (result, collection) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
@@ -3794,7 +3818,7 @@ fn record_ownership_conflict(
         binding_id = binding.as_str(),
         observation_binding_id = observation.map(|observation| observation.binding_id.as_str().to_owned()),
         sequence = observation.map(|observation| observation.sequence.get()),
-        event = event.map(|event| event.to_string()),
+        event = event.and_then(|event|serde_json::to_string(&event).ok()),
         resolved_scope = scope.map(|scope| format!("{scope:?}")),
         "provider observation refused for ownership"
     );
@@ -3809,47 +3833,158 @@ fn delivery_conflict(error: &EventDeliveryError) -> bool {
     )
 }
 
+#[derive(Default, serde::Serialize)]
+struct OwnershipIdentity<'a> {
+    kinds: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<&'a forge_provider_api::ThreadId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<&'a forge_provider_api::TurnId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_id: Option<&'a forge_provider_api::ItemId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<&'a forge_provider_api::agent::AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_thread_id: Option<&'a Option<forge_provider_api::ThreadId>>,
+    #[serde(flatten)]
+    delegation: Option<&'a forge_provider_api::agent::AgentDelegation>,
+}
+
 /// Keep only the identity and kind fields of a native event, never its content.
-fn ownership_identity(event: &ProviderEvent) -> serde_json::Value {
-    let encoded = serde_json::to_value(event).unwrap_or_default();
-    let mut identity = serde_json::Map::new();
-    const IDENTITIES: [&str; 6] = [
-        "kind",
-        "thread_id",
-        "turn_id",
-        "item_id",
-        "agent_id",
-        "parent_turn_id",
-    ];
-    let mut kinds = Vec::new();
-    let mut nested = Some(&encoded);
-    while let Some(level) = nested {
-        for key in IDENTITIES {
-            if key != "kind"
-                && let Some(value) = level.get(key)
-            {
-                identity.entry(key).or_insert_with(|| value.clone());
-            }
+fn ownership_identity(event: &ProviderEvent) -> OwnershipIdentity<'_> {
+    use forge_provider_api::{
+        ProviderConnectionEvent, ThreadEvent, TurnEvent,
+        agent::{AgentEvent, AgentLifecycleEvent},
+    };
+    let mut identity = OwnershipIdentity::default();
+    identity.kinds = match event {
+        ProviderEvent::Provider { event } => vec![
+            "provider",
+            match event {
+                ProviderConnectionEvent::CapabilitiesChanged(_) => "capabilities_changed",
+                ProviderConnectionEvent::Warning(_) => "warning",
+                ProviderConnectionEvent::Unavailable(_) => "unavailable",
+            },
+        ],
+        ProviderEvent::Thread { thread_id, event } => {
+            identity.thread_id = Some(thread_id);
+            vec![
+                "thread",
+                match event {
+                    ThreadEvent::Error { .. } => "error",
+                    ThreadEvent::IdentityResolved(_) => "identity_resolved",
+                    ThreadEvent::ContextUsage(_) => "context_usage",
+                    ThreadEvent::TerminalsUpdated(_) => "terminals_updated",
+                    ThreadEvent::CompactionUpdated { .. } => "compaction_updated",
+                },
+            ]
         }
-        if let Some(kind) = level.get("kind") {
-            kinds.push(kind.clone());
+        ProviderEvent::Turn {
+            thread_id,
+            turn_id,
+            event,
+        } => {
+            identity.thread_id = Some(thread_id);
+            identity.turn_id = Some(turn_id);
+            vec![
+                "turn",
+                match event {
+                    TurnEvent::Completed(_) => "completed",
+                    TurnEvent::Error { .. } => "error",
+                    TurnEvent::TodosChanged => "todos_changed",
+                    TurnEvent::Started(_) => "started",
+                    TurnEvent::Usage(_) => "usage",
+                    TurnEvent::ModelResolved(_) => "model_resolved",
+                    TurnEvent::InstructionRead(_) => "instruction_read",
+                },
+            ]
         }
-        if let Some(agent) = level.get("agent") {
-            if let Some(value) = agent.get("thread_id") {
-                identity.insert("agent_thread_id".into(), value.clone());
-            }
-            if let Some(delegation) = agent.get("delegation") {
-                for key in ["parent_thread_id", "parent_turn_id", "parent_item_id"] {
-                    if let Some(value) = delegation.get(key) {
-                        identity.insert(key.into(), value.clone());
-                    }
+        ProviderEvent::Item {
+            thread_id,
+            turn_id,
+            item_id,
+            event,
+        } => {
+            identity.thread_id = Some(thread_id);
+            identity.turn_id = Some(turn_id);
+            identity.item_id = Some(item_id);
+            item_kinds(event)
+        }
+        ProviderEvent::Agent { agent_id, event } => {
+            identity.agent_id = Some(agent_id);
+            match event {
+                AgentEvent::ConversationResolved { thread_id } => {
+                    identity.thread_id = Some(thread_id);
+                    vec!["agent", "conversation_resolved"]
+                }
+                AgentEvent::Lifecycle { event } => {
+                    let (kind, agent) = match event {
+                        AgentLifecycleEvent::Started { agent, .. } => ("started", agent),
+                        AgentLifecycleEvent::Updated { agent, .. } => ("updated", agent),
+                        AgentLifecycleEvent::Finished { agent, .. } => ("finished", agent),
+                    };
+                    identity.agent_thread_id = Some(&agent.thread_id);
+                    identity.delegation = agent.delegation.as_ref();
+                    vec!["agent", "lifecycle", kind]
                 }
             }
         }
-        nested = level.get("event").filter(|inner| inner.is_object());
+    };
+    identity
+}
+
+/// Get the lifecycle and item kinds without visiting tool arguments or message text.
+fn item_kinds(event: &forge_provider_api::ItemEvent) -> Vec<&'static str> {
+    use forge_provider_api::{
+        ItemCompletion, ItemEvent, ItemStart, MessageItemEvent, tool::ToolItemEvent,
+    };
+    match event {
+        ItemEvent::Started(start) => vec![
+            "item",
+            "started",
+            match start {
+                ItemStart::UserMessage(_) => "user_message",
+                ItemStart::AgentMessage(_) => "agent_message",
+                ItemStart::Reasoning(_) => "reasoning",
+                ItemStart::CommandExecution(_) => "command_execution",
+                ItemStart::FileChange(_) => "file_change",
+                ItemStart::ToolCall(_) => "tool_call",
+            },
+        ],
+        ItemEvent::Completed(completion) => vec![
+            "item",
+            "completed",
+            match completion {
+                ItemCompletion::UserMessage(_) => "user_message",
+                ItemCompletion::AgentMessage(_) => "agent_message",
+                ItemCompletion::Reasoning(_) => "reasoning",
+                ItemCompletion::CommandExecution(_) => "command_execution",
+                ItemCompletion::FileChange(_) => "file_change",
+                ItemCompletion::ToolCall(_) => "tool_call",
+            },
+        ],
+        ItemEvent::Message { event } => vec![
+            "item",
+            "message",
+            match event {
+                MessageItemEvent::Classified(_) => "classified",
+                MessageItemEvent::Delta(_) => "delta",
+            },
+        ],
+        ItemEvent::Tool { event } => vec![
+            "item",
+            "tool",
+            match event {
+                ToolItemEvent::DescriptorUpdated(_) => "descriptor_updated",
+                ToolItemEvent::TitleChanged(_) => "title_changed",
+                ToolItemEvent::Input(_) => "input",
+                ToolItemEvent::ExecutionStarted => "execution_started",
+                ToolItemEvent::Backgrounded => "backgrounded",
+                ToolItemEvent::Output(_) => "output",
+                ToolItemEvent::Changes(_) => "changes",
+            },
+        ],
     }
-    identity.insert("kinds".into(), kinds.into());
-    identity.into()
 }
 
 /// Check binding identity before forwarding an event without reinterpreting its lifecycle.

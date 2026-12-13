@@ -1,10 +1,10 @@
 use anyhow::{Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use super::request::{Arguments, Operation};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SourceLine {
     pub line: u32,
@@ -13,7 +13,7 @@ pub(super) struct SourceLine {
     pub hit: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Row {
     pub path: String,
@@ -31,7 +31,7 @@ pub(super) struct Row {
 }
 
 /// Classify the selected server's diagnostic or symbol coverage.
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CoverageState {
     /// The native workspace request completed.
@@ -56,7 +56,7 @@ impl CoverageState {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Coverage {
     pub name: String,
@@ -65,24 +65,54 @@ pub(super) struct Coverage {
     pub message: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Reply {
-    pub rows: Vec<Row>,
+pub struct Reply {
+    pub(super) rows: Vec<Row>,
     #[serde(rename = "source")]
     _source: String,
-    pub next_offset: Option<u32>,
-    pub next_line: Option<u32>,
-    pub warnings: Option<Vec<String>>,
-    pub hover: Option<String>,
-    pub freshness: Option<String>,
-    pub message: Option<String>,
+    pub(super) next_offset: Option<u32>,
+    pub(super) next_line: Option<u32>,
+    pub(super) warnings: Option<Vec<String>>,
+    pub(super) hover: Option<String>,
+    pub(super) freshness: Option<String>,
+    pub(super) message: Option<String>,
     #[serde(default)]
-    pub coverage: Vec<Coverage>,
+    pub(super) coverage: Vec<Coverage>,
     #[serde(default)]
-    pub omitted_visibility: Vec<Row>,
+    pub(super) omitted_visibility: Vec<Row>,
     #[serde(default)]
-    pub omitted_visibility_count: usize,
+    pub(super) omitted_visibility_count: usize,
+}
+
+impl Reply {
+    /// Report one unmodified line from an open editor buffer.
+    pub fn buffer_line(path: String, line: u32, column: u32, text: impl Into<String>) -> Self {
+        Self {
+            rows: vec![Row {
+                path,
+                line,
+                column,
+                text: text.into(),
+                modified: Some(false),
+                indent: 0,
+                excerpt: Vec::new(),
+                excerpt_path: None,
+                offset: None,
+                section: None,
+            }],
+            _source: "buffer".into(),
+            next_offset: None,
+            next_line: None,
+            warnings: None,
+            hover: None,
+            freshness: None,
+            message: None,
+            coverage: Vec::new(),
+            omitted_visibility: Vec::new(),
+            omitted_visibility_count: 0,
+        }
+    }
 }
 
 pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> Result<String> {

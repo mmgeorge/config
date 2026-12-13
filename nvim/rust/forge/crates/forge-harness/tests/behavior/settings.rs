@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use forge_harness::settings::SettingsStore;
+use forge_harness::protocol::settings::{
+    ApplyImport, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled,
+};
+use forge_harness::settings::{SettingScope, SettingsStore};
 use forge_provider_api::session::{McpToolSelection, McpTransport};
 use forge_test::{
     client::Client,
@@ -7,7 +10,56 @@ use forge_test::{
     provider::{MockProvider, held_provider},
     service_with, with_models,
 };
-use serde_json::json;
+use serde::Serialize;
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Serialize)]
+struct ProviderPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<Option<&'static str>>,
+}
+
+fn provider_patch(
+    model: Option<&'static str>,
+    effort: Option<Option<&'static str>>,
+) -> serde_json::Value {
+    serde_json::to_value(ProviderPatch { model, effort }).unwrap()
+}
+
+#[derive(Default, Serialize)]
+struct NativeSettings<'a> {
+    #[serde(rename = "mcpServers")]
+    servers: BTreeMap<&'static str, NativeServer<'a>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    projects: BTreeMap<String, NativeSettings<'a>>,
+}
+
+#[derive(Serialize)]
+struct NativeServer<'a> {
+    command: &'a Path,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<&'static str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<&'static str, &'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    disabled_tools: Vec<&'static str>,
+    #[serde(flatten)]
+    unsupported: BTreeMap<&'static str, &'static str>,
+}
+
+impl<'a> NativeServer<'a> {
+    fn new(command: &'a Path) -> Self {
+        Self {
+            command,
+            tools: Vec::new(),
+            env: BTreeMap::new(),
+            disabled_tools: Vec::new(),
+            unsupported: BTreeMap::new(),
+        }
+    }
+}
 use std::time::Duration;
 
 /// Check that concurrent provider patches preserve unmodified preferences.
@@ -20,22 +72,26 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
         .save_provider(
             0,
             "fixture-gamma",
-            &serde_json::json!({"model":"haiku","effort":"low"}),
+            &provider_patch(Some("haiku"), Some(Some("low"))),
         )
         .unwrap();
     assert!(
         second
-            .save_provider(0, "fixture-gamma", &serde_json::json!({"model":"other"}))
+            .save_provider(0, "fixture-gamma", &provider_patch(Some("other"), None))
             .is_err()
     );
     second
-        .save_provider(1, "fixture-gamma", &serde_json::json!({"effort":"high"}))
+        .save_provider(
+            1,
+            "fixture-gamma",
+            &provider_patch(None, Some(Some("high"))),
+        )
         .unwrap();
     let snapshot = first.get("workspace", "session", "fixture-gamma").unwrap();
     assert_eq!(snapshot.revision, 2);
     assert_eq!(
         snapshot.provider,
-        serde_json::json!({"model":"haiku","effort":"high"})
+        provider_patch(Some("haiku"), Some(Some("high")))
     );
     assert!(
         first
@@ -45,14 +101,14 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
             .is_null()
     );
     first
-        .save_provider(2, "fixture-gamma", &serde_json::json!({"effort":null}))
+        .save_provider(2, "fixture-gamma", &provider_patch(None, Some(None)))
         .unwrap();
     assert_eq!(
         first
             .get("workspace", "session", "fixture-gamma")
             .unwrap()
             .provider,
-        serde_json::json!({"model":"haiku"})
+        provider_patch(Some("haiku"), None)
     );
 }
 
@@ -66,17 +122,32 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
         project = project.to_uppercase().replace('\\', "/");
     }
     let command = std::env::current_exe()?;
-    let mut document = json!({
-        "mcpServers":{
-            "restricted":{"command":command, "tools":["*"]},
-            "changed":{"command":"original-command"},
-            "policy":{"command":command}
+    let mut document = NativeSettings::default();
+    document.servers.insert(
+        "restricted",
+        NativeServer {
+            tools: vec!["*"],
+            ..NativeServer::new(&command)
         },
-        "projects":{(project.clone()):{"mcpServers":{"restricted":{
-            "command":command, "tools":["only-this-tool"], "env":{"TOKEN":"literal$token"}
-        }}}}
-    });
-    std::fs::write(&source, document.to_string())?;
+    );
+    document
+        .servers
+        .insert("changed", NativeServer::new(Path::new("original-command")));
+    document
+        .servers
+        .insert("policy", NativeServer::new(&command));
+    let restricted = NativeServer {
+        tools: vec!["only-this-tool"],
+        env: [("TOKEN", "literal$token")].into(),
+        ..NativeServer::new(&command)
+    };
+    document
+        .projects
+        .entry(project.clone())
+        .or_default()
+        .servers
+        .insert("restricted", restricted);
+    std::fs::write(&source, serde_json::to_vec(&document)?)?;
     let providers = MockProvider::default();
     let (native, _turns) = held_provider(descriptor());
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -93,11 +164,23 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
         .context("services failed to start")?;
     import_servers(&mut client, &source).await?;
 
-    document["projects"][&project]["mcpServers"]["restricted"]["env"]["TOKEN"] =
-        json!("rotated$token");
-    document["mcpServers"]["policy"]["disabled_tools"] = json!(["secret"]);
-    document["mcpServers"]["changed"]["command"] = json!(command);
-    std::fs::write(source, document.to_string())?;
+    document
+        .projects
+        .get_mut(&project)
+        .unwrap()
+        .servers
+        .get_mut("restricted")
+        .unwrap()
+        .env
+        .insert("TOKEN", "rotated$token");
+    document
+        .servers
+        .get_mut("policy")
+        .unwrap()
+        .disabled_tools
+        .push("secret");
+    document.servers.get_mut("changed").unwrap().command = &command;
+    std::fs::write(source, serde_json::to_vec(&document)?)?;
     let (session, _store) = client.open_session(&root).await?;
     let launched = received.recv().await.context("missing launch selection")?;
     assert_eq!(launched.len(), 1);
@@ -111,32 +194,33 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
         if environment.get("TOKEN").map(String::as_str) == Some("rotated$token"))
     );
     let status = client
-        .call(
+        .rpc(
             Some(&session),
-            "session.active.provider.mcp.list",
-            json!({}),
+            forge_harness::protocol::settings::ListMcp { details: None },
         )
         .await?;
     assert_rejected_changes(&status)?;
     host.sessions.shutdown(Duration::from_secs(2)).await
 }
 
-fn assert_rejected_changes(status: &serde_json::Value) -> Result<()> {
-    let servers = status.as_array().context("MCP server status")?;
+fn assert_rejected_changes(servers: &[forge_provider_api::catalog::McpDefinition]) -> Result<()> {
     for (name, reason) in [
         ("changed", "launch structure changed"),
         ("policy", "disabled_tools"),
     ] {
         let row = servers
             .iter()
-            .find(|row| row["name"] == name)
+            .find(|row| row.name == name)
             .with_context(|| format!("missing status for {name}"))?;
-        assert_eq!(row["status"], "unavailable");
+        assert_eq!(
+            row.status,
+            forge_provider_api::catalog::McpStatus::Unavailable
+        );
         assert!(
-            row["status_detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains(reason)),
-            "{row}"
+            row.status_detail
+                .as_ref()
+                .is_some_and(|detail| detail.to_string().contains(reason)),
+            "{row:?}"
         );
     }
     Ok(())
@@ -147,7 +231,7 @@ async fn unsupported_import_settings_are_blocked_without_disclosing_values() -> 
     let root = tempfile::tempdir()?;
     let source = root.path().join("native.json");
     let command = std::env::current_exe()?;
-    let mut document = json!({"mcpServers":{}});
+    let mut document = NativeSettings::default();
     let unsupported = [
         "enabled_tools",
         "disabled_tools",
@@ -157,9 +241,15 @@ async fn unsupported_import_settings_are_blocked_without_disclosing_values() -> 
         "disabled",
     ];
     for key in unsupported {
-        document["mcpServers"][key] = json!({"command":command, (key):"PRIVATE_POLICY_VALUE"});
+        document.servers.insert(
+            key,
+            NativeServer {
+                unsupported: [(key, "PRIVATE_POLICY_VALUE")].into(),
+                ..NativeServer::new(&command)
+            },
+        );
     }
-    std::fs::write(&source, document.to_string())?;
+    std::fs::write(&source, serde_json::to_vec(&document)?)?;
 
     let host = service_with(&MockProvider::default());
     let mut client = Client::new(&host);
@@ -167,20 +257,18 @@ async fn unsupported_import_settings_are_blocked_without_disclosing_values() -> 
         .await?
         .result()
         .context("services failed to start")?;
-    let preview = client
-        .call(
-            None,
-            "settings.import.preview",
-            json!({"kind":"mcp","source":source}),
-        )
+    let response = client
+        .rpc_response(None, PreviewImport::mcp(&source))
         .await?;
-    assert!(!preview.to_string().contains("PRIVATE_POLICY_VALUE"));
-    let candidates = preview["candidate"].as_array().context("MCP candidates")?;
+    assert!(!serde_json::to_string(&response)?.contains("PRIVATE_POLICY_VALUE"));
+    let preview: ImportPreview =
+        serde::Deserialize::deserialize(response.result().context("missing import preview")?)?;
     for key in unsupported {
-        let reason = candidates
+        let reason = preview
+            .candidate
             .iter()
-            .find(|candidate| candidate["name"] == key)
-            .and_then(|candidate| candidate["blocked"].as_str())
+            .find(|candidate| candidate.name == key)
+            .and_then(|candidate| candidate.blocked.as_deref())
             .with_context(|| format!("missing rejection for {key}"))?;
         assert!(reason.contains(key), "{reason}");
     }
@@ -188,39 +276,38 @@ async fn unsupported_import_settings_are_blocked_without_disclosing_values() -> 
 }
 
 async fn import_servers(client: &mut Client, source: &std::path::Path) -> Result<()> {
-    let preview = client
-        .call(
-            None,
-            "settings.import.preview",
-            json!({"kind":"mcp","source":source}),
-        )
-        .await?;
-    let candidates = preview["candidate"].as_array().context("MCP candidates")?;
-    let approved: Vec<_> = candidates
+    let preview = PreviewImport::mcp(source);
+    let report = client.rpc(None, preview.clone()).await?;
+    let approved: Vec<_> = report
+        .candidate
         .iter()
-        .filter(|entry| entry["blocked"].is_null())
+        .filter(|entry| entry.blocked.is_none())
         .collect();
     assert_eq!(approved.len(), 3);
-    let selected: Vec<_> = approved.iter().map(|entry| &entry["id"]).collect();
     client
-        .call(
+        .rpc(
             None,
-            "settings.import.apply",
-            json!({"kind":"mcp","source":source,"operation_id":"import",
-                "fingerprint":preview["fingerprint"],"selected":selected,
-                "expected_revision":preview["revision"]}),
+            ApplyImport {
+                preview,
+                operation_id: Some("import".into()),
+                fingerprint: report.fingerprint,
+                selected: approved.iter().map(|entry| entry.id.clone()).collect(),
+                expected_revision: report.revision,
+            },
         )
         .await?;
     for entry in approved {
         client
-            .call(
+            .rpc(
                 None,
-                "settings.mcp.set_enabled",
-                json!({"name":entry["name"],"resource_id":entry["id"],
-                    "scope":"workspace","enabled":true}),
+                SetMcpEnabled(ResourceSelection::new(
+                    SettingScope::Workspace,
+                    &entry.name,
+                    Some(entry.id.clone()),
+                    true,
+                )),
             )
             .await?;
     }
-
     Ok(())
 }

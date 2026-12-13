@@ -1544,7 +1544,8 @@ impl TaskCommandRun {
                     .map_err(|error| TaskCommandFailure::preparation(&error))?;
                 effects.terminal_commit = Some(crate::storage::TerminalCommit {
                     id: acceptance_id,
-                    result: serde_json::json!({"approved":true}),
+                    result: serde_json::to_value(crate::storage::PlanAcceptance { approved: true })
+                        .expect("plan acceptance is serializable"),
                 });
                 let change = crate::broker::plan_entry::PreparedTaskChange {
                     change: crate::task::TaskChange::prepared(current.as_ref(), task),

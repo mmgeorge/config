@@ -489,18 +489,22 @@ impl HarnessBroker {
                     && let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
                     && plan.artifact.state == PlanState::Failed
                 {
-                    events.push(self.event(
-                        "plan_generation_failed",
-                        json!({
-                            "plan":plan.artifact,
-                            "reason":"planning stopped without submitting the canonical plan",
-                        }),
-                    )?);
+                    events.push(self.event("plan_generation_failed", {
+                        #[derive(Serialize)]
+                        struct GenerationFailure<'a> {
+                            plan: &'a PlanRecord,
+                            reason: &'static str,
+                        }
+                        GenerationFailure {
+                            plan: &plan.artifact,
+                            reason: "planning stopped without submitting the canonical plan",
+                        }
+                    })?);
                 }
             }
             Some(crate::task::TaskKind::Goal | crate::task::TaskKind::Implement) => {
                 if let Some(goal) = self.current_goal()? {
-                    events.push(self.event("goal_changed", serde_json::to_value(goal)?)?);
+                    events.push(self.event("goal_changed", goal)?);
                 }
             }
             None => {}

@@ -87,8 +87,7 @@ impl ReviewService {
                         .recovery_inspect(resource.clone())
                         .await?
                         .context("comment has no retained recovery operation")?;
-                    let captured: ReviewMutationRequest =
-                        serde_json::from_value(retained.capture.submitted.clone())?;
+                    let captured = retained.capture.submitted.clone();
                     ensure!(
                         captured.resource == resource
                             && captured.draft_target.as_deref()
@@ -290,11 +289,7 @@ impl ReviewService {
                     recovery = service.github.recovery_inspect(resource.clone()).await?;
                     if let Some(record) = &recovery {
                         ensure!(
-                            record
-                                .capture
-                                .submitted
-                                .get("draft_target")
-                                .and_then(serde_json::Value::as_str)
+                            record.capture.submitted.draft_target.as_deref()
                                 == Some(format!("native-comment:{}", comment.0).as_str()),
                             "another captured comment requires recovery"
                         );
@@ -499,27 +494,24 @@ fn decode_confirmation(
     ) {
         return Ok(CommentResult::Confirmed { state: None });
     }
+    #[derive(serde::Deserialize)]
+    struct CommentReceipt {
+        node_id: Option<String>,
+        id: Option<u64>,
+        body: Option<String>,
+        html_url: Option<String>,
+    }
+    let receipt = <CommentReceipt as serde::Deserialize>::deserialize(value)?;
     let state = CommentState {
         kind: capture.kind,
-        id: value
-            .get("node_id")
-            .and_then(serde_json::Value::as_str)
-            .context("confirmed comment omitted node identity")?
-            .into(),
-        database_id: value
-            .get("id")
-            .and_then(serde_json::Value::as_u64)
+        id: receipt
+            .node_id
+            .context("confirmed comment omitted node identity")?,
+        database_id: receipt
+            .id
             .context("confirmed comment omitted numeric identity")?,
-        body: value
-            .get("body")
-            .and_then(serde_json::Value::as_str)
-            .context("confirmed comment omitted body")?
-            .into(),
-        url: value
-            .get("html_url")
-            .and_then(serde_json::Value::as_str)
-            .context("confirmed comment omitted URL")?
-            .into(),
+        body: receipt.body.context("confirmed comment omitted body")?,
+        url: receipt.html_url.context("confirmed comment omitted URL")?,
         viewer_did_author: true,
     };
     Ok(CommentResult::Confirmed { state: Some(state) })

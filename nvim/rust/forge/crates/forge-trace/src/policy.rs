@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Keep redacted diagnostic text local while public inspection remains metadata-only.
 pub(super) fn diagnostic_payload(payload: &Value) -> Value {
@@ -219,12 +219,12 @@ pub fn inspection_record(record: &Value) -> Value {
             }
         }
     }
-    json!({
-        "timestamp_ms":record["timestamp_ms"],
-        "session_id":record["session_id"],
-        "event":record["event"],
-        "payload":payload,
-    })
+    let mut inspected = serde_json::Map::new();
+    for field in ["timestamp_ms", "session_id", "event"] {
+        inspected.insert(field.into(), record[field].clone());
+    }
+    inspected.insert("payload".into(), Value::Object(payload));
+    Value::Object(inspected)
 }
 
 /// Exclude private bodies and nested values from an inspection payload.

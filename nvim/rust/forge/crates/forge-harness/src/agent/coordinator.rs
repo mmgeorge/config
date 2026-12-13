@@ -20,9 +20,15 @@ use crate::{
 pub const MAX_PENDING_TASKS: usize = 1024;
 
 /// Maximum number of managed children that may hold execution slots in one root session.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct SubagentLimit(NonZeroUsize);
+
+impl From<NonZeroUsize> for SubagentLimit {
+    fn from(limit: NonZeroUsize) -> Self {
+        Self(limit)
+    }
+}
 
 impl Default for SubagentLimit {
     /// Get the capacity for sessions without a saved limit.
@@ -907,8 +913,20 @@ impl AgentCoordinator {
         if names.is_empty() {
             return None;
         }
-        Some(serde_json::json!({"type":"string", "enum":names,
-            "description":format!("Default: {default}.\n{description}")}))
+        #[derive(Serialize)]
+        struct ProfileSchema<'a> {
+            r#type: &'static str,
+            r#enum: Vec<&'a String>,
+            description: String,
+        }
+        Some(
+            serde_json::to_value(ProfileSchema {
+                r#type: "string",
+                r#enum: names,
+                description: format!("Default: {default}.\n{description}"),
+            })
+            .expect("profile schema contains only strings"),
+        )
     }
 
     pub fn owns(&self, owner: &ThreadOwner) -> bool {

@@ -37,6 +37,7 @@ pub(crate) mod file;
 mod file_view;
 mod input;
 mod snapshot;
+pub use snapshot::PullRequestSnapshot;
 pub(crate) mod thread_projection;
 pub use commit::CommitDiffDelivery;
 pub use file::{ReviewDiffTiming, ReviewFileAnalysis, ReviewFileDelivery};
@@ -44,12 +45,12 @@ mod section;
 mod thread;
 pub(crate) mod walkthrough;
 pub use comment::ReviewCommentResult;
-pub use document::{ReviewEditResult, ReviewMaterialization};
+pub use document::{ReviewEditResult, ReviewMaterialization, ReviewMaterializationTiming};
 use forge_github::service::{GithubService, MutationNotStarted};
 pub use input::{ReviewActionDelivery, ReviewActionEffect};
 pub use section::{
     ReviewCommitPresentation, ReviewComparisonIdentity, ReviewFileSource, ReviewSectionItem,
-    ReviewSectionKind, ReviewSectionState,
+    ReviewSectionKind, ReviewSectionState, ReviewSectionTiming,
 };
 use serde::Serialize;
 pub use thread::{ReviewThread, ReviewThreadComment, ReviewThreadDelivery};
@@ -489,12 +490,7 @@ impl ReviewService {
             return Ok(());
         };
         if record.capture.operation != forge_github::recovery::RecoveryOperation::ReviewSubmit
-            || record
-                .capture
-                .submitted
-                .get("draft_target")
-                .and_then(serde_json::Value::as_str)
-                != Some("review:submission")
+            || record.capture.submitted.draft_target.as_deref() != Some("review:submission")
             || !journal_is_terminal(&record)
         {
             return Ok(());
@@ -512,7 +508,7 @@ impl ReviewService {
             let settled = operation_id.clone();
             self.github
                 .recovery_acknowledge_settled(resource, operation_id, move |fields| {
-                    Ok(stored_submission_operation(fields) != Some(settled.as_str()))
+                    Ok(stored_submission_operation(fields)? != Some(settled.as_str()))
                 })
                 .await?;
         }
@@ -533,9 +529,8 @@ impl ReviewService {
         let revision = self
             .github
             .review_draft_update(resource, move |fields| {
-                if stored_submission_operation(fields) == Some(operation_id.as_str()) {
-                    fields.insert("batched_operation".into(), serde_json::Value::Null);
-                    fields.insert("batched_capture".into(), serde_json::Value::Null);
+                if stored_submission_operation(fields)? == Some(operation_id.as_str()) {
+                    crate::review::clear_submission_capture(fields)?;
                 }
                 draft_revision(fields)
             })
@@ -572,7 +567,7 @@ impl ReviewService {
                     .settled_authored_patch(outcome.confirmed)?;
                 let slot = Arc::new(Mutex::new(None));
                 let written_revision = Arc::clone(&slot);
-                let apply = move |fields: &mut serde_json::Map<String, serde_json::Value>| {
+                let apply = move |fields: &mut crate::review::DraftFields| {
                     patch.apply(fields)?;
                     *written_revision.lock().expect("settled revision poisoned") =
                         Some(draft_revision(fields)?);
@@ -854,17 +849,12 @@ impl ReviewService {
                 retained.capture.operation_id == operation_id
                     && retained.capture.operation
                         == forge_github::recovery::RecoveryOperation::ReviewSubmit
-                    && retained
-                        .capture
-                        .submitted
-                        .get("draft_target")
-                        .and_then(serde_json::Value::as_str)
+                    && retained.capture.submitted.draft_target.as_deref()
                         == Some("review:submission"),
                 "review submission recovery belongs to another operation"
             );
             ensure!(
-                retained.capture.submitted.get("mutation")
-                    == Some(&serde_json::to_value(&expected_capture)?),
+                retained.capture.submitted.mutation == expected_capture,
                 "review submission recovery differs from the durable capture"
             );
             let record = self
@@ -969,7 +959,7 @@ impl ReviewService {
         remote: Arc<dyn ReviewRemote>,
         repository: forge_github::model::GithubRepositoryId,
         number: u64,
-        snapshot: serde_json::Value,
+        snapshot: PullRequestSnapshot,
     ) -> Result<ReviewSnapshot> {
         validate_workspace(&directory)?;
         let (target, text, page) = snapshot::decode(repository, number, snapshot)?;
@@ -982,7 +972,7 @@ impl ReviewService {
         &self,
         id: &DocumentId,
         directory: &std::path::Path,
-        snapshot: serde_json::Value,
+        snapshot: PullRequestSnapshot,
     ) -> Result<()> {
         let owner = self.owner(id)?;
         ensure!(
@@ -1043,12 +1033,7 @@ impl ReviewService {
             overview.complete && overview.records.len() == 1,
             "PR discovery omitted its complete summary"
         );
-        ensure!(
-            fields.complete && fields.records.len() == 1,
-            "PR discovery omitted editable fields"
-        );
-        let observed: forge_github::pull_request::PullRequestState =
-            serde_json::from_value(fields.records.into_iter().next().expect("one field record"))?;
+        let observed = fields.into_editable_fields()?;
         let target = PullRequestTarget {
             repository,
             number,
@@ -1151,9 +1136,7 @@ impl ReviewService {
                     document.restore_comments(&draft)?;
                     document.restore_batched(&draft)?;
                     document.restore_walkthrough(&draft);
-                    if let Some(fields) = draft.as_object() {
-                        document.authored_revision = Some(draft_revision(fields)?);
-                    }
+                    document.authored_revision = Some(draft_revision(&draft)?);
                 }
                 let snapshot = document.snapshot()?;
                 let owner = Arc::new(DocumentOwner {
@@ -1391,39 +1374,7 @@ impl ReviewService {
         }
         .await;
         let remote_result = match &outcome {
-            Ok(record) => {
-                let (outcome, message, state) = match &record.state {
-                    RecoveryPhase::Confirmed { result } => {
-                        (PullRequestOutcome::Confirmed, None, Some(result))
-                    }
-                    RecoveryPhase::Rejected { diagnostic } => {
-                        (PullRequestOutcome::Rejected, Some(diagnostic.clone()), None)
-                    }
-                    RecoveryPhase::OutcomeUnknown { diagnostic } => (
-                        PullRequestOutcome::OutcomeUnknown,
-                        Some(diagnostic.clone()),
-                        None,
-                    ),
-                    _ => (
-                        PullRequestOutcome::OutcomeUnknown,
-                        Some("remote settlement remains unresolved".into()),
-                        None,
-                    ),
-                };
-                PullRequestResult {
-                    ok: outcome == PullRequestOutcome::Confirmed,
-                    outcome,
-                    state: state
-                        .and_then(|state| state.get("state"))
-                        .and_then(|state| serde_json::from_value(state.clone()).ok()),
-                    is_draft: state
-                        .and_then(|state| state.get("isDraft"))
-                        .and_then(serde_json::Value::as_bool),
-                    message,
-                    matches_submission: (outcome == PullRequestOutcome::Confirmed).then_some(true),
-                    text: None,
-                }
-            }
+            Ok(record) => PullRequestResult::from_field_receipt(&record.state),
             Err(failure) => PullRequestResult {
                 ok: false,
                 outcome: if !dispatch_attempted || failure.is::<MutationNotStarted>() {
@@ -1439,46 +1390,77 @@ impl ReviewService {
             },
         };
         let settled = async {
-                let _publication = guard.owner.publication.lock().await;
-                let outcome = match outcome {
-                    Err(error) if remote_result.outcome == PullRequestOutcome::Rejected => {
+            let _publication = guard.owner.publication.lock().await;
+            let outcome = match outcome {
+                Err(error) if remote_result.outcome == PullRequestOutcome::Rejected => {
                     let draft = {
-                        let mut document = guard.owner.document.lock().expect("review document poisoned");
+                        let mut document = guard
+                            .owner
+                            .document
+                            .lock()
+                            .expect("review document poisoned");
                         document.complete_save(Some(&remote_result))?;
-                        draft_published.then(|| document.owned_patch(DraftOwner::Published)).transpose()?
+                        draft_published
+                            .then(|| document.owned_patch(DraftOwner::Published))
+                            .transpose()?
                     };
                     if let Some(draft) = draft {
-                        service.write_owned(resource.clone(), draft).await
+                        service
+                            .write_owned(resource.clone(), draft)
+                            .await
                             .map_err(forge_github::service::not_started)?;
                     }
                     return Err(forge_github::service::not_started(error));
-                    }
-                    outcome => outcome,
-                };
-                if let Ok(record) = &outcome
-                    && matches!(record.state, RecoveryPhase::Confirmed { .. } | RecoveryPhase::Rejected { .. }) {
-                    let mut snapshot = guard.owner.document.lock().expect("review document poisoned").snapshot()?;
-                    if matches!(record.state, RecoveryPhase::Confirmed { .. }) {
-                        for field in &mut snapshot.field {
-                            let submitted = submitted.get(&field.region.0);
-                            if let Some(submitted) = submitted {
-                                field.baseline = submitted.clone();
-                                field.dirty = field.text != *submitted;
-                                field.uncertain = false;
-                            }
+                }
+                outcome => outcome,
+            };
+            if let Ok(record) = &outcome
+                && matches!(
+                    record.state,
+                    RecoveryPhase::Confirmed { .. } | RecoveryPhase::Rejected { .. }
+                )
+            {
+                let mut snapshot = guard
+                    .owner
+                    .document
+                    .lock()
+                    .expect("review document poisoned")
+                    .snapshot()?;
+                if matches!(record.state, RecoveryPhase::Confirmed { .. }) {
+                    for field in &mut snapshot.field {
+                        let submitted = submitted.get(&field.region.0);
+                        if let Some(submitted) = submitted {
+                            field.baseline = submitted.clone();
+                            field.dirty = field.text != *submitted;
+                            field.uncertain = false;
                         }
                     }
-                    snapshot.saving = false;
-                    snapshot.uncertain = false;
-                    service.github.recovery_settle_draft(resource.clone(), operation_id,
-                        serde_json::json!({ "repo":resource.repository.repository_name(), "number":resource.number,
-                            "pr_fields":snapshot, "pr_pending":[], "pr_operation":null })).await?;
                 }
-                let mut document = guard.owner.document.lock().expect("review document poisoned");
-                document.complete_save(Some(&remote_result))?;
-                outcome?;
-                Ok::<_, anyhow::Error>(ReviewSaveResult { snapshot: document.snapshot()?, remote: Some(remote_result) })
-            }.await;
+                snapshot.saving = false;
+                snapshot.uncertain = false;
+                let patch = OwnedDraftPatch::settled_fields(&resource, snapshot)?;
+                service
+                    .github
+                    .recovery_settle_draft_update(
+                        resource.clone(),
+                        operation_id,
+                        move |fields, _| patch.apply(fields),
+                    )
+                    .await?;
+            }
+            let mut document = guard
+                .owner
+                .document
+                .lock()
+                .expect("review document poisoned");
+            document.complete_save(Some(&remote_result))?;
+            outcome?;
+            Ok::<_, anyhow::Error>(ReviewSaveResult {
+                snapshot: document.snapshot()?,
+                remote: Some(remote_result),
+            })
+        }
+        .await;
         if settled.is_err() {
             let _ = guard
                 .owner
@@ -1556,27 +1538,12 @@ impl ReviewService {
                             cursor: None,
                         })
                         .await?;
-                    let record = page
-                        .records
-                        .first()
-                        .context("requested reviewer observation is missing")?;
-                    let mut detail = Vec::new();
-                    for (kind, key) in [("users", "login"), ("teams", "slug")] {
-                        for value in record
-                            .get(kind)
-                            .and_then(serde_json::Value::as_array)
-                            .context("requested reviewer collection is missing")?
-                        {
-                            detail.push((
-                                kind.to_owned(),
-                                value
-                                    .get(key)
-                                    .and_then(serde_json::Value::as_str)
-                                    .context("requested reviewer name is missing")?
-                                    .to_owned(),
-                            ));
-                        }
-                    }
+                    let Some(forge_github::review_api::ReviewRecord::RequestedReviewers(record)) =
+                        page.records.into_iter().next()
+                    else {
+                        anyhow::bail!("requested reviewer observation is missing");
+                    };
+                    let detail = snapshot::reviewer_details(record)?;
                     let observed = guard
                         .owner
                         .document

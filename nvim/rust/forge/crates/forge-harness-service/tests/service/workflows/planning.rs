@@ -1,10 +1,20 @@
 use super::super::plan_review::submit_plan;
 use super::*;
 use forge_harness::plan::{PlanFileStore, PlanRecord, PlanState};
+use forge_harness::protocol::SessionCommand;
+use forge_harness::protocol::configuration::ConfigureSession;
+use forge_harness::protocol::configuration::{PermissionChange, PermissionCommand};
+use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
+use forge_harness::task::TaskStatus;
+use forge_protocol::message::Response;
 use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
 use forge_test::provider::step;
-const COMMAND: &str = "session.active.command.apply";
-const ACCEPT: &str = "session.active.plan.accept";
+use serde::Deserialize;
+
+fn active_status(state: &forge_harness::protocol::input::ActiveState) -> Result<TaskStatus> {
+    state.task_status().context("missing planning task")
+}
+
 fn plan_workspace(state: &forge_test::TestState, session: &str) -> std::path::PathBuf {
     forge_harness_storage::state::directory(&state.path().join("data"))
         .join("plan-workspaces")
@@ -12,28 +22,59 @@ fn plan_workspace(state: &forge_test::TestState, session: &str) -> std::path::Pa
 }
 
 async fn accept(client: &mut Client, session: &str, plan: &PlanRecord) -> Result<()> {
-    client.call(Some(session),ACCEPT,json!({
-        "plan_id":plan.id,"digest":plan.review_digest,"approval_mode":"allow","plan_compact":false
-    })).await?;
+    client
+        .rpc(
+            Some(session),
+            ExecuteSelection {
+                approval_mode: Some(forge_harness::session::ApprovalMode::Allow),
+                plan_compact: Some(false),
+                ..ExecuteSelection::for_plan(plan)
+            },
+        )
+        .await?;
     Ok(())
 }
-async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result<Value> {
+async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result<Response> {
     let questions = plan
         .review_questions()
         .context("missing acceptance questions")?;
-    let target = json!({"owner":"plan_review","id":plan.id,"set_id":questions.question_set.id,"revision":questions.revision});
+    use forge_harness::protocol::question::{
+        AnswerPlanQuestion, ContinueQuestion, PlanQuestionOwner, PlanQuestionTarget,
+    };
+    let target = PlanQuestionTarget {
+        owner: PlanQuestionOwner::PlanReview,
+        id: plan.id.clone(),
+        set_id: questions.question_set.id.clone(),
+        revision: questions.revision,
+    };
     for question in &questions.question_set.questions {
         let option = question.options.first().context("missing option")?;
-        client.call(Some(session),"session.active.question.answer",json!({
-            "operation_id":format!("answer-{}",question.id),"target":target,"question_id":question.id,
-            "response":{"kind":"selected","option":option.label}
-        })).await?;
+        client
+            .rpc(
+                Some(session),
+                AnswerPlanQuestion {
+                    operation_id: format!("answer-{}", question.id),
+                    target: target.clone(),
+                    question_id: question.id.clone(),
+                    response: forge_harness::plan::PlanQuestionResponse::Selected {
+                        option: option.label.clone(),
+                        feedback: None,
+                    },
+                    attachments: Vec::new(),
+                    answer_order: None,
+                },
+            )
+            .await?;
     }
     client
-        .request(
+        .rpc_response(
             Some(session),
-            "session.active.question.continue",
-            json!({"operation_id":"continue","target":target}),
+            ContinueQuestion {
+                operation_id: Some("continue".into()),
+                target: Some(target),
+                message: None,
+                completed_turn: None,
+            },
         )
         .await
 }
@@ -46,31 +87,24 @@ async fn a_stale_acceptance_reports_the_conflict_and_withdraws_questions() -> Re
     let store = &test.store;
     let client = &mut test.client;
     client
-        .call(
-            Some(session),
-            ACCEPT,
-            json!({"plan_id":plan.id,"digest":plan.review_digest}),
-        )
+        .rpc(Some(session), ExecuteSelection::for_plan(&plan))
         .await?;
     let pending = store.load_plan(&plan.id)?.context("missing plan")?;
     let questions = pending
         .review_questions()
         .context("missing acceptance questions")?;
     let response = client
-        .request(
-            Some(session),
-            "session.active.goal.resume",
-            json!({"operation_id":"resume"}),
-        )
+        .rpc_response(Some(session), SessionCommand::resume("resume"))
         .await?;
-    assert_eq!(
-        response["error"]["code"], "task_awaiting_answer",
-        "{response}"
-    );
-    assert_eq!(
-        response["error"]["data"]["question_set"],
-        questions.question_set.id
-    );
+    let error = response.error().context("resumed before answering")?;
+    assert_eq!(error.code, "task_awaiting_answer");
+    #[derive(Deserialize)]
+    struct AwaitingAnswer {
+        question_set: String,
+    }
+    let pending_set =
+        AwaitingAnswer::deserialize(error.data.as_ref().context("missing question identity")?)?;
+    assert_eq!(pending_set.question_set, questions.question_set.id);
     std::fs::create_dir_all(test.state.path().join("src"))?;
     std::fs::write(
         test.state.path().join("src/change.rs"),
@@ -78,10 +112,12 @@ async fn a_stale_acceptance_reports_the_conflict_and_withdraws_questions() -> Re
     )?;
     let refused = answer(client, session, &pending).await?;
     assert!(
-        refused["error"]["message"]
-            .as_str()
-            .is_some_and(|text| text.contains("already exists")),
-        "{refused}"
+        refused
+            .error()
+            .context("accepted stale plan")?
+            .message
+            .contains("already exists"),
+        "{refused:?}"
     );
     let current = store.load_plan(&plan.id)?.context("lost plan")?;
     assert_eq!(current.state, PlanState::AwaitingReview);
@@ -106,45 +142,31 @@ async fn check_paused_acceptance(before: bool) -> Result<()> {
     let store = &test.store;
     let client = &mut test.client;
     let owner = Some(session.as_str());
-    let pause = json!({"operation_id":"pause"});
-    let resume = json!({"operation_id":"resume"});
+    let pause = SessionCommand::pause("pause");
+    let resume = SessionCommand::resume("resume");
     if before {
-        client
-            .call(owner, "session.active.goal.pause", pause.clone())
-            .await?;
+        client.rpc(owner, pause.clone()).await?;
     }
-    client
-        .call(
-            owner,
-            ACCEPT,
-            json!({"plan_id":plan.id,"digest":plan.review_digest}),
-        )
-        .await?;
+    client.rpc(owner, ExecuteSelection::for_plan(&plan)).await?;
     if before {
         assert_eq!(
-            client.state(session).await?["session"]["active_task"]["status"],
-            "paused"
+            active_status(&client.state(session).await?)?,
+            TaskStatus::Paused
         );
-        client
-            .call(owner, "session.active.goal.resume", resume.clone())
-            .await?;
+        client.rpc(owner, resume.clone()).await?;
     } else {
-        client
-            .call(owner, "session.active.goal.pause", pause)
-            .await?;
+        client.rpc(owner, pause).await?;
     }
     let pending = store.load_plan(&plan.id)?.context("missing plan")?;
     assert!(store.list_plan_execution(session)?.is_empty());
     let reply = answer(client, session, &pending).await?;
-    assert!(reply["error"].is_null(), "{reply}");
+    assert!(reply.error().is_none(), "{reply:?}");
     if !before {
         assert_eq!(
-            client.state(session).await?["session"]["active_task"]["status"],
-            "paused"
+            active_status(&client.state(session).await?)?,
+            TaskStatus::Paused
         );
-        client
-            .call(owner, "session.active.goal.resume", resume)
-            .await?;
+        client.rpc(owner, resume).await?;
     }
     while store.list_plan_execution(session)?.is_empty() {
         tokio::task::yield_now().await;
@@ -167,10 +189,9 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
         )
         .await?;
     client
-        .call(
+        .rpc(
             Some(&session),
-            COMMAND,
-            json!({"action":"plan","text":"Add an isolated callable","operation_id":"start"}),
+            SessionCommand::plan("start", "Add an isolated callable"),
         )
         .await?;
     assert_eq!(
@@ -178,11 +199,7 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
         ExchangeState::Failed
     );
     client
-        .call(
-            Some(&session),
-            "session.active.goal.resume",
-            json!({"operation_id":"retry"}),
-        )
+        .rpc(Some(&session), SessionCommand::resume("retry"))
         .await?;
     while store.list_plan(&session)?.pop().context("lost plan")?.state != PlanState::AwaitingReview
     {
@@ -190,8 +207,8 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
     }
     client.cancel_turn(&session).await?;
     assert_eq!(
-        client.state(&session).await?["session"]["active_task"]["status"],
-        "waiting"
+        active_status(&client.state(&session).await?)?,
+        TaskStatus::Waiting
     );
     host.sessions.shutdown(Duration::from_secs(5)).await?;
     let reopened = service();
@@ -199,8 +216,14 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
     options.session_id = Some(session);
     let snapshot = reopened.open_session(1, options).await?;
     assert_eq!(
-        snapshot.result().context("failed to reopen")?["session"]["active_task"]["status"],
-        "waiting"
+        forge_harness::protocol::session::SessionSnapshot::deserialize(
+            snapshot.result().context("failed to reopen")?,
+        )?
+        .session
+        .active_task
+        .context("missing planning task")?
+        .status(),
+        TaskStatus::Waiting
     );
     reopened.sessions.shutdown(Duration::from_secs(5)).await
 }
@@ -220,25 +243,20 @@ async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
     );
     std::fs::write(&overview, &draft)?;
     client
-        .call(
-            Some(session),
-            "session.active.goal.clear",
-            json!({"operation_id":"clear"}),
-        )
+        .rpc(Some(session), SessionCommand::clear("clear"))
         .await?;
     assert_eq!(std::fs::read_to_string(&overview)?, draft);
     let listed = client
-        .call(Some(session), "session.plan.list", json!({}))
+        .rpc(
+            Some(session),
+            forge_harness::protocol::history::ListPlans {},
+        )
         .await?;
-    assert_eq!(listed[0]["id"], plan.id);
-    assert_eq!(listed[0]["state"], "cancelled");
+    assert_eq!(listed[0].id, plan.id);
+    assert_eq!(listed[0].state, PlanState::Cancelled);
     let hold = client.hold(session).await?;
     client
-        .call(
-            Some(session),
-            COMMAND,
-            json!({"action":"fork","plan_id":plan.id,"operation_id":"reopen"}),
-        )
+        .rpc(Some(session), SessionCommand::fork("reopen", &plan.id))
         .await?;
     client.wait(session, &hold).await?;
     let reopened = store
@@ -275,16 +293,26 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
         "pub fn workspace_change() {}\n",
     )?;
     let hold = client.hold(session).await?;
-    client.call(Some(session),COMMAND,json!({
-        "action":"request_changes","operation_id":"review-draft-revision","plan_id":plan.id,
-        "comment":"Rename the callable", "attachments":["replacement.txt"],
-        "annotations":[{"start_line":1,"end_line":1,"body":"$review-draft Revise this change",
-            "attachments":["review-source.txt"],"thread_context":"Previous discussion\n"}]
-    })).await?;
+    let review = PlanReviewRequest {
+        attachments: vec!["replacement.txt".into()],
+        annotations: vec![forge_harness::plan::PlanAnnotationInput {
+            start_line: 1,
+            end_line: 1,
+            body: "$review-draft Revise this change".into(),
+            attachments: vec!["review-source.txt".into()],
+            thread_context: Some("Previous discussion\n".into()),
+            diff: None,
+        }],
+        ..PlanReviewRequest::comment(&plan, "Rename the callable")
+    };
+    client
+        .rpc(
+            Some(session),
+            SessionCommand::request_changes("review-draft-revision", review),
+        )
+        .await?;
     let submitted = client.wait(session, &hold).await?;
-    let prompt = submitted["prompt"]
-        .as_str()
-        .context("missing revision prompt")?;
+    let prompt = submitted;
     for expected in [
         "Previous discussion",
         "Inspect the selected evidence.",
@@ -310,23 +338,21 @@ async fn implementor_cannot_start_before_acceptance() -> Result<()> {
     let client = &mut test.client;
     let owner = Some(session.as_str());
     client
-        .call(
-            owner,
-            "session.active.configure",
-            json!({"subagent_tools":true}),
-        )
+        .rpc(owner, ConfigureSession::default().subagent_tools(true))
         .await?;
-    let assignment = implementor_assignment();
-    let denied = client
-        .request(owner, "session.active.agent.start", assignment)
-        .await?;
-    assert!(denied.get("error").is_some(), "{denied}");
+    let assignment =
+        forge_harness::protocol::agent::StartAgent::new("premature", implementor_assignment());
+    assert!(client.rpc(owner, assignment).await.is_err());
     assert!(store.list_agent_task(session)?.is_empty());
     test.shutdown().await
 }
 
-fn implementor_assignment() -> Value {
-    json!({"profile":"plan-implementor","text":"Inspect the proposed declaration."})
+fn implementor_assignment() -> forge_harness::agent::SpawnAgentRequest {
+    forge_harness::agent::SpawnAgentRequest {
+        profile: Some("plan-implementor".into()),
+        text: "Inspect the proposed declaration.".into(),
+        access: None,
+    }
 }
 
 #[tokio::test]
@@ -338,10 +364,9 @@ async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> R
     let store = &test.store;
     let client = &mut test.client;
     client
-        .call(
+        .rpc(
             Some(session),
-            "session.active.configure",
-            json!({"subagent_tools":true}),
+            ConfigureSession::default().subagent_tools(true),
         )
         .await?;
     let mut children = test.providers.hold_children();
@@ -351,7 +376,10 @@ async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> R
             step::tool("agent_spawn", implementor_assignment()),
             step::tool(
                 "agent_followup",
-                json!({"target":"/root/plan-implementor-1","message":"Identify the planned test."}),
+                forge_harness::agent::AgentInstruction {
+                    target: "/root/plan-implementor-1".into(),
+                    message: "Identify the planned test.".into(),
+                },
             ),
         ])
         .await?;
@@ -373,9 +401,12 @@ async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> R
         .with_file_name("revisions")
         .join("submitted-0001.json");
     for input in inputs {
-        let turn = serde_json::to_value(&input.turn)?;
-        let prompt = turn["kind"]["task"]["builtin_prompt"]
-            .as_str()
+        let forge_provider_api::forge::TurnKind::AgentTask { task } = input.turn.kind() else {
+            anyhow::bail!("implementor received a non-agent turn");
+        };
+        let prompt = task
+            .builtin_prompt
+            .as_deref()
             .context("missing implementor instructions")?;
         assert!(
             prompt.contains(&format!("Submitted plan snapshot: {}", snapshot.display())),
@@ -397,9 +428,17 @@ async fn planner_submits_an_uncaptured_workspace_with_wildcard_exports() -> Resu
     client.provider(session).turn([
         step::write_file(workspace.join("files/Cargo.toml"), "[workspace]\nmembers = []\n"),
         step::write_file(workspace.join("files/engine/src/lib.rs"), "pub use bridge::AppDefinition;\npub use runtime::{executor::*, fetch::*, macros::*};\n"),
-        step::tool("plan_submit", json!({"plan_id":plan.id})),
+        step::submit_plan(&plan.id, None),
     ]).await?;
-    client.call(Some(session),COMMAND,json!({"action":"request_changes","operation_id":"wildcard-revision","plan_id":plan.id,"comment":"Expose the bridge type."})).await?;
+    client
+        .rpc(
+            Some(session),
+            SessionCommand::request_changes(
+                "wildcard-revision",
+                PlanReviewRequest::comment(&plan, "Expose the bridge type."),
+            ),
+        )
+        .await?;
     while store
         .load_plan(&plan.id)?
         .context("lost plan")?
@@ -426,7 +465,11 @@ async fn manual_acceptance_waits_for_revision_close() -> Result<()> {
 }
 
 async fn revised_plan(automatic: bool) -> Result<()> {
-    let mode = if automatic { "deny" } else { "allow" };
+    let mode = if automatic {
+        forge_harness::session::ApprovalMode::Deny
+    } else {
+        forge_harness::session::ApprovalMode::Allow
+    };
 
     let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
@@ -436,11 +479,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     let owner = Some(session.as_str());
     if automatic {
         client
-            .call(
-                owner,
-                COMMAND,
-                json!({"operation_id":"auto","action":"plan_accept","enabled":true}),
-            )
+            .rpc(owner, SessionCommand::automatic_acceptance("auto", true))
             .await?;
     }
     assert_eq!(
@@ -451,12 +490,18 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     let workspace = plan_workspace(&test.state, session).join(&plan.id);
     client.provider(session).turn([
         step::write_file(workspace.join("docs/overview.md"), "# Rename the callable\n\n## Objective\nRename the callable.\n\n## Design\nApply the rename at its owning boundary.\n"),
-        step::tool("plan_submit", json!({"plan_id":plan.id})),
+        step::submit_plan(&plan.id, None),
         step::collection_barrier("submitted"),
     ]).await?;
-    client.call(owner,COMMAND,json!({
-            "action":"request_changes","operation_id":"resubmit","plan_id":plan.id,"comment":"Rename the callable"
-        })).await?;
+    client
+        .rpc(
+            owner,
+            SessionCommand::request_changes(
+                "resubmit",
+                PlanReviewRequest::comment(&plan, "Rename the callable"),
+            ),
+        )
+        .await?;
     client.wait(session, "submitted").await?;
     let submitted = store.load_plan(&plan.id)?.context("revision missing")?;
     assert_eq!(submitted.model_revision, 2);
@@ -469,21 +514,22 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     );
     if !automatic {
         client
-            .call(
+            .rpc(
                 owner,
-                COMMAND,
-                json!({"action":"execute","operation_id":"approve",
-                "plan_id":plan.id,"digest":submitted.review_digest,"approval_mode":"allow"}),
+                SessionCommand::execute(
+                    "approve",
+                    ExecuteSelection {
+                        approval_mode: Some(forge_harness::session::ApprovalMode::Allow),
+                        ..ExecuteSelection::for_plan(&submitted)
+                    },
+                ),
             )
             .await?;
     }
     client
-        .call(
+        .rpc(
             owner,
-            COMMAND,
-            json!({"action":"permission",
-                "operation_id":"approval","change":{"kind":"set_approval","mode":mode}
-            }),
+            PermissionCommand::identified("approval", PermissionChange::SetApproval { mode }),
         )
         .await?;
     assert!(store.list_plan_execution(session)?.is_empty());
@@ -493,10 +539,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     let revised = store.load_plan(&plan.id)?.context("plan missing")?;
     assert!(revised.review_questions().is_none());
     assert_eq!(revised.accepted_revision, Some(2));
-    assert_eq!(
-        serde_json::to_value(store.load_session(session)?.unwrap().approval_mode)?,
-        mode
-    );
+    assert_eq!(store.load_session(session)?.unwrap().approval_mode, mode);
     client.provider(session).cancel_hold(&hold).await?;
     test.shutdown().await
 }
@@ -548,10 +591,7 @@ async fn amendment(decision: Decision) -> Result<()> {
         .outcome(
             [
                 step::barrier("before"),
-                step::tool(
-                    "plan_submit",
-                    json!({"plan_id":plan.id,"reason":"Rename the callable."}),
-                ),
+                step::submit_plan(&plan.id, Some("Rename the callable.")),
                 step::barrier("after"),
             ],
             terminal,
@@ -561,11 +601,7 @@ async fn amendment(decision: Decision) -> Result<()> {
     client.wait(session, "before").await?;
     if automatic {
         client
-            .call(
-                owner,
-                COMMAND,
-                json!({"operation_id":"auto","action":"plan_accept","enabled":true}),
-            )
+            .rpc(owner, SessionCommand::automatic_acceptance("auto", true))
             .await?;
     }
     let path = forge_harness_storage::state::directory(&test.state.path().join("data"))
@@ -605,11 +641,7 @@ async fn amendment(decision: Decision) -> Result<()> {
             Some(1)
         );
         client
-            .call(
-                owner,
-                "session.active.goal.clear",
-                json!({"operation_id":"clear-failed-amendment"}),
-            )
+            .rpc(owner, SessionCommand::clear("clear-failed-amendment"))
             .await?;
         return test.shutdown().await;
     }
@@ -619,24 +651,28 @@ async fn amendment(decision: Decision) -> Result<()> {
         let review = settled(store, session, 2).await?.pop().unwrap();
         assert_eq!(review.state(), ExchangeState::Complete);
         if matches!(decision, Decision::Paused) {
-            client
-                .call(
-                    owner,
-                    "session.active.goal.pause",
-                    json!({"operation_id":"pause"}),
-                )
-                .await?;
+            client.rpc(owner, SessionCommand::pause("pause")).await?;
         }
         if matches!(decision, Decision::Rejected) {
             client
-                .call(
+                .rpc(
                     owner,
-                    "session.active.plan.cancel",
-                    json!({"plan_id":plan.id,"digest":pending.review_digest}),
+                    forge_harness::protocol::plan::CancelPlan {
+                        plan_id: plan.id.clone(),
+                        digest: pending.review_digest.clone(),
+                    },
                 )
                 .await?;
         } else {
-            client.call(owner,COMMAND,json!({"action":"execute","operation_id":"accept-amendment","plan_id":plan.id,"digest":pending.review_digest})).await?;
+            client
+                .rpc(
+                    owner,
+                    SessionCommand::execute(
+                        "accept-amendment",
+                        ExecuteSelection::for_plan(&pending),
+                    ),
+                )
+                .await?;
         }
         client.wait(session, &hold).await?;
         let history = store.list_exchange(session)?;
@@ -661,7 +697,6 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
     let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
-    let store = &test.store;
     let client = &mut test.client;
     let source = test.state.path().join("existing.rs");
     let config = test.state.path().join("settings.toml");
@@ -669,20 +704,27 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
     std::fs::write(&source, "pub fn existing() { configure_color(); }\n")?;
     std::fs::write(&config, "size = 1\n")?;
     std::fs::write(&obsolete, "pub fn obsolete() {}\n")?;
-    let capture = |path: &str| step::tool("plan_capture_file", json!({"path":path}));
-    let submit = step::tool("plan_submit", json!({"plan_id":plan.id}));
+    let submit = step::submit_plan(&plan.id, None);
     client
         .provider(session)
         .turn([
-            capture("existing.rs"),
-            capture("settings.toml"),
-            capture("obsolete.rs"),
+            step::capture_plan_file("existing.rs"),
+            step::capture_plan_file("settings.toml"),
+            step::capture_plan_file("obsolete.rs"),
             step::barrier("captured"),
             submit.clone(),
             submit,
         ])
         .await?;
-    client.call(Some(session),COMMAND,json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Resubmit the draft."})).await?;
+    client
+        .rpc(
+            Some(session),
+            SessionCommand::request_changes(
+                "revise",
+                PlanReviewRequest::comment(&plan, "Resubmit the draft."),
+            ),
+        )
+        .await?;
     client.wait(session, "captured").await?;
     let proposals = plan_workspace(&test.state, session)
         .join(&plan.id)
@@ -694,8 +736,14 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
     std::fs::write(&config, "size = 2\n")?;
     std::fs::remove_file(proposals.join("obsolete.rs"))?;
     std::fs::remove_file(obsolete)?;
+    // The capture barrier keeps the revision turn active while we discard the first
+    // turn's idle notice. Wait for the owner to settle the revision without polling history.
+    client.discard_buffered_notifications();
     client.release(session, "captured").await?;
-    settled(store, session, 2).await?;
+    client.wait_for_idle_event().await?;
+    let exchanges = test.store.list_exchange(session)?;
+    assert_eq!(exchanges.len(), 2);
+    assert!(exchanges.iter().all(|exchange| exchange.is_finished()));
     let files = PlanFileStore::new(test.state.path().join("data"), test.state.path())?;
     let design = files
         .read_submitted_document(session, &plan.id, 2)?
@@ -730,63 +778,23 @@ async fn automatic_acceptance_requests_revision_for_a_saved_comment() -> Result<
 async fn check_commented_acceptance(automatic: bool) -> Result<()> {
     let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
+    super::super::plan_review::save_comment(&test, &plan, "Rename the callable to compute_total")
+        .await?;
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    use forge_buffer::identity::{DocumentId, ViewId};
-    use forge_harness::buffer::session::PresentationRequest;
-    let document = DocumentId("comments".into());
-    let opened = client
-        .service
-        .document(
-            Some(session.clone()),
-            PresentationRequest::PlanOpen {
-                document: document.clone(),
-                view: ViewId("review".into()),
-                plan_id: plan.id.clone(),
-                digest: plan.review_digest.clone().unwrap(),
-                revision: None,
-                width: Default::default(),
-                expanded_files: Default::default(),
-                focused_annotation: None,
-                saved_source_digest: None,
-            },
-            &client.sink,
-        )
-        .await?;
-    client
-        .service
-        .document(
-            Some(session.clone()),
-            PresentationRequest::PlanSaveAnnotations {
-                document,
-                saved_source_digest: opened["saved_source_digest"].as_str().unwrap().into(),
-                annotation: serde_json::from_value(json!([{"id":"rename","source":{
-                    "start_line":1,"end_line":1,"body":"Rename the callable to compute_total"
-                }}]))?,
-            },
-            &client.sink,
-        )
-        .await?;
     if automatic {
         client
-            .call(
+            .rpc(
                 Some(session),
-                COMMAND,
-                json!({"operation_id":"auto","action":"plan_accept","enabled":true}),
+                SessionCommand::automatic_acceptance("auto", true),
             )
             .await?;
     }
     let hold = client.hold(session).await?;
     accept(client, session, &plan).await?;
     let revision = client.wait(session, &hold).await?;
-    assert!(
-        revision["prompt"]
-            .as_str()
-            .unwrap()
-            .contains("compute_total"),
-        "{revision}"
-    );
+    assert!(revision.contains("compute_total"), "{revision}");
     assert!(store.list_plan_execution(session)?.is_empty());
     assert_eq!(store.load_plan(&plan.id)?.unwrap().accepted_revision, None);
     client.provider(session).cancel_hold(&hold).await?;
@@ -814,8 +822,8 @@ async fn undo_preserves_a_review_until_the_plan_start_is_removed() -> Result<()>
         PlanState::AwaitingReview
     );
     assert_eq!(
-        client.state(session).await?["session"]["active_task"]["status"],
-        "waiting"
+        active_status(&client.state(session).await?)?,
+        TaskStatus::Waiting
     );
     let hold = client.hold(session).await?;
     accept(client, session, &plan).await?;
@@ -825,78 +833,94 @@ async fn undo_preserves_a_review_until_the_plan_start_is_removed() -> Result<()>
     super::super::history::undo(client, session, &history[0].id, &history.last().unwrap().id)
         .await?;
     let state = client.state(session).await?;
-    assert!(
-        state["artifact"]
-            .as_array()
-            .context("missing artifact list")?
-            .iter()
-            .all(|entry| entry["id"] != plan.id)
-    );
+    assert!(state.artifact.iter().all(|entry| entry.id != plan.id));
     test.shutdown().await
 }
 
 #[tokio::test]
-async fn revision_and_implementation_restart_in_their_original_exchange() -> Result<()> {
-    for revision in [true, false] {
-        let mut test = Test::new().await?;
-        let plan = submit_plan(&mut test).await?;
-        let session = &test.session;
-        let store = &test.store;
-        let client = &mut test.client;
-        let before = client.hold(session).await?;
-        let owner = Some(session.as_str());
-        let feedback = "Name the leftover rule in the summary.";
-        if revision {
-            client.call(owner,COMMAND,json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":feedback})).await?;
-        } else {
-            accept(client, session, &plan).await?;
-        }
-        client.wait(session, &before).await?;
-        let original = store.list_exchange(session)?.pop().unwrap();
-        let after = client.hold(session).await?;
-        if revision {
-            client
-                .call(
-                    owner,
-                    COMMAND,
-                    json!({"operation_id":"compact","action":"compact"}),
-                )
-                .await?;
-        } else {
-            client
-                .call(owner, "session.active.configure", json!({"effort":"high"}))
-                .await?;
-        }
-        let resumed = client.wait(session, &after).await?;
-        client.cancel_turn(session).await?;
-        let current = store.list_exchange(session)?.pop().unwrap();
-        assert_eq!(current.id, original.id);
-        assert_eq!(current.turn.len(), 2);
-        if revision {
-            assert!(
-                resumed["prompt"].as_str().unwrap().contains(feedback),
-                "{resumed}"
-            );
-        } else {
-            assert_eq!(client.state(session).await?["session"]["effort"], "high");
-        }
-        test.shutdown().await?;
+async fn compaction_restarts_revision_in_the_original_exchange() -> Result<()> {
+    restart_plan_turn(true).await
+}
+
+#[tokio::test]
+async fn effort_change_restarts_implementation_in_the_original_exchange() -> Result<()> {
+    restart_plan_turn(false).await
+}
+
+async fn restart_plan_turn(revision: bool) -> Result<()> {
+    let mut test = Test::new().await?;
+    let plan = submit_plan(&mut test).await?;
+    let session = &test.session;
+    let store = &test.store;
+    let client = &mut test.client;
+    let before = client.hold(session).await?;
+    let owner = Some(session.as_str());
+    let feedback = "Name the leftover rule in the summary.";
+    if revision {
+        client
+            .rpc(
+                owner,
+                SessionCommand::request_changes(
+                    "revise",
+                    PlanReviewRequest::comment(&plan, feedback),
+                ),
+            )
+            .await?;
+    } else {
+        accept(client, session, &plan).await?;
     }
-    Ok(())
+    client.wait(session, &before).await?;
+    let original = store.list_exchange(session)?.pop().unwrap();
+    let after = client.hold(session).await?;
+    if revision {
+        client
+            .rpc(
+                owner,
+                forge_harness::protocol::input::ContextCommand::Compact {
+                    operation_id: "compact".into(),
+                },
+            )
+            .await?;
+    } else {
+        client
+            .rpc(owner, ConfigureSession::default().effort("high")?)
+            .await?;
+    }
+    let resumed = client.wait(session, &after).await?;
+    client.cancel_turn(session).await?;
+    let current = store.list_exchange(session)?.pop().unwrap();
+    assert_eq!(current.id, original.id);
+    assert_eq!(current.turn.len(), 2);
+    if revision {
+        assert!(resumed.contains(feedback), "{resumed}");
+    } else {
+        assert_eq!(client.state(session).await?.session.effort, "high");
+    }
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn undoing_a_check_selection_does_not_revise_the_accepted_contract() -> Result<()> {
     let mut test = Test::new().checks(["build"]).await?;
     let mut plan = submit_plan(&mut test).await?;
-    for invocations in [
-        json!([{"check":"build","operation":"run","select":{"type":"all"}}]),
-        json!([]),
-    ] {
-        test.client.call(Some(&test.session),"session.active.plan.check.update",json!({
-            "plan_id":plan.id,"digest":plan.review_digest,"expected_version":plan.document_version,
-            "invocations":invocations
-        })).await?;
+    use forge_protocol::checks::{Invocation, Operation, Selector};
+    let build = Invocation {
+        check: "build".into(),
+        operation: Operation::Run,
+        select: Selector::All,
+    };
+    for invocations in [vec![build], Vec::new()] {
+        test.client
+            .rpc(
+                Some(&test.session),
+                forge_harness::protocol::plan::UpdatePlanChecks {
+                    plan_id: plan.id.clone(),
+                    digest: plan.review_digest.clone(),
+                    expected_version: plan.document_version,
+                    invocations,
+                },
+            )
+            .await?;
         plan = test
             .store
             .load_plan(&plan.id)?

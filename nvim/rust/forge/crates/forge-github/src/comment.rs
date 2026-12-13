@@ -16,7 +16,7 @@ pub enum CommentKind {
     PullRequestReviewComment,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CommentTarget {
     pub pull_request: PullRequestTarget,

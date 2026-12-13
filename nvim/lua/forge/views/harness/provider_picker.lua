@@ -1,5 +1,5 @@
+local rpc = require("forge.rpc")
 local notifications = require("forge.infra.notifications")
-local client = require("forge.client")
 local picker = require("forge.views.picker")
 local provider_catalog = require("forge.views.harness.provider_catalog")
 local spinner = require("forge.render.spinner")
@@ -241,11 +241,7 @@ function M.open_instructions(options)
           local source = context.option and context.option.value
           if not source or pending or not is_current() then return end
           pending = true
-          client.request({
-            session_id = options.session_id,
-            method = "session.active.provider.instructions.set",
-            params = { id = source.id, excluded = not source.excluded },
-          }, function(result, failure)
+          rpc.active.provider_instructions_set(options.session_id, { id = source.id, excluded = not source.excluded }, function(result, failure)
             if not is_current() then return end
             pending = false
             if failure then
@@ -270,11 +266,7 @@ function M.open_instructions(options)
   end
   refresh = function() picker.update(spec()) end
   picker.open(spec())
-  client.request({
-    session_id = options.session_id,
-    method = "session.active.provider.instructions.list",
-    params = {},
-  }, function(result, failure)
+  rpc.active.provider_instructions_list(options.session_id, {}, function(result, failure)
     if not is_current() then return end
     pending = false
     if failure then

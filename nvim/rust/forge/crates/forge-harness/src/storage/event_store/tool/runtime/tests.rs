@@ -67,7 +67,7 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
                 name: "exec".into(),
                 title: "original".into(),
                 semantics: Default::default(),
-                arguments: InspectableArguments::new(serde_json::Value::Null),
+                arguments: InspectableArguments::absent(),
             },
         ))),
         11,
@@ -121,7 +121,9 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
         &transaction,
         owner,
         16,
-        Some(&super::super::super::turn::fixture::collected(&finish, 16)?),
+        Some(&super::super::super::turn::fixture::collected(
+            owner, &finish, 16
+        )?),
         &finish,
     )?);
     let exchange_id = row_id(&exchange.id)?;

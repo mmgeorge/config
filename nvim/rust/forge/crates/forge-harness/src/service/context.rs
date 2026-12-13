@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// Select the initial panel or a single server expansion in that panel.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum ContextRequest {
     /// Collect a usage snapshot and the initial resource rows.
@@ -30,10 +30,10 @@ pub(super) enum ContextRequest {
 }
 
 /// Identify the applied catalog belonging to a context snapshot.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct ContextCatalogTarget {
     /// Provider binding that owns the catalog.
-    binding: BindingId,
+    pub(super) binding: BindingId,
     /// Session controller's existing MCP resource revision.
     resource_revision: u64,
 }

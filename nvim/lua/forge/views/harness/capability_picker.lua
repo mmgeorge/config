@@ -1,4 +1,4 @@
-local client = require("forge.client")
+local rpc = require("forge.rpc")
 local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 
@@ -31,7 +31,7 @@ end
 
 ---@param host table
 function M.open(host, session_id)
-  client.request({ session_id = session_id, method = "session.active.provider.capabilities.get", params = {} }, function(manifest, request_error)
+  rpc.active.provider_capabilities_get(session_id, {}, function(manifest, request_error)
     if request_error then
       notifications.error(request_error, "Harness capabilities")
       return

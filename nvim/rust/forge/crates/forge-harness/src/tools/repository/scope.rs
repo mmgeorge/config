@@ -14,7 +14,82 @@ use forge_git::store::RepositoryStore;
 use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 use forge_syntax::workers::WorkPriority;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ObservedHead {
+    Unborn {
+        reference_hex: String,
+    },
+    Attached {
+        reference_hex: String,
+        object: String,
+    },
+    Detached {
+        object: String,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct RepositoryPage<'a> {
+    session: &'a str,
+    interaction: &'a str,
+    head: &'a ObservedHead,
+    items: &'a [RepositoryRecord],
+    total: usize,
+    next_offset: Option<usize>,
+    fresh_observation: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ObservedPath {
+    path_hex: String,
+    display: String,
+}
+
+#[derive(serde::Serialize)]
+struct PathChanges {
+    path: ObservedPath,
+    origin: Option<ObservedPath>,
+    staged: &'static str,
+    unstaged: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct FileState {
+    path: ObservedPath,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct FileHunk {
+    old_lines: [usize; 2],
+    new_lines: [usize; 2],
+    removed: String,
+    added: String,
+}
+
+#[derive(serde::Serialize)]
+struct FileChanges {
+    path: ObservedPath,
+    origin: Option<ObservedPath>,
+    state: &'static str,
+    hunks: Vec<FileHunk>,
+    old_identity: String,
+    new_identity: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum RepositoryRecord {
+    Path(ObservedPath),
+    Status(PathChanges),
+    State(FileState),
+    Diff(FileChanges),
+}
 
 use crate::permissions::document::PermissionDecision;
 use crate::permissions::matcher::{
@@ -251,20 +326,28 @@ impl RepositoryToolScope {
                 })
                 .collect();
             let head = match &snapshot.head {
-                HeadState::Unborn { reference } => {
-                    json!({ "kind": "unborn", "reference_hex": hex::encode(reference) })
-                }
-                HeadState::Attached { reference, target } => {
-                    json!({ "kind": "attached", "reference_hex": hex::encode(reference), "object": target.to_string() })
-                }
-                HeadState::Detached { target } => {
-                    json!({ "kind": "detached", "object": target.to_string() })
-                }
+                HeadState::Unborn { reference } => ObservedHead::Unborn {
+                    reference_hex: hex::encode(reference),
+                },
+                HeadState::Attached { reference, target } => ObservedHead::Attached {
+                    reference_hex: hex::encode(reference),
+                    object: target.to_string(),
+                },
+                HeadState::Detached { target } => ObservedHead::Detached {
+                    object: target.to_string(),
+                },
             };
-            let envelope = json!({ "session": self.session, "interaction": self.interaction, "head": head,
-                "items": [], "total": selected.len(), "next_offset": selected.len(), "fresh_observation": true });
-            let capacity = MAX_REPLY_BYTES.saturating_sub(serde_json::to_vec(&envelope)?.len() + 1);
-            drop(envelope);
+            let page = |items, next_offset| RepositoryPage {
+                session: &self.session,
+                interaction: &self.interaction,
+                head: &head,
+                items,
+                total: selected.len(),
+                next_offset,
+                fresh_observation: true,
+            };
+            let capacity = MAX_REPLY_BYTES
+                .saturating_sub(serde_json::to_vec(&page(&[], Some(selected.len())))?.len() + 1);
             for observed in selected.iter().skip(input.offset).take(limit) {
                 self.authorize(&repository, &observed.change.path).await?;
                 if let PathState::Tracked {
@@ -278,9 +361,14 @@ impl RepositoryToolScope {
                     self.file_diff(&repository, &observed.change, input.side)
                         .await?
                 } else if name == "repository_changed_paths" {
-                    path_value(&observed.change.path)
+                    RepositoryRecord::Path(path_value(&observed.change.path))
                 } else {
-                    json!({ "path": path_value(&observed.change.path), "origin": relocation_value(&observed.change), "staged": change_name(observed.change.staged), "unstaged": change_name(observed.change.unstaged) })
+                    RepositoryRecord::Status(PathChanges {
+                        path: path_value(&observed.change.path),
+                        origin: relocation_value(&observed.change),
+                        staged: change_name(observed.change.staged),
+                        unstaged: change_name(observed.change.unstaged),
+                    })
                 };
                 if !append_record(&mut result, &mut retained, record, capacity)? {
                     break;
@@ -288,9 +376,7 @@ impl RepositoryToolScope {
             }
             self.check()?;
             let end = (input.offset + result.len()).min(selected.len());
-            let value = json!({ "session": self.session, "interaction": self.interaction, "head": head,
-                "items": result, "total": selected.len(), "next_offset": (end < selected.len()).then_some(end),
-                "fresh_observation": true });
+            let value = page(&result, (end < selected.len()).then_some(end));
             Ok::<_, anyhow::Error>(serde_json::to_string(&value)?)
         };
         self.collect(operation).await
@@ -313,14 +399,18 @@ impl RepositoryToolScope {
         repository: &Arc<RepositoryState>,
         path: &PathRecord,
         side: DiffSide,
-    ) -> Result<Value> {
+    ) -> Result<RepositoryRecord> {
         let change = match (&path.state, side) {
             (PathState::Untracked, DiffSide::Unstaged) => ChangeKind::Added,
             (_, DiffSide::Staged) => path.staged,
             (_, DiffSide::Unstaged) => path.unstaged,
         };
         if change == ChangeKind::Unchanged {
-            return Ok(json!({ "path": path_value(&path.path), "state": "unchanged" }));
+            return Ok(RepositoryRecord::State(FileState {
+                path: path_value(&path.path),
+                state: "unchanged",
+                reason: None,
+            }));
         }
         let empty = || {
             SourceVersion::new(Vec::new(), Representation::GitCanonical)
@@ -359,9 +449,11 @@ impl RepositoryToolScope {
                 },
             ),
             _ => {
-                return Ok(
-                    json!({ "path": path_value(&path.path), "state": "unsupported", "reason": "conflicted or ignored source requires explicit inspection" }),
-                );
+                return Ok(RepositoryRecord::State(FileState {
+                    path: path_value(&path.path),
+                    state: "unsupported",
+                    reason: Some("conflicted or ignored source requires explicit inspection"),
+                }));
             }
         };
         let old = self.content(repository, old).await?;
@@ -369,7 +461,11 @@ impl RepositoryToolScope {
         let (old, new) = match (old, new) {
             (Ok(old), Ok(new)) => (old, new),
             (Err(reason), _) | (_, Err(reason)) => {
-                return Ok(json!({ "path": path_value(&path.path), "state": reason }));
+                return Ok(RepositoryRecord::State(FileState {
+                    path: path_value(&path.path),
+                    state: reason,
+                    reason: None,
+                }));
             }
         };
         self.check()?;
@@ -385,13 +481,26 @@ impl RepositoryToolScope {
         self.check()?;
         let mut hunks = Vec::new();
         for hunk in analysis.hunks() {
-            let value = json!({ "old_lines": [hunk.old_lines.start, hunk.old_lines.end], "new_lines": [hunk.new_lines.start, hunk.new_lines.end],
-                "removed": std::str::from_utf8(&analysis.source().old.bytes()[hunk.old_bytes.clone()])?,
-                "added": std::str::from_utf8(&analysis.source().new.bytes()[hunk.new_bytes.clone()])? });
+            let value = FileHunk {
+                old_lines: [hunk.old_lines.start, hunk.old_lines.end],
+                new_lines: [hunk.new_lines.start, hunk.new_lines.end],
+                removed: std::str::from_utf8(
+                    &analysis.source().old.bytes()[hunk.old_bytes.clone()],
+                )?
+                .to_owned(),
+                added: std::str::from_utf8(&analysis.source().new.bytes()[hunk.new_bytes.clone()])?
+                    .to_owned(),
+            };
             hunks.push(value);
         }
-        let record = json!({ "path": path_value(&path.path), "origin": relocation_value(path), "state": "ready", "hunks": hunks,
-            "old_identity": hex::encode(analysis.source().old.identity().content_hash), "new_identity": hex::encode(analysis.source().new.identity().content_hash) });
+        let record = RepositoryRecord::Diff(FileChanges {
+            path: path_value(&path.path),
+            origin: relocation_value(path),
+            state: "ready",
+            hunks,
+            old_identity: hex::encode(analysis.source().old.identity().content_hash),
+            new_identity: hex::encode(analysis.source().new.identity().content_hash),
+        });
         Ok(record)
     }
 
@@ -424,24 +533,27 @@ impl RepositoryToolScope {
     }
 }
 
-fn path_value(path: &RepositoryPath) -> Value {
-    json!({ "path_hex": hex::encode(path.raw()), "display": path.display_label() })
+fn path_value(path: &RepositoryPath) -> ObservedPath {
+    ObservedPath {
+        path_hex: hex::encode(path.raw()),
+        display: path.display_label(),
+    }
 }
 
-fn relocation_value(path: &PathRecord) -> Value {
+fn relocation_value(path: &PathRecord) -> Option<ObservedPath> {
     match &path.state {
         PathState::Tracked {
             relocation: Some(relocation),
             ..
-        } => path_value(&relocation.origin),
-        _ => Value::Null,
+        } => Some(path_value(&relocation.origin)),
+        _ => None,
     }
 }
 
 fn append_record(
-    records: &mut Vec<Value>,
+    records: &mut Vec<RepositoryRecord>,
     retained: &mut usize,
-    record: Value,
+    record: RepositoryRecord,
     capacity: usize,
 ) -> Result<bool> {
     let bytes = serde_json::to_vec(&record)?.len();

@@ -1,39 +1,68 @@
+use agent_client_protocol::schema::v1::{
+    EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio,
+};
 use forge_provider_antigravity_definition::mcp_launch_incompatibility;
 use forge_provider_api::{
     ProviderError,
     capability::UnsupportedCapability,
     session::{McpLaunch, McpTransport},
 };
-use serde_json::{Value, json};
 
 /// Encode admitted MCP launches only after checking native transport limitations.
 pub(super) fn mcp_launches(
     operation: forge_provider_api::ProviderOperation,
     launches: &[McpLaunch],
-) -> Result<Vec<Value>, ProviderError> {
+) -> Result<Vec<McpServer>, ProviderError> {
     let mut names = std::collections::HashSet::with_capacity(launches.len());
-    launches.iter().map(|launch| {
-        if launch.name == super::permission::HOST_TOOL_SERVER || !names.insert(&launch.name) {
-            return Err(ProviderError::failure(
-                operation,
-                forge_provider_api::ProviderFailureKind::Rejected,
-            ));
-        }
-        if mcp_launch_incompatibility(launch).is_some() {
-            return Err(UnsupportedCapability(forge_provider_api::capability::ProviderFeature::McpLaunchRequirements).into());
-        }
-        let environment = |values: &std::collections::BTreeMap<String, String>| {
-            values.iter().map(|(name, value)| json!({"name": name, "value": value})).collect::<Vec<_>>()
-        };
-        Ok(match &launch.transport {
-            McpTransport::Stdio { command, arguments, environment: variables } => json!({
-                "name": launch.name, "command": command, "args": arguments,
-                "env": environment(variables),
-            }),
-            McpTransport::Http { url, headers } => json!({
-                "type": "http", "name": launch.name, "url": url, "headers": environment(headers),
-            }),
-            McpTransport::Sse { .. } => unreachable!("launch compatibility excludes SSE"),
+    launches
+        .iter()
+        .map(|launch| {
+            if launch.name == super::permission::HOST_TOOL_SERVER || !names.insert(&launch.name) {
+                return Err(ProviderError::failure(
+                    operation,
+                    forge_provider_api::ProviderFailureKind::Rejected,
+                ));
+            }
+            if mcp_launch_incompatibility(launch).is_some() {
+                return Err(UnsupportedCapability(
+                    forge_provider_api::capability::ProviderFeature::McpLaunchRequirements,
+                )
+                .into());
+            }
+            Ok(match &launch.transport {
+                McpTransport::Stdio {
+                    command,
+                    arguments,
+                    environment,
+                } => McpServer::Stdio(
+                    McpServerStdio::new(&launch.name, command)
+                        .args(arguments.clone())
+                        .env(
+                            environment
+                                .iter()
+                                .map(|(name, value)| EnvVariable::new(name, value))
+                                .collect(),
+                        ),
+                ),
+                McpTransport::Http { url, headers } => http_server(&launch.name, url, headers),
+                McpTransport::Sse { .. } => unreachable!("launch compatibility excludes SSE"),
+            })
         })
-    }).collect()
+        .collect()
+}
+
+/// Encode HTTP launches with the same headers for native and host servers.
+pub(super) fn http_server(
+    name: &str,
+    url: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+) -> McpServer {
+    McpServer::Http(
+        McpServerHttp::new(name, url).headers(
+            headers
+                .iter()
+                .map(|(name, value)| HttpHeader::new(name, value))
+                .collect(),
+        ),
+    )
 }

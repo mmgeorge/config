@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::protocol::lsp::{Analysis, Declaration};
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::permissions::{
@@ -46,6 +48,44 @@ struct AnalysisUpload {
     source: String,
 }
 
+#[derive(Serialize)]
+struct Cancel<'a> {
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+struct Mutation<'a, T> {
+    id: &'a str,
+    workspace: &'a Path,
+    mutation: T,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum MutationControl {
+    Release { committed: bool },
+}
+
+#[derive(Serialize)]
+struct EditorQuery<'a> {
+    id: &'a str,
+    workspace: &'a Path,
+    arguments: Value,
+}
+
+#[derive(Deserialize, Default)]
+struct Transfer<'a> {
+    #[serde(default, deserialize_with = "chunk")]
+    mutation_chunk: Option<&'a str>,
+    offset: Option<u64>,
+    #[serde(default)]
+    mutation_complete: bool,
+}
+
+fn chunk<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<&'de str>, D::Error> {
+    <&str>::deserialize(input).map(Some)
+}
+
 struct Flight {
     service: Arc<LspService>,
     session: String,
@@ -68,7 +108,8 @@ impl Drop for Flight {
                 .send_control(forge_protocol::message::Message::Event(SessionEvent {
                     session_id: self.session.clone(),
                     event: "lsp.cancel".into(),
-                    payload: json!({"id":self.id}),
+                    payload: serde_json::to_value(Cancel { id: &self.id })
+                        .expect("LSP cancellation contains only an ID"),
                 }));
         }
     }
@@ -180,7 +221,7 @@ impl LspService {
         session: &str,
         id: &str,
         paths: Vec<String>,
-    ) -> Result<Value> {
+    ) -> Result<std::collections::BTreeMap<String, bool>> {
         let (scope, mutation) = {
             let pending = self.pending.lock().unwrap();
             let request = pending.get(id).context("LSP request is no longer active")?;
@@ -190,7 +231,7 @@ impl LspService {
             );
             (request.scope.clone(), request.mutation)
         };
-        let mut allowed = serde_json::Map::new();
+        let mut allowed = std::collections::BTreeMap::new();
         for path in paths {
             let permitted = if mutation {
                 let policy = scope
@@ -204,10 +245,10 @@ impl LspService {
             } else {
                 scope.authorize(&path).await.is_ok()
             };
-            allowed.insert(path, json!(permitted));
+            allowed.insert(path, permitted);
         }
         scope.check()?;
-        Ok(Value::Object(allowed))
+        Ok(allowed)
     }
 
     /// Receives ordered source chunks within the active request lifetime.
@@ -219,7 +260,7 @@ impl LspService {
         source: String,
         position: Option<(usize, usize)>,
         syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
-    ) -> Result<Value> {
+    ) -> Result<Analysis> {
         let Some((offset, total)) = position else {
             return self.analyze(session, id, path, source, syntax).await;
         };
@@ -273,7 +314,7 @@ impl LspService {
         };
         match assembled {
             Some(source) => self.analyze(session, id, path, source, syntax).await,
-            None => Ok(json!({"pending":true})),
+            None => Ok(Analysis::Pending { pending: true }),
         }
     }
 
@@ -285,7 +326,7 @@ impl LspService {
         path: &str,
         source: String,
         syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
-    ) -> Result<Value> {
+    ) -> Result<Analysis> {
         let (scope, mut lifetime) = {
             let pending = self.pending.lock().unwrap();
             let request = pending.get(id).context("LSP request is no longer active")?;
@@ -319,14 +360,30 @@ impl LspService {
             _ = lifetime.changed() => anyhow::bail!("LSP request is no longer active"),
         };
         scope.check()?;
-        let declarations: Vec<_> = handle.declarations().iter().map(|declaration| json!({
-            "name":declaration.name,"kind":declaration.kind,"signature":declaration.signature,
-            "visibility":declaration.visibility,"line":declaration.line,"column":declaration.column,
-            "start_line":declaration.start_line,"end_line":declaration.end_line,"parent":declaration.parent,"depth":declaration.depth,
-                "range_start_line":declaration.range_start_line,"range_start_column":declaration.range_start_column,
-                "range_end_line":declaration.range_end_line,"range_end_column":declaration.range_end_column,
-        })).collect();
-        Ok(json!({"declarations":declarations, "complete":true}))
+        let declarations = handle
+            .declarations()
+            .iter()
+            .map(|declaration| Declaration {
+                name: declaration.name.clone(),
+                kind: declaration.kind.clone(),
+                signature: declaration.signature.clone(),
+                visibility: declaration.visibility.clone(),
+                line: declaration.line,
+                column: declaration.column,
+                start_line: declaration.start_line,
+                end_line: declaration.end_line,
+                parent: declaration.parent,
+                depth: declaration.depth,
+                range_start_line: declaration.range_start_line,
+                range_start_column: declaration.range_start_column,
+                range_end_line: declaration.range_end_line,
+                range_end_column: declaration.range_end_column,
+            })
+            .collect();
+        Ok(Analysis::Complete {
+            declarations,
+            complete: true,
+        })
     }
 
     /// Settle exactly one matching editor response while preserving its scope validation.
@@ -348,13 +405,13 @@ impl LspService {
             "LSP response belongs to another session"
         );
         request.scope.check()?;
-        if failure.is_none()
-            && let Some(part) = result.get("mutation_chunk")
-        {
-            let chunk = part.as_str().context("invalid mutation response chunk")?;
-            let offset = result["offset"]
-                .as_u64()
-                .context("missing mutation chunk offset")?;
+        let transfer = if failure.is_none() && result.is_object() {
+            Transfer::deserialize(&result)?
+        } else {
+            Transfer::default()
+        };
+        if let Some(chunk) = transfer.mutation_chunk {
+            let offset = transfer.offset.context("missing mutation chunk offset")?;
             let request = entry.into_mut();
             ensure!(
                 usize::try_from(offset)? == request.response_upload.len(),
@@ -363,7 +420,7 @@ impl LspService {
             request.response_upload.push_str(chunk);
             return Ok(());
         }
-        let result = if result.get("mutation_complete").and_then(Value::as_bool) == Some(true) {
+        let result = if transfer.mutation_complete {
             serde_json::from_str(&request.response_upload).context("invalid mutation response")?
         } else {
             result
@@ -541,7 +598,11 @@ impl LspScope {
         let event = SessionEvent {
             session_id: self.session.clone(),
             event: "lsp.mutation".into(),
-            payload: json!({"id":id,"workspace":self.workspace,"mutation":mutation}),
+            payload: serde_json::to_value(Mutation {
+                id,
+                workspace: &self.workspace,
+                mutation,
+            })?,
         };
         let received = tokio::time::timeout(Duration::from_secs(335), async {
             sender.send_event(event).await?;
@@ -561,8 +622,14 @@ impl LspScope {
     pub(super) fn release_mutation(&self, id: &str, committed: bool) {
         if let Some(sender) = self.service.sender.lock().unwrap().clone() {
             let _ = sender.send_control(forge_protocol::message::Message::Event(SessionEvent {
-                session_id: self.session.clone(), event: "lsp.mutation".into(),
-                payload: json!({"id":id,"workspace":self.workspace,"mutation":{"kind":"release","committed":committed}}),
+                session_id: self.session.clone(),
+                event: "lsp.mutation".into(),
+                payload: serde_json::to_value(Mutation {
+                    id,
+                    workspace: &self.workspace,
+                    mutation: MutationControl::Release { committed },
+                })
+                .expect("LSP workspace came from an editor string"),
             }));
         }
     }
@@ -658,7 +725,11 @@ impl LspScope {
         let event = SessionEvent {
             session_id: self.session.clone(),
             event: "lsp.request".into(),
-            payload: json!({"id":id,"workspace":self.workspace,"arguments":editor_arguments}),
+            payload: serde_json::to_value(EditorQuery {
+                id: &id,
+                workspace: &self.workspace,
+                arguments: editor_arguments,
+            })?,
         };
         let timeout = if arguments.operation == crate::tools::lsp::request::Operation::Paths {
             345
@@ -710,11 +781,19 @@ impl Drop for LspLease {
 
 /// Include host-authorized refresh paths only in diagnostic editor requests.
 fn diagnostic_arguments(arguments: &Arguments, paths: Vec<PathBuf>) -> Result<Value> {
-    let mut value = serde_json::to_value(arguments)?;
-    if arguments.operation == super::request::Operation::Diagnostics {
-        value["diagnostic_paths"] = json!(paths);
+    #[derive(Serialize)]
+    struct Query<'a> {
+        #[serde(flatten)]
+        arguments: &'a Arguments,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diagnostic_paths: Option<Vec<PathBuf>>,
     }
-    Ok(value)
+    let diagnostic_paths =
+        (arguments.operation == super::request::Operation::Diagnostics).then_some(paths);
+    Ok(serde_json::to_value(Query {
+        arguments,
+        diagnostic_paths,
+    })?)
 }
 
 pub(super) fn display_path(path: &str, workspace: &Path) -> String {
@@ -751,19 +830,30 @@ pub(super) fn single_line(text: &str, maximum: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Arguments, diagnostic_arguments};
-    use serde_json::json;
+    use serde::Serialize;
     use std::path::PathBuf;
 
     /// Keep diagnostic refresh paths aligned with the editor's protocol replay.
     #[test]
     fn diagnostic_refresh_matches_editor_recording() {
-        let arguments = Arguments::parse(
-            "lsp_diagnostics",
-            json!({
-                "workspace": {"path": "<workspace>", "language": "rust"}
-            }),
-        )
-        .expect("valid diagnostic selector");
+        #[derive(Serialize)]
+        struct Diagnostics {
+            workspace: Workspace,
+        }
+        #[derive(Serialize)]
+        struct Workspace {
+            path: &'static str,
+            language: &'static str,
+        }
+        let selector = Diagnostics {
+            workspace: Workspace {
+                path: "<workspace>",
+                language: "rust",
+            },
+        };
+        let arguments =
+            Arguments::parse("lsp_diagnostics", serde_json::to_value(selector).unwrap())
+                .expect("valid diagnostic selector");
         let value = diagnostic_arguments(&arguments, vec![PathBuf::from("<workspace>/lib.rs")])
             .expect("diagnostic arguments serialize");
         forge_test_support::protocol::assert_matches_recording(

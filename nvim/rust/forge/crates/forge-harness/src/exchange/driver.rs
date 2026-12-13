@@ -1,5 +1,6 @@
 //! Advance the session's exchange owner through update steps: intake, admission, effects, and wakes.
 
+use crate::exchange::diagnostics::ExchangeTrace;
 use crate::input::InputDeliveryPolicy;
 use std::{
     collections::{HashMap, VecDeque},
@@ -261,9 +262,10 @@ impl ExchangeDriver {
             trace.record(
                 session,
                 "exchange.reconnect.snapshot",
-                serde_json::json!({
-                    "update_step":step,"observed":observed,
-                }),
+                ExchangeTrace::Snapshot {
+                    update_step: step,
+                    observed,
+                },
             );
             return;
         }
@@ -313,7 +315,9 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "task.terminal_recovery_failed",
-                serde_json::json!({"reason":error.to_string()}),
+                ExchangeTrace::Failure {
+                    reason: error.to_string(),
+                },
             );
         }
         if let Err(error) = services
@@ -324,7 +328,9 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "exchange.check.owner_unavailable",
-                serde_json::json!({"reason":error.to_string()}),
+                ExchangeTrace::Failure {
+                    reason: error.to_string(),
+                },
             );
         }
         match self.commands.restore_task_delivery(services) {
@@ -332,9 +338,10 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.task_input.recovery_paused",
-                    serde_json::json!({
-                        "update_step":step,"command_id":update.operation_id,
-                    }),
+                    ExchangeTrace::RecoveryPaused {
+                        update_step: step,
+                        command_id: update.operation_id.as_deref(),
+                    },
                 );
                 publish_input_observation(update, None, services, trace, session_id, step);
             }
@@ -345,9 +352,10 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.task_input.recovery_failed",
-                    serde_json::json!({
-                        "update_step":step,"reason":error.to_string(),
-                    }),
+                    ExchangeTrace::StepFailure {
+                        update_step: step,
+                        reason: error.to_string(),
+                    },
                 );
             }
         }
@@ -501,16 +509,28 @@ impl ExchangeDriver {
             let mut command = run.command;
             self.commands
                 .lose_observation(&mut command, trace, session, step);
-            trace.record(session, "exchange.command.uncommitted", serde_json::json!({
-                "command_id":command.record.request.id.as_str(),"sequence":command.record.sequence,"update_step":step,
-            }));
+            trace.record(
+                session,
+                "exchange.command.uncommitted",
+                ExchangeTrace::CommandPending {
+                    command_id: command.record.request.id.as_str(),
+                    sequence: command.record.sequence,
+                    update_step: step,
+                },
+            );
             return;
         }
         if let Err(error) = self.input_receipts.observe_acceptance(services) {
             services.execution.close();
-            trace.record(session, "exchange.input_receipt.apply_failed", serde_json::json!({
-                "command_id":run.command.record.request.id.as_str(),"update_step":step,"reason":error.to_string(),
-            }));
+            trace.record(
+                session,
+                "exchange.input_receipt.apply_failed",
+                ExchangeTrace::CommandFailure {
+                    command_id: run.command.record.request.id.as_str(),
+                    update_step: step,
+                    reason: error.to_string(),
+                },
+            );
             self.commands.uncommitted(
                 run.command,
                 CommandJournalError::InputCommit,
@@ -535,7 +555,16 @@ impl ExchangeDriver {
                             forge_protocol::message::SessionEvent {
                                 session_id: session.into(),
                                 event: "provider_event".into(),
-                                payload: serde_json::json!({"kind":"error","text":warning,"data":{"severity":"warning"}}),
+                                payload: serde_json::to_value(
+                                    crate::exchange::notification::ProviderDiagnostic {
+                                        code: None,
+                                        text: &warning,
+                                        data: Some(
+                                            crate::exchange::notification::Severity::Warning,
+                                        ),
+                                    },
+                                )
+                                .expect("provider diagnostic is serializable"),
                             },
                             messages,
                             services,
@@ -543,9 +572,15 @@ impl ExchangeDriver {
                             session,
                             step,
                         ) {
-                            trace.record(session, "exchange.input.publication_failed", serde_json::json!({
-                                "command_id":run.command.record.request.id.as_str(),"update_step":step,"error":error.to_string(),
-                            }));
+                            trace.record(
+                                session,
+                                "exchange.input.publication_failed",
+                                ExchangeTrace::InputPublicationFailure {
+                                    command_id: run.command.record.request.id.as_str(),
+                                    update_step: step,
+                                    error: error.to_string(),
+                                },
+                            );
                         }
                     }
                 }
@@ -556,9 +591,14 @@ impl ExchangeDriver {
                 {
                     self.question_inputs.request();
                     if let Err(error) = super::question_input::present_question_change(services) {
-                        trace.record(session, "exchange.question.presentation_failed", serde_json::json!({
-                            "operation_id": run.command.record.request.id.as_str(), "reason": format!("{error:#}"),
-                        }));
+                        trace.record(
+                            session,
+                            "exchange.question.presentation_failed",
+                            ExchangeTrace::QuestionFailure {
+                                operation_id: run.command.record.request.id.as_str(),
+                                reason: format!("{error:#}"),
+                            },
+                        );
                     }
                 }
                 // Explain a submission that stays in a paused queue: `operation_id` is the
@@ -567,19 +607,23 @@ impl ExchangeDriver {
                 trace.record(
                     session,
                     "exchange.input.applied",
-                    serde_json::json!({
-                        "command_id": run.command.record.request.id.as_str(),
-                        "update_step": step,
-                        "operation_id": match &run.command.record.request.input_control {
+                    ExchangeTrace::InputApplied {
+                        command_id: run.command.record.request.id.as_str(),
+                        update_step: step,
+                        operation_id: match &run.command.record.request.input_control {
                             super::command::InputControl::Observed { after, .. } => {
                                 after.as_ref().map(|id| id.as_str().to_owned())
                             }
                             super::command::InputControl::AtExecution => None,
                         },
-                        "route": if update.prepend { "resumed" } else { "kept" },
-                        "state": if update.suspended { "suspended" } else { "delivering" },
-                        "error_code": update.error.as_deref(),
-                    }),
+                        route: if update.prepend { "resumed" } else { "kept" },
+                        state: if update.suspended {
+                            "suspended"
+                        } else {
+                            "delivering"
+                        },
+                        error_code: update.error.as_deref(),
+                    },
                 );
                 publish_input_observation(update.clone(), messages, services, trace, session, step);
                 // The change can withdraw or supply the message an idle status predicts, so the
@@ -619,7 +663,15 @@ impl ExchangeDriver {
                     .finish(run.command, Err(error), trace, session, step)
             }
             Err(error) => {
-                trace.record(session, "exchange.input.commit_failed", serde_json::json!({"command_id":run.command.record.request.id.as_str(),"update_step":step,"reason":error.to_string()}));
+                trace.record(
+                    session,
+                    "exchange.input.commit_failed",
+                    ExchangeTrace::CommandFailure {
+                        command_id: run.command.record.request.id.as_str(),
+                        update_step: step,
+                        reason: error.to_string(),
+                    },
+                );
                 self.commands.uncommitted(
                     run.command,
                     CommandJournalError::InputCommit,
@@ -679,7 +731,10 @@ impl ExchangeDriver {
                 trace.record(
                     session,
                     "exchange.input_readiness.publication_failed",
-                    serde_json::json!({"update_step":step,"reason":error.to_string()}),
+                    ExchangeTrace::StepFailure {
+                        update_step: step,
+                        reason: error.to_string(),
+                    },
                 );
             }
         }
@@ -772,7 +827,15 @@ impl ExchangeDriver {
                 .map_err(|error| InputOfferError::Queue(error.into()))?,
             revision: message.revision,
         };
-        trace.record(session, "exchange.input_readiness.selected", serde_json::json!({"input_id":input.id.as_str(),"input_revision":input.revision,"update_step":step}));
+        trace.record(
+            session,
+            "exchange.input_readiness.selected",
+            ExchangeTrace::Input {
+                input_id: input.id.as_str(),
+                input_revision: input.revision,
+                update_step: step,
+            },
+        );
 
         // Install root or captured steering admission without lending permits to the readiness observer.
         match services.execution.clone().try_acquire_owned() {
@@ -1061,10 +1124,15 @@ fn notify_input_readiness(
     trace.record(
         session,
         "exchange.input_readiness.response",
-        serde_json::json!({
-            "readiness_id":id.0.to_string(),"input_id":input.map(|input|input.id.as_str()),"input_revision":input.map(|input|input.revision),"update_step":step,
-            "disposition":disposition,"error_code":code,"observed":observed,
-        }),
+        ExchangeTrace::ReadinessResponse {
+            readiness_id: id.0.to_string(),
+            input_id: input.map(|input| input.id.as_str()),
+            input_revision: input.map(|input| input.revision),
+            update_step: step,
+            disposition,
+            error_code: code,
+            observed,
+        },
     );
 }
 
@@ -1103,10 +1171,14 @@ fn notify_input_offer(
             trace.record(
                 session,
                 "exchange.input_offer.response",
-                serde_json::json!({
-                    "input_id":input.id.as_str(),"input_revision":input.revision,"update_step":step,
-                    "admitted":admitted,"error_code":code,"observed":observed,
-                }),
+                ExchangeTrace::OfferResponse {
+                    input_id: input.id.as_str(),
+                    input_revision: input.revision,
+                    update_step: step,
+                    admitted,
+                    error_code: code,
+                    observed,
+                },
             );
         }
     }
@@ -1115,14 +1187,31 @@ fn notify_input_offer(
 /// Publish task state without turning a lost notification into a failed task mutation or native effect.
 async fn publish_task_state(env: &DriverEnv, command: &CommandId, step: u64) {
     if let Err(error) = publish_session_snapshot(env).await {
-        env.trace.record(&env.session_id, "exchange.command.publication_failed", serde_json::json!({"command_id":command.as_str(),"source":"task_commit","update_step":step,"reason":error.to_string()}));
+        env.trace.record(
+            &env.session_id,
+            "exchange.command.publication_failed",
+            ExchangeTrace::CommitFailure {
+                command_id: command.as_str(),
+                source: "task_commit",
+                update_step: step,
+                reason: error.to_string(),
+            },
+        );
     }
 }
 
 /// Publish task state that native input acceptance committed outside any caller command.
 async fn publish_task_snapshot(env: &DriverEnv, step: u64) {
     if let Err(error) = publish_session_snapshot(env).await {
-        env.trace.record(&env.session_id, "exchange.input_receipt.publication_failed", serde_json::json!({"source":"task_acceptance","update_step":step,"reason":error.to_string()}));
+        env.trace.record(
+            &env.session_id,
+            "exchange.input_receipt.publication_failed",
+            ExchangeTrace::AcceptanceFailure {
+                source: "task_acceptance",
+                update_step: step,
+                reason: error.to_string(),
+            },
+        );
     }
 }
 
@@ -1149,7 +1238,10 @@ async fn publish_session_snapshot(env: &DriverEnv) -> Result<()> {
     let mut events = vec![forge_protocol::message::SessionEvent {
         session_id: session.clone(),
         event: "session_changed".into(),
-        payload: serde_json::json!({"snapshot":&snapshot}),
+        payload: serde_json::to_value(crate::exchange::notification::Notification::Session {
+            snapshot: &snapshot,
+        })
+        .expect("session notification is serializable"),
     }];
     if !patch.is_empty() {
         events.push(forge_protocol::message::SessionEvent {
@@ -1173,9 +1265,16 @@ fn publish_input_events(
     step: u64,
 ) {
     if let Err(error) = services.publications.publish_batch(events) {
-        trace.record(session, "exchange.input.publication_failed", serde_json::json!({
-            "input_id":input.id.as_str(),"input_revision":input.revision,"update_step":step,"reason":error.to_string(),
-        }));
+        trace.record(
+            session,
+            "exchange.input.publication_failed",
+            ExchangeTrace::InputFailure {
+                input_id: input.id.as_str(),
+                input_revision: input.revision,
+                update_step: step,
+                reason: error.to_string(),
+            },
+        );
     }
 }
 
@@ -1208,9 +1307,10 @@ fn publish_input_observation(
         trace.record(
             session,
             "exchange.input_receipt.publication_failed",
-            serde_json::json!({
-                "update_step":step,"reason":error.to_string(),
-            }),
+            ExchangeTrace::StepFailure {
+                update_step: step,
+                reason: error.to_string(),
+            },
         );
     }
 }
@@ -1239,7 +1339,11 @@ pub(super) fn refresh_idle_status(
         trace.record(
             session,
             "exchange.input.status_refresh_failed",
-            serde_json::json!({"command_id":source,"update_step":step,"reason":error.to_string()}),
+            ExchangeTrace::CommandFailure {
+                command_id: source,
+                update_step: step,
+                reason: error.to_string(),
+            },
         );
     }
 }
@@ -1270,7 +1374,11 @@ fn publish_activity(
     let event = forge_protocol::message::SessionEvent {
         session_id: session.into(),
         event: "activity_changed".into(),
-        payload: serde_json::json!({"runtime_epoch":services.observer.runtime_epoch(),"activity":activity}),
+        payload: serde_json::to_value(crate::exchange::notification::Notification::Activity {
+            runtime_epoch: services.observer.runtime_epoch(),
+            activity: &activity,
+        })
+        .expect("session notification is serializable"),
     };
     let publication = retain_publication(event.clone(), messages, services, trace, session, step);
     // Unavailable is a runtime fact even when the journal itself cannot accept writes.
@@ -1324,9 +1432,10 @@ fn flush_visual_batch(services: &OwnerServices, trace: &TraceStore, session: &st
         trace.record(
             session,
             "exchange.document.projection_failed",
-            serde_json::json!({
-                "update_step":step, "reason":error.to_string(),
-            }),
+            ExchangeTrace::StepFailure {
+                update_step: step,
+                reason: error.to_string(),
+            },
         );
     }
 }
@@ -1359,9 +1468,11 @@ fn publish_control<'a>(
         trace.record(
             session,
             "exchange.command.publication_failed",
-            serde_json::json!({
-                "command_id":command.as_str(),"update_step":step,"reason":error.to_string(),
-            }),
+            ExchangeTrace::CommandFailure {
+                command_id: command.as_str(),
+                update_step: step,
+                reason: error.to_string(),
+            },
         );
     }
 }
@@ -1453,10 +1564,16 @@ async fn publish_updates(
             )?;
             // A document wake has no sequence and no retained row to report.
             if let Some(publication) = publication {
-                trace.record(session, "exchange.publication.committed", serde_json::json!({
-                    "publication_sequence":publication.sequence().get(),"delivery":publication.state(),
-                    "event":publication.event().event,"update_step":step,
-                }));
+                trace.record(
+                    session,
+                    "exchange.publication.committed",
+                    ExchangeTrace::Publication {
+                        publication_sequence: publication.sequence().get(),
+                        delivery: publication.state(),
+                        event: &publication.event().event,
+                        update_step: step,
+                    },
+                );
             }
             Ok::<(), anyhow::Error>(())
         })();
@@ -1468,7 +1585,10 @@ async fn publish_updates(
             trace.record(
                 session,
                 "exchange.publication.failed",
-                serde_json::json!({"update_step":step,"reason":error.to_string()}),
+                ExchangeTrace::StepFailure {
+                    update_step: step,
+                    reason: error.to_string(),
+                },
             );
             return;
         }
@@ -1494,10 +1614,12 @@ fn retain_publication(
     trace.record(
         session,
         "exchange.publication.committed",
-        serde_json::json!({
-            "publication_sequence":publication.sequence().get(),"delivery":publication.state(),
-            "event":publication.event().event,"update_step":step,
-        }),
+        ExchangeTrace::Publication {
+            publication_sequence: publication.sequence().get(),
+            delivery: publication.state(),
+            event: &publication.event().event,
+            update_step: step,
+        },
     );
     Ok(())
 }
@@ -1638,7 +1760,7 @@ async fn collect_failed_foreground(
                             trace.record(
                                 &session,
                                 "exchange.stop.interrupt.started",
-                                serde_json::json!({"exchange_id":scope.exchange_id.to_string()}),
+                                ExchangeTrace::InterruptStarted { exchange_id: scope.exchange_id.to_string() },
                             );
                             let advance =
                                 || step.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1668,23 +1790,16 @@ async fn collect_failed_foreground(
                                     trace.record(
                                         &session,
                                         "exchange.stop.interrupt.slow",
-                                        serde_json::json!({
-                                            "stage":reached(),
-                                            "elapsed_ms":started.elapsed().as_secs_f64() * 1000.0,
-                                        }),
+                                        ExchangeTrace::InterruptSlow { stage: reached(), elapsed_ms: started.elapsed().as_secs_f64() * 1000.0 },
                                     );
                                     let warning = forge_protocol::message::SessionEvent {
                                         session_id: session.clone(),
                                         event: "provider_event".into(),
-                                        payload: serde_json::json!({
-                                            "kind":"error",
-                                            "code":"stop_interrupt_slow",
-                                            "text":format!(
+                                        payload: serde_json::to_value(crate::exchange::notification::ProviderDiagnostic { code:Some("stop_interrupt_slow"), text:&format!(
                                                 "The provider has not answered the interrupt after {} seconds. Forge keeps waiting for up to {} seconds.",
                                                 STOP_INTERRUPT_WARNING.as_secs(),
                                                 STOP_INTERRUPT_DEADLINE.as_secs(),
-                                            ),
-                                        }),
+                                            ), data:None }).expect("provider diagnostic is serializable"),
                                     };
                                     if let Err(error) = publications.publish(warning, None) {
                                         tracing::error!(session_id = %session, %error, "could not publish the slow interrupt warning");
@@ -1709,12 +1824,7 @@ async fn collect_failed_foreground(
                     trace.record(
                         &session,
                         "exchange.stop.interrupt.finished",
-                        serde_json::json!({
-                            "outcome":outcome,
-                            "stage":reached(),
-                            "elapsed_ms":started.elapsed().as_secs_f64() * 1000.0,
-                            "error":error,
-                        }),
+                        ExchangeTrace::InterruptFinished { outcome, stage: reached(), elapsed_ms: started.elapsed().as_secs_f64() * 1000.0, error: error.as_deref() },
                     );
                     if !matches!(outcome, "failed" | "timeout" | "scope_unreadable") {
                         stop = Some(StopCollection::Interrupted);
@@ -2156,25 +2266,41 @@ impl ActiveTurn {
                 let target = match confirmation.target() {
                     forge_provider_api::submission::DispatchTarget::Input(_) => "input",
                 };
-                trace.record(session, "exchange.dispatch.confirmed", serde_json::json!({
-                    "work_id":self.id,"scope":scope,"binding_id":confirmation.binding().as_str(),
-                    "target":target,"update_step":step,
-                }));
+                trace.record(
+                    session,
+                    "exchange.dispatch.confirmed",
+                    ExchangeTrace::DispatchConfirmed {
+                        work_id: self.id,
+                        scope,
+                        binding_id: confirmation.binding().as_str(),
+                        target,
+                        update_step: step,
+                    },
+                );
                 self.handoff = TurnDispatch::Dispatched(Box::new(confirmation));
             }
             Ok(_) => {
-                trace.record(session, "exchange.dispatch.ignored", serde_json::json!({
-                    "work_id":self.id,"scope":scope,"update_step":step,"reason":"scope_mismatch",
-                }));
+                trace.record(
+                    session,
+                    "exchange.dispatch.ignored",
+                    ExchangeTrace::DispatchIgnored {
+                        work_id: self.id,
+                        scope,
+                        update_step: step,
+                        reason: "scope_mismatch".to_owned(),
+                    },
+                );
                 self.handoff = TurnDispatch::Lost;
             }
             Err(_) => {
                 trace.record(
                     session,
                     "exchange.dispatch.lost",
-                    serde_json::json!({
-                        "work_id":self.id,"scope":scope,"update_step":step,
-                    }),
+                    ExchangeTrace::DispatchLost {
+                        work_id: self.id,
+                        scope,
+                        update_step: step,
+                    },
                 );
                 self.handoff = TurnDispatch::Lost;
             }
@@ -2606,9 +2732,11 @@ fn notify(
                         trace.record(
                             session_id,
                             "exchange.turn.terminal_publication_failed",
-                            serde_json::json!({
-                                "work_id":id,"update_step":step,"reason":error.to_string(),
-                            }),
+                            ExchangeTrace::WorkFailure {
+                                work_id: id,
+                                update_step: step,
+                                reason: error.to_string(),
+                            },
                         );
                     }
                 }
@@ -2620,9 +2748,13 @@ fn notify(
     trace.record(
         session_id,
         "exchange.turn.response",
-        serde_json::json!({
-            "work_id":id,"update_step":step,"settled":settled,"response_succeeded":response_succeeded,"observed":observed,
-        }),
+        ExchangeTrace::TurnResponse {
+            work_id: id,
+            update_step: step,
+            settled,
+            response_succeeded,
+            observed,
+        },
     );
 }
 

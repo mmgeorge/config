@@ -6,6 +6,8 @@ use forge_provider_api::{
     FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
     ProviderPhase,
 };
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Oldest CLI release whose stream-json behavior this adapter was verified against.
@@ -43,6 +45,40 @@ pub(crate) enum SessionStart {
     Ephemeral,
 }
 
+/// Describe a Claude server without exposing credentials in debug output.
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(super) enum McpServer {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+    Sse {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+    Sdk {
+        name: &'static str,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    auto_memory_enabled: bool,
+    permissions: Permissions,
+}
+
+#[derive(Serialize)]
+struct Permissions {
+    ask: [&'static str; 1],
+}
+
 /// Every launch-time choice of one CLI process.
 #[derive(Clone)]
 pub(crate) struct LaunchSpec {
@@ -61,7 +97,7 @@ pub(crate) struct LaunchSpec {
 #[derive(Clone, Debug)]
 pub(crate) enum McpConfig {
     /// A configuration that holds no credentials, passed as JSON text.
-    Inline(serde_json::Value),
+    Inline(String),
     /// A configuration file inside the session's private profile directory.
     File(PathBuf),
 }
@@ -111,12 +147,16 @@ impl LaunchSpec {
             "--setting-sources=project,local".to_owned(),
             format!(
                 "--settings={}",
-                serde_json::json!({"permissions": {"ask": ["*"]}, "autoMemoryEnabled": false})
+                serde_json::to_string(&Settings {
+                    auto_memory_enabled: false,
+                    permissions: Permissions { ask: ["*"] },
+                })
+                .expect("fixed Claude launch settings serialize")
             ),
             "--strict-mcp-config".to_owned(),
             "--mcp-config".to_owned(),
             match &self.mcp_config {
-                McpConfig::Inline(config) => config.to_string(),
+                McpConfig::Inline(config) => config.clone(),
                 McpConfig::File(path) => path.display().to_string(),
             },
             format!("--disallowedTools={}", DISALLOWED_TOOLS.join(",")),

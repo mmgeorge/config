@@ -3,13 +3,13 @@ use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::rpc::{CacheStatus, HostInitialize, Initialized, ShutdownResult, VersionMismatch};
 use anyhow::{Context, Result, ensure};
 use forge_protocol::credit::{Consumption, ReceiveCredit};
 use forge_protocol::frame::JsonLineReader;
 use forge_protocol::message::{Message, Request, Response};
 use forge_protocol::outbound::{self, MessageReceiver, MessageSender};
 use serde::Deserialize;
-use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
@@ -63,7 +63,7 @@ type TaskOutcome = std::result::Result<(Id, Result<()>), JoinError>;
 #[derive(Deserialize)]
 pub(crate) struct RoutedRequestEnvelope {
     #[serde(skip)]
-    pub(crate) generation_lease: Option<crate::runtime::commit_message::GenerationLease>,
+    pub(crate) generation: Option<crate::runtime::commit_message::AdmittedGeneration>,
     #[serde(skip)]
     pub(crate) harness_owner: Option<forge_harness_service::PreparedOwner>,
     #[serde(skip)]
@@ -243,51 +243,36 @@ impl ConnectionHost {
             "first Forge request must initialize the host"
         );
         let initialize_id = initialize.request.id;
-        let git_config_cache_path = initialize
-            .request
-            .params
-            .get("git_config_cache_path")
-            .cloned();
-        let recovery_directory = initialize.request.params.get("recovery_directory").cloned();
-        let status_ignored_directory = initialize
-            .request
-            .params
-            .get("status_ignored_directory")
-            .cloned();
-        let exit_log = initialize
-            .request
-            .params
-            .get("status_exit_log")
-            .and_then(|path| path.as_str())
-            .map(std::path::PathBuf::from);
-        let mut response = handshake_response(initialize, &self.router)?;
+        let (mut response, options) = handshake_response(initialize, &self.router)?;
+        let HostInitialize {
+            git_config_cache_path,
+            recovery_directory,
+            status_ignored_directory,
+            status_exit_log: exit_log,
+            ..
+        } = options.unwrap_or_default();
         if response.error().is_none()
-            && let Some(directory) = recovery_directory.filter(|value| !value.is_null())
+            && let Some(directory) = recovery_directory
         {
-            let configured = serde_json::from_value(directory)
-                .map_err(anyhow::Error::from)
-                .and_then(|directory| self.runtime.github.configure_recovery(directory));
+            let configured = self.runtime.github.configure_recovery(directory);
             if let Err(error) = configured {
                 response =
                     Response::failure(initialize_id, "invalid_request", format!("{error:#}"));
             }
         }
         if response.error().is_none()
-            && let Some(directory) = status_ignored_directory.filter(|value| !value.is_null())
+            && let Some(directory) = status_ignored_directory
         {
-            let configured = serde_json::from_value(directory)
-                .map_err(anyhow::Error::from)
-                .and_then(|directory| self.runtime.status.configure_ignored_directory(directory));
+            let configured = self.runtime.status.configure_ignored_directory(directory);
             if let Err(error) = configured {
                 response =
                     Response::failure(initialize_id, "invalid_request", format!("{error:#}"));
             }
         }
         if response.error().is_none()
-            && let Some(path) = git_config_cache_path.filter(|value| !value.is_null())
+            && let Some(path) = git_config_cache_path
         {
             let configured: Result<&'static str> = async {
-                let path: std::path::PathBuf = serde_json::from_value(path)?;
                 self.runtime
                     .repositories
                     .reads
@@ -299,17 +284,21 @@ impl ConnectionHost {
             }
             .await;
             let cache = match configured {
-                Ok(state) => json!({ "state": state }),
-                Err(error) => {
-                    json!({ "state": "error", "warning": format!("Git configuration location cache: {error:#}") })
-                }
+                Ok(state) => CacheStatus {
+                    state: state.into(),
+                    warning: None,
+                },
+                Err(error) => CacheStatus {
+                    state: "error".into(),
+                    warning: Some(format!("Git configuration location cache: {error:#}")),
+                },
             };
             response = Response::success(
                 initialize_id,
-                json!({
-                    "protocol_version": crate::WIRE_VERSION,
-                    "git_config_cache": cache,
-                }),
+                Initialized {
+                    protocol_version: crate::WIRE_VERSION,
+                    git_config_cache: Some(cache),
+                },
             )?;
         }
         let accepted = response.error().is_none();
@@ -481,11 +470,11 @@ impl ConnectionHost {
                 return Ok(Some(envelope.request.id));
             }
             if envelope.request.method == "repository.generation" {
-                match envelope
-                    .validate_context()
-                    .and_then(|()| self.runtime.generation.admit(&envelope.request))
-                {
-                    Ok(lease) => envelope.generation_lease = lease,
+                match envelope.validate_context().and_then(|()| {
+                    let request = serde_json::from_value(envelope.request.params.take())?;
+                    self.runtime.generation.admit(envelope.request.id, request)
+                }) {
+                    Ok(admitted) => envelope.generation = Some(admitted),
                     Err(error) => {
                         connection
                             .rejections
@@ -612,7 +601,7 @@ impl ConnectionHost {
                 && connection.writer.is_some()
             {
                 let response = if failure.is_empty() {
-                    Response::success(request_id, json!({"shutdown":true}))?
+                    Response::success(request_id, ShutdownResult { shutdown: true })?
                 } else {
                     Response::failure(request_id, "shutdown_incomplete", failure.join("\n"))
                 };
@@ -791,39 +780,56 @@ async fn reclaim_after_editor_exit(root: std::path::PathBuf) {
     }
 }
 
-fn handshake_response(envelope: RoutedRequestEnvelope, router: &HostRouter) -> Result<Response> {
+fn handshake_response(
+    envelope: RoutedRequestEnvelope,
+    router: &HostRouter,
+) -> Result<(Response, Option<HostInitialize>)> {
+    let id = envelope.request.id;
+    let invalid = |error: anyhow::Error| {
+        (
+            Response::failure(id, "invalid_request", format!("{error:#}")),
+            None,
+        )
+    };
     if let Err(error) = envelope.validate_context() {
-        return Ok(Response::failure(
-            envelope.request.id,
-            "invalid_request",
-            format!("{error:#}"),
-        ));
+        return Ok(invalid(error));
     }
-    let request = envelope.request;
-    if request
-        .params
-        .get("protocol_version")
-        .and_then(Value::as_u64)
-        != Some(u64::from(crate::WIRE_VERSION))
+    let params = envelope.request.params;
+    // Reject older clients before validating the current host's configuration fields.
+    #[derive(Deserialize)]
+    struct Version {
+        protocol_version: u32,
+    }
+    if !Version::deserialize(&params)
+        .is_ok_and(|version| version.protocol_version == crate::WIRE_VERSION)
     {
-        return Ok(Response::failure_with_data(
-            request.id,
-            "protocol_mismatch",
-            "Forge client and host wire versions differ. Rebuild Forge and restart the client.",
-            json!({"expected_version":crate::WIRE_VERSION}),
+        return Ok((
+            Response::failure_with_data(
+                id,
+                "protocol_mismatch",
+                "Forge client and host wire versions differ. Rebuild Forge and restart the client.",
+                serde_json::to_value(VersionMismatch {
+                    expected_version: crate::WIRE_VERSION,
+                })?,
+            ),
+            None,
         ));
     }
-    if let Err(error) = router.configure(&request.params) {
-        return Ok(Response::failure(
-            request.id,
-            "invalid_request",
-            format!("{error:#}"),
-        ));
-    }
-    Ok(Response::success(
-        request.id,
-        json!({"protocol_version":crate::WIRE_VERSION}),
-    )?)
+    let options = match serde_json::from_value(params)
+        .context("decode Forge host handshake")
+        .and_then(|initialize| router.configure(initialize))
+    {
+        Ok(options) => options,
+        Err(error) => return Ok(invalid(error)),
+    };
+    let response = Response::success(
+        id,
+        Initialized {
+            protocol_version: crate::WIRE_VERSION,
+            git_config_cache: None,
+        },
+    )?;
+    Ok((response, Some(options)))
 }
 
 fn request_failure_response(request_id: u64, error: &anyhow::Error) -> Response {
@@ -1011,6 +1017,8 @@ async fn write_frame<Output: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::Shutdown;
+    use forge_protocol::RpcRequest;
     use tokio::io::AsyncBufReadExt;
 
     /// Rejections produced while the editor stops reading output wait for capacity in order, and
@@ -1026,7 +1034,7 @@ mod tests {
         let connection = tokio::spawn(async move { host.run(host_input, host_output).await });
         let mut requests = format!(
             "{}\n",
-            json!({"id":1,"method":"host.initialize","params":{"protocol_version":crate::WIRE_VERSION}})
+            serde_json::to_string(&HostInitialize::current().into_request(1)?)?
         );
         for _ in 0..rejected {
             requests.push_str("not a request\n");
@@ -1044,26 +1052,39 @@ mod tests {
                 ensure!(!frame.is_empty(), "host output ended before shutdown");
                 consumed_bytes += frame.len() as u64;
                 consumed_frames += 1;
-                let message: Value = serde_json::from_slice(&frame)?;
-                if message["id"] == 0 {
-                    assert_eq!(message["error"]["code"], "invalid_request", "{message}");
+                let message: Response = serde_json::from_slice(&frame)?;
+                if message.id == 0 {
+                    assert_eq!(
+                        message.error().unwrap().code,
+                        "invalid_request",
+                        "{message:?}"
+                    );
                     rejection_count += 1;
                 }
-                if message["id"] == 2 {
-                    assert_eq!(message["result"]["shutdown"], true, "{message}");
+                if message.id == 2 {
+                    assert!(
+                        ShutdownResult::deserialize(message.result().unwrap())?.shutdown,
+                        "{message:?}"
+                    );
                     break;
                 }
                 // Acknowledge in batches, as the editor does, so the writer keeps credit.
                 if consumed_frames % 512 == 0 || rejection_count == rejected {
                     let mut acknowledgement = format!(
                         "{}\n",
-                        json!({"id":0,"method":"host.transport.consumed","params":{"bytes":consumed_bytes,"frames":consumed_frames}})
+                        serde_json::to_string(
+                            &Consumption {
+                                bytes: consumed_bytes,
+                                frames: consumed_frames
+                            }
+                            .into_request(0)?
+                        )?
                     );
                     if rejection_count == rejected && !shutdown_sent {
                         shutdown_sent = true;
                         acknowledgement.push_str(&format!(
                             "{}\n",
-                            json!({"id":2,"method":"host.shutdown","params":{}})
+                            serde_json::to_string(&Shutdown {}.into_request(2)?)?
                         ));
                     }
                     editor_requests
@@ -1094,8 +1115,8 @@ mod tests {
             .write_all(
                 format!(
                     "{}\n{}\n",
-                    json!({"id":1,"method":"host.initialize","params":{"protocol_version":crate::WIRE_VERSION}}),
-                    json!({"id":2,"method":"host.shutdown","params":{}}),
+                    serde_json::to_string(&HostInitialize::current().into_request(1)?)?,
+                    serde_json::to_string(&Shutdown {}.into_request(2)?)?,
                 )
                 .as_bytes(),
             )

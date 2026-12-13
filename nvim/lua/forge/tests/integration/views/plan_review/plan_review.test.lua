@@ -433,6 +433,7 @@ T["plan_optimistic_edit"] = function()
 end
 
 T["recovery"] = function()
+  local rpc = require("forge.rpc")
   local client = require("forge.client")
   local generation = 1
   client.host_get_generation = function() return generation end
@@ -516,7 +517,7 @@ T["recovery"] = function()
   generation = 2
   replacement.owner.annotation_saving, replacement.owner.saving = true, true
   local submitted
-  replacement.owner.submit("session.active.plan.changes.request", { comment = "Revision requested" }, function(result, failure)
+  replacement.owner.submit(rpc.active.plan_changes_request, { comment = "Revision requested" }, function(result, failure)
     assert(result and not failure, failure)
     submitted = true
   end)

@@ -10,6 +10,117 @@ use crate::storage::configuration::event_settings;
 
 const SETTINGS_FORMAT_VERSION: u32 = 5;
 
+/// Distinguish a missing preference from an explicit request to clear it.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(input).map(Some)
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct ProviderPreferences {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    model: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    effort: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    service_tier: Option<Option<crate::provider::ServiceTier>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    context_window: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    plan_executor: Option<Option<crate::session::PlanExecutor>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    ask_model: Option<Option<super::AskModel>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    features: Option<Option<BTreeMap<String, bool>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmed_revision: Option<u64>,
+    // Preserve provider extensions that the current host does not interpret.
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+
+impl ProviderPreferences {
+    /// Apply an explicit edit or replay an already accepted configuration patch.
+    fn patch(&mut self, patch: Self, revision: Option<u64>) -> Result<()> {
+        if let Some(revision) = revision
+            && (patch.model.is_some()
+                || patch.effort.is_some()
+                || patch.service_tier.is_some()
+                || patch.context_window.is_some()
+                || patch.plan_executor.is_some()
+                || !patch.extensions.is_empty())
+        {
+            self.confirmed_revision = Some(revision);
+        }
+        if let Some(model) = patch.model {
+            self.model = model.map(Some);
+        }
+        if let Some(effort) = patch.effort {
+            self.effort = effort.map(Some);
+        }
+        if let Some(tier) = patch.service_tier {
+            self.service_tier = tier.map(Some);
+        }
+        if let Some(window) = patch.context_window {
+            self.context_window = window.map(Some);
+        }
+        if let Some(executor) = patch.plan_executor {
+            self.plan_executor = executor.map(Some);
+        }
+        if let Some(model) = patch.ask_model {
+            self.ask_model = model.map(Some);
+        }
+        if let Some(features) = patch.features {
+            if revision.is_some() {
+                self.features
+                    .get_or_insert_with(|| Some(BTreeMap::new()))
+                    .as_mut()
+                    .context("invalid provider features")?
+                    .extend(features.context("expected feature map")?);
+            } else {
+                self.features = features.map(Some);
+            }
+        }
+        for (name, value) in patch.extensions {
+            if value.is_null() {
+                self.extensions.remove(&name);
+            } else {
+                self.extensions.insert(name, value);
+            }
+        }
+        Ok(())
+    }
+}
+
 enum SettingLayerChange<'setting> {
     Replace {
         expected_revision: u64,
@@ -41,14 +152,17 @@ impl<Payload> SettingsRecord<Payload> {
     where
         Payload: serde::de::DeserializeOwned,
     {
-        let record: Value = serde_json::from_str(encoded).context("read saved settings record")?;
-        if record.get("format_version").and_then(Value::as_u64)
-            != Some(u64::from(SETTINGS_FORMAT_VERSION))
-        {
-            anyhow::bail!("unsupported saved settings record format");
+        #[derive(Deserialize)]
+        struct Format {
+            format_version: u32,
         }
+        let record: Format = serde_json::from_str(encoded).context("read saved settings record")?;
+        ensure!(
+            record.format_version == SETTINGS_FORMAT_VERSION,
+            "unsupported saved settings record format"
+        );
         let record: Self =
-            serde_json::from_value(record).context("decode current settings record")?;
+            serde_json::from_str(encoded).context("decode current settings record")?;
         Ok(Some(record.payload))
     }
 }
@@ -129,6 +243,79 @@ pub struct PortableSettings {
 }
 
 impl PortableSettings {
+    /// Report only fields the replacement layer publishes, in declaration order.
+    fn changed_fields(&self, previous: &Self) -> Vec<String> {
+        [
+            (
+                "approval_mode",
+                self.approval_mode != previous.approval_mode,
+            ),
+            (
+                "auto_compaction",
+                self.auto_compaction != previous.auto_compaction,
+            ),
+            ("access", self.access != previous.access),
+            ("shell", self.shell != previous.shell),
+            ("check_timing", self.check_timing != previous.check_timing),
+            (
+                "automatic_checks",
+                self.automatic_checks != previous.automatic_checks,
+            ),
+            (
+                "check_editing",
+                self.check_editing != previous.check_editing,
+            ),
+            (
+                "tui_test",
+                self.tui_test.is_some() && self.tui_test != previous.tui_test,
+            ),
+            ("plan_compact", self.plan_compact != previous.plan_compact),
+            (
+                "approval_timeout",
+                self.approval_timeout != previous.approval_timeout,
+            ),
+            ("tool_timeout", self.tool_timeout != previous.tool_timeout),
+            (
+                "subagent_tools",
+                self.subagent_tools != previous.subagent_tools,
+            ),
+            (
+                "subagent_limit",
+                self.subagent_limit.is_some() && self.subagent_limit != previous.subagent_limit,
+            ),
+            ("lsp_tools", self.lsp_tools != previous.lsp_tools),
+            (
+                "session_tools",
+                self.session_tools != previous.session_tools,
+            ),
+            (
+                "status_thoughts",
+                self.status_thoughts != previous.status_thoughts,
+            ),
+            (
+                "show_token_usage",
+                self.show_token_usage.is_some()
+                    && self.show_token_usage != previous.show_token_usage,
+            ),
+            (
+                "show_context_growth",
+                self.show_context_growth.is_some()
+                    && self.show_context_growth != previous.show_context_growth,
+            ),
+            (
+                "show_transcript_guides",
+                self.show_transcript_guides.is_some()
+                    && self.show_transcript_guides != previous.show_transcript_guides,
+            ),
+            ("skill", self.skill != previous.skill),
+            ("mcp", self.mcp != previous.mcp),
+        ]
+        .into_iter()
+        .filter(|(_, changed)| *changed)
+        .map(|(name, _)| name.to_owned())
+        .collect()
+    }
+
     /// Keep legacy settings readable without scheduling completion checks.
     pub fn automatic_checks_enabled(&self) -> bool {
         false
@@ -278,9 +465,6 @@ pub struct SettingsSnapshot {
     pub provider_revision: Option<u64>,
 }
 
-/// Names the provider-layer field that records the revision of its last explicit save.
-const PROVIDER_REVISION_FIELD: &str = "confirmed_revision";
-
 impl SettingsSnapshot {
     /// Get whether the workspace's last confirmed model choice is newer than the global
     /// provider defaults, so a new session in that workspace starts from the workspace choice.
@@ -313,30 +497,43 @@ impl SettingsSnapshot {
         if self.workspace_choice_is_newer(preference) {
             return Ok(());
         }
-        if let Some(model) = self.provider.get("model").and_then(Value::as_str) {
+        let Some(defaults) = Option::<ProviderPreferences>::deserialize(&self.provider)? else {
+            return Ok(());
+        };
+        if let Some(Some(model)) = defaults.model {
             ensure!(!model.trim().is_empty(), "saved model cannot be empty");
             // Saved configuration does not confirm the model used by a native turn, and a
             // label learned for a different model no longer names this one.
             let model_label = (session.model == model)
                 .then(|| session.model_label.clone())
                 .flatten();
-            session.select_model(model.to_owned(), model_label);
+            session.select_model(model, model_label);
         }
-        if let Some(effort) = self.provider.get("effort").and_then(Value::as_str) {
+        if let Some(Some(effort)) = defaults.effort {
             ensure!(!effort.trim().is_empty(), "saved effort cannot be empty");
-            session.effort = effort.to_owned();
+            session.effort = effort;
         }
-        if let Some(value) = self.provider.get("service_tier") {
-            session.service_tier = serde_json::from_value(value.clone())?;
+        if let Some(tier) = defaults.service_tier {
+            session.service_tier = tier.context("saved service tier cannot be null")?;
         }
-        if let Some(value) = self.provider.get("context_window") {
-            session.context_window = serde_json::from_value(value.clone())?;
+        if let Some(window) = defaults.context_window {
+            session.context_window = window;
         }
-        if let Some(value) = self.provider.get("plan_executor") {
-            session.plan_executor = serde_json::from_value(value.clone())?;
+        if let Some(executor) = defaults.plan_executor {
+            session.plan_executor = executor.context("saved plan executor cannot be null")?;
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationState {
+    #[default]
+    #[serde(alias = "")]
+    Unverified,
+    Accepted,
+    Applied,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -351,7 +548,7 @@ pub struct SettingsApplication {
     /// Increments after each confirmed configuration application.
     pub generation: u64,
     /// Reports application independently of any subsequent execution resume.
-    pub state: String,
+    pub state: ApplicationState,
     /// Retains the last confirmed portable configuration after failed applications.
     pub effective: Option<PortableSettings>,
 }
@@ -359,17 +556,14 @@ pub struct SettingsApplication {
 impl SettingsApplication {
     /// Report the application state of a session with no saved evidence.
     pub(crate) fn unverified() -> Self {
-        Self {
-            state: "unverified".into(),
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// Record an accepted operation while retaining the last confirmed settings.
     pub(crate) fn begin(&mut self, operation: &str, revision: u64) {
         self.operation_id = Some(operation.into());
         self.desired_revision = revision;
-        self.state = "accepted".into();
+        self.state = ApplicationState::Accepted;
     }
 
     /// Confirm a matching operation and revision, advancing its applied generation.
@@ -394,7 +588,7 @@ impl SettingsApplication {
         self.applied_revision = Some(revision);
         self.generation = generation;
         self.effective = Some(effective);
-        self.state = "applied".into();
+        self.state = ApplicationState::Applied;
         Ok(())
     }
 }
@@ -671,21 +865,16 @@ impl SettingsStore {
                 desired.inherit(settings);
             }
         }
-        let mut provider = provider
-            .map(|payload| serde_json::from_str(&payload))
+        let mut defaults = provider
+            .as_deref()
+            .map(serde_json::from_str::<Option<ProviderPreferences>>)
             .transpose()?
-            .unwrap_or(Value::Null);
-        // The save revision orders the defaults against workspace choices; readers of the
-        // defaults themselves never see it.
-        let provider_revision = provider
-            .as_object_mut()
-            .and_then(|fields| fields.remove(PROVIDER_REVISION_FIELD))
-            .map(|value| {
-                value
-                    .as_u64()
-                    .context("saved provider default revision is not a number")
-            })
-            .transpose()?;
+            .flatten();
+        // The save revision orders the defaults against workspace choices. Keep it private.
+        let provider_revision = defaults
+            .as_mut()
+            .and_then(|defaults| defaults.confirmed_revision.take());
+        let provider = serde_json::to_value(defaults)?;
         Ok(SettingsSnapshot {
             revision: u64::try_from(revision)?,
             desired,
@@ -886,8 +1075,7 @@ impl SettingsStore {
             next = next.checked_add(1).context("settings revision exhausted")?;
         }
         if let Some((provider, value)) = provider {
-            let fields = value
-                .as_object()
+            let patch = ProviderPreferences::deserialize(value)
                 .context("provider preferences must be an object")?;
             let payload = transaction
                 .query_row(
@@ -896,20 +1084,12 @@ impl SettingsStore {
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
-            let mut preference: Value = payload
-                .map(|payload| serde_json::from_str(&payload))
+            let mut preference: ProviderPreferences = payload
+                .as_deref()
+                .map(serde_json::from_str)
                 .transpose()?
-                .unwrap_or_else(|| serde_json::json!({}));
-            let destination = preference
-                .as_object_mut()
-                .context("saved provider preferences must be an object")?;
-            for (field, value) in fields {
-                if value.is_null() {
-                    destination.remove(field);
-                } else {
-                    destination.insert(field.clone(), value.clone());
-                }
-            }
+                .unwrap_or_default();
+            preference.patch(patch, None)?;
             transaction.execute(
                 "INSERT INTO preferences.persistent_setting_layer VALUES ('provider',?1,?2)
                  ON CONFLICT(scope,identity) DO UPDATE SET payload=excluded.payload",
@@ -1173,15 +1353,7 @@ impl SettingsStore {
             }
         };
         setting.validate_layer()?;
-        let previous = serde_json::to_value(previous)?;
-        let current = serde_json::to_value(&setting)?;
-        let mut field: Vec<String> = current
-            .as_object()
-            .context("settings must be an object")?
-            .keys()
-            .filter(|field| previous.get(*field) != current.get(*field))
-            .cloned()
-            .collect();
+        let mut field = setting.changed_fields(&previous);
         for resource in imported {
             transaction.execute(
                 "INSERT INTO setting_resource VALUES (?1,?2,?3,?4)
@@ -1258,8 +1430,7 @@ impl SettingsStore {
         provider: &str,
         setting: &Value,
     ) -> Result<u64> {
-        let field_map = setting
-            .as_object()
+        let patch = ProviderPreferences::deserialize(setting)
             .context("provider preferences must be an object")?;
         let transaction = self
             .connection
@@ -1280,39 +1451,15 @@ impl SettingsStore {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        let mut preference: Value = payload
-            .map(|payload| serde_json::from_str(&payload))
+        let mut preference: ProviderPreferences = payload
+            .as_deref()
+            .map(serde_json::from_str)
             .transpose()?
-            .unwrap_or_else(|| serde_json::json!({}));
-        let destination = preference
-            .as_object_mut()
-            .context("saved provider preferences must be an object")?;
-        for (field, value) in field_map {
-            if field == "features" {
-                let features = destination
-                    .entry(field)
-                    .or_insert_with(|| serde_json::json!({}));
-                features
-                    .as_object_mut()
-                    .context("invalid provider features")?
-                    .extend(value.as_object().context("expected feature map")?.clone());
-            } else if value.is_null() {
-                destination.remove(field);
-            } else {
-                destination.insert(field.clone(), value.clone());
-            }
-        }
+            .unwrap_or_default();
         let next = revision
             .checked_add(1)
             .context("settings revision exhausted")?;
-        // An explicit edit of the main model defaults is newer than every workspace's earlier
-        // choice. Ask and native feature edits leave that order alone.
-        if field_map
-            .keys()
-            .any(|field| !matches!(field.as_str(), "ask_model" | "features"))
-        {
-            destination.insert(PROVIDER_REVISION_FIELD.into(), next.into());
-        }
+        preference.patch(patch, Some(next))?;
         transaction.execute(
             "INSERT INTO setting_layer VALUES ('provider',?1,?2)",
             params![provider, serde_json::to_string(&preference)?],

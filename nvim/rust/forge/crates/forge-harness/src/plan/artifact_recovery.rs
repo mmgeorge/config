@@ -555,15 +555,36 @@ impl PlanFileStore {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct ArtifactProof<'a> {
+    id: &'a str,
+    session_id: &'a str,
+    state: PlanState,
+    title: &'a str,
+    document_version: u64,
+    model_revision: u32,
+    user_revision: u32,
+    submitted_version: Option<u64>,
+    review_digest: Option<&'a str>,
+    accepted_revision: Option<u32>,
+    accepted_digest: Option<&'a str>,
+}
+
 /// Bind file authority while allowing independent answer and question-ledger transactions to advance.
-fn artifact_proof(plan: &PlanRecord) -> serde_json::Value {
-    serde_json::json!({
-        "id": plan.id, "session_id": plan.session_id, "state": plan.state,
-        "title": plan.title, "document_version": plan.document_version,
-        "model_revision": plan.model_revision, "user_revision": plan.user_revision,
-        "submitted_version": plan.submitted_version, "review_digest": plan.review_digest,
-        "accepted_revision": plan.accepted_revision, "accepted_digest": plan.accepted_digest,
-    })
+fn artifact_proof(plan: &PlanRecord) -> ArtifactProof<'_> {
+    ArtifactProof {
+        id: &plan.id,
+        session_id: &plan.session_id,
+        state: plan.state,
+        title: &plan.title,
+        document_version: plan.document_version,
+        model_revision: plan.model_revision,
+        user_revision: plan.user_revision,
+        submitted_version: plan.submitted_version,
+        review_digest: plan.review_digest.as_deref(),
+        accepted_revision: plan.accepted_revision,
+        accepted_digest: plan.accepted_digest.as_deref(),
+    }
 }
 
 #[cfg(test)]
@@ -575,11 +596,13 @@ mod tests {
     fn artifact_recovery_uses_commit_proof_and_refuses_unowned_bytes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = PlanFileStore::new(root.path(), root.path()).unwrap();
-        let prior: PlanRecord = serde_json::from_value(serde_json::json!({
-            "id":"plan", "session_id":"session", "request":"Review", "state":"awaiting_review",
-            "working_path":"working.json", "document_version":2, "model_revision":2,
-            "user_revision":0, "review_digest":"pending", "created_at_ms":1, "updated_at_ms":1
-        }))?;
+        let prior = PlanRecord {
+            state: PlanState::AwaitingReview,
+            document_version: 2,
+            model_revision: 2,
+            review_digest: Some("pending".into()),
+            ..crate::plan::fixture_plan("plan", "Review")
+        };
         let mut target = prior.clone();
         target.state = PlanState::Accepted;
         target.document_version = 1;

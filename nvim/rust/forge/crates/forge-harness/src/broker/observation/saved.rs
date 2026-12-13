@@ -2,6 +2,8 @@ use super::*;
 use crate::exchange::rollback::{
     ExchangeRollbackReview, ForkCheckpoints, ForkTurnReview, RewindProvider,
 };
+use crate::protocol::history::PlanChoice;
+use crate::protocol::thread::{ListStatusChanges, ListThreadExchanges, ListThreads};
 use crate::storage::{HistoryReader, SqliteStore};
 
 /// Identify the RPCs whose results come from committed session history.
@@ -35,14 +37,17 @@ pub(crate) fn read(
     let store = HistoryReader::current(data_root)?;
     store.read_snapshot(|| {
         if method == RuntimeMethod::SessionPromptHistoryRecall {
-            return recall_prompt_history(&store, params);
+            return Ok(serde_json::to_value(recall_prompt_history(
+                &store,
+                serde_json::from_value(params)?,
+            )?)?);
         }
         if method == RuntimeMethod::ThreadList {
-            let scope = serde_json::from_value(params)?;
+            let ListThreads(scope) = serde_json::from_value(params)?;
             return Ok(serde_json::to_value(store.thread_list(scope)?)?);
         }
         if method == RuntimeMethod::StatusChangeList {
-            let scope = serde_json::from_value(params)?;
+            let ListStatusChanges(scope) = serde_json::from_value(params)?;
             return Ok(serde_json::to_value(store.status_change_list(scope)?)?);
         }
         let id = session_id.context("saved read requires a session")?;
@@ -64,21 +69,22 @@ pub(crate) fn read(
         match method {
             RuntimeMethod::SessionExchangeList => {
                 require_empty_parameters(&params)?;
-                reads.exchange_list()
+                Ok(serde_json::to_value(reads.exchange_list()?)?)
             }
             RuntimeMethod::SessionForkTurnList => {
                 require_empty_parameters(&params)?;
                 reads.fork_turn_list()
             }
-            RuntimeMethod::SessionExchangeAnswerGet => reads.exchange_answer(&params),
-            RuntimeMethod::ThreadExchangeList => {
+            RuntimeMethod::SessionExchangeAnswerGet => {
                 #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct DiscussionRead {
-                    #[serde(default)]
-                    include_handoff: bool,
+                struct ExchangeAnswerRequest {
+                    input_id: String,
                 }
-                let request: DiscussionRead = serde_json::from_value(params)?;
+                let ExchangeAnswerRequest { input_id } = serde_json::from_value(params)?;
+                reads.exchange_answer(&input_id)
+            }
+            RuntimeMethod::ThreadExchangeList => {
+                let request: ListThreadExchanges = serde_json::from_value(params)?;
                 Ok(serde_json::to_value(store.thread_exchange_list(
                     id,
                     live_thread_exchange,
@@ -86,8 +92,10 @@ pub(crate) fn read(
                 )?)?)
             }
             RuntimeMethod::SessionPlanGet => reads.plan(params),
-            RuntimeMethod::SessionPlanList => reads.plan_list(),
-            RuntimeMethod::SessionPlanDeclarationGet => reads.plan_declaration(params),
+            RuntimeMethod::SessionPlanList => Ok(serde_json::to_value(reads.plan_list()?)?),
+            RuntimeMethod::SessionPlanDeclarationGet => Ok(serde_json::to_value(
+                reads.plan_declaration(serde_json::from_value(params)?)?,
+            )?),
             RuntimeMethod::SessionUsageTokensGet => Ok(serde_json::to_value(
                 store.session_token_spend(&reads.session.id)?.report(),
             )?),
@@ -98,10 +106,29 @@ pub(crate) fn read(
 
 fn require_empty_parameters(params: &Value) -> Result<()> {
     anyhow::ensure!(
-        params.as_object().is_some_and(serde_json::Map::is_empty),
+        matches!(params, Value::Object(fields) if fields.is_empty()),
         "expected an empty parameter object"
     );
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct DeclarationRequest {
+    plan_id: String,
+    path: String,
+    revision: u32,
+    #[serde(default, deserialize_with = "parameter_hint")]
+    baseline: bool,
+    #[serde(default, deserialize_with = "parameter_hint")]
+    document: bool,
+}
+
+#[derive(Serialize)]
+struct PlanDeclaration {
+    text: String,
+    path: String,
+    revision: u32,
+    baseline: bool,
 }
 
 struct SavedReads<'store> {
@@ -112,16 +139,16 @@ struct SavedReads<'store> {
 }
 
 impl SavedReads<'_> {
-    fn exchange_list(&self) -> Result<Value> {
+    fn exchange_list(&self) -> Result<Vec<ExchangeRollbackReview>> {
         let exchanges = self.store.list_exchange_metadata(&self.session.id)?;
         let capability = self.provider_capability()?;
         let provider = self.rewind_provider(&capability)?;
-        Ok(serde_json::to_value(ExchangeRollbackReview::list(
+        Ok(ExchangeRollbackReview::list(
             SystemClock.now_ms(),
             exchanges,
             &self.store.list_plan(&self.session.id)?,
             &provider,
-        ))?)
+        ))
     }
 
     /// Evaluate each segment against the provider conversation that owns its checkpoints.
@@ -193,12 +220,11 @@ impl SavedReads<'_> {
     }
 
     /// Read the answer and progress of the exchange opened by one queued input.
-    fn exchange_answer(&self, params: &Value) -> Result<Value> {
+    fn exchange_answer(&self, input_id: &str) -> Result<Value> {
         use crate::turn::{MessageDelivery, MessageKind, MessageState};
 
-        let input_id = required_text(params, "input_id")?;
         let session = &self.session;
-        let Some(exchange) = self.store.load_input_exchange(&session.id, &input_id)? else {
+        let Some(exchange) = self.store.load_input_exchange(&session.id, input_id)? else {
             return Ok(Value::Null);
         };
         let model = exchange
@@ -245,34 +271,76 @@ impl SavedReads<'_> {
                 .then(|| exchange.latest_reasoning_summary())
                 .flatten(),
         )?;
-        Ok(json!({
-            "exchange_id": exchange.id, "state": state,
-            "model": model, "model_label": session.model_label.as_ref().filter(|_| model == session.model),
-            "effort": session.effort, "service_tier": session.service_tier,
-            "thought": thought,
-            "activity": forge_exchange::discussion::CommentAnswerActivity::from_exchange(&exchange),
-            "answer": answer, "failure": failure,
-        }))
+        #[derive(Serialize)]
+        struct ExchangeAnswer<'a> {
+            exchange_id: &'a str,
+            state: ExchangeState,
+            model: &'a str,
+            model_label: Option<&'a String>,
+            effort: &'a str,
+            service_tier: &'a crate::provider::ServiceTier,
+            thought: Option<forge_buffer::block::BufferBlock>,
+            activity: forge_exchange::discussion::CommentAnswerActivity,
+            answer: Option<String>,
+            failure: Option<String>,
+        }
+        Ok(serde_json::to_value(ExchangeAnswer {
+            exchange_id: &exchange.id,
+            state,
+            model,
+            model_label: session
+                .model_label
+                .as_ref()
+                .filter(|_| model == session.model),
+            effort: &session.effort,
+            service_tier: &session.service_tier,
+            thought,
+            activity: forge_exchange::discussion::CommentAnswerActivity::from_exchange(&exchange),
+            answer,
+            failure,
+        })?)
     }
 
     /// Reads a submitted plan without selecting or resuming its owning task.
     fn plan(&self, params: Value) -> Result<Value> {
-        let plan_id = required_text(&params, "plan_id")?;
+        #[derive(Deserialize)]
+        struct PlanRequest {
+            plan_id: String,
+        }
+        let PlanRequest { plan_id } = PlanRequest::deserialize(&params)?;
         if crate::plan::implementation_report::report_exchange(&plan_id).is_some() {
             let source =
                 self.plan_files()?
                     .capture_report(self.store, &self.session.id, &plan_id)?;
-            return Ok(json!({
-                "id": plan_id, "state": "execution_report", "title": source.document.title,
-                "session_id": self.session.id, "working_path": source.path,
-                "document_version": source.document.version, "model_revision": source.document.version,
-                "review_digest": source.saved_digest,
-            }));
+            #[derive(Serialize)]
+            struct ExecutionReport<'a> {
+                id: &'a str,
+                state: &'static str,
+                title: &'a str,
+                session_id: &'a str,
+                working_path: &'a std::path::Path,
+                document_version: u64,
+                model_revision: u64,
+                review_digest: &'a str,
+            }
+            return Ok(serde_json::to_value(ExecutionReport {
+                id: &plan_id,
+                state: "execution_report",
+                title: &source.document.title,
+                session_id: &self.session.id,
+                working_path: &source.path,
+                document_version: source.document.version,
+                model_revision: source.document.version,
+                review_digest: &source.saved_digest,
+            })?);
         }
         let plan = self.load_plan(&plan_id)?;
         anyhow::ensure!(plan.review_digest.is_some(), "plan has no submitted review");
-        if let Some(revision) = params.get("revision").filter(|value| !value.is_null()) {
-            let revision: u32 = serde_json::from_value(revision.clone())?;
+        #[derive(Deserialize)]
+        struct RevisionSelection {
+            revision: Option<u32>,
+        }
+        if let Some(revision) = RevisionSelection::deserialize(&params)?.revision {
             let stranded = plan.state == PlanState::Accepted
                 && !self
                     .store
@@ -291,21 +359,33 @@ impl SavedReads<'_> {
                     &plan.id,
                     revision,
                 )?;
-                let mut historical = serde_json::to_value(&plan)?;
-                historical["title"] = json!(source.document.title);
-                historical["working_path"] = json!(source.path);
-                historical["document_version"] = json!(source.document.version);
-                historical["model_revision"] = json!(revision);
-                historical["historical_revision"] = json!(revision);
-                historical["review_digest"] =
-                    json!(crate::plan::digest(&serde_json::to_vec(&source.document)?));
-                return Ok(historical);
+                #[derive(Serialize)]
+                struct HistoricalPlan {
+                    #[serde(flatten)]
+                    plan: PlanRecord,
+                    historical_revision: u32,
+                }
+                let mut plan = plan;
+                plan.title.clone_from(&source.document.title);
+                plan.working_path = source
+                    .path
+                    .to_str()
+                    .context("plan path is not valid UTF-8")?
+                    .to_owned();
+                plan.document_version = source.document.version;
+                plan.model_revision = revision;
+                plan.review_digest =
+                    Some(crate::plan::digest(&serde_json::to_vec(&source.document)?));
+                return Ok(serde_json::to_value(HistoricalPlan {
+                    plan,
+                    historical_revision: revision,
+                })?);
             }
         }
         Ok(serde_json::to_value(plan)?)
     }
 
-    fn plan_list(&self) -> Result<Value> {
+    fn plan_list(&self) -> Result<Vec<PlanChoice>> {
         let plan_files = self.plan_files()?;
         let session = &self.session;
         let execution = self.store.list_plan_execution(&session.id)?;
@@ -327,19 +407,18 @@ impl SavedReads<'_> {
                 state: plan.state,
             });
         }
-        Ok(serde_json::to_value(choices)?)
+        Ok(choices)
     }
 
     /// Reads an immutable submitted declaration without acquiring execution ownership.
-    fn plan_declaration(&self, params: Value) -> Result<Value> {
-        let plan_id = required_text(&params, "plan_id")?;
-        let path = required_text(&params, "path")?;
-        let revision: u32 =
-            serde_json::from_value(params.get("revision").context("missing revision")?.clone())?;
-        let baseline = params
-            .get("baseline")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    fn plan_declaration(&self, request: DeclarationRequest) -> Result<PlanDeclaration> {
+        let DeclarationRequest {
+            plan_id,
+            path,
+            revision,
+            baseline,
+            document: overview,
+        } = request;
         let plan = self.load_plan(&plan_id)?;
         anyhow::ensure!(
             revision > 0 && revision <= plan.model_revision,
@@ -351,11 +430,7 @@ impl SavedReads<'_> {
         let design = document
             .design
             .context("plan has no declaration snapshot")?;
-        let text = if params
-            .get("document")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        let text = if overview {
             design
                 .document
                 .sections()
@@ -398,7 +473,13 @@ impl SavedReads<'_> {
             .text
             .clone()
         };
-        Ok(json!({ "text": text, "path": path, "revision": revision, "baseline": baseline }))
+
+        Ok(PlanDeclaration {
+            text,
+            path,
+            revision,
+            baseline,
+        })
     }
 
     fn load_plan(&self, plan_id: &str) -> Result<PlanRecord> {
@@ -419,13 +500,11 @@ impl SavedReads<'_> {
 }
 
 /// Read the latest draft older than the supplied cursor, regardless of its owning session.
-fn recall_prompt_history(store: &SqliteStore, params: Value) -> Result<Value> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct RecallRequest {
-        before: Option<String>,
-    }
-    let request: RecallRequest = serde_json::from_value(params)?;
+fn recall_prompt_history(
+    store: &SqliteStore,
+    request: crate::protocol::session::RecallPrompt,
+) -> Result<crate::protocol::session::PromptRecall> {
+    use crate::protocol::session::{PromptRecall, RecalledPrompt};
     let before = request
         .before
         .as_deref()
@@ -442,18 +521,9 @@ fn recall_prompt_history(store: &SqliteStore, params: Value) -> Result<Value> {
         .transpose()?;
     let entry = store
         .recall_event_prompt(before)?
-        .map(|(order, draft)| json!({ "cursor": order.to_string(), "draft": draft }));
-    Ok(json!({ "entry": entry }))
-}
-
-#[derive(Serialize)]
-struct PlanChoice {
-    id: String,
-    created_at_ms: i64,
-    title: String,
-    session_name: String,
-    revision_count: u32,
-    implemented: bool,
-    state: PlanState,
-    digest: Option<String>,
+        .map(|(order, draft)| RecalledPrompt {
+            cursor: order.to_string(),
+            draft,
+        });
+    Ok(PromptRecall { entry })
 }

@@ -121,8 +121,12 @@ impl BrokerObserver {
                         crate::plan::diagnostics(Arc::clone(&self.trace)),
                         &self.session_id,
                         "session.active.plan.entity.rename",
-                        &json!({"operation_id": operation_id, "plan_id": plan.id,
-                            "expected_version": document.version}),
+                        crate::plan::edit_trace::EditSelection {
+                            operation_id: Some(operation_id.to_owned()),
+                            plan_id: Some(plan.id.clone()),
+                            revision: Some(document.version),
+                            document: None,
+                        },
                     );
                     let (previous, document, _, checksum) =
                         self.plan_file.rename_symbol_from_document(
@@ -719,9 +723,11 @@ impl BrokerObserver {
             tracing::dispatcher::with_default(&self.trace.dispatch(), || {
                 tracing::warn!(target: "forge::plan", session_id = %self.session_id, error = %format!("{error:#}"), "Plan execution validation failed");
             });
-            self.trace.record(&self.session_id, "exchange.plan_execution.validation_failed", json!({
-                "command_id":command.as_str(),"plan_id":selection.source().id().as_str(),"reason":format!("{error:#}"),
-            }));
+            self.trace.record(&self.session_id, "exchange.plan_execution.validation_failed", {
+                #[derive(Serialize)]
+                struct ValidationFailure<'a>{command_id:&'a str,plan_id:&'a str,reason:String}
+                ValidationFailure {command_id:command.as_str(),plan_id:selection.source().id().as_str(),reason:format!("{error:#}")}
+            });
             crate::exchange::command::TaskCommandFailure::preparation(&error)
         })?;
         selection.source().validate(&captured.plan)?;
@@ -1516,7 +1522,9 @@ impl HarnessBroker {
                 lifecycle,
                 terminal_commit: Some(crate::storage::TerminalCommit {
                     id: approval.receipt_id.clone(),
-                    result: json!({"approved":true}),
+                    result: serde_json::to_value(crate::storage::PlanAcceptance {
+                        approved: true,
+                    })?,
                 }),
                 ..Default::default()
             },
@@ -1603,11 +1611,20 @@ impl HarnessBroker {
             || crate::plan::digest(&serde_json::to_vec(&working)?) != approval.digest
             || stale_sources
         {
-            self.trace.record(
-                &session.id,
-                "plan.approval_stale_at_close",
-                json!({"plan_id": plan.id, "revision": plan.model_revision, "exchange_id": exchange.id}),
-            );
+            self.trace
+                .record(&session.id, "plan.approval_stale_at_close", {
+                    #[derive(Serialize)]
+                    struct StaleApproval<'a> {
+                        plan_id: &'a str,
+                        revision: u32,
+                        exchange_id: &'a str,
+                    }
+                    StaleApproval {
+                        plan_id: &plan.id,
+                        revision: plan.model_revision,
+                        exchange_id: &exchange.id,
+                    }
+                });
             return Ok(None);
         }
         let now_ms = self.clock.now_ms();
@@ -1736,6 +1753,17 @@ mod tests {
         _data: tempfile::TempDir,
     }
 
+    fn review_exchange(session_id: &str, id: &str, prompt: &str, ordinal: u64) -> Exchange {
+        let mut exchange = super::super::test::completed_interaction(id, session_id, Vec::new());
+        exchange.phase = crate::exchange::ExchangePhase::Running;
+        exchange.ordinal = ordinal;
+        exchange.prompt = prompt.into();
+        exchange.opening = crate::exchange::ExchangeOpening::user_text(prompt.into());
+        exchange.created_at_ms = if ordinal == 1 { 1 } else { 3 };
+        exchange.attributed_matches_checkpoint = true;
+        exchange
+    }
+
     /// Accept the reviewed fixture and enter Resolve, after writing `checkpointed_source` into the
     /// workspace so the execution checkpoint contains it.
     async fn resolving_execution(
@@ -1759,10 +1787,13 @@ mod tests {
             .review_digest
             .clone()
             .context("review digest missing")?;
-        broker.dispatch_session_command(
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":digest,"approval_mode":"ask","plan_compact":false}),
-        )?;
+        broker.accept_review(ExecuteSelection {
+            plan_id: Some(plan.id.clone()),
+            digest: Some(digest),
+            approval_mode: Some(ApprovalMode::Ask),
+            plan_compact: Some(false),
+            ..Default::default()
+        })?;
         broker.ensure_execution_baseline().await?;
         let task = broker.task_controller.current()?.unwrap();
         broker
@@ -1771,15 +1802,9 @@ mod tests {
                 task.entry.as_mut().unwrap().delivery = crate::task::TaskInputDelivery::Accepted;
                 Ok(())
             })?;
-        let mut exchange: Exchange = serde_json::from_value(json!({
-            "id":"review-exchange","session_id":broker.session.id,
-            "agent_id":broker.session.primary_agent_id,"ordinal":1,
-            "prompt":"Revise ownership","state":"complete","kind":"plan_execution",
-            "plan_id":plan.id,"created_at_ms":1,"completed_at_ms":2,
-            "attributed_matches_checkpoint":true,"node_list":[]
-        }))?;
+        let mut exchange =
+            review_exchange(&broker.session.id, "review-exchange", "Revise ownership", 1);
         {
-            exchange.phase = crate::exchange::ExchangePhase::Running;
             broker
                 .store
                 .save_allocated_exchange_opening(&mut exchange, None, None)?;
@@ -2065,13 +2090,12 @@ mod tests {
     async fn accepting_a_submitted_amendment_fences_the_old_turn() -> Result<()> {
         let mut execution_fixture = resolving_execution(&[]).await?;
         close_indexed_review_source(&mut execution_fixture)?;
-        execution_fixture.exchange = serde_json::from_value(json!({
-            "id":"resolve-exchange","session_id":execution_fixture.broker.session.id,
-            "agent_id":execution_fixture.broker.session.primary_agent_id,"ordinal":2,
-            "prompt":"Resolve the plan","state":"running","kind":"plan_execution",
-            "plan_id":execution_fixture.plan.id,"created_at_ms":3,
-            "attributed_matches_checkpoint":true,"node_list":[]
-        }))?;
+        execution_fixture.exchange = review_exchange(
+            &execution_fixture.broker.session.id,
+            "resolve-exchange",
+            "Resolve the plan",
+            2,
+        );
         {
             execution_fixture
                 .broker
@@ -2086,10 +2110,12 @@ mod tests {
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
         let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
         let before = broker.task_controller.current()?.unwrap();
-        broker.dispatch_session_command(
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":submitted.review_digest,"approval_mode":"ask"}),
-        )?;
+        broker.accept_review(ExecuteSelection {
+            plan_id: Some(plan.id.clone()),
+            digest: submitted.review_digest.clone(),
+            approval_mode: Some(ApprovalMode::Ask),
+            ..Default::default()
+        })?;
         assert_eq!(
             broker.store.load_plan(&plan.id)?.unwrap().state,
             PlanState::Accepted

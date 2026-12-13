@@ -545,10 +545,12 @@ pub fn read_document_at(workspace: &Path, directory: &Path) -> Result<serde_json
     }
     let checks = read_json_document(workspace, ".forge.json")?
         .and_then(|mut document| document.as_object_mut()?.remove("checks"));
-    Ok(match checks {
-        Some(checks) => serde_json::json!({ "checks": checks }),
-        None => serde_json::json!({}),
-    })
+    #[derive(Serialize)]
+    struct LegacyChecks {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checks: Option<serde_json::Value>,
+    }
+    Ok(serde_json::to_value(LegacyChecks { checks })?)
 }
 
 /// Resolve the top-level `.forge` directory for reads without accepting links below it.

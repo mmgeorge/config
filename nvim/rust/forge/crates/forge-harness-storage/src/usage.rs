@@ -46,14 +46,14 @@ pub struct SessionTokenSpend {
 }
 
 /// Displayable token amounts in input and output order, using decimal strings for exact counts.
-#[derive(Serialize)]
+#[derive(serde::Deserialize, Serialize)]
 pub struct SessionTokenReport {
     total: [ReportedTokenAmount; 2],
     main: [ReportedTokenAmount; 2],
     subagents: [ReportedTokenAmount; 2],
 }
 
-#[derive(Serialize)]
+#[derive(serde::Deserialize, Serialize)]
 pub struct ReportedTokenAmount {
     #[serde(skip_serializing_if = "Option::is_none")]
     count: Option<String>,

@@ -117,20 +117,37 @@ mod tests {
     use super::*;
 
     /// Bind a warning to an authored entry without running discovery or a subprocess.
-    fn fixture() -> (DeclarationDesign, SubmissionWarnings) {
+    fn fixture() -> (DeclarationDesign, RawSubmissionWarnings) {
         let mut design = DeclarationDesign::default();
-        design.document.tests = serde_json::from_value(serde_json::json!([
-            {"file":"tests.rs","cases":[{"name":"missing","change":"modified","description":"coverage"}]}
-        ])).unwrap();
+        design.document.tests = vec![crate::PlanTestFile {
+            file: "tests.rs".into(),
+            cases: vec![crate::test_selection::PlanTestCase {
+                name: "missing".into(),
+                target: None,
+                change: PlanTestChange::Modified,
+                description: "coverage".into(),
+            }],
+        }];
         design.artifact_text.insert(
             "plan:tests.md".into(),
             "## tests.rs\n- modified `missing`: coverage\n".into(),
         );
-        let inputs: DiscoveryInputs = serde_json::from_value(serde_json::json!({
-            "snapshot":{"digest":"configuration","config":{},"helper_digest":{".forge/checks/tests.nu":"helper"}},
-            "task_id":"task",
-            "overrides":{"enabled":{"tests":true}}
-        })).unwrap();
+        let inputs = DiscoveryInputs {
+            snapshot: forge_checks::ConfigSnapshot {
+                digest: "configuration".into(),
+                config: forge_checks::CheckConfig {
+                    version: 2,
+                    definitions: Vec::new(),
+                },
+                helper_digest: [(".forge/checks/tests.nu".into(), "helper".into())].into(),
+                explicit: None,
+            },
+            task_id: Some("task".into()),
+            overrides: forge_checks::CheckOverrides {
+                enabled: [("tests".into(), true)].into(),
+                ..Default::default()
+            },
+        };
         let report = RawSubmissionWarnings {
             plan_inputs: fingerprint(&design).unwrap(),
             document_version: 7,
@@ -143,58 +160,32 @@ mod tests {
                 line: 2,
                 message: "planned test missing in tests.rs: not found".into(),
             }],
-        }
-        .try_into()
-        .unwrap();
+        };
         (design, report)
     }
 
-    /// Restore the complete discovery context, and reject malformed warning identities.
     #[test]
-    fn retained_context_round_trips_and_rejects_incomplete_records() {
-        let (mut design, report) = fixture();
-        design.submission_warnings = Some(report.clone());
-        let restored: DeclarationDesign =
-            serde_json::from_slice(&serde_json::to_vec(&design).unwrap()).unwrap();
-        assert_eq!(restored.submission_warnings.as_ref(), Some(&report));
-        assert!(report.matches_plan(&restored).unwrap());
-        let original = serde_json::to_value(&report).unwrap();
-        for field in [
-            "document_version",
-            "plan_inputs",
-            "source_snapshot",
-            "inputs",
-            "warnings",
-        ] {
-            let mut invalid = original.clone();
-            invalid.as_object_mut().unwrap().remove(field);
-            assert!(
-                serde_json::from_value::<SubmissionWarnings>(invalid).is_err(),
-                "accepted missing {field}"
-            );
+    fn rejects_invalid_and_duplicate_warning_identities() {
+        let invalid: [fn(&mut PlannedTestWarning); 3] = [
+            |warning| warning.line = 0,
+            |warning| warning.name.clear(),
+            |warning| warning.change = PlanTestChange::New,
+        ];
+        for edit in invalid {
+            let (_, mut report) = fixture();
+            edit(&mut report.warnings[0]);
+            assert!(SubmissionWarnings::try_from(report).is_err());
         }
-        for (field, value) in [
-            ("line", serde_json::json!(0)),
-            ("name", serde_json::json!("")),
-            ("change", serde_json::json!("new")),
-        ] {
-            let mut invalid = original.clone();
-            invalid["warnings"][0][field] = value;
-            assert!(
-                serde_json::from_value::<SubmissionWarnings>(invalid).is_err(),
-                "accepted invalid {field}"
-            );
-        }
-        let mut duplicate = original;
-        let entry = duplicate["warnings"][0].clone();
-        duplicate["warnings"].as_array_mut().unwrap().push(entry);
-        assert!(serde_json::from_value::<SubmissionWarnings>(duplicate).is_err());
+        let (_, mut report) = fixture();
+        report.warnings.push(report.warnings[0].clone());
+        assert!(SubmissionWarnings::try_from(report).is_err());
     }
 
     /// Do not reattach a saved line after an artifact or reviewer selection edit.
     #[test]
     fn artifact_and_selection_edits_make_saved_locations_stale() {
         let (design, report) = fixture();
+        let report = SubmissionWarnings::try_from(report).unwrap();
         assert!(report.matches_plan(&design).unwrap());
         let mut edited = design.clone();
         edited

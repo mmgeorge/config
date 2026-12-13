@@ -5,7 +5,7 @@ use crate::exchange::command::{
     Command, CommandId, CommandRequest, InputCommand, InputControl, InputId,
 };
 use crate::input::{InputAction, InputIntent, InputMessage, InputOperation, InputPurpose};
-use serde::Deserialize;
+use crate::protocol::input::{ComposerSubmission, InputChoice, InputConfig, SubmitPrompt};
 
 /// Retain presentation completion observers after their original RPC caller disconnects.
 #[derive(Default)]
@@ -26,34 +26,6 @@ impl Drop for PromptAdmission {
             let _ = presentation.complete_submission(&self.document, self.token, false);
         }
     }
-}
-
-/// Keep legacy composer identity outside the durable input domain.
-#[derive(Deserialize)]
-struct ComposerSubmission {
-    document: Option<forge_buffer::identity::DocumentId>,
-    token: u64,
-}
-
-/// Decode supported prompt fields without allowing callers to manufacture delivery state.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PromptFields {
-    text: String,
-    #[serde(default)]
-    attachments: Vec<Value>,
-    #[serde(default)]
-    queued: bool,
-    intent: Option<InputIntent>,
-    input_id: Option<InputId>,
-    operation_id: Option<CommandId>,
-    config: Option<Value>,
-    model: Option<String>,
-    effort: Option<String>,
-    service_tier: Option<crate::provider::ServiceTier>,
-    context_window: Option<String>,
-    submission: Option<ComposerSubmission>,
-    target: Option<Value>,
 }
 
 /// Admit exactly one normalized user input and retain only its presentation observer.
@@ -138,27 +110,44 @@ pub(super) async fn apply(
                         result.is_ok(),
                     )?
                 };
-                transition.map(|transition| SessionEvent {
-                    session_id: controller.observer.session_id().into(),
-                    event: "provider_event".into(),
-                    payload: json!({"kind":"prompt_submission", "data":transition}),
-                })
+                #[derive(serde::Serialize)]
+                #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+                enum SubmissionEvent {
+                    PromptSubmission(forge_session_view::presentation::SubmissionUpdate),
+                }
+                transition
+                    .map(|transition| -> Result<_> {
+                        Ok(SessionEvent {
+                            session_id: controller.observer.session_id().into(),
+                            event: "provider_event".into(),
+                            payload: serde_json::to_value(SubmissionEvent::PromptSubmission(
+                                transition,
+                            ))?,
+                        })
+                    })
+                    .transpose()?
             } else {
                 None
             };
             let response = match result {
                 Ok(result) => {
-                    let mut value = controller
-                        .observer
-                        .snapshot()
-                        .ok()
-                        .map(serde_json::to_value)
-                        .transpose()?
-                        .unwrap_or_else(|| json!({}));
-                    value["input_id"] = json!(input_id);
-                    value["accepted"] = json!(true);
-                    value["command_result"] = serde_json::to_value(result)?;
-                    Response::success(request.id, value)?
+                    #[derive(serde::Serialize)]
+                    struct Accepted<T> {
+                        #[serde(flatten)]
+                        snapshot: Option<crate::broker::BrokerSnapshot>,
+                        input_id: String,
+                        accepted: bool,
+                        command_result: T,
+                    }
+                    Response::success(
+                        request.id,
+                        Accepted {
+                            snapshot: controller.observer.snapshot().ok(),
+                            input_id,
+                            accepted: true,
+                            command_result: result,
+                        },
+                    )?
                 }
                 Err(error) => Response::failure(request.id, error.code(), error.to_string()),
             };
@@ -183,7 +172,9 @@ pub(super) async fn apply(
             trace.record(
                 &session,
                 "prompt.presentation_failed",
-                json!({"reason":format!("{error:#}")}),
+                ServiceFailure {
+                    reason: format!("{error:#}"),
+                },
             );
         }
     }));
@@ -212,8 +203,7 @@ fn normalize(
         }
         object.insert("operation_id".into(), id);
     }
-    let context_present = object.contains_key("context_window");
-    let PromptFields {
+    let SubmitPrompt {
         text,
         attachments,
         queued,
@@ -255,30 +245,11 @@ fn normalize(
         "prompt-input:{}",
         operation_id.as_str()
     ))?);
-    let mut config = match config {
-        Some(Value::Object(config)) => config,
-        Some(_) => anyhow::bail!("prompt config must be an object"),
-        None => serde_json::Map::new(),
-    };
-    for (key, value) in [
-        ("model", model.map(Value::String)),
-        ("effort", effort.map(Value::String)),
-        (
-            "service_tier",
-            service_tier.map(serde_json::to_value).transpose()?,
-        ),
-        (
-            "context_window",
-            context_present.then(|| context_window.map(Value::String).unwrap_or(Value::Null)),
-        ),
-    ] {
-        if let Some(value) = value {
-            if let Some(existing) = config.get(key) {
-                ensure!(existing == &value, "conflicting prompt model choices");
-            }
-            config.insert(key.into(), value);
-        }
-    }
+    let mut config = config.unwrap_or_default();
+    merge_choice(&mut config.model, model.into())?;
+    merge_choice(&mut config.effort, effort.into())?;
+    merge_choice(&mut config.service_tier, service_tier.into())?;
+    merge_choice(&mut config.context_window, context_window)?;
     let mut command = CommandRequest::from_input(InputOperation {
         id: operation_id.as_str().into(),
         control_revision: 0,
@@ -289,13 +260,25 @@ fn normalize(
                 text,
                 purpose: InputPurpose::User,
                 attachments,
-                config: (!config.is_empty()).then_some(Value::Object(config)),
+                config: (config != InputConfig::default()).then_some(config),
                 intent,
             })),
         },
     })?;
     command.input_control = InputControl::AtExecution;
     Ok((command, submission))
+}
+
+/// Combine top-level and nested prompt settings without allowing conflicting choices.
+fn merge_choice<T: PartialEq>(nested: &mut InputChoice<T>, direct: InputChoice<T>) -> Result<()> {
+    if !direct.is_omitted() {
+        ensure!(
+            nested.is_omitted() || *nested == direct,
+            "conflicting prompt model choices"
+        );
+        *nested = direct;
+    }
+    Ok(())
 }
 
 impl SessionController {

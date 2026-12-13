@@ -10,7 +10,7 @@ use forge_provider_api::{
     session::{ModelSelection, PromptRequest, SessionRequest},
     turn_control::{HostTurnStatus, TurnControl},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -197,7 +197,7 @@ pub(crate) fn configuration() -> SessionConfiguration {
 pub(crate) async fn open(
     root: tempfile::TempDir,
     spill_directory: Option<SpillDirectory>,
-    handler: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
+    handler: impl FnMut(&crate::test_peer::Request) -> Vec<Value> + Send + 'static,
 ) -> (
     CopilotProvider,
     OpenedSession,
@@ -241,58 +241,122 @@ pub(crate) fn session_request(workspace: &std::path::Path) -> SessionRequest {
 }
 
 /// Answer session setup, foreground input and teardown through SDK messages.
-pub(crate) fn session_reply(request: &Value) -> Vec<Value> {
-    let result = match request["method"].as_str().unwrap() {
-        "status.get" => json!({"version":"1.0.103"}),
-        "models.list" => json!({"models":[{
-                "id":"auto", "name":"Auto",
-                "capabilities":{"limits":{"max_context_window_tokens":128000},"supports":{"vision":false}}
-            },{"id":"alternate","name":"Alternate","capabilities":{}}]}),
-        "mcp.discover" | "session.mcp.listConfigured" => json!({"servers":[]}),
-        "session.skills.list" => json!({"skills":[]}),
+pub(crate) fn session_reply(request: &crate::test_peer::Request) -> Vec<Value> {
+    let result = match request.method.as_str() {
+        "status.get" => test_peer::status(),
+        "models.list" => test_peer::selection(),
+        "mcp.discover" | "session.mcp.listConfigured" => {
+            test_peer::encode(github_copilot_sdk::rpc::McpDiscoverResult::default())
+        }
+        "session.skills.list" => {
+            test_peer::encode(github_copilot_sdk::rpc::SessionSkillsListResult::default())
+        }
         // A binding's first turn reads its instruction sources once.
-        "session.instructions.getSources" => json!({"sources":[]}),
+        "session.instructions.getSources" => {
+            test_peer::encode(github_copilot_sdk::rpc::InstructionsGetSourcesResult::default())
+        }
         "session.create" | "session.resume" => {
-            json!({"sessionId":request["params"]["sessionId"], "workspacePath":std::env::temp_dir()})
+            crate::test_peer::opened(request, Some(std::env::temp_dir()))
         }
         "session.send" => {
             let notification = |id, parent, kind, data| {
-                json!({"jsonrpc":"2.0","method":"session.event",
-                    "params":{"sessionId":request["params"]["sessionId"],"event":{"id":id,"parentId":parent,
-                        "type":kind,"timestamp":"2026-11-02T00:00:00Z","data":data}}})
+                test_peer::notification(request.session_id(), id, parent, kind, data)
             };
             let mut frames = vec![
-                test_peer::response(request, json!({"messageId":"accepted-input"})),
+                test_peer::response(request, crate::test_peer::message("accepted-input", None)),
                 notification(
                     "accepted-user",
                     Value::Null,
                     "user.message",
-                    json!({"messageId":"accepted-input","turnId":"0"}),
+                    crate::test_peer::message("accepted-input", Some("0")),
                 ),
             ];
             frames.extend([
-                        notification("native-start", json!("accepted-user"), "assistant.turn_start", json!({"turnId":"0"})),
-                        notification("native-answer", json!("native-start"), "assistant.message", json!({"messageId":"answer", "content":"Native answer", "phase":"final_answer"})),
-                        notification("native-end", json!("native-answer"), "assistant.turn_end", json!({"turnId":"0"})),
-                        notification("native-idle", json!("native-end"), "session.idle", json!({})),
-                    ]);
+                notification(
+                    "native-start",
+                    serde_json::Value::from("accepted-user"),
+                    "assistant.turn_start",
+                    crate::test_peer::turn("0"),
+                ),
+                notification(
+                    "native-answer",
+                    serde_json::Value::from("native-start"),
+                    "assistant.message",
+                    test_peer::answer("answer", "Native answer"),
+                ),
+                notification(
+                    "native-end",
+                    serde_json::Value::from("native-answer"),
+                    "assistant.turn_end",
+                    crate::test_peer::turn("0"),
+                ),
+                notification(
+                    "native-idle",
+                    serde_json::Value::from("native-end"),
+                    "session.idle",
+                    serde_json::Value::Object(Default::default()),
+                ),
+            ]);
             return frames;
         }
-        "session.plan.readSqlTodosWithDependencies" => json!({"rows":[],"dependencies":[]}),
-        "session.eventLog.tail" => json!({"cursor":"before-input"}),
-        "session.eventLog.read" => {
-            json!({"cursor":"anchor", "cursorStatus":"ok", "hasMore":false, "events":[]})
+        "session.plan.readSqlTodosWithDependencies" => {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Todos {
+                rows: [(); 0],
+                dependencies: [(); 0],
+            }
+            crate::test_peer::encode(Todos {
+                rows: [],
+                dependencies: [],
+            })
         }
-        "session.skills.reload" | "session.name.set" => json!({}),
-        "session.options.update" | "session.detach" => json!({"success":true}),
-        "session.delete" => json!({}),
-        "session.queue.setDrainPaused" => json!({}),
+        "session.eventLog.tail" => {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Tail<'a> {
+                cursor: &'a str,
+            }
+            crate::test_peer::encode(Tail {
+                cursor: "before-input",
+            })
+        }
+        "session.eventLog.read" => test_peer::encode(github_copilot_sdk::rpc::EventsReadResult {
+            cursor: "anchor".into(),
+            cursor_status: github_copilot_sdk::rpc::EventsCursorStatus::Ok,
+            has_more: false,
+            events: Vec::new(),
+        }),
+        "session.skills.reload" | "session.name.set" => {
+            serde_json::Value::Object(Default::default())
+        }
+        "session.options.update" | "session.detach" => crate::test_peer::success(),
+        "session.delete" => serde_json::Value::Object(Default::default()),
+        "session.queue.setDrainPaused" => serde_json::Value::Object(Default::default()),
 
-        "session.tasks.refresh" => json!({}),
+        "session.tasks.refresh" => serde_json::Value::Object(Default::default()),
         "session.model.switchTo" => {
-            json!({"status":"applied","deferred":false,"modelId":request["params"]["modelId"]})
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Switched<'a> {
+                status: &'a str,
+                deferred: bool,
+                model_id: &'a str,
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Selection<'a> {
+                model_id: &'a str,
+            }
+            crate::test_peer::encode(Switched {
+                status: "applied",
+                deferred: false,
+                model_id: request.params::<Selection>().model_id,
+            })
         }
-        "session.tasks.list" => json!({"tasks":[]}),
+        "session.tasks.list" => {
+            test_peer::encode(github_copilot_sdk::rpc::SessionTasksListResult::default())
+        }
         method => panic!("unexpected lifecycle fixture method: {method}"),
     };
     vec![test_peer::response(request, result)]

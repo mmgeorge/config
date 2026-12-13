@@ -1,6 +1,7 @@
 local M = {}
 
 local client = require("forge.client")
+local rpc = require("forge.rpc")
 local command_set = require("forge.shared.view_command_set")
 local config = require("forge.infra.config")
 local keymaps = require("forge.shared.keymaps")
@@ -179,11 +180,10 @@ local function cancel_exchange(state, reserved)
   end
   if state.input then state.input.pause_operation_id = operation_id end
   state.stop_request_id = operation_id
-  client.request({ session_id = session_id, method = "session.active.turn.cancel",
-    params = { operation_id = operation_id, restore_prompt_if_no_output = true,
+  rpc.active.turn_cancel(session_id, { operation_id = operation_id, restore_prompt_if_no_output = true,
       foreground_id = foreground_id, check_run_id = check_run_id, runtime_epoch = epoch,
       terminals_visible = terminals_visible,
-      last_foreground_id = state.activity and state.activity.last_foreground_id } }, function(result, failure)
+      last_foreground_id = state.activity and state.activity.last_foreground_id }, function(result, failure)
     if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
       or state.stop_request_id ~= operation_id then return end
     state.stop_request_id = nil
@@ -791,9 +791,9 @@ local function synchronize_state(callback, target_state)
   }
   synchronized_state.state_sync_pending = observation
   local invalidation = synchronized_state.state_invalidation or 0
-  client.request({ session_id = synchronized_session, method = "session.active.state.get", params = {
+  rpc.active.state_get(synchronized_session, {
     publication_cursor = synchronized_state.publication_cursor,
-  } }, function(result, request_error, error_detail)
+  }, function(result, request_error, error_detail)
     if synchronized_state.state_sync_pending ~= observation then return end
     synchronized_state.state_sync_pending = nil
     if client.host_get_generation() ~= synchronized_generation or not synchronized_state.session
@@ -1279,10 +1279,10 @@ function M.present_approval(reopen, target_state)
     window_list = host.window_list,
     control_win = host.control_win,
     resolve = function(approval_id, answer_list, callback)
-      client.request({ session_id = state.session.id, method = "session.active.approval.resolve", params = {
+      rpc.active.approval_resolve(state.session.id, {
         approval_id = approval_id,
         answer_list = answer_list,
-      } }, function(_, request_error)
+      }, function(_, request_error)
         if request_error then
           notifications.error(request_error, "Harness approval")
           synchronize_state(nil, state)
@@ -1352,7 +1352,7 @@ function M.present_plan_question(force)
   ---Send one answer or skip, and adopt the question set that remains open after it.
   local function settle_question(method, params, callback)
     params.target = question_target
-    client.request({ session_id = session_id, method = method, params = params }, function(result, request_error, detail)
+    method(session_id, params, function(result, request_error, detail)
       if request_error then
         if accepting_plan and state.execution_notice == "Submitting answers" then
           state.execution_notice = nil
@@ -1395,8 +1395,8 @@ function M.present_plan_question(force)
         end,
       }
     end,
-    answer = function(params, callback) settle_question("session.active.question.answer", params, callback) end,
-    skip = function(params, callback) settle_question("session.active.question.skip", params, callback) end,
+    answer = function(params, callback) settle_question(rpc.active.question_answer, params, callback) end,
+    skip = function(params, callback) settle_question(rpc.active.question_skip, params, callback) end,
     ask = function(params)
       state.plan_question_open = false
       local authored = params.draft or { text = params.text, attachments = {} }
@@ -1425,7 +1425,7 @@ function M.present_plan_question(force)
     continue = function()
       state.plan_question_open = false
       state.execution_notice = nil
-      client.request({ session_id = session_id, method = "session.active.question.continue", params = { target = question_target } }, function(_, request_error, error_detail)
+      rpc.active.question_continue(session_id, { target = question_target }, function(_, request_error, error_detail)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id then return end
         if request_error and not (error_detail and error_detail.code == "turn_cancelled") then
           notifications.error(request_error, "Planning continuation")
@@ -1592,7 +1592,7 @@ end
 function M.interrupt_turn()
   local state = harness_state()
   if not state.session or state.selected_agent_run_id or state.host_error then return end
-  client.request({ session_id = state.session.id, method = "session.active.turn.interrupt" }, function(_, failure)
+  rpc.active.turn_interrupt(state.session.id, {}, function(_, failure)
     if failure then notifications.error(failure, "Harness interrupt") end
   end)
 end
@@ -1602,7 +1602,7 @@ function M.compact(completed)
     notifications.warn("The current provider does not support manual context compaction", "ForgeHarness")
     return
   end
-  M.task_transition({ action = "compact" }, nil, completed, "session.active.compact")
+  M.task_transition({ action = "compact" }, nil, completed, rpc.active.compact)
 end
 
 
@@ -1723,7 +1723,7 @@ function M.open_timeline_entry()
     elseif action.kind == "suggestion" then
       require("forge.shared.suggestion").confirm_apply(state.session.workspace, action.edit)
     elseif action.kind == "declaration" then
-      client.request({ session_id = state.session.id, method = "session.plan.declaration.get", params = action }, function(snapshot, failure)
+      rpc.session.plan_declaration_get(state.session.id, action, function(snapshot, failure)
         if failure then notifications.error(failure, "Plan declaration") return end
         vim.cmd("tabnew")
         local declaration_buffer = vim.api.nvim_get_current_buf()
@@ -1747,7 +1747,7 @@ function M.open_timeline_entry()
       require("forge.views.harness.source_actions").quickfix(state.session.workspace, action)
     elseif action.kind == "plan" then
       local session_id, generation = state.session.id, client.host_get_generation()
-      client.request({ session_id = session_id, method = "session.plan.get", params = { plan_id = action.plan_id, revision = action.revision } }, function(plan, failure)
+      rpc.session.plan_get(session_id, { plan_id = action.plan_id, revision = action.revision }, function(plan, failure)
         if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
         if failure then notifications.error(failure, "Harness artifact") return end
         require("forge.views.plan_review").open(plan)
@@ -1775,8 +1775,7 @@ function M.open_artifact(state, artifact, revision)
     return
   end
   local session_id, generation = state.session.id, client.host_get_generation()
-  client.request({ session_id = session_id, method = "session.plan.get",
-    params = { plan_id = artifact.id, revision = revision } }, function(plan, failure)
+  rpc.session.plan_get(session_id, { plan_id = artifact.id, revision = revision }, function(plan, failure)
     if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
     if failure then notifications.error(failure, "Harness artifact") return end
     require("forge.views.plan_review").open(plan)
@@ -1815,7 +1814,7 @@ function M.open_artifact_picker()
   if state.presentation and state.status and state.status.kind == "awaiting_plan_review" then
     local session_id, generation = state.session.id, client.host_get_generation()
     state.presentation.status_action(function(action)
-      client.request({ session_id = session_id, method = "session.plan.get", params = { plan_id = action.plan_id, revision = action.revision } }, function(plan, failure)
+      rpc.session.plan_get(session_id, { plan_id = action.plan_id, revision = action.revision }, function(plan, failure)
         if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then return end
         if failure then notifications.error(failure, "Harness artifact") return end
         require("forge.views.plan_review").open(plan)
@@ -1920,7 +1919,7 @@ local function confirm_restore_preview(preview, interaction, stopped_turn, selec
   open_choice_picker(state, "Restore checkpoint", table.concat(description, "\n"), choices, function(choice)
     if not current() or choice == "cancel" or not choice then return end
     if choice == "more" then
-      client.request({ session_id = session_id, method = "session.active.exchange.rollback.preview", params = { preview_id = preview.preview_id, offset = preview.next_offset } }, function(page, err)
+      rpc.active.exchange_rollback_preview(session_id, { preview_id = preview.preview_id, offset = preview.next_offset }, function(page, err)
         if not current() then return end
         if err then report_undo_failure(err) return end
         confirm_restore_preview(page, interaction, stopped_turn, selection)
@@ -1934,7 +1933,7 @@ local function confirm_restore_preview(preview, interaction, stopped_turn, selec
     render_status_hint(state)
     local composer_free = state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf)
       and require("forge.views.harness.composer_draft").observe(state.composer_buf) or function() return false end
-    client.request({ session_id = session_id, method = "session.active.exchange.rollback.apply", params = { preview_id = preview.preview_id } }, function(_, err)
+    rpc.active.exchange_rollback_apply(session_id, { preview_id = preview.preview_id }, function(_, err)
       if state.restore_applying ~= operation then return end
       state.restore_applying = nil
       render_status_hint(state)
@@ -1949,7 +1948,7 @@ local function confirm_restore_preview(preview, interaction, stopped_turn, selec
       if err then
         report_undo_failure(err)
         if err:find("preview is stale", 1, true) and selection then
-          client.request({ session_id = session_id, method = "session.active.exchange.rollback.prepare", params = selection }, function(refreshed, failure)
+          rpc.active.exchange_rollback_prepare(session_id, selection, function(refreshed, failure)
             if not current() then return end
             if failure then report_undo_failure(failure) return end
             confirm_restore_preview(refreshed, interaction, stopped_turn, selection)
@@ -2023,7 +2022,7 @@ local function confirm_rollback(first_removed, latest_exchange_id, retained_ordi
       or client.host_get_generation() ~= generation then return end
     if not choice or choice == "cancel" or state.restore_applying then return end
     if choice == "workspace" then
-      client.request({ session_id = session_id, method = "session.active.exchange.rollback.prepare", params = selection }, function(preview, err)
+      rpc.active.exchange_rollback_prepare(session_id, selection, function(preview, err)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id
           or client.host_get_generation() ~= generation then return end
         if err then report_undo_failure(err) return end
@@ -2114,7 +2113,7 @@ local function open_exchange_undo_picker(recovery, refused)
   end
   local session_id, generation = state.session and state.session.id, client.host_get_generation()
   if not session_id then refused() return end
-  client.request({ session_id = session_id, method = "session.exchange.list", params = {} }, function(interaction_list, request_error)
+  rpc.session.exchange_list(session_id, {}, function(interaction_list, request_error)
     if harness_state() ~= state or not state.session or state.session.id ~= session_id
       or client.host_get_generation() ~= generation then return end
     if request_error then
@@ -2157,7 +2156,7 @@ local function open_exchange_undo_picker(recovery, refused)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id
           or client.host_get_generation() ~= generation then return end
         if destination.undo_file_restore then
-          client.request({ session_id = session_id, method = "session.active.exchange.recovery", params = { action = "undo" } }, function(preview, err)
+          rpc.active.exchange_recovery(session_id, { action = "undo" }, function(preview, err)
             if harness_state() ~= state or not state.session or state.session.id ~= session_id
               or client.host_get_generation() ~= generation then return end
             if err then report_undo_failure(err, "Harness recovery") return end
@@ -2192,7 +2191,7 @@ function M.open_undo_picker(refused)
   end
   if not state.session then refused() return end
   local session_id, generation = state.session.id, client.host_get_generation()
-  client.request({ session_id = session_id, method = "session.active.exchange.recovery", params = {} }, function(recovery, err)
+  rpc.active.exchange_recovery(session_id, {}, function(recovery, err)
     if harness_state() ~= state or not state.session or state.session.id ~= session_id
       or client.host_get_generation() ~= generation then return end
     if err then report_undo_failure(err, "Harness recovery") refused() return end
@@ -2211,7 +2210,7 @@ function M.open_undo_picker(refused)
         or client.host_get_generation() ~= generation then return end
       if choice ~= "undo" and choice ~= "continue" then return end
       if harness_state() ~= state or not state.session or state.session.id ~= session_id then return end
-      client.request({ session_id = session_id, method = "session.active.exchange.recovery", params = { action = choice } }, function(result, failure)
+      rpc.active.exchange_recovery(session_id, { action = choice }, function(result, failure)
         if harness_state() ~= state or not state.session or state.session.id ~= session_id
           or client.host_get_generation() ~= generation then return end
         if failure then report_undo_failure(failure, "Harness recovery") synchronize_state() return end
@@ -2283,7 +2282,7 @@ function M.spawn_agent(profile, text, access, completed)
     attachments = draft and #draft.attachments > 0 and draft.attachments or nil,
     selection = request.selection and next(request.selection) and request.selection or nil }
   if state.presentation then state.presentation.follow_tail() end
-  client.request({ session_id = state.session.id, method = "session.active.agent.start", params = params }, function(result, request_error)
+  rpc.active.agent_start(state.session.id, params, function(result, request_error)
     if request_error then notifications.error(request_error, "Harness agent") end
     if result and result.warning then notifications.warn(result.warning, "Subagent profiles") end
     synchronize_state(nil, state)
@@ -2317,7 +2316,19 @@ function M.agent_action(action, run_id, message, on_result)
   if action == "message" or action == "followup" then
     if (not text or text:match("^%s*$")) and not params.attachments then return end
   end
-  local method = action == "message" and "session.active.agent.message.send" or "session.active.agent." .. action
+  local method = ({
+    message = rpc.active.agent_message_send,
+    followup = rpc.active.agent_followup,
+    interrupt = rpc.active.agent_interrupt,
+    interrupt_all = rpc.active.agent_interrupt_all,
+    start = rpc.active.agent_start,
+  })[action]
+  if not method then
+    local failure = "Unknown child action " .. tostring(action)
+    notifications.error(failure, "Harness child")
+    if on_result then on_result(failure) end
+    return
+  end
   -- A message typed in the composer leaves it at submission, as a root prompt does, so a second
   -- submit before the reply finds an empty composer instead of sending the message again.
   local restore_draft = function() return false end
@@ -2327,7 +2338,7 @@ function M.agent_action(action, run_id, message, on_result)
       vim.api.nvim_buf_get_lines(buffer, 0, -1, false), attachment.capture(buffer).attachments,
       function() return state.composer_buf == buffer and not state.queue_edit end)
   end
-  client.request({ session_id = state.session.id, method = method, params = params }, function(result, failure)
+  method(state.session.id, params, function(result, failure)
     if failure then
       restore_draft()
       notifications.error(failure, "Harness child " .. action)
@@ -2372,7 +2383,7 @@ end
 function M.open_spawn_picker(profile, access)
   local state = harness_state()
   local session_id = state.session and state.session.id
-  client.request({ session_id = session_id, method = "agent.profile.get", params = {} }, function(snapshot, failure)
+  rpc.agent_profile_get(session_id, {}, function(snapshot, failure)
     if not state.session or state.session.id ~= session_id then return end
     if failure then notifications.error(failure, "Subagent profiles") return end
     if type(snapshot.error) == "string" then notifications.warn(snapshot.error, "Subagent profiles") end
@@ -2459,7 +2470,7 @@ function M.open_background_picker()
   local function current()
     return state.session and state.session.id == session_id and client.host_get_generation() == generation
   end
-  client.request({ session_id = session_id, method = "session.active.document", params = { operation = "background_terminals" } }, function(inventory, failure)
+  rpc.active.document(session_id, { operation = "background_terminals" }, function(inventory, failure)
     if not current() then return end
     if failure then notifications.error(failure, "Select Background Terminal") return end
     -- The picker lists this live read, so the status count adopts it rather than a stale push.
@@ -2474,7 +2485,7 @@ function M.open_background_picker()
     end
     open_choice_picker(state, "Terminate Background Terminal", nil, options, function(id)
       if not current() then return end
-      client.request({ session_id = session_id, method = "session.active.document", params = { operation = "terminate_terminal", id = id } }, function(_, terminate_failure)
+      rpc.active.document(session_id, { operation = "terminate_terminal", id = id }, function(_, terminate_failure)
         if not current() then return end
         if terminate_failure then notifications.error(terminate_failure, "Select Background Terminal") end
         if state.presentation and state.presentation.terminals then state.presentation.terminals.refresh() end
@@ -2700,7 +2711,7 @@ local function dispatch_slash_command(state, parsed)
   prompt_history.record(parsed.text)
   if parsed.permission then
     set_composer_text(state.composer_buf, "")
-    M.task_transition({ action = "permission", change = parsed.permission }, nil, nil, "session.active.permission.set")
+    M.task_transition({ action = "permission", change = parsed.permission }, nil, nil, rpc.active.permission_set)
     return
   end
   if text == "/tui" then
@@ -2732,7 +2743,7 @@ local function dispatch_slash_command(state, parsed)
   if check_editing == "on" or check_editing == "off" then
     set_composer_text(state.composer_buf, "")
     local session_id = state.session.id
-    client.request({ session_id = session_id, method = "session.active.check.editing.set", params = { enabled = check_editing == "on" } }, function(result, failure)
+    rpc.active.check_editing_set(session_id, { enabled = check_editing == "on" }, function(result, failure)
       if not state.session or state.session.id ~= session_id then return end
       if failure then
         notifications.error(failure, "Harness checks")
@@ -3529,7 +3540,7 @@ function M.select_provider()
       picker.close(false, "user")
       if not current_source() then return end
       local source_selection = session.harness_selection()
-      client.request({ session_id = source_session_id, method = "session.exchange.list", params = {} },
+      rpc.session.exchange_list(source_session_id, {},
         function(exchanges, request_error)
           if session.harness_selection() ~= source_selection or not current_source() then return end
           if not request_error and type(exchanges) == "table" and #exchanges == 0 then
@@ -3550,7 +3561,7 @@ end
 ---@param action table
 ---@param submitted_text? string
 ---@param completed? fun(success: boolean, failure?: string)
----@param method? string
+---@param method? function
 function M.task_transition(action, submitted_text, completed, method)
   local state = harness_state()
   -- Task requests flatten unknown fields into metadata, which resume and plan-review capture
@@ -3624,7 +3635,7 @@ function M.send_configuration_batch(state, session_id, generation)
   end
   if #batch == 0 then return end
   for _, request in ipairs(batch) do request.sent = true end
-  client.request({ session_id = session_id, method = "session.active.configure", params = change }, function(_, failure, detail)
+  rpc.active.configure(session_id, change, function(_, failure, detail)
     for _, request in ipairs(batch) do
       for index, candidate in ipairs(state.configuration_requests or {}) do
         if candidate == request then table.remove(state.configuration_requests, index) break end
@@ -3688,7 +3699,7 @@ function M.toggle_tui_test(state, completed)
   if not state.session or state.tui_test_pending then return end
   local session_id = state.session.id
   state.tui_test_pending = true
-  client.request({ session_id = session_id, method = "session.active.tui_test.toggle" }, function(result, failure)
+  rpc.active.tui_test_toggle(session_id, {}, function(result, failure)
     state.tui_test_pending = nil
     if not state.session or state.session.id ~= session_id then return end
     if failure then

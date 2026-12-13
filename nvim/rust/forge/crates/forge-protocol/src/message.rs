@@ -123,7 +123,8 @@ impl SessionEvent {
     /// Stamp an owned delivery event with a validated object payload.
     /// Retain the original producer content before assigning this delivery identity.
     pub fn stamp_publication(&mut self, sequence: NonZeroU64) {
-        self.payload[PUBLICATION_FIELD] = serde_json::json!(PublicationStamp { sequence });
+        self.payload[PUBLICATION_FIELD] = serde_json::to_value(PublicationStamp { sequence })
+            .expect("publication stamp is serializable");
     }
 
     /// Borrow a stamp overlay after the event contract has validated the payload.

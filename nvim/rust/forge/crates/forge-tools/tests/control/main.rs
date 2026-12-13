@@ -3,22 +3,37 @@ mod compact;
 mod lsp;
 
 use forge_tools::{ArgumentError, Catalog, Eligibility, decode_arguments, validate_arguments};
-use serde_json::json;
+use serde::Serialize;
+use serde_json::to_value;
 use std::collections::BTreeSet;
 
 /// Verify that dispatch-only fields cannot be supplied by the active agent.
 #[test]
 fn spawn_accepts_only_assignment_profile_and_access() {
-    validate_arguments(
-        "agent_spawn",
-        &json!({"profile":"reader", "text":"Inspect", "access":"read"}),
-    )
-    .unwrap();
-    let error = validate_arguments(
-        "agent_spawn",
-        &json!({"text":"Inspect", "history":"fork", "access":"all"}),
-    )
-    .unwrap_err();
+    #[derive(Serialize)]
+    struct Assignment<'a> {
+        text: &'a str,
+        access: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        profile: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        history: Option<&'a str>,
+    }
+    let valid = Assignment {
+        text: "Inspect",
+        access: "read",
+        profile: Some("reader"),
+        history: None,
+    };
+    let invalid = Assignment {
+        text: "Inspect",
+        access: "all",
+        profile: None,
+        history: Some("fork"),
+    };
+    validate_arguments(forge_tools::agents::SPAWN, &to_value(valid).unwrap()).unwrap();
+    let error =
+        validate_arguments(forge_tools::agents::SPAWN, &to_value(invalid).unwrap()).unwrap_err();
     let ArgumentError::Invalid(error) = error else {
         panic!("expected schema diagnostics");
     };
@@ -32,7 +47,7 @@ fn spawn_accepts_only_assignment_profile_and_access() {
 
 #[test]
 fn decoding_reports_the_invalid_array_index() {
-    let error = decode_arguments::<Vec<u32>>(&json!([1, "bad"])).unwrap_err();
+    let error = decode_arguments::<Vec<u32>>(&to_value((1, "bad")).unwrap()).unwrap_err();
     assert!(error.to_string().ends_with("at JSON path [1]"));
 }
 
@@ -59,7 +74,16 @@ fn child_catalog_excludes_mutations_and_parent_controls() {
 /// Keep profile-specific schemas and workflow authority local to one advertisement.
 #[test]
 fn root_catalog_preserves_task_and_profile_eligibility() {
-    let profile = json!({"type":"string","enum":["reader"]});
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename = "string")]
+    struct Profile {
+        #[serde(rename = "enum")]
+        choices: [&'static str; 1],
+    }
+    let profile = to_value(Profile {
+        choices: ["reader"],
+    })
+    .unwrap();
     let root = Catalog.available(
         Eligibility {
             root: true,
@@ -87,8 +111,7 @@ fn root_catalog_preserves_task_and_profile_eligibility() {
         .into_iter()
         .find(|tool| tool.name == "agent_spawn")
         .unwrap();
-    assert_eq!(
-        original.input_schema["properties"]["profile"],
-        json!({"type":"string"})
-    );
+    let original = &original.input_schema["properties"]["profile"];
+    assert_eq!(original["type"], "string");
+    assert!(original.get("enum").is_none());
 }

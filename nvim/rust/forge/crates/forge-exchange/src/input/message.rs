@@ -1,8 +1,8 @@
 //! Keep canonical input delivery combinations valid independently of their wire projection.
 
+use super::{AttachmentSelection, InputConfig};
 use forge_provider_api::SubmissionId;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{InputDelivery, InputIntent, InputPurpose, InputRoute};
 
@@ -12,8 +12,8 @@ pub struct InputDraft {
     pub id: String,
     pub text: String,
     pub purpose: InputPurpose,
-    pub attachments: Vec<Value>,
-    pub config: Option<Value>,
+    pub attachments: Vec<AttachmentSelection>,
+    pub config: Option<InputConfig>,
     pub intent: InputIntent,
 }
 
@@ -25,8 +25,8 @@ pub struct InputMessage {
     pub revision: u64,
     pub text: String,
     pub purpose: InputPurpose,
-    pub attachments: Vec<Value>,
-    pub config: Option<Value>,
+    pub attachments: Vec<AttachmentSelection>,
+    pub config: Option<InputConfig>,
     pub intent: InputIntent,
     /// Original composer content carried only until the owner admits the prompt.
     authored: Option<super::PromptDraft>,
@@ -70,8 +70,8 @@ pub struct DeliveryUndo {
 /// Own the changed input fields until its edit is durable.
 pub struct ContentUndo {
     text: String,
-    attachments: Vec<Value>,
-    config: Option<Option<Value>>,
+    attachments: Vec<AttachmentSelection>,
+    config: Option<Option<InputConfig>>,
     prompt: Option<forge_provider_api::PromptInput>,
 }
 
@@ -86,8 +86,8 @@ struct InputRecord {
     #[serde(default)]
     purpose: InputPurpose,
     #[serde(default)]
-    attachments: Vec<Value>,
-    config: Option<Value>,
+    attachments: Vec<AttachmentSelection>,
+    config: Option<InputConfig>,
     #[serde(default)]
     intent: InputIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,8 +188,8 @@ impl InputMessage {
     pub fn replace_content(
         &mut self,
         text: String,
-        attachments: Vec<Value>,
-        config: Option<Value>,
+        attachments: Vec<AttachmentSelection>,
+        config: Option<InputConfig>,
     ) -> ContentUndo {
         use forge_provider_api::{PromptInput, forge::TurnKind};
         let mut prompt = None;

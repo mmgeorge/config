@@ -1,6 +1,6 @@
 local BackgroundConfiguration = {}
 BackgroundConfiguration.__index = BackgroundConfiguration
-local client = require("forge.client")
+local rpc = require("forge.rpc")
 local picker = require("forge.views.picker")
 local notifications = require("forge.infra.notifications")
 local model_options = require("forge.views.harness.model_options")
@@ -56,6 +56,16 @@ function BackgroundConfiguration:provider()
   return self.snapshot and self.store.provider(self.snapshot)
 end
 
+local function request_models(session_id, provider, callback)
+  if session_id then
+    rpc.active.agent_model_list(session_id, { provider = provider }, callback)
+  else
+    rpc.settings_get(nil, { provider = provider, include_models = true }, function(settings, failure)
+      callback(settings and settings.model_catalog, failure)
+    end)
+  end
+end
+
 --- Read the selected provider's catalog through the root session, which can list any provider.
 ---@param on_loaded? fun(catalog: ForgeBackgroundModelCatalog)
 function BackgroundConfiguration:load_models(on_loaded)
@@ -68,12 +78,8 @@ function BackgroundConfiguration:load_models(on_loaded)
   self.catalog_key, self.catalog = provider, nil
   self.revision = self.revision + 1
   local revision = self.revision
-  local request = self.options.session_id
-    and { session_id = self.options.session_id, method = "session.active.agent.model.list", params = { provider = provider } }
-    or { method = "settings.get", params = { provider = provider, include_models = true } }
-  client.request(request,
+  request_models(self.options.session_id, provider,
     function(catalog, failure)
-      if not self.options.session_id and catalog then catalog = catalog.model_catalog end
       if not self.options.current() or revision ~= self.revision then return end
       if not failure and (type(catalog) ~= "table" or type(catalog.models) ~= "table") then
         failure = "Invalid model catalog for " .. provider
@@ -247,12 +253,8 @@ function BackgroundConfiguration:change_provider(direction)
   if preferences.models[provider] then self:save(preferences) return end
   self.pending = true
   self.options.changed()
-  local request = self.options.session_id
-    and { session_id = self.options.session_id, method = "session.active.agent.model.list", params = { provider = provider } }
-    or { method = "settings.get", params = { provider = provider, include_models = true } }
-  client.request(request,
+  request_models(self.options.session_id, provider,
     function(catalog, failure)
-      if not self.options.session_id and catalog then catalog = catalog.model_catalog end
       if not self.options.current() then return end
       self.pending = false
       local model = not failure and type(catalog) == "table"

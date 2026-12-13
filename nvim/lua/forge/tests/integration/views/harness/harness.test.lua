@@ -423,6 +423,7 @@ T["editor_prompt_captures_visual_text_and_active_session_before_input"] = functi
 end
 
 T["editor_and_agent_prompts_share_prompt_setup"] = function()
+  stub(require("forge.text.service"), "initialize", function() end)
   local session = require("forge.session")
   local prompts = require("forge.shared.prompt")
   local model = { id = "different", label = "Different", reasoning = { "low", "high" } }
@@ -7473,7 +7474,7 @@ T["health_compares_saved_model_timings"] = function()
   buffer.set(assert(state.composer_buf), { "/health" })
   require("forge.views.harness.controller").steer_submit()
   local request = assert(requests[1])
-  eq(request.spec, { method = "session.performance.get", session_id = "incident" })
+  eq(request.spec, { method = "session.performance.get", session_id = "incident", params = {} })
   local complete = assert(request.callback)
   complete({
     { provider = "codex", model = "gpt-6-luna", thinking = "medium", service_tier = "fast",

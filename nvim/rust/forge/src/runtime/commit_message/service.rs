@@ -16,7 +16,6 @@ use forge_harness::{
 use forge_harness_service::HarnessService;
 use forge_syntax::syntax::SourceAnalysis;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 pub(crate) struct GenerationLease {
@@ -34,11 +33,19 @@ impl Drop for GenerationLease {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelRequest {
-    operation: String,
-    request_id: u64,
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GenerationRequest {
+    Generate(GenerationInput),
+    Preview(GenerationInput),
+    Cancel { request_id: u64 },
+}
+
+/// Admission registers cancellation before the host schedules asynchronous work.
+pub(crate) enum AdmittedGeneration {
+    Generate(GenerationInput, GenerationLease),
+    Preview(GenerationInput),
+    Cancelled,
 }
 
 pub(super) struct GenerationPermit {
@@ -53,7 +60,7 @@ impl Drop for GenerationPermit {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Comparison {
     /// Staged changes when present, otherwise non-ignored worktree changes.
@@ -63,10 +70,9 @@ pub enum Comparison {
     LatestCommit,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct GenerationRequest {
-    pub operation: String,
+pub struct GenerationInput {
     pub workspace: String,
     pub comparison: Comparison,
     #[serde(default)]
@@ -122,60 +128,62 @@ impl GenerationService {
     }
 
     /// Register or cancel generation in transport order before request tasks can run.
-    pub(crate) fn admit(
-        &self,
-        request: &forge_protocol::message::Request,
-    ) -> Result<Option<GenerationLease>> {
-        let mut registry = self
-            .cancellation
-            .lock()
-            .expect("generation cancellation registry poisoned");
-        match request.params.get("operation").and_then(Value::as_str) {
-            Some("cancel") => {
-                let cancel: CancelRequest = serde_json::from_value(request.params.clone())?;
-                ensure!(
-                    cancel.operation == "cancel",
-                    "invalid generation cancellation operation"
-                );
-                if let Some(cancellation) = registry.get(&cancel.request_id) {
+    pub(crate) fn admit(&self, id: u64, request: GenerationRequest) -> Result<AdmittedGeneration> {
+        match request {
+            GenerationRequest::Cancel { request_id } => {
+                let registry = self
+                    .cancellation
+                    .lock()
+                    .expect("generation cancellation registry poisoned");
+                if let Some(cancellation) = registry.get(&request_id) {
                     cancellation.cancel();
                 }
-                Ok(None)
+                Ok(AdmittedGeneration::Cancelled)
             }
-            Some("generate") => {
+            GenerationRequest::Generate(input) => {
+                let mut registry = self
+                    .cancellation
+                    .lock()
+                    .expect("generation cancellation registry poisoned");
                 let cancellation = CancellationToken::new();
                 ensure!(
-                    !registry.contains_key(&request.id),
+                    !registry.contains_key(&id),
                     "duplicate generation request identity"
                 );
-                registry.insert(request.id, cancellation.clone());
-                Ok(Some(GenerationLease {
-                    request_id: request.id,
-                    cancellation,
-                    registry: Arc::clone(&self.cancellation),
-                }))
+                registry.insert(id, cancellation.clone());
+                Ok(AdmittedGeneration::Generate(
+                    input,
+                    GenerationLease {
+                        request_id: id,
+                        cancellation,
+                        registry: Arc::clone(&self.cancellation),
+                    },
+                ))
             }
-            _ => Ok(None),
+            GenerationRequest::Preview(input) => Ok(AdmittedGeneration::Preview(input)),
         }
     }
 
     pub(crate) async fn dispatch(
         &self,
-        params: Value,
+        admitted: AdmittedGeneration,
         harness: &HarnessService,
-        _delivery: Option<(forge_protocol::outbound::MessageSender, u64)>,
-        lease: Option<GenerationLease>,
     ) -> Result<GenerationResponse> {
-        if params.get("operation").and_then(Value::as_str) == Some("cancel") {
-            return Ok(GenerationResponse {
-                session_id: None,
-                state: "none".into(),
-                message: None,
-                source_requests: 0,
-                diff_pairs: 0,
-                prompt: None,
-            });
-        }
+        let (request, lease) = match admitted {
+            AdmittedGeneration::Generate(input, lease) => (input, Some(lease)),
+            AdmittedGeneration::Preview(input) => (input, None),
+            AdmittedGeneration::Cancelled => {
+                return Ok(GenerationResponse {
+                    session_id: None,
+                    state: "none".into(),
+                    message: None,
+                    source_requests: 0,
+                    diff_pairs: 0,
+                    prompt: None,
+                });
+            }
+        };
+        let preview = lease.is_none();
         let cancellation = lease
             .as_ref()
             .map(|lease| lease.cancellation.clone())
@@ -183,12 +191,6 @@ impl GenerationService {
         ensure!(
             !cancellation.is_cancelled(),
             "Background generation cancelled"
-        );
-        let request: GenerationRequest = serde_json::from_value(params)?;
-        let preview = request.operation == "preview";
-        ensure!(
-            request.operation == "generate" || preview,
-            "unknown detached generation operation"
         );
         ensure!(
             preview || request.generation.is_some(),
@@ -305,7 +307,6 @@ mod tests {
     use super::*;
     use forge_diff::cache::CacheLimits;
     use forge_harness::session::SessionStore;
-    use serde_json::json;
 
     /// Commit and PR requests complete in isolated sessions and verify their Git evidence.
     #[tokio::test]
@@ -329,14 +330,29 @@ mod tests {
         );
         let service = GenerationService::new(repositories, diff, syntax)?;
         for id in 1..=2 {
-            let params = json!({"operation":"generate","workspace":workspace,"comparison":"status",
-                "generation":{"provider":{"kind":"mock","command":[]},"model":"mock-model","data_root":data}});
-            let lease = service.admit(&forge_protocol::message::Request {
-                id,
-                method: "repository.generation".into(),
-                params: params.clone(),
-            })?;
-            let response = service.dispatch(params, &harness, None, lease).await?;
+            let request = GenerationRequest::Generate(GenerationInput {
+                workspace: workspace.to_string_lossy().into_owned(),
+                comparison: Comparison::Status,
+                ignored_paths: Vec::new(),
+                generation: Some(TextGenerationConfig {
+                    provider: forge_harness::provider::ProviderLaunch {
+                        kind: forge_providers::catalog()
+                            .nonselectable_id()
+                            .context("missing mock")?,
+                        command: Vec::new(),
+                    },
+                    model: "mock-model".into(),
+                    data_root: data.clone(),
+                    reasoning_effort: None,
+                    service_tier: Default::default(),
+                    auto_compaction: forge_harness::session::AutoCompaction {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                }),
+            });
+            let admitted = service.admit(id, request)?;
+            let response = service.dispatch(admitted, &harness).await?;
             assert_eq!(response.state, "ready");
             assert!(response.message.is_some());
             assert!(response.session_id.is_none());

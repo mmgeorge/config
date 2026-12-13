@@ -31,7 +31,8 @@ impl HarnessBroker {
                         id,
                         "turn_retracted",
                         retracted.to_string(),
-                        json!({"prompt":retracted.prompt}),
+                        serde_json::to_value(retracted)
+                            .expect("retracted prompt contains only text"),
                     )
                 } else {
                     let code = crate::broker::request_failure_code(&error);
@@ -79,9 +80,16 @@ impl HarnessBroker {
                             Some(ProviderError::Observation(_))
                         ) =>
                     {
-                        forwarded.push(self.event("provider_event", json!({
-                            "kind":"error", "text":format!("Session observation failed: {}", crate::storage::error_message(&error)),
-                        }))?);
+                        forwarded.push(self.event(
+                            "provider_event",
+                            ProviderErrorEvent {
+                                kind: "error",
+                                text: format!(
+                                    "Session observation failed: {}",
+                                    crate::storage::error_message(&error)
+                                ),
+                            },
+                        )?);
                     }
                     Err(error) => return Err(error),
                 }
@@ -135,11 +143,15 @@ impl HarnessBroker {
                 }
             };
             // Match the service owner's per-signal diagnostics so a hot reducer loop is visible.
-            self.trace.record(
-                &self.session.id,
-                "exchange.event.read",
-                json!({"signal": signal.diagnostic_name()}),
-            );
+            self.trace.record(&self.session.id, "exchange.event.read", {
+                #[derive(Serialize)]
+                struct SignalRead {
+                    signal: &'static str,
+                }
+                SignalRead {
+                    signal: signal.diagnostic_name(),
+                }
+            });
             let signal = match signal {
                 ForegroundSignal::ObservationPublicationNeedsForward { events } => {
                     forwarded.extend(events);

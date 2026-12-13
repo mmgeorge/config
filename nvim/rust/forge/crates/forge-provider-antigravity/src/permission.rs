@@ -1,22 +1,62 @@
 use super::AcpKind as ProviderKind;
 use super::tool_semantics::{command_arguments, decode_arguments, is_command_name};
+use super::wire;
 use anyhow::Context;
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 
 /// Name of the MCP server through which Harness exposes its own control tools.
 pub(super) const HOST_TOOL_SERVER: &str = "forge-harness-control";
 
-const FILE_PATH_FIELDS: &[&str] = &[
-    "file_path",
-    "filePath",
-    "path",
-    "absolute_path",
-    "AbsolutePath",
-    "TargetFile",
-];
+#[derive(Deserialize)]
+struct Network<'a> {
+    url: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct Search<'a> {
+    query: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WrappedTool<'a> {
+    server_name: &'a str,
+    tool_name: &'a str,
+}
+
+/// Distinct aliases can coexist. Never drop a path by decoding one alias over another.
+#[derive(Deserialize, Default)]
+struct FileArguments<'a> {
+    file_path: Option<&'a str>,
+    #[serde(rename = "filePath")]
+    camel_file_path: Option<&'a str>,
+    path: Option<&'a str>,
+    absolute_path: Option<&'a str>,
+    #[serde(rename = "AbsolutePath")]
+    native_absolute_path: Option<&'a str>,
+    #[serde(rename = "TargetFile")]
+    target_file: Option<&'a str>,
+    #[serde(borrow)]
+    locations: Option<Vec<wire::Location<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+struct MoveArguments<'a> {
+    source_path: Option<&'a str>,
+    #[serde(rename = "sourcePath")]
+    camel_source_path: Option<&'a str>,
+    #[serde(rename = "SourcePath")]
+    native_source_path: Option<&'a str>,
+    destination_path: Option<&'a str>,
+    #[serde(rename = "destinationPath")]
+    camel_destination_path: Option<&'a str>,
+    #[serde(rename = "DestinationPath")]
+    native_destination_path: Option<&'a str>,
+}
 
 /// The two native actions Harness can honor without delegating persistence to the agent.
 pub(super) struct OncePermissionOptions<'request> {
@@ -26,16 +66,19 @@ pub(super) struct OncePermissionOptions<'request> {
 
 impl<'request> OncePermissionOptions<'request> {
     /// Validate the offered choices before Harness can commit either decision.
-    pub(super) fn parse(options: &'request Value) -> Option<Self> {
+    pub(super) fn parse(options: &'request [wire::PermissionOption]) -> Option<Self> {
         let mut allow = None;
         let mut reject = None;
         let mut ids = HashSet::new();
-        for option in options.as_array()? {
-            let id = nonempty_string(&option["optionId"])?;
+        for option in options {
+            let id = option.option_id.as_str();
+            if id.trim().is_empty() {
+                return None;
+            }
             if !ids.insert(id) {
                 return None;
             }
-            let slot = match option["kind"].as_str()? {
+            let slot = match option.kind.as_str() {
                 "allow_once" => &mut allow,
                 "reject_once" => &mut reject,
                 _ => continue,
@@ -59,25 +102,48 @@ enum FileOperation {
     Move,
 }
 
+/// Encode a one-time choice or cancel without granting authority.
+pub(super) fn permission_reply(selection: Option<&str>) -> Value {
+    use agent_client_protocol::schema::v1::{
+        RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
+    };
+    let outcome = match selection {
+        Some(id) => {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id.to_owned()))
+        }
+        None => RequestPermissionOutcome::Cancelled,
+    };
+    serde_json::to_value(RequestPermissionResponse::new(outcome))
+        .expect("ACP permission outcomes contain only strings")
+}
+
 /// Resolve a complete ACP tool snapshot into shared permission targets.
 ///
 /// `subject` names the host tool item the session admitted for this tool call, which only the
 /// session can resolve.
 pub fn permission_request(
     kind: ProviderKind,
-    tool: &Value,
+    tool: &wire::Tool,
     subject: PermissionSubject,
     server_names: &[String],
 ) -> anyhow::Result<PermissionRequest> {
-    let input = decode_arguments(&tool["rawInput"]);
-    let programmatic_name = nonempty_string(&tool["name"]);
-    let name = programmatic_name.or_else(|| nonempty_string(&tool["title"]));
-    let operation = tool["kind"].as_str();
+    let input = decode_arguments(&tool.raw_input);
+    let programmatic_name = tool.name.as_deref().filter(|name| !name.trim().is_empty());
+    let name = programmatic_name.or_else(|| {
+        tool.title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+    });
+    let operation = tool.kind.as_deref();
     let target_list = if let Some(target) = bundled_mcp_target(tool, &input, server_names)? {
         vec![target]
     } else if operation == Some("fetch") {
         vec![PermissionTarget::Network {
-            target: input["url"].as_str().unwrap_or("*").into(),
+            target: Network::deserialize(input.as_ref())
+                .ok()
+                .and_then(|network| network.url)
+                .unwrap_or("*")
+                .into(),
         }]
     } else if let Some(operation) = file_operation(operation, programmatic_name)? {
         anyhow::ensure!(
@@ -110,28 +176,53 @@ pub fn permission_request(
 
 /// Resolve native MCP identities against the servers launched for this binding.
 fn bundled_mcp_target(
-    tool: &Value,
+    tool: &wire::Tool,
     input: &Value,
     server_names: &[String],
 ) -> anyhow::Result<Option<PermissionTarget>> {
-    let metadata = match &tool["_meta"] {
-        Value::Null => None,
-        Value::Object(metadata) => metadata.get("mcp").filter(|value| !value.is_null()),
-        _ => anyhow::bail!("ACP tool metadata must be an object"),
-    };
-    let name = optional_string(&tool["name"]).context("ACP tool name is invalid")?;
+    #[derive(Deserialize)]
+    struct Metadata<'a> {
+        #[serde(borrow)]
+        mcp: Option<Identity<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Identity<'a> {
+        server: &'a str,
+        tool: &'a str,
+    }
+    anyhow::ensure!(
+        tool.meta.is_null() || tool.meta.is_object(),
+        "ACP tool metadata must be an object"
+    );
+    let metadata = Option::<Metadata>::deserialize(&tool.meta)
+        .context("ACP tool metadata must be an object")?;
+    let name = tool.name.as_deref();
+    anyhow::ensure!(
+        !name.is_some_and(|name| name.trim().is_empty()),
+        "ACP tool name is invalid"
+    );
     let structured = metadata
-        .map(|metadata| {
-            let server =
-                nonempty_string(&metadata["server"]).context("ACP MCP server is missing")?;
-            let name = nonempty_string(&metadata["tool"]).context("ACP MCP tool is missing")?;
-            Ok::<_, anyhow::Error>((server, name))
+        .and_then(|metadata| metadata.mcp)
+        .map(|identity| {
+            anyhow::ensure!(
+                !identity.server.trim().is_empty(),
+                "ACP MCP server is missing"
+            );
+            anyhow::ensure!(!identity.tool.trim().is_empty(), "ACP MCP tool is missing");
+            Ok::<_, anyhow::Error>((identity.server, identity.tool))
         })
         .transpose()?;
     let bundled = if name == Some("call_mcp_tool") {
-        let server = nonempty_string(&input["ServerName"]).context("ACP MCP server is missing")?;
-        let name = nonempty_string(&input["ToolName"]).context("ACP MCP tool is missing")?;
-        Some((server, name))
+        let wrapped = WrappedTool::deserialize(input)?;
+        anyhow::ensure!(
+            !wrapped.server_name.trim().is_empty(),
+            "ACP MCP server is missing"
+        );
+        anyhow::ensure!(
+            !wrapped.tool_name.trim().is_empty(),
+            "ACP MCP tool is missing"
+        );
+        Some((wrapped.server_name, wrapped.tool_name))
     } else {
         name.and_then(|name| name.strip_prefix("mcp_"))
             .map(|name| {
@@ -192,7 +283,7 @@ fn file_operation(kind: Option<&str>, name: Option<&str>) -> anyhow::Result<Opti
 
 /// Require both move operands and authorize every reported path.
 fn file_targets(
-    tool: &Value,
+    tool: &wire::Tool,
     input: &Value,
     operation: FileOperation,
 ) -> anyhow::Result<Vec<PermissionTarget>> {
@@ -200,13 +291,20 @@ fn file_targets(
         input.is_null() || input.is_object(),
         "ACP file operation arguments must be an object"
     );
-    let mut paths = reported_paths(tool, input)?;
+    let arguments = Option::<FileArguments>::deserialize(input)?.unwrap_or_default();
+    let mut paths = reported_paths(tool, &arguments)?;
     if matches!(operation, FileOperation::Move) {
-        let source = path_fields(input, &["source_path", "sourcePath", "SourcePath"])?;
-        let destination = path_fields(
-            input,
-            &["destination_path", "destinationPath", "DestinationPath"],
-        )?;
+        let endpoints = Option::<MoveArguments>::deserialize(input)?.unwrap_or_default();
+        let source = path_fields([
+            endpoints.source_path,
+            endpoints.camel_source_path,
+            endpoints.native_source_path,
+        ])?;
+        let destination = path_fields([
+            endpoints.destination_path,
+            endpoints.camel_destination_path,
+            endpoints.native_destination_path,
+        ])?;
         if source.is_empty() && destination.is_empty() {
             anyhow::ensure!(paths.len() >= 2, "ACP move omitted one or both endpoints");
         } else {
@@ -218,7 +316,7 @@ fn file_targets(
             paths.extend(destination);
         }
     }
-    paths.extend(path_fields(input, FILE_PATH_FIELDS)?);
+    paths.extend(argument_paths(&arguments)?);
     let write = matches!(operation, FileOperation::Write | FileOperation::Move);
     if paths.is_empty() {
         return Ok(vec![PermissionTarget::UnknownFile {
@@ -243,57 +341,61 @@ fn file_targets(
 
 /// Collect path arguments and every protocol location and diff.
 fn file_paths<'tool>(
-    tool: &'tool Value,
+    tool: &'tool wire::Tool,
     input: &'tool Value,
 ) -> anyhow::Result<BTreeSet<&'tool str>> {
-    let mut paths = reported_paths(tool, input)?;
-    paths.extend(path_fields(input, FILE_PATH_FIELDS)?);
+    let arguments = if input.is_object() {
+        FileArguments::deserialize(input)?
+    } else {
+        FileArguments::default()
+    };
+    let mut paths = reported_paths(tool, &arguments)?;
+    paths.extend(argument_paths(&arguments)?);
     Ok(paths)
 }
 
 /// Collect location and diff paths from well-formed collections only.
 fn reported_paths<'tool>(
-    tool: &'tool Value,
-    input: &'tool Value,
+    tool: &'tool wire::Tool,
+    input: &FileArguments<'tool>,
 ) -> anyhow::Result<BTreeSet<&'tool str>> {
     let mut paths = BTreeSet::new();
-    for locations in [&tool["locations"], &input["locations"]] {
-        for location in optional_array(locations).context("ACP tool locations must be an array")? {
-            paths.insert(
-                nonempty_string(&location["path"]).context("ACP tool location omitted path")?,
-            );
-        }
+    for location in
+        optional_array(&tool.locations).context("ACP tool locations must be an array")?
+    {
+        paths.insert(nonempty_path(wire::Location::deserialize(location)?.path)?);
     }
-    for content in optional_array(&tool["content"]).context("ACP tool content must be an array")? {
-        let kind = content["type"]
-            .as_str()
-            .context("ACP tool content omitted type")?;
-        if kind == "diff" {
-            paths.insert(nonempty_string(&content["path"]).context("ACP diff omitted path")?);
+    for location in input.locations.iter().flatten() {
+        paths.insert(nonempty_path(location.path)?);
+    }
+    for content in optional_array(&tool.content).context("ACP tool content must be an array")? {
+        if let wire::Block::Diff { path, .. } = wire::Block::deserialize(content)? {
+            paths.insert(nonempty_path(path)?);
         }
     }
     Ok(paths)
 }
 
-/// Collect every supplied argument alias and reject malformed paths.
-fn path_fields<'input>(
-    input: &'input Value,
-    names: &[&str],
-) -> anyhow::Result<BTreeSet<&'input str>> {
-    names
-        .iter()
-        .filter_map(|field| optional_string(&input[*field]).transpose())
-        .collect()
+/// Reject whitespace paths without rewriting a valid path.
+fn nonempty_path(path: &str) -> anyhow::Result<&str> {
+    anyhow::ensure!(!path.trim().is_empty(), "ACP tool path is empty");
+    Ok(path)
 }
 
-/// Read an optional string without accepting a blank or incorrectly typed value.
-fn optional_string(value: &Value) -> anyhow::Result<Option<&str>> {
-    if value.is_null() {
-        return Ok(None);
-    }
-    nonempty_string(value)
-        .map(Some)
-        .context("ACP field must be a nonempty string")
+/// Collect every supplied argument alias and reject malformed paths.
+fn argument_paths<'a>(fields: &FileArguments<'a>) -> anyhow::Result<BTreeSet<&'a str>> {
+    path_fields([
+        fields.file_path,
+        fields.camel_file_path,
+        fields.path,
+        fields.absolute_path,
+        fields.native_absolute_path,
+        fields.target_file,
+    ])
+}
+
+fn path_fields<const N: usize>(paths: [Option<&str>; N]) -> anyhow::Result<BTreeSet<&str>> {
+    paths.into_iter().flatten().map(nonempty_path).collect()
 }
 
 /// Read an optional collection without dropping malformed evidence.
@@ -305,11 +407,6 @@ fn optional_array(value: &Value) -> anyhow::Result<&[Value]> {
         .as_array()
         .map(Vec::as_slice)
         .context("expected an array")
-}
-
-/// Check a wire string for content without altering its spelling.
-fn nonempty_string(value: &Value) -> Option<&str> {
-    value.as_str().filter(|text| !text.trim().is_empty())
 }
 
 /// Normalize a native tool that carries no file, command, network, or MCP target.
@@ -328,8 +425,9 @@ fn native_tool_targets(
     };
     if (name.eq_ignore_ascii_case("ToolSearch") || name.eq_ignore_ascii_case("tool_search"))
         && server_names.iter().any(|server| server == HOST_TOOL_SERVER)
-        && let Some(host_tools) = input["query"]
-            .as_str()
+        && let Some(host_tools) = Search::deserialize(input)
+            .ok()
+            .map(|search| search.query)
             .and_then(|query| query.trim().strip_prefix("select:"))
             .and_then(|selection| {
                 selection
@@ -359,16 +457,83 @@ fn native_tool_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde::Serialize;
+    use serde_json::to_value;
+
+    #[derive(Serialize)]
+    struct PathArgument<'a> {
+        path: &'a str,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Move<'a> {
+        source_path: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        destination_path: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Wrapped<'a> {
+        server_name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_name: Option<&'a str>,
+    }
+
+    fn metadata(server: &str, tool: &str) -> Value {
+        #[derive(Serialize)]
+        struct Metadata<'a> {
+            mcp: Identity<'a>,
+        }
+        #[derive(Serialize)]
+        struct Identity<'a> {
+            server: &'a str,
+            tool: &'a str,
+        }
+        to_value(Metadata {
+            mcp: Identity { server, tool },
+        })
+        .unwrap()
+    }
+
+    fn move_tool(destination_path: Option<&str>) -> wire::Tool {
+        let mut tool = wire::Tool::default();
+        tool.kind = Some("move".into());
+        tool.raw_input = to_value(Move {
+            source_path: "before.txt",
+            destination_path,
+        })
+        .unwrap();
+        tool
+    }
+
+    fn named_tool(name: &str) -> wire::Tool {
+        let mut tool = wire::Tool::default();
+        tool.name = Some(name.into());
+        tool.kind = Some("other".into());
+        tool
+    }
+
+    fn file_tool(kind: Option<&str>) -> wire::Tool {
+        let mut tool = wire::Tool::default();
+        tool.raw_input = to_value(PathArgument { path: "file" }).unwrap();
+        tool.kind = kind.map(str::to_owned);
+        tool
+    }
 
     #[test]
     fn includes_every_location_and_diff_path_and_rejects_partial_targets() -> anyhow::Result<()> {
+        let mut tool = file_tool(Some("move"));
+        tool.locations = to_value([wire::Location { path: "before.rs" }])?;
+        tool.content = to_value([wire::Block::Diff {
+            path: "after.rs",
+            old_text: None,
+            new_text: None,
+        }])?;
         let request = permission_request(
             ProviderKind::Antigravity,
-            &json!({
-                "kind":"move","locations":[{"path":"before.rs"}],
-                "content":[{"type":"diff","path":"after.rs"}],"rawInput":{"path":"third.rs"}
-            }),
+            &tool,
             PermissionSubject::Unattached,
             &[],
         )?;
@@ -379,12 +544,15 @@ mod tests {
         assert!(request.target_list.contains(&PermissionTarget::Write {
             path: "after.rs".into()
         }));
+        let mut partial = file_tool(Some("edit"));
+        partial.locations = to_value((
+            wire::Location { path: "valid" },
+            crate::support::peer::Empty {},
+        ))?;
         assert!(
             permission_request(
                 ProviderKind::Antigravity,
-                &json!({
-                    "kind":"edit","locations":[{"path":"valid"},{}]
-                }),
+                &partial,
                 PermissionSubject::Unattached,
                 &[],
             )
@@ -411,7 +579,7 @@ mod tests {
                 },
             ),
         ] {
-            let tool = serde_json::json!({"name":name,"kind":"other"});
+            let tool = named_tool(name);
             let request = permission_request(
                 ProviderKind::Antigravity,
                 &tool,
@@ -427,11 +595,11 @@ mod tests {
             "mcp_unknown_read_item",
             "mcp_forge-harness-control_harness_config",
         ] {
-            let tool = serde_json::json!({"name":name,"kind":"other"});
+            let tool = named_tool(name);
             assert!(bundled_mcp_target(&tool, &Value::Null, &server_names).is_err());
         }
-        let host_metadata =
-            json!({"_meta":{"mcp":{"server":HOST_TOOL_SERVER,"tool":"harness_config"}}});
+        let mut host_metadata = wire::Tool::default();
+        host_metadata.meta = metadata(HOST_TOOL_SERVER, "harness_config");
         assert!(bundled_mcp_target(&host_metadata, &Value::Null, &server_names).is_err());
     }
 
@@ -439,17 +607,15 @@ mod tests {
     #[test]
     fn bundled_names_reject_malformed_and_conflicting_mcp_metadata() {
         let server_names = vec!["project_tools".into(), "other_tools".into()];
-        for metadata in [
-            json!("unstructured metadata"),
-            json!({"mcp":{"server":"other_tools","tool":"read_item"}}),
+        let mut tool = named_tool("mcp_project_tools_read_item");
+        for invalid in [
+            "unstructured metadata".into(),
+            metadata("other_tools", "read_item"),
         ] {
-            let tool = json!({"name":"mcp_project_tools_read_item","_meta":metadata});
+            tool.meta = invalid;
             assert!(bundled_mcp_target(&tool, &Value::Null, &server_names).is_err());
         }
-        let tool = json!({
-            "name":"mcp_project_tools_read_item",
-            "_meta":{"mcp":{"server":"project_tools","tool":"read_item"}}
-        });
+        tool.meta = metadata("project_tools", "read_item");
         assert_eq!(
             bundled_mcp_target(&tool, &Value::Null, &server_names).unwrap(),
             Some(PermissionTarget::Mcp {
@@ -462,23 +628,23 @@ mod tests {
     #[test]
     fn wrapped_mcp_calls_reject_unknown_and_conflicting_identities() {
         let server_names = [HOST_TOOL_SERVER.into(), "project_tools".into()];
-        for (arguments, metadata) in [
-            (json!({"ServerName":"project_tools"}), Value::Null),
+        for (server_name, tool_name, meta) in [
+            ("project_tools", None, Value::Null),
+            ("disabled", Some("read_item"), Value::Null),
             (
-                json!({"ServerName":"disabled","ToolName":"read_item"}),
-                Value::Null,
-            ),
-            (
-                json!({"ServerName":"project_tools","ToolName":"read_item"}),
-                json!({"mcp":{"server":HOST_TOOL_SERVER,"tool":"harness_config"}}),
+                "project_tools",
+                Some("read_item"),
+                metadata(HOST_TOOL_SERVER, "harness_config"),
             ),
         ] {
-            let tool = json!({
-                "name":"call_mcp_tool",
-                "kind":"execute",
-                "rawInput":arguments,
-                "_meta":metadata
-            });
+            let mut tool = named_tool("call_mcp_tool");
+            tool.kind = Some("execute".into());
+            tool.raw_input = to_value(Wrapped {
+                server_name,
+                tool_name,
+            })
+            .unwrap();
+            tool.meta = meta;
             assert!(
                 permission_request(
                     ProviderKind::Antigravity,
@@ -494,11 +660,12 @@ mod tests {
     /// A file move needs independent evidence of both endpoints.
     #[test]
     fn move_requires_both_endpoints_and_permissions_cover_every_path() {
-        for tool in [
-            json!({"kind":"move","locations":[{"path":"before.txt"}]}),
-            json!({"kind":"move","rawInput":{"sourcePath":"before.txt"}}),
-            json!({"kind":"edit","rawInput":{"filePath":"before.txt"},"content":{}}),
-        ] {
+        let mut location = wire::Tool::default();
+        location.kind = Some("move".into());
+        location.locations = to_value([wire::Location { path: "before.txt" }]).unwrap();
+        let mut malformed = file_tool(Some("edit"));
+        malformed.content = to_value(crate::support::peer::Empty {}).unwrap();
+        for tool in [location, move_tool(None), malformed] {
             assert!(
                 permission_request(
                     ProviderKind::Antigravity,
@@ -509,10 +676,7 @@ mod tests {
                 .is_err()
             );
         }
-        let tool = json!({
-            "kind":"move",
-            "rawInput":{"sourcePath":"before.txt","destinationPath":"after.txt"}
-        });
+        let tool = move_tool(Some("after.txt"));
         let request = permission_request(
             ProviderKind::Antigravity,
             &tool,
@@ -536,7 +700,9 @@ mod tests {
     /// A command without executable source cannot fall back to a generic native tool.
     #[test]
     fn incomplete_execute_does_not_authorize_its_display_title() {
-        let tool = json!({"kind":"execute","title":"Describe fixture"});
+        let mut tool = wire::Tool::default();
+        tool.kind = Some("execute".into());
+        tool.title = Some("Describe fixture".into());
         assert!(
             permission_request(
                 ProviderKind::Antigravity,
@@ -552,11 +718,11 @@ mod tests {
     #[test]
     fn path_permissions_require_positive_native_read_or_write_semantics() {
         for provider in [ProviderKind::Antigravity] {
-            for kind in [Value::Null, json!("other"), json!("future")] {
+            for kind in [None, Some("other"), Some("future")] {
                 assert!(
                     permission_request(
                         provider,
-                        &json!({"kind":kind, "rawInput":{"path":"file"}}),
+                        &file_tool(kind),
                         PermissionSubject::Unattached,
                         &[],
                     )
@@ -565,7 +731,7 @@ mod tests {
             }
             let read = permission_request(
                 provider,
-                &json!({"kind":"read", "rawInput":{"path":"file"}}),
+                &file_tool(Some("read")),
                 PermissionSubject::Unattached,
                 &[],
             )
@@ -576,7 +742,7 @@ mod tests {
             ));
             let write = permission_request(
                 provider,
-                &json!({"kind":"edit", "rawInput":{"path":"file"}}),
+                &file_tool(Some("edit")),
                 PermissionSubject::Unattached,
                 &[],
             )

@@ -12,7 +12,7 @@ use crate::recovery::{
 use crate::remote::{GithubRemote, RemoteFailure};
 use crate::service::GithubService;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReviewMutation {
     PullRequestCreate {
@@ -169,7 +169,7 @@ pub struct PendingReviewMember {
     pub in_reply_to: Option<u64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewerSelection {
     pub reviewer: Vec<String>,
@@ -192,7 +192,7 @@ impl ReviewerSelection {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PullRequestAction {
     Close,
@@ -208,7 +208,7 @@ pub enum DiffSide {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReviewEvent {
     Approve,
@@ -216,7 +216,7 @@ pub enum ReviewEvent {
     Comment,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewMutationRequest {
     pub parent_node_id: Option<String>,
@@ -569,7 +569,7 @@ impl ReviewMutationRequest {
         Ok(())
     }
 
-    fn capture(&self) -> Result<RecoveryCapture> {
+    fn capture(&self) -> RecoveryCapture {
         let operation = match self.mutation {
             ReviewMutation::PullRequestCreate { .. } => RecoveryOperation::PullRequestCreate,
             ReviewMutation::PullRequestEdit { .. } => RecoveryOperation::PullRequestEdit,
@@ -602,14 +602,19 @@ impl ReviewMutationRequest {
             ReviewMutation::NotificationRead => RecoveryOperation::NotificationRead,
             ReviewMutation::NotificationDone => RecoveryOperation::NotificationDone,
         };
-        Ok(RecoveryCapture {
+        RecoveryCapture {
             operation_id: self.operation_id.clone(),
             actor: self.actor_node_id.clone(),
             operation,
             edit_sequence: self.edit_sequence,
-            submitted: serde_json::to_value(self)?,
-        })
+            submitted: self.clone(),
+        }
     }
+}
+
+#[derive(Deserialize)]
+struct MilestoneReceipt {
+    number: u64,
 }
 
 impl GithubService {
@@ -642,8 +647,7 @@ impl GithubService {
                     .context("recovery ownership was not collected")??;
                 let linked = if let RecoveryResolution::Link { remote_id } = resolution {
                     ensure!(remote_id > 0, "invalid recovery remote identity");
-                    let request: ReviewMutationRequest =
-                        serde_json::from_value(journal.record().capture.submitted.clone())?;
+                    let request = journal.record().capture.submitted.clone();
                     Some(remote.read_review_write_result(request, remote_id).await?)
                 } else {
                     None
@@ -704,7 +708,7 @@ impl GithubService {
             retained_bytes,
             move |mut operation| async move {
                 let mut journal = service
-                    .recovery_prepare(request.resource.clone(), request.capture()?)
+                    .recovery_prepare(request.resource.clone(), request.capture())
                     .await?;
                 let preflight = async {
                     let actor = remote
@@ -746,19 +750,17 @@ impl GithubService {
                     .await
                     .context("dispatch record was not collected")??;
                 operation.begin_mutation()?;
-                let mut phase = RecoveryPhase::Confirmed {
-                    result: Value::Null,
-                };
-                let mut completion = RemoteCompletion::Confirmed;
-                let step_count = plan.len();
-                for (index, mut mutation) in plan.into_iter().enumerate() {
+                let mut steps = plan.into_iter().enumerate().peekable();
+                let phase = loop {
+                    let (index, mut mutation) =
+                        steps.next().context("remote write plan is empty")?;
                     if matches!(mutation, ReviewMutation::MilestoneAssignCreated) {
                         let milestone_number = journal
                             .record()
                             .confirmed_steps
                             .last()
-                            .and_then(|receipt| receipt.get("number"))
-                            .and_then(Value::as_u64)
+                            .and_then(|receipt| MilestoneReceipt::deserialize(receipt).ok())
+                            .map(|receipt| receipt.number)
                             .filter(|number| *number > 0)
                             .context("created milestone has no durable numeric identity")?;
                         mutation = ReviewMutation::MilestoneAssign {
@@ -786,15 +788,14 @@ impl GithubService {
                         }
                         .await;
                         if let Err(failure) = checked {
-                            phase = RecoveryPhase::Rejected {
+                            break RecoveryPhase::Rejected {
                                 diagnostic: bounded_diagnostic(failure.to_string()),
                             };
-                            break;
                         }
                     }
                     match remote.mutate_review(step).await {
                         ReviewMutationOutcome::Confirmed(result) => {
-                            if index + 1 < step_count {
+                            if steps.peek().is_some() {
                                 journal = service
                                     .submit(move || {
                                         journal.confirmed_step(result)?;
@@ -804,23 +805,25 @@ impl GithubService {
                                     .context("confirmed mutation step was not collected")??;
                                 continue;
                             }
-                            phase = RecoveryPhase::Confirmed { result };
+                            break RecoveryPhase::Confirmed { result };
                         }
                         ReviewMutationOutcome::Rejected(failure) => {
-                            phase = RecoveryPhase::Rejected {
+                            break RecoveryPhase::Rejected {
                                 diagnostic: bounded_diagnostic(failure.to_string()),
                             };
-                            break;
                         }
                         ReviewMutationOutcome::OutcomeUnknown(failure) => {
-                            phase = RecoveryPhase::OutcomeUnknown {
+                            break RecoveryPhase::OutcomeUnknown {
                                 diagnostic: bounded_diagnostic(failure.to_string()),
                             };
-                            completion = RemoteCompletion::Uncertain;
-                            break;
                         }
                     }
-                }
+                };
+                let completion = if matches!(phase, RecoveryPhase::OutcomeUnknown { .. }) {
+                    RemoteCompletion::Uncertain
+                } else {
+                    RemoteCompletion::Confirmed
+                };
                 let record = service
                     .submit(move || {
                         journal.settle(phase)?;

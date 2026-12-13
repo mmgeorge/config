@@ -1,5 +1,6 @@
 local M = {}
 local client = require("forge.client")
+local rpc = require("forge.rpc")
 local buffer = require("forge.buffer")
 
 function M.open(options)
@@ -42,8 +43,7 @@ function M.open(options)
       end,
       failed = function(failure) if alive() then failed("Tool output callback failed: " .. failure) end end,
     })
-    local dispatched, failure = pcall(client.request,
-      { session_id = options.session_id, method = "session.active.document", params = params }, receive)
+    local dispatched, failure = pcall(rpc.active.document, options.session_id, params, receive)
     if not dispatched then receive(nil, tostring(failure)) end
   end
   function owner.close()

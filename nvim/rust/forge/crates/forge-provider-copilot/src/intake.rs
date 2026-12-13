@@ -437,14 +437,10 @@ mod tests {
     use super::*;
     use forge_provider_api::{BindingId, InvocationScope};
     use github_copilot_sdk::Client;
-    use serde_json::json;
 
     /// Construct native envelopes without contacting a billable provider.
     fn event(id: &str, kind: &str, contents: serde_json::Value) -> SessionEvent {
-        serde_json::from_value(
-            json!({"id":id,"type":kind,"timestamp":"2026-11-05T00:00:00Z","data":contents}),
-        )
-        .unwrap()
+        crate::test_peer::event(id, None, None, kind, "2026-11-05T00:00:00Z", contents)
     }
 
     /// Create an independent retained decoder on the same host binding.
@@ -464,7 +460,7 @@ mod tests {
                 &event(
                     &format!("start-{label}"),
                     "assistant.turn_start",
-                    json!({"turnId":"0"}),
+                    crate::test_peer::turn("0"),
                 ),
                 &mut output,
                 &sink,
@@ -501,11 +497,20 @@ mod tests {
         );
         let writer = sink.activity_writer();
         let mut observed = HashMap::new();
-        let diagnostic = event(
-            "native-id",
-            "session.error",
-            json!({"errorType":"unfamiliar", "message":"  δ\nnext  ", "data":"private"}),
-        );
+        let diagnostic = event("native-id", "session.error", {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SessionError<'a> {
+                error_type: &'a str,
+                message: &'a str,
+                data: &'a str,
+            }
+            crate::test_peer::encode(SessionError {
+                error_type: "unfamiliar",
+                message: "  δ\nnext  ",
+                data: "private",
+            })
+        });
         for _ in 0..2 {
             publish_session_error(&writer, &mut observed, &diagnostic).await?;
         }
@@ -532,13 +537,18 @@ mod tests {
         let (mut context, mut stream) = context("occupancy").await;
         decode(
             &mut context,
-            event(
-                "usage",
-                "session.usage_info",
-                json!({
-                    "currentTokens": 68000, "tokenLimit": 272000
-                }),
-            ),
+            event("usage", "session.usage_info", {
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Usage {
+                    current_tokens: u64,
+                    token_limit: u64,
+                }
+                crate::test_peer::encode(Usage {
+                    current_tokens: 68000,
+                    token_limit: 272000,
+                })
+            }),
         )
         .await?;
         let usage = context
@@ -572,22 +582,55 @@ mod tests {
             event(
                 "tool-start",
                 "tool.execution_start",
-                json!({
-                    "toolCallId":"read","toolName":"view","arguments":{"path":"nested/sample.txt"}
-                }),
+                crate::fixture::started(
+                    "read",
+                    "view",
+                    Some(crate::fixture::path("nested/sample.txt")),
+                ),
             ),
         )
         .await?;
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Execution<'a> {
+            tool_call_id: &'a str,
+            tool_result: ToolResult<'a>,
+        }
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ToolResult<'a> {
+            result_type: &'a str,
+            new_messages: [Message<'a>; 1],
+        }
+        #[derive(serde::Serialize)]
+        struct Message<'a> {
+            source: &'a str,
+            content: &'a str,
+        }
         for (id, result, source) in [
             ("denied", "denied", "instruction-discovery"),
             ("untrusted", "success", "other"),
             ("loaded", "success", "instruction-discovery"),
             ("duplicate", "success", "instruction-discovery"),
         ] {
-            decode(&mut context, event(id, "model.tool_execution", json!({
-                "toolCallId":"read",
-                "toolResult":{"resultType":result,"newMessages":[{"source":source,"content":instruction}]}
-            }))).await?;
+            decode(
+                &mut context,
+                event(
+                    id,
+                    "model.tool_execution",
+                    crate::test_peer::encode(Execution {
+                        tool_call_id: "read",
+                        tool_result: ToolResult {
+                            result_type: result,
+                            new_messages: [Message {
+                                source,
+                                content: instruction,
+                            }],
+                        },
+                    }),
+                ),
+            )
+            .await?;
         }
         let mut reads = Vec::new();
         while let Ok(envelope) = stream.try_recv() {
@@ -610,13 +653,20 @@ mod tests {
         let (mut context, mut stream) = context("rewind").await;
         decode(
             &mut context,
-            event(
-                "rewind",
-                "session.snapshot_rewind",
-                json!({
-                    "upToEventId":"input","eventsRemoved":2,"eventIds":["input","answer"]
-                }),
-            ),
+            event("rewind", "session.snapshot_rewind", {
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Truncation<'a> {
+                    up_to_event_id: &'a str,
+                    events_removed: u64,
+                    event_ids: [&'a str; 2],
+                }
+                crate::test_peer::encode(Truncation {
+                    up_to_event_id: "input",
+                    events_removed: 2,
+                    event_ids: ["input", "answer"],
+                })
+            }),
         )
         .await?;
         while let Some(envelope) = stream.try_next()? {
@@ -656,12 +706,20 @@ mod tests {
         let (context, _events) = context("burst").await;
         for id in ["first", "second"] {
             sender
-                .send(event(id, "assistant.streaming_delta", json!({})))
+                .send(event(
+                    id,
+                    "assistant.streaming_delta",
+                    serde_json::Value::Object(Default::default()),
+                ))
                 .await?;
         }
         let mut receiver = intake.attach(Arc::new(Mutex::new(context))).await?;
         sender
-            .send(event("third", "assistant.streaming_delta", json!({})))
+            .send(event(
+                "third",
+                "assistant.streaming_delta",
+                serde_json::Value::Object(Default::default()),
+            ))
             .await?;
         for id in ["first", "second", "third"] {
             assert_eq!(receiver.recv().await?.id, id);
@@ -682,25 +740,35 @@ mod tests {
             if streamed {
                 decode(
                     &mut context,
-                    event(
-                        "reasoning-delta",
-                        "assistant.reasoning_delta",
-                        json!({
-                            "reasoningId":"summary","deltaContent":"Inspecting"
-                        }),
-                    ),
+                    event("reasoning-delta", "assistant.reasoning_delta", {
+                        #[derive(serde::Serialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct Delta<'a> {
+                            reasoning_id: &'a str,
+                            delta_content: &'a str,
+                        }
+                        crate::test_peer::encode(Delta {
+                            reasoning_id: "summary",
+                            delta_content: "Inspecting",
+                        })
+                    }),
                 )
                 .await?;
             }
             decode(
                 &mut context,
-                event(
-                    "reasoning-complete",
-                    "assistant.reasoning",
-                    json!({
-                        "reasoningId":"summary","content":"Inspecting the status adapter."
-                    }),
-                ),
+                event("reasoning-complete", "assistant.reasoning", {
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Reasoning<'a> {
+                        reasoning_id: &'a str,
+                        content: &'a str,
+                    }
+                    crate::test_peer::encode(Reasoning {
+                        reasoning_id: "summary",
+                        content: "Inspecting the status adapter.",
+                    })
+                }),
             )
             .await?;
             let mut reasoning = Vec::new();

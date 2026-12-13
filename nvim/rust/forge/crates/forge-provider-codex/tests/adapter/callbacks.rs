@@ -23,12 +23,31 @@ async fn native_child_host_callback_is_rejected() {
     let mut input = request(&session);
     input.provider_tools = Arc::new(UnreachableChildCallbacks);
     start(&provider, &session, &mut socket, input, "parent").await;
-    send(&mut socket, json!({"method":"item/completed","params":{"threadId":"compaction-thread","turnId":"parent","item":{"type":"subAgentActivity","id":"delegation","kind":"started","agentThreadId":"native-child"}}})).await;
+    send(
+        &mut socket,
+        peer::Notification {
+            method: "item/completed",
+            params: Delegation {
+                thread_id: peer::THREAD,
+                turn_id: "parent",
+                item: Child {
+                    id: "delegation",
+                    kind: "started",
+                    agent_thread_id: "native-child",
+                },
+            },
+        },
+    )
+    .await;
     no_background_terminals(&mut socket).await;
-    send(&mut socket, json!({"id":10,"method":"item/tool/call","params":{"threadId":"native-child","turnId":"child-turn","callId":"child-call","tool":"lsp_rename","arguments":{}}})).await;
+    send(
+        &mut socket,
+        tool_call(10, "native-child", "child-turn", "child-call", "lsp_rename"),
+    )
+    .await;
     let response = receive(&mut socket).await;
-    assert_eq!(response["id"], 10);
-    assert!(response.get("error").is_some());
+    assert_eq!(response.id, Some(10));
+    assert!(response.error.is_some());
     finish(&mut socket, &mut events, "parent", "completed").await;
     provider.shutdown(context()).await.unwrap();
 }
@@ -85,13 +104,9 @@ async fn command_results(
     events: &mut ProviderEventStream,
     command: &str,
 ) -> Vec<ToolOutcome> {
-    send(
-        socket,
-        json!({"method":"item/completed","params":command_item(command,"declined")}),
-    )
-    .await;
+    send(socket, command_item("item/completed", command, "declined")).await;
     no_background_terminals(socket).await;
-    send(socket, json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":"native-turn","status":"completed"}}})).await;
+    send(socket, completed("native-turn", "completed")).await;
     let mut results = Vec::new();
     loop {
         match events.recv().await.unwrap().unwrap().event {
@@ -109,18 +124,56 @@ async fn command_results(
 }
 
 /// Give every notification and approval the same native tool identity.
-fn command_item(command: &str, status: &str) -> Value {
-    json!({"threadId":"compaction-thread","turnId":"native-turn","item":{
-        "type":"commandExecution","id":"waited-command","cwd":".","command":command,"status":status}})
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandEvent<'a> {
+    thread_id: &'static str,
+    turn_id: &'static str,
+    item: Command<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "commandExecution")]
+struct Command<'a> {
+    id: &'static str,
+    cwd: &'static str,
+    command: &'a str,
+    status: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Approval<'a> {
+    thread_id: &'static str,
+    turn_id: &'static str,
+    item_id: &'static str,
+    command: &'a str,
+    cwd: &'static str,
+}
+
+fn command_item<'a>(
+    method: &'static str,
+    command: &'a str,
+    status: &'a str,
+) -> peer::Notification<CommandEvent<'a>> {
+    peer::Notification {
+        method,
+        params: CommandEvent {
+            thread_id: peer::THREAD,
+            turn_id: "native-turn",
+            item: Command {
+                id: "waited-command",
+                cwd: ".",
+                command,
+                status,
+            },
+        },
+    }
 }
 
 /// Wait for the command to reach the public event stream before requesting approval.
 async fn begin_command(socket: &mut Socket, events: &mut ProviderEventStream, command: &str) {
-    send(
-        socket,
-        json!({"method":"item/started","params":command_item(command,"inProgress")}),
-    )
-    .await;
+    send(socket, command_item("item/started", command, "inProgress")).await;
     no_background_terminals(socket).await;
     loop {
         if let ProviderEvent::Item {
@@ -137,9 +190,19 @@ async fn begin_command(socket: &mut Socket, events: &mut ProviderEventStream, co
 async fn approval(socket: &mut Socket, command: &str) {
     send(
         socket,
-        json!({"id":21,"method":"item/commandExecution/requestApproval","params":{
-        "threadId":"compaction-thread","turnId":"native-turn","itemId":"waited-command",
-        "command":command,"cwd":"."}}),
+        Envelope {
+            id: 21,
+            body: peer::Notification {
+                method: "item/commandExecution/requestApproval",
+                params: Approval {
+                    thread_id: peer::THREAD,
+                    turn_id: "native-turn",
+                    item_id: "waited-command",
+                    command,
+                    cwd: ".",
+                },
+            },
+        },
     )
     .await;
 }
@@ -160,16 +223,16 @@ async fn host_denial_reason_reaches_the_model_and_the_declined_command() {
     let command = "Set-Content notes.txt wave";
     begin_command(&mut socket, &mut events, command).await;
     approval(&mut socket, command).await;
-    let injection =
-        answer_native_request(&mut socket, "thread/inject_items", json!({"result":{}})).await;
+    let injection = answer_native_request(&mut socket, "thread/inject_items", ACK).await;
     let reply = receive(&mut socket).await;
-    assert_eq!(injection["params"]["threadId"], "compaction-thread");
-    let item = &injection["params"]["items"][0];
-    assert_eq!(item["role"], "developer");
-    let note = item["content"][0]["text"].as_str().unwrap();
+    let injection: peer::Injection = injection.parameters();
+    assert_eq!(injection.thread_id, "compaction-thread");
+    let item = &injection.items[0];
+    assert_eq!(item.role, "developer");
+    let note = &item.content[0].text;
     assert!(note.contains(SHELL_WRITE_REASON), "{note}");
     assert!(note.contains("rejected by user"), "{note}");
-    assert_eq!(reply["result"], json!({"decision":"decline"}));
+    assert_eq!(reply.result.unwrap().decision, "decline");
 
     let outcomes = command_results(&mut socket, &mut events, command).await;
     assert!(
@@ -191,17 +254,15 @@ async fn tool_callback_cancellation_preserves_observation() {
         .push(forge_provider_api::control::ControlToolDefinition {
             name: "agent_spawn",
             description: "fixture",
-            input_schema: json!({}),
+            input_schema: serde_json::Value::Object(Default::default()),
         });
     start(&provider, &session, &mut socket, request, "native-turn").await;
-    let callback = json!({"id":23,"method":"item/tool/call","params":{
-            "threadId":"compaction-thread","turnId":"native-turn",
-            "callId":"delegate","tool":"agent_spawn","arguments":{}}});
+    let callback = tool_call(23, peer::THREAD, "native-turn", "delegate", "agent_spawn");
     send(&mut socket, callback).await;
     let message = socket.next().await.unwrap().unwrap();
-    let reply: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-    assert_eq!(reply["id"], 23);
-    assert!(reply.get("error").is_some(), "{reply}");
+    let reply: Frame = serde_json::from_str(message.to_text().unwrap()).unwrap();
+    assert_eq!(reply.id, Some(23));
+    assert!(reply.error.is_some(), "{reply:?}");
     finish(&mut socket, &mut events, "native-turn", "completed").await;
     provider.shutdown(context()).await.unwrap();
 }
@@ -222,7 +283,7 @@ async fn approval_cancelled_by_a_stop_leaves_the_declined_command_cancelled() {
     begin_command(&mut socket, &mut events, command).await;
     approval(&mut socket, command).await;
     let reply = receive(&mut socket).await;
-    assert_eq!(reply["result"], json!({"decision":"cancel"}));
+    assert_eq!(reply.result.unwrap().decision, "cancel");
     let outcomes = command_results(&mut socket, &mut events, command).await;
     assert_eq!(outcomes, [ToolOutcome::Cancelled]);
     provider.shutdown(context()).await.unwrap();
@@ -248,10 +309,21 @@ async fn terminal_inventory_omits_commands_of_unfinished_turns() {
         answer_native_request(
             &mut socket,
             "thread/backgroundTerminals/list",
-            json!({"result":{"data":[
-            {"processId":"waited","itemId":"waited-command","command":"check-project"},
-            {"processId":"server","itemId":"earlier-command","command":"npm run dev"},
-        ],"nextCursor":null}})
+            Reply::Result(Terminals {
+                data: [
+                    Terminal {
+                        process_id: "waited",
+                        item_id: "waited-command",
+                        command: "check-project"
+                    },
+                    Terminal {
+                        process_id: "server",
+                        item_id: "earlier-command",
+                        command: "npm run dev"
+                    },
+                ],
+                next_cursor: None
+            })
         )
     );
     let inventory = result.unwrap();
@@ -266,4 +338,72 @@ async fn terminal_inventory_omits_commands_of_unfinished_turns() {
 
     finish(&mut socket, &mut events, "native-turn", "completed").await;
     provider.shutdown(context()).await.unwrap();
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Delegation {
+    thread_id: &'static str,
+    turn_id: &'static str,
+    item: Child,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "subAgentActivity", rename_all = "camelCase")]
+struct Child {
+    id: &'static str,
+    kind: &'static str,
+    agent_thread_id: &'static str,
+}
+
+#[derive(Serialize)]
+struct Callback {
+    id: u64,
+    method: &'static str,
+    params: ToolRequest,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolRequest {
+    thread_id: &'static str,
+    turn_id: &'static str,
+    call_id: &'static str,
+    tool: &'static str,
+    arguments: peer::Empty,
+}
+
+fn tool_call(
+    id: u64,
+    thread_id: &'static str,
+    turn_id: &'static str,
+    call_id: &'static str,
+    tool: &'static str,
+) -> Callback {
+    Callback {
+        id,
+        method: "item/tool/call",
+        params: ToolRequest {
+            thread_id,
+            turn_id,
+            call_id,
+            tool,
+            arguments: peer::Empty {},
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Terminals {
+    data: [Terminal; 2],
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Terminal {
+    process_id: &'static str,
+    item_id: &'static str,
+    command: &'static str,
 }

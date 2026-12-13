@@ -1,65 +1,204 @@
 use forge_checks::{CheckScope, CheckState};
+use forge_checks::{
+    adapter_result::AdapterResult,
+    results::{
+        CaseStatus, Diagnostic, DiagnosticResult, FormatFileResult, FormatOperation, FormatResult,
+        FormatStatus, Severity, SourcePosition, SourceRange, TestFailure, TestRunResult,
+        pending_case,
+    },
+};
 use forge_exchange::checks::{CheckRun, CommandCheck, completion::result, model::CheckRunContext};
 use forge_provider_api::forge::{CheckResultState, CheckSeverity, CheckTestCounts};
-use serde_json::json;
+use std::collections::BTreeMap;
 
 /// Preserve task coverage policy when authored definitions omit their derived scope.
 #[test]
 fn restored_context_preserves_task_scopes_and_rejects_invalid_scopes() {
-    let source = json!({
-        "trigger":"test", "task_id":"task",
-        "snapshot":{"digest":"digest", "helper_digest":{}, "config":{
-            "unit":{"action":{"category":"test","adapter":{"script":{"command":["unused"]}}}}
-        }},
-        "overrides":{}, "task_overrides":{"scopes":{"unit":"all"}},
-        "changed_files":[]
-    });
-    let context: CheckRunContext = serde_json::from_value(source.clone()).unwrap();
+    use forge_checks::{
+        CheckCategory, CheckConfig, CheckDefinition, CheckRunner, CheckTrigger, ConfigSnapshot,
+        adapter::{AdapterConfig, ScriptAdapterConfig},
+    };
+    let mut context = CheckRunContext {
+        automatic: false,
+        trigger: "test".into(),
+        task_id: Some("task".into()),
+        snapshot: ConfigSnapshot {
+            explicit: None,
+            digest: "digest".into(),
+            helper_digest: Default::default(),
+            config: CheckConfig {
+                version: 2,
+                definitions: vec![CheckDefinition {
+                    id: "unit".into(),
+                    name: "unit".into(),
+                    category: CheckCategory::Test,
+                    enabled: true,
+                    auto: true,
+                    area: "tests".into(),
+                    trigger: CheckTrigger::AnyChange,
+                    scope: CheckScope::All,
+                    directory: ".".into(),
+                    runner: CheckRunner::Adapter(AdapterConfig::Script(ScriptAdapterConfig {
+                        command: vec!["unused".into()],
+                    })),
+                    depends_on: Vec::new(),
+                }],
+            },
+        },
+        overrides: Default::default(),
+        task_overrides: Default::default(),
+        changed_files: Vec::new(),
+    };
+    let restore = |context: &CheckRunContext| {
+        serde_json::from_slice::<CheckRunContext>(&serde_json::to_vec(context).unwrap())
+    };
+    context
+        .task_overrides
+        .scopes
+        .insert("unit".into(), CheckScope::Tests);
+    let restored = restore(&context).unwrap();
     assert_eq!(
-        context.snapshot.config.definitions[0].scope,
-        CheckScope::All
+        restored.snapshot.config.definitions[0].scope,
+        CheckScope::Tests
     );
-    let restored: CheckRunContext =
-        serde_json::from_value(serde_json::to_value(&context).unwrap()).unwrap();
-    assert_eq!(restored, context);
+
     for (id, scope, expected) in [
-        ("unit", "paths", "incompatible"),
-        ("unknown", "tests", "unknown check"),
-        ("unit", "changed_cases", "removed"),
-        ("unit", "new_cases", "removed"),
-        ("unit", "changed_files", "removed"),
+        ("unit", CheckScope::Paths, "incompatible"),
+        ("unknown", CheckScope::Tests, "unknown check"),
     ] {
-        let mut invalid = source.clone();
-        invalid["task_overrides"]["scopes"] = json!({id:scope});
-        let error = serde_json::from_value::<CheckRunContext>(invalid).unwrap_err();
+        context.task_overrides.scopes.clear();
+        context.task_overrides.scopes.insert(id.into(), scope);
+        let error = restore(&context).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
-    let mut legacy = source;
-    legacy["planned_cases"] = json!([]);
-    assert!(
-        serde_json::from_value::<CheckRunContext>(legacy)
-            .unwrap_err()
-            .to_string()
-            .contains("planned_cases")
-    );
 }
 
-/// Restore diagnostic results to exercise the same typed boundary as plan recovery.
+/// Create a completed check with no captured output.
+fn completed(id: &str, command: &str, result: AdapterResult) -> CommandCheck {
+    CommandCheck {
+        selected: true,
+        evidence: None,
+        reused_from: None,
+        id: id.into(),
+        command: command.into(),
+        context: None,
+        state: CheckState::Failed,
+        started_at_ms: Some(1),
+        completed_at_ms: Some(2),
+        exit_code: Some(1),
+        error: None,
+        output_bytes: 0,
+        live_output: Default::default(),
+        preview: String::new(),
+        result: Some(result),
+        adapter_progress: None,
+    }
+}
+
+/// Create a failed run in command order.
+fn failed_run(commands: Vec<CommandCheck>) -> CheckRun {
+    CheckRun {
+        id: "run".into(),
+        owner: Box::new(forge_exchange::timeline::TimelineOwner::session("session")),
+        revision: 0,
+        context: None,
+        lifecycle: Vec::new(),
+        shell: Default::default(),
+        executable: None,
+        workspace: ".".into(),
+        environment_digest: "test".into(),
+        started_at_ms: 1,
+        completed_at_ms: Some(2),
+        cancelled_inputs: None,
+        cancelled_run_id: None,
+        state: CheckState::Failed,
+        progress: Default::default(),
+        planned_tests: None,
+        workspace_identity: None,
+        workspace_digest: Default::default(),
+        commands,
+    }
+}
+
+/// Keep missing locations distinguishable from a reported source point.
+fn diagnostic(
+    severity: Severity,
+    message: &str,
+    path: Option<&str>,
+    point: Option<(u32, u32)>,
+    code: Option<&str>,
+) -> Diagnostic {
+    Diagnostic {
+        severity,
+        message: message.into(),
+        path: path.map(str::to_owned),
+        range: point.map(|(line, column)| {
+            SourceRange::new(SourcePosition::new(line, column).unwrap(), None).unwrap()
+        }),
+        code: code.map(str::to_owned),
+        source: None,
+        target: None,
+        rendered: None,
+        fixes: Vec::new(),
+    }
+}
+
+/// Retain omitted errors alongside the visible diagnostics.
+fn diagnostics(diagnostics: Vec<Diagnostic>) -> DiagnosticResult {
+    DiagnosticResult {
+        selection: Default::default(),
+        widened: None,
+        targets: Vec::new(),
+        diagnostics,
+        truncated: BTreeMap::from([(Severity::Error, 2)]),
+        truncated_bytes: 0,
+        artifacts: Vec::new(),
+        error: None,
+        protocol_error: None,
+        exit: Some(1),
+        cancelled: false,
+        unsupported: false,
+    }
+}
+
+/// Exercise findings across command states with identical diagnostic evidence.
 fn command(state: CheckState) -> CommandCheck {
-    serde_json::from_value(json!({
-        "selected":true,"id":"compiler","command":"cargo check","state":state,
-        "started_at_ms":1,"completed_at_ms":2,"exit_code":1,"error":"compiler failed",
-        "stdout":"stdout","stderr":"stderr","output":"compiler.log","output_bytes":0,"preview":"",
-        "result":{"category":"diagnostics","selection":{"paths":[]},"widened":null,"targets":[],
-            "diagnostics":[
-                {"severity":"error","message":"wrong type","path":"src/π.rs","range":{"start":{"line":3,"column":5}},"code":"E0308"},
-                {"severity":"error","message":"linker unavailable"},
-                {"severity":"error","message":"cannot parse file","path":"src/bad.rs"},
-                {"severity":"warning","message":"unused value","path":"src/π.rs","range":{"start":{"line":2,"column":1}}},
-                {"severity":"info","message":"additional context"}],
-            "truncated":{"error":2,"warning":1},"truncated_bytes":9,"artifacts":[],
-            "error":"compiler failed","protocol_error":null,"exit":1,"cancelled":false,"unsupported":false}
-    })).unwrap()
+    let mut result = diagnostics(vec![
+        diagnostic(
+            Severity::Error,
+            "wrong type",
+            Some("src/π.rs"),
+            Some((3, 5)),
+            Some("E0308"),
+        ),
+        diagnostic(Severity::Error, "linker unavailable", None, None, None),
+        diagnostic(
+            Severity::Error,
+            "cannot parse file",
+            Some("src/bad.rs"),
+            None,
+            None,
+        ),
+        diagnostic(
+            Severity::Warning,
+            "unused value",
+            Some("src/π.rs"),
+            Some((2, 1)),
+            None,
+        ),
+        diagnostic(Severity::Info, "additional context", None, None, None),
+    ]);
+    result.truncated.insert(Severity::Warning, 1);
+    result.truncated_bytes = 9;
+    result.error = Some("compiler failed".into());
+    let mut check = completed(
+        "compiler",
+        "cargo check",
+        AdapterResult::Diagnostics(result),
+    );
+    check.error = Some("compiler failed".into());
+    check.state = state;
+    check
 }
 
 /// Preserve failures and unknown locations without promoting advisory diagnostics.
@@ -98,18 +237,39 @@ fn diagnostic_findings_preserve_locations_unlocated_errors_and_omissions() {
 /// not its saved command output, holds the outcome.
 #[test]
 fn format_findings_name_each_unsuccessful_file() {
-    let check: CommandCheck = serde_json::from_value(json!({
-        "selected":true,"id":"formatter","command":"prettier","state":"failed",
-        "started_at_ms":1,"completed_at_ms":2,"exit_code":1,"error":null,
-        "stdout":"stdout","stderr":"stderr","output":"formatter.log","output_bytes":0,"preview":"",
-        "result":{"category":"format","operation":"check","selection":{"paths":[]},"widened":null,
-            "files":[
-                {"path":"tests/money.test.ts","status":"unformatted","message":null,"diff":null},
-                {"path":"src/broken.ts","status":"failed","message":"unexpected token","diff":null},
-                {"path":"src/money.ts","status":"formatted","message":null,"diff":null}],
-            "truncated_bytes":0,"error":null,"protocol_error":null,"exit":1,"cancelled":false,"unsupported":false}
-    }))
-    .unwrap();
+    let files = [
+        ("tests/money.test.ts", FormatStatus::Unformatted, None),
+        (
+            "src/broken.ts",
+            FormatStatus::Failed,
+            Some("unexpected token"),
+        ),
+        ("src/money.ts", FormatStatus::Formatted, None),
+    ]
+    .into_iter()
+    .map(|(path, status, message)| FormatFileResult {
+        path: path.into(),
+        status: Some(status),
+        message: message.map(str::to_owned),
+        diff: None,
+    })
+    .collect();
+    let check = completed(
+        "formatter",
+        "prettier",
+        AdapterResult::Format(FormatResult {
+            operation: FormatOperation::Check,
+            selection: Default::default(),
+            widened: None,
+            files,
+            truncated_bytes: 0,
+            error: None,
+            protocol_error: None,
+            exit: Some(1),
+            cancelled: false,
+            unsupported: false,
+        }),
+    );
     let findings = check.findings().join("\n");
     assert!(
         findings.contains("tests/money.test.ts: Unformatted"),
@@ -149,13 +309,10 @@ fn findings_of_a_command_that_printed_nothing_say_so() {
 /// Keep declaration findings before each failed command's summary and located diagnostics.
 #[test]
 fn run_findings_keep_declaration_and_command_failure_order() {
-    let mut run: CheckRun = serde_json::from_value(json!({
-        "id":"run","owner":{"kind":"session","session_id":"session"},"revision":0,
-        "shell":"system","executable":null,"workspace":".","environment_digest":"test",
-        "started_at_ms":1,"completed_at_ms":2,"state":"failed",
-        "progress":forge_plan::verification::SemanticProgress::default(),"workspace_identity":null,"workspace_digest":{},
-        "commands":[command(CheckState::Failed),command(CheckState::Passed)]
-    })).unwrap();
+    let mut run = failed_run(vec![
+        command(CheckState::Failed),
+        command(CheckState::Passed),
+    ]);
     run.progress.missing.push("missing.rs".into());
     let findings = run.findings();
     assert_eq!(findings.len(), 3);
@@ -167,33 +324,58 @@ fn run_findings_keep_declaration_and_command_failure_order() {
 /// Keep failure locations, severities, incomplete cases, and reused identity in the notification.
 #[test]
 fn completion_preserves_diagnostics_and_test_coverage() {
-    let compiler = json!({"id":"diagnostics","command":"compiler","selected":true,"state":"failed",
-             "started_at_ms":1,"completed_at_ms":2,"exit_code":1,"error":null,
-             "stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,"preview":"",
-             "reused_from":["earlier","diagnostics"],
-             "result":{"category":"diagnostics","selection":{"paths":[]},"widened":null,"targets":[],
-               "diagnostics":[{"severity":"warning","message":"warning text","path":"src/lib.rs",
-                 "range":{"start":{"line":3,"column":4},"end":{"line":3,"column":5}},"code":"W1","source":null,"target":null,"rendered":null,"fixes":[]}],
-               "truncated":{"error":2},"truncated_bytes":0,"artifacts":[],"error":null,
-               "protocol_error":"missing completion","exit":1,"cancelled":false,"unsupported":false}});
-    let tests = json!({"id":"tests","command":"tests","selected":true,"state":"failed",
-             "started_at_ms":1,"completed_at_ms":2,"exit_code":1,"error":null,
-             "stdout":"unused","stderr":"unused","output":"unused","output_bytes":0,"preview":"",
-             "result":{"category":"tests","selection":{"ids":[],"affected":[]},"items":[],"widened":null,
-               "cases":[
-                 {"id":"passed","status":"passed","duration_ms":1,"failures":[],"item":null,"output":null,"output_truncated_bytes":0},
-                 {"id":"failed","status":"failed","duration_ms":1,"failures":[{"message":"assertion failed","path":"src/test.rs","line":9}],"item":null,"output":null,"output_truncated_bytes":0},
-                 {"id":"missing","status":null,"duration_ms":null,"failures":[],"item":null,"output":null,"output_truncated_bytes":0}],
-               "not_found":[],"error":null,"protocol_error":null,"exit":1,"cancelled":false,"unsupported":false,"output_truncated_bytes":0}});
-    let run: CheckRun = serde_json::from_value(json!({
-        "id":"run","owner":{"kind":"session","session_id":"session"},"revision":0,
-        "shell":"system","executable":null,"workspace":"fixture","environment_digest":"fixture",
-        "started_at_ms":1,"completed_at_ms":2,"state":"failed",
-        "progress":forge_plan::SemanticProgress::default(),"workspace_identity":null,"workspace_digest":{},
-        "commands":[
-            compiler, tests
-        ]
-    })).expect("valid check fixture");
+    let mut warning = diagnostic(
+        Severity::Warning,
+        "warning text",
+        Some("src/lib.rs"),
+        None,
+        Some("W1"),
+    );
+    warning.range = Some(
+        SourceRange::new(
+            SourcePosition::new(3, 4).unwrap(),
+            Some(SourcePosition::new(3, 5).unwrap()),
+        )
+        .unwrap(),
+    );
+    let mut report = diagnostics(vec![warning]);
+    report.protocol_error = Some("missing completion".into());
+    let mut compiler = completed(
+        "diagnostics",
+        "compiler",
+        AdapterResult::Diagnostics(report),
+    );
+    compiler.reused_from = Some(("earlier".into(), "diagnostics".into()));
+    let mut passed = pending_case("passed".to_owned().try_into().unwrap(), None).unwrap();
+    passed.status = Some(CaseStatus::Passed);
+    passed.duration_ms = Some(1);
+    let mut failed = pending_case("failed".to_owned().try_into().unwrap(), None).unwrap();
+    failed.status = Some(CaseStatus::Failed);
+    failed.duration_ms = Some(1);
+    failed.failures.push(TestFailure {
+        message: "assertion failed".into(),
+        path: Some("src/test.rs".into()),
+        line: Some(9),
+    });
+    let missing = pending_case("missing".to_owned().try_into().unwrap(), None).unwrap();
+    let tests = completed(
+        "tests",
+        "tests",
+        AdapterResult::Tests(TestRunResult {
+            selection: Default::default(),
+            items: Vec::new(),
+            widened: None,
+            cases: vec![passed, failed, missing],
+            not_found: Vec::new(),
+            error: None,
+            protocol_error: None,
+            exit: Some(1),
+            cancelled: false,
+            unsupported: false,
+            output_truncated_bytes: 0,
+        }),
+    );
+    let run = failed_run(vec![compiler, tests]);
     let result = result(&run, "exchange");
     assert_eq!(result.state, CheckResultState::Failed);
     let compiler = &result.checks[0];

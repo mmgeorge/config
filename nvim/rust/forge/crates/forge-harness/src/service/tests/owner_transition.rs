@@ -1,9 +1,9 @@
 use super::super::SessionController;
 use super::bootstrap::initialize;
 use super::owner_fixture::owner_transition_fixture;
+use crate::protocol::input::{ApplyInput, CancelTurn, InputIntent};
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
-use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -117,16 +117,22 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         tokio::task::yield_now().await;
     }
     let paused = controller.coordinator.submissions.suspend(true, None)?;
-    controller.input_request(
-        Request {
-            id: 2, method: "session.active.input.apply".into(), params: json!({
-                "id":"held-followup", "control_revision":paused.control_revision,
-                "action":{"kind":"submit","message":{"id":"held-followup","text":"Later","intent":"queue"}}
-            }),
-        },
-        crate::protocol::RuntimeMethod::SessionInputApply,
-        &sink,
-    ).await?;
+    controller
+        .input_request(
+            Request {
+                id: 2,
+                method: "session.active.input.apply".into(),
+                params: {
+                    let mut input =
+                        ApplyInput::submit("held-followup", "Later", InputIntent::Queue);
+                    input.operation.control_revision = paused.control_revision;
+                    serde_json::to_value(input)?
+                },
+            },
+            crate::protocol::RuntimeMethod::SessionInputApply,
+            &sink,
+        )
+        .await?;
     let questions = controller.questions.ask(
         "outbox-question",
         exchange.as_str(),
@@ -158,7 +164,10 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         let request = Request {
             id: 3,
             method: "session.active.turn.cancel".into(),
-            params: json!({"operation_id":"stop-with-question", "restore_prompt_if_no_output":true}),
+            params: serde_json::to_value(CancelTurn {
+                operation_id: Some("stop-with-question".into()),
+                restore_prompt_if_no_output: Some(true),
+            })?,
         };
         let mut stop = std::pin::pin!(super::super::cancellation::apply(
             &controller,
@@ -274,16 +283,18 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
     let owner_busy = fixture.controller.broker.lock().await;
     let submit = |id, prompt: &'static str, intent| {
         fixture.controller.input_request(
-        Request { id, method: "session.active.input.apply".into(), params: json!({
-            "id": prompt, "action": {"kind":"submit","message":{"id":prompt,"text":prompt,"intent":intent}}
-        }) },
-        crate::protocol::RuntimeMethod::SessionInputApply,
-        &sink,
-    )
+            Request {
+                id,
+                method: "session.active.input.apply".into(),
+                params: serde_json::to_value(ApplyInput::submit(prompt, prompt, intent)).unwrap(),
+            },
+            crate::protocol::RuntimeMethod::SessionInputApply,
+            &sink,
+        )
     };
-    let mut first = std::pin::pin!(submit(3, "first follow-up", "queue"));
-    let mut steer = std::pin::pin!(submit(4, "pending steer", "auto"));
-    let mut follow_up = std::pin::pin!(submit(5, "pending follow-up", "queue"));
+    let mut first = std::pin::pin!(submit(3, "first follow-up", InputIntent::Queue));
+    let mut steer = std::pin::pin!(submit(4, "pending steer", InputIntent::Auto));
+    let mut follow_up = std::pin::pin!(submit(5, "pending follow-up", InputIntent::Queue));
     for wait in [first.as_mut(), steer.as_mut(), follow_up.as_mut()] {
         assert!(futures_util::poll!(wait).is_pending());
         let frame = frames.recv().await?.context("admission transport closed")?;
@@ -626,15 +637,13 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
         );
     }
     if turn_changes {
-        controller
-            .coordinator
-            .submissions
-            .apply(serde_json::from_value(json!({
-                "id":"queued-successor",
-                "action":{"kind":"submit","message":{
-                    "id":"successor","text":"Run the next request","intent":"queue"
-                }}
-            }))?)?;
+        controller.coordinator.submissions.apply({
+            let mut input =
+                ApplyInput::submit("successor", "Run the next request", InputIntent::Queue)
+                    .operation;
+            input.id = "queued-successor".into();
+            input
+        })?;
         finish_opening.notify_one();
         let successor = starts.recv().await.context("successor did not start")?;
         assert_ne!(successor.scope.exchange_id, opening.scope.exchange_id);
@@ -728,9 +737,11 @@ pub(super) async fn submit_input(
             Request {
                 id: request_id,
                 method: "session.active.input.apply".into(),
-                params: json!({"id":input_id,"control_revision":control_revision,
-                    "action":{"kind":"submit","message":{
-                    "id":input_id,"text":text,"intent":"auto","attachments":[]}}}),
+                params: {
+                    let mut input = ApplyInput::submit(input_id, text, InputIntent::Auto);
+                    input.operation.control_revision = control_revision;
+                    serde_json::to_value(input)?
+                },
             },
             sink,
         )

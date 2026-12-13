@@ -14,6 +14,7 @@ dunce = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-shell = { workspace = true }
 futures-util = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

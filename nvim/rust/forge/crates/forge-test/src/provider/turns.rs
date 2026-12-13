@@ -105,7 +105,7 @@ impl super::MockProvider {
         let catalog = super::catalog();
         let id = catalog.select(provider)?;
         let (peer, received) = recording_provider(catalog.descriptor(&id)?);
-        peer.with_models(vec![crate::model(model)?]);
+        peer.with_models(vec![crate::model(model)]);
         self.named(id, peer);
         Ok(received)
     }

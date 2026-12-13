@@ -8,6 +8,7 @@ use crate::exchange::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
     CommandOutcome, CommandRequest, InputControl,
 };
+use crate::protocol::input::{ApplyInput, InputIntent};
 use crate::provider::mock_response::{MockResponseCommand, MockResponseControl};
 use crate::storage::test::raw_connection;
 use crate::storage::writer::HistoryWriter;
@@ -31,7 +32,6 @@ use rusqlite::{
     hooks::{AuthAction, AuthContext, Authorization},
     params,
 };
-use serde_json::json;
 use std::{
     future::Future,
     sync::{Arc, Mutex},
@@ -430,12 +430,19 @@ async fn resident_stop(output_free: bool) -> Result<()> {
             1,
         )?;
         drop(store);
+        #[derive(serde::Serialize)]
+        #[serde(tag = "action", rename_all = "snake_case")]
+        enum GoalCommand<'a> {
+            Resume { operation_id: &'a str },
+        }
         Box::pin(fixture.service.dispatch(
             Some(fixture.session.clone()),
             forge_protocol::message::Request {
                 id: 2,
                 method: "session.active.command.apply".into(),
-                params: json!({"operation_id":"resume-resident-goal","action":"resume"}),
+                params: serde_json::to_value(GoalCommand::Resume {
+                    operation_id: "resume-resident-goal",
+                })?,
             },
             &fixture.sink,
         ))
@@ -482,9 +489,11 @@ async fn resident_stop(output_free: bool) -> Result<()> {
                 forge_protocol::message::Request {
                     id: 3,
                     method: "session.active.input.apply".into(),
-                    params: json!({"id":"queued-input", "control_revision":control_revision,
-                        "action":{"kind":"submit","message":{
-                            "id":"queued-input","text":"Keep this queued draft","intent":"queue","attachments":[]}}}),
+                    params:{
+                        let mut input=ApplyInput::submit("queued-input","Keep this queued draft",InputIntent::Queue);
+                        input.operation.control_revision=control_revision;
+                        serde_json::to_value(input)?
+                    },
                 },
                 &fixture.sink,
             ).await?;
@@ -613,7 +622,10 @@ async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
         forge_protocol::message::Request {
             id: 2,
             method: "session.active.goal.set".into(),
-            params: json!({"operation_id":"ordered-goal","objective":"First goal"}),
+            params: serde_json::to_value(super::super::GoalFixture {
+                operation_id: "ordered-goal",
+                objective: "First goal",
+            })?,
         },
         &fixture.sink,
     ))
@@ -929,12 +941,18 @@ impl LiveHistoryFixture {
         {
             Box::pin(self.service.document(
                 Some(self.session.clone()),
-                serde_json::from_value(json!({
-                    "operation": "node", "document": self.document, "view": "transcript",
-                    "sequence": expanded.len(), "node": node.id, "generation": node.generation,
-                    "action": "set_expansion", "expanded": true, "rows": 64,
-                    "width": WidthProfile::default(),
-                }))?,
+                PresentationRequest::Node {
+                    request: crate::buffer::NodeRequest {
+                        document: self.document.clone(),
+                        view: ViewId("transcript".into()),
+                        sequence: u64::try_from(expanded.len())?,
+                        node: node.id.0,
+                        generation: node.generation,
+                        action: crate::buffer::NodeAction::SetExpansion { expanded: true },
+                        rows: 64,
+                        width: WidthProfile::default(),
+                    },
+                },
                 &self.sink,
             ))
             .await?;
@@ -1038,7 +1056,7 @@ fn announced_tool(id: &ItemId) -> TestPromptStep {
                 name: "resident_tool".into(),
                 title: "Stream output".into(),
                 semantics: Default::default(),
-                arguments: InspectableArguments::new(json!({})),
+                arguments: InspectableArguments::empty(),
             },
         },
     }

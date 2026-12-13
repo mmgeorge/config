@@ -1,5 +1,6 @@
 use super::*;
 use crate::descriptor;
+use forge_harness::protocol::configuration::ConfigureSession;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::provider::{EventFixtureProvider, HeldTurn, held_provider, recording_provider};
 
@@ -10,10 +11,9 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
     providers.session(crate::with_models(native)?);
     let mut test = Test::new().provider(providers).await?;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            "session.active.configure",
-            json!({"approval_mode":"deny"}),
+            ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Deny),
         )
         .await?;
     let prompt = test
@@ -53,12 +53,16 @@ async fn denied_command(turn: &HeldTurn, index: usize, command: &str) -> Result<
         InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart, SanitizedMessage,
         ToolCompletion, ToolDescriptor, ToolOutcome,
     };
+    #[derive(serde::Serialize)]
+    struct ShellCommand<'a> {
+        command: &'a str,
+    }
     let id = ItemId::new(format!("command-{index}"))?;
     let descriptor = ToolDescriptor {
         semantics: Default::default(),
         name: "shell".into(),
         title: command.into(),
-        arguments: InspectableArguments::new(json!({"command":command})),
+        arguments: InspectableArguments::new(serde_json::to_value(ShellCommand { command })?),
     };
     turn.item(
         &id,
@@ -146,21 +150,16 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
     providers.session(crate::with_models(native.clone())?);
     let mut test = Test::new().provider(providers).await?;
     test.chat("First prompt").await?;
-    let rename = "session.active.rename";
+    use forge_harness::protocol::session::RenameSession;
     test.client
-        .call(
+        .rpc(
             Some(&test.session),
-            rename,
-            json!({"session_id":test.session, "name":"Manual"}),
+            RenameSession::new(&test.session, "Manual"),
         )
         .await?;
-    let stale = json!({"session_id":test.session,"name":"Generated","expected_name":""});
-    assert!(
-        test.client
-            .call(Some(&test.session), rename, stale)
-            .await
-            .is_err()
-    );
+    let mut stale = RenameSession::new(&test.session, "Generated");
+    stale.expected_name = Some(String::new());
+    assert!(test.client.rpc(Some(&test.session), stale).await.is_err());
     assert_eq!(
         test.store
             .load_session(&test.session)?
@@ -198,7 +197,7 @@ async fn child_failure_waits_for_provider_collection() -> Result<()> {
     .with_shutdown(move || gate.clone().hold());
     test.providers.child(native);
     test.client
-        .call(Some(&test.session), START, assignment("fail"))
+        .rpc(Some(&test.session), assignment("fail"))
         .await?;
     collection.entered.notified().await;
     let tasks = test.store.list_agent_task(&test.session)?;

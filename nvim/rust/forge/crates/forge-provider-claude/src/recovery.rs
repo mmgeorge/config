@@ -43,8 +43,10 @@ struct Entry {
     rewound: bool,
     #[serde(default)]
     is_sidechain: bool,
-    message: Option<serde_json::Value>,
-    attachment: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    message: Option<Message>,
+    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    attachment: Option<Attachment>,
 }
 
 impl Entry {
@@ -52,15 +54,27 @@ impl Entry {
     ///
     /// The CLI records a steer it reads between model steps this way, not as its own user entry.
     fn absorbed_command(&self) -> Option<Uuid> {
-        let attachment = self.attachment.as_ref()?;
-        if attachment.get("type").and_then(serde_json::Value::as_str) != Some("queued_command") {
-            return None;
-        }
-        attachment
-            .get("source_uuid")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|id| Uuid::parse_str(id).ok())
+        let Attachment::QueuedCommand { source_uuid } = self.attachment.as_ref()?;
+        Some(*source_uuid)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Attachment {
+    QueuedCommand { source_uuid: Uuid },
+}
+
+#[derive(Deserialize)]
+struct Message {
+    content: Content,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Content {
+    Text(String),
+    Blocks([super::wire::content::TextBlock; 1]),
 }
 
 struct TranscriptBranch {
@@ -299,15 +313,11 @@ fn interrupt_marker(entry: &Entry) -> bool {
     let Some(message) = &entry.message else {
         return false;
     };
-    match &message["content"] {
-        serde_json::Value::String(text) => text == "[Request interrupted by user]",
-        serde_json::Value::Array(blocks) => {
-            blocks.len() == 1
-                && blocks[0].get("text").and_then(serde_json::Value::as_str)
-                    == Some("[Request interrupted by user]")
-        }
-        _ => false,
-    }
+    let text = match &message.content {
+        Content::Text(text) => text,
+        Content::Blocks([block]) => &block.text,
+    };
+    text == "[Request interrupted by user]"
 }
 
 /// Attach a safe local diagnostic to a recovery failure.
@@ -321,7 +331,61 @@ pub(super) fn failure(operation: ProviderOperation, error: anyhow::Error) -> Pro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[derive(Serialize)]
+    #[serde(
+        tag = "type",
+        rename_all = "kebab-case",
+        rename_all_fields = "camelCase"
+    )]
+    enum Record {
+        Assistant {
+            uuid: Uuid,
+            parent_uuid: Option<Uuid>,
+        },
+        User {
+            uuid: Uuid,
+            parent_uuid: Option<Uuid>,
+            message: Option<Body>,
+        },
+        Attachment {
+            uuid: Uuid,
+            parent_uuid: Uuid,
+            attachment: Queue,
+        },
+        LastPrompt {
+            leaf_uuid: Uuid,
+            rewound: bool,
+            cut_uuid: Option<Uuid>,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct Queue {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        source_uuid: Uuid,
+    }
+
+    #[derive(Serialize)]
+    struct Body {
+        content: Marker,
+    }
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Marker {
+        Text(&'static str),
+        Blocks([super::super::wire::content::TextBlock; 1]),
+    }
+
+    fn transcript_lines(records: &[Record]) -> anyhow::Result<String> {
+        Ok(records
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n"))
+    }
 
     /// Inspect a versioned transcript captured across interrupted recovery and reopen.
     #[test]
@@ -333,7 +397,6 @@ mod tests {
         let session = Uuid::new_v4();
         let retained = Uuid::new_v4();
         let stopped = Uuid::new_v4();
-        let marker = Uuid::new_v4();
         let journal = RepairJournal::new(fixture.path(), projects, &session.to_string()).unwrap();
         let intent = RepairIntent {
             scope: InvocationScope::new(
@@ -346,28 +409,47 @@ mod tests {
         };
         journal.save(&intent)?;
         let path = project.join(format!("{session}.jsonl"));
-        let entries = [
-            json!({"type":"assistant","uuid":retained,"parentUuid":null}),
-            json!({"type":"user","uuid":stopped,"parentUuid":retained}),
-            json!({"type":"user","uuid":marker,"parentUuid":stopped,
-                "message":{"content":"[Request interrupted by user]"}}),
-            json!({"type":"last-prompt","leafUuid":marker}),
-        ];
-        let transcript = entries
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let marker = Uuid::new_v4();
+        let transcript = transcript_lines(&[
+            Record::Assistant {
+                uuid: retained,
+                parent_uuid: None,
+            },
+            Record::User {
+                uuid: stopped,
+                parent_uuid: Some(retained),
+                message: None,
+            },
+            Record::User {
+                uuid: marker,
+                parent_uuid: Some(stopped),
+                message: Some(Body {
+                    content: Marker::Text("[Request interrupted by user]"),
+                }),
+            },
+            Record::LastPrompt {
+                leaf_uuid: marker,
+                rewound: false,
+                cut_uuid: None,
+            },
+        ])?;
         std::fs::write(&path, &transcript)?;
         let reopened = journal.load()?.unwrap();
         assert!(
             matches!(journal.status(&reopened)?, RepairStatus::Cut { target, .. } if target == stopped)
         );
-        let foreign = json!({"type":"user","uuid":Uuid::new_v4(),"parentUuid":marker});
+        let foreign = serde_json::to_string(&Record::User {
+            uuid: Uuid::new_v4(),
+            parent_uuid: Some(marker),
+            message: None,
+        })?;
         std::fs::write(&path, format!("{transcript}\n{foreign}\n"))?;
         assert!(journal.status(&reopened).is_err());
-        let cut =
-            json!({"type":"last-prompt","leafUuid":retained,"rewound":true,"cutUuid":stopped});
+        let cut = serde_json::to_string(&Record::LastPrompt {
+            leaf_uuid: retained,
+            rewound: true,
+            cut_uuid: Some(stopped),
+        })?;
         std::fs::write(&path, format!("{transcript}\n{cut}\n"))?;
         assert!(matches!(journal.status(&reopened)?, RepairStatus::Clean));
         journal.clear()?;
@@ -383,11 +465,8 @@ mod tests {
     #[test]
     fn a_steer_absorbed_into_an_interrupted_step_needs_no_cut() -> anyhow::Result<()> {
         let prompt = Uuid::new_v4();
-        let reply = Uuid::new_v4();
         let tool_result = Uuid::new_v4();
         let steer = Uuid::new_v4();
-        let absorbed = Uuid::new_v4();
-        let marker = Uuid::new_v4();
         let intent = RepairIntent {
             scope: InvocationScope::new(
                 forge_provider_api::testing::root_thread("absorbed"),
@@ -397,23 +476,47 @@ mod tests {
             inputs: vec![prompt, steer],
             unanswered: true,
         };
-        let entries = [
-            json!({"type":"user","uuid":prompt,"parentUuid":null}),
-            json!({"type":"assistant","uuid":reply,"parentUuid":prompt}),
-            json!({"type":"user","uuid":tool_result,"parentUuid":reply,
-                "message":{"content":[{"type":"tool_result","tool_use_id":"question"}]}}),
-            json!({"type":"attachment","uuid":absorbed,"parentUuid":tool_result,
-                "attachment":{"type":"queued_command","commandMode":"prompt",
-                    "source_uuid":steer}}),
-            json!({"type":"user","uuid":marker,"parentUuid":absorbed,
-                "message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
-            json!({"type":"last-prompt","leafUuid":marker}),
-        ];
-        let transcript = entries
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let reply = Uuid::new_v4();
+        let absorbed = Uuid::new_v4();
+        let marker = Uuid::new_v4();
+        let transcript = transcript_lines(&[
+            Record::User {
+                uuid: prompt,
+                parent_uuid: None,
+                message: None,
+            },
+            Record::Assistant {
+                uuid: reply,
+                parent_uuid: Some(prompt),
+            },
+            Record::User {
+                uuid: tool_result,
+                parent_uuid: Some(reply),
+                message: None,
+            },
+            Record::Attachment {
+                uuid: absorbed,
+                parent_uuid: tool_result,
+                attachment: Queue {
+                    kind: "queued_command",
+                    source_uuid: steer,
+                },
+            },
+            Record::User {
+                uuid: marker,
+                parent_uuid: Some(absorbed),
+                message: Some(Body {
+                    content: Marker::Blocks([super::super::wire::content::TextBlock {
+                        text: "[Request interrupted by user]".into(),
+                    }]),
+                }),
+            },
+            Record::LastPrompt {
+                leaf_uuid: marker,
+                rewound: false,
+                cut_uuid: None,
+            },
+        ])?;
         assert!(matches!(
             read_branch(transcript.as_bytes(), &intent)?,
             RepairStatus::Clean

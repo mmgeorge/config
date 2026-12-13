@@ -146,7 +146,26 @@ struct EventReceiver {
 
 // Only the in-process provider queue carries these offsets. Durable receipts omit them.
 static NATIVE_WAIT_CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
-const NATIVE_WAIT_FIELD: &str = "native_tool_wait_offsets_ns";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct EventPart {
+    forge_event_part: forge_protocol::transfer::JsonPart,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum QueueFrame {
+    Part(EventPart),
+    Event(Box<ReceivedEnvelope>),
+}
+
+#[derive(serde::Deserialize)]
+struct ReceivedEnvelope {
+    #[serde(flatten)]
+    observation: BoundProviderEvent,
+    failure_message: Option<String>,
+    native_tool_wait_offsets_ns: Option<Vec<(i64, i64)>>,
+}
 
 /// Carry live failure text and timing only on the in-process queue, outside saved event data.
 #[derive(serde::Serialize)]
@@ -189,6 +208,74 @@ impl<'a> QueueEnvelope<'a> {
     }
 }
 
+/// Identify a routing conflict without serializing the event's user content.
+fn event_kind(event: &ProviderEvent) -> &'static str {
+    match event {
+        ProviderEvent::Provider { event } => match event {
+            crate::ProviderConnectionEvent::CapabilitiesChanged(..) => {
+                "provider.capabilities_changed"
+            }
+            crate::ProviderConnectionEvent::Warning(..) => "provider.warning",
+            crate::ProviderConnectionEvent::Unavailable(..) => "provider.unavailable",
+        },
+        ProviderEvent::Thread { event, .. } => match event {
+            crate::ThreadEvent::Error { .. } => "thread.error",
+            crate::ThreadEvent::IdentityResolved(..) => "thread.identity_resolved",
+            crate::ThreadEvent::ContextUsage(..) => "thread.context_usage",
+            crate::ThreadEvent::TerminalsUpdated(..) => "thread.terminals_updated",
+            crate::ThreadEvent::CompactionUpdated { .. } => "thread.compaction_updated",
+        },
+        ProviderEvent::Turn { event, .. } => match event {
+            crate::TurnEvent::Completed(..) => "turn.completed",
+            crate::TurnEvent::Error { .. } => "turn.error",
+            crate::TurnEvent::TodosChanged => "turn.todos_changed",
+            crate::TurnEvent::Started(..) => "turn.started",
+            crate::TurnEvent::Usage(..) => "turn.usage",
+            crate::TurnEvent::ModelResolved(..) => "turn.model_resolved",
+            crate::TurnEvent::InstructionRead(..) => "turn.instruction_read",
+        },
+        ProviderEvent::Item { event, .. } => match event {
+            crate::ItemEvent::Started(start) => match start {
+                crate::ItemStart::UserMessage(..) => "item.started.user_message",
+                crate::ItemStart::AgentMessage(..) => "item.started.agent_message",
+                crate::ItemStart::Reasoning(..) => "item.started.reasoning",
+                crate::ItemStart::CommandExecution(..) => "item.started.command_execution",
+                crate::ItemStart::FileChange(..) => "item.started.file_change",
+                crate::ItemStart::ToolCall(..) => "item.started.tool_call",
+            },
+            crate::ItemEvent::Completed(completion) => match completion {
+                crate::ItemCompletion::UserMessage(..) => "item.completed.user_message",
+                crate::ItemCompletion::AgentMessage(..) => "item.completed.agent_message",
+                crate::ItemCompletion::Reasoning(..) => "item.completed.reasoning",
+                crate::ItemCompletion::CommandExecution(..) => "item.completed.command_execution",
+                crate::ItemCompletion::FileChange(..) => "item.completed.file_change",
+                crate::ItemCompletion::ToolCall(..) => "item.completed.tool_call",
+            },
+            crate::ItemEvent::Message { event } => match event {
+                crate::MessageItemEvent::Classified(..) => "item.message.classified",
+                crate::MessageItemEvent::Delta(..) => "item.message.delta",
+            },
+            crate::ItemEvent::Tool { event } => match event {
+                crate::ToolItemEvent::DescriptorUpdated(..) => "item.tool.descriptor_updated",
+                crate::ToolItemEvent::TitleChanged(..) => "item.tool.title_changed",
+                crate::ToolItemEvent::Input(..) => "item.tool.input",
+                crate::ToolItemEvent::ExecutionStarted => "item.tool.execution_started",
+                crate::ToolItemEvent::Backgrounded => "item.tool.backgrounded",
+                crate::ToolItemEvent::Output(..) => "item.tool.output",
+                crate::ToolItemEvent::Changes(..) => "item.tool.changes",
+            },
+        },
+        ProviderEvent::Agent { event, .. } => match event {
+            crate::AgentEvent::ConversationResolved { .. } => "agent.conversation_resolved",
+            crate::AgentEvent::Lifecycle { event } => match event {
+                crate::AgentLifecycleEvent::Started { .. } => "agent.lifecycle.started",
+                crate::AgentLifecycleEvent::Updated { .. } => "agent.lifecycle.updated",
+                crate::AgentLifecycleEvent::Finished { .. } => "agent.lifecycle.finished",
+            },
+        },
+    }
+}
+
 fn native_wait_offset(at: Instant) -> Option<i64> {
     let origin = *NATIVE_WAIT_CLOCK;
     let nanoseconds = |duration: Duration| i64::try_from(duration.as_nanos()).ok();
@@ -224,18 +311,14 @@ fn native_wait_offsets(event: &ProviderEvent) -> Option<Vec<(i64, i64)>> {
         .collect()
 }
 
-fn decode_envelope(mut value: serde_json::Value) -> Result<BoundProviderEvent, EventDeliveryError> {
-    let message = value
-        .as_object_mut()
-        .and_then(|object| object.remove("failure_message"));
-    let offsets = value
-        .as_object_mut()
-        .and_then(|object| object.remove(NATIVE_WAIT_FIELD));
-    let mut envelope: BoundProviderEvent =
-        serde_json::from_value(value).map_err(EventDeliveryError::transport)?;
-    if let Some(message) = message {
-        let text: String =
-            serde_json::from_value(message).map_err(EventDeliveryError::transport)?;
+/// Restore the live failure and timing evidence carried outside durable event fields.
+fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventDeliveryError> {
+    let ReceivedEnvelope {
+        observation: mut envelope,
+        failure_message,
+        native_tool_wait_offsets_ns: offsets,
+    } = value;
+    if let Some(text) = failure_message {
         match &mut envelope.event {
             ProviderEvent::Thread {
                 event: crate::ThreadEvent::Error { message, .. },
@@ -270,8 +353,6 @@ fn decode_envelope(mut value: serde_json::Value) -> Result<BoundProviderEvent, E
                 "native wait intervals require a terminal event",
             ));
         };
-        let offsets: Vec<(i64, i64)> =
-            serde_json::from_value(offsets).map_err(EventDeliveryError::transport)?;
         let waits = offsets
             .into_iter()
             .map(|(start, finish)| {
@@ -727,25 +808,11 @@ impl ProviderEventSink {
         {
             // Name the misaddressed event and the writer's own scope: the adapter chose the
             // writer, so only this pair shows which of its routing decisions was wrong.
-            let kinds = serde_json::to_value(event)
-                .ok()
-                .map(|encoded| {
-                    let mut kinds = Vec::new();
-                    let mut level = Some(&encoded);
-                    while let Some(current) = level {
-                        if let Some(kind) = current.get("kind").and_then(serde_json::Value::as_str)
-                        {
-                            kinds.push(kind.to_owned());
-                        }
-                        level = current.get("event").filter(|inner| inner.is_object());
-                    }
-                    kinds.join(".")
-                })
-                .unwrap_or_default();
+            let kinds = event_kind(event);
             tracing::warn!(
                 target: "forge::provider",
                 event_name = "provider.ownership_conflict.scope",
-                kind = kinds.as_str(),
+                kind = kinds,
                 thread_id = thread.map(crate::ThreadId::as_str),
                 turn_id = turn.map(crate::TurnId::as_str),
                 admitted_owner = self.scope.thread_id().as_str(),
@@ -1036,7 +1103,9 @@ impl ProviderEventSink {
         } else {
             for part in transfer {
                 self.sender
-                    .send_wait(serde_json::json!({"forge_event_part": part}))
+                    .send_wait(EventPart {
+                        forge_event_part: part,
+                    })
                     .await
                     .map_err(EventDeliveryError::queue)?;
             }
@@ -1141,25 +1210,23 @@ impl ProviderEventSink {
 
 impl EventReceiver {
     fn accept(&mut self, bytes: &[u8]) -> Result<Option<BoundProviderEvent>, EventDeliveryError> {
-        let mut value: serde_json::Value =
+        let frame: QueueFrame =
             serde_json::from_slice(bytes).map_err(EventDeliveryError::transport)?;
-        let Some(part) = value
-            .as_object_mut()
-            .and_then(|envelope| envelope.remove("forge_event_part"))
-        else {
-            if let Some((sequence, count, bytes, payload)) = &self.transfer {
-                return Err(EventDeliveryError::IncompleteTransfer {
-                    received_parts: *sequence,
-                    expected_parts: *count,
-                    received_bytes: payload.len(),
-                    expected_bytes: *bytes,
-                });
+        let part = match frame {
+            QueueFrame::Part(EventPart { forge_event_part }) => forge_event_part,
+            QueueFrame::Event(value) => {
+                if let Some((sequence, count, bytes, payload)) = &self.transfer {
+                    return Err(EventDeliveryError::IncompleteTransfer {
+                        received_parts: *sequence,
+                        expected_parts: *count,
+                        received_bytes: payload.len(),
+                        expected_bytes: *bytes,
+                    });
+                }
+                let event = decode_envelope(*value)?;
+                return self.accept_envelope(event).map(Some);
             }
-            let event = decode_envelope(value)?;
-            return self.accept_envelope(event).map(Some);
         };
-        let part: forge_protocol::transfer::JsonPart =
-            serde_json::from_value(part).map_err(EventDeliveryError::transport)?;
         if part.part_count == 0
             || part.part_count > part.total_bytes
             || part.payload.is_empty()
@@ -1967,13 +2034,15 @@ mod tests {
         };
         let encoded = serde_json::to_string(&observation(1)).unwrap();
         let split = encoded.find('€').unwrap();
-        let part = |sequence, payload| {
-            serde_json::to_vec(&serde_json::json!({"forge_event_part": {
-                "sequence": sequence,
-                "part_count": 2,
-                "total_bytes": encoded.len(),
-                "payload": payload,
-            }}))
+        let part = |sequence, payload: &str| {
+            serde_json::to_vec(&EventPart {
+                forge_event_part: forge_protocol::transfer::JsonPart {
+                    sequence,
+                    part_count: 2,
+                    total_bytes: encoded.len(),
+                    payload: payload.into(),
+                },
+            })
             .unwrap()
         };
         let first = part(0, &encoded[..split]);

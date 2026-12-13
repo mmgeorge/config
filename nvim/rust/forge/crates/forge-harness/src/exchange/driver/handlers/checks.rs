@@ -208,7 +208,10 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.tool_check.stream_failed",
-                    serde_json::json!({"reason":error.to_string(),"update_step":step}),
+                    ExchangeTrace::StepFailure {
+                        reason: error.to_string(),
+                        update_step: step,
+                    },
                 );
             }
         }
@@ -424,9 +427,15 @@ impl ExchangeDriver {
         } = state;
         match wake {
             Some(Ok(completion)) => {
-                trace.record(session_id, "exchange.check.collected", serde_json::json!({
-                        "run_id":completion.run_id,"succeeded":completion.outcome.is_ok(),"update_step":step,
-                    }));
+                trace.record(
+                    session_id,
+                    "exchange.check.collected",
+                    ExchangeTrace::CheckCollected {
+                        run_id: &completion.run_id,
+                        succeeded: completion.outcome.is_ok(),
+                        update_step: step,
+                    },
+                );
                 check_runs.settle(&completion);
                 tracing::info!(target: "forge::harness", event_name = "check_result.collected",
                     session_id, run_id = completion.run_id, succeeded = completion.outcome.is_ok(),
@@ -441,7 +450,10 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.check.collection_lost",
-                    serde_json::json!({"reason":error.to_string(),"update_step":step}),
+                    ExchangeTrace::StepFailure {
+                        reason: error.to_string(),
+                        update_step: step,
+                    },
                 );
             }
             None => {}

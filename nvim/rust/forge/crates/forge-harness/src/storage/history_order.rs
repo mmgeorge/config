@@ -1,8 +1,5 @@
 use anyhow::{Context, Result};
 
-#[cfg(test)]
-use serde_json::Value;
-
 use crate::exchange::{Exchange, ExchangeNode};
 
 use crate::turn::{Turn, TurnItem};
@@ -214,7 +211,7 @@ mod tests {
                 name: "exec".into(),
                 title: "command".into(),
                 semantics: Default::default(),
-                arguments: InspectableArguments::new(Value::Null),
+                arguments: InspectableArguments::absent(),
             })),
         )?;
         let tool_open = crate::exchange::fixture::lifecycle(tool_open);

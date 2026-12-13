@@ -1,6 +1,7 @@
 use super::event_decoder::CopilotEventDecoder;
 use super::request::SdkRequest;
 use super::turn::{CopilotTurnEvent, CopilotTurnEventGuard};
+use super::wire::{Identity, fields};
 use forge_provider_api::completion::ProviderCompletion;
 use forge_provider_api::input::{MessageInput, PromptInput};
 use forge_provider_api::submission::InputReceipt;
@@ -13,7 +14,11 @@ use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use github_copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
 use github_copilot_sdk::session::Session;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+
+#[derive(Default, serde::Deserialize)]
+struct Idle {
+    aborted: bool,
+}
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
@@ -60,7 +65,7 @@ impl NativeToolWaits {
                 self.call_finished = Some(at);
             }
             "tool.execution_start" | "tool.execution_complete" => {
-                let Some(id) = event.data.get("toolCallId").and_then(Value::as_str) else {
+                let Some(id) = fields::<Identity>(&event.data).tool_call_id else {
                     self.incomplete = true;
                     return;
                 };
@@ -358,10 +363,7 @@ pub async fn run(
                     normalize_internal(turn_event.observe(&provider_event), ProviderOperation::TurnStart, ProviderFailureKind::Protocol)?;
                     if provider_event.agent_id.is_none()
                         && provider_event.event_type == "user.message"
-                        && let Some(submission) = provider_event
-                            .data
-                            .get("messageId")
-                            .and_then(Value::as_str)
+                        && let Some(submission) = fields::<Identity>(&provider_event.data).message_id
                             .map(|message| turn_event.accepted_submission(message))
                             .transpose()
                             .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?
@@ -372,10 +374,10 @@ pub async fn run(
                     if provider_event.agent_id.is_none()
                         && provider_event.event_type == "assistant.idle"
                     {
-                        provider_aborted |= provider_event.data.get("aborted").and_then(Value::as_bool) == Some(true);
+                        provider_aborted |= fields::<Idle>(&provider_event.data).aborted;
                     }
                     if completes_exchange(&provider_event) {
-                        let aborted = provider_aborted || provider_event.data.get("aborted").and_then(Value::as_bool) == Some(true);
+                        let aborted = provider_aborted || fields::<Idle>(&provider_event.data).aborted;
                         if decoder.root_address().is_none() && !aborted {
                             continue;
                         }
@@ -693,10 +695,21 @@ mod tests {
             (6, "model.call_start", ""),
             (7, "model.call_finished", ""),
         ] {
-            let event = serde_json::from_value(serde_json::json!({
-                "id": second.to_string(), "type": kind,
-                "timestamp": "2026-11-02T17:33:08Z", "data": {"toolCallId": id},
-            }))?;
+            let event = crate::test_peer::event(
+                &second.to_string(),
+                None,
+                None,
+                kind,
+                "2026-11-02T17:33:08Z",
+                {
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct ToolCall<'a> {
+                        tool_call_id: &'a str,
+                    }
+                    crate::test_peer::encode(ToolCall { tool_call_id: id })
+                },
+            );
             waits.observe(&event, at(second));
         }
         assert_eq!(waits.finish(), Some(vec![(at(1), at(6))]));

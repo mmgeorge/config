@@ -1,7 +1,6 @@
 use super::super::{ExchangeState, PromptMode, Request};
 use super::test_support::{fixture_broker, repository};
 use anyhow::{Context, Result};
-use serde_json::json;
 use std::sync::Arc;
 
 /// Preserve a required tool question's exchange when clarification has released its native waiter.
@@ -141,7 +140,9 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             .dispatch(Request {
                 id: 2,
                 method: "session.active.prompt.submit".into(),
-                params: json!({"text":packet.text}),
+                params: serde_json::to_value(crate::broker::PromptParameters {
+                    text: &packet.text,
+                })?,
             })
             .await;
         assert!(

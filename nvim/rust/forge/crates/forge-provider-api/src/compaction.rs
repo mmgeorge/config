@@ -219,30 +219,112 @@ impl Compaction {
     }
 }
 
+/// Accept a later observation only if the provider omitted the original field.
+fn fill_missing<T>(existing: &mut Option<T>, update: Option<T>) {
+    if existing.is_none() {
+        *existing = update;
+    }
+}
+
+impl CompactionContext {
+    /// Preserve confirmed evidence while filling fields supplied by later notifications.
+    fn retain_missing(&mut self, update: Self) {
+        let Self {
+            current_tokens,
+            token_limit,
+            messages_length,
+            conversation_tokens,
+            system_tokens,
+            tool_definitions_tokens,
+        } = update;
+        fill_missing(&mut self.current_tokens, current_tokens);
+        fill_missing(&mut self.token_limit, token_limit);
+        fill_missing(&mut self.messages_length, messages_length);
+        fill_missing(&mut self.conversation_tokens, conversation_tokens);
+        fill_missing(&mut self.system_tokens, system_tokens);
+        fill_missing(&mut self.tool_definitions_tokens, tool_definitions_tokens);
+    }
+}
+
+impl CompactionUsage {
+    /// Preserve confirmed evidence while filling fields supplied by later notifications.
+    fn retain_missing(&mut self, update: Self) {
+        let Self {
+            billing,
+            input,
+            output,
+            cached_input,
+            cache_write_tokens,
+            duration_ms,
+            model,
+        } = update;
+        fill_missing(&mut self.billing, billing);
+        fill_missing(&mut self.input, input);
+        fill_missing(&mut self.output, output);
+        fill_missing(&mut self.cached_input, cached_input);
+        fill_missing(&mut self.cache_write_tokens, cache_write_tokens);
+        fill_missing(&mut self.duration_ms, duration_ms);
+        fill_missing(&mut self.model, model);
+    }
+}
+
 impl CompactionResult {
     /// Preserve confirmed evidence while filling fields supplied by later notifications.
     pub fn retain_missing(&mut self, update: Self) {
-        fn merge_missing(existing: &mut serde_json::Value, update: serde_json::Value) {
-            match (existing, update) {
-                (serde_json::Value::Object(existing), serde_json::Value::Object(update)) => {
-                    for (name, value) in update {
-                        merge_missing(
-                            existing.entry(name).or_insert(serde_json::Value::Null),
-                            value,
-                        );
-                    }
-                }
-                (existing, update) if existing.is_null() => *existing = update,
-                _ => {}
-            }
+        let Self {
+            context_tokens_before,
+            context_tokens_after,
+            model,
+            before_context,
+            custom_instructions,
+            summary_content,
+            error,
+            pre_compaction_tokens,
+            post_compaction_tokens,
+            tokens_removed,
+            pre_compaction_messages_length,
+            messages_removed,
+            compaction_tokens_used,
+            context_window,
+            conversation_tokens,
+            system_tokens,
+            tool_definitions_tokens,
+            provider_explanation,
+        } = update;
+        fill_missing(&mut self.context_tokens_before, context_tokens_before);
+        fill_missing(&mut self.context_tokens_after, context_tokens_after);
+        fill_missing(&mut self.model, model);
+        if let Some(value) = before_context {
+            self.before_context
+                .get_or_insert_default()
+                .retain_missing(value);
         }
-        let mut retained =
-            serde_json::to_value(&*self).expect("compaction result is JSON serializable");
-        merge_missing(
-            &mut retained,
-            serde_json::to_value(update).expect("compaction result is JSON serializable"),
+        fill_missing(&mut self.custom_instructions, custom_instructions);
+        fill_missing(&mut self.summary_content, summary_content);
+        if let Some(failure) = error {
+            self.error.get_or_insert(failure).retain_missing(failure);
+        }
+        fill_missing(&mut self.pre_compaction_tokens, pre_compaction_tokens);
+        fill_missing(&mut self.post_compaction_tokens, post_compaction_tokens);
+        fill_missing(&mut self.tokens_removed, tokens_removed);
+        fill_missing(
+            &mut self.pre_compaction_messages_length,
+            pre_compaction_messages_length,
         );
-        *self = serde_json::from_value(retained)
-            .expect("merged compaction result preserves field types");
+        fill_missing(&mut self.messages_removed, messages_removed);
+        if let Some(value) = compaction_tokens_used {
+            self.compaction_tokens_used
+                .get_or_insert_default()
+                .retain_missing(value);
+        }
+        if let Some(value) = context_window {
+            self.context_window
+                .get_or_insert_default()
+                .retain_missing(value);
+        }
+        fill_missing(&mut self.conversation_tokens, conversation_tokens);
+        fill_missing(&mut self.system_tokens, system_tokens);
+        fill_missing(&mut self.tool_definitions_tokens, tool_definitions_tokens);
+        fill_missing(&mut self.provider_explanation, provider_explanation);
     }
 }

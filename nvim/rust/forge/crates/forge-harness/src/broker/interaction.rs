@@ -397,8 +397,15 @@ impl HarnessBroker {
                             interaction.set_elicitation(Some(PlanElicitation::new(question)));
                             self.store
                                 .save_interaction_question(interaction, self.clock.now_ms())?;
-                            events.push(self.event("question", json!({"owner":"interaction","plan_id":self.current_plan_id()?,
-                                "exchange_id":interaction.id,"elicitation":interaction.elicitation()}))?);
+                            events.push(self.event(
+                                "question",
+                                QuestionEvent {
+                                    owner: "interaction",
+                                    plan_id: Some(self.current_plan_id()?),
+                                    exchange_id: &interaction.id,
+                                    elicitation: interaction.elicitation(),
+                                },
+                            )?);
                         }
                     }
                     QuestionEffect::Answer(answer) => {
@@ -709,14 +716,21 @@ impl HarnessBroker {
                 self.reconcile_committed_live_interaction(&interaction)?,
             ),
         });
-        self.trace.record(
-            &self.session.id,
-            "turn.state",
-            json!({
-                "exchange_id":interaction.id,"message_id":interaction.input_message_id,
-                "from_state":"queued","to_state":"working",
-            }),
-        );
+        self.trace.record(&self.session.id, "turn.state", {
+            #[derive(Serialize)]
+            struct InputTransition<'a> {
+                exchange_id: &'a str,
+                message_id: &'a Option<String>,
+                from_state: &'static str,
+                to_state: &'static str,
+            }
+            InputTransition {
+                exchange_id: &interaction.id,
+                message_id: &interaction.input_message_id,
+                from_state: "queued",
+                to_state: "working",
+            }
+        });
         if mode == PromptMode::Plan || admission.is_some_and(|value| value.plan_event_id.is_some())
         {
             effects.push(AppliedProviderEvent::Timeline(self.reconcile_timeline()?));
@@ -1120,10 +1134,17 @@ mod receipt_tests {
         let rejected = crate::provider::HostEffectBatch::new(
             1,
             ProviderCompletion {
-                plan_edit: vec![serde_json::from_value(
-                    json!({"plan_id":"plan", "expected_version":1,
-                "plan":{"title":"must not apply"}}),
-                )?],
+                plan_edit: vec![crate::plan::PlanEditRequest {
+                    plan_id: "plan".into(),
+                    expected_version: 1,
+                    mutation: crate::plan::PlanMutation {
+                        plan: Some(crate::plan::PlanFieldPatch {
+                            title: Some("must not apply".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                }],
                 ..Default::default()
             },
         );

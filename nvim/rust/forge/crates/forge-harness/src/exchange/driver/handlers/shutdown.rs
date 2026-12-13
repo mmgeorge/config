@@ -26,7 +26,10 @@ impl ExchangeDriver {
         trace.record(
             session_id,
             "exchange.shutdown.event",
-            serde_json::json!({"event":event.name(),"update_step":step}),
+            ExchangeTrace::Shutdown {
+                event: event.name(),
+                update_step: step,
+            },
         );
         let progress = shutdown
             .as_mut()
@@ -41,7 +44,10 @@ impl ExchangeDriver {
             trace.record(
                 session_id,
                 "exchange.shutdown.stop_failed",
-                serde_json::json!({"update_step":step,"reason":failure.to_string()}),
+                ExchangeTrace::StepFailure {
+                    update_step: step,
+                    reason: failure.to_string(),
+                },
             );
         }
         if let Some(input) = progress.input {
@@ -52,7 +58,10 @@ impl ExchangeDriver {
                 trace.record(
                     session_id,
                     "exchange.shutdown.publication_failed",
-                    serde_json::json!({"update_step":step,"reason":error.to_string()}),
+                    ExchangeTrace::StepFailure {
+                        update_step: step,
+                        reason: error.to_string(),
+                    },
                 );
             }
         }

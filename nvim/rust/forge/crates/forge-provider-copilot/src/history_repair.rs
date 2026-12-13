@@ -97,7 +97,7 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
                 agent_scope: Some(EventsAgentScope::All),
                 cursor: cursor.clone(),
                 max: None,
-                types: Some(serde_json::json!("*")),
+                types: Some(serde_json::Value::from("*")),
                 wait_ms: Some(0),
             })
             .trace_request("session.eventLog.read")
@@ -295,14 +295,10 @@ fn failure(kind: ProviderFailureKind) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// Build persisted protocol events with their native identity intact.
     fn event(id: &str, kind: &str, data: serde_json::Value) -> SessionEvent {
-        serde_json::from_value(
-            json!({"id":id,"type":kind,"timestamp":"2026-10-30T00:00:00Z","data":data}),
-        )
-        .unwrap()
+        crate::test_peer::event(id, None, None, kind, "2026-10-30T00:00:00Z", data)
     }
 
     #[test]
@@ -311,24 +307,28 @@ mod tests {
             event(
                 "prefix",
                 "assistant.message",
-                json!({"messageId":"prefix","content":"done"}),
+                crate::fixture::assistant("prefix", "done", &[]),
             ),
             event(
                 "boundary",
                 "assistant.message",
-                json!({"messageId":"request","content":"","toolRequests":[{"name":"shell","toolCallId":"done"},{"name":"shell","toolCallId":"pending"}]}),
+                crate::fixture::assistant(
+                    "request",
+                    "",
+                    &[("shell", "done"), ("shell", "pending")],
+                ),
             ),
             event(
                 "result",
                 "tool.execution_complete",
-                json!({"toolCallId":"done","success":true}),
+                crate::fixture::completed("done", true),
             ),
         ];
         assert_eq!(incomplete_suffix(&history)?, Some("boundary".into()));
         history.push(event(
             "result2",
             "tool.execution_complete",
-            json!({"toolCallId":"pending","success":false}),
+            crate::fixture::completed("pending", false),
         ));
         assert_eq!(incomplete_suffix(&history)?, None);
         Ok(())
@@ -336,10 +336,7 @@ mod tests {
 
     /// Build a persisted event with its native parent, as Copilot chains each record.
     fn child(id: &str, parent: &str, kind: &str, data: serde_json::Value) -> SessionEvent {
-        serde_json::from_value(json!({
-            "id":id,"parentId":parent,"type":kind,"timestamp":"2026-10-30T00:00:00Z","data":data
-        }))
-        .unwrap()
+        crate::test_peer::event(id, Some(parent), None, kind, "2026-10-30T00:00:00Z", data)
     }
 
     /// Append one turn whose external shell call was interrupted: Copilot records the abort and
@@ -347,60 +344,55 @@ mod tests {
     fn interrupted_shell_turn(history: &mut Vec<SessionEvent>, turn: &str, parent: &str) {
         let id = |name: &str| format!("{turn}-{name}");
         history.extend([
-            child(&id("user"), parent, "user.message", json!({"content":turn})),
+            child(
+                &id("user"),
+                parent,
+                "user.message",
+                crate::fixture::user(turn),
+            ),
             child(
                 &id("start"),
                 &id("user"),
                 "assistant.turn_start",
-                json!({"turnId":"0"}),
+                crate::test_peer::turn("0"),
             ),
             child(
                 &id("request"),
                 &id("start"),
                 "assistant.message",
-                json!({"messageId":id("request"),"content":"","toolRequests":[{"name":"powershell","toolCallId":id("call")}]}),
+                crate::fixture::assistant(&id("request"), "", &[("powershell", &id("call"))]),
             ),
             child(
                 &id("tool"),
                 &id("request"),
                 "tool.execution_start",
-                json!({"toolCallId":id("call"),"toolName":"powershell"}),
+                crate::fixture::started(&id("call"), "powershell", None),
             ),
             child(
                 &id("external"),
                 &id("tool"),
                 "external_tool.requested",
-                json!({"requestId":id("external")}),
+                crate::fixture::external(&id("external")),
             ),
             child(
                 &id("abort"),
                 &id("external"),
                 "abort",
-                json!({"reason":"user_initiated"}),
+                crate::fixture::abort(),
             ),
             child(
                 &id("released"),
                 &id("abort"),
                 "external_tool.completed",
-                json!({"requestId":id("external")}),
+                crate::fixture::external(&id("external")),
             ),
             child(
                 &id("end"),
                 &id("released"),
                 "assistant.turn_end",
-                json!({"turnId":"0"}),
+                crate::test_peer::turn("0"),
             ),
         ]);
-    }
-
-    /// Build a delegated agent's event, which Copilot chains into the same parent sequence as
-    /// the main agent's events.
-    fn delegated(id: &str, parent: &str, kind: &str, data: serde_json::Value) -> SessionEvent {
-        serde_json::from_value(json!({
-            "id":id,"parentId":parent,"agentId":"search-agent","type":kind,
-            "timestamp":"2026-10-30T00:00:00Z","data":data
-        }))
-        .unwrap()
     }
 
     /// A delegated call that an abort closed while its agent was starting is settled history.
@@ -410,89 +402,76 @@ mod tests {
     /// on to answer a later request after the abort.
     #[test]
     fn delegated_call_interrupted_during_agent_startup_needs_no_repair() -> Result<()> {
-        let history = vec![
+        use crate::{fixture as input, test_peer::turn};
+        let delegated = |id: &str, parent: &str, kind: &str, data| {
+            let mut event = child(id, parent, kind, data);
+            event.agent_id = Some("search-agent".into());
+            event
+        };
+        let history = [
             child(
                 "request",
                 "root",
                 "user.message",
-                json!({"content":"Draft the plan"}),
+                input::user("Draft the plan"),
             ),
-            child(
-                "start",
-                "request",
-                "assistant.turn_start",
-                json!({"turnId":"0"}),
-            ),
+            child("start", "request", "assistant.turn_start", turn("0")),
             child(
                 "declare",
                 "start",
                 "assistant.message",
-                json!({"messageId":"m1","content":"I have the rule.","toolRequests":[
-                    {"name":"view","toolCallId":"view"},
-                    {"name":"search_code_subagent","toolCallId":"search"}
-                ]}),
+                input::assistant(
+                    "m1",
+                    "I have the rule.",
+                    &[("view", "view"), ("search_code_subagent", "search")],
+                ),
             ),
             child(
                 "search-start",
                 "declare",
                 "tool.execution_start",
-                json!({"toolCallId":"search","toolName":"search_code_subagent"}),
+                input::started("search", "search_code_subagent", None),
             ),
             delegated(
                 "agent-started",
                 "search-start",
                 "subagent.started",
-                json!({"toolCallId":"search","agentName":"search","agentDisplayName":"Search","agentDescription":"search"}),
+                input::agent_start("search"),
             ),
             child(
                 "view-done",
                 "agent-started",
                 "tool.execution_complete",
-                json!({"toolCallId":"view","success":true}),
+                input::completed("view", true),
             ),
             delegated(
                 "agent-request",
                 "view-done",
                 "user.message",
-                json!({"content":"Find how orders are represented"}),
+                input::user("Find how orders are represented"),
             ),
             delegated(
                 "agent-turn",
                 "agent-request",
                 "assistant.turn_start",
-                json!({"turnId":"0"}),
+                turn("0"),
             ),
-            child(
-                "abort",
-                "agent-turn",
-                "abort",
-                json!({"reason":"user_initiated"}),
-            ),
-            child("end", "abort", "assistant.turn_end", json!({"turnId":"0"})),
+            child("abort", "agent-turn", "abort", input::abort()),
+            child("end", "abort", "assistant.turn_end", turn("0")),
             child(
                 "later",
                 "end",
                 "user.message",
-                json!({"content":"Start the goal"}),
+                input::user("Start the goal"),
             ),
-            child(
-                "later-start",
-                "later",
-                "assistant.turn_start",
-                json!({"turnId":"0"}),
-            ),
+            child("later-start", "later", "assistant.turn_start", turn("0")),
             child(
                 "later-answer",
                 "later-start",
                 "assistant.message",
-                json!({"messageId":"m2","content":"Working on it"}),
+                input::assistant("m2", "Working on it", &[]),
             ),
-            child(
-                "later-end",
-                "later-answer",
-                "assistant.turn_end",
-                json!({"turnId":"0"}),
-            ),
+            child("later-end", "later-answer", "assistant.turn_end", turn("0")),
         ];
         assert_eq!(repair_cut(&history)?, None);
         Ok(())
@@ -509,42 +488,47 @@ mod tests {
                 "later-user",
                 "second-end",
                 "user.message",
-                json!({"content":"later"}),
+                crate::fixture::user("later"),
             ),
             child(
                 "later-start",
                 "later-user",
                 "assistant.turn_start",
-                json!({"turnId":"0"}),
+                crate::test_peer::turn("0"),
             ),
             child(
                 "later-answer",
                 "later-start",
                 "assistant.message",
-                json!({"messageId":"later-answer","content":"done"}),
+                crate::fixture::assistant("later-answer", "done", &[]),
             ),
             child(
                 "later-end",
                 "later-answer",
                 "assistant.turn_end",
-                json!({"turnId":"0"}),
+                crate::test_peer::turn("0"),
             ),
         ]);
         assert_eq!(incomplete_suffix(&history)?, None);
         // A trailing call that no abort closed is still repaired, at its own declaration.
         history.extend([
-            child("tail-user", "later-end", "user.message", json!({"content":"tail"})),
+            child(
+                "tail-user",
+                "later-end",
+                "user.message",
+                crate::fixture::user("tail"),
+            ),
             child(
                 "tail-start",
                 "tail-user",
                 "assistant.turn_start",
-                json!({"turnId":"0"}),
+                crate::test_peer::turn("0"),
             ),
             child(
                 "tail-request",
                 "tail-start",
                 "assistant.message",
-                json!({"messageId":"tail-request","content":"","toolRequests":[{"name":"powershell","toolCallId":"tail-call"}]}),
+                crate::fixture::assistant("tail-request", "", &[("powershell", "tail-call")]),
             ),
         ]);
         assert_eq!(incomplete_suffix(&history)?, Some("tail-request".into()));
@@ -554,76 +538,90 @@ mod tests {
     /// Cut a dangling request as a whole until the request has produced completed work.
     #[test]
     fn repair_cuts_only_the_unanswered_suffix() -> Result<()> {
+        use crate::{
+            fixture as input,
+            test_peer::{encode, turn},
+        };
+        use github_copilot_sdk::session_events::{
+            HookEndData, HookStartData, SessionModelChangeData,
+        };
         let mut history = vec![
-            child(
-                "answered",
-                "root",
-                "user.message",
-                json!({"content":"first"}),
-            ),
+            child("answered", "root", "user.message", input::user("first")),
             child(
                 "answer",
                 "answered",
                 "assistant.message",
-                json!({"messageId":"m1","content":"done"}),
+                input::assistant("m1", "done", &[]),
             ),
-            child(
-                "answer-end",
-                "answer",
-                "assistant.turn_end",
-                json!({"turnId":"0"}),
-            ),
+            child("answer-end", "answer", "assistant.turn_end", turn("0")),
+        ];
+        assert_eq!(repair_cut(&history)?, None);
+        history.extend([
             child(
                 "request",
                 "answer-end",
                 "user.message",
-                json!({"content":"Find the parser"}),
+                input::user("Find the parser"),
             ),
-            child(
-                "start",
-                "request",
-                "assistant.turn_start",
-                json!({"turnId":"1"}),
-            ),
+            child("start", "request", "assistant.turn_start", turn("1")),
             child(
                 "hook",
                 "start",
                 "hook.start",
-                json!({"hookInvocationId":"h","hookType":"userPromptSubmitted","input":{}}),
+                encode(HookStartData {
+                    hook_invocation_id: "h".into(),
+                    hook_type: "userPromptSubmitted".into(),
+                    ..Default::default()
+                }),
             ),
             child(
                 "hook-end",
                 "hook",
                 "hook.end",
-                json!({"hookInvocationId":"h","hookType":"userPromptSubmitted","success":true}),
+                encode(HookEndData {
+                    hook_invocation_id: "h".into(),
+                    hook_type: "userPromptSubmitted".into(),
+                    success: true,
+                    ..Default::default()
+                }),
             ),
             child(
                 "resume",
                 "hook-end",
                 "session.model_change",
-                json!({"newModel":"gpt-5"}),
+                encode(SessionModelChangeData {
+                    new_model: "gpt-5".into(),
+                    ..Default::default()
+                }),
             ),
-        ];
-        assert_eq!(repair_cut(&history[..3])?, None);
+        ]);
         assert_eq!(repair_cut(&history)?, Some("request".into()));
-        history.push(child("read", "resume", "assistant.message",
-            json!({"messageId":"m2","content":"","toolRequests":[{"name":"view","toolCallId":"view"}]})));
+        history.push(child(
+            "read",
+            "resume",
+            "assistant.message",
+            input::assistant("m2", "", &[("view", "view")]),
+        ));
         history.push(child(
             "reading",
             "read",
             "tool.execution_start",
-            json!({"toolCallId":"view","toolName":"view"}),
+            input::started("view", "view", None),
         ));
         assert_eq!(repair_cut(&history)?, Some("request".into()));
         history.push(child(
             "read-done",
             "reading",
             "tool.execution_complete",
-            json!({"toolCallId":"view","success":true}),
+            input::completed("view", true),
         ));
         assert_eq!(repair_cut(&history)?, None);
-        history.push(child("delegate", "read-done", "assistant.message",
-            json!({"messageId":"m3","content":"","toolRequests":[{"name":"search_code_subagent","toolCallId":"search"}]})));
+        history.push(child(
+            "delegate",
+            "read-done",
+            "assistant.message",
+            input::assistant("m3", "", &[("search_code_subagent", "search")]),
+        ));
         assert_eq!(repair_cut(&history)?, Some("delegate".into()));
         Ok(())
     }
@@ -635,12 +633,12 @@ mod tests {
             event(
                 "boundary",
                 "assistant.message",
-                json!({"messageId":"request","content":"","toolRequests":[{"name":"shell","toolCallId":"pending"}]}),
+                crate::fixture::assistant("request", "", &[("shell", "pending")]),
             ),
             event(
                 "later",
                 "user.message",
-                json!({"content":"keep this input"}),
+                crate::fixture::user("keep this input"),
             ),
         ];
         assert!(

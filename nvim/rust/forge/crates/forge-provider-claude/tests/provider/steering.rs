@@ -20,8 +20,11 @@ async fn tracked_steers_report_consumption_before_their_answer() {
     let deferred: ScriptedReply = |uuids| {
         // A queued follow-up supersedes the previous native result.
         let mut superseded = result_success();
-        superseded["is_error"] = json!(true);
-        superseded["errors"] = json!(["superseded failure"]);
+        superseded.turn_result().is_error = true;
+        superseded
+            .turn_result()
+            .errors
+            .push("superseded failure".into());
         let mut frames = vec![
             lifecycle(&uuids[1], "queued"),
             lifecycle(&uuids[0], "completed"),

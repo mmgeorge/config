@@ -270,15 +270,16 @@ mod tests {
             reported_duration_ms: None,
             cause: None,
         };
+        let owner = TurnOwner {
+            session_id: "session",
+            exchange_id: "1",
+            turn_id: "1",
+        };
         assert!(turn::record::settle(
             &transaction,
-            TurnOwner {
-                session_id: "session",
-                exchange_id: "1",
-                turn_id: "1"
-            },
+            owner,
             103,
-            Some(&turn::fixture::collected(&original, 103)?),
+            Some(&turn::fixture::collected(owner, &original, 103)?),
             &original,
         )?);
         transaction.commit()?;

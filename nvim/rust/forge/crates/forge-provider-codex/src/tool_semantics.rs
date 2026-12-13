@@ -1,7 +1,28 @@
 use super::decode::{CodexToolDescriptor, NativeToolKind};
 use forge_provider_api::tool::{InspectableArguments, ToolDescriptor, ToolSemantics};
-use serde_json::Value;
+use serde::Deserialize;
 use std::borrow::Cow;
+
+#[derive(Deserialize, Default)]
+struct ToolArguments<'a> {
+    cwd: Option<&'a str>,
+    workdir: Option<&'a str>,
+    #[serde(borrow)]
+    command: Option<CommandArgument<'a>>,
+    cmd: Option<&'a str>,
+    #[serde(rename = "commandLine")]
+    command_line: Option<&'a str>,
+    #[serde(rename = "CommandLine")]
+    windows_command_line: Option<&'a str>,
+    shell: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CommandArgument<'a> {
+    Script(&'a str),
+    Other(serde::de::IgnoredAny),
+}
 
 /// Resolve a native descriptor against the current tool and own only a changed result.
 ///
@@ -30,12 +51,8 @@ pub(super) fn normalize_descriptor(
     {
         arguments = Cow::Owned(decoded);
     }
-    let string = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| arguments.get(*key).and_then(Value::as_str))
-            .map(str::to_owned)
-    };
-    let directory = string(&["cwd", "workdir"]);
+    let fields = ToolArguments::deserialize(arguments.as_ref()).unwrap_or_default();
+    let directory = fields.cwd.or(fields.workdir).map(str::to_owned);
     let semantic_name = name
         .split('(')
         .next()
@@ -45,8 +62,15 @@ pub(super) fn normalize_descriptor(
         .next()
         .unwrap_or(name)
         .to_ascii_lowercase();
-    let command = string(&["command", "cmd", "commandLine", "CommandLine"])
-        .or_else(|| (kind == NativeToolKind::Command).then(|| title.clone()));
+    let command = match fields.command {
+        Some(CommandArgument::Script(script)) => Some(script),
+        _ => fields
+            .cmd
+            .or(fields.command_line)
+            .or(fields.windows_command_line),
+    }
+    .map(str::to_owned)
+    .or_else(|| (kind == NativeToolKind::Command).then(|| title.clone()));
     let semantics = if let Some(text) = command.filter(|_| {
         kind == NativeToolKind::Command
             || matches!(
@@ -54,22 +78,24 @@ pub(super) fn normalize_descriptor(
                 "bash" | "powershell" | "shell" | "exec_command" | "run_shell_command"
             )
     }) {
-        let mut shell = string(&["shell"]).or_else(|| match semantic_name.as_str() {
-            "bash" | "powershell" => Some(semantic_name.clone()),
-            _ => None,
-        });
+        let mut shell = fields
+            .shell
+            .map(str::to_owned)
+            .or_else(|| match semantic_name.as_str() {
+                "bash" | "powershell" => Some(semantic_name.clone()),
+                _ => None,
+            });
         let mut text = text;
         // A command item carries its argv joined with POSIX quoting, as its approval does; read it
         // the way approval does so the row shows the launched script rather than its launcher.
         if kind == NativeToolKind::Command {
-            let fallback;
-            let params = if arguments.get("command").is_some() {
-                arguments.as_ref()
+            let script = if fields.command.is_some() {
+                super::approval::provider_command(&arguments, true).ok()
             } else {
-                fallback = serde_json::json!({ "command": text });
-                &fallback
+                forge_shell::command::command_from_posix_arguments(&text)
+                    .map(|(script, shell)| (script, Some(shell)))
             };
-            if let Ok((script, script_shell)) = super::approval::provider_command(params, true) {
+            if let Some((script, script_shell)) = script {
                 text = script;
                 shell = script_shell
                     .and_then(shell_name)
@@ -160,14 +186,22 @@ mod tests {
             [System.IO.File]::WriteAllText('notes/wave.txt', 'wave', [System.Text.UTF8Encoding]::new($false))";
         let launcher = r"C:\Users\person\AppData\Local\Microsoft\WindowsApps\pwsh.exe";
         let joined = shlex::try_join([launcher, "-Command", script]).unwrap();
+        #[derive(serde::Serialize)]
+        struct Command {
+            command: String,
+            cwd: &'static str,
+        }
         let descriptor = normalize_descriptor(
             CodexToolDescriptor {
                 name: "commandExecution",
                 title: joined.clone(),
-                arguments: Cow::Owned(serde_json::json!({
-                    "command": joined,
-                    "cwd": "workspace",
-                })),
+                arguments: Cow::Owned(
+                    serde_json::to_value(Command {
+                        command: joined,
+                        cwd: "workspace",
+                    })
+                    .unwrap(),
+                ),
                 arguments_supplied: true,
             },
             NativeToolKind::Command,

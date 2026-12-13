@@ -1,8 +1,8 @@
 use anyhow::Result;
 use forge_harness::{
     plan::{
-        PlanElicitation, PlanQuestion, PlanQuestionResponse, PlanQuestionSet, PlanRecord,
-        PlanReview, PlanState,
+        PlanElicitation, PlanQuestion, PlanQuestionResponse, PlanQuestionSet, PlanReview,
+        PlanState,
         state_machine::{PlanEvent, PlanStateMachine},
     },
     session::{ApprovalMode, ResolutionSource},
@@ -10,11 +10,8 @@ use forge_harness::{
 
 #[test]
 fn rejected_event_leaves_the_clock_and_pending_question_unchanged() -> Result<()> {
-    let mut plan: PlanRecord = serde_json::from_value(serde_json::json!({
-        "id": "plan", "session_id": "session", "request": "Choose a name",
-        "state": "generating", "working_path": "", "model_revision": 0,
-        "user_revision": 0, "created_at_ms": 1, "updated_at_ms": 1
-    }))?;
+    let mut plan = super::persistence::draft("plan", "session")?;
+    plan.request = "Choose a name".into();
     let pending = PlanElicitation::new(PlanQuestionSet {
         id: "naming".into(),
         questions: vec![PlanQuestion {
@@ -41,11 +38,38 @@ fn rejected_event_leaves_the_clock_and_pending_question_unchanged() -> Result<()
 
 #[test]
 fn input_timeout_preserves_confirmed_answers_and_marks_automatic_fallbacks() {
-    let questions: PlanQuestionSet = serde_json::from_value(serde_json::json!({"id":"choices","questions":[
-        {"id":"confirmed","header":"Confirmed","question":"Which format?","options":[{"label":"A","description":"A"},{"label":"B","description":"B"}]},
-        {"id":"default","header":"Default","question":"Which option?","options":[{"label":"First","description":"First"},{"label":"Second (Recommended)","description":"Second"}]},
-        {"id":"freeform","header":"Freeform","question":"What name?","options":[]}
-    ]})).unwrap();
+    let choice = |id: &str, header: &str, question: &str, options: &[(&str, &str)]| PlanQuestion {
+        id: id.into(),
+        header: header.into(),
+        question: question.into(),
+        allow_freeform: true,
+        options: options
+            .iter()
+            .map(|(label, description)| forge_plan::PlanQuestionOption {
+                label: (*label).into(),
+                description: (*description).into(),
+                recommended: false,
+            })
+            .collect(),
+    };
+    let questions = PlanQuestionSet {
+        id: "choices".into(),
+        questions: vec![
+            choice(
+                "confirmed",
+                "Confirmed",
+                "Which format?",
+                &[("A", "A"), ("B", "B")],
+            ),
+            choice(
+                "default",
+                "Default",
+                "Which option?",
+                &[("First", "First"), ("Second (Recommended)", "Second")],
+            ),
+            choice("freeform", "Freeform", "What name?", &[]),
+        ],
+    };
     let mut elicitation = PlanElicitation::new(questions.normalize().unwrap());
     elicitation
         .answer(

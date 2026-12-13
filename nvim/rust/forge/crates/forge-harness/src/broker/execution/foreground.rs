@@ -578,9 +578,13 @@ impl ForegroundTransaction {
             trace.record(
                 session,
                 "host_effect.lifecycle",
-                json!({"scope":request.scope,
-                "call_id":request.call_id,"batch_revision":request.batch.revision,
-                "stage":"rejected","outcome":"retired"}),
+                HostEffectTrace {
+                    scope: &request.scope,
+                    call_id: &request.call_id,
+                    batch_revision: request.batch.revision,
+                    stage: "rejected",
+                    outcome: "retired",
+                },
             );
             request.reject(ProviderError::Cancelled);
         }
@@ -780,11 +784,17 @@ impl HarnessBroker {
         self.trace.record(
             &self.session.id,
             "lua.rpc.received",
-            json!({ "request_id": request.id, "method": request.method }),
+            RequestStarted {
+                request_id: request.id,
+                method: &request.method,
+            },
         );
         self.record_plan_trace(
             "request_received",
-            json!({ "request_id": request.id, "method": request.method }),
+            RequestStarted {
+                request_id: request.id,
+                method: &request.method,
+            },
         );
     }
 
@@ -796,22 +806,31 @@ impl HarnessBroker {
             }
             self.record_plan_trace(
                 "request_failed",
-                json!({ "request_id": id, "code": failure.code }),
+                RequestFailed {
+                    request_id: id,
+                    code: &failure.code,
+                },
             );
             self.trace.record(
                 &self.session.id,
                 "lua.rpc.failed",
-                json!({ "request_id": id, "code": failure.code }),
+                RequestFailed {
+                    request_id: id,
+                    code: &failure.code,
+                },
             );
         } else {
             self.trace.record(
                 &self.session.id,
                 "lua.rpc.completed",
-                json!({ "request_id": id }),
+                RequestCompleted { request_id: id },
             );
             self.record_plan_trace(
                 "request_succeeded",
-                json!({ "request_id": id, "event_count": result.event.len() }),
+                RequestPublication {
+                    request_id: id,
+                    event_count: result.event.len(),
+                },
             );
         }
     }
@@ -821,11 +840,20 @@ impl HarnessBroker {
             return;
         }
         let code = crate::broker::request_failure_code(error);
-        self.record_plan_trace("request_failed", json!({ "request_id": id, "code": code }));
+        self.record_plan_trace(
+            "request_failed",
+            RequestFailed {
+                request_id: id,
+                code,
+            },
+        );
         self.trace.record(
             &self.session.id,
             "lua.rpc.failed",
-            json!({ "request_id": id, "code": code }),
+            RequestFailed {
+                request_id: id,
+                code,
+            },
         );
     }
 }

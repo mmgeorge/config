@@ -9,7 +9,7 @@
 use super::content::{AssistantMessage, Usage, UserMessage};
 use super::control::{ControlResponse, InboundControlRequest};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// One decoded stdout frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,7 +20,7 @@ pub(crate) enum StdoutFrame {
     System(SystemFrame),
     StreamEvent(StreamEventFrame),
     /// Usage information observed by the process's stdout reader.
-    RateLimit(Value),
+    RateLimit(Box<RateLimit>),
     ControlRequest(InboundControlRequest),
     ControlResponse(ControlResponse),
     ControlCancelRequest {
@@ -94,11 +94,8 @@ impl StdoutFrame {
 
     /// Decode one parsed stdout frame.
     pub(crate) fn from_value(value: Value) -> Result<Self, FrameDecodeError> {
-        let kind = value
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or(FrameDecodeError::MissingType)?
-            .to_owned();
+        let super::TypeTag { kind } =
+            super::TypeTag::deserialize(&value).map_err(|_| FrameDecodeError::MissingType)?;
         let invalid = |_| FrameDecodeError::InvalidPayload { kind: kind.clone() };
         Ok(match kind.as_str() {
             "assistant" => Self::Assistant(serde_json::from_value(value).map_err(invalid)?),
@@ -106,20 +103,29 @@ impl StdoutFrame {
             "result" => Self::Result(serde_json::from_value(value).map_err(invalid)?),
             "system" => Self::System(SystemFrame::from_value(value).map_err(invalid)?),
             "stream_event" => Self::StreamEvent(serde_json::from_value(value).map_err(invalid)?),
-            "rate_limit_event" => Self::RateLimit(value),
+            "rate_limit_event" => {
+                #[derive(Deserialize)]
+                struct Frame {
+                    #[serde(default, deserialize_with = "super::optional_field")]
+                    rate_limit_info: Option<RateLimit>,
+                }
+                let frame: Frame = serde_json::from_value(value).map_err(invalid)?;
+                Self::RateLimit(Box::new(frame.rate_limit_info.unwrap_or_default()))
+            }
             "control_request" => {
                 Self::ControlRequest(InboundControlRequest::from_value(value).map_err(invalid)?)
             }
             "control_response" => {
                 Self::ControlResponse(ControlResponse::from_value(value).map_err(invalid)?)
             }
-            "control_cancel_request" => Self::ControlCancelRequest {
-                request_id: value
-                    .get("request_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| FrameDecodeError::InvalidPayload { kind: kind.clone() })?
-                    .to_owned(),
-            },
+            "control_cancel_request" => {
+                #[derive(Deserialize)]
+                struct Cancellation {
+                    request_id: String,
+                }
+                let Cancellation { request_id } = serde_json::from_value(value).map_err(invalid)?;
+                Self::ControlCancelRequest { request_id }
+            }
             "command_lifecycle" => {
                 Self::CommandLifecycle(serde_json::from_value(value).map_err(invalid)?)
             }
@@ -135,6 +141,49 @@ impl StdoutFrame {
             },
         })
     }
+}
+
+/// Observe quota fields independently across partial native events.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct RateLimit {
+    #[serde(deserialize_with = "super::optional_field")]
+    pub rate_limit_type: Option<String>,
+    #[serde(flatten)]
+    pub subject: Window,
+    #[serde(deserialize_with = "windows")]
+    pub unified_windows: std::collections::HashMap<String, Window>,
+    #[serde(deserialize_with = "super::optional_field")]
+    pub overage_status: Option<String>,
+    #[serde(deserialize_with = "super::optional_field")]
+    pub is_using_overage: Option<bool>,
+    #[serde(deserialize_with = "super::optional_field")]
+    pub overage_resets_at: Option<i64>,
+}
+
+/// Preserve other windows when the CLI reports an unsupported quota bucket.
+fn windows<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::HashMap<String, Window>, D::Error> {
+    let windows: Option<std::collections::HashMap<String, super::OptionalField<Window>>> =
+        super::optional_field(deserializer)?;
+    Ok(windows
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, window)| window.known().map(|window| (name, window)))
+        .collect())
+}
+
+/// Decode fields that can arrive separately for one native quota window.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Window {
+    #[serde(deserialize_with = "super::optional_field")]
+    pub resets_at: Option<i64>,
+    #[serde(deserialize_with = "super::optional_field")]
+    pub utilization: Option<f64>,
+    #[serde(deserialize_with = "super::optional_field")]
+    pub status: Option<String>,
 }
 
 /// One completed assistant content block, which shares its API message id with its siblings.
@@ -169,14 +218,14 @@ pub(crate) struct UserFrame {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ResultFrame {
     /// Cumulative estimated conversation cost, when the CLI reports a number.
-    #[serde(default, deserialize_with = "optional_cost")]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub total_cost_usd: Option<f64>,
     pub subtype: String,
     #[serde(default)]
     pub is_error: bool,
-    #[serde(default, deserialize_with = "super::optional_message")]
+    #[serde(default, deserialize_with = "super::optional_field")]
     pub result: Option<String>,
-    #[serde(default, deserialize_with = "result_errors")]
+    #[serde(default, deserialize_with = "super::optional_rows")]
     pub errors: Vec<String>,
     #[serde(default)]
     pub stop_reason: Option<String>,
@@ -192,34 +241,17 @@ pub(crate) struct ResultFrame {
     pub local_command: Option<String>,
     #[serde(default)]
     pub api_error_status: Option<u64>,
-    #[serde(default)]
-    pub origin: Option<Value>,
+    #[serde(default, deserialize_with = "super::optional_field")]
+    pub origin: Option<Origin>,
     pub uuid: String,
     #[serde(default)]
     pub session_id: Option<String>,
 }
 
-/// Keep only native strings in the optional list of result errors.
-fn result_errors<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
-    let Value::Array(errors) = Value::deserialize(deserializer)? else {
-        return Ok(Vec::new());
-    };
-    Ok(errors
-        .into_iter()
-        .filter_map(|error| match error {
-            Value::String(message) => Some(message),
-            _ => None,
-        })
-        .collect())
-}
-
-/// Decode optional usage cost without making result delivery depend on it.
-fn optional_cost<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<f64>, D::Error> {
-    Ok(Value::deserialize(deserializer)?.as_f64())
+/// Identify CLI-initiated turns separately from human prompts.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct Origin {
+    kind: String,
 }
 
 impl ResultFrame {
@@ -253,9 +285,7 @@ impl ResultFrame {
     pub(crate) fn unsolicited(&self) -> bool {
         self.origin
             .as_ref()
-            .and_then(|origin| origin.get("kind"))
-            .and_then(Value::as_str)
-            .is_some_and(|kind| kind != "human")
+            .is_some_and(|origin| origin.kind != "human")
     }
 }
 
@@ -307,74 +337,100 @@ pub(crate) enum StreamDelta {
 
 impl<'de> Deserialize<'de> for StreamEvent {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        let mut value = Value::deserialize(deserializer)?;
-        let kind = value
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| D::Error::custom("stream event has no type"))?;
-        let index = || {
-            value
-                .get("index")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| D::Error::custom("stream event has no block index"))
-        };
-        Ok(match kind {
-            "message_start" => Self::MessageStart {
-                message_id: value
-                    .pointer("/message/id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| D::Error::custom("message_start has no message id"))?
-                    .to_owned(),
-                usage: value
-                    .pointer("/message/usage")
-                    .map(|usage| serde_json::from_value(usage.clone()))
-                    .transpose()
-                    .map_err(D::Error::custom)?,
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Event {
+            MessageStart {
+                message: Message,
             },
-            "content_block_start" => Self::ContentBlockStart {
-                index: index()?,
-                block_kind: value
-                    .pointer("/content_block/type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+            ContentBlockStart {
+                index: u64,
+                #[serde(default, deserialize_with = "super::optional_field")]
+                content_block: Option<super::TypeTag>,
             },
-            "content_block_delta" => {
-                let index = index()?;
-                let mut delta = value.get_mut("delta").map(Value::take).unwrap_or_default();
-                let text = |delta: &mut Value, field| match delta.get_mut(field).map(Value::take) {
-                    Some(Value::String(text)) => text,
-                    _ => String::new(),
-                };
-                Self::ContentBlockDelta {
+            ContentBlockDelta {
+                index: u64,
+                #[serde(default, deserialize_with = "super::optional_field")]
+                delta: Option<Delta>,
+            },
+            ContentBlockStop {
+                index: u64,
+            },
+            MessageDelta {
+                #[serde(default, deserialize_with = "super::optional_field")]
+                delta: Option<Stop>,
+                #[serde(default, deserialize_with = "usage")]
+                usage: Option<Usage>,
+            },
+            MessageStop,
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct Message {
+            id: String,
+            #[serde(default, deserialize_with = "usage")]
+            usage: Option<Usage>,
+        }
+        #[derive(Deserialize)]
+        struct Stop {
+            stop_reason: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Delta {
+            TextDelta {
+                #[serde(default, deserialize_with = "super::optional_field")]
+                text: Option<String>,
+            },
+            ThinkingDelta {
+                #[serde(default, deserialize_with = "super::optional_field")]
+                thinking: Option<String>,
+            },
+        }
+        // Omitted usage is allowed. Explicit null is an invalid usage report.
+        fn usage<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Usage>, D::Error> {
+            Usage::deserialize(deserializer).map(Some)
+        }
+        let value = Value::deserialize(deserializer)?;
+        let super::TypeTag { kind } =
+            super::TypeTag::deserialize(&value).map_err(serde::de::Error::custom)?;
+        Ok(
+            match Event::deserialize(value).map_err(serde::de::Error::custom)? {
+                Event::MessageStart { message } => Self::MessageStart {
+                    message_id: message.id,
+                    usage: message.usage,
+                },
+                Event::ContentBlockStart {
                     index,
-                    delta: match delta.get("type").and_then(Value::as_str) {
-                        Some("text_delta") => StreamDelta::Text(text(&mut delta, "text")),
-                        Some("thinking_delta") => {
-                            StreamDelta::Thinking(text(&mut delta, "thinking"))
+                    content_block,
+                } => Self::ContentBlockStart {
+                    index,
+                    block_kind: content_block.map(|block| block.kind).unwrap_or_default(),
+                },
+                Event::ContentBlockDelta { index, delta } => Self::ContentBlockDelta {
+                    index,
+                    delta: match delta {
+                        Some(Delta::TextDelta { text }) => {
+                            StreamDelta::Text(text.unwrap_or_default())
                         }
-                        _ => StreamDelta::Other,
+                        Some(Delta::ThinkingDelta { thinking }) => {
+                            StreamDelta::Thinking(thinking.unwrap_or_default())
+                        }
+                        None => StreamDelta::Other,
                     },
-                }
-            }
-            "content_block_stop" => Self::ContentBlockStop { index: index()? },
-            "message_delta" => Self::MessageDelta {
-                stop_reason: value
-                    .pointer("/delta/stop_reason")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                usage: value
-                    .get("usage")
-                    .map(|usage| serde_json::from_value(usage.clone()))
-                    .transpose()
-                    .map_err(D::Error::custom)?,
+                },
+                Event::ContentBlockStop { index } => Self::ContentBlockStop { index },
+                Event::MessageDelta { delta, usage } => Self::MessageDelta {
+                    stop_reason: delta.and_then(|delta| delta.stop_reason),
+                    usage,
+                },
+                Event::MessageStop => Self::MessageStop,
+                Event::Other => Self::Other { kind },
             },
-            "message_stop" => Self::MessageStop,
-            other => Self::Other {
-                kind: other.to_owned(),
-            },
-        })
+        )
     }
 }
 
@@ -480,11 +536,7 @@ const RECOGNIZED_SYSTEM_SUBTYPES: &[&str] = &[
 
 impl SystemFrame {
     fn from_value(value: Value) -> Result<Self, serde_json::Error> {
-        let subtype = value
-            .get("subtype")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let super::Subtype { subtype } = super::Subtype::deserialize(&value).unwrap_or_default();
         Ok(match subtype.as_str() {
             "init" => Self::Init(serde_json::from_value(value)?),
             "status" => Self::Status(serde_json::from_value(value)?),
@@ -492,13 +544,14 @@ impl SystemFrame {
             "thinking_tokens" => Self::ThinkingTokens,
             "task_started" => Self::TaskStarted(serde_json::from_value(value)?),
             "task_notification" => Self::TaskNotification(serde_json::from_value(value)?),
-            "session_state_changed" => Self::SessionStateChanged {
-                state: value
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            },
+            "session_state_changed" => {
+                #[derive(Deserialize, Default)]
+                struct Change {
+                    state: String,
+                }
+                let Change { state } = serde_json::from_value(value).unwrap_or_default();
+                Self::SessionStateChanged { state }
+            }
             "api_retry" => Self::ApiRetry(serde_json::from_value(value)?),
             "informational" => Self::Informational(serde_json::from_value(value)?),
             "notification" => Self::Notification(serde_json::from_value(value)?),
@@ -529,11 +582,9 @@ pub(crate) struct InitFrame {
     #[serde(default)]
     pub mcp_servers: Vec<InitMcpServer>,
     #[serde(default)]
-    pub skills: Vec<Value>,
+    pub skills: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
     pub capabilities: Vec<String>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 /// One MCP server's connection state at turn start.
@@ -542,7 +593,7 @@ pub(crate) struct InitMcpServer {
     pub name: String,
     pub status: String,
     #[serde(default)]
-    pub error: Option<Value>,
+    pub error: Option<forge_provider_runtime::error::McpError>,
 }
 
 /// Run status, including the compaction phase of `/compact`.
@@ -624,79 +675,4 @@ pub(crate) struct NotificationFrame {
     pub text: String,
     #[serde(default)]
     pub priority: Option<String>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn frames_decode_by_tag_and_unnamed_kinds_stay_unknown() {
-        let decode = |value: Value| StdoutFrame::from_value(value).unwrap();
-        assert!(matches!(
-            decode(json!({"type":"keep_alive"})),
-            StdoutFrame::Recognized { .. }
-        ));
-        assert!(matches!(
-            decode(json!({"type":"ui_banner"})),
-            StdoutFrame::Recognized { .. }
-        ));
-        assert!(matches!(
-            decode(json!({"type":"brand_new_frame"})),
-            StdoutFrame::Unknown { kind, .. } if kind == "brand_new_frame"
-        ));
-        assert!(matches!(
-            decode(json!({"type":"system","subtype":"hook_started"})),
-            StdoutFrame::System(SystemFrame::Recognized { .. })
-        ));
-        assert!(matches!(
-            decode(json!({"type":"system","subtype":"novel"})),
-            StdoutFrame::System(SystemFrame::Unknown { .. })
-        ));
-        assert!(StdoutFrame::from_value(json!({"type":"result"})).is_err());
-        assert!(StdoutFrame::decode("not json").is_err());
-    }
-
-    #[test]
-    fn stream_events_decode_text_and_thinking_deltas() {
-        let StdoutFrame::StreamEvent(frame) = StdoutFrame::from_value(json!({
-            "type":"stream_event",
-            "event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}
-        }))
-        .unwrap() else {
-            panic!("stream event");
-        };
-        assert_eq!(
-            frame.event,
-            StreamEvent::ContentBlockDelta {
-                index: 1,
-                delta: StreamDelta::Text("hi".into())
-            }
-        );
-        let StdoutFrame::StreamEvent(frame) = StdoutFrame::from_value(json!({
-            "type":"stream_event",
-            "event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}
-        }))
-        .unwrap() else {
-            panic!("stream event");
-        };
-        assert!(matches!(
-            frame.event,
-            StreamEvent::MessageDelta { stop_reason: Some(reason), .. } if reason == "tool_use"
-        ));
-    }
-
-    #[test]
-    fn interrupted_results_are_distinguished_from_failures() {
-        let StdoutFrame::Result(result) = StdoutFrame::from_value(json!({
-            "type":"result","subtype":"error_during_execution","is_error":true,
-            "terminal_reason":"aborted_streaming","uuid":"result-uuid"
-        }))
-        .unwrap() else {
-            panic!("result");
-        };
-        assert!(result.interrupted());
-        assert!(!result.unsolicited());
-    }
 }

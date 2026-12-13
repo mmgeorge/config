@@ -100,15 +100,56 @@ fn main() -> Result<()> {
             "tests/new.rs".into(),
             "// Planned integration test file.\n".into(),
         );
-        design.document.tests = serde_json::from_value(serde_json::json!([
-            {"file":"src/change.rs","cases":[
-                {"name":"combat::tests::new_case","change":"new","description":"Adds a scenario."},
-                {"name":"combat::tests::changed_case","change":"modified","description":"Updates a long scenario whose full expected result remains readable when the diff wraps across multiple screen rows in a narrow window."},
-                {"name":"history::removed_case","change":"removed","description":"Removes obsolete coverage."},
-                {"name":"combat::tests::reused_case","change":"reused","description":"Preserves current coverage."}]},
-            {"file":"tests/new.rs","cases":[{"name":"new_file_case","change":"new","description":"Covers a new test file."}]},
-            {"file":"tests/reused.rs","cases":[{"name":"reused_file_case","change":"reused","description":"Keeps a separate existing suite."}]}
-        ]))?;
+        use forge_plan::{PlanTestChange, PlanTestFile, design::test_selection::PlanTestCase};
+        let case = |name: &str, change, description: &str| PlanTestCase {
+            name: name.into(),
+            target: None,
+            change,
+            description: description.into(),
+        };
+        design.document.tests = vec![
+            PlanTestFile {
+                file: "src/change.rs".into(),
+                cases: vec![
+                    case(
+                        "combat::tests::new_case",
+                        PlanTestChange::New,
+                        "Adds a scenario.",
+                    ),
+                    case(
+                        "combat::tests::changed_case",
+                        PlanTestChange::Modified,
+                        "Updates a long scenario whose full expected result remains readable when the diff wraps across multiple screen rows in a narrow window.",
+                    ),
+                    case(
+                        "history::removed_case",
+                        PlanTestChange::Removed,
+                        "Removes obsolete coverage.",
+                    ),
+                    case(
+                        "combat::tests::reused_case",
+                        PlanTestChange::Reused,
+                        "Preserves current coverage.",
+                    ),
+                ],
+            },
+            PlanTestFile {
+                file: "tests/new.rs".into(),
+                cases: vec![case(
+                    "new_file_case",
+                    PlanTestChange::New,
+                    "Covers a new test file.",
+                )],
+            },
+            PlanTestFile {
+                file: "tests/reused.rs".into(),
+                cases: vec![case(
+                    "reused_file_case",
+                    PlanTestChange::Reused,
+                    "Keeps a separate existing suite.",
+                )],
+            },
+        ];
     }
     if arguments[4] == "flows" {
         design.document.flows = "## Restart input\n\nRuns on a fresh R input and restores the base and combat state.\n\n```mermaid\nflowchart TD\n    input([Fresh R input]) --> restart[restart_round]\n    restart --> reset[reset_combat]\n    reset --> old{old combat entities exist?}\n    old -->|yes| remove[remove old entities]\n```\n".into();

@@ -16,10 +16,10 @@ pub(crate) use event_store::pending_messages;
 pub(crate) use event_store::prepare_pending_steering;
 pub(crate) use event_store::question as event_questions;
 pub(crate) use event_store::{
-    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, SavedTranscriptTarget,
-    render_resident_compaction,
+    DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, render_resident_compaction,
 };
 pub use event_store::{IndexedFileChanges, IndexedPlanPatch};
+pub use event_store::{SavedTranscriptDetail, SavedTranscriptTarget};
 mod history_checkpoint;
 mod history_compaction;
 pub(crate) use history_compaction::{
@@ -57,7 +57,7 @@ mod terminal;
 pub(crate) mod thread;
 pub(crate) use state::exclusive_file_lock;
 pub(crate) use task::{
-    ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAmendmentHistory,
+    ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAcceptance, PlanAmendmentHistory,
     PlanArtifactGuard, PlanSubmissionHistory, TaskEffects,
 };
 pub(crate) use terminal::{TerminalCommit, TerminalDisposition};
@@ -148,21 +148,21 @@ pub fn distinct_cause_message(error: &anyhow::Error) -> String {
 }
 
 /// Saved conversation and its picker metadata.
-#[derive(Serialize)]
-pub(crate) struct ListedSession {
+#[derive(Debug, serde::Deserialize, Serialize)]
+pub struct ListedSession {
     /// Saved conversation metadata.
     #[serde(flatten)]
-    pub(crate) session: HarnessSession,
+    pub session: HarnessSession,
     /// When the latest exchange closed, or when the session was created.
-    pub(crate) last_activity_at_ms: i64,
+    pub last_activity_at_ms: i64,
     /// Number of plan artifacts available in the session's artifact list.
-    pub(crate) artifact_count: i64,
+    pub artifact_count: i64,
     /// Whether the session has an exchange, inherited history, or a pending prompt.
-    pub(crate) has_conversation: bool,
+    pub has_conversation: bool,
     /// Whether the user pinned this session in the picker.
-    pub(crate) pinned: bool,
+    pub pinned: bool,
     /// Whether the user archived this session in the picker.
-    pub(crate) archived: bool,
+    pub archived: bool,
 }
 
 /// Bind editor authority to the operating-system lock held by this runtime.

@@ -1,8 +1,8 @@
+use super::import::{ImportedServer, ImportedTransport, NativeValues};
 use crate::provider::ResourceScope;
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::session::{McpLaunch, McpTransport};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -102,7 +102,7 @@ pub(crate) struct ServerResource {
     /// Records the configured transport independently of live availability.
     pub(crate) transport: ServerTransport,
     #[serde(skip)]
-    definition: Value,
+    definition: ServerDefinition,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -146,26 +146,45 @@ impl ResolvedLaunch {
     }
 }
 
+#[derive(Clone)]
+enum ServerDefinition {
+    Imported(ImportedServer),
+    Rulesync(RulesyncServer),
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(default)]
+struct RulesyncServer {
+    #[serde(rename = "type")]
+    transport: Option<String>,
+    targets: Vec<String>,
+    tools: Option<Vec<String>>,
+    timeout: Option<u64>,
+    cwd: Option<std::path::PathBuf>,
+    command: Option<String>,
+    args: Vec<String>,
+    url: Option<String>,
+    #[serde(rename = "envVars")]
+    environment: Vec<String>,
+    env: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    http_headers: BTreeMap<String, String>,
+    env_http_headers: BTreeMap<String, String>,
+    bearer_token_env_var: Option<String>,
+}
+
 impl ServerResource {
     /// Validate an imported launch definition without resolving credential references.
     pub(crate) fn imported(
         id: String,
         name: String,
         source: String,
-        definition: Value,
+        definition: ImportedServer,
     ) -> Result<Self> {
-        let transport = definition["type"]
-            .as_str()
-            .unwrap_or(if definition["url"].is_string() {
-                "http"
-            } else {
-                "stdio"
-            });
-        let transport = match transport {
-            "stdio" => ServerTransport::Stdio,
-            "http" => ServerTransport::Http,
-            "sse" => ServerTransport::Sse,
-            _ => anyhow::bail!("unsupported MCP transport {transport}"),
+        let transport = match definition.transport {
+            ImportedTransport::Stdio { .. } => ServerTransport::Stdio,
+            ImportedTransport::Http { .. } => ServerTransport::Http,
+            ImportedTransport::Sse { .. } => ServerTransport::Sse,
         };
         Ok(Self {
             id,
@@ -173,48 +192,23 @@ impl ServerResource {
             source,
             scope: None,
             transport,
-            targets: definition["targets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|target| target.as_str().map(str::to_owned))
-                .collect(),
-            definition,
+            targets: definition.targets.clone().unwrap_or_default(),
+            definition: ServerDefinition::Imported(definition),
         })
     }
 
     /// Resolve credentials into a typed, ephemeral launch request.
     pub(crate) fn launch(&self) -> Result<McpLaunch> {
-        let timeout = self
-            .definition
-            .get("timeout")
-            .map(|value| {
-                value
-                    .as_u64()
-                    .map(std::time::Duration::from_millis)
-                    .context("MCP timeout must be a nonnegative integer in milliseconds")
-            })
-            .transpose()?;
-        let working_directory = self
-            .definition
-            .get("cwd")
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(std::path::PathBuf::from)
-                    .context("MCP working directory must be text")
-            })
-            .transpose()?;
-        let tools = self
-            .definition
-            .get("tools")
-            .map(|value| {
-                let names = serde_json::from_value::<Vec<String>>(value.clone())
-                    .context("MCP tool selection must be an array of names")?;
-                Ok::<_, anyhow::Error>(forge_provider_api::session::McpToolSelection::from_names(
-                    names,
-                )?)
-            })
+        let (timeout, working_directory, tools) = match &self.definition {
+            ServerDefinition::Imported(server) => (None, None, server.tools.clone()),
+            ServerDefinition::Rulesync(server) => (
+                server.timeout.map(std::time::Duration::from_millis),
+                server.cwd.clone(),
+                server.tools.clone(),
+            ),
+        };
+        let tools = tools
+            .map(forge_provider_api::session::McpToolSelection::from_names)
             .transpose()?;
         Ok(McpLaunch {
             name: self.name.clone(),
@@ -225,115 +219,94 @@ impl ServerResource {
         })
     }
 
-    /// Resolve credential references without constructing a native provider payload.
+    /// Resolve only the selected launch, using one native snapshot for its secret references.
     fn resolve(&self) -> Result<ResolvedLaunch> {
-        let definition = &self.definition;
-        let mut native = super::import::NativeValues::default();
-        native.validate(&self.name, definition)?;
-        let mut environment = BTreeMap::<String, String>::new();
-        for name in definition["envVars"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            environment.insert(
-                name.into(),
-                std::env::var(name).with_context(|| {
-                    format!("MCP {} requires environment variable {name}", self.name)
-                })?,
-            );
-        }
-        for (name, value) in definition["env"].as_object().into_iter().flatten() {
-            environment.insert(
-                name.clone(),
-                expand(
-                    value
-                        .as_str()
-                        .context("MCP environment value must be text")?,
-                )?,
-            );
-        }
-        for (name, reference) in definition["native_env"].as_object().into_iter().flatten() {
-            environment.insert(name.clone(), native.resolve(reference)?);
-        }
-        let remote: fn(RemoteLaunch) -> ResolvedLaunch = match self.transport {
-            ServerTransport::Stdio => {
-                let command = definition["command"]
-                    .as_str()
-                    .context("stdio MCP command missing")?;
-                let argument = if let Some(reference) = definition["native_args"].as_array() {
-                    reference
-                        .iter()
-                        .map(|reference| native.resolve(reference))
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    serde_json::from_value(definition.get("args").cloned().unwrap_or(json!([])))?
-                };
-                return Ok(ResolvedLaunch::Stdio {
-                    command: command.into(),
-                    argument,
-                    environment,
-                });
-            }
-            ServerTransport::Http => ResolvedLaunch::Http,
-            ServerTransport::Sse => ResolvedLaunch::Sse,
+        let mut native = NativeValues::default();
+        let environment_variable = |name: &str| {
+            std::env::var(name)
+                .with_context(|| format!("MCP {} requires environment variable {name}", self.name))
         };
-        let mut headers = BTreeMap::<String, String>::new();
-        for key in ["headers", "http_headers"] {
-            for (name, value) in definition[key].as_object().into_iter().flatten() {
-                headers.insert(
-                    name.clone(),
-                    expand(value.as_str().context("MCP header value must be text")?)?,
-                );
+        let mut environment = BTreeMap::new();
+        let mut headers = BTreeMap::new();
+        let (url, header_variables, bearer) = match &self.definition {
+            ServerDefinition::Imported(server) => {
+                native.validate(&self.name, server)?;
+                for name in &server.environment {
+                    environment.insert(name.clone(), environment_variable(name)?);
+                }
+                for (name, reference) in server.native_env.iter().flatten() {
+                    environment.insert(name.clone(), native.resolve(reference)?);
+                }
+                let url = match &server.transport {
+                    ImportedTransport::Stdio {
+                        command,
+                        native_args,
+                        ..
+                    } => {
+                        let argument = native_args
+                            .iter()
+                            .map(|reference| native.resolve(reference))
+                            .collect::<Result<_>>()?;
+                        return Ok(ResolvedLaunch::Stdio {
+                            command: command.clone(),
+                            argument,
+                            environment,
+                        });
+                    }
+                    ImportedTransport::Http { native_url }
+                    | ImportedTransport::Sse { native_url } => native.resolve(native_url)?,
+                };
+                for (name, reference) in server.native_headers.iter().flatten() {
+                    headers.insert(name.clone(), native.resolve(reference)?);
+                }
+                (
+                    url,
+                    server.env_http_headers.as_ref(),
+                    server.bearer_token_env_var.as_deref(),
+                )
             }
+            ServerDefinition::Rulesync(server) => {
+                for name in &server.environment {
+                    environment.insert(name.clone(), environment_variable(name)?);
+                }
+                for (name, value) in &server.env {
+                    environment.insert(name.clone(), expand(value)?);
+                }
+                if matches!(self.transport, ServerTransport::Stdio) {
+                    return Ok(ResolvedLaunch::Stdio {
+                        command: server
+                            .command
+                            .clone()
+                            .context("stdio MCP command missing")?,
+                        argument: server.args.clone(),
+                        environment,
+                    });
+                }
+                for (name, value) in server.headers.iter().chain(&server.http_headers) {
+                    headers.insert(name.clone(), expand(value)?);
+                }
+                (
+                    server.url.clone().context("HTTP MCP URL missing")?,
+                    Some(&server.env_http_headers),
+                    server.bearer_token_env_var.as_deref(),
+                )
+            }
+        };
+        for (name, reference) in header_variables.into_iter().flatten() {
+            headers.insert(name.clone(), environment_variable(reference)?);
         }
-        for (name, reference) in definition["native_headers"]
-            .as_object()
-            .into_iter()
-            .flatten()
-        {
-            headers.insert(name.clone(), native.resolve(reference)?);
-        }
-        for (name, value) in definition["env_http_headers"]
-            .as_object()
-            .into_iter()
-            .flatten()
-        {
-            let reference = value
-                .as_str()
-                .context("MCP header reference must be text")?;
-            headers.insert(
-                name.clone(),
-                std::env::var(reference).with_context(|| {
-                    format!(
-                        "MCP {} requires environment variable {reference}",
-                        self.name
-                    )
-                })?,
-            );
-        }
-        if let Some(name) = definition["bearer_token_env_var"].as_str() {
+        if let Some(name) = bearer {
             headers.insert(
                 "Authorization".into(),
-                format!(
-                    "Bearer {}",
-                    std::env::var(name).with_context(|| format!(
-                        "MCP {} requires environment variable {name}",
-                        self.name
-                    ))?
-                ),
+                format!("Bearer {}", environment_variable(name)?),
             );
         }
-        let url = if let Some(reference) = definition.get("native_url") {
-            native.resolve(reference)?
-        } else {
-            definition["url"]
-                .as_str()
-                .context("HTTP MCP URL missing")?
-                .to_owned()
-        };
-        Ok(remote(RemoteLaunch { url, headers }))
+        let launch = RemoteLaunch { url, headers };
+        Ok(match self.transport {
+            ServerTransport::Http => ResolvedLaunch::Http(launch),
+            ServerTransport::Sse => ResolvedLaunch::Sse(launch),
+            ServerTransport::Stdio => unreachable!("stdio returned its command"),
+        })
     }
 }
 
@@ -438,22 +411,36 @@ impl ResourceCatalog {
             } else {
                 source_identity
             };
-            let catalog: Value = serde_json::from_slice(&std::fs::read(&source)?)
+            #[derive(Deserialize)]
+            struct Catalog {
+                #[serde(default, rename = "mcpServers")]
+                servers: BTreeMap<String, RulesyncServer>,
+            }
+            let catalog: Catalog = serde_json::from_slice(&std::fs::read(&source)?)
                 .with_context(|| format!("read Rulesync MCP source {}", source.display()))?;
-            for (name, definition) in catalog["mcpServers"].as_object().into_iter().flatten() {
+            for (name, definition) in catalog.servers {
                 let identity = format!("{source_identity}\0{name}");
                 let id = format!(
                     "rulesync:{}",
                     hex::encode(Sha256::digest(identity.as_bytes()))
                 );
-                let mut server = ServerResource::imported(
+                let transport = match definition.transport.as_deref() {
+                    Some("stdio") => ServerTransport::Stdio,
+                    Some("http") => ServerTransport::Http,
+                    Some("sse") => ServerTransport::Sse,
+                    None if definition.url.is_some() => ServerTransport::Http,
+                    None => ServerTransport::Stdio,
+                    Some(transport) => anyhow::bail!("unsupported MCP transport {transport}"),
+                };
+                server_list.push(ServerResource {
                     id,
-                    name.clone(),
-                    source.display().to_string(),
-                    definition.clone(),
-                )?;
-                server.scope = Some(scope);
-                server_list.push(server);
+                    name,
+                    source: source.display().to_string(),
+                    scope: Some(scope),
+                    transport,
+                    targets: definition.targets.clone(),
+                    definition: ServerDefinition::Rulesync(definition),
+                });
             }
         }
         Ok(server_list)

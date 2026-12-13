@@ -109,10 +109,6 @@ impl CheckAdapter for RustFormatAdapter {
     fn kind(&self) -> &'static str {
         "rust_format"
     }
-
-    fn evidence_identity(&self) -> serde_json::Value {
-        serde_json::json!(self.options)
-    }
 }
 
 #[async_trait::async_trait]

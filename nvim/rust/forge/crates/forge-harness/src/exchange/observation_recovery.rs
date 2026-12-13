@@ -237,10 +237,24 @@ impl ObservationRecovery {
                         }
                     }
                     Err(error) if lease.inbox.ready_for_replacement().unwrap_or(false) => {
-                        services.publications.publish(forge_protocol::message::SessionEvent {
-                            session_id: services.observer.session_id().into(), event: "provider_event".into(),
-                            payload: serde_json::json!({"kind":"error","code":"recovered_observation_failure","text":error.to_string()}),
-                        }, None).map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
+                        services
+                            .publications
+                            .publish(
+                                forge_protocol::message::SessionEvent {
+                                    session_id: services.observer.session_id().into(),
+                                    event: "provider_event".into(),
+                                    payload: serde_json::to_value(
+                                        crate::exchange::notification::ProviderDiagnostic {
+                                            code: Some("recovered_observation_failure"),
+                                            text: &error.to_string(),
+                                            data: None,
+                                        },
+                                    )
+                                    .expect("provider diagnostic is serializable"),
+                                },
+                                None,
+                            )
+                            .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
                     }
                     Err(_) => return Err(ProviderLifecycleFailure::ObservationUnavailable),
                 }

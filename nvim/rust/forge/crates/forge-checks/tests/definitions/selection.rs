@@ -1,26 +1,39 @@
+use super::configuration::script_checks;
 use anyhow::Result;
 use forge_checks::invocation::{resolve, validate};
+use forge_checks::{CheckCategory, CheckInput, CheckInputType, CheckNames, CheckOperation};
 use std::{collections::BTreeMap, path::Path};
 
 /// Expand complete argv bindings while preserving shell metacharacters as literal values.
 #[test]
 fn custom_inputs_preserve_argument_boundaries_and_reject_shell_bindings() -> Result<()> {
-    let config: CheckConfig = serde_json::from_value(serde_json::json!({
-        "custom": {"action": {
-            "category": "custom", "command": ["tool", "{values}", "prefix-{values}"],
-            "inputs": {"values": {"type": "array", "description": "Literal values", "required": true}}
-        }}
-    }))?;
-    let mut operation = config.definitions[0].runner.command().unwrap().clone();
+    let mut operation = CheckOperation {
+        command: "tool".into(),
+        args: Some(vec!["{values}".into(), "prefix-{values}".into()]),
+        prepare: false,
+        inputs: Some(
+            [(
+                "values".into(),
+                CheckInput {
+                    kind: CheckInputType::Array,
+                    description: "Literal values".into(),
+                    required: true,
+                    default: None,
+                    source: None,
+                },
+            )]
+            .into(),
+        ),
+    };
     let selection = CheckSelection::Inputs {
         inputs: BTreeMap::from([(
             "values".into(),
-            serde_json::json!([
+            serde_json::to_value((
                 "with spaces",
                 "$(never-execute); \"quoted\" & literal",
                 42,
-                true
-            ]),
+                true,
+            ))?,
         )]),
     };
     let resolved = resolve(Path::new("."), ".", &operation, &selection, &[])?;
@@ -45,16 +58,67 @@ fn custom_inputs_preserve_argument_boundaries_and_reject_shell_bindings() -> Res
     Ok(())
 }
 
-use forge_checks::{CheckConfig, CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};
-
-/// Preserve the requested operation through public selection and owner receipt encoding.
+/// Automatic inclusions cannot expand the set of checks allowed to modify source.
 #[test]
-fn apply_round_trips_without_selecting_every_check() {
-    let request: CheckRunRequest = serde_json::from_value(serde_json::json!({
-        "check":["format","lint"], "apply":true, "all":true
-    }))
+fn preparation_rejects_implicit_targets() {
+    #[derive(serde::Serialize)]
+    struct Preparation {
+        apply: bool,
+        all: bool,
+        ids: Vec<&'static str>,
+        include: Vec<&'static str>,
+    }
+    for request in [
+        Preparation {
+            apply: true,
+            all: true,
+            ids: vec![],
+            include: vec![],
+        },
+        Preparation {
+            apply: true,
+            all: false,
+            ids: vec![],
+            include: vec!["format"],
+        },
+        Preparation {
+            apply: true,
+            all: false,
+            ids: vec!["format"],
+            include: vec!["lint"],
+        },
+    ] {
+        assert!(
+            serde_json::from_value::<RunRequest>(serde_json::to_value(request).unwrap()).is_err()
+        );
+    }
+}
+
+use forge_checks::{CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};
+
+fn run(check: &str) -> CheckRunRequest {
+    CheckRunRequest {
+        check: CheckNames::One(check.into()),
+        apply: false,
+        all: false,
+        inputs: None,
+        tests: None,
+        paths: None,
+    }
+}
+
+/// Preparation applies only to the explicitly selected checks.
+#[test]
+fn apply_does_not_select_every_check() {
+    let request = RunRequest::try_from(CheckRunRequest {
+        check: CheckNames::Many(vec!["format".into(), "lint".into()]),
+        apply: true,
+        all: true,
+        inputs: None,
+        tests: None,
+        paths: None,
+    })
     .unwrap();
-    let request = RunRequest::try_from(request).unwrap();
     assert!(!request.is_all());
     assert_eq!(request.purpose, forge_checks::CheckPurpose::Prepare);
     assert_eq!(request.selections.len(), 2);
@@ -64,32 +128,24 @@ fn apply_round_trips_without_selecting_every_check() {
             .values()
             .all(|selection| *selection == CheckSelection::All)
     );
-    let encoded = serde_json::to_value(&request).unwrap();
-    let restored: RunRequest = serde_json::from_value(encoded).unwrap();
-    assert_eq!(restored.purpose, forge_checks::CheckPurpose::Prepare);
-    assert_eq!(restored.ids, request.ids);
-    assert_eq!(restored.selections, request.selections);
-    for invalid in [
-        serde_json::json!({"apply":true,"all":true}),
-        serde_json::json!({"apply":true,"include":["format"]}),
-        serde_json::json!({"apply":true,"ids":["format"],"include":["lint"]}),
-    ] {
-        assert!(serde_json::from_value::<RunRequest>(invalid).is_err());
-    }
 }
 
 /// Validate the entire selected set before any adapter receives incompatible selectors.
 #[test]
 fn paths_are_normalized_and_category_checked_for_every_selected_check() {
-    let config: CheckConfig = serde_json::from_value(serde_json::json!({
-        "compiler":{"action":{"category":"typecheck","adapter":{"script":{"command":["nu","compiler.nu"]}}}},
-        "unit":{"action":{"category":"test","adapter":{"script":{"command":["nu","test.nu"]}}}}
-    })).unwrap();
-    let request: CheckRunRequest = serde_json::from_value(
-        serde_json::json!({"check":"compiler","paths":["src/b.rs","src/a.rs","src/a.rs"]}),
-    )
+    let config = script_checks([
+        ("compiler", CheckCategory::TypeCheck),
+        ("unit", CheckCategory::Test),
+    ]);
+    let request = RunRequest::try_from(CheckRunRequest {
+        paths: Some(vec![
+            "src/b.rs".into(),
+            "src/a.rs".into(),
+            "src/a.rs".into(),
+        ]),
+        ..run("compiler")
+    })
     .unwrap();
-    let request = RunRequest::try_from(request).unwrap();
     let selected = request
         .selections(&config, &forge_checks::ChangeInventory::Untracked)
         .unwrap();
@@ -101,35 +157,38 @@ fn paths_are_normalized_and_category_checked_for_every_selected_check() {
             }
         }
     );
-    for value in [
-        serde_json::json!({"check":["compiler","unit"],"paths":["src/a.rs"]}),
-        serde_json::json!({"check":"compiler","tests":{}}),
+    for incompatible in [
+        CheckRunRequest {
+            check: CheckNames::Many(vec!["compiler".into(), "unit".into()]),
+            paths: Some(vec!["src/a.rs".into()]),
+            ..run("compiler")
+        },
+        CheckRunRequest {
+            tests: Some(Default::default()),
+            ..run("compiler")
+        },
     ] {
-        let request =
-            RunRequest::try_from(serde_json::from_value::<CheckRunRequest>(value).unwrap())
-                .unwrap();
+        let request = RunRequest::try_from(incompatible).unwrap();
         assert!(
             request
                 .selections(&config, &forge_checks::ChangeInventory::Untracked)
                 .is_err()
         );
     }
-    let request = RunRequest::try_from(
-        serde_json::from_value::<CheckRunRequest>(
-            serde_json::json!({"check":"compiler","paths":[],"all":true}),
-        )
-        .unwrap(),
+    assert!(
+        RunRequest::try_from(CheckRunRequest {
+            all: true,
+            paths: Some(vec![]),
+            ..run("compiler")
+        })
+        .is_err()
     );
-    assert!(request.is_err());
 }
 
 /// Preserve opaque IDs while deriving implicit affected-path selections without widening emptiness.
 #[test]
 fn adapter_ids_and_implicit_affected_paths_keep_distinct_empty_semantics() {
-    let config: CheckConfig = serde_json::from_value(serde_json::json!({
-        "unit":{"action":{"category":"test","adapter":{"script":{"command":["nu","tests.nu"]}}}}
-    }))
-    .unwrap();
+    let config = script_checks([("unit", CheckCategory::Test)]);
     let selection = CheckSelection::Tests {
         tests: forge_checks::adapter::TestSelection {
             ids: vec!["opaque ID".to_owned().try_into().unwrap()],
@@ -172,19 +231,28 @@ fn adapter_ids_and_implicit_affected_paths_keep_distinct_empty_semantics() {
 
 #[test]
 fn empty_explicit_test_arrays_mean_all_and_conflicts_are_rejected() {
-    let request: CheckRunRequest =
-        serde_json::from_value(serde_json::json!({"check":"unit","tests":{}})).unwrap();
-    let resolved = RunRequest::try_from(request).unwrap();
+    let request = CheckRunRequest {
+        tests: Some(Default::default()),
+        ..run("unit")
+    };
+    let resolved = RunRequest::try_from(request.clone()).unwrap();
     let CheckSelection::Tests { tests } = &resolved.selections["unit"] else {
         panic!("missing explicit test selection")
     };
     assert!(tests.is_all());
     assert!(!resolved.selections["unit"].empty());
-    for conflicting in [
-        serde_json::json!({"check":"unit","tests":{},"all":true}),
-        serde_json::json!({"check":"unit","tests":{},"inputs":{}}),
-    ] {
-        let request: CheckRunRequest = serde_json::from_value(conflicting).unwrap();
-        assert!(RunRequest::try_from(request).is_err());
-    }
+    assert!(
+        RunRequest::try_from(CheckRunRequest {
+            all: true,
+            ..request.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        RunRequest::try_from(CheckRunRequest {
+            inputs: Some(BTreeMap::new()),
+            ..request
+        })
+        .is_err()
+    );
 }

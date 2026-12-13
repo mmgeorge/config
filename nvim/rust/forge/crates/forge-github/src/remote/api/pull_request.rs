@@ -25,6 +25,23 @@ struct StateContainer {
     pull_request: Option<PullRequestState>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateVariables<'a> {
+    owner: &'a str,
+    name: &'a str,
+    number: u64,
+    include_text: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransitionInput<'a> {
+    pull_request_id: &'a str,
+    #[serde(flatten)]
+    edit: Option<&'a crate::pull_request::PullRequestEdit>,
+}
+
 impl GithubClient {
     pub(super) async fn read_pr(
         &self,
@@ -39,9 +56,15 @@ impl GithubClient {
         }
         let owner = target.repository.owner();
         let name = target.repository.name();
-        let payload = serde_json::json!({
-            "query": STATE_QUERY, "variables": { "owner": owner, "name": name, "number": target.number, "includeText": include_text }
-        });
+        let payload = super::GraphQuery {
+            query: STATE_QUERY,
+            variables: StateVariables {
+                owner,
+                name,
+                number: target.number,
+                include_text,
+            },
+        };
         remote_result(
             self.send(
                 ApiRequest::graphql(target.repository.hostname(), &payload),
@@ -70,14 +93,11 @@ impl GithubClient {
                 message: failure.to_string(),
             });
         }
-        let mut variables = match &mutation {
-            PullRequestMutation::Edit(edit) => {
-                serde_json::to_value(edit).expect("serialize PR fields")
-            }
-            _ => serde_json::json!({}),
+        let edit = match &mutation {
+            PullRequestMutation::Edit(edit) => Some(edit.as_ref()),
+            _ => None,
         };
-        variables["pullRequestId"] = serde_json::json!(&target.node_id);
-        let include_text = matches!(mutation, PullRequestMutation::Edit(_));
+        let include_text = edit.is_some();
         let content = if include_text { " title body" } else { "" };
         let (field, input) = match mutation {
             PullRequestMutation::Close => ("closePullRequest", "ClosePullRequestInput"),
@@ -95,10 +115,15 @@ impl GithubClient {
         let query = format!(
             "mutation($input:{input}!) {{ transition: {field}(input:$input) {{ pullRequest {{ id number state isDraft{content} }} }} }}"
         );
-        let payload = serde_json::json!({
-            "query": query, "variables": { "input": variables }
-        });
-        drop(variables);
+        let payload = super::GraphQuery {
+            query: &query,
+            variables: super::MutationVariables {
+                input: TransitionInput {
+                    pull_request_id: &target.node_id,
+                    edit,
+                },
+            },
+        };
         let result = self
             .send(
                 ApiRequest::graphql(target.repository.hostname(), &payload),

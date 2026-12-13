@@ -1103,13 +1103,16 @@ impl SessionTaskController {
         use crate::session::SessionStore;
         let root = tempfile::tempdir().unwrap();
         let mut store = SqliteStore::open(root.path()).unwrap();
-        let session: crate::session::HarnessSession = serde_json::from_value(serde_json::json!({
-            "id":"session", "primary_agent_id":forge_thread_identity::primary_agent_id("session"),
-            "name":"Test", "workspace":"workspace", "provider":"mock", "model":"mock",
-            "effort":"", "approval_mode":"ask", "created_at_ms":0, "updated_at_ms":0,
-            "provider_fork_state":{"state":"ready"}
-        }))
-        .unwrap();
+        let session = crate::session::HarnessSession {
+            name: "Test".into(),
+            provider: "mock".into(),
+            provider_label: String::new(),
+            model: "mock".into(),
+            effort: String::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            ..crate::storage::test::session("session", "workspace")
+        };
         store.save_session(&session).unwrap();
         let controller =
             Arc::new(Self::new(store.session_admission(&session.id).unwrap()).unwrap());
@@ -2376,11 +2379,7 @@ mod tests {
     fn changed_document_cannot_commit_task_effects() -> Result<()> {
         let (root, mut store, controller) = SessionTaskController::test_goal();
         let previous = controller.current()?.unwrap();
-        let artifact: crate::plan::PlanRecord = serde_json::from_value(serde_json::json!({
-            "id":"document-plan", "session_id":"session", "request":"Design the change",
-            "state":"generating", "working_path":"working.json", "model_revision":0,
-            "user_revision":0, "created_at_ms":1, "updated_at_ms":1
-        }))?;
+        let artifact = crate::plan::fixture_plan("document-plan", "Design the change");
         let task = controller
             .change(
                 &mut store,

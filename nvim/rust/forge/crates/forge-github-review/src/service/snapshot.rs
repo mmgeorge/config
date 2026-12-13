@@ -1,64 +1,139 @@
 use std::collections::BTreeMap;
 
 use super::ReviewSectionKind;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use forge_github::{
     model::GithubRepositoryId,
     pull_request::{PullRequestEdit, PullRequestTarget},
-    review_api::ReviewPage,
+    review_api::{
+        Branch, HeadCommit, Milestone, Overview, RequestedReviewers, RequestedTeam, RequestedUser,
+        ReviewPage, ReviewRecord,
+    },
 };
-use serde_json::{Value, json};
+use serde::Deserialize;
+
+/// Fields already fetched by the status view's pull request lookup.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestSnapshot {
+    number: u64,
+    id: String,
+    title: String,
+    body: String,
+    url: Option<String>,
+    state: Option<String>,
+    is_draft: Option<bool>,
+    base_ref_oid: Option<String>,
+    base_ref_name: Option<String>,
+    head_ref_oid: Option<String>,
+    head_ref_name: Option<String>,
+    milestone: Option<Milestone>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+    #[serde(default)]
+    commits: Vec<SnapshotCommit>,
+    review_requests: Vec<ReviewRequest>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotCommit {
+    oid: String,
+    message_headline: String,
+    committed_date: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum ReviewRequest {
+    Nested {
+        #[serde(rename = "requestedReviewer")]
+        reviewer: Reviewer,
+    },
+    Direct(Reviewer),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Reviewer {
+    User(RequestedUser),
+    Team(RequestedTeam),
+}
+
+/// Decode the requested users and teams in the same order for display and reconciliation.
+pub(super) fn reviewer_details(reviewers: RequestedReviewers) -> Result<Vec<(String, String)>> {
+    let mut detail = Vec::with_capacity(reviewers.users.len() + reviewers.teams.len());
+    for user in reviewers.users {
+        ensure!(!user.login.contains('\0'), "review record omitted login");
+        detail.push(("users".into(), user.login));
+    }
+    for team in reviewers.teams {
+        ensure!(!team.slug.contains('\0'), "review record omitted slug");
+        detail.push(("teams".into(), team.slug));
+    }
+    Ok(detail)
+}
 
 /// Converts one status lookup into the native PR fields and complete header pages.
 pub(super) fn decode(
     repository: GithubRepositoryId,
     number: u64,
-    snapshot: Value,
+    snapshot: PullRequestSnapshot,
 ) -> Result<(
     PullRequestTarget,
     PullRequestEdit,
     BTreeMap<ReviewSectionKind, ReviewPage>,
 )> {
-    ensure!(
-        snapshot["number"].as_u64() == Some(number),
-        "PR snapshot number changed"
-    );
+    ensure!(snapshot.number == number, "PR snapshot number changed");
     let target = PullRequestTarget {
         repository,
         number,
-        node_id: required(&snapshot, "id")?.into(),
+        node_id: snapshot.id,
     };
     let text = PullRequestEdit {
-        title: Some(required(&snapshot, "title")?.into()),
-        body: Some(required(&snapshot, "body")?.into()),
+        title: Some(snapshot.title.clone()),
+        body: Some(snapshot.body.clone()),
     };
-    let head = snapshot["commits"].as_array().and_then(|commits| {
-        commits
-            .iter()
-            .find(|commit| commit["oid"] == snapshot["headRefOid"])
-    });
-    let overview = json!({
-        "number": number, "node_id": target.node_id, "title": text.title,
-        "body": text.body, "html_url": snapshot["url"],
-        "state": snapshot["state"], "draft": snapshot["isDraft"],
-        "base": { "sha": snapshot["baseRefOid"], "ref": snapshot["baseRefName"] },
-        "head": { "sha": snapshot["headRefOid"], "ref": snapshot["headRefName"] },
-        "milestone": snapshot["milestone"], "created_at": snapshot["createdAt"], "updated_at": snapshot["updatedAt"],
-        "head_commit": head.map(|commit| json!({ "sha": commit["oid"], "headline": commit["messageHeadline"], "committed_at": commit["committedDate"] })),
-    });
-    let requests = snapshot["reviewRequests"]
-        .as_array()
-        .context("PR snapshot omitted reviewer requests")?;
+    let head_commit = snapshot
+        .commits
+        .into_iter()
+        .find(|commit| Some(&commit.oid) == snapshot.head_ref_oid.as_ref())
+        .map(|commit| HeadCommit {
+            sha: commit.oid,
+            headline: commit.message_headline,
+            committed_at: commit.committed_date,
+        });
+    let overview = Overview {
+        number,
+        node_id: Some(target.node_id.clone()),
+        title: snapshot.title,
+        body: Some(snapshot.body),
+        html_url: snapshot.url,
+        state: snapshot.state,
+        draft: snapshot.is_draft,
+        base: Some(Branch {
+            sha: snapshot.base_ref_oid,
+            r#ref: snapshot.base_ref_name,
+            repo: None,
+        }),
+        head: Some(Branch {
+            sha: snapshot.head_ref_oid,
+            r#ref: snapshot.head_ref_name,
+            repo: None,
+        }),
+        milestone: snapshot.milestone,
+        created_at: snapshot.created_at,
+        updated_at: snapshot.updated_at,
+        head_commit,
+        ..Default::default()
+    };
     let mut users = Vec::new();
     let mut teams = Vec::new();
-    for request in requests {
-        let reviewer = request.get("requestedReviewer").unwrap_or(request);
-        if let Some(login) = reviewer["login"].as_str() {
-            users.push(json!({ "login": login }));
-        } else if let Some(slug) = reviewer["slug"].as_str() {
-            teams.push(json!({ "slug": slug }));
-        } else {
-            anyhow::bail!("PR snapshot contains an unsupported reviewer");
+    for request in snapshot.review_requests {
+        let (ReviewRequest::Nested { reviewer } | ReviewRequest::Direct(reviewer)) = request;
+        match reviewer {
+            Reviewer::User(user) => users.push(user),
+            Reviewer::Team(team) => teams.push(team),
         }
     }
     let page = |record| ReviewPage {
@@ -67,18 +142,17 @@ pub(super) fn decode(
         complete: true,
     };
     let initial = BTreeMap::from([
-        (ReviewSectionKind::Overview, page(overview)),
+        (
+            ReviewSectionKind::Overview,
+            page(ReviewRecord::Overview(overview)),
+        ),
         (
             ReviewSectionKind::RequestedReviewers,
-            page(json!({ "users": users, "teams": teams })),
+            page(ReviewRecord::RequestedReviewers(RequestedReviewers {
+                users,
+                teams,
+            })),
         ),
     ]);
     Ok((target, text, initial))
-}
-
-/// Reads a required string while preserving editable Markdown source exactly.
-fn required<'a>(snapshot: &'a Value, field: &str) -> Result<&'a str> {
-    snapshot[field]
-        .as_str()
-        .with_context(|| format!("PR snapshot omitted {field}"))
 }

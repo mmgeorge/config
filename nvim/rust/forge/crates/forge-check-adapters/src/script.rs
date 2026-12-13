@@ -201,11 +201,6 @@ impl CheckAdapter for ScriptAdapter {
     fn kind(&self) -> &'static str {
         "script"
     }
-
-    /// Include fixed argv in the check's evidence identity.
-    fn evidence_identity(&self) -> serde_json::Value {
-        serde_json::json!({ "command": self.config.command })
-    }
 }
 
 #[async_trait::async_trait]
@@ -519,9 +514,6 @@ mod tests {
             command: vec!["nu".into(), "path with spaces.nu".into()],
         })
         .unwrap();
-        assert_eq!(
-            adapter.evidence_identity()["command"][1],
-            "path with spaces.nu"
-        );
+        assert_eq!(adapter.config.command[1], "path with spaces.nu");
     }
 }

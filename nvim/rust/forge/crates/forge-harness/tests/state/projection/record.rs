@@ -52,7 +52,7 @@ fn edits_after_steering_keep_their_original_attribution_and_navigation() {
             name: "edit".into(),
             title: "edit".into(),
             semantics: Default::default(),
-            arguments: InspectableArguments::new(serde_json::json!({})),
+            arguments: InspectableArguments::empty(),
         }),
         [
             ItemEvent::Tool {

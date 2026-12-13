@@ -1,12 +1,19 @@
 //! Exercise queue admission, authored history, and delivery through one service client.
 
 use anyhow::{Context, Result};
-use forge_protocol::message::Request;
+use forge_harness::{
+    attachment::PromptDraft,
+    protocol::{
+        input::{
+            ApplyInput, GetInput, InputAction, InputDelivery, InputIntent, InputMessage,
+            InputSnapshot,
+        },
+        session::RecallPrompt,
+    },
+};
+use forge_protocol::RpcRequest;
 use forge_test::{Test, TestState};
-use serde_json::{Value, json};
-
-const APPLY: &str = "session.active.input.apply";
-const GET: &str = "session.active.input.get";
+use serde::Deserialize;
 
 /// Replay the same submission after a lost response, then reject fresh operations on its removed ID.
 #[tokio::test]
@@ -16,59 +23,103 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
     let session = &test.session;
     let owner = Some(session.as_str());
     let submit = |operation: &str| {
-        json!({"id": operation, "action":{"kind":"submit","message":{
-            "id":"original-prompt","text":"Retain this draft","intent":"queue"
-        }}})
+        let mut request =
+            ApplyInput::submit("original-prompt", "Retain this draft", InputIntent::Queue);
+        request.operation.id = operation.into();
+        request
     };
     let (sink, unread) = forge_protocol::outbound::channel();
     client
         .service
         .dispatch(
             Some(session.clone()),
-            Request {
-                id: 1,
-                method: APPLY.into(),
-                params: submit("first-send"),
-            },
+            submit("first-send").into_request(1)?,
             &sink,
         )
         .await?;
     drop(unread);
-    let initial = client.call(owner, GET, json!({})).await?;
-    let replay = client.call(owner, APPLY, submit("first-send")).await?;
-    let original = queued_drafts(&initial)?;
+    let initial = client.rpc(owner, GetInput {}).await?;
+    let replay = client.rpc(owner, submit("first-send")).await?;
+    let original = queued_drafts(&initial);
     let [draft] = original.as_slice() else {
-        anyhow::bail!("expected one queued draft: {initial}");
+        anyhow::bail!("expected one queued draft: {initial:?}");
     };
-    assert_eq!(draft["id"], "original-prompt");
-    assert_eq!(queued_drafts(&replay["snapshot"])?, original);
+    assert_eq!(draft.id, "original-prompt");
+    let repeated = replay.snapshot.context("missing replay snapshot")?;
+    let repeated = queued_drafts(&repeated);
+    let [replayed] = repeated.as_slice() else {
+        anyhow::bail!("replaying the submission changed the number of queued drafts");
+    };
+    assert_eq!(replayed.id, draft.id);
+    assert_eq!(replayed.revision, draft.revision);
+    assert_eq!(replayed.text, draft.text);
+    assert_eq!(replayed.delivery(), draft.delivery());
     let remove = |operation: &str| {
-        json!({"id":operation,"action":{
-            "kind":"remove","id":"original-prompt","revision":draft["revision"]
-        }})
+        ApplyInput::new(
+            operation,
+            InputAction::Remove {
+                id: draft.id.clone(),
+                revision: draft.revision,
+            },
+        )
     };
-    let removed = client.call(owner, APPLY, remove("first-remove")).await?;
-    assert!(queued_drafts(&removed["snapshot"])?.is_empty());
+    let removed = client.rpc(owner, remove("first-remove")).await?;
+    assert!(queued_drafts(&removed.snapshot.context("missing removal")?).is_empty());
     for operation in [submit("repeat-send"), remove("repeat-remove")] {
-        let rejected = client.call(owner, APPLY, operation.clone()).await?;
-        assert!(rejected["error"].is_string(), "{rejected}");
-        assert_eq!(rejected["operation_id"], operation["id"]);
-        assert!(queued_drafts(&rejected["snapshot"])?.is_empty());
+        let id = operation.operation.id.clone();
+        let rejected = client.rpc(owner, operation).await?;
+        assert!(rejected.error.is_some(), "{rejected:?}");
+        assert_eq!(rejected.operation_id, Some(id));
+        assert!(queued_drafts(&rejected.snapshot.context("missing rejection")?).is_empty());
     }
     let latest = client
-        .call(owner, "session.prompt.history.recall", json!({}))
-        .await?;
+        .rpc(owner, RecallPrompt::default())
+        .await?
+        .entry
+        .context("missing latest draft")?;
     let older = client
-        .call(
+        .rpc(
             owner,
-            "session.prompt.history.recall",
-            json!({
-                "before":latest["entry"]["cursor"]
-            }),
+            RecallPrompt {
+                before: Some(latest.cursor),
+            },
         )
-        .await?;
-    assert_eq!(latest["entry"]["draft"]["text"], "Retain this draft");
-    assert_eq!(older["entry"]["draft"]["text"], "Hold the opening turn");
+        .await?
+        .entry
+        .context("missing older draft")?;
+    assert_eq!(latest.draft.text, "Retain this draft");
+    assert_eq!(older.draft.text, "Hold the opening turn");
+    test.shutdown().await
+}
+
+/// Combine nested and direct settings without turning an omitted window into a reset.
+#[tokio::test]
+async fn queued_prompt_preserves_context_window_intent() -> Result<()> {
+    use forge_harness::protocol::input::{InputChoice, InputConfig, SubmitPrompt};
+    let mut test = held_opening(TestState::new()?).await?;
+    let session = Some(test.session.as_str());
+    for (id, window) in [
+        ("keep", InputChoice::Omitted),
+        ("reset", InputChoice::Clear),
+    ] {
+        let mut request = SubmitPrompt::identified(id, "Queue this prompt")?;
+        request.queued = true;
+        request.context_window = window.clone();
+        request.config = Some(InputConfig {
+            model: InputChoice::Set("mock".into()),
+            ..InputConfig::default()
+        });
+        let receipt = test.client.rpc(session, request).await?;
+        let queue = test.client.rpc(session, GetInput {}).await?;
+        let draft = queue
+            .messages
+            .iter()
+            .find(|message| message.id == receipt.input_id)
+            .context("missing queued input")?;
+        let config = draft.config.as_ref().context("missing queued settings")?;
+        assert_eq!(config.model, InputChoice::Set("mock".into()));
+        assert_eq!(config.context_window, window);
+    }
     test.shutdown().await
 }
 
@@ -82,33 +133,56 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
         let mut test = held_opening(root.clone()).await?;
         let session = test.session.clone();
         let client = &mut test.client;
-        let submit = |id: &str, attachments: Value| {
-            json!({
-                "id":format!("submit-{id}"), "action":{"kind":"submit","message":{
-                    "id":id,"text":format!("draft {id}"),"intent":"queue","attachments":attachments
-                }}
-            })
+        let submit = |id: &str, attachments| {
+            let draft = PromptDraft {
+                text: format!("draft {id}"),
+                attachments,
+            };
+            ApplyInput::submit_draft(&format!("submit-{id}"), id, InputIntent::Queue, draft, None)
         };
-        let first = submit("first", json!([root.path().join("missing.txt"), source]));
-        let receipt = client.call(Some(&session), APPLY, first).await?;
-        assert!(receipt["error"].is_null(), "{receipt}");
+        let first = submit(
+            "first",
+            vec![root.path().join("missing.txt"), source.clone()],
+        );
+        let receipt = client.rpc(Some(&session), first).await?;
+        assert!(receipt.error.is_none(), "{receipt:?}");
+        #[derive(Deserialize)]
+        struct Notification {
+            event: String,
+            payload: Diagnostic,
+        }
+        #[derive(Deserialize)]
+        struct Diagnostic {
+            text: String,
+            data: Option<Details>,
+        }
+        #[derive(Deserialize)]
+        struct Details {
+            severity: Option<String>,
+        }
         let warning = client
             .wait_for_frame(|message| {
-                message["event"] == "provider_event"
-                    && message["payload"]["text"]
-                        .as_str()
-                        .is_some_and(|text| text.contains("missing.txt not attached:"))
+                Notification::deserialize(message).is_ok_and(|notice| {
+                    notice.event == "provider_event"
+                        && notice.payload.text.contains("missing.txt not attached:")
+                })
             })
             .await?;
-        assert_eq!(warning["payload"]["data"]["severity"], "warning");
+        let warning = Notification::deserialize(warning)?;
+        let details = warning
+            .payload
+            .data
+            .context("missing attachment diagnostic details")?;
+        assert_eq!(details.severity.as_deref(), Some("warning"));
         let receipt = client
-            .call(Some(&session), APPLY, submit("second", json!([source])))
+            .rpc(Some(&session), submit("second", vec![source.clone()]))
             .await?;
-        let drafts = queued_drafts(&receipt["snapshot"])?;
+        let snapshot = receipt.snapshot.context("missing queued drafts")?;
+        let drafts = queued_drafts(&snapshot);
         assert_eq!(drafts.len(), 2);
         for (draft, id) in drafts.iter().zip(["first", "second"]) {
-            assert_eq!(draft["text"], format!("draft {id}"));
-            assert_eq!(draft["attachments"], json!([source]));
+            assert_eq!(draft.text, format!("draft {id}"));
+            assert_eq!(draft.attachments, std::slice::from_ref(&source));
         }
         test.shutdown().await?;
         session
@@ -117,16 +191,18 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
     let mut test = Test::new().state(root).resume(session).await?;
     let client = &mut test.client;
     let owner = Some(test.session.as_str());
-    let queue = client.call(owner, GET, json!({})).await?;
-    assert_eq!(queue["messages"], json!([]));
-    let mut cursor = json!({});
+    let queue = client.rpc(owner, GetInput {}).await?;
+    assert!(queue.messages.is_empty());
+    let mut before = None;
     for id in ["second", "first"] {
-        let reply = client
-            .call(owner, "session.prompt.history.recall", cursor)
-            .await?;
-        assert_eq!(reply["entry"]["draft"]["text"], format!("draft {id}"));
-        assert_eq!(reply["entry"]["draft"]["attachments"], json!([source]));
-        cursor = json!({"before":reply["entry"]["cursor"]});
+        let entry = client
+            .rpc(owner, RecallPrompt { before })
+            .await?
+            .entry
+            .context("missing historical draft")?;
+        assert_eq!(entry.draft.text, format!("draft {id}"));
+        assert_eq!(entry.draft.attachments, std::slice::from_ref(&source));
+        before = Some(entry.cursor);
     }
     test.shutdown().await
 }
@@ -149,43 +225,37 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
     client
         .submit(session, "failed-prompt", "Prompt whose exchange fails")
         .await?;
-    let failed_entry = |queue: &Value| {
-        queue["messages"].as_array().is_some_and(|messages| {
-            messages
-                .iter()
-                .any(|message| message["id"] == "failed-prompt" && message["delivery"] == "failed")
+    let failed_entry = |queue: &InputSnapshot| {
+        queue.messages.iter().any(|message| {
+            message.id == "failed-prompt" && message.delivery() == InputDelivery::Failed
         })
     };
     loop {
-        let queue = client.call(Some(session), GET, json!({})).await?;
+        let queue = client.rpc(Some(session), GetInput {}).await?;
         if failed_entry(&queue) {
-            assert_eq!(queue["suspended"], true);
+            assert!(queue.suspended);
             break;
         }
         tokio::task::yield_now().await;
     }
     let next = test.chat("Prompt after the failure").await?;
-    let queue = test
-        .client
-        .call(Some(&test.session), GET, json!({}))
-        .await?;
+    let queue = test.client.rpc(Some(&test.session), GetInput {}).await?;
     assert_eq!(
         next.state(),
         forge_harness::exchange::ExchangeState::Complete,
-        "{queue}"
+        "{queue:?}"
     );
-    assert!(failed_entry(&queue), "{queue}");
+    assert!(failed_entry(&queue), "{queue:?}");
     test.shutdown().await
 }
 
 /// Ignore the held opening turn, which can still be visible as a delivering input.
-fn queued_drafts(snapshot: &Value) -> Result<Vec<&Value>> {
-    Ok(snapshot["messages"]
-        .as_array()
-        .context("missing queue")?
+fn queued_drafts(snapshot: &InputSnapshot) -> Vec<&InputMessage> {
+    snapshot
+        .messages
         .iter()
-        .filter(|draft| draft["id"] != "opening")
-        .collect())
+        .filter(|draft| draft.id != "opening")
+        .collect()
 }
 
 /// Hold delivery at the mock provider so the queue remains available until owner shutdown.

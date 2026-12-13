@@ -2,7 +2,7 @@
 
 use super::resolution_deadline::ResolutionDeadline;
 use crate::diagnostics::PlanTrace;
-use serde_json::json;
+
 use std::{future::Future, sync::Arc};
 use tokio::time::Instant;
 
@@ -91,12 +91,35 @@ impl<'item> Stage<'item> {
 
     fn record(&self, status: &str) {
         let attempt = &self.attempt;
-        attempt.log.store.record_ref(&attempt.log.session, "plan.submit.stage", &json!({
-            "plan_id": attempt.log.plan, "operation_id": attempt.id, "phase": self.phase,
-            "stage_item": self.item, "status": status,
-            "duration_ms": self.started.elapsed().as_secs_f64() * 1000.0,
-            "remaining_ms": attempt.deadline.remaining().unwrap_or_default().as_secs_f64() * 1000.0,
-        }));
+        #[derive(serde::Serialize)]
+        struct SubmissionStage<'a> {
+            plan_id: &'a str,
+            operation_id: &'a str,
+            phase: &'a str,
+            stage_item: Option<&'a str>,
+            status: &'a str,
+            duration_ms: f64,
+            remaining_ms: f64,
+        }
+        attempt.log.store.record_ref(
+            &attempt.log.session,
+            "plan.submit.stage",
+            &serde_json::to_value(SubmissionStage {
+                plan_id: &attempt.log.plan,
+                operation_id: &attempt.id,
+                phase: self.phase,
+                stage_item: self.item,
+                status,
+                duration_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+                remaining_ms: attempt
+                    .deadline
+                    .remaining()
+                    .unwrap_or_default()
+                    .as_secs_f64()
+                    * 1000.0,
+            })
+            .expect("serialize submission stage"),
+        );
     }
 
     fn finish<T, E>(&mut self, result: &Result<T, E>) {

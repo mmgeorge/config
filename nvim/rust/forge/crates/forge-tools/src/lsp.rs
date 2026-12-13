@@ -1,8 +1,11 @@
 use crate::ControlToolDefinition;
+use crate::schema::{
+    Schema, boolean, choices, input_schema, integer, nonempty, strict_object_input_schema,
+    unique_list,
+};
 pub mod rename;
 pub mod request;
 mod schema;
-use serde_json::json;
 
 pub const CALLS: &str = "lsp_calls";
 pub const CONTEXT: &str = "lsp_context";
@@ -64,17 +67,14 @@ pub fn is_tool(name: &str) -> bool {
 fn calls() -> ControlToolDefinition {
     let (mut properties, mut required) = schema::base_schema("calls");
     let fields = &mut properties;
-    fields.insert(
-        "direction".into(),
-        json!({"type":"string","enum":["incoming","outgoing"]}),
-    );
+    fields.insert("direction", choices(&["incoming", "outgoing"], None));
     required.push("direction");
     ControlToolDefinition {
         name: CALLS,
         description: "Find one level of incoming callers or outgoing callees. Returns a symbol tree with aligned \
                 definition locations. The root is the selected symbol. Incoming children call the root. The root \
                 calls outgoing children.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -82,13 +82,27 @@ fn calls() -> ControlToolDefinition {
 fn context() -> ControlToolDefinition {
     let (mut properties, required) = schema::base_schema("context");
     let fields = &mut properties;
-    fields.insert("include".into(), json!({"type":"array","uniqueItems":true,"maxItems":4,"items":{"type":"string","enum":["references","callers","callees","implementations"]},"description":"Optional related signatures, at most five per relation, sharing the budget."}));
-    fields.insert("start_line".into(), json!({"type":"integer","minimum":1,"description":"Continue at returned next_line, preserving the original target position."}));
+    fields.insert(
+        "include",
+        unique_list(
+            choices(
+                &["references", "callers", "callees", "implementations"],
+                None,
+            ),
+            4,
+        )
+        .describe("Optional related signatures, at most five per relation, sharing the budget."),
+    );
+    fields.insert(
+        "start_line",
+        integer(Some(1), None, None)
+            .describe("Continue at returned next_line, preserving the original target position."),
+    );
     ControlToolDefinition {
         name: CONTEXT,
         description: "Read the containing declaration, source docs, and full body within token_budget. Optional \
                 semantic relationships are signature summaries. Live unsaved source is included.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -96,12 +110,18 @@ fn context() -> ControlToolDefinition {
 fn definition() -> ControlToolDefinition {
     let (mut properties, required) = schema::base_schema("definition");
     let fields = &mut properties;
-    fields.insert("kind".into(), json!({"type":"string","enum":["definition","type","implementation"],"default":"definition"}));
+    fields.insert(
+        "kind",
+        choices(
+            &["definition", "type", "implementation"],
+            Some("definition"),
+        ),
+    );
     ControlToolDefinition {
         name: DEFINITION,
         description: "Find a symbol's definition, its type declaration, or its implementations. Use a symbol name or \
                 source position. Name lookup selects a declaration, while a position resolves that occurrence.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -109,13 +129,19 @@ fn definition() -> ControlToolDefinition {
 fn diagnostics() -> ControlToolDefinition {
     let (mut properties, required) = schema::base_schema("diagnostics");
     let fields = &mut properties;
-    fields.insert("severity".into(), json!({"type":"string","enum":["all","error","warning","information","hint"],"default":"all"}));
+    fields.insert(
+        "severity",
+        choices(
+            &["all", "error", "warning", "information", "hint"],
+            Some("all"),
+        ),
+    );
     ControlToolDefinition {
         name: DIAGNOSTICS,
         description: "Use after edits for fast diagnostic checks. Refresh the named file, or changed files in the \
                 selected workspace, then return all matching push and pull diagnostics from its language server. \
                 Reports errors, warnings, information, and hints; request failures are explicit.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -123,15 +149,12 @@ fn diagnostics() -> ControlToolDefinition {
 fn overview() -> ControlToolDefinition {
     let (mut properties, required) = schema::base_schema("overview");
     let fields = &mut properties;
-    fields.insert(
-        "declaration_depth".into(),
-        json!({"type":"integer","minimum":1,"maximum":8,"default":2}),
-    );
+    fields.insert("declaration_depth", integer(Some(1), Some(8), Some(2)));
     ControlToolDefinition {
         name: OVERVIEW,
         description: "Map public declarations, members, and methods under a directory. Tree-sitter supplies source \
                 structure. Reuse returned positions with context and semantic tools.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -139,26 +162,27 @@ fn overview() -> ControlToolDefinition {
 fn paths() -> ControlToolDefinition {
     let (mut properties, mut required) = schema::base_schema("paths");
     let fields = &mut properties;
-    let target = json!({"type":"object","additionalProperties":false,"properties":{
-                    "path":{"type":"string","minLength":1},
-                    "symbol":{"type":"string","minLength":1},
-                    "line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1}
-                },"description":"Use a symbol, optionally scoped to a file, or a file/line/column occurrence. A file/line/symbol selects a unique spelling on that line."});
+    let target = Schema::Generated(input_schema::<request::TargetWire>());
     fields.remove("path");
-    fields.insert("from".into(), target.clone());
-    fields.insert("to".into(), target);
-    fields.insert("max_depth".into(), json!({"type":"integer","minimum":1,"maximum":8,"default":5,"description":"Maximum call edges in a returned path."}));
+    fields.insert("from", target.clone());
+    fields.insert("to", target);
     fields.insert(
-        "max_paths".into(),
-        json!({"type":"integer","minimum":1,"maximum":10,"default":3}),
+        "max_depth",
+        integer(Some(1), Some(8), Some(5)).describe("Maximum call edges in a returned path."),
     );
-    fields.insert("max_requests".into(), json!({"type":"integer","minimum":2,"maximum":128,"default":64,"description":"Maximum native LSP requests for the entire search, including endpoint lookup."}));
+    fields.insert("max_paths", integer(Some(1), Some(10), Some(3)));
+    fields.insert(
+        "max_requests",
+        integer(Some(2), Some(128), Some(64)).describe(
+            "Maximum native LSP requests for the entire search, including endpoint lookup.",
+        ),
+    );
     required.extend(["from", "to"]);
     ControlToolDefinition {
         name: PATHS,
         description: "Find bounded static call paths from one symbol to another. Returns complete aligned symbol trees. \
                 Cycles are excluded. Partial searches are explicit. This does not prove runtime reachability.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -166,15 +190,12 @@ fn paths() -> ControlToolDefinition {
 fn references() -> ControlToolDefinition {
     let (mut properties, required) = schema::base_schema("references");
     let fields = &mut properties;
-    fields.insert(
-        "include_declaration".into(),
-        json!({"type":"boolean","default":false}),
-    );
+    fields.insert("include_declaration", boolean(Some(false)));
     ControlToolDefinition {
         name: REFERENCES,
         description: "Find semantic uses, grouped by file and enclosing signature, with one source line before and \
                 after each occurrence. Matching rows use >.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -184,19 +205,24 @@ fn rename() -> Vec<ControlToolDefinition> {
     fields.remove("limit");
     fields.remove("offset");
     fields.remove("token_budget");
-    fields.insert("new_name".into(), json!({"type":"string","minLength":1}));
+    fields.insert("new_name", nonempty());
     vec![
         ControlToolDefinition {
             name: SYMBOL,
             description: "Rename a symbol using its language server. Accepts the same exact target selectors as lsp_definition. Applies all returned text and file operations to disk. Requires existing write permission for every affected path; fails without prompting on denied access or unsaved affected buffers.",
-            input_schema: json!({"type":"object","additionalProperties":false,"required":["workspace","new_name"],"properties":fields}),
+            input_schema: strict_object_input_schema(fields, &["workspace", "new_name"]),
         },
         ControlToolDefinition {
             name: FILE,
             description: "Move a file or directory and update references using language servers. Requires willRenameFiles support, a vacant destination, existing read/write permission on all affected paths, and clean affected buffers. No permission prompts or plain filesystem fallback.",
-            input_schema: json!({"type":"object","additionalProperties":false,"required":["workspace","old_path","new_path"],"properties":{
-                "workspace":schema::workspace_schema(),"old_path":{"type":"string","minLength":1},"new_path":{"type":"string","minLength":1}
-            }}),
+            input_schema: strict_object_input_schema(
+                [
+                    ("workspace", schema::workspace_schema()),
+                    ("old_path", nonempty()),
+                    ("new_path", nonempty()),
+                ],
+                &["workspace", "old_path", "new_path"],
+            ),
         },
     ]
 }
@@ -209,11 +235,14 @@ fn source_symbols() -> ControlToolDefinition {
     let (mut properties, required) = schema::base_schema("source_symbols");
     properties.remove("scope");
     let fields = &mut properties;
-    fields.insert("query".into(), json!({"type":"string","minLength":1,"description":"Optional source declaration name filter."}));
+    fields.insert(
+        "query",
+        nonempty().describe("Optional source declaration name filter."),
+    );
     ControlToolDefinition {
         name: SOURCE_SYMBOLS,
         description: "Search parsed source declarations without starting an LSP.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -225,7 +254,7 @@ fn status() -> ControlToolDefinition {
         name: STATUS,
         description: "Inspect project language servers, roots, readiness, and supported capabilities. Normal queries \
                 already wait for initialization.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -234,12 +263,15 @@ fn symbols() -> ControlToolDefinition {
     let (mut properties, mut required) = schema::base_schema("symbols");
     required.push("query");
     let fields = &mut properties;
-    fields.insert("query".into(), json!({"type":"string","minLength":1,"description":"Symbol name query sent to the single selected workspace LSP."}));
+    fields.insert(
+        "query",
+        nonempty().describe("Symbol name query sent to the single selected workspace LSP."),
+    );
     ControlToolDefinition {
         name: SYMBOLS,
         description: "Search one manifest-selected language server for symbols. Returns signatures, hierarchy, and reusable \
                 identifier positions, without bodies.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }
 
@@ -250,6 +282,6 @@ fn workspace_list() -> ControlToolDefinition {
     ControlToolDefinition {
         name: WORKSPACE_LIST,
         description: "List authorized project directories and language keys (rust, typescript, lua) for workspace selection without starting language servers.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+        input_schema: strict_object_input_schema(properties, &required),
     }
 }

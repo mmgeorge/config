@@ -4,6 +4,7 @@ mod duration;
 mod layout;
 pub(crate) use forge_transcript::message;
 pub(crate) use forge_transcript::nodes;
+pub use forge_transcript::nodes::{NodeAction, NodeRequest};
 pub mod projection;
 mod question;
 pub mod session;

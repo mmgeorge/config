@@ -10,23 +10,24 @@ const EXCHANGE: ExchangeOwner<'static> = ExchangeOwner {
 fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let objects = crate::objects::open(directory.path())?;
-    let output = directory.path().join("output");
-    std::fs::write(&output, b"lint failed\n")?;
     let mut connection = fixture()?;
-    let mut run: forge_exchange::checks::CheckRun = serde_json::from_value(serde_json::json!({
-        "id": "run",
-        "owner": {"kind": "exchange", "session_id": EXCHANGE.session_id, "exchange_id": EXCHANGE.exchange_id, "node_count": 0},
-        "revision": 0, "shell": "system", "executable": null, "workspace": ".",
-        "environment_digest": "test", "started_at_ms": 1, "completed_at_ms": null,
-        "state": "running", "progress": forge_plan::SemanticProgress::default(),
-        "workspace_identity": null, "workspace_digest": {},
-        "commands": [{
-            "id": "lint", "command": "lint", "state": "running", "started_at_ms": 1,
-            "completed_at_ms": null, "exit_code": null, "error": null,
-            "output": output, "stdout": directory.path().join("stdout"),
-            "stderr": directory.path().join("stderr"), "output_bytes": 12, "preview": ""
-        }]
-    }))?;
+    let mut run = forge_exchange::test_support::check_run(
+        "run",
+        EXCHANGE.session_id,
+        EXCHANGE.exchange_id,
+        1,
+    );
+    run.state = CheckState::Running;
+    run.environment_digest = "test".into();
+    let mut command = forge_exchange::test_support::command_check("lint");
+    command.selected = false;
+    command.state = CheckState::Running;
+    command.started_at_ms = Some(1);
+    command.live_output = forge_checks::LiveCheckOutput::new();
+    let output = b"lint failed\n";
+    command.live_output.stdout(output, true);
+    command.output_bytes = output.len() as u64;
+    run.commands.push(command);
     let transaction = connection.transaction()?;
     runtime::write(&transaction, &objects, &run)?;
     transaction.commit()?;
@@ -51,7 +52,6 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
     runtime::write(&transaction, &objects, &run)?;
     transaction.commit()?;
     assert!(outstanding(&connection, EXCHANGE)?.is_empty());
-    std::fs::remove_file(&output)?;
     assert!(runtime::history(&connection, &objects, "other")?.is_empty());
     let retained = runtime::history(&connection, &objects, "root")?;
     assert_eq!(retained[0].owner.exchange_id(), Some(EXCHANGE.exchange_id));

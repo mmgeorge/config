@@ -13,19 +13,7 @@ use super::SessionController;
 use crate::session::SessionStore;
 use crate::storage::{HistoryReader, ReportedTokenAmount, SqliteStore, TokenAmount};
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum View {
-    Overview,
-    Model,
-    Profile,
-    TokenType,
-}
-
-#[derive(Deserialize)]
-struct Query {
-    view: View,
-}
+use crate::protocol::history::{UsageBreakdown as Query, UsageView as View};
 
 type Counts = [(Option<u128>, bool); 6];
 
@@ -84,21 +72,21 @@ impl Usage {
     }
 }
 
-#[derive(Serialize)]
-struct Row {
-    name: String,
+#[derive(Serialize, Deserialize)]
+pub struct Row {
+    pub name: String,
     tokens: [ReportedTokenAmount; 6],
     credits: CreditSubtotal,
     cache_writes: ReportedTokenAmount,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Report {
-    total: Row,
+    pub total: Row,
     main: Row,
     subagents: Row,
     rows: Vec<Row>,
-    notices: Vec<String>,
+    pub notices: Vec<String>,
     token_credits: Option<[f64; 3]>,
 }
 
@@ -455,15 +443,24 @@ mod tests {
             }
             usage.report(view, vec![])
         }
+        #[derive(Serialize)]
+        struct Reports {
+            model: Report,
+            profile: Report,
+            token_type: Report,
+        }
         let profile = report(View::Profile);
         assert_eq!(profile.rows.len(), 1);
         assert_eq!(profile.rows[0].name, "explore");
         assert_eq!(profile.rows[0].credits.amount, Some(12.24));
         forge_test_support::protocol::assert_matches_recording(
             "session-usage-breakdown.json",
-            &serde_json::json!({
-                "model": report(View::Model), "profile": profile, "token_type": report(View::TokenType)
-            }),
+            &serde_json::to_value(Reports {
+                model: report(View::Model),
+                profile,
+                token_type: report(View::TokenType),
+            })
+            .unwrap(),
         );
     }
 }

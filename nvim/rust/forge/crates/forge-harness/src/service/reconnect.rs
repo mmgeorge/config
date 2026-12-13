@@ -36,12 +36,38 @@ pub(super) async fn respond(
         }
     };
     let (payload, confirmation) = snapshot.into_parts();
-    let acknowledgment = json!({
-        "receipt_id": payload["owner_publication"]["receipt_id"],
-        "runtime_epoch": payload["runtime_epoch"],
-        "after": payload["owner_publication"]["after"],
-        "through": payload["owner_publication"]["through"],
-    });
+    #[derive(serde::Deserialize, Default, serde::Serialize)]
+    struct Publication {
+        receipt_id: Option<String>,
+        after: Option<u64>,
+        through: Option<u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        owner_publication: Option<Publication>,
+        runtime_epoch: Option<String>,
+    }
+    #[derive(serde::Serialize)]
+    struct Acknowledgment {
+        #[serde(flatten)]
+        publication: Publication,
+        runtime_epoch: Option<String>,
+    }
+    #[derive(serde::Serialize)]
+    struct ConfirmationFailure {
+        request_id: u64,
+        code: &'static str,
+    }
+    #[derive(serde::Serialize)]
+    struct LostAcknowledgment {
+        request_id: u64,
+        error: String,
+    }
+    let snapshot = <Snapshot as serde::Deserialize>::deserialize(&payload)?;
+    let acknowledgment = serde_json::to_value(Acknowledgment {
+        publication: snapshot.owner_publication.unwrap_or_default(),
+        runtime_epoch: snapshot.runtime_epoch,
+    })?;
     sink.send_response(Response::success(request.id, payload)?)
         .await?;
     // The response has already completed; a lost confirmation must never produce a second RPC reply.
@@ -53,9 +79,10 @@ pub(super) async fn respond(
         controller.trace.record(
             controller.observer.session_id(),
             "exchange.reconnect.confirmation_failed",
-            json!({
-                "request_id": request.id, "code": error.code(),
-            }),
+            ConfirmationFailure {
+                request_id: request.id,
+                code: error.code(),
+            },
         );
         return Ok(());
     }
@@ -70,7 +97,10 @@ pub(super) async fn respond(
         controller.trace.record(
             controller.observer.session_id(),
             "exchange.reconnect.acknowledgment_lost",
-            json!({"request_id":request.id,"error":error.to_string()}),
+            LostAcknowledgment {
+                request_id: request.id,
+                error: error.to_string(),
+            },
         );
     }
     Ok(())

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use super::shell_tools::Arguments;
 use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
 use forge_provider_api::{
     ProviderError, ProviderEventSink, ProviderFailureKind, ProviderOperation, ThreadId,
@@ -14,7 +15,7 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use github_copilot_sdk::{SessionConfig, SessionId};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 
@@ -763,7 +764,7 @@ impl ShellSession {
         tool: super::shell_tools::ShellTool,
         arguments: Value,
     ) -> Result<NativeToolResult, ProviderError> {
-        tool.validate(&arguments)?;
+        let arguments = tool.arguments(arguments)?;
         let call = {
             let mut state = self.state.lock().await;
             if matches!(state.admission, Admission::Closed) {
@@ -820,7 +821,7 @@ impl ShellSession {
         self: &Arc<Self>,
         call_id: &str,
         tool: super::shell_tools::ShellTool,
-        mut arguments: Value,
+        mut arguments: Arguments,
         launch: &watch::Sender<LaunchDisposition>,
         revoked: watch::Receiver<()>,
     ) -> Result<NativeToolResult, ProviderError> {
@@ -837,31 +838,12 @@ impl ShellSession {
         let name = tool.name();
         let command = tool.is_command();
         let mut wait = Duration::ZERO;
-        if command {
-            if arguments.get("mode").and_then(Value::as_str) != Some("async") {
-                let seconds = arguments
-                    .get("initial_wait")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(30.0);
-                wait = Duration::try_from_secs_f64(seconds).map_err(|_| {
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
-                })?;
-            }
-            // Initial waiting is owned by this invocation, never by the native
-            // asynchronous launch (whose parser rejects a zero initial_wait).
-            arguments
-                .as_object_mut()
-                .expect("validated shell arguments are objects")
-                .remove("initial_wait");
-            arguments["mode"] = json!("async");
-            let id = TerminalId::new(
-                arguments
-                    .get("shellId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            )?;
-            arguments["shellId"] = json!(id.as_str());
+        if let Arguments::Launch(args) = &mut arguments {
+            let (id, seconds) = args.prepare();
+            wait = Duration::try_from_secs_f64(seconds).map_err(|_| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+            })?;
+            let id = TerminalId::new(id)?;
             {
                 let mut handles = self.handles.lock().await;
                 if handles.contains_key(&id) {
@@ -881,16 +863,12 @@ impl ShellSession {
                     },
                 );
             }
-        } else if let Some(id) = arguments.get("shellId").and_then(Value::as_str) {
+        } else if let Some(id) = arguments.shell_id() {
             let id = TerminalId::new(id)?;
             let target = self
                 .target(&shell, &id, ProviderOperation::TurnStart)
                 .await?;
-            if tool.is_read() {
-                let delay = arguments
-                    .get("delay")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
+            if let Some(delay) = arguments.delay() {
                 let delay = Duration::try_from_secs_f64(delay).map_err(|_| {
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
                 })?;
@@ -910,30 +888,22 @@ impl ShellSession {
                         }
                     }
                 }
-                arguments["delay"] = json!(0);
             }
-            arguments["shellId"] = json!(target.native_id);
+            arguments.target(target.native_id);
         }
         if let Err(error) = callbacks.before_shell_native(call_id).await {
-            if command && let Some(id) = arguments.get("shellId").and_then(Value::as_str) {
+            if command && let Some(id) = arguments.shell_id() {
                 self.handles.lock().await.remove(&TerminalId::new(id)?);
             }
             return Err(error);
         }
         let result = self
-            .invoke(
-                &shell,
-                call_id,
-                name,
-                arguments.clone(),
-                command.then_some(launch),
-            )
+            .invoke(&shell, call_id, name, &arguments, command.then_some(launch))
             .await?;
         self.refresh(&shell).await?;
         if command && !wait.is_zero() && result.result_type == NativeOutcome::Success {
             let id = arguments
-                .get("shellId")
-                .and_then(Value::as_str)
+                .shell_id()
                 .expect("shell launch installs its opaque handle");
             let mut inventory = shell.inventory.subscribe();
             let complete = async {
@@ -981,7 +951,7 @@ impl ShellSession {
                     &shell,
                     call_id,
                     tool.read_name(),
-                    json!({"shellId":id,"delay":0}),
+                    &Arguments::read(id),
                     None,
                 )
                 .await?;
@@ -989,7 +959,7 @@ impl ShellSession {
             return Ok(result);
         }
         if tool.is_read()
-            && let Some(id) = arguments.get("shellId").and_then(Value::as_str)
+            && let Some(id) = arguments.shell_id()
         {
             self.mark_read(id).await;
         }
@@ -1091,7 +1061,7 @@ impl ShellSession {
         shell: &PausedShell,
         call_id: &str,
         name: &str,
-        arguments: Value,
+        arguments: &Arguments,
         launch: Option<&watch::Sender<LaunchDisposition>>,
     ) -> Result<NativeToolResult, ProviderError> {
         shell.client.ensure_healthy()?;
@@ -1107,7 +1077,25 @@ impl ShellSession {
                 launch.send_replace(LaunchDisposition::InFlight);
             }
         }
-        let reply = super::request::call(&shell.client.inner, "session.tools.execute", Some(json!({"sessionId":shell.session.id(),"name":name,"arguments":arguments,"toolCallId":call_id}))).await;
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExecuteTool<'a> {
+            session_id: &'a str,
+            name: &'a str,
+            arguments: &'a Arguments,
+            tool_call_id: &'a str,
+        }
+        let reply = super::request::call(
+            &shell.client.inner,
+            "session.tools.execute",
+            Some(ExecuteTool {
+                session_id: shell.session.id().as_ref(),
+                name,
+                arguments,
+                tool_call_id: call_id,
+            }),
+        )
+        .await;
         // Any reply settles the launch, even one this adapter cannot decode; only a lost reply
         // leaves unknown whether the runtime started the command.
         if let Some(launch) = launch {
@@ -1140,13 +1128,7 @@ impl ShellSession {
             _ = shutdown.changed() => return Ok(()),
             result = tasks_api.list().trace_request("session.tasks.list") => result.map_err(|error| super::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, &error))?,
         };
-        let native = crate::task::parse_snapshot(&serde_json::to_value(tasks).map_err(|_| {
-            failure(
-                ProviderOperation::TerminalList,
-                ProviderFailureKind::Protocol,
-            )
-        })?)
-        .map_err(|error| {
+        let native = crate::task::parse_snapshot(&tasks.tasks).map_err(|error| {
             forge_provider_api::ProviderFailure::terminal_inventory(
                 ProviderOperation::TerminalList,
                 error,
@@ -1276,10 +1258,19 @@ async fn open(
                 )
             })?,
     );
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PauseQueue<'a> {
+        session_id: &'a str,
+        paused: bool,
+    }
     let admitted = super::request::call(
         &preparation.client.inner,
         "session.queue.setDrainPaused",
-        Some(json!({"sessionId":id,"paused":true})),
+        Some(PauseQueue {
+            session_id: id.as_ref(),
+            paused: true,
+        }),
     )
     .await
     .map(|_| ())
@@ -1346,7 +1337,9 @@ async fn open(
                 let Some(owner) = owner.upgrade() else {
                     break;
                 };
-                if let Some(call) = event.data.get("toolCallId").and_then(Value::as_str) {
+                if let Some(call) =
+                    super::wire::fields::<super::wire::Identity>(&event.data).tool_call_id
+                {
                     for target in owner.handles.lock().await.values_mut() {
                         if target.launch_call == call {
                             target.output_epoch = target.output_epoch.wrapping_add(1);
@@ -1414,7 +1407,15 @@ async fn command_processes(
         .await;
     let Some(wrapper) = progress
         .ok()
-        .and_then(|progress| progress.progress.get("pid").and_then(Value::as_u64))
+        .and_then(|progress| {
+            #[derive(serde::Deserialize)]
+            struct Progress {
+                pid: u64,
+            }
+            serde_json::from_value::<Progress>(progress.progress)
+                .ok()
+                .map(|progress| progress.pid)
+        })
         .and_then(|pid| u32::try_from(pid).ok())
     else {
         return Vec::new();

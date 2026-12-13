@@ -26,7 +26,7 @@ pub(crate) fn load_effective(workspace: &Path, data_root: &Path) -> Result<Confi
 pub(crate) fn configure_fixture(workspace: &Path) {
     let mut document = forge_checks::config::read_document(workspace).unwrap();
     if document.get("checks").is_none() {
-        document["checks"] = serde_json::json!([]);
+        document["checks"] = serde_json::to_value(Vec::<Definition>::new()).unwrap();
         std::fs::write(
             workspace.join(".forge.json"),
             serde_json::to_vec(&document).unwrap(),

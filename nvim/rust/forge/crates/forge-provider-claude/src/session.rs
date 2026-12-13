@@ -10,6 +10,7 @@ use super::tool_targets::{self, HOST_TOOL_SERVER, ToolKind};
 use super::transport::{FrameHandler, TransportFailure};
 use super::wire::content::{ContentBlock, ToolResultBlock, ToolUseBlock, Usage, UserContent};
 use super::wire::control::{CanUseTool, InboundControl, InboundControlRequest, PermissionDecision};
+use super::wire::control::{HookEvent, HookReply};
 use super::wire::stdout::{
     AssistantFrame, CommandLifecycleFrame, CommandState, CompactBoundaryFrame, CompactMetadata,
     ResultFrame, StatusFrame, StdoutFrame, StreamDelta, StreamEvent, SystemFrame, UserFrame,
@@ -18,7 +19,7 @@ use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, PermissionSubject};
 use forge_provider_api::*;
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1746,7 +1747,7 @@ impl ClaudeSessionState {
                         interrupt: true,
                         tool_use_id,
                     });
-                Ok(decision.into())
+                serde_json::to_value(decision).map_err(|error| error.to_string())
             }
             InboundControl::McpMessage {
                 server_name,
@@ -1758,10 +1759,10 @@ impl ClaudeSessionState {
             InboundControl::HookCallback { callback_id, input } => {
                 let _callback = self.callback_work.read().await;
                 if callback_id == "forge-instructions"
-                    && input.get("hook_event_name").and_then(Value::as_str)
-                        == Some("InstructionsLoaded")
-                    && let Some(path) = input.get("file_path").and_then(Value::as_str)
-                    && let Some(prompt_id) = input.get("prompt_id").and_then(Value::as_str)
+                    && let Ok(HookEvent::InstructionsLoaded {
+                        file_path,
+                        prompt_id,
+                    }) = serde_json::from_value(input)
                 {
                     let authority = self
                         .active
@@ -1770,7 +1771,7 @@ impl ClaudeSessionState {
                         .as_ref()
                         .filter(|active| {
                             !active.revocation.is_cancelled()
-                                && active.commands.iter().any(|command| command == prompt_id)
+                                && active.commands.contains(&prompt_id)
                         })
                         .map(|active| (active.address.clone(), active.sink.activity_writer()));
                     if let Some((address, writer)) = authority {
@@ -1782,7 +1783,7 @@ impl ClaudeSessionState {
                             .instructions
                             .lock()
                             .await
-                            .read(&address, path, &workspace);
+                            .read(&address, &file_path, &workspace);
                         if let Some(read) = read {
                             writer
                                 .send_wait(read)
@@ -1791,7 +1792,8 @@ impl ClaudeSessionState {
                         }
                     }
                 }
-                Ok(json!({"continue": true}))
+                serde_json::to_value(HookReply { r#continue: true })
+                    .map_err(|error| error.to_string())
             }
             InboundControl::Other { subtype } => {
                 Err(format!("Unsupported control request subtype: {subtype}"))
@@ -1922,7 +1924,7 @@ impl ClaudeSessionState {
     /// Answer one MCP message for the Harness control tool server.
     async fn host_tool(&self, message: Value) -> Value {
         let tools = self.host_tools.lock_unpoisoned().clone();
-        match super::host_tools::handle(&message, &tools) {
+        match super::host_tools::handle(message, &tools) {
             super::host_tools::HostToolMessage::Immediate(response) => response,
             super::host_tools::HostToolMessage::Call {
                 id,
@@ -2344,18 +2346,35 @@ fn without_cwd_reset(mut output: String) -> String {
 
 /// Convert a `Write` or `Edit` result into a unified diff.
 fn file_changes(result: &Value) -> ProviderChangeSet {
-    let Some(path) = result["filePath"].as_str().filter(|path| !path.is_empty()) else {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FileChange<'a> {
+        file_path: &'a str,
+        #[serde(borrow, default, deserialize_with = "super::wire::optional_text")]
+        original_file: Option<&'a str>,
+        #[serde(borrow, default, deserialize_with = "super::wire::optional_text")]
+        content: Option<&'a str>,
+        #[serde(borrow, default, deserialize_with = "super::wire::optional_text")]
+        old_string: Option<&'a str>,
+        #[serde(borrow, default, deserialize_with = "super::wire::optional_text")]
+        new_string: Option<&'a str>,
+        #[serde(default, deserialize_with = "super::wire::optional_field")]
+        replace_all: Option<bool>,
+    }
+    let Ok(change) = <FileChange as serde::Deserialize>::deserialize(result) else {
         return ProviderChangeSet::default();
     };
-    let before = result["originalFile"].as_str();
-    let after = if let Some(content) = result["content"].as_str() {
+    let path = change.file_path;
+    if path.is_empty() {
+        return ProviderChangeSet::default();
+    }
+    let before = change.original_file;
+    let after = if let Some(content) = change.content {
         content.to_owned()
-    } else if let (Some(original), Some(old), Some(new)) = (
-        before,
-        result["oldString"].as_str(),
-        result["newString"].as_str(),
-    ) {
-        if result["replaceAll"].as_bool() == Some(true) {
+    } else if let (Some(original), Some(old), Some(new)) =
+        (before, change.old_string, change.new_string)
+    {
+        if change.replace_all == Some(true) {
             original.replace(old, new)
         } else {
             original.replacen(old, new, 1)

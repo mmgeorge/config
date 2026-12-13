@@ -1,7 +1,7 @@
 use forge_buffer::input::DocumentInput;
+use forge_plan::declaration::trace::DeclarationInput;
 pub(crate) use forge_plan::declaration::trace::DeclarationTrace;
 use forge_trace::TraceStore;
-use serde_json::json;
 use std::sync::Arc;
 /// Bind a declaration query to its source document and session.
 pub(crate) fn new(
@@ -15,8 +15,14 @@ pub(crate) fn new(
     DeclarationTrace::new(
         crate::plan::diagnostics(store),
         session,
-        json!({"document":input.document,"view":input.view,
-                "sequence":input.sequence,"revision":input.revision,"block":input.block,
-                "row":input.position.row,"column":input.position.column}),
+        DeclarationInput {
+            document: input.document.0.clone(),
+            view: input.view.0.clone(),
+            sequence: input.sequence.0,
+            revision: input.revision.0,
+            block: input.block.0.clone(),
+            row: input.position.row,
+            column: input.position.column,
+        },
     )
 }

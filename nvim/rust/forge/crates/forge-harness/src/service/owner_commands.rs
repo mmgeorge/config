@@ -1,11 +1,17 @@
 //! Normalize child control and checkpoint aliases into durable owner commands.
 use super::*;
-use crate::agent::AgentOperation;
+use crate::agent::{AgentOperation, AgentPromptSelection};
+use crate::attachment::AttachmentSelection;
 use crate::exchange::agent_command::{AgentCommand, AgentOutcome};
 use crate::exchange::command::{Command, CommandId, CommandOutcome, CommandRequest, InputControl};
 use crate::exchange::rollback::{
     PreparedRollbackToken, RollbackCommand, RollbackOutcome, RollbackSelection,
 };
+use crate::protocol::agent::{
+    Admission, FollowUp, Interrupt, Interrupted, SendMessage, StartAgent,
+};
+use crate::protocol::rollback::{ApplyRollback, PrepareRollback, RestorePreview, RestoreResult};
+use serde::Deserialize;
 
 /// Identify mutation aliases owned by this adapter; recovery status stays a query.
 pub(super) fn handles(method: RuntimeMethod, request: &Request) -> bool {
@@ -18,9 +24,9 @@ pub(super) fn handles(method: RuntimeMethod, request: &Request) -> bool {
         | RuntimeMethod::SessionExchangeRollbackPrepare
         | RuntimeMethod::SessionExchangeRollbackApply => true,
         RuntimeMethod::SessionExchangeRecovery => {
-            matches!(request.params["action"].as_str(), Some("continue" | "undo"))
+            matches!(requested_action(request), Some("continue" | "undo"))
         }
-        RuntimeMethod::SessionCommandApply => request.params["action"] == "undo",
+        RuntimeMethod::SessionCommandApply => requested_action(request) == Some("undo"),
         _ => false,
     }
 }
@@ -32,41 +38,24 @@ pub(super) async fn apply(
     method: RuntimeMethod,
     sink: &MessageSender,
 ) -> Result<CommandReply> {
-    let id = request
-        .params
-        .get("operation_id")
-        .or_else(|| request.params.pointer("/_command/id"))
-        .map(|value| serde_json::from_value::<CommandId>(value.clone()))
-        .transpose()?
-        .unwrap_or(CommandId::new(uuid::Uuid::new_v4().to_string())?);
-    let attachments = if matches!(
-        method,
-        RuntimeMethod::SessionAgentStart
-            | RuntimeMethod::SessionAgentMessageSend
-            | RuntimeMethod::SessionAgentFollowup
-    ) && request.params.get("attachments").is_some()
-    {
-        let workspace = &controller.catalog_request.read().await.workspace;
-        crate::attachment::resolve_input(Path::new(workspace), &request.params)?
-    } else {
+    let id = CommandId::new(
+        OperationIdentity::deserialize(&request.params)?
+            .id()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    )?;
+    let AgentInput {
+        mut operation,
+        attachments,
+        selection,
+        task_id,
+    } = agent_input(method, request)?;
+    let attachments = if attachments.is_empty() {
         Vec::new()
+    } else {
+        let workspace = &controller.catalog_request.read().await.workspace;
+        crate::attachment::resolve_selections(Path::new(workspace), attachments)?
     };
     let references = crate::attachment::format_source_references(&attachments);
-    let mut operation = agent_operation(method, request)?;
-    let selection: Option<crate::agent::AgentPromptSelection> = request
-        .params
-        .get("selection")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?;
-    ensure!(
-        selection.is_none()
-            || matches!(
-                &operation,
-                Some(AgentOperation::Spawn(_) | AgentOperation::Followup { .. })
-            ),
-        "model settings apply to a child assignment"
-    );
     let previous = controller.exchange_owner.command_status(id.clone()).await?;
     let authored = if let Some(operation) = &mut operation {
         prepare_agent_body(controller, operation, &references, previous.is_none()).await?
@@ -90,13 +79,9 @@ pub(super) async fn apply(
     } else if let Some(operation) = operation {
         crate::attachment::validate_source_references(&attachments)?;
         Command::Agent(
-            AgentCommand::capture(
-                operation,
-                &controller.agent_coordinator,
-                request.params["task_id"].as_str(),
-            )?
-            .with_selection(selection)
-            .with_authored_text(authored),
+            AgentCommand::capture(operation, &controller.agent_coordinator, task_id.as_deref())?
+                .with_selection(selection)
+                .with_authored_text(authored),
         )
     } else {
         let command = capture_rollback(controller, method, request).await?;
@@ -116,7 +101,7 @@ pub(super) async fn apply(
         Ok(result) => {
             let body = match &result.outcome {
                 CommandOutcome::Agent(outcome) => agent_response(outcome)?,
-                CommandOutcome::Rollback(outcome) => rollback_response(outcome),
+                CommandOutcome::Rollback(outcome) => rollback_response(outcome)?,
                 _ => anyhow::bail!("owner returned a different command family"),
             };
             Ok(CommandReply::Completed(CommandCompletion {
@@ -132,39 +117,72 @@ pub(super) async fn apply(
     }
 }
 
+#[derive(Default)]
+struct AgentInput {
+    operation: Option<AgentOperation>,
+    attachments: Vec<AttachmentSelection>,
+    selection: Option<AgentPromptSelection>,
+    task_id: Option<String>,
+}
+
 /// Decode agent aliases without consulting mutable child ownership.
-fn agent_operation(method: RuntimeMethod, request: &Request) -> Result<Option<AgentOperation>> {
-    let prompt = || {
-        request.params["message"]
-            .as_str()
-            .map(str::to_owned)
-            .context("owner command requires message")
+fn agent_input(method: RuntimeMethod, request: &Request) -> Result<AgentInput> {
+    let params = &request.params;
+    let mut input = AgentInput::default();
+    let target = |target: String| -> Result<String> {
+        ensure!(!target.trim().is_empty(), "owner command requires target");
+        Ok(target)
     };
-    Ok(match method {
+    let operation = match method {
         RuntimeMethod::SessionAgentStart => {
-            let mut params = request.params.clone();
-            if let Some(params) = params.as_object_mut() {
-                params.remove("operation_id");
-                params.remove("_command");
-                params.remove("attachments");
-                params.remove("selection");
-            }
-            Some(AgentOperation::Spawn(serde_json::from_value(params)?))
+            let start = StartAgent::deserialize(params)?;
+            input.attachments = start.attachments;
+            input.selection = start.selection;
+            Some(AgentOperation::Spawn(start.assignment))
         }
-        RuntimeMethod::SessionAgentMessageSend => Some(AgentOperation::Message {
-            target: text(&request.params, "target")?,
-            message: prompt()?.into(),
-        }),
-        RuntimeMethod::SessionAgentFollowup => Some(AgentOperation::Followup {
-            target: text(&request.params, "target")?,
-            message: prompt()?,
-        }),
-        RuntimeMethod::SessionAgentInterrupt => Some(AgentOperation::Interrupt {
-            target: text(&request.params, "target")?,
-        }),
+        RuntimeMethod::SessionAgentFollowup => {
+            let FollowUp { prompt, selection } = FollowUp::deserialize(params)?;
+            input.attachments = prompt.attachments;
+            input.selection = selection;
+            Some(AgentOperation::Followup {
+                target: target(prompt.target)?,
+                message: prompt.message,
+            })
+        }
+        RuntimeMethod::SessionAgentMessageSend => {
+            let note = SendMessage::deserialize(params)?;
+            input.attachments = note.attachments;
+            Some(AgentOperation::Message {
+                target: target(note.target)?,
+                message: note.message.into(),
+            })
+        }
+        RuntimeMethod::SessionAgentInterrupt => {
+            let interrupt = Interrupt::deserialize(params)?;
+            input.task_id = interrupt.task_id;
+            Some(AgentOperation::Interrupt {
+                target: target(interrupt.target)?,
+            })
+        }
         RuntimeMethod::SessionAgentInterruptAll => Some(AgentOperation::InterruptAll),
         _ => None,
-    })
+    };
+    if !matches!(
+        method,
+        RuntimeMethod::SessionAgentStart | RuntimeMethod::SessionAgentFollowup
+    ) {
+        #[derive(Deserialize)]
+        struct ModelSelection {
+            #[serde(default, deserialize_with = "supplied")]
+            selection: Option<serde::de::IgnoredAny>,
+        }
+        ensure!(
+            ModelSelection::deserialize(params)?.selection.is_none(),
+            "model settings apply to a child assignment"
+        );
+    }
+    input.operation = operation;
+    Ok(input)
 }
 
 /// Prepare the authored body before generated source references enter the delivery record.
@@ -251,60 +269,117 @@ async fn capture_rollback(
 ) -> Result<RollbackCommand> {
     match method {
         RuntimeMethod::SessionExchangeRollbackPrepare => {
-            let latest = match request.params["latest_exchange_id"].as_str() {
-                Some(latest) => latest.to_owned(),
+            let input = PrepareRollback::deserialize(&request.params)?;
+            ensure!(
+                !input.exchange_id.trim().is_empty(),
+                "owner command requires exchange_id"
+            );
+            let latest = match input.latest_exchange_id {
+                Some(latest) => latest,
                 None => {
                     let history = controller
                         .observer
-                        .query(RuntimeMethod::SessionExchangeList, json!({}))?
+                        .query(
+                            RuntimeMethod::SessionExchangeList,
+                            serde_json::to_value(crate::protocol::history::ListExchanges {})?,
+                        )?
                         .context("exchange history is unavailable")?;
-                    history
-                        .as_array()
-                        .and_then(|history| history.last())
-                        .and_then(|exchange| exchange["id"].as_str())
+                    #[derive(Deserialize)]
+                    struct ExchangeIdentity {
+                        id: String,
+                    }
+                    serde_json::from_value::<Vec<ExchangeIdentity>>(history)?
+                        .pop()
                         .context("exchange history is empty")?
-                        .to_owned()
+                        .id
                 }
             };
             Ok(RollbackCommand::Prepare(RollbackSelection::new(
-                text(&request.params, "exchange_id")?,
+                input.exchange_id,
                 latest,
             )))
         }
         RuntimeMethod::SessionExchangeRollbackApply => {
+            let target = RollbackTarget::deserialize(&request.params)?;
             ensure!(
                 matches!(
-                    request.params["scope"].as_str(),
+                    target.scope.as_deref(),
                     None | Some("workspace" | "conversation")
                 ),
                 "unknown rollback scope"
             );
-            if request.params["scope"] == "conversation" {
-                return Ok(RollbackCommand::Apply(conversation_token(&request.params)?));
+            if target.scope.as_deref() == Some("conversation") {
+                return Ok(RollbackCommand::Apply(target.conversation_token()?));
             }
+            let input = ApplyRollback::deserialize(&request.params)?;
+            ensure!(
+                !input.preview_id.trim().is_empty(),
+                "owner command requires preview_id"
+            );
             Ok(RollbackCommand::Apply(
                 controller
                     .broker
                     .lock()
                     .await
-                    .rollback_token(&text(&request.params, "preview_id")?)?,
+                    .rollback_token(&input.preview_id)?,
             ))
         }
         RuntimeMethod::SessionExchangeRecovery => {
             let revision = controller.broker.lock().await.restore_revision()?;
-            if let Some(expected) = request.params["preview_id"].as_str() {
+            if let Some(expected) = RollbackTarget::deserialize(&request.params)?.preview_id {
                 ensure!(expected == revision.preview_id, "restore journal changed");
             }
-            match request.params["action"].as_str() {
+            match requested_action(request) {
                 Some("continue") => Ok(RollbackCommand::ResumeRestore(revision)),
                 Some("undo") => Ok(RollbackCommand::PrepareUndoRestore(revision)),
                 _ => anyhow::bail!("recovery status is read-only"),
             }
         }
-        RuntimeMethod::SessionCommandApply => Ok(RollbackCommand::Apply(conversation_token(
-            &request.params["rollback"],
-        )?)),
+        RuntimeMethod::SessionCommandApply => Ok(RollbackCommand::Apply(
+            Undo::deserialize(&request.params)?
+                .rollback
+                .conversation_token()?,
+        )),
         _ => anyhow::bail!("unsupported owner command alias"),
+    }
+}
+
+#[derive(Deserialize)]
+struct Undo {
+    rollback: RollbackTarget,
+}
+
+/// Project the selected identities without consulting mutable rollback authority.
+#[derive(Deserialize)]
+struct RollbackTarget {
+    #[serde(default, deserialize_with = "advisory")]
+    scope: Option<String>,
+    #[serde(default, deserialize_with = "advisory")]
+    exchange_id: Option<String>,
+    #[serde(default, deserialize_with = "advisory")]
+    latest_exchange_id: Option<String>,
+    #[serde(default, deserialize_with = "advisory")]
+    preview_id: Option<String>,
+}
+
+impl RollbackTarget {
+    fn conversation_token(self) -> Result<PreparedRollbackToken> {
+        ensure!(
+            self.scope.as_deref() == Some("conversation"),
+            "undo requires conversation rollback scope"
+        );
+        Ok(PreparedRollbackToken::Conversation {
+            selection: RollbackSelection::new(
+                text(self.exchange_id, "exchange_id")?,
+                text(self.latest_exchange_id, "latest_exchange_id")?,
+            ),
+        })
+    }
+
+    fn matches(self, selection: &RollbackSelection) -> Result<bool> {
+        Ok(self.scope.as_deref() == Some("conversation")
+            && selection.exchange_id == text(self.exchange_id, "exchange_id")?
+            && selection.latest_exchange_id == text(self.latest_exchange_id, "latest_exchange_id")?)
     }
 }
 
@@ -314,82 +389,64 @@ fn rollback_matches(
     method: RuntimeMethod,
     request: &Request,
 ) -> Result<bool> {
+    let target = RollbackTarget::deserialize(&request.params)?;
     Ok(match (command, method) {
         (RollbackCommand::Prepare(selection), RuntimeMethod::SessionExchangeRollbackPrepare) => {
-            selection.exchange_id == text(&request.params, "exchange_id")?
-                && request.params["latest_exchange_id"]
-                    .as_str()
+            selection.exchange_id == text(target.exchange_id, "exchange_id")?
+                && target
+                    .latest_exchange_id
                     .is_none_or(|latest| latest == selection.latest_exchange_id)
         }
         (
             RollbackCommand::Apply(PreparedRollbackToken::Workspace { preview_id, .. }),
             RuntimeMethod::SessionExchangeRollbackApply,
         ) => {
-            request.params["scope"] != "conversation"
-                && preview_id == &text(&request.params, "preview_id")?
+            target.scope.as_deref() != Some("conversation")
+                && preview_id == &text(target.preview_id, "preview_id")?
         }
         (
             RollbackCommand::Apply(PreparedRollbackToken::Conversation { selection }),
             RuntimeMethod::SessionExchangeRollbackApply,
-        ) => {
-            request.params["scope"] == "conversation"
-                && selection_matches(selection, &request.params)?
-        }
+        ) => target.matches(selection)?,
         (
             RollbackCommand::Apply(PreparedRollbackToken::Conversation { selection }),
             RuntimeMethod::SessionCommandApply,
         ) => {
-            request.params["action"] == "undo"
-                && selection_matches(selection, &request.params["rollback"])?
+            requested_action(request) == Some("undo")
+                && Undo::deserialize(&request.params)?
+                    .rollback
+                    .matches(selection)?
         }
         (RollbackCommand::ResumeRestore(revision), RuntimeMethod::SessionExchangeRecovery) => {
-            request.params["action"] == "continue"
-                && request.params["preview_id"]
-                    .as_str()
+            requested_action(request) == Some("continue")
+                && target
+                    .preview_id
                     .is_none_or(|preview| preview == revision.preview_id)
         }
         (RollbackCommand::PrepareUndoRestore(revision), RuntimeMethod::SessionExchangeRecovery) => {
-            request.params["action"] == "undo"
-                && request.params["preview_id"]
-                    .as_str()
+            requested_action(request) == Some("undo")
+                && target
+                    .preview_id
                     .is_none_or(|preview| preview == revision.preview_id)
         }
         _ => false,
     })
 }
 
-/// Validate the explicit conversation scope before creating an application token.
-fn conversation_token(params: &Value) -> Result<PreparedRollbackToken> {
-    ensure!(
-        params["scope"] == "conversation",
-        "undo requires conversation rollback scope"
-    );
-    Ok(PreparedRollbackToken::Conversation {
-        selection: RollbackSelection::new(
-            text(params, "exchange_id")?,
-            text(params, "latest_exchange_id")?,
-        ),
-    })
-}
-
-/// Compare caller-selected history identities while retaining the saved digest.
-fn selection_matches(selection: &RollbackSelection, params: &Value) -> Result<bool> {
-    Ok(params["scope"] == "conversation"
-        && selection.exchange_id == text(params, "exchange_id")?
-        && selection.latest_exchange_id == text(params, "latest_exchange_id")?)
-}
-
 /// Preserve legacy child response bodies while adding the durable command receipt.
-fn agent_response(outcome: &AgentOutcome) -> Result<Value> {
+pub(super) fn agent_response(outcome: &AgentOutcome) -> Result<Value> {
     Ok(match outcome {
-        AgentOutcome::Admitted { agent, task } => json!({"agent":agent, "task":task}),
+        AgentOutcome::Admitted { agent, task } => serde_json::to_value(Admission { agent, task })?,
         AgentOutcome::Message { message, .. } => serde_json::to_value(message)?,
-        AgentOutcome::Interrupted { targets } => json!({"interrupted":true, "targets":targets}),
+        AgentOutcome::Interrupted { targets } => serde_json::to_value(Interrupted {
+            interrupted: true,
+            targets: targets.clone(),
+        })?,
     })
 }
 
 /// Preserve preview pagination and restore completion fields expected by existing clients.
-fn rollback_response(outcome: &RollbackOutcome) -> Value {
+fn rollback_response(outcome: &RollbackOutcome) -> serde_json::Result<Value> {
     match outcome {
         RollbackOutcome::Prepared {
             token,
@@ -402,18 +459,15 @@ fn rollback_response(outcome: &RollbackOutcome) -> Value {
                     unreachable!("only workspace preparation returns a preview")
                 }
             };
-            json!({"preview_id":preview_id,"files":files,"warning_count":warnings.len(),
-                "warnings":warnings.iter().take(50).collect::<Vec<_>>(),"next_offset":(warnings.len()>50).then_some(50)})
+            serde_json::to_value(RestorePreview::page(preview_id, *files, warnings, 0))
         }
-        RollbackOutcome::Restored => json!({"restored":true}),
+        RollbackOutcome::Restored => serde_json::to_value(RestoreResult { restored: true }),
     }
 }
 
 /// Require nonempty transport identity or content at the adapter boundary.
-fn text(params: &Value, field: &str) -> Result<String> {
-    params[field]
-        .as_str()
+fn text(value: Option<String>, field: &str) -> Result<String> {
+    value
         .filter(|text| !text.trim().is_empty())
-        .map(str::to_owned)
         .with_context(|| format!("owner command requires {field}"))
 }

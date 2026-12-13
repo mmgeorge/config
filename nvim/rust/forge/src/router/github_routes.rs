@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 
+use super::reply;
 use anyhow::{Context, Result};
+use forge_github::draft::DraftFields;
 use forge_github::model::GithubRepositoryId;
 use forge_github::recovery::RecoveryResource;
 use forge_github::remote::{GithubRemote, PendingReviewExpected};
 use forge_github::review_mutation::{RecoveryResolution, ReviewMutationRequest};
+use forge_protocol::message::Response;
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use crate::runtime::ForgeRuntime;
 
@@ -31,7 +33,7 @@ struct CreationContextParams {
     directory: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct CreationPrepareParams {
     directory: PathBuf,
@@ -93,25 +95,65 @@ struct RecoveryAcknowledgeParams {
 struct RecoverySettleDraftParams {
     resource: RecoveryResource,
     operation_id: String,
-    draft: Value,
+    draft: DraftFields,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewDraftWriteParams {
     resource: RecoveryResource,
-    draft: Value,
+    draft: DraftFields,
+}
+
+async fn prepare_pull_request(
+    host: &ForgeRuntime,
+    params: CreationPrepareParams,
+) -> Result<forge_github::pull_request::PullRequestEdit> {
+    let repository = host
+        .repositories
+        .open(params.directory)
+        .await?
+        .context("PR preparation requires a Git worktree")?;
+    let template = repository
+        .identity
+        .worktree_root
+        .as_ref()
+        .context("PR preparation requires a Git worktree")?
+        .join(".forge/templates/pr.md");
+    let title = forge_git::revision::comparison::pull_request_title(
+        &host.repositories,
+        repository,
+        params.base_commit,
+        params.head_commit,
+    )
+    .await?;
+    let body = match tokio::fs::read_to_string(&template).await {
+        Ok(body) => body,
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(failure) => {
+            return Err(failure)
+                .with_context(|| format!("Read PR template {}", template.display()));
+        }
+    };
+    let fields = forge_github::pull_request::PullRequestEdit {
+        title: Some(title),
+        body: Some(body),
+    };
+    fields.validate()?;
+    Ok(fields)
 }
 
 pub(super) async fn route(
     host: &ForgeRuntime,
     operation: GithubRoute,
-    params: Value,
-) -> Result<Value> {
+    request: forge_protocol::message::Request,
+) -> Result<Response> {
+    let params = request.params;
     Ok(match operation {
         GithubRoute::PullRequestCreationContext => {
             let params: CreationContextParams = serde_json::from_value(params)?;
-            serde_json::to_value(
+            Response::success(
+                request.id,
                 host.github_remote
                     .creation_context(params.directory)
                     .await?,
@@ -119,43 +161,13 @@ pub(super) async fn route(
         }
         GithubRoute::PullRequestCreationPrepare => {
             let params: CreationPrepareParams = serde_json::from_value(params)?;
-            let repository = host
-                .repositories
-                .open(params.directory)
-                .await?
-                .context("PR preparation requires a Git worktree")?;
-            let template = repository
-                .identity
-                .worktree_root
-                .as_ref()
-                .context("PR preparation requires a Git worktree")?
-                .join(".forge/templates/pr.md");
-            let title = forge_git::revision::comparison::pull_request_title(
-                &host.repositories,
-                repository,
-                params.base_commit,
-                params.head_commit,
-            )
-            .await?;
-            let body = match tokio::fs::read_to_string(&template).await {
-                Ok(body) => body,
-                Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(failure) => {
-                    return Err(failure)
-                        .with_context(|| format!("Read PR template {}", template.display()));
-                }
-            };
-            let fields = forge_github::pull_request::PullRequestEdit {
-                title: Some(title),
-                body: Some(body),
-            };
-            fields.validate()?;
-            serde_json::to_value(fields)?
+            Response::success(request.id, prepare_pull_request(host, params).await?)?
         }
         GithubRoute::NotificationList => {
             let params: NotificationPageParams = serde_json::from_value(params)?;
             let remote = std::sync::Arc::clone(&host.github_remote);
-            serde_json::to_value(
+            Response::success(
+                request.id,
                 host.github
                     .notification_page(params.directory, remote, params.request)
                     .await?,
@@ -164,7 +176,8 @@ pub(super) async fn route(
         GithubRoute::ReviewSubmissionContext => {
             let params: ReviewSubmissionContextParams = serde_json::from_value(params)?;
             let remote = std::sync::Arc::clone(&host.github_remote);
-            serde_json::to_value(
+            Response::success(
+                request.id,
                 remote
                     .submission_context(
                         params.repository,
@@ -178,21 +191,28 @@ pub(super) async fn route(
         GithubRoute::ActorGet => {
             let params: ActorParams = serde_json::from_value(params)?;
             let remote = std::sync::Arc::clone(&host.github_remote);
-            serde_json::to_value(remote.read_actor(params.repository).await?)?
+            Response::success(request.id, remote.read_actor(params.repository).await?)?
         }
         GithubRoute::ReviewMutate => {
             let params: ReviewMutateParams = serde_json::from_value(params)?;
             let remote = std::sync::Arc::clone(&host.github_remote);
-            serde_json::to_value(host.github.review_mutation(remote, params.request).await?)?
+            Response::success(
+                request.id,
+                host.github.review_mutation(remote, params.request).await?,
+            )?
         }
         GithubRoute::RecoveryInspect => {
             let params: RecoveryInspectParams = serde_json::from_value(params)?;
-            serde_json::to_value(host.github.recovery_inspect(params.resource).await?)?
+            Response::success(
+                request.id,
+                host.github.recovery_inspect(params.resource).await?,
+            )?
         }
         GithubRoute::RecoveryResolve => {
             let params: RecoveryResolveParams = serde_json::from_value(params)?;
             let remote = std::sync::Arc::clone(&host.github_remote);
-            serde_json::to_value(
+            Response::success(
+                request.id,
                 host.github
                     .recovery_resolve(
                         remote,
@@ -208,25 +228,25 @@ pub(super) async fn route(
             host.github
                 .recovery_acknowledge(params.resource, params.operation_id)
                 .await?;
-            json!({"acknowledged":true})
+            Response::success(request.id, reply::Acknowledged { acknowledged: true })?
         }
         GithubRoute::RecoveryDraftSettle => {
             let params: RecoverySettleDraftParams = serde_json::from_value(params)?;
             host.github
                 .recovery_settle_draft(params.resource, params.operation_id, params.draft)
                 .await?;
-            json!({"acknowledged":true})
+            Response::success(request.id, reply::Acknowledged { acknowledged: true })?
         }
         GithubRoute::ReviewDraftGet => {
             let params: RecoveryInspectParams = serde_json::from_value(params)?;
-            serde_json::to_value(host.github.review_draft(params.resource).await?)?
+            Response::success(request.id, host.github.review_draft(params.resource).await?)?
         }
         GithubRoute::ReviewDraftSave => {
             let params: ReviewDraftWriteParams = serde_json::from_value(params)?;
             host.github
                 .review_draft_write(params.resource, params.draft)
                 .await?;
-            json!({"saved":true})
+            Response::success(request.id, reply::Saved { saved: true })?
         }
     })
 }
@@ -252,19 +272,21 @@ mod tests {
         let head = stage_and_commit(root, &["file.txt"], "Second commit");
         let host = ForgeRuntime::new()?;
         let prepare = |base, head| {
-            route(
+            prepare_pull_request(
                 &host,
-                GithubRoute::PullRequestCreationPrepare,
-                json!({
-                    "directory": root,
-                    "base_commit": base,
-                    "head_commit": head,
-                }),
+                CreationPrepareParams {
+                    directory: root.to_owned(),
+                    base_commit: base,
+                    head_commit: head,
+                },
             )
         };
         assert_eq!(
             prepare(base.to_string(), head.to_string()).await?,
-            json!({"title": "First line", "body": ""})
+            forge_github::pull_request::PullRequestEdit {
+                title: Some("First line".into()),
+                body: Some("".into())
+            }
         );
         let templates = root.join(".forge/templates");
         std::fs::create_dir_all(&templates)?;
@@ -273,7 +295,10 @@ mod tests {
         std::fs::write(&template, body)?;
         assert_eq!(
             prepare(base.to_string(), head.to_string()).await?,
-            json!({"title": "First line", "body": body})
+            forge_github::pull_request::PullRequestEdit {
+                title: Some("First line".into()),
+                body: Some(body.into())
+            }
         );
         std::fs::write(&template, [0xff])?;
         let failure = prepare(base.to_string(), head.to_string())

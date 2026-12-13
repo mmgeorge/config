@@ -1,8 +1,20 @@
 use forge_harness::broker::{HarnessBroker, InitializeRequest};
+use forge_harness::permissions::document::{
+    PermissionDecision, default_permission_document, serialize_permission_document,
+    set_permission_rule,
+};
 use forge_harness::provider::ProviderLaunch;
 use forge_harness::session::ApprovalMode;
-use forge_protocol::message::Request;
-use serde_json::json;
+use forge_protocol::RpcRequest;
+
+#[derive(serde::Serialize)]
+struct SavePermissions<'a> {
+    source: &'a str,
+}
+impl RpcRequest for SavePermissions<'_> {
+    const METHOD: &'static str = "permissions.document.save";
+    type Response = forge_harness::protocol::settings::PermissionDocument;
+}
 
 fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
     let temporary = tempfile::tempdir().unwrap();
@@ -42,7 +54,7 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
 }
 
 #[tokio::test]
-async fn opens_validates_and_atomically_replaces_the_permission_document() {
+async fn opens_validates_and_atomically_replaces_the_permission_document() -> anyhow::Result<()> {
     let (temporary, mut broker) = broker_fixture();
     assert_eq!(
         broker.snapshot().unwrap().session.approval_mode,
@@ -50,42 +62,32 @@ async fn opens_validates_and_atomically_replaces_the_permission_document() {
     );
 
     let opened = broker
-        .dispatch(Request {
-            id: 1,
-            method: "permissions.document.open".into(),
-            params: json!({}),
-        })
+        .dispatch(forge_harness::protocol::settings::OpenPermissions {}.into_request(1)?)
         .await;
     assert!(opened.response.error().is_none());
 
-    let source = json!({
-        "$schema": "https://raw.githubusercontent.com/dyoshikawa/rulesync/main/schemas/permissions.schema.json",
-        "permission": {
-            "read": { "*": "allow" },
-            "edit": { ".": "allow" },
-            "bash": { "git *": "allow", "git commit *": "deny" },
-            "webfetch": { "*": "allow" },
-            "mcp": { "*": "ask" }
-        }
-    })
-    .to_string();
+    let mut document = default_permission_document();
+    set_permission_rule(&mut document, "bash", "git *", PermissionDecision::Allow)?;
+    set_permission_rule(
+        &mut document,
+        "bash",
+        "git commit *",
+        PermissionDecision::Deny,
+    )?;
+    let source = serialize_permission_document(&document)?;
     let saved = broker
-        .dispatch(Request {
-            id: 2,
-            method: "permissions.document.save".into(),
-            params: json!({ "source": source }),
-        })
+        .dispatch(SavePermissions { source: &source }.into_request(2)?)
         .await;
     assert!(saved.response.error().is_none());
 
     let invalid = broker
-        .dispatch(Request {
-            id: 3,
-            method: "permissions.document.save".into(),
-            params: json!({ "source": "not json" }),
-        })
+        .dispatch(SavePermissions { source: "not json" }.into_request(3)?)
         .await;
     assert!(invalid.response.error().is_some());
     let persisted = std::fs::read_to_string(temporary.path().join("permissions.json")).unwrap();
-    assert!(persisted.contains("git commit *"));
+    assert_eq!(
+        forge_harness::permissions::document::parse_permission_document(&persisted)?,
+        document
+    );
+    Ok(())
 }

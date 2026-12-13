@@ -13,7 +13,7 @@ use super::TimelineEntry;
 use crate::exchange::{Exchange, ExchangeClock, ExchangeState, ToolTiming};
 
 /// One unfinished child exchange as the status area renders it.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct StatusAgent {
     /// Child exchange identity, unique across the session's delegation tree.
     pub exchange_id: String,

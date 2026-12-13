@@ -1,10 +1,10 @@
+local rpc = require("forge.rpc")
 ---@module 'blink.cmp'
 ---@class ForgeHarnessCommandSource
 ---@field model_provider string?
 ---@field model_list table[]?
 ---@field model_callback_list (fun(model_list: table[], failure: string?))[]
 local CommandSource = {}
-local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
 local model_order = require("forge.views.harness.model_order")
 local model_options = require("forge.views.harness.model_options")
@@ -231,7 +231,7 @@ function CommandSource:get_completions(context, callback)
   local profile_action, profile_start = edit_start and "edit" or "spawn", edit_start or spawn_start
   if profile_start then
     local selected = state.session
-    client.request({ session_id = selected and selected.id, method = "agent.profile.get", params = {} }, function(snapshot, failure)
+    rpc.agent_profile_get(selected and selected.id, {}, function(snapshot, failure)
       if not failure and snapshot and snapshot.document then
         for name, profile in pairs(snapshot.document.profiles) do
           if profile.enabled or profile_action == "edit" then

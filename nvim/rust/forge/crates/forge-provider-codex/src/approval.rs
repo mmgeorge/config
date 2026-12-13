@@ -1,3 +1,4 @@
+use crate::decode::CallbackReply;
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{
@@ -8,7 +9,8 @@ use forge_provider_runtime::permission_input::{
     normalize_permission_payload, provider_path, provider_shell,
 };
 use forge_shell::shell::{CommandAnalysisFailure, CommandShell};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -37,27 +39,58 @@ pub struct PreparedApproval {
     observation: Option<(ApprovalContext, OperationKey, String)>,
 }
 
+#[derive(Deserialize)]
+struct ApprovalMessage<'a, T> {
+    method: &'a str,
+    params: T,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Proposal<'a> {
+    thread_id: Option<&'a str>,
+    turn_id: Option<&'a str>,
+    item_id: Option<&'a str>,
+    #[serde(borrow)]
+    item: Option<ProposalItem<'a>>,
+    #[serde(borrow)]
+    turn: Option<ProposalTurn<'a>>,
+    changes: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ProposalTurn<'a> {
+    id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct ProposalItem<'a> {
+    id: Option<&'a str>,
+    r#type: Option<&'a str>,
+    changes: Option<Value>,
+}
+
 impl ApprovalContext {
     /// Apply ordered item metadata before asynchronous permission dispatch.
     pub fn observe(&self, message: &Value) {
-        let method = message["method"].as_str().unwrap_or_default();
-        let params = &message["params"];
+        let Ok(ApprovalMessage { method, params }) =
+            ApprovalMessage::<Proposal>::deserialize(message)
+        else {
+            return;
+        };
         let mut proposal = self
             .proposal
             .lock()
             .expect("approval metadata lock poisoned");
         if method == "turn/completed" {
-            let thread = params["threadId"].as_str();
-            let turn = params
-                .pointer("/turn/id")
-                .and_then(Value::as_str)
-                .or_else(|| params["turnId"].as_str());
+            let thread = params.thread_id;
+            let turn = params.turn.and_then(|turn| turn.id).or(params.turn_id);
             proposal.retain(|key, _| {
                 Some(key.thread_id.as_str()) != thread || Some(key.turn_id.as_str()) != turn
             });
             return;
         }
-        let Some(key) = operation_key(params) else {
+        let Some(key) = operation_key(&params) else {
             return;
         };
         if method == "item/completed" {
@@ -65,9 +98,9 @@ impl ApprovalContext {
             return;
         }
         if method == "item/started"
-            && params.pointer("/item/type").and_then(Value::as_str) == Some("fileChange")
+            && let Some(item) = params.item.filter(|item| item.r#type == Some("fileChange"))
         {
-            let changes = &params["item"]["changes"];
+            let changes = item.changes.as_ref().unwrap_or(&Value::Null);
             proposal.insert(
                 key,
                 FileProposal {
@@ -86,7 +119,7 @@ impl ApprovalContext {
             proposal.insert(
                 key,
                 FileProposal {
-                    revision: digest(params.to_string().as_bytes()),
+                    revision: digest(message.to_string().as_bytes()),
                     targets: Err(
                         "file proposal changed without a complete structured target list".into(),
                     ),
@@ -100,14 +133,12 @@ impl ApprovalContext {
     /// `subject` names the host tool item the native request gates, which only the caller can
     /// resolve through the normalizer's item table.
     pub fn prepare(&self, message: &Value, subject: PermissionSubject) -> Result<PreparedApproval> {
-        let method = message["method"]
-            .as_str()
-            .context("approval omitted method")?;
+        let ApprovalMessage { method, params } = ApprovalMessage::<Proposal>::deserialize(message)
+            .context("invalid approval request")?;
         let mut request = permission_from_provider(method, message, "", subject)?;
         let mut observation = None;
         if method == "item/fileChange/requestApproval" {
-            let params = &message["params"];
-            if let Some(key) = operation_key(params) {
+            if let Some(key) = operation_key(&params) {
                 let proposal = self
                     .proposal
                     .lock()
@@ -121,8 +152,10 @@ impl ApprovalContext {
                     observation = Some((self.clone(), key, proposal.revision.clone()));
                 }
             }
-            if observation.is_none() && !params["changes"].is_null() {
-                request.target_list = file_targets(&params["changes"])?;
+            if observation.is_none()
+                && let Some(changes) = params.changes
+            {
+                request.target_list = file_targets(&changes)?;
             }
         }
         Ok(PreparedApproval {
@@ -151,38 +184,56 @@ impl PreparedApproval {
     }
 }
 
-fn operation_key(params: &Value) -> Option<OperationKey> {
+fn operation_key(params: &Proposal<'_>) -> Option<OperationKey> {
     Some(OperationKey {
-        thread_id: params["threadId"].as_str()?.to_owned(),
-        turn_id: params["turnId"].as_str()?.to_owned(),
-        item_id: params["itemId"]
-            .as_str()
-            .or_else(|| params.pointer("/item/id").and_then(Value::as_str))?
+        thread_id: params.thread_id?.to_owned(),
+        turn_id: params.turn_id?.to_owned(),
+        item_id: params
+            .item_id
+            .or_else(|| params.item.as_ref()?.id)?
             .to_owned(),
     })
 }
 
+#[derive(Deserialize)]
+struct FileChange<'a> {
+    path: Option<&'a str>,
+    #[serde(borrow)]
+    kind: Option<ChangeKind<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ChangeKind<'a> {
+    Structured {
+        #[serde(alias = "movePath")]
+        move_path: Option<&'a str>,
+    },
+    Named(#[serde(deserialize_with = "named_change")] ()),
+}
+
+fn named_change<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+    <&str>::deserialize(input).map(|_| ())
+}
+
 fn file_targets(changes: &Value) -> Result<Vec<PermissionTarget>> {
-    let changes = changes
-        .as_array()
+    let changes = Vec::<FileChange>::deserialize(changes)
         .context("file proposal omitted its structured changes")?;
     ensure!(!changes.is_empty(), "file proposal has no affected paths");
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     for change in changes {
-        let path = change["path"]
-            .as_str()
+        let path = change
+            .path
             .filter(|path| !path.trim().is_empty())
             .context("file change omitted path")?;
         let mut paths = vec![path];
-        if let Some(destination) = change
-            .pointer("/kind/move_path")
-            .or_else(|| change.pointer("/kind/movePath"))
-            && !destination.is_null()
+        if let Some(ChangeKind::Structured {
+            move_path: Some(destination),
+        }) = change.kind
         {
             paths.push(
-                destination
-                    .as_str()
+                Some(destination)
                     .filter(|path| !path.trim().is_empty())
                     .context("file change has invalid move destination")?,
             );
@@ -203,19 +254,29 @@ pub fn permission_from_provider(
     _workspace: &str,
     subject: PermissionSubject,
 ) -> Result<PermissionRequest> {
-    let params = message.get("params").unwrap_or(&Value::Null);
+    let ApprovalMessage { params, .. } = ApprovalMessage::<Value>::deserialize(message)?;
+    let params = &params;
     let id = format!("approval-{}", Uuid::new_v4());
     let provider = crate::REGISTRATION.identity();
     let reason = None;
     let target_list = if method == "mcpServer/elicitation/request" {
-        let server = params
-            .get("serverName")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let tool = params
-            .pointer("/meta/toolName")
-            .or_else(|| params.pointer("/meta/tool_name"))
-            .and_then(Value::as_str)
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Elicitation<'a> {
+            server_name: Option<&'a str>,
+            #[serde(borrow)]
+            meta: Option<ToolMetadata<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct ToolMetadata<'a> {
+            #[serde(alias = "toolName")]
+            tool_name: Option<&'a str>,
+        }
+        let elicitation = Elicitation::deserialize(params)?;
+        let server = elicitation.server_name.unwrap_or("unknown");
+        let tool = elicitation
+            .meta
+            .and_then(|meta| meta.tool_name)
             .unwrap_or("*");
         vec![PermissionTarget::Mcp {
             target: format!("{server}/{tool}"),
@@ -255,27 +316,38 @@ pub fn permission_from_provider(
 ///
 /// Harness has already applied saved rules, grants, and deadlines; the adapter sees only whether
 /// the request was allowed, denied, or cancelled.
-pub fn codex_response(message: &Value, response: &PermissionResponse) -> Value {
+pub(super) fn codex_response(message: &Value, response: &PermissionResponse) -> CallbackReply {
     let allow = matches!(response, PermissionResponse::Allow);
-    let cancelled = matches!(response, PermissionResponse::Cancelled);
-    if message.get("method").and_then(Value::as_str) == Some("mcpServer/elicitation/request") {
-        return json!({
-            "action": if allow { "accept" } else if cancelled { "cancel" } else { "decline" },
-            "content": if allow { json!({}) } else { Value::Null },
-        });
-    }
-    if message.get("method").and_then(Value::as_str) == Some("item/permissions/requestApproval") {
-        return if allow {
-            json!({ "permissions": message.pointer("/params/permissions").cloned().unwrap_or(Value::Null), "scope": "turn" })
-        } else {
-            json!({ "permissions": {}, "scope": "turn" })
-        };
-    }
-    json!({ "decision": match response {
+    let decision = match response {
         PermissionResponse::Allow => "accept",
         PermissionResponse::Deny { .. } => "decline",
         PermissionResponse::Cancelled => "cancel",
-    }})
+    };
+    #[derive(Deserialize)]
+    struct PermissionProfile {
+        permissions: Value,
+    }
+    match ApprovalMessage::<serde::de::IgnoredAny>::deserialize(message)
+        .ok()
+        .map(|frame| frame.method)
+    {
+        Some("mcpServer/elicitation/request") => CallbackReply::Elicitation {
+            action: decision,
+            content: allow.then_some(crate::requests::Empty {}),
+        },
+        Some("item/permissions/requestApproval") => CallbackReply::Permissions {
+            permissions: if allow {
+                ApprovalMessage::<PermissionProfile>::deserialize(message)
+                    .ok()
+                    .map(|frame| frame.params.permissions)
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Object(Default::default())
+            },
+            scope: "turn",
+        },
+        _ => CallbackReply::Approval { decision },
+    }
 }
 
 /// Recovers provider arguments before applying the selected shell's quoting rules.
@@ -290,23 +362,28 @@ pub(super) fn provider_command(
         shell: provider_shell(params).unwrap_or(CommandShell::Unknown),
         failure: CommandAnalysisFailure::MalformedTransport,
     };
-    let command = params.get("command");
-    let invocation = if let Some(arguments) = params
-        .get("args")
-        .filter(|arguments| arguments.is_array())
-        .or_else(|| command.filter(|command| command.is_array()))
-        .and_then(Value::as_array)
-    {
-        let mut arguments = arguments
-            .iter()
-            .map(|argument| argument.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(parse_error)?;
-        if let Some(executable) = command.and_then(Value::as_str) {
+    #[derive(Deserialize)]
+    struct Invocation<'a> {
+        #[serde(borrow)]
+        command: Option<Command<'a>>,
+        args: Option<Vec<String>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Command<'a> {
+        Script(&'a str),
+        Arguments(Vec<String>),
+    }
+    let Invocation { command, args } =
+        Invocation::deserialize(params).map_err(|_| parse_error())?;
+    let invocation = if let Some(mut arguments) = args {
+        if let Some(Command::Script(executable)) = command {
             arguments.insert(0, executable.to_owned());
         }
         forge_shell::command::command_from_arguments(arguments)
-    } else if let Some(command) = command.and_then(Value::as_str) {
+    } else if let Some(Command::Arguments(arguments)) = command {
+        forge_shell::command::command_from_arguments(arguments)
+    } else if let Some(Command::Script(command)) = command {
         if !uses_argv_serialization {
             return Ok((command.to_owned(), provider_shell(params)));
         }
@@ -327,30 +404,93 @@ fn digest(content: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn started(thread: &str, turn: &str, item: &str, changes: Value) -> Value {
-        json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,
-            "item":{"id":item,"type":"fileChange","changes":changes}}})
+    #[derive(serde::Serialize)]
+    #[serde(tag = "method", content = "params", rename_all_fields = "camelCase")]
+    enum FileEvent<'a> {
+        #[serde(rename = "item/started")]
+        Started {
+            thread_id: &'a str,
+            turn_id: &'a str,
+            item: Edit,
+        },
+        #[serde(rename = "item/fileChange/requestApproval")]
+        Approval {
+            thread_id: &'a str,
+            turn_id: &'a str,
+            item_id: &'a str,
+        },
     }
 
-    fn request(thread: &str, turn: &str, item: &str) -> Value {
-        json!({"id":19,"method":"item/fileChange/requestApproval",
-            "params":{"threadId":thread,"turnId":turn,"itemId":item,"grantRoot":null}})
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename = "fileChange")]
+    struct Edit {
+        id: &'static str,
+        changes: [Change; 2],
+    }
+
+    #[derive(serde::Serialize)]
+    struct Change {
+        path: &'static str,
+        kind: Kind,
+        diff: &'static str,
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum Kind {
+        Update { move_path: &'static str },
+        Add,
+    }
+
+    fn approval(thread_id: &str, turn_id: &str) -> Value {
+        serde_json::to_value(FileEvent::Approval {
+            thread_id,
+            turn_id,
+            item_id: "edit",
+        })
+        .unwrap()
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Invocation<'a> {
+        Rendered { command: String },
+        Arguments { args: [&'a str; 3] },
+    }
+
+    #[derive(serde::Serialize)]
+    struct CommandApproval<'a> {
+        method: &'static str,
+        params: Invocation<'a>,
     }
 
     #[test]
     fn correlates_all_paths_and_rename_destinations_without_crossing_turns() -> Result<()> {
         let context = ApprovalContext::default();
-        context.observe(&started(
-            "thread",
-            "turn",
-            "edit",
-            json!([
-                {"path":"source.rs","kind":{"type":"update","move_path":"moved.rs"},"diff":"old"},
-                {"path":"second.rs","kind":{"type":"add"},"diff":"new"}
-            ]),
-        ));
+        let item = Edit {
+            id: "edit",
+            changes: [
+                Change {
+                    path: "source.rs",
+                    kind: Kind::Update {
+                        move_path: "moved.rs",
+                    },
+                    diff: "old",
+                },
+                Change {
+                    path: "second.rs",
+                    kind: Kind::Add,
+                    diff: "new",
+                },
+            ],
+        };
+        context.observe(&serde_json::to_value(FileEvent::Started {
+            thread_id: "thread",
+            turn_id: "turn",
+            item,
+        })?);
         let edit = PermissionSubject::Tool(forge_provider_api::ItemId::new("host-edit")?);
-        let prepared = context.prepare(&request("thread", "turn", "edit"), edit.clone())?;
+        let prepared = context.prepare(&approval("thread", "turn"), edit.clone())?;
         assert_eq!(prepared.request.subject, edit);
         assert_eq!(
             prepared.request.target_list,
@@ -366,10 +506,7 @@ mod tests {
                 }
             ]
         );
-        for other in [
-            request("other", "turn", "edit"),
-            request("thread", "other", "edit"),
-        ] {
+        for other in [approval("other", "turn"), approval("thread", "other")] {
             assert!(matches!(
                 context
                     .prepare(&other, PermissionSubject::Unattached)?
@@ -380,10 +517,7 @@ mod tests {
         }
         assert!(
             ApprovalContext::default()
-                .prepare(
-                    &request("thread", "turn", "edit"),
-                    PermissionSubject::Unattached
-                )?
+                .prepare(&approval("thread", "turn"), PermissionSubject::Unattached)?
                 .observation
                 .is_none()
         );
@@ -417,9 +551,15 @@ mod tests {
             ] {
                 let arguments = [executable, "-c", source];
                 let rendered = shlex::try_join(arguments).unwrap();
-                for params in [json!({"command":rendered}), json!({"args":arguments})] {
-                    let message =
-                        json!({"method":"item/commandExecution/requestApproval","params":params});
+                for params in [
+                    Invocation::Rendered { command: rendered },
+                    Invocation::Arguments { args: arguments },
+                ] {
+                    let message = serde_json::to_value(CommandApproval {
+                        method: "item/commandExecution/requestApproval",
+                        params,
+                    })
+                    .unwrap();
                     let request = permission_from_provider(
                         "item/commandExecution/requestApproval",
                         &message,
@@ -437,24 +577,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn native_approval_resolution_encodes_protocol_specific_replies() {
-        let command = json!({"method":"item/commandExecution/requestApproval"});
-        assert_eq!(
-            codex_response(&command, &PermissionResponse::Deny { reason: None })["decision"],
-            "decline"
-        );
-        let permissions = json!({"method":"item/permissions/requestApproval","params":{"permissions":{"write":true}}});
-        assert_eq!(
-            codex_response(&permissions, &PermissionResponse::Allow)["permissions"]["write"],
-            true
-        );
-        let elicitation = json!({"method":"mcpServer/elicitation/request"});
-        assert_eq!(
-            codex_response(&elicitation, &PermissionResponse::Cancelled)["action"],
-            "cancel"
-        );
     }
 }

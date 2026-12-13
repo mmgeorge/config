@@ -7,7 +7,6 @@ use forge_provider_api::{
     provider::Provider,
     session::{BindingId, InputAcceptance, PromptRequest, SessionRequest},
 };
-use serde_json::json;
 use std::sync::{
     Arc, Mutex as StandardMutex,
     atomic::{AtomicUsize, Ordering},
@@ -174,14 +173,24 @@ fn provisional_open_cancellation() -> ProviderError {
     .into()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ProviderNotice {
+    Error {
+        text: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
 async fn startup_notice(client: &mut Client) -> Result<String> {
     loop {
-        let event = client.frame().await?;
-        if event["event"] == "provider_event" && event["payload"]["kind"] == "error" {
-            return Ok(event["payload"]["text"]
-                .as_str()
-                .context("missing diagnostic")?
-                .to_owned());
+        if let Ok(event) =
+            serde_json::from_value::<forge_protocol::message::SessionEvent>(client.frame().await?)
+            && event.event == "provider_event"
+            && let ProviderNotice::Error { text } = serde_json::from_value(event.payload)?
+        {
+            return Ok(text);
         }
     }
 }
@@ -274,17 +283,21 @@ async fn duplicate_mcp_sources_are_reported_before_provider_open() -> Result<()>
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(
             path,
-            serde_json::to_vec(&json!({"mcpServers":{"play-mcp":{"command":command}}}))?,
+            super::persistence::local_mcp_config("play-mcp", command)?,
         )?;
     }
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let native = Arc::new(StartupProvider::default());
     providers.session(native.clone());
-    let options = serde_json::from_value(json!({
-        "workspace":workspace,"data_root":root.join("data"),"config_dir":root,
-        "client_id":"duplicate-mcp-fixture","provider":{"kind":"copilot","command":[]}
-    }))?;
+    let mut options = initialize(&fixture)?;
+    options.workspace = workspace.to_str().context("invalid workspace path")?.into();
+    options.config_dir = Some(root.to_str().context("invalid config path")?.into());
+    options.client_id = "duplicate-mcp-fixture".into();
+    options.provider = forge_provider_api::ProviderLaunch {
+        kind: forge_test::provider::catalog().select("copilot")?,
+        command: Vec::new(),
+    };
     client.open_with(options).await?;
     let text = startup_notice(&mut client).await?;
     assert_eq!(native.calls.load(Ordering::Acquire), 0);

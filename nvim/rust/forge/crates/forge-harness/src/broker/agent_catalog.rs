@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use forge_transcript::heading::{ToolTally, tool_count_label};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     agent::{Agent, AgentTask},
@@ -13,6 +13,87 @@ use crate::{
 };
 
 use super::ChildExchangeRuntime;
+
+/// Publish a child tool receipt without copying the conversation or assignment.
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum AgentToolReply<'a> {
+    Admitted {
+        agent: &'a Agent,
+        task: &'a AgentTask,
+        #[serde(flatten)]
+        admission: AdmissionSource,
+    },
+    Interrupting {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<&'a str>,
+    },
+}
+
+/// Only fresh admissions carry a warning. Replays never re-read profile settings.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum AdmissionSource {
+    New { warning: Option<String> },
+    Replay { replayed: bool },
+}
+
+#[derive(Serialize)]
+struct AgentListing {
+    agents: Vec<AgentEntry>,
+}
+
+#[derive(Serialize)]
+struct AgentEntry {
+    agent: Agent,
+    latest_task: Option<AgentTask>,
+}
+
+impl super::HarnessBroker {
+    /// Include the parent only when the same prefix would select its root path.
+    pub(super) fn list_managed_agents(
+        &self,
+        prefix: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut agents = Vec::new();
+        if prefix.is_none_or(|prefix| "/root".starts_with(prefix)) {
+            agents.push(AgentEntry {
+                agent: Agent::primary(&self.session.id, self.session.created_at_ms),
+                latest_task: None,
+            });
+        }
+        agents.extend(
+            self.agent_coordinator
+                .snapshot(prefix)
+                .into_iter()
+                .map(|(agent, latest_task)| AgentEntry { agent, latest_task }),
+        );
+        Ok(serde_json::to_value(AgentListing { agents })?)
+    }
+}
+
+/// Project the latest exchange state when one exists, otherwise the agent's own lifecycle.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AgentSummaryState {
+    /// Preserve the identity's opening or closing state before its first assignment.
+    Agent(crate::agent::AgentState),
+    /// Show the most recent assignment's lifecycle.
+    Exchange(ExchangeState),
+}
+
+/// Publish the latest assignment and cumulative tool usage for a managed child.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AgentSummary {
+    pub state: AgentSummaryState,
+    pub elapsed_ms: u64,
+    pub running_since_ms: Option<i64>,
+    pub tool_label: Option<String>,
+    pub run_tool_label: Option<String>,
+    pub target: Option<TurnAddress>,
+    pub exchange_count: usize,
+    pub latest_exchange_id: Option<String>,
+}
 
 /// Retain display facts for child exchanges after their execution is released.
 #[derive(Default)]
@@ -76,7 +157,7 @@ impl AgentExchangeCatalog {
         &self,
         runs: &[Agent],
         active: &HashMap<String, ChildExchangeRuntime>,
-    ) -> HashMap<String, Value> {
+    ) -> HashMap<String, AgentSummary> {
         runs.iter()
             .map(|run| {
                 let mut facts = self
@@ -105,7 +186,10 @@ impl AgentExchangeCatalog {
 }
 
 /// Build summaries for an independent saved session view.
-pub(super) fn agent_summaries(runs: &[Agent], exchanges: &[Exchange]) -> HashMap<String, Value> {
+pub(super) fn agent_summaries(
+    runs: &[Agent],
+    exchanges: &[Exchange],
+) -> HashMap<String, AgentSummary> {
     runs.iter()
         .map(|run| {
             let owned = exchanges
@@ -143,7 +227,7 @@ impl AgentExchangeFacts {
     }
 }
 
-fn summarize(run: &Agent, owned: &[&AgentExchangeFacts]) -> Value {
+fn summarize(run: &Agent, owned: &[&AgentExchangeFacts]) -> AgentSummary {
     let latest = owned
         .iter()
         .rev()
@@ -161,14 +245,16 @@ fn summarize(run: &Agent, owned: &[&AgentExchangeFacts]) -> Value {
                 })
         })
         .and_then(|tally| tool_count_label(tally, None));
-    json!({
-        "state": latest.map_or_else(|| json!(run.state), |exchange| json!(exchange.state)),
-        "elapsed_ms": latest.map_or(0, |exchange| exchange.elapsed_ms),
-        "running_since_ms": latest.and_then(|exchange| exchange.running_since_ms),
-        "tool_label": tool_label,
-        "run_tool_label": run_tool_label,
-        "target": latest.and_then(|exchange| exchange.target.as_ref()),
-        "exchange_count": owned.len(),
-        "latest_exchange_id": latest.map(|exchange| exchange.id.as_str()),
-    })
+    AgentSummary {
+        state: latest.map_or(AgentSummaryState::Agent(run.state), |exchange| {
+            AgentSummaryState::Exchange(exchange.state)
+        }),
+        elapsed_ms: latest.map_or(0, |exchange| exchange.elapsed_ms),
+        running_since_ms: latest.and_then(|exchange| exchange.running_since_ms),
+        tool_label,
+        run_tool_label,
+        target: latest.and_then(|exchange| exchange.target.clone()),
+        exchange_count: owned.len(),
+        latest_exchange_id: latest.map(|exchange| exchange.id.clone()),
+    }
 }

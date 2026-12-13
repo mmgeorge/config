@@ -1,16 +1,16 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Supported project language families, independent of configured server names.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum WorkspaceLanguage {
-    /// Rust projects discovered through Cargo manifests.
+    // Rust projects discovered through Cargo manifests.
     Rust,
-    /// TypeScript and JavaScript projects discovered through package manifests.
+    // TypeScript and JavaScript projects discovered through package manifests.
     Typescript,
-    /// Lua projects resolved through the enabled editor configuration.
+    // Lua projects resolved through the enabled editor configuration.
     Lua,
 }
 
@@ -25,10 +25,13 @@ pub struct WorkspaceSelection {
 }
 
 /// Decode selector fields before validating the project path.
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct WorkspaceSelectionWire {
+pub(super) struct WorkspaceSelectionWire {
+    /// Project directory returned by lsp_workspace_list, relative to the session repository.
+    #[schemars(length(min = 1))]
     path: String,
+    /// Language key returned by lsp_workspace_list. TypeScript includes JavaScript.
     language: WorkspaceLanguage,
 }
 
@@ -95,12 +98,21 @@ pub enum Target {
     },
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// Use a symbol, optionally scoped to a file, or a file/line/column occurrence. A file/line/symbol selects a unique spelling on that line.
+#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct TargetWire {
+pub(super) struct TargetWire {
+    #[serde(default)]
+    #[schemars(with = "String", length(min = 1))]
     path: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "String", length(min = 1))]
     symbol: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 1))]
     line: Option<u32>,
+    #[serde(default)]
+    #[schemars(with = "u32", range(min = 1))]
     column: Option<u32>,
 }
 
@@ -216,7 +228,11 @@ impl Arguments {
             !object.contains_key("operation"),
             "operation is selected by the tool name"
         );
-        let operation = json!(name.trim_start_matches("lsp_"));
+        let operation: Operation =
+            Deserialize::deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(
+                name.trim_start_matches("lsp_"),
+            ))?;
+        let operation = serde_json::to_value(operation)?;
         let fields = std::iter::once(("operation", &operation))
             .chain(object.iter().map(|(field, value)| (field.as_str(), value)));
         let mut arguments = Self::deserialize(serde::de::value::MapDeserializer::<

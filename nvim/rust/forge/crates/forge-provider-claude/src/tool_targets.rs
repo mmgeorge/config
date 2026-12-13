@@ -29,17 +29,74 @@ pub(crate) fn mcp_tool(tool_name: &str) -> Option<(&str, &str)> {
     tool_name.strip_prefix("mcp__")?.split_once("__")
 }
 
-fn string<'input>(input: &'input Value, keys: &[&str]) -> Option<&'input str> {
-    keys.iter()
-        .find_map(|key| input.get(*key).and_then(Value::as_str))
-        .filter(|value| !value.trim().is_empty())
+/// Read the built-in tool fields without copying the arbitrary MCP payload.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+struct ToolInput<'a> {
+    #[serde(
+        borrow,
+        deserialize_with = "super::wire::optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    command: Option<&'a str>,
+    #[serde(
+        borrow,
+        deserialize_with = "super::wire::optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    file_path: Option<&'a str>,
+    #[serde(
+        borrow,
+        deserialize_with = "super::wire::optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    notebook_path: Option<&'a str>,
+    #[serde(
+        borrow,
+        deserialize_with = "super::wire::optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    query: Option<&'a str>,
+    #[serde(
+        borrow,
+        deserialize_with = "super::wire::optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    url: Option<&'a str>,
+    #[serde(
+        borrow,
+        deserialize_with = "super::wire::optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pattern: Option<&'a str>,
+    #[serde(
+        borrow,
+        deserialize_with = "super::wire::optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    path: Option<&'a str>,
+}
+
+impl<'a> ToolInput<'a> {
+    fn read(input: &'a Value) -> Self {
+        if input.is_object() {
+            <Self as serde::Deserialize>::deserialize(input).unwrap_or_default()
+        } else {
+            Self::default()
+        }
+    }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.trim().is_empty())
 }
 
 /// Derive typed semantics and a display title from a tool's input.
 pub(crate) fn semantics(tool_name: &str, input: &Value) -> (String, ToolSemantics) {
+    let fields = ToolInput::read(input);
     match tool_name {
         "Bash" | "PowerShell" => {
-            let text = string(input, &["command"]).unwrap_or_default().to_owned();
+            let text = nonempty(fields.command).unwrap_or_default().to_owned();
             (
                 text.clone(),
                 ToolSemantics::Command {
@@ -50,7 +107,7 @@ pub(crate) fn semantics(tool_name: &str, input: &Value) -> (String, ToolSemantic
             )
         }
         "Read" => {
-            let paths = string(input, &["file_path"])
+            let paths = nonempty(fields.file_path)
                 .map(str::to_owned)
                 .into_iter()
                 .collect::<Vec<_>>();
@@ -66,8 +123,8 @@ pub(crate) fn semantics(tool_name: &str, input: &Value) -> (String, ToolSemantic
             )
         }
         "Glob" | "Grep" => {
-            let directory = searched_directory(tool_name, input);
-            let pattern = string(input, &["pattern"]).unwrap_or_default();
+            let directory = searched_directory(tool_name, &fields);
+            let pattern = nonempty(fields.pattern).unwrap_or_default();
             (
                 format!("{tool_name} {pattern}"),
                 ToolSemantics::Read {
@@ -77,7 +134,7 @@ pub(crate) fn semantics(tool_name: &str, input: &Value) -> (String, ToolSemantic
             )
         }
         "ToolSearch" => {
-            let query = string(input, &["query"]).unwrap_or_default();
+            let query = nonempty(fields.query).unwrap_or_default();
             let title = match query.strip_prefix("select:") {
                 Some(selection) => format!(
                     "Load tools {}",
@@ -92,15 +149,15 @@ pub(crate) fn semantics(tool_name: &str, input: &Value) -> (String, ToolSemantic
             (title, ToolSemantics::Other)
         }
         "WebSearch" => {
-            let query = string(input, &["query"]).unwrap_or_default();
+            let query = nonempty(fields.query).unwrap_or_default();
             (format!("Search the web for {query}"), ToolSemantics::Other)
         }
         "WebFetch" => {
-            let url = string(input, &["url"]).unwrap_or_default();
+            let url = nonempty(fields.url).unwrap_or_default();
             (format!("Fetch {url}"), ToolSemantics::Other)
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            let path = string(input, &["file_path", "notebook_path"]).unwrap_or_default();
+            let path = nonempty(fields.file_path.or(fields.notebook_path)).unwrap_or_default();
             (format!("{tool_name} {path}"), ToolSemantics::Other)
         }
         _ => (
@@ -136,22 +193,23 @@ pub(crate) fn permission_targets(
         });
         return targets;
     }
+    let fields = ToolInput::read(input);
     match tool_name {
         "Bash" | "PowerShell" => targets.push(PermissionTarget::Command {
-            command: string(input, &["command"]).unwrap_or_default().into(),
+            command: nonempty(fields.command).unwrap_or_default().into(),
             shell: None,
         }),
-        "Read" | "NotebookRead" => match string(input, &["file_path", "notebook_path"]) {
+        "Read" | "NotebookRead" => match nonempty(fields.file_path.or(fields.notebook_path)) {
             Some(path) => targets.push(PermissionTarget::Read { path: path.into() }),
             None => targets.push(PermissionTarget::UnknownFile {
                 operation: forge_provider_api::access::DirectoryOperation::Read,
             }),
         },
         "Glob" | "Grep" => {
-            if let Some(path) = string(input, &["path"]) {
+            if let Some(path) = nonempty(fields.path) {
                 targets.push(PermissionTarget::Read { path: path.into() });
             }
-            if let Some(directory) = searched_directory(tool_name, input)
+            if let Some(directory) = searched_directory(tool_name, &fields)
                 && !targets.contains(&PermissionTarget::Read {
                     path: directory.clone(),
                 })
@@ -160,7 +218,7 @@ pub(crate) fn permission_targets(
             }
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            match string(input, &["file_path", "notebook_path"]) {
+            match nonempty(fields.file_path.or(fields.notebook_path)) {
                 Some(path) => targets.push(PermissionTarget::Write { path: path.into() }),
                 None => targets.push(PermissionTarget::UnknownFile {
                     operation: forge_provider_api::access::DirectoryOperation::Write,
@@ -168,10 +226,10 @@ pub(crate) fn permission_targets(
             }
         }
         "WebFetch" => targets.push(PermissionTarget::Network {
-            target: string(input, &["url"]).unwrap_or("*").into(),
+            target: nonempty(fields.url).unwrap_or("*").into(),
         }),
         "WebSearch" => targets.push(PermissionTarget::Network { target: "*".into() }),
-        "ToolSearch" => targets.extend(tool_search_targets(input)),
+        "ToolSearch" => targets.extend(tool_search_targets(fields.query)),
         _ => targets.push(PermissionTarget::Tool {
             target: tool_name.to_owned(),
         }),
@@ -197,9 +255,8 @@ pub(crate) fn permission_targets(
 ///
 /// The agent discovers deferred Harness control tools through `ToolSearch`; asking about each
 /// schema load separately would block every Harness workflow on an extra prompt.
-fn tool_search_targets(input: &Value) -> Vec<PermissionTarget> {
-    let host_tools = input["query"]
-        .as_str()
+fn tool_search_targets(query: Option<&str>) -> Vec<PermissionTarget> {
+    let host_tools = query
         .and_then(|query| query.trim().strip_prefix("select:"))
         .and_then(|selection| {
             selection
@@ -228,11 +285,11 @@ fn tool_search_targets(input: &Value) -> Vec<PermissionTarget> {
 /// `Glob` and `Grep` search the session's working directory when they omit `path`. A `Glob`
 /// pattern can also leave its base directory through `..` or an absolute prefix, so the read
 /// target is the pattern's literal prefix joined onto the base rather than the base alone.
-fn searched_directory(tool_name: &str, input: &Value) -> Option<String> {
-    let base = string(input, &["path"]);
+fn searched_directory(tool_name: &str, fields: &ToolInput<'_>) -> Option<String> {
+    let base = nonempty(fields.path);
     match tool_name {
         "Glob" => {
-            let pattern = input["pattern"].as_str().unwrap_or_default();
+            let pattern = fields.pattern.unwrap_or_default();
             let prefix = pattern
                 .split(['/', '\\'])
                 .take_while(|component| !component.contains(['*', '?', '[', '{']))
@@ -260,7 +317,9 @@ fn searched_directory(tool_name: &str, input: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    fn input(fields: ToolInput<'_>) -> Value {
+        serde_json::to_value(fields).unwrap()
+    }
 
     fn read(path: &str) -> PermissionTarget {
         PermissionTarget::Read { path: path.into() }
@@ -270,13 +329,23 @@ mod tests {
     #[test]
     fn web_tools_are_titled_by_their_query_or_url() {
         assert_eq!(
-            semantics("WebSearch", &json!({"query":"hash maps","mode":"standard"})).0,
+            semantics(
+                "WebSearch",
+                &input(ToolInput {
+                    query: Some("hash maps"),
+                    ..ToolInput::default()
+                })
+            )
+            .0,
             "Search the web for hash maps"
         );
         assert_eq!(
             semantics(
                 "WebFetch",
-                &json!({"url":"https://example.com","prompt":"x"})
+                &input(ToolInput {
+                    url: Some("https://example.com"),
+                    ..ToolInput::default()
+                })
             )
             .0,
             "Fetch https://example.com"
@@ -284,7 +353,10 @@ mod tests {
         assert_eq!(
             semantics(
                 "ToolSearch",
-                &json!({"query":"select:mcp__forge-harness-control__plan_read,Read","max_results":2})
+                &input(ToolInput {
+                    query: Some("select:mcp__forge-harness-control__plan_read,Read"),
+                    ..ToolInput::default()
+                })
             )
             .0,
             "Load tools plan_read, Read"
@@ -296,29 +368,68 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "Glob",
-                &json!({"pattern":"nvim/crates/tests/**/*.rs"}),
+                &input(ToolInput {
+                    pattern: Some("nvim/crates/tests/**/*.rs"),
+                    ..ToolInput::default()
+                }),
                 None
             ),
             [read("./nvim/crates/tests")]
         );
         assert_eq!(
-            permission_targets("Glob", &json!({"pattern":"**/*.rs"}), None),
+            permission_targets(
+                "Glob",
+                &input(ToolInput {
+                    pattern: Some("**/*.rs"),
+                    ..ToolInput::default()
+                }),
+                None
+            ),
             [read(".")]
         );
-        let escaping =
-            permission_targets("Glob", &json!({"path":"src","pattern":"../../**"}), None);
+        let escaping = permission_targets(
+            "Glob",
+            &input(ToolInput {
+                path: Some("src"),
+                pattern: Some("../../**"),
+                ..ToolInput::default()
+            }),
+            None,
+        );
         assert!(escaping.contains(&read("src")));
         assert!(escaping.contains(&read("src/../..")));
         assert_eq!(
-            permission_targets("Glob", &json!({"pattern":"/etc/*.conf"}), None),
+            permission_targets(
+                "Glob",
+                &input(ToolInput {
+                    pattern: Some("/etc/*.conf"),
+                    ..ToolInput::default()
+                }),
+                None
+            ),
             [read("/etc")]
         );
         assert_eq!(
-            permission_targets("Grep", &json!({"pattern":"fn main"}), None),
+            permission_targets(
+                "Grep",
+                &input(ToolInput {
+                    pattern: Some("fn main"),
+                    ..ToolInput::default()
+                }),
+                None
+            ),
             [read(".")]
         );
         assert_eq!(
-            permission_targets("Grep", &json!({"path":"src","pattern":"fn main"}), None),
+            permission_targets(
+                "Grep",
+                &input(ToolInput {
+                    path: Some("src"),
+                    pattern: Some("fn main"),
+                    ..ToolInput::default()
+                }),
+                None
+            ),
             [read("src")]
         );
     }
@@ -326,7 +437,11 @@ mod tests {
     #[test]
     fn host_tools_and_their_schema_loads_carry_host_authority() {
         assert_eq!(
-            permission_targets("mcp__forge-harness-control__plan_edit", &json!({}), None),
+            permission_targets(
+                "mcp__forge-harness-control__plan_edit",
+                &super::super::wire::empty_object(),
+                None
+            ),
             [PermissionTarget::HostTool {
                 name: "plan_edit".into()
             }]
@@ -334,7 +449,12 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "ToolSearch",
-                &json!({"query":"select:mcp__forge-harness-control__a,mcp__forge-harness-control__b"}),
+                &input(ToolInput {
+                    query: Some(
+                        "select:mcp__forge-harness-control__a,mcp__forge-harness-control__b"
+                    ),
+                    ..ToolInput::default()
+                }),
                 None
             ),
             [
@@ -343,13 +463,24 @@ mod tests {
             ]
         );
         assert_eq!(
-            permission_targets("ToolSearch", &json!({"query":"select:Read"}), None),
+            permission_targets(
+                "ToolSearch",
+                &input(ToolInput {
+                    query: Some("select:Read"),
+                    ..ToolInput::default()
+                }),
+                None
+            ),
             [PermissionTarget::Tool {
                 target: "ToolSearch".into()
             }]
         );
         assert_eq!(
-            permission_targets("mcp__github__search", &json!({}), None),
+            permission_targets(
+                "mcp__github__search",
+                &super::super::wire::empty_object(),
+                None
+            ),
             [PermissionTarget::Mcp {
                 target: "github/search".into()
             }]
@@ -359,13 +490,24 @@ mod tests {
     #[test]
     fn file_tools_request_read_or_write_authority_for_their_path() {
         assert_eq!(
-            permission_targets("Edit", &json!({"file_path":"a.rs"}), None),
+            permission_targets(
+                "Edit",
+                &input(ToolInput {
+                    file_path: Some("a.rs"),
+                    ..ToolInput::default()
+                }),
+                None
+            ),
             [PermissionTarget::Write {
                 path: "a.rs".into()
             }]
         );
         assert_eq!(
-            permission_targets("Read", &json!({}), Some("secret.txt")),
+            permission_targets(
+                "Read",
+                &super::super::wire::empty_object(),
+                Some("secret.txt")
+            ),
             [
                 PermissionTarget::UnknownFile {
                     operation: forge_provider_api::access::DirectoryOperation::Read
@@ -374,7 +516,7 @@ mod tests {
             ]
         );
         assert!(matches!(
-            permission_targets("Bash", &json!({"command":"ls"}), None).as_slice(),
+            permission_targets("Bash", &input(ToolInput { command: Some("ls"), ..ToolInput::default() }), None).as_slice(),
             [PermissionTarget::Command { command, .. }] if command == "ls"
         ));
     }

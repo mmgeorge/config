@@ -86,7 +86,8 @@ pub(crate) use fork::ForkTarget;
 pub use new_session::prepare_new_session;
 pub(crate) use new_session::{NewSessionModel, prepare_new_session_with_model};
 
-use self::agent_catalog::{AgentExchangeCatalog, agent_summaries};
+use self::agent_catalog::{AdmissionSource, AgentExchangeCatalog, AgentToolReply, agent_summaries};
+pub use self::agent_catalog::{AgentSummary, AgentSummaryState};
 use crate::agent::{Agent, AgentRegistry, AgentState};
 use crate::buffer::session::SessionPresentation;
 use crate::checkpoint::{GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths};
@@ -112,6 +113,7 @@ use crate::session::{
     ProviderForkState, SessionStore,
 };
 use crate::storage::SqliteStore;
+use crate::task::command::{ExecuteSelection, SessionCommand};
 use crate::timeline::stream::TimelinePatch;
 use crate::timeline::{
     SessionEventKind, SessionEventRecord, TimelineEntry, TimelineProjection, TimelineProjector,
@@ -121,7 +123,7 @@ use anyhow::{Context, Result};
 use forge_protocol::message::{Request, Response, SessionEvent};
 use forge_trace::TraceStore;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -229,7 +231,7 @@ pub struct BrokerSnapshot {
     pub session: HarnessSession,
     pub capability: ProviderCapability,
     pub no_checkpoint: bool,
-    pub restore_recovery: Option<Value>,
+    pub restore_recovery: Option<InterruptedRestore>,
     pub active_plan: Option<PlanRecord>,
     pub active_elicitation: Option<ActiveElicitation>,
     pub artifact: Vec<ArtifactSummary>,
@@ -270,26 +272,39 @@ pub struct AgentSnapshot {
     pub revision: u64,
     pub runtime_epoch: String,
     pub run: Vec<Agent>,
-    pub summary: std::collections::HashMap<String, Value>,
+    pub summary: std::collections::HashMap<String, AgentSummary>,
 }
 
 /// Identify the saved session and the viewport that will display its preview.
-#[derive(Deserialize)]
-pub(crate) struct SessionPreviewRequest {
-    pub(crate) session_id: String,
+#[derive(Deserialize, Serialize)]
+pub struct SessionPreviewRequest {
+    pub session_id: String,
     #[serde(default)]
-    width: forge_buffer::width::WidthProfile,
+    pub width: forge_buffer::width::WidthProfile,
 }
 
 /// Carry the same structured transcript snapshot as an opened timeline.
-#[derive(Serialize)]
-pub(crate) struct SessionPreview {
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionPreview {
     #[serde(flatten)]
-    transcript: forge_buffer::patch::BufferSnapshot,
-    show_transcript_guides: bool,
+    pub transcript: forge_buffer::patch::BufferSnapshot,
+    pub show_transcript_guides: bool,
+}
+
+impl forge_protocol::RpcRequest for SessionPreviewRequest {
+    const METHOD: &'static str = "session.preview";
+    type Response = SessionPreview;
 }
 
 impl SessionPreviewRequest {
+    /// Preview a saved session at the default editor width.
+    pub fn new(id: &str) -> Self {
+        Self {
+            session_id: id.to_owned(),
+            width: Default::default(),
+        }
+    }
+
     /// Read a saved timeline without opening a session controller or acquiring its lease.
     pub(crate) fn read(&self, data_root: &Path, request_id: Option<u64>) -> Result<SessionPreview> {
         let started = Instant::now();
@@ -1277,9 +1292,14 @@ impl ForegroundJob {
                 trace,
                 scope,
             } => {
-                trace.record(scope.owner().session_id().as_str(), "foreground.cleanup", json!({
-                    "exchange_id":scope.exchange_id, "phase":"engine_close_started", "cause":format!("{original:#}"),
-                }));
+                trace.record(
+                    scope.owner().session_id().as_str(),
+                    "foreground.cleanup",
+                    ForegroundCleanup::EngineCloseStarted {
+                        exchange_id: &scope.exchange_id,
+                        cause: format!("{original:#}"),
+                    },
+                );
                 // Scoped collection keeps the observation stream open until the interrupted
                 // turn's terminal event is drained; closing the engine drops it and records the
                 // turn as a disconnected failure instead of an interruption.
@@ -1288,9 +1308,14 @@ impl ForegroundJob {
                 } else {
                     engine.close().await
                 };
-                trace.record(scope.owner().session_id().as_str(), "foreground.cleanup", json!({
-                    "exchange_id":scope.exchange_id, "phase":"engine_closed", "failure":cleanup.as_ref().err().map(ToString::to_string),
-                }));
+                trace.record(
+                    scope.owner().session_id().as_str(),
+                    "foreground.cleanup",
+                    ForegroundCleanup::EngineClosed {
+                        exchange_id: &scope.exchange_id,
+                        failure: cleanup.as_ref().err().map(ToString::to_string),
+                    },
+                );
                 while let Some(result) = native.join_next().await {
                     if let Err(error) = result
                         && cleanup.is_ok()
@@ -1301,9 +1326,14 @@ impl ForegroundJob {
                         ));
                     }
                 }
-                trace.record(scope.owner().session_id().as_str(), "foreground.cleanup", json!({
-                    "exchange_id":scope.exchange_id, "phase":"native_joined", "failure":cleanup.as_ref().err().map(ToString::to_string),
-                }));
+                trace.record(
+                    scope.owner().session_id().as_str(),
+                    "foreground.cleanup",
+                    ForegroundCleanup::NativeJoined {
+                        exchange_id: &scope.exchange_id,
+                        failure: cleanup.as_ref().err().map(ToString::to_string),
+                    },
+                );
                 Ok(ForegroundSignal::CleanupCompleted { original, cleanup })
             }
             Self::FailureBaseline(job) => {
@@ -2337,7 +2367,7 @@ pub fn request_failure_code(error: &anyhow::Error) -> &'static str {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 struct TurnRetracted {
     prompt: String,
 }
@@ -2375,16 +2405,12 @@ struct PromptControlSnapshot {
 struct PromptArtifactChange<Record> {
     id: String,
     before: Option<Record>,
-    written: Value,
+    written: Record,
 }
 
-impl<Record: serde::Serialize> PromptArtifactChange<Record> {
+impl<Record: PartialEq> PromptArtifactChange<Record> {
     /// Capture changed or created records across a synchronous admission step.
-    fn capture(
-        before: Vec<Record>,
-        after: Vec<Record>,
-        id: impl Fn(&Record) -> &str,
-    ) -> Result<Vec<Self>> {
+    fn capture(before: Vec<Record>, after: Vec<Record>, id: impl Fn(&Record) -> &str) -> Vec<Self> {
         let mut original = before
             .into_iter()
             .map(|record| (id(&record).to_owned(), record))
@@ -2393,27 +2419,20 @@ impl<Record: serde::Serialize> PromptArtifactChange<Record> {
         for record in after {
             let id = id(&record).to_owned();
             let before = original.remove(&id);
-            let written = serde_json::to_value(record)?;
-            if before
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()?
-                .as_ref()
-                != Some(&written)
-            {
+            if before.as_ref() != Some(&record) {
                 changes.push(Self {
                     id,
                     before,
-                    written,
+                    written: record,
                 });
             }
         }
-        Ok(changes)
+        changes
     }
 
     /// Check the recorded write against the current owner's value.
-    fn still_owns(&self, current: &Record) -> Result<bool> {
-        Ok(serde_json::to_value(current)? == self.written)
+    fn still_owns(&self, current: &Record) -> bool {
+        current == &self.written
     }
 }
 
@@ -2434,6 +2453,19 @@ impl ExchangeAdmission {
             agent_run_id: None,
         }
     }
+}
+
+/// Elapsed milliseconds from the start of broker construction at each completed phase.
+#[derive(Default, Serialize)]
+pub(crate) struct BrokerStartupTiming {
+    database_open_ms: f64,
+    deletion_recovery_ms: f64,
+    session_selected_ms: f64,
+    settings_applied_ms: f64,
+    session_recovered_ms: f64,
+    services_created_ms: f64,
+    timeline_loaded_ms: f64,
+    presentation_initialized_ms: f64,
 }
 
 /// Coordinates provider turns, durable state, plan review, goals, and interaction checkpoints.
@@ -2534,7 +2566,7 @@ pub struct HarnessBroker {
     pub(crate) parent_input: crate::provider::SteeringLane,
     timeline_reconciled_after_dispatch: bool,
     turn_cancellation: Arc<TurnCancellation>,
-    pub(crate) startup_timing: std::collections::BTreeMap<&'static str, f64>,
+    pub(crate) startup_timing: BrokerStartupTiming,
 }
 
 impl HarnessBroker {
@@ -2729,22 +2761,16 @@ impl HarnessBroker {
         // One clock measures both the exchange's pauses and the labels the presentation renders,
         // so a label can never be measured on a different timeline than the duration it shows.
         let startup_started = std::time::Instant::now();
-        let mut startup_timing = std::collections::BTreeMap::new();
+        let mut startup_timing = BrokerStartupTiming::default();
         let data_root = PathBuf::from(&request.data_root);
         #[expect(
             clippy::disallowed_methods,
             reason = "the broker owns its store for the session's lifetime and orders it behind the writer through `OrderedConnection`"
         )]
         let mut store = SqliteStore::open(&data_root)?;
-        startup_timing.insert(
-            "database_open_ms",
-            startup_started.elapsed().as_secs_f64() * 1000.0,
-        );
+        startup_timing.database_open_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         store.recover_session_deletions()?;
-        startup_timing.insert(
-            "deletion_recovery_ms",
-            startup_started.elapsed().as_secs_f64() * 1000.0,
-        );
+        startup_timing.deletion_recovery_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         let workspace_kind = runtime.workspace_kind.clone();
         let workspace = match &workspace_kind {
             WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => {
@@ -2884,10 +2910,7 @@ impl HarnessBroker {
                 }
             }
         };
-        startup_timing.insert(
-            "session_selected_ms",
-            startup_started.elapsed().as_secs_f64() * 1000.0,
-        );
+        startup_timing.session_selected_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         if !created_session && store.recover_configuration_intent(&session.id)? {
             session = store
                 .load_session(&session.id)?
@@ -2948,10 +2971,7 @@ impl HarnessBroker {
                 .context("provider cannot enforce read-only discussion access")?;
         }
         permission_coordinator.configure_timeout(&session.id, session.approval_timeout)?;
-        startup_timing.insert(
-            "settings_applied_ms",
-            startup_started.elapsed().as_secs_f64() * 1000.0,
-        );
+        startup_timing.settings_applied_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         store.lock_session(&session.id, &request.client_id)?;
         let submission_store =
             crate::provider::submission::SubmissionStore::open(&data_root, trace.clone())?;
@@ -3037,10 +3057,7 @@ impl HarnessBroker {
             &store.list_session_agent_exchange_metadata(&session.id, &agent_registry.list())?,
         );
         permission_coordinator.apply_write_scope(&session.id, session.access.write_access);
-        startup_timing.insert(
-            "session_recovered_ms",
-            startup_started.elapsed().as_secs_f64() * 1000.0,
-        );
+        startup_timing.session_recovered_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         let agent_coordinator = crate::agent::AgentCoordinator::new(session.id.clone());
         agent_coordinator.set_enabled(shared.desired.subagent_tools.unwrap_or(false));
         agent_coordinator.set_subagent_limit(shared.desired.subagent_limit.unwrap_or_default());
@@ -3160,10 +3177,7 @@ impl HarnessBroker {
             check_runner: Arc::clone(&check_runner),
             trace: Arc::clone(&trace),
         });
-        startup_timing.insert(
-            "services_created_ms",
-            startup_started.elapsed().as_secs_f64() * 1000.0,
-        );
+        startup_timing.services_created_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         // Decided once: only a chat forked to another provider ever owes a handoff, so other
         // sessions never read history while preparing a turn.
         let provider_fork = crate::storage::HistoryReader::current(&data_root)?
@@ -3257,10 +3271,7 @@ impl HarnessBroker {
         };
         broker.refresh_input_schedule()?;
         let initial_timeline = broker.observer.reconcile(&broker, &[])?.timeline;
-        broker.startup_timing.insert(
-            "timeline_loaded_ms",
-            startup_started.elapsed().as_secs_f64() * 1000.0,
-        );
+        broker.startup_timing.timeline_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         {
             let mut presentation = broker
                 .presentation
@@ -3273,12 +3284,23 @@ impl HarnessBroker {
                 presentation.reconcile(initial_timeline)?;
             }
         }
-        broker.startup_timing.insert(
-            "presentation_initialized_ms",
-            startup_started.elapsed().as_secs_f64() * 1000.0,
-        );
-        // These milestones share one origin; their differences isolate local startup work.
-        for (phase, elapsed_ms) in &broker.startup_timing {
+        broker.startup_timing.presentation_initialized_ms =
+            startup_started.elapsed().as_secs_f64() * 1000.0;
+        // Keep the original trace order while reporting the milestones from one clock.
+        let timing = &broker.startup_timing;
+        for (phase, elapsed_ms) in [
+            ("database_open_ms", timing.database_open_ms),
+            ("deletion_recovery_ms", timing.deletion_recovery_ms),
+            (
+                "presentation_initialized_ms",
+                timing.presentation_initialized_ms,
+            ),
+            ("services_created_ms", timing.services_created_ms),
+            ("session_recovered_ms", timing.session_recovered_ms),
+            ("session_selected_ms", timing.session_selected_ms),
+            ("settings_applied_ms", timing.settings_applied_ms),
+            ("timeline_loaded_ms", timing.timeline_loaded_ms),
+        ] {
             tracing::info!(target: "forge::harness", event_name = "session.startup.milestone",
                 session_id = broker.session.id, phase, elapsed_ms);
         }
@@ -3601,18 +3623,26 @@ impl HarnessBroker {
         self.trace.record(
             &self.session.id,
             "lua.rpc.received",
-            json!({ "request_id": id, "method": request.method }),
+            RequestStarted {
+                request_id: id,
+                method: &request.method,
+            },
         );
         self.record_plan_trace(
             "request_received",
-            json!({ "request_id": id, "method": request.method }),
+            RequestStarted {
+                request_id: id,
+                method: &request.method,
+            },
         );
         if method == RuntimeMethod::SessionCommandApply {
-            self.active_operation_id = request
-                .params
-                .get("operation_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            #[derive(Deserialize)]
+            struct CommandIdentity {
+                operation_id: Option<String>,
+            }
+            self.active_operation_id = CommandIdentity::deserialize(&request.params)
+                .ok()
+                .and_then(|identity| identity.operation_id);
         } else {
             self.active_operation_id = None;
         }
@@ -3682,11 +3712,16 @@ impl HarnessBroker {
                         self.trace.record(
                             &self.session.id,
                             "lua.rpc.completed",
-                            json!({ "request_id": response.id }),
+                            RequestCompleted {
+                                request_id: response.id,
+                            },
                         );
                         self.record_plan_trace(
                             "request_succeeded",
-                            json!({ "request_id": id, "event_count": event.len() }),
+                            RequestPublication {
+                                request_id: id,
+                                event_count: event.len(),
+                            },
                         );
                         DispatchResult { response, event }
                     }
@@ -3714,17 +3749,27 @@ impl HarnessBroker {
                             id,
                             "turn_retracted",
                             retracted.to_string(),
-                            json!({ "prompt": retracted.prompt }),
+                            serde_json::to_value(retracted)
+                                .expect("retracted prompt contains only text"),
                         ),
                         event,
                     };
                 }
                 let code = request_failure_code(&error);
-                self.record_plan_trace("request_failed", json!({ "request_id": id, "code": code }));
+                self.record_plan_trace(
+                    "request_failed",
+                    RequestFailed {
+                        request_id: id,
+                        code,
+                    },
+                );
                 self.trace.record(
                     &self.session.id,
                     "lua.rpc.failed",
-                    json!({ "request_id": id, "code": code }),
+                    RequestFailed {
+                        request_id: id,
+                        code,
+                    },
                 );
                 DispatchResult {
                     response: Response::failure(id, code, crate::storage::error_message(&error)),
@@ -3782,19 +3827,24 @@ impl HarnessBroker {
                 self.dispatch_session_command("session.active.plan.changes.request", params),
             )),
             RuntimeMethod::SessionQuestionContinue => Box::pin(async move {
-                if let Some(target) = params.get("target") {
+                #[derive(Deserialize)]
+                struct Continuation {
+                    #[serde(default, deserialize_with = "present_parameter")]
+                    target: Option<crate::plan::question_answer::PlanQuestionTarget>,
+                }
+                let continuation = Continuation::deserialize(&params)
+                    .context("question target changed before continuation")?;
+                if let Some(target) = continuation.target {
                     let active = self
                         .snapshot()?
                         .active_elicitation
                         .context("question set is no longer active")?;
                     let owner_id = active.exchange_id.as_ref().or(active.plan_id.as_ref());
                     anyhow::ensure!(
-                        serde_json::to_value(active.owner)? == target["owner"]
-                            && owner_id.map(String::as_str) == target["id"].as_str()
-                            && Some(active.elicitation.question_set.id.as_str())
-                                == target["set_id"].as_str()
-                            && Some(u64::from(active.elicitation.revision))
-                                == target["revision"].as_u64(),
+                        active.owner == target.owner.elicitation_owner()
+                            && owner_id == Some(&target.id)
+                            && active.elicitation.question_set.id == target.set_id
+                            && active.elicitation.revision == target.revision,
                         "question target changed before continuation"
                     );
                     anyhow::ensure!(
@@ -3817,13 +3867,13 @@ impl HarnessBroker {
                 self.dispatch_session_command("session.active.goal.set", params),
             )),
             RuntimeMethod::SessionGoalPause => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.active.goal.pause", json!({})),
+                self.commit_session_command(SessionCommand::pause(self.command_operation_id())),
             )),
             RuntimeMethod::SessionGoalResume => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.active.goal.resume", json!({})),
+                self.commit_session_command(SessionCommand::resume(self.command_operation_id())),
             )),
             RuntimeMethod::SessionGoalClear => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.active.goal.clear", json!({})),
+                self.commit_session_command(SessionCommand::clear(self.command_operation_id())),
             )),
             RuntimeMethod::SessionExchangeRollbackPrepare => {
                 Box::pin(self.prepare_rollback(params))
@@ -3888,17 +3938,27 @@ impl HarnessBroker {
             | RuntimeMethod::SessionAgentFollowup
             | RuntimeMethod::SessionAgentInterrupt
             | RuntimeMethod::SessionAgentInterruptAll => {
-                let target = || required_text(&params, "target");
+                #[derive(Deserialize, Default)]
+                struct ChildAction {
+                    #[serde(default, deserialize_with = "parameter_hint")]
+                    target: Option<String>,
+                    #[serde(default, deserialize_with = "parameter_hint")]
+                    message: Option<String>,
+                }
+                let ChildAction { target, message } =
+                    ChildAction::deserialize(&params).unwrap_or_default();
+                let target = || target.context("target is required");
+                let message = || message.context("message is required");
                 let operation = match method {
                     RuntimeMethod::SessionAgentMessageSend => {
                         crate::agent::AgentOperation::Message {
                             target: target()?,
-                            message: required_text(&params, "message")?.into(),
+                            message: message()?.into(),
                         }
                     }
                     RuntimeMethod::SessionAgentFollowup => crate::agent::AgentOperation::Followup {
                         target: target()?,
-                        message: required_text(&params, "message")?,
+                        message: message()?,
                     },
                     RuntimeMethod::SessionAgentInterrupt => {
                         crate::agent::AgentOperation::Interrupt { target: target()? }
@@ -3921,9 +3981,12 @@ impl HarnessBroker {
                 Ok((result, event))
             }
             RuntimeMethod::SessionAgentModelList => {
-                let provider = self
-                    .providers
-                    .select(&required_text(&params, "provider")?)?;
+                #[derive(Deserialize)]
+                struct AgentModels {
+                    provider: String,
+                }
+                let AgentModels { provider } = serde_json::from_value(params)?;
+                let provider = self.providers.select(&provider)?;
                 let model = self
                     .agent_provider_factory
                     .catalog(
@@ -3941,21 +4004,51 @@ impl HarnessBroker {
                 Vec::new(),
             )),
             RuntimeMethod::AgentProfileSave => Ok((
-                serde_json::to_value(self.agent_provider_factory.profiles.save(params)?)?,
+                serde_json::to_value(
+                    self.agent_provider_factory
+                        .profiles
+                        .save(serde_json::from_value(params)?)?,
+                )?,
                 Vec::new(),
             )),
-            RuntimeMethod::PermissionsDocumentOpen => self.observer.open_permission_document(),
-            RuntimeMethod::PermissionsDocumentSave => {
-                self.observer.save_permission_document(params)
+            RuntimeMethod::PermissionsDocumentOpen
+            | RuntimeMethod::PermissionsDocumentSave
+            | RuntimeMethod::SessionDelete
+            | RuntimeMethod::SessionList
+            | RuntimeMethod::SessionPromptHistoryRecord => {
+                let value = self
+                    .observer
+                    .query(method, params)?
+                    .context("session observation is unavailable")?;
+                Ok((value, Vec::new()))
             }
             RuntimeMethod::SessionPermissionSet => {
-                let captured = self.prepare_permission_configuration(&params)?;
+                #[derive(Deserialize)]
+                struct PermissionRequest {
+                    change: crate::task::PermissionChange,
+                    #[serde(default, deserialize_with = "selection")]
+                    permission_selection: Option<crate::task::PermissionSelection>,
+                    operation_id: Option<String>,
+                    #[serde(rename = "_command")]
+                    command: Option<crate::command::CommandIdentity>,
+                }
+                fn selection<'de, D: serde::Deserializer<'de>>(
+                    input: D,
+                ) -> std::result::Result<Option<crate::task::PermissionSelection>, D::Error>
+                {
+                    crate::task::PermissionSelection::deserialize(input).map(Some)
+                }
+                let request: PermissionRequest = serde_json::from_value(params)?;
+                let captured = self.prepare_permission_configuration(
+                    request.change,
+                    request.permission_selection,
+                    request
+                        .operation_id
+                        .or_else(|| request.command.map(|command| command.id)),
+                )?;
                 let committed = self.commit_permission_configuration(captured)?;
                 let events = committed.delivery.deliver().await?;
                 Ok((committed.value, events))
-            }
-            RuntimeMethod::SessionPromptHistoryRecord => {
-                self.observer.record_prompt_history(params)
             }
             method if observation::saved::handles(method) => {
                 let value = self
@@ -3967,7 +4060,9 @@ impl HarnessBroker {
             RuntimeMethod::SessionPlanCancel => {
                 self.dispatch_session_command("session.active.plan.cancel", params)
             }
-            RuntimeMethod::SessionQuestionAnswer => self.answer_question(params),
+            RuntimeMethod::SessionQuestionAnswer => {
+                self.answer_question(serde_json::from_value(params)?)
+            }
             RuntimeMethod::SessionQuestionSkip => self.skip_question(params),
             RuntimeMethod::SessionInputTimeoutConfigure => {
                 anyhow::bail!("input timeout settings require the service coordinator")
@@ -3979,7 +4074,6 @@ impl HarnessBroker {
                 Vec::new(),
             )),
             RuntimeMethod::SessionNew => self.new_session(params).await,
-            RuntimeMethod::SessionList => self.observer.list_session(params),
             RuntimeMethod::SessionPreview => Ok((
                 serde_json::to_value(
                     serde_json::from_value::<SessionPreviewRequest>(params)?
@@ -3988,11 +4082,12 @@ impl HarnessBroker {
                 Vec::new(),
             )),
             RuntimeMethod::SessionRename => {
-                let renamed = self.observer.rename_session(params)?;
-                self.session.name = required_text(&renamed.0, "name")?;
-                Ok(renamed)
+                let renamed = self
+                    .observer
+                    .rename_session(serde_json::from_value(params)?)?;
+                self.session.name.clone_from(&renamed.name);
+                Ok((serde_json::to_value(renamed)?, Vec::new()))
             }
-            RuntimeMethod::SessionDelete => self.observer.delete_session(params),
             RuntimeMethod::SessionStop => anyhow::bail!(
                 "session.active.stop must route through the process-wide session coordinator"
             ),
@@ -4001,7 +4096,15 @@ impl HarnessBroker {
             ),
             RuntimeMethod::HostShutdown => {
                 self.release_lease()?;
-                Ok((json!({ "host.shutdown": true }), Vec::new()))
+                #[derive(Serialize)]
+                struct ShutdownReceipt {
+                    #[serde(rename = "host.shutdown")]
+                    shutdown: bool,
+                }
+                Ok((
+                    serde_json::to_value(ShutdownReceipt { shutdown: true })?,
+                    Vec::new(),
+                ))
             }
             RuntimeMethod::SessionInputApply
             | RuntimeMethod::SessionInputGet
@@ -4136,9 +4239,14 @@ impl HarnessBroker {
         &mut self,
         action: Value,
     ) -> futures_util::future::BoxFuture<'_, Result<(Value, Vec<SessionEvent>)>> {
-        let command = match required_text(&action, "action") {
-            Ok(command) => command,
-            Err(error) => return Box::pin(std::future::ready(Err(error))),
+        #[derive(Deserialize)]
+        struct TaskCommand {
+            action: String,
+        }
+        let Ok(TaskCommand { action: command }) = TaskCommand::deserialize(&action) else {
+            return Box::pin(std::future::ready(Err(anyhow::anyhow!(
+                "action is required"
+            ))));
         };
         match command.as_str() {
             "undo" => Box::pin(self.transition_undo(action)),
@@ -4159,12 +4267,14 @@ impl HarnessBroker {
     }
 
     async fn transition_undo(&mut self, action: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let rollback = action
-            .get("rollback")
-            .cloned()
-            .context("undo requires rollback selection")?;
+        #[derive(Deserialize)]
+        struct Undo {
+            rollback: RollbackTarget,
+        }
+        let Undo { rollback } =
+            serde_json::from_value(action).context("undo requires rollback selection")?;
         anyhow::ensure!(
-            rollback["scope"] == "conversation",
+            rollback.scope.as_deref() == Some("conversation"),
             "undo requires conversation rollback scope"
         );
         self.pause_task(false).await?;
@@ -4172,21 +4282,37 @@ impl HarnessBroker {
         self.rollback_conversation(rollback).await
     }
 
-    async fn transition_pause(&mut self, clear: bool) -> Result<(Value, Vec<SessionEvent>)> {
-        self.dispatch_session_command(
-            "session.active.command.apply",
-            json!({"action":if clear { "clear" } else { "pause" }}),
-        )
+    fn command_operation_id(&self) -> String {
+        self.active_operation_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string())
     }
 
-    async fn start_agent(&mut self, mut params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let operation_id = params
-            .as_object_mut()
-            .and_then(|params| params.remove("operation_id"))
-            .and_then(|value| value.as_str().map(str::to_owned))
+    async fn transition_pause(&mut self, clear: bool) -> Result<(Value, Vec<SessionEvent>)> {
+        let id = self.command_operation_id();
+        self.commit_session_command(if clear {
+            SessionCommand::clear(id)
+        } else {
+            SessionCommand::pause(id)
+        })
+    }
+
+    async fn start_agent(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+        #[derive(Deserialize)]
+        struct StartAgent {
+            #[serde(default, deserialize_with = "parameter_hint")]
+            operation_id: Option<String>,
+            #[serde(flatten)]
+            spawn: crate::agent::SpawnAgentRequest,
+        }
+        let StartAgent {
+            operation_id,
+            spawn,
+        } = serde_json::from_value(params)?;
+        let operation_id = operation_id
             .or_else(|| self.active_operation_id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let spawn: crate::agent::SpawnAgentRequest = serde_json::from_value(params)?;
         let request = crate::agent::AgentRequest {
             selection: None,
             operation_id,
@@ -4245,12 +4371,20 @@ impl HarnessBroker {
                     }
                     _ => MessageOutcome::Unconfirmed,
                 };
+                #[derive(Serialize)]
+                struct QueuedMessage<'a> {
+                    agent_id: &'a str,
+                    outcome: MessageOutcome,
+                    error: String,
+                }
                 self.trace.record(
                     &self.session.id,
                     "agent.message_queued",
-                    json!({
-                        "agent_id": agent_id, "outcome": outcome, "error": error.to_string(),
-                    }),
+                    serde_json::to_value(QueuedMessage {
+                        agent_id,
+                        outcome,
+                        error: error.to_string(),
+                    })?,
                 );
                 outcome
             }
@@ -4328,7 +4462,11 @@ impl HarnessBroker {
                         .is_none_or(|parent| task.parent_exchange_id == parent.id),
                 "operation identity was reused for different child work"
             );
-            return Ok(json!({"agent":agent,"task":task,"status":"admitted","replayed":true}));
+            return Ok(serde_json::to_value(AgentToolReply::Admitted {
+                agent: &agent,
+                task: &task,
+                admission: AdmissionSource::Replay { replayed: true },
+            })?);
         }
         enum ChildWork<'request> {
             Spawn(&'request crate::agent::SpawnAgentRequest),
@@ -4381,22 +4519,7 @@ impl HarnessBroker {
             } => {
                 return self.read_resident_agent_tool_output(call_ref, *offset, *limit);
             }
-            AgentOperation::List { prefix } => {
-                let mut entry = Vec::new();
-                if prefix
-                    .as_deref()
-                    .is_none_or(|prefix| "/root".starts_with(prefix))
-                {
-                    entry.push(json!({"agent":Agent::primary(&self.session.id, self.session.created_at_ms),"latest_task":null}));
-                }
-                entry.extend(
-                    self.agent_coordinator
-                        .snapshot(prefix.as_deref())
-                        .into_iter()
-                        .map(|(agent, task)| json!({"agent":agent,"latest_task":task})),
-                );
-                return Ok(json!({"agents":entry}));
-            }
+            AgentOperation::List { prefix } => return self.list_managed_agents(prefix.as_deref()),
             AgentOperation::Message { target, message } => {
                 anyhow::ensure!(
                     !message.trim().is_empty(),
@@ -4432,7 +4555,9 @@ impl HarnessBroker {
             AgentOperation::Interrupt { target } => {
                 self.interrupt_managed_agent(target, request.source, event)
                     .await?;
-                return Ok(json!({"status":"interrupting","target":target}));
+                return Ok(serde_json::to_value(AgentToolReply::Interrupting {
+                    target: Some(target),
+                })?);
             }
             AgentOperation::InterruptAll => {
                 let targets = self
@@ -4443,7 +4568,9 @@ impl HarnessBroker {
                     .collect::<Vec<_>>();
                 self.interrupt_managed_agents(&targets, request.source, event)
                     .await?;
-                return Ok(json!({"status":"interrupting"}));
+                return Ok(serde_json::to_value(AgentToolReply::Interrupting {
+                    target: None,
+                })?);
             }
             AgentOperation::Spawn(spawn) => ChildWork::Spawn(spawn),
             AgentOperation::Followup { target, message } => ChildWork::Followup { target, message },
@@ -4555,13 +4682,33 @@ impl HarnessBroker {
                 crate::agent::AgentCommit::Existing(work) => (work, false),
             };
         self.agent_registry.insert(admission.agent.clone());
-        self.trace.record(&self.session.id,"agent.admitted",json!({"agent_id":admission.agent.id,"exchange_id":admission.task.id,"parent_exchange_id":admission.task.parent_exchange_id,"source":admission.task.source}));
+        #[derive(Serialize)]
+        struct AdmittedTask<'a> {
+            agent_id: &'a str,
+            exchange_id: &'a str,
+            parent_exchange_id: &'a str,
+            source: AgentSource,
+        }
+        self.trace.record(
+            &self.session.id,
+            "agent.admitted",
+            serde_json::to_value(AdmittedTask {
+                agent_id: &admission.agent.id,
+                exchange_id: &admission.task.id,
+                parent_exchange_id: &admission.task.parent_exchange_id,
+                source: admission.task.source,
+            })?,
+        );
         let warning = if matches!(request.operation, AgentOperation::Spawn(_)) {
             self.agent_provider_factory.profiles.snapshot()?.error
         } else {
             None
         };
-        let result = json!({"agent":admission.agent,"task":admission.task,"status":"admitted","warning":warning});
+        let result = serde_json::to_value(AgentToolReply::Admitted {
+            agent: &admission.agent,
+            task: &admission.task,
+            admission: AdmissionSource::New { warning },
+        })?;
         if owns_admission {
             let patch = self.refresh_indexed_exchange(&admission.task.parent_exchange_id)?;
             let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
@@ -4838,18 +4985,27 @@ impl HarnessBroker {
     /// Inspection keeps only allowlisted fields, so the identities travel as separate fields
     /// rather than inside freeform error text that a later investigation could not read.
     fn trace_child_lifecycle_failure(&self, operation: &str, error: &anyhow::Error) {
+        #[derive(Serialize)]
+        struct UnsettledChild<'a> {
+            operation: &'a str,
+            parent_exchange_id: &'a Option<String>,
+            agent_id: &'a str,
+            exchange_id: &'a str,
+            state: Option<ExchangeState>,
+            obligation: String,
+        }
         if let Some(unsettled) = error.downcast_ref::<crate::storage::DescendantUnsettled>() {
             self.trace.record(
                 &self.session.id,
                 "exchange.descendant_unsettled",
-                json!({
-                    "operation": operation,
-                    "parent_exchange_id": unsettled.parent_exchange_id,
-                    "agent_id": unsettled.agent_id,
-                    "exchange_id": unsettled.exchange_id,
-                    "state": unsettled.state,
-                    "obligation": format!("{:?}", unsettled.obligation),
-                }),
+                UnsettledChild {
+                    operation,
+                    parent_exchange_id: &unsettled.parent_exchange_id,
+                    agent_id: &unsettled.agent_id,
+                    exchange_id: &unsettled.exchange_id,
+                    state: unsettled.state,
+                    obligation: format!("{:?}", unsettled.obligation),
+                },
             );
         }
     }
@@ -5298,12 +5454,18 @@ impl HarnessBroker {
         self.trace.record(
             &self.session.id,
             "agent.command_failed",
-            json!({"error": format!("{error:#}")}),
+            FailureTrace {
+                error: format!("{error:#}"),
+            },
         );
         event.push(SessionEvent {
             session_id: self.session.id.clone(),
             event: "provider_event".into(),
-            payload: json!({"kind":"error","text":format!("Agent coordinator failed: {error:#}")}),
+            payload: serde_json::to_value(ProviderErrorEvent {
+                kind: "error",
+                text: format!("Agent coordinator failed: {error:#}"),
+            })
+            .expect("provider error contains only text"),
         });
     }
 
@@ -5855,7 +6017,23 @@ impl HarnessBroker {
             self.project_resident_agent_state(&mut presentation, None)?
         };
         drop(presentation);
-        self.trace.record(&self.session.id,"agent.completed",json!({"agent_id":*owner.agent_id(),"exchange_id":task_id,"state":task.state,"cleanup_error":cleanup_error}));
+        #[derive(Serialize)]
+        struct AgentCompleted<'a> {
+            agent_id: &'a str,
+            exchange_id: &'a str,
+            state: ExchangeState,
+            cleanup_error: Option<String>,
+        }
+        self.trace.record(
+            &self.session.id,
+            "agent.completed",
+            AgentCompleted {
+                agent_id: owner.agent_id().as_str(),
+                exchange_id: &task_id,
+                state: task.state,
+                cleanup_error,
+            },
+        );
         let mut effects = vec![
             AppliedProviderEvent::Timeline(patch),
             AppliedProviderEvent::Update(SessionUpdate::Agent { snapshot }),
@@ -5899,7 +6077,10 @@ impl HarnessBroker {
     }
 
     /// Capture prompt admission and rollback ownership before executing its workflow.
-    pub(crate) fn begin_prompt_submission(&mut self, params: &Value) -> Result<PromptSubmission> {
+    fn begin_prompt_submission(
+        &mut self,
+        admission: Option<LocalPromptAdmission>,
+    ) -> Result<PromptSubmission> {
         let snapshot = PromptControlSnapshot {
             model: self.session.model.clone(),
             effort: self.session.effort.clone(),
@@ -5910,23 +6091,7 @@ impl HarnessBroker {
             execution: Vec::new(),
             plan: Vec::new(),
         };
-        self.prompt_admission = params
-            .get("_prompt_admission")
-            .map(|value| -> Result<_> {
-                Ok((
-                    serde_json::from_value(
-                        value
-                            .get("document")
-                            .cloned()
-                            .context("prompt admission document missing")?,
-                    )?,
-                    value
-                        .get("token")
-                        .and_then(Value::as_u64)
-                        .context("prompt admission token missing")?,
-                ))
-            })
-            .transpose()?;
+        self.prompt_admission = admission.map(|submission| (submission.document, submission.token));
         let submitted_prompt = self.prompt_admission.clone();
         Ok(PromptSubmission {
             snapshot,
@@ -5957,7 +6122,7 @@ impl HarnessBroker {
         if same_task {
             for change in snapshot.execution {
                 if let Some(current) = self.store.load_plan_execution(&change.id)?
-                    && change.still_owns(&current)?
+                    && change.still_owns(&current)
                 {
                     if let Some(before) = change.before {
                         self.store.save_plan_execution(&before)?;
@@ -5968,7 +6133,7 @@ impl HarnessBroker {
             }
             for change in snapshot.plan {
                 if let Some(current) = self.store.load_plan(&change.id)?
-                    && change.still_owns(&current)?
+                    && change.still_owns(&current)
                 {
                     if let Some(before) = change.before {
                         self.store.save_plan(&before)?;
@@ -5995,15 +6160,15 @@ impl HarnessBroker {
         Ok(())
     }
 
-    fn answer_plan_question_choice(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+    fn answer_plan_question_choice(
+        &mut self,
+        choice: QuestionChoice,
+    ) -> Result<(Value, Vec<SessionEvent>)> {
         let mut plan = self.active_elicitation_plan()?;
-        let question_id = required_text(&params, "question_id")?;
-        let response: PlanQuestionResponse = serde_json::from_value(
-            params
-                .get("response")
-                .cloned()
-                .context("response is required")?,
-        )?;
+        let QuestionChoice {
+            question_id,
+            response,
+        } = choice;
         plan.elicitation
             .as_mut()
             .context("active plan has no elicitation state")?
@@ -6012,19 +6177,19 @@ impl HarnessBroker {
         self.publish_plan(&plan)?;
         Ok((
             serde_json::to_value(&plan)?,
-            vec![self.event("plan_question_updated", json!({ "plan": plan }))?],
+            vec![self.event("plan_question_updated", PlanQuestionUpdated { plan: &plan })?],
         ))
     }
 
-    fn answer_plan_review_choice(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+    fn answer_plan_review_choice(
+        &mut self,
+        choice: QuestionChoice,
+    ) -> Result<(Value, Vec<SessionEvent>)> {
         let mut plan = self.active_plan_review()?;
-        let question_id = required_text(&params, "question_id")?;
-        let response: PlanQuestionResponse = serde_json::from_value(
-            params
-                .get("response")
-                .cloned()
-                .context("response is required")?,
-        )?;
+        let QuestionChoice {
+            question_id,
+            response,
+        } = choice;
         plan.review
             .as_mut()
             .context("active plan has no acceptance state")?
@@ -6042,21 +6207,18 @@ impl HarnessBroker {
         ))
     }
 
-    fn answer_question(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+    fn answer_question(&mut self, choice: QuestionChoice) -> Result<(Value, Vec<SessionEvent>)> {
         if self.active_plan_has_review_questions()? {
-            return self.answer_plan_review_choice(params);
+            return self.answer_plan_review_choice(choice);
         }
         if self.active_plan_awaits_input()? {
-            let (_, event) = self.answer_plan_question_choice(params)?;
+            let (_, event) = self.answer_plan_question_choice(choice)?;
             return Ok((serde_json::to_value(self.snapshot()?)?, event));
         }
-        let question_id = required_text(&params, "question_id")?;
-        let response: PlanQuestionResponse = serde_json::from_value(
-            params
-                .get("response")
-                .cloned()
-                .context("response is required")?,
-        )?;
+        let QuestionChoice {
+            question_id,
+            response,
+        } = choice;
         let mut interaction = self.active_interaction_elicitation()?;
         interaction
             .elicitation_mut()
@@ -6149,7 +6311,10 @@ impl HarnessBroker {
             self.store.save_plan_lifecycle(&lifecycle)?;
             event.push(self.event(
                 "plan_question_withdrawn",
-                json!({ "plan": plan, "lifecycle": lifecycle }),
+                PlanLifecycle {
+                    plan: Some(&plan),
+                    lifecycle: Some(&lifecycle),
+                },
             )?);
             return Ok(());
         }
@@ -6160,7 +6325,10 @@ impl HarnessBroker {
             .settle_interaction_question(&interaction, Some(reason), self.clock.now_ms())?;
         event.push(self.event(
             "question_withdrawn",
-            json!({ "exchange_id": interaction.id, "reason": reason }),
+            ExchangeReason {
+                exchange_id: &interaction.id,
+                reason,
+            },
         )?);
         Ok(())
     }
@@ -6204,7 +6372,11 @@ impl HarnessBroker {
             self.store.save_plan_lifecycle(&lifecycle)?;
             event.push(self.event(
                 "plan_question",
-                json!({ "plan": plan, "lifecycle": lifecycle, "question": question }),
+                PlanQuestionEvent {
+                    plan: &plan,
+                    lifecycle: &lifecycle,
+                    question: &question,
+                },
             )?);
             return Ok(true);
         }
@@ -6219,20 +6391,26 @@ impl HarnessBroker {
             .save_interaction_question(&owner, self.clock.now_ms())?;
         event.push(self.event(
             "question",
-            json!({
-                "owner": "interaction",
-                "exchange_id": owner.id,
-                "elicitation": owner.elicitation(),
-            }),
+            QuestionEvent {
+                owner: "interaction",
+                plan_id: None,
+                exchange_id: &owner.id,
+                elicitation: owner.elicitation(),
+            },
         )?);
         Ok(true)
     }
 
     fn skip_question(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        self.answer_question(json!({
-            "question_id": required_text(&params, "question_id")?,
-            "response": { "kind": "skipped" }
-        }))
+        #[derive(Deserialize)]
+        struct SkipQuestion {
+            question_id: String,
+        }
+        let SkipQuestion { question_id } = serde_json::from_value(params)?;
+        self.answer_question(QuestionChoice {
+            question_id,
+            response: PlanQuestionResponse::Skipped,
+        })
     }
 
     fn active_plan_awaits_input(&self) -> Result<bool> {
@@ -6355,11 +6533,11 @@ impl HarnessBroker {
             0,
             self.event(
                 "question_answered",
-                json!({
-                    "exchange_id": interaction.id,
-                    "question": elicitation.question_set,
-                    "answer": elicitation.answer,
-                }),
+                QuestionAnswered {
+                    exchange_id: &interaction.id,
+                    question: &elicitation.question_set,
+                    answer: &elicitation.answer,
+                },
             )?,
         );
         Ok((value, event))
@@ -6527,15 +6705,8 @@ impl HarnessBroker {
             self.observer.completion_queue.finish()?;
             return Ok(result);
         }
-        if crate::checks::ConfigSnapshot::load(Path::new(&self.session.workspace)).is_err() {
-            let catalog = self.check_runner.catalog(None)?;
-            if catalog["configured"] == false {
-                return Ok(result);
-            }
-            anyhow::bail!(
-                "Automatic checks could not load configuration: {}",
-                catalog["error"]
-            );
+        if !self.automatic_check_configuration_available()? {
+            return Ok(result);
         }
         let Some(change_owner) = interaction.check_owner.clone() else {
             return Ok(result);
@@ -6550,7 +6721,7 @@ impl HarnessBroker {
         {
             automatic.pending = true;
             automatic.save()?;
-            result.0["checks_deferred"] = json!(true);
+            result.0 = CheckSettlement::Deferred.attach(&result.0)?;
             return Ok(result);
         }
         loop {
@@ -6639,7 +6810,11 @@ impl HarnessBroker {
             }
             let repair = automatic.observe(&run)?;
             if matches!(run.state, CheckState::Stopped | CheckState::ExecutionError) {
-                result.0["automatic_checks"] = json!({"run_id":run.id,"state":run.state});
+                result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Running {
+                    run_id: &run.id,
+                    state: run.state,
+                })
+                .attach(&result.0)?;
                 return Ok(result);
             }
             if let Some(reason) = &automatic.blocked {
@@ -6661,12 +6836,20 @@ impl HarnessBroker {
                     &mut result.1,
                 )
                 .await?;
-                result.0["automatic_checks"] = json!({"run_id":run.id,"blocked":reason});
+                result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Blocked {
+                    run_id: &run.id,
+                    blocked: reason,
+                })
+                .attach(&result.0)?;
                 return Ok(result);
             }
             let Some(prompt) = repair else {
                 self.observer.completion_queue.finish()?;
-                result.0["automatic_checks"] = json!({"run_id":run.id,"state":run.state});
+                result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Running {
+                    run_id: &run.id,
+                    state: run.state,
+                })
+                .attach(&result.0)?;
                 return Ok(result);
             };
             let mut admission = ExchangeAdmission::chat(String::new());
@@ -6821,14 +7004,19 @@ impl HarnessBroker {
                     .map_err(|_| crate::checkpoint::CheckpointGateError::Persistence),
             );
         }
-        self.trace.record(
-            &self.session.id,
-            "turn.dependency",
-            json!({
-                "exchange_id":interaction.id,"phase":"checkpoint.persist",
-                "status":if saved.is_ok() { "ready" } else { "failed" },
-            }),
-        );
+        self.trace.record(&self.session.id, "turn.dependency", {
+            #[derive(Serialize)]
+            struct CheckpointStatus<'a> {
+                exchange_id: &'a str,
+                phase: &'static str,
+                status: &'static str,
+            }
+            CheckpointStatus {
+                exchange_id: &interaction.id,
+                phase: "checkpoint.persist",
+                status: if saved.is_ok() { "ready" } else { "failed" },
+            }
+        });
         saved
     }
 
@@ -6910,7 +7098,7 @@ impl HarnessBroker {
             .is_some_and(|goal| matches!(goal.state, GoalState::Active | GoalState::Paused))
         {
             let (_, goal_event) =
-                self.dispatch_session_command("session.active.goal.pause", json!({}))?;
+                self.commit_session_command(SessionCommand::pause(self.command_operation_id()))?;
             event.extend(goal_event);
         }
         if let Some(mut exchange) = self
@@ -6939,12 +7127,24 @@ impl HarnessBroker {
 
     async fn retry_finalization(&mut self) -> Result<(Value, Vec<SessionEvent>)> {
         let Some(exchange) = self.settle_finalizing_exchange().await? else {
-            return Ok((json!({"cancel_requested": true}), Vec::new()));
+            return Ok((
+                serde_json::to_value(CancellationReceipt {
+                    cancel_requested: true,
+                    finalized_exchange_id: None,
+                })?,
+                Vec::new(),
+            ));
         };
-        let result = json!({"cancel_requested": true, "finalized_exchange_id": exchange.id});
+        let result = serde_json::to_value(CancellationReceipt {
+            cancel_requested: true,
+            finalized_exchange_id: Some(&exchange.id),
+        })?;
         let mut events = vec![self.event(
             "exchange_complete",
-            json!({"id":exchange.id,"state":exchange.state()}),
+            ExchangeStatus {
+                id: &exchange.id,
+                state: exchange.state(),
+            },
         )?];
         {
             self.publish_indexed_settlement(exchange, &mut events)?;
@@ -7876,14 +8076,20 @@ impl HarnessBroker {
                         && task.parent_exchange_id == owned.parent_id,
                     "operation identity was reused for different child work"
                 );
-                Ok(json!({"agent":agent,"task":task,"status":"admitted","replayed":true}))
+                Ok(serde_json::to_value(AgentToolReply::Admitted {
+                    agent: &agent,
+                    task: &task,
+                    admission: AdmissionSource::Replay { replayed: true },
+                })?)
             })();
             let _ = owned.response.send(replay);
             return Ok(ForegroundAction::Wait);
         }
         match &owned.request.operation {
             AgentOperation::Interrupt { target } => {
-                let result = json!({"status":"interrupting","target":target});
+                let result = serde_json::to_value(AgentToolReply::Interrupting {
+                    target: Some(target),
+                })?;
                 self.prepare_foreground_agent_interrupt(vec![target.clone()], owned, result)
             }
             AgentOperation::InterruptAll => {
@@ -7896,7 +8102,7 @@ impl HarnessBroker {
                 self.prepare_foreground_agent_interrupt(
                     targets,
                     owned,
-                    json!({"status":"interrupting"}),
+                    serde_json::to_value(AgentToolReply::Interrupting { target: None })?,
                 )
             }
             AgentOperation::Spawn(spawn) => {
@@ -8048,22 +8254,7 @@ impl HarnessBroker {
     fn inspect_foreground_agent(&self, operation: crate::agent::AgentOperation) -> Result<Value> {
         use crate::agent::AgentOperation;
         match operation {
-            AgentOperation::List { prefix } => {
-                let mut entries = Vec::new();
-                if prefix
-                    .as_deref()
-                    .is_none_or(|prefix| "/root".starts_with(prefix))
-                {
-                    entries.push(json!({"agent":Agent::primary(&self.session.id, self.session.created_at_ms),"latest_task":null}));
-                }
-                entries.extend(
-                    self.agent_coordinator
-                        .snapshot(prefix.as_deref())
-                        .into_iter()
-                        .map(|(agent, task)| json!({"agent":agent,"latest_task":task})),
-                );
-                Ok(json!({"agents":entries}))
-            }
+            AgentOperation::List { prefix } => self.list_managed_agents(prefix.as_deref()),
             AgentOperation::Activity { target, limit } => {
                 let (agent, task) = self.agent_coordinator.inspection(&target)?;
                 let saved;
@@ -8157,11 +8348,25 @@ impl HarnessBroker {
             .collect();
         let end = offset.saturating_add(limit);
         let next_offset = (end < total_chars).then_some(end);
-        Ok(json!({
-            "call_ref": call_ref, "status": crate::agent::tool_activity_status(tool),
-            "failed": tool.failed, "output": output, "offset": offset,
-            "next_offset": next_offset, "total_chars": total_chars,
-        }))
+        #[derive(Serialize)]
+        struct ToolOutput<'a> {
+            call_ref: &'a str,
+            status: &'static str,
+            failed: bool,
+            output: String,
+            offset: usize,
+            next_offset: Option<usize>,
+            total_chars: usize,
+        }
+        Ok(serde_json::to_value(ToolOutput {
+            call_ref,
+            status: crate::agent::tool_activity_status(tool),
+            failed: tool.failed,
+            output,
+            offset,
+            next_offset,
+            total_chars,
+        })?)
     }
 
     /// Settle only the original queued message when its native steering succeeds.
@@ -8262,8 +8467,11 @@ impl HarnessBroker {
             } else {
                 None
             };
-            let value =
-                json!({"agent":work.agent,"task":work.task,"status":"admitted","warning":warning});
+            let value = serde_json::to_value(AgentToolReply::Admitted {
+                agent: &work.agent,
+                task: &work.task,
+                admission: AdmissionSource::New { warning },
+            })?;
             let admitted_child =
                 (newly_admitted && spawn).then(|| (work.agent.clone(), work.task.clone()));
             Ok((
@@ -8453,7 +8661,7 @@ impl HarnessBroker {
                 .task(&task.id)
                 .context("interrupted queued task disappeared")?;
             anyhow::ensure!(
-                serde_json::to_value(&current)? == serde_json::to_value(&task)?,
+                current == task,
                 "interrupted queued task changed during cleanup"
             );
             self.persist_queued_cancellation(
@@ -8468,7 +8676,7 @@ impl HarnessBroker {
                 .cleanup_task(&agent.id)
                 .context("child cleanup obligation disappeared")?;
             anyhow::ensure!(
-                serde_json::to_value(&current)? == serde_json::to_value(&task)?,
+                current == task,
                 "child cleanup obligation changed during cleanup"
             );
             self.release_child_cleanup(agent, task)?;
@@ -8604,7 +8812,7 @@ impl HarnessBroker {
             }
             Ok(plan_execution::ExecutionControlStage::Complete(committed)) => {
                 if submission
-                    && committed.value["plan_state"] == "awaiting_review"
+                    && committed.review_state == Some(PlanState::AwaitingReview)
                     && let Some(task) = self.task_controller.current()?
                     && let Some(authority) = &transaction.task_authority
                 {
@@ -8739,9 +8947,7 @@ impl HarnessBroker {
         let patch = self.publish_retained_root_status(transaction.state.interaction.record())?;
         let applied = AppliedProviderEvent::Effects(vec![
             AppliedProviderEvent::Timeline(patch),
-            AppliedProviderEvent::Update(SessionUpdate::PlanProgress {
-                progress: serde_json::from_value(progress)?,
-            }),
+            AppliedProviderEvent::Update(SessionUpdate::PlanProgress { progress }),
         ]);
         Ok(ForegroundAction::Effect(ForegroundJob::Publication(
             self.prepare_provider_delivery(applied)?,
@@ -10323,7 +10529,9 @@ impl HarnessBroker {
                 self.trace.record(
                     &self.session.id,
                     "presentation.delivery_failed",
-                    json!({"error":error.to_string()}),
+                    FailureTrace {
+                        error: error.to_string(),
+                    },
                 );
                 self.event_sink = None;
                 return Err(error.into());
@@ -10744,6 +10952,12 @@ impl HarnessBroker {
         ))
     }
 
+    fn accept_review(&mut self, selection: ExecuteSelection) -> Result<(Value, Vec<SessionEvent>)> {
+        let mut command = SessionCommand::execute(self.command_operation_id(), selection);
+        command.response = crate::task::command::CommandResponse::Snapshot;
+        self.commit_session_command(command)
+    }
+
     async fn continue_plan_review(&mut self) -> Result<(Value, Vec<SessionEvent>)> {
         let plan = self.active_plan_review()?;
         let acceptance = plan
@@ -10751,16 +10965,14 @@ impl HarnessBroker {
             .as_ref()
             .context("active plan has no acceptance state")?;
         let approval_mode = acceptance.approval_mode()?;
-        self.dispatch_session_command(
-            "session.active.plan.accept",
-            json!({
-                "plan_id": plan.id,
-                "digest": acceptance.review_digest,
-                "saved_source_digest": acceptance.saved_source_digest,
-                "approval_mode": approval_mode,
-                "comment": acceptance.overall_comment,
-            }),
-        )
+        self.accept_review(ExecuteSelection {
+            plan_id: Some(plan.id),
+            digest: Some(acceptance.review_digest.clone()),
+            saved_source_digest: acceptance.saved_source_digest.clone(),
+            approval_mode: Some(approval_mode),
+            comment: acceptance.overall_comment.clone(),
+            ..Default::default()
+        })
     }
 
     /// Apply one goal turn's evidence, settling any terminal request it carried.
@@ -10808,11 +11020,14 @@ impl HarnessBroker {
             };
             if let Some(reason) = refusal {
                 evidence.structured_complete = false;
-                self.trace.record(
-                    &self.session.id,
-                    "goal.completion_refused",
-                    json!({"reason":reason}),
-                );
+                self.trace
+                    .record(&self.session.id, "goal.completion_refused", {
+                        #[derive(Serialize)]
+                        struct GoalRefusal<'a> {
+                            reason: &'a str,
+                        }
+                        GoalRefusal { reason: &reason }
+                    });
                 refused_control = control.map(|control| crate::goal::GoalControl {
                     refusal: Some(reason),
                     ..control.clone()
@@ -10894,7 +11109,7 @@ impl HarnessBroker {
             ContinuationDecision::Complete
             | ContinuationDecision::Blocked
             | ContinuationDecision::Stalled => {
-                event.push(self.event("goal_changed", serde_json::to_value(&goal)?)?);
+                event.push(self.event("goal_changed", &goal)?);
                 false
             }
             ContinuationDecision::Stop => return Ok(false),
@@ -11080,7 +11295,8 @@ impl HarnessBroker {
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before workspace rollback"
         );
-        let exchange_id = required_text(&params, "exchange_id")?;
+        let crate::protocol::rollback::PrepareRollback { exchange_id, .. } =
+            serde_json::from_value(params)?;
         let exchange_id = self
             .store
             .checkpoint_owner(&self.session.id, &exchange_id)?;
@@ -11161,7 +11377,13 @@ impl HarnessBroker {
         })
         .await
         .context("restore preparation worker failed")??;
-        Ok((preview.summary(0), Vec::new()))
+        let summary = crate::protocol::rollback::RestorePreview::page(
+            &preview.id,
+            preview.path.len(),
+            &preview.warning,
+            0,
+        );
+        Ok((serde_json::to_value(summary)?, Vec::new()))
     }
 
     fn require_restore_recovered(&self) -> Result<()> {
@@ -11177,11 +11399,8 @@ impl HarnessBroker {
     }
 
     async fn apply_rollback(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        match params
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or("workspace")
-        {
+        let params: RollbackTarget = serde_json::from_value(params)?;
+        match params.scope.as_deref().unwrap_or("workspace") {
             "conversation" => return self.rollback_conversation(params).await,
             "workspace" => {}
             _ => anyhow::bail!("unknown rollback scope"),
@@ -11190,7 +11409,7 @@ impl HarnessBroker {
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before workspace rollback"
         );
-        let preview_id = required_text(&params, "preview_id")?;
+        let preview_id = params.preview_id.context("preview_id is required")?;
         let objects = self.store.objects.clone();
         let session_id = self.session.id.clone();
         let preview = tokio::task::spawn_blocking(move || {
@@ -11268,18 +11487,29 @@ impl HarnessBroker {
         };
         journal.state = crate::checkpoint::RestoreState::Complete;
         journal.save(&self.store.objects)?;
-        Ok((json!({"restored":true}), events))
+        Ok((
+            serde_json::to_value(RestoreReceipt {
+                restored: true,
+                scope: None,
+            })?,
+            events,
+        ))
     }
 
-    async fn rollback_conversation(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn rollback_conversation(
+        &mut self,
+        params: RollbackTarget,
+    ) -> Result<(Value, Vec<SessionEvent>)> {
         anyhow::ensure!(
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before conversation rollback"
         );
         self.require_restore_recovered()?;
-        let requested = required_text(&params, "exchange_id")?;
+        let requested = params.exchange_id.context("exchange_id is required")?;
         let target = self.store.checkpoint_owner(&self.session.id, &requested)?;
-        let expected_latest = required_text(&params, "latest_exchange_id")?;
+        let expected_latest = params
+            .latest_exchange_id
+            .context("latest_exchange_id is required")?;
         let exchanges = self.store.list_exchange(&self.session.id)?;
         anyhow::ensure!(
             exchanges
@@ -11307,7 +11537,13 @@ impl HarnessBroker {
             .require_settled_exchange_tree(&self.session.id, &ids)
             .context("rollback requires settled child work")?;
         let events = self.finish_conversation_rollback(&ids).await?;
-        Ok((json!({"restored":true,"scope":"conversation"}), events))
+        Ok((
+            serde_json::to_value(RestoreReceipt {
+                restored: true,
+                scope: Some("conversation"),
+            })?,
+            events,
+        ))
     }
 
     async fn finish_conversation_rollback(
@@ -11373,8 +11609,7 @@ impl HarnessBroker {
             .load_exchange(first)?
             .filter(|exchange| exchange.session_id == self.session.id)
             .context("rolled-back interaction disappeared")?;
-        let mut events =
-            vec![self.event("interaction_rolled_back", serde_json::to_value(exchange)?)?];
+        let mut events = vec![self.event("interaction_rolled_back", exchange)?];
         {
             let patch = self
                 .presentation
@@ -11393,6 +11628,9 @@ impl HarnessBroker {
     }
 
     async fn new_session(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+        let params =
+            serde_json::from_value::<Option<crate::protocol::session::NewSessionRequest>>(params)?
+                .unwrap_or_default();
         let model =
             NewSessionModel::resolve(&self.provider, &self.session.workspace, &params).await?;
         let now_ms = self.clock.now_ms();
@@ -11403,7 +11641,7 @@ impl HarnessBroker {
             self.provider_launch.kind.as_str(),
             self.capability.native_compact,
             &self.session.id,
-            &params,
+            params.name.as_deref(),
             now_ms,
             model,
         )?;
@@ -11424,8 +11662,11 @@ impl HarnessBroker {
     }
 
     async fn configure_session(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let preparation = self.prepare_configuration(params)?;
-        let models = if preparation.needs_catalog(self) {
+        let request: crate::protocol::configuration::ConfigureSession =
+            serde_json::from_value(params)?;
+        let (_, patch) = request.into_patch()?;
+        let preparation = self.prepare_configuration(patch.fields())?;
+        let models = if preparation.needs_catalog() {
             let result = self.prepare_configuration_catalog()?.run().await?;
             self.commit_configuration_catalog(result)?
         } else {
@@ -12156,11 +12397,11 @@ impl HarnessBroker {
         access
     }
 
-    fn event(&self, name: &str, payload: Value) -> Result<SessionEvent> {
+    fn event(&self, name: &str, payload: impl Serialize) -> Result<SessionEvent> {
         Ok(SessionEvent {
             session_id: self.session.id.clone(),
             event: name.into(),
-            payload,
+            payload: serde_json::to_value(payload)?,
         })
     }
 
@@ -12287,24 +12528,24 @@ impl HarnessBroker {
     }
 
     /// Record plan lifecycle metadata without persisting prompts or plan content.
-    fn record_plan_trace(&self, event: &str, fields: Value) {
+    fn record_plan_trace(&self, event: &str, fields: impl Serialize) {
         self.trace.record(
             &self.session.id,
             event,
-            json!({
-                "active_plan_id": self.current_plan_id().ok().flatten(),
-                "fields": fields,
-            }),
+            PlanTrace {
+                active_plan_id: self.current_plan_id().ok().flatten(),
+                fields,
+            },
         );
     }
 
     fn configure_trace(&self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let level = serde_json::from_value(
-            params
-                .get("level")
-                .cloned()
-                .context("logging level is required")?,
-        )?;
+        #[derive(Deserialize)]
+        struct TraceConfiguration {
+            level: forge_trace::LogLevel,
+        }
+        let TraceConfiguration { level } =
+            serde_json::from_value(params).context("logging level is required")?;
         Ok((
             serde_json::to_value(self.trace.configure(level)?)?,
             Vec::new(),
@@ -12465,41 +12706,279 @@ fn preference_for_session(
     }
 }
 
-fn required_text(value: &Value, field: &str) -> Result<String> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .with_context(|| format!("{field} is required"))
+/// Decode advisory fields independently from the in-memory RPC parameters.
+fn parameter_hint<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
+    input: D,
+) -> Result<T, D::Error> {
+    Ok(T::deserialize(input).unwrap_or_default())
 }
 
-fn plan_trace_fields(plan: &PlanRecord) -> Value {
-    json!({
-        "plan_id": plan.id,
-        "state": format!("{:?}", plan.state),
-        "document_version": plan.document_version,
-        "submitted_version": plan.submitted_version,
-        "model_revision": plan.model_revision,
-        "user_revision": plan.user_revision,
-        "has_elicitation": plan.elicitation.is_some(),
-        "resolved_question_count": plan.question_ledger.resolution.len(),
-        "generation_turn": plan.generation.budget.turn_count,
-        "generation_max_turn": plan.generation.budget.max_turn_count,
-        "generation_no_progress": plan.generation.budget.consecutive_no_progress,
-        "generation_max_no_progress": plan.generation.budget.max_consecutive_no_progress,
-        "canonical_revision": plan.generation.canonical_revision,
-    })
+/// An omitted parameter is optional, but a supplied value must satisfy its contract.
+fn present_parameter<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+struct QuestionChoice {
+    question_id: String,
+    response: PlanQuestionResponse,
+}
+
+#[derive(Deserialize)]
+struct RollbackTarget {
+    #[serde(default, deserialize_with = "parameter_hint")]
+    scope: Option<String>,
+    #[serde(default, deserialize_with = "parameter_hint")]
+    exchange_id: Option<String>,
+    #[serde(default, deserialize_with = "parameter_hint")]
+    latest_exchange_id: Option<String>,
+    #[serde(default, deserialize_with = "parameter_hint")]
+    preview_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InterruptedRestore {
+    pub applied: usize,
+    pub files: usize,
+}
+
+#[derive(Serialize)]
+struct SessionChanged<'a> {
+    snapshot: &'a BrokerSnapshot,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "pause_cause", rename_all = "snake_case")]
+enum TaskPaused<'a> {
+    UserCancel {
+        exchange_id: Option<&'a crate::provider::ExchangeId>,
+        task_id: &'a crate::task::TaskId,
+        phase: crate::task::TaskPhase,
+        previous_revision: &'a crate::task::TaskRevision,
+        current_revision: Option<&'a crate::task::TaskRevision>,
+    },
+    UserPause {
+        command_id: &'a str,
+        task_id: &'a crate::task::TaskId,
+        phase: crate::task::TaskPhase,
+        previous_revision: &'a crate::task::TaskRevision,
+        current_revision: &'a crate::task::TaskRevision,
+    },
+    ForegroundFailure {
+        exchange_id: Option<&'a crate::provider::ExchangeId>,
+        turn_id: Option<&'a crate::provider::TurnId>,
+        task_id: &'a crate::task::TaskId,
+        phase: crate::task::TaskPhase,
+        previous_revision: &'a crate::task::TaskRevision,
+        current_revision: &'a crate::task::TaskRevision,
+    },
+}
+
+#[derive(Serialize)]
+struct RequestStarted<'a> {
+    request_id: u64,
+    method: &'a str,
+}
+#[derive(Serialize)]
+struct RequestFailed<'a> {
+    request_id: u64,
+    code: &'a str,
+}
+#[derive(Serialize)]
+struct RequestCompleted {
+    request_id: u64,
+}
+#[derive(Serialize)]
+struct RequestPublication {
+    request_id: u64,
+    event_count: usize,
+}
+#[derive(Serialize)]
+struct PlanTrace<Fields> {
+    active_plan_id: Option<String>,
+    fields: Fields,
+}
+#[derive(Serialize)]
+struct PlanTraceFields<'a> {
+    plan_id: &'a str,
+    state: String,
+    document_version: u64,
+    submitted_version: Option<u64>,
+    model_revision: u32,
+    user_revision: u32,
+    has_elicitation: bool,
+    resolved_question_count: usize,
+    generation_turn: u32,
+    generation_max_turn: u32,
+    generation_no_progress: u8,
+    generation_max_no_progress: u8,
+    canonical_revision: u32,
+}
+#[derive(Serialize)]
+struct ExchangeStatus<'a> {
+    id: &'a str,
+    state: ExchangeState,
+}
+#[derive(Serialize)]
+struct PlanLifecycle<'a> {
+    plan: Option<&'a PlanRecord>,
+    lifecycle: Option<&'a PlanLifecycleRecord>,
+}
+#[derive(Serialize)]
+struct PlanQuestionEvent<'a> {
+    plan: &'a PlanRecord,
+    lifecycle: &'a PlanLifecycleRecord,
+    question: &'a PlanQuestionSet,
+}
+/// Internal admission always carries a document field, even for a detached prompt.
+#[derive(Deserialize, Serialize)]
+struct LocalPromptAdmission {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    document: Option<forge_buffer::identity::DocumentId>,
+    token: u64,
+}
+
+#[derive(Serialize)]
+struct PromptParameters<'a> {
+    text: &'a str,
+}
+#[derive(Serialize)]
+struct PlanQuestionUpdated<'a> {
+    plan: &'a PlanRecord,
+}
+/// A check completion augments either a broker snapshot or the last repair exchange.
+enum CheckSettlement<'a> {
+    Deferred,
+    Finished(AutomaticCheckStatus<'a>),
+}
+
+impl CheckSettlement<'_> {
+    fn attach(self, response: &Value) -> Result<Value> {
+        #[derive(Serialize)]
+        struct SettlementResponse<'a> {
+            #[serde(flatten)]
+            response: &'a Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            checks_deferred: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            automatic_checks: Option<AutomaticCheckStatus<'a>>,
+        }
+        let (checks_deferred, automatic_checks) = match self {
+            Self::Deferred => (Some(true), None),
+            Self::Finished(status) => (None, Some(status)),
+        };
+        Ok(serde_json::to_value(SettlementResponse {
+            response,
+            checks_deferred,
+            automatic_checks,
+        })?)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AutomaticCheckStatus<'a> {
+    Running {
+        run_id: &'a str,
+        state: crate::checks::CheckState,
+    },
+    Blocked {
+        run_id: &'a str,
+        blocked: &'a str,
+    },
+}
+#[derive(Serialize)]
+struct QuestionAnswered<'a> {
+    exchange_id: &'a str,
+    question: &'a PlanQuestionSet,
+    answer: &'a [PlanQuestionAnswer],
+}
+#[derive(Serialize)]
+struct ExchangeReason<'a> {
+    exchange_id: &'a str,
+    reason: &'a str,
+}
+#[derive(Serialize)]
+struct QuestionEvent<'a> {
+    owner: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_id: Option<Option<String>>,
+    exchange_id: &'a str,
+    elicitation: Option<&'a PlanElicitation>,
+}
+
+#[derive(Serialize)]
+struct CancellationReceipt<'a> {
+    cancel_requested: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finalized_exchange_id: Option<&'a str>,
+}
+#[derive(Serialize)]
+struct RestoreReceipt {
+    restored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
+}
+#[derive(Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum ForegroundCleanup<'a> {
+    EngineCloseStarted {
+        exchange_id: &'a crate::provider::ExchangeId,
+        cause: String,
+    },
+    EngineClosed {
+        exchange_id: &'a crate::provider::ExchangeId,
+        failure: Option<String>,
+    },
+    NativeJoined {
+        exchange_id: &'a crate::provider::ExchangeId,
+        failure: Option<String>,
+    },
+}
+#[derive(Serialize)]
+struct HostEffectTrace<'a> {
+    scope: &'a crate::provider::InvocationScope,
+    call_id: &'a forge_provider_api::control::ToolCallId,
+    batch_revision: u64,
+    stage: &'a str,
+    outcome: &'a str,
+}
+#[derive(Serialize)]
+struct FailureTrace {
+    error: String,
+}
+#[derive(Serialize)]
+struct ProviderErrorEvent {
+    kind: &'static str,
+    text: String,
+}
+
+fn plan_trace_fields(plan: &PlanRecord) -> PlanTraceFields<'_> {
+    PlanTraceFields {
+        plan_id: &plan.id,
+        state: format!("{:?}", plan.state),
+        document_version: plan.document_version,
+        submitted_version: plan.submitted_version,
+        model_revision: plan.model_revision,
+        user_revision: plan.user_revision,
+        has_elicitation: plan.elicitation.is_some(),
+        resolved_question_count: plan.question_ledger.resolution.len(),
+        generation_turn: plan.generation.budget.turn_count,
+        generation_max_turn: plan.generation.budget.max_turn_count,
+        generation_no_progress: plan.generation.budget.consecutive_no_progress,
+        generation_max_no_progress: plan.generation.budget.max_consecutive_no_progress,
+        canonical_revision: plan.generation.canonical_revision,
+    }
 }
 
 fn resolve_fork_name(
-    params: &Value,
+    name: Option<&str>,
     source_name: &str,
     existing_name_set: &HashSet<String>,
 ) -> String {
-    params
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
+    name.map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {

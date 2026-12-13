@@ -2,7 +2,33 @@ pub use forge_exchange::ProviderRetry;
 use std::time::Duration;
 
 use anyhow::Result;
-use serde_json::{Value, json};
+#[derive(serde::Serialize)]
+struct RetryTrace<'a> {
+    agent_id: &'a str,
+    retry_attempt: usize,
+    max_retries: usize,
+    #[serde(flatten)]
+    event: RetryEventTrace,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
+enum RetryEventTrace {
+    Failed {
+        category: forge_provider_api::retry::RetryCategory,
+    },
+    Exhausted {
+        category: forge_provider_api::retry::RetryCategory,
+    },
+    Scheduled {
+        delay_ms: u64,
+        retry_at_ms: i64,
+    },
+    Started(()),
+    Recovered(()),
+    Stopped(()),
+    Cancelled(()),
+}
 
 use super::{
     HarnessEventSink, HostEvent, ProviderCompletion, ProviderRequest, RetryEvent, TurnAddress,
@@ -234,23 +260,24 @@ pub(crate) async fn execute_until_ready(
             Err(super::ProviderError::Retryable(failure)) => failure,
             _ => {
                 if progress.attempt > 0 {
-                    progress.record(
-                        if outcome.is_ok() {
-                            "recovered"
-                        } else {
-                            "stopped"
-                        },
-                        Value::Null,
-                    );
+                    progress.record(if outcome.is_ok() {
+                        RetryEventTrace::Recovered(())
+                    } else {
+                        RetryEventTrace::Stopped(())
+                    });
                     publish(&event_sink, address, None).await?;
                 }
                 progress.pending = false;
                 return Ok(RetryAttempt::Ready(Box::new(outcome)));
             }
         };
-        progress.record("failed", json!({"category":failure.category()}));
+        progress.record(RetryEventTrace::Failed {
+            category: failure.category(),
+        });
         let Some(delay) = retry_delay(progress.attempt, failure.retry_after()) else {
-            progress.record("exhausted", json!({"category":failure.category()}));
+            progress.record(RetryEventTrace::Exhausted {
+                category: failure.category(),
+            });
             publish(&event_sink, address, None).await?;
             progress.pending = false;
             return Ok(RetryAttempt::Ready(Box::new(outcome)));
@@ -263,10 +290,10 @@ pub(crate) async fn execute_until_ready(
         progress.pending = true;
         let retry_at_ms =
             now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
-        progress.record(
-            "scheduled",
-            json!({"delay_ms":u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),"retry_at_ms":retry_at_ms}),
-        );
+        progress.record(RetryEventTrace::Scheduled {
+            delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            retry_at_ms,
+        });
         publish(
             &event_sink,
             address.clone(),
@@ -278,7 +305,7 @@ pub(crate) async fn execute_until_ready(
         )
         .await?;
         tokio::time::sleep(delay).await;
-        progress.record("started", Value::Null);
+        progress.record(RetryEventTrace::Started(()));
         publish(
             &event_sink,
             address.clone(),
@@ -326,7 +353,7 @@ where
         let error = match result {
             Ok(output) => {
                 if progress.attempt > 0 {
-                    progress.record("recovered", Value::Null);
+                    progress.record(RetryEventTrace::Recovered(()));
                     publish(&event_sink, address.clone(), None).await?;
                 }
                 progress.pending = false;
@@ -336,7 +363,7 @@ where
         };
         let super::ProviderError::Retryable(failure) = &error else {
             if progress.attempt > 0 {
-                progress.record("stopped", Value::Null);
+                progress.record(RetryEventTrace::Stopped(()));
                 publish(&event_sink, address.clone(), None).await?;
             }
             progress.pending = false;
@@ -345,9 +372,13 @@ where
             }
             return Err(error.into());
         };
-        progress.record("failed", json!({"category":failure.category()}));
+        progress.record(RetryEventTrace::Failed {
+            category: failure.category(),
+        });
         let Some(delay) = retry_delay(progress.attempt, failure.retry_after()) else {
-            progress.record("exhausted", json!({"category":failure.category()}));
+            progress.record(RetryEventTrace::Exhausted {
+                category: failure.category(),
+            });
             publish(&event_sink, address.clone(), None).await?;
             progress.pending = false;
             return Err(error.into());
@@ -358,10 +389,10 @@ where
         progress.pending = true;
         let retry_at_ms =
             now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
-        progress.record(
-            "scheduled",
-            json!({"delay_ms":u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),"retry_at_ms":retry_at_ms}),
-        );
+        progress.record(RetryEventTrace::Scheduled {
+            delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            retry_at_ms,
+        });
         publish(
             &event_sink,
             address.clone(),
@@ -393,7 +424,7 @@ where
             now_ms(),
         )?;
         let successor_sink = event_sink.successor_invocation_sink(&scope)?;
-        progress.record("started", Value::Null);
+        progress.record(RetryEventTrace::Started(()));
         publish(
             &event_sink,
             address.clone(),
@@ -448,17 +479,25 @@ struct RetryProgress<'trace> {
 }
 
 impl RetryProgress<'_> {
-    fn record(&self, status: &str, detail: Value) {
-        self.trace.record(&self.session_id, "provider.retry", json!({
-            "status":status,"agent_id":self.agent_id,"retry_attempt":self.attempt,"max_retries":RETRY_DELAY_SECONDS.len(),"detail":detail,
-        }));
+    /// Keep retry diagnostics tied to the retained attempt.
+    fn record(&self, event: RetryEventTrace) {
+        self.trace.record(
+            &self.session_id,
+            "provider.retry",
+            RetryTrace {
+                agent_id: &self.agent_id,
+                retry_attempt: self.attempt,
+                max_retries: RETRY_DELAY_SECONDS.len(),
+                event,
+            },
+        );
     }
 }
 
 impl Drop for RetryProgress<'_> {
     fn drop(&mut self) {
         if self.pending {
-            self.record("cancelled", Value::Null);
+            self.record(RetryEventTrace::Cancelled(()));
         }
     }
 }

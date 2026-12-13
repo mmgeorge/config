@@ -1,7 +1,6 @@
 use std::{future::Future, pin::Pin};
 
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use super::{ApiRequest, ApiResponse, GithubClient, diagnostic, remote_result, request_not_sent};
 use crate::comment::ConversationCommentCreation;
@@ -14,8 +13,35 @@ use crate::remote::{RemoteFailure, RemoteFailureKind};
 const FIELDS: &str = "__typename id databaseId: fullDatabaseId body url viewerDidAuthor";
 
 #[derive(Deserialize)]
-struct CommentResponse {
-    data: Option<Value>,
+struct CommentRead {
+    // An explicit null means the comment is gone. A missing field is a malformed reply.
+    #[serde(deserialize_with = "Option::deserialize")]
+    node: Option<CommentState>,
+}
+
+#[derive(Deserialize)]
+struct MutationData<Receipt> {
+    mutation: Option<Receipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreationReceipt {
+    client_mutation_id: String,
+    subject: CommentSubject,
+    comment_edge: Option<CommentRead>,
+}
+
+#[derive(Deserialize)]
+struct CommentSubject {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MutationReceipt {
+    client_mutation_id: String,
+    comment: Option<CommentState>,
 }
 
 impl GithubCommentRemote for GithubClient {
@@ -44,6 +70,24 @@ impl GithubCommentRemote for GithubClient {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentInput<'a> {
+    #[serde(flatten)]
+    target: CommentIdentity<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<&'a str>,
+    client_mutation_id: &'a str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum CommentIdentity<'a> {
+    SubjectId(&'a str),
+    Id(&'a str),
+    PullRequestReviewCommentId(&'a str),
+}
+
 impl GithubClient {
     async fn create_conversation_at(
         &self,
@@ -55,30 +99,33 @@ impl GithubClient {
         let query = format!(
             "mutation($input:AddCommentInput!) {{ mutation: addComment(input:$input) {{ clientMutationId subject {{ id }} commentEdge {{ node {{ {FIELDS} }} }} }} }}"
         );
-        let payload = json!({"query":query,"variables":{"input":{"subjectId":request.target.node_id,"body":request.body,"clientMutationId":request.receipt}}});
+        let payload = super::GraphQuery {
+            query: &query,
+            variables: super::MutationVariables {
+                input: CommentInput {
+                    target: CommentIdentity::SubjectId(&request.target.node_id),
+                    body: Some(&request.body),
+                    client_mutation_id: &request.receipt,
+                },
+            },
+        };
         let api_request = ApiRequest::graphql(request.target.repository.hostname(), &payload);
         let result = self
             .send(api_request, move |response| {
-                let data = decode_data(response)?;
-                let mutation = data
-                    .get("mutation")
+                let mutation = decode_data::<MutationData<CreationReceipt>>(response)?
+                    .mutation
                     .ok_or_else(|| invalid("creation omitted its receipt"))?;
-                if mutation.get("clientMutationId").and_then(Value::as_str)
-                    != Some(request.receipt.as_str())
-                    || mutation.pointer("/subject/id").and_then(Value::as_str)
-                        != Some(request.target.node_id.as_str())
+                if mutation.client_mutation_id != request.receipt
+                    || mutation.subject.id != request.target.node_id
                 {
                     return Err(invalid(
                         "creation receipt or PR identity does not match its request",
                     ));
                 }
-                let state: CommentState = serde_json::from_value(
-                    mutation
-                        .pointer("/commentEdge/node")
-                        .cloned()
-                        .ok_or_else(|| invalid("creation omitted its comment"))?,
-                )
-                .map_err(invalid)?;
+                let state = mutation
+                    .comment_edge
+                    .and_then(|edge| edge.node)
+                    .ok_or_else(|| invalid("creation omitted its comment"))?;
                 request.validate_state(&state).map_err(invalid)?;
                 Ok(Some(state))
             })
@@ -94,20 +141,19 @@ impl GithubClient {
         let query = format!(
             "query($id:ID!) {{ node(id:$id) {{ ... on IssueComment {{ {FIELDS} }} ... on PullRequestReviewComment {{ {FIELDS} }} }} }}"
         );
-        let payload = json!({"query":query,"variables":{"id":target.node_id}});
+        let payload = super::GraphQuery {
+            query: &query,
+            variables: super::NodeVariables {
+                id: &target.node_id,
+            },
+        };
         remote_result(
             self.send(
                 ApiRequest::graphql(target.pull_request.repository.hostname(), &payload),
                 move |response| {
-                    let data = decode_data(response)?;
-                    let node = data
-                        .get("node")
-                        .ok_or_else(|| invalid("comment read omitted node"))?;
-                    if node.is_null() {
+                    let Some(state) = decode_data::<CommentRead>(response)?.node else {
                         return Ok(None);
-                    }
-                    let state: CommentState =
-                        serde_json::from_value(node.clone()).map_err(invalid)?;
+                    };
                     state.validate(&target).map_err(invalid)?;
                     Ok(Some(state))
                 },
@@ -165,29 +211,29 @@ impl GithubClient {
         let query = format!(
             "mutation($input:{input}!) {{ mutation: {field}(input:$input) {{ clientMutationId {selection} }} }}"
         );
-        let identity_field =
-            if target.kind == CommentKind::PullRequestReviewComment && body.is_some() {
-                "pullRequestReviewCommentId"
-            } else {
-                "id"
-            };
-        let mut variables = json!({"clientMutationId":receipt});
-        variables[identity_field] = json!(target.node_id);
-        if let Some(body) = body {
-            variables["body"] = json!(body);
-        }
-        let payload = json!({"query":query,"variables":{"input":variables}});
-        drop(variables);
+        let identity = if target.kind == CommentKind::PullRequestReviewComment && body.is_some() {
+            CommentIdentity::PullRequestReviewCommentId(&target.node_id)
+        } else {
+            CommentIdentity::Id(&target.node_id)
+        };
+        let payload = super::GraphQuery {
+            query: &query,
+            variables: super::MutationVariables {
+                input: CommentInput {
+                    target: identity,
+                    body: body.map(String::as_str),
+                    client_mutation_id: receipt,
+                },
+            },
+        };
         let receipt = receipt.clone();
         let api_request = ApiRequest::graphql(target.pull_request.repository.hostname(), &payload);
         let result = self
             .send(api_request, move |response| {
-                let data = decode_data(response)?;
-                let mutation = data
-                    .get("mutation")
-                    .and_then(Value::as_object)
+                let mutation = decode_data::<MutationData<MutationReceipt>>(response)?
+                    .mutation
                     .ok_or_else(|| invalid("comment mutation omitted receipt"))?;
-                if mutation.get("clientMutationId").and_then(Value::as_str) != Some(&receipt) {
+                if mutation.client_mutation_id != receipt {
                     return Err(invalid(
                         "comment mutation receipt does not match its operation",
                     ));
@@ -195,13 +241,9 @@ impl GithubClient {
                 if returned.is_none() {
                     return Ok(None);
                 }
-                let state: CommentState = serde_json::from_value(
-                    mutation
-                        .get("comment")
-                        .cloned()
-                        .ok_or_else(|| invalid("comment mutation omitted body"))?,
-                )
-                .map_err(invalid)?;
+                let state = mutation
+                    .comment
+                    .ok_or_else(|| invalid("comment mutation omitted body"))?;
                 state.validate(&target).map_err(invalid)?;
                 Ok(Some(state))
             })
@@ -210,11 +252,12 @@ impl GithubClient {
     }
 }
 
-fn decode_data(response: ApiResponse) -> Result<Value, RemoteFailure> {
-    let response: CommentResponse = response.into_json()?;
+fn decode_data<Data: serde::de::DeserializeOwned>(
+    response: ApiResponse,
+) -> Result<Data, RemoteFailure> {
     response
+        .into_json::<super::GraphResponse<Data>>()?
         .data
-        .filter(Value::is_object)
         .ok_or_else(|| invalid("comment response omitted data"))
 }
 

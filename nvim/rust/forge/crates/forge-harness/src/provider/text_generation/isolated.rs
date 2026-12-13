@@ -1081,9 +1081,20 @@ mod tests {
 
     /// Advertise the model needed by the shared catalog resolution contract.
     fn models() -> Vec<api::ProviderModel> {
-        vec![serde_json::from_value(serde_json::json!({
-            "id":"utility-model","reasoning":["low","high"],"context_window":[],"vision":false,"is_default":true,
-        })).expect("fixture normalized model")]
+        vec![api::ProviderModel {
+            id: "utility-model".into(),
+            reasoning: vec!["low".into(), "high".into()],
+            is_default: true,
+            label: None,
+            default_reasoning: None,
+            selected_reasoning: None,
+            service_tiers: Vec::new(),
+            context_window: Vec::new(),
+            default_context_window: None,
+            selected_context_window: None,
+            vision: false,
+            description: None,
+        }]
     }
 
     /// Supply native response-cycle evidence to the fixture's actual retained runner.
@@ -1103,7 +1114,7 @@ mod tests {
                 name: "native_read".into(),
                 title: "Read context".into(),
                 semantics: api::tool::ToolSemantics::Other,
-                arguments: api::InspectableArguments::new(serde_json::Value::Null),
+                arguments: api::InspectableArguments::absent(),
             })),
             api::ItemEvent::Completed(api::ItemCompletion::ToolCall(api::ToolCompletion {
                 outcome: api::ToolOutcome::Succeeded,

@@ -611,7 +611,11 @@ impl HarnessBroker {
                     };
                     events.push(self.event(
                         "plan_question",
-                        json!({"plan":plan,"lifecycle":record,"question":question}),
+                        PlanQuestionEvent {
+                            plan: &plan,
+                            lifecycle: &record,
+                            question: &question,
+                        },
                     )?);
                     lifecycle.push(record);
                 } else {
@@ -862,8 +866,30 @@ impl HarnessBroker {
                 self.record_plan_trace("plan_submitted", plan_trace_fields(&plan));
                 let node_start = interaction.node_list.len();
                 nodes.append_to(|node| interaction.append_content_node(node));
-                let event = self.event(if lifecycle_kind == PlanLifecycleKind::Created { "plan_created" } else { "plan_revision_created" },
-                    json!({"plan":plan,"lifecycle":lifecycle,"document":document,"content":rendered.markdown,"navigation":rendered.navigation}))?;
+                let event = self.event(
+                    if lifecycle_kind == PlanLifecycleKind::Created {
+                        "plan_created"
+                    } else {
+                        "plan_revision_created"
+                    },
+                    {
+                        #[derive(Serialize)]
+                        struct PublishedPlan<'a> {
+                            plan: &'a PlanRecord,
+                            lifecycle: &'a PlanLifecycleRecord,
+                            document: &'a crate::plan::PlanDocument,
+                            content: &'a str,
+                            navigation: &'a crate::plan::PlanNavigationIndex,
+                        }
+                        PublishedPlan {
+                            plan: &plan,
+                            lifecycle: &lifecycle,
+                            document: &document,
+                            content: &rendered.markdown,
+                            navigation: &rendered.navigation,
+                        }
+                    },
+                )?;
                 guard.commit_output(HostEffectOutput {
                     nodes: interaction
                         .node_list

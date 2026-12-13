@@ -1,3 +1,4 @@
+local rpc = require("forge.rpc")
 local M = { views = {} }
 local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
@@ -10,9 +11,9 @@ function M.open(session_id, workspace)
   client.generation_config(function(generation, failure)
     if not generation then notifications.error(failure or "Background configuration unavailable", "Background timeline") return end
     local function request(extra, callback)
-      client.request({ method = "background.session.document", params = vim.tbl_extend("force", {
+      rpc.background_session_document(vim.tbl_extend("force", {
         workspace = workspace, data_root = generation.data_root, session_id = session_id,
-      }, extra) }, callback)
+      }, extra), callback)
     end
     request({}, function(snapshot, request_failure)
       if request_failure then notifications.error(request_failure, "Background timeline") return end
