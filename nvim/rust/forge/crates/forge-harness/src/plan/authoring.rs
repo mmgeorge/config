@@ -1777,7 +1777,7 @@ mod tests {
                 &plan_id,
                 document.version,
                 &checksum,
-                &[super::super::DesignTestSelection {
+                &[super::super::PlanTestSelection {
                     file: "tests.rs".into(),
                     name: "checks_state".into(),
                 }],
@@ -1841,7 +1841,7 @@ mod tests {
                 &plan_id,
                 document.version,
                 &checksum,
-                &[super::super::DesignTestSelection {
+                &[super::super::PlanTestSelection {
                     file: "tests.rs".into(),
                     name: "checks_state".into(),
                 }],

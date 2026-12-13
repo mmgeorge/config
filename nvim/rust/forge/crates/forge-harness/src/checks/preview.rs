@@ -35,7 +35,7 @@ pub(crate) async fn plan(
             .tests
             .iter()
             .flat_map(|file| &file.cases)
-            .any(|case| case.change != crate::plan::DesignTestChange::Removed),
+            .any(|case| case.change != crate::plan::PlanTestChange::Removed),
         has_files: !design.document.tests.is_empty(),
     };
     preview::planned(
@@ -79,7 +79,7 @@ mod tests {
         let unit = preview.iter().find(|item| item.id == "unit").unwrap();
         assert!(!unit.selected && !unit.pending);
         assert!(unit.reason.contains("verified absent"));
-        design.document.tests[0].cases[0].change = crate::plan::DesignTestChange::Reused;
+        design.document.tests[0].cases[0].change = crate::plan::PlanTestChange::Reused;
         let preview = plan(workspace.path(), &design).await.unwrap();
         let unit = preview.iter().find(|item| item.id == "unit").unwrap();
         assert!(unit.selected && unit.pending);

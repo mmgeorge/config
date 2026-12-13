@@ -253,7 +253,7 @@ fn response_text(response: &super::PlanQuestionResponse) -> String {
 }
 
 /// Record removed planned tests as review edits.
-pub(crate) fn removed_test_edits(tests: &[super::DesignTestSelection]) -> Vec<PlanEdit> {
+pub(crate) fn removed_test_edits(tests: &[super::PlanTestSelection]) -> Vec<PlanEdit> {
     tests
         .iter()
         .map(|test| PlanEdit::RemoveTest {

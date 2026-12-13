@@ -1319,12 +1319,12 @@ pub mod fixtures {
             "## Play\nEach round calls `score`.\n\n```mermaid\nflowchart TD\n  \
             A[\"`play`\"] --> B[\"`score`\"]\n```"
                 .into();
-        design.document.tests = vec![crate::design_tests::DesignTestFile {
+        design.document.tests = vec![crate::test_selection::PlanTestFile {
             file: "tests.rs".into(),
-            cases: vec![crate::design_tests::DesignTestCase {
+            cases: vec![crate::test_selection::PlanTestCase {
                 name: "scores_a_round".into(),
                 target: None,
-                change: crate::design_tests::DesignTestChange::New,
+                change: crate::test_selection::PlanTestChange::New,
                 description: "`score` returns its round.".into(),
             }],
         }];
@@ -1355,12 +1355,12 @@ const shares = moneyAllocate(total, 3);
         design.document.requirements =
             vec!["`moneyAllocate` returns `parts` shares; `moneyAllocated` is unrelated.".into()];
         design.document.design = "Keep moneyAllocate free of rounding drift.".into();
-        design.document.tests = vec![crate::design_tests::DesignTestFile {
+        design.document.tests = vec![crate::test_selection::PlanTestFile {
             file: "tests/money.test.ts".into(),
-            cases: vec![crate::design_tests::DesignTestCase {
+            cases: vec![crate::test_selection::PlanTestCase {
                 name: "splits evenly".into(),
                 target: None,
-                change: crate::design_tests::DesignTestChange::New,
+                change: crate::test_selection::PlanTestChange::New,
                 description: "moneyAllocate splits 9 into three shares of 3.".into(),
             }],
         }];

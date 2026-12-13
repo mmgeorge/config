@@ -27,13 +27,13 @@ mod tests {
         design.document.design =
             "Use a focused state owner.\n\nReturn every share in order.\n\nReject an empty part count."
                 .into();
-        design.document.tests = vec![crate::plan::design_tests::DesignTestFile {
+        design.document.tests = vec![crate::plan::test_selection::PlanTestFile {
             file: "tests.rs".into(),
             cases: ["first_case", "second_case"]
-                .map(|name| crate::plan::design_tests::DesignTestCase {
+                .map(|name| crate::plan::test_selection::PlanTestCase {
                     name: name.into(),
                     target: None,
-                    change: crate::plan::design_tests::DesignTestChange::New,
+                    change: crate::plan::test_selection::PlanTestChange::New,
                     description: "covers one case".into(),
                 })
                 .into(),
@@ -87,7 +87,7 @@ mod tests {
                 "plan",
                 submitted.version,
                 &checksum,
-                &[crate::plan::DesignTestSelection {
+                &[crate::plan::PlanTestSelection {
                     file: "tests.rs".into(),
                     name: "first_case".into(),
                 }],

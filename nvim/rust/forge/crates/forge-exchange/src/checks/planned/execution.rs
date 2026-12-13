@@ -5,7 +5,7 @@ use super::resolution::{Outcome, Resolution};
 use anyhow::{Result, ensure};
 use forge_checks::discovery::{DiscoverMode, TestItemId, TestSelection};
 use forge_checks::results::CaseStatus;
-use forge_plan::{DesignTestChange, DesignTestFile};
+use forge_plan::{PlanTestChange, PlanTestFile};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "RawExecution")]
 pub struct PlannedTestExecution {
-    requested: Vec<DesignTestFile>,
+    requested: Vec<PlanTestFile>,
     test_scopes: BTreeMap<String, forge_plan::PlanTestScope>,
     inputs: Option<super::inputs::ResolutionInputs>,
     state: ResolutionState,
@@ -22,10 +22,10 @@ pub struct PlannedTestExecution {
 impl PlannedTestExecution {
     /// Create unresolved execution requirements from the validated authored inventory.
     pub fn new(
-        requested: Vec<DesignTestFile>,
+        requested: Vec<PlanTestFile>,
         test_scopes: BTreeMap<String, forge_plan::PlanTestScope>,
     ) -> Result<Self> {
-        forge_plan::validate_design_tests(&requested)?;
+        forge_plan::validate_plan_tests(&requested)?;
         ensure!(
             test_scopes.keys().all(|id| !id.is_empty()),
             "planned test scope has an empty check ID"
@@ -84,7 +84,7 @@ impl PlannedTestExecution {
     #[cfg(test)]
     fn matches_request(
         &self,
-        requested: &[DesignTestFile],
+        requested: &[PlanTestFile],
         scopes: &BTreeMap<String, forge_plan::PlanTestScope>,
     ) -> bool {
         self.requested == requested && &self.test_scopes == scopes
@@ -421,7 +421,7 @@ struct CaseResult {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawExecution {
-    requested: Vec<DesignTestFile>,
+    requested: Vec<PlanTestFile>,
     test_scopes: BTreeMap<String, forge_plan::PlanTestScope>,
     inputs: Option<super::inputs::ResolutionInputs>,
     state: ResolutionState,
@@ -536,7 +536,7 @@ impl TryFrom<RawExecution> for PlannedTestExecution {
                         "planned case result has an empty verification command ID"
                     );
                     ensure!(
-                        case.change != DesignTestChange::Removed,
+                        case.change != PlanTestChange::Removed,
                         "removed test cannot resolve to an execution case"
                     );
                     ensure!(
@@ -556,7 +556,7 @@ impl TryFrom<RawExecution> for PlannedTestExecution {
                     );
                 }
                 Outcome::Absent => ensure!(
-                    case.change == DesignTestChange::Removed && entry.result.is_none(),
+                    case.change == PlanTestChange::Removed && entry.result.is_none(),
                     "only a removed test can have absence evidence"
                 ),
                 Outcome::Problem(_) => ensure!(
@@ -652,7 +652,7 @@ mod tests {
 
     /// Bind fixture execution to a complete configuration and an empty, owned verification ledger.
     pub(super) fn execution(
-        requested: Vec<DesignTestFile>,
+        requested: Vec<PlanTestFile>,
         scopes: BTreeMap<String, forge_plan::PlanTestScope>,
     ) -> Result<PlannedTestExecution> {
         use forge_checks::*;
@@ -702,7 +702,7 @@ mod tests {
     }
 
     /// Build a validated authored inventory containing each coverage obligation.
-    pub(super) fn requested() -> Vec<DesignTestFile> {
+    pub(super) fn requested() -> Vec<PlanTestFile> {
         serde_json::from_value(json!([{"file":"tests.rs","cases":[
             {"name":"new_case","change":"new","description":"new coverage"},
             {"name":"modified_case","change":"modified","description":"changed coverage"},
@@ -1151,7 +1151,7 @@ mod tests {
         let mut requested = requested();
         requested[0]
             .cases
-            .retain(|case| case.change == DesignTestChange::Removed);
+            .retain(|case| case.change == PlanTestChange::Removed);
         let mut removed = execution(requested, Default::default()).unwrap();
         removed.resolve(
             "snapshot".into(),

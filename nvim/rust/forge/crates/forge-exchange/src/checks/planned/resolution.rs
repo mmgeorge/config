@@ -2,7 +2,7 @@
 
 use super::inventory::{InventoryResult, PlannedInventory, SourceLocation};
 use forge_checks::discovery::{DiscoverMode, TestItem, TestItemId};
-use forge_plan::{DesignTestChange, DesignTestFile};
+use forge_plan::{PlanTestChange, PlanTestFile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -20,7 +20,7 @@ pub(super) struct Candidate {
 pub(super) struct Resolution {
     pub(super) file: String,
     pub(super) name: String,
-    pub(super) change: DesignTestChange,
+    pub(super) change: PlanTestChange,
     pub(super) outcome: Outcome,
 }
 
@@ -87,7 +87,7 @@ pub(super) enum Problem {
 ///
 /// A case's target restricts its candidates to the test check `config` resolves it to.
 pub(super) fn resolve(
-    planned: &[DesignTestFile],
+    planned: &[PlanTestFile],
     mode: DiscoverMode,
     inventories: &[PlannedInventory],
     config: &crate::checks::CheckConfig,
@@ -143,7 +143,7 @@ pub(super) fn resolve(
     let mut resolutions = Vec::new();
     for file in planned {
         for test in &file.cases {
-            if mode == DiscoverMode::Static && test.change == DesignTestChange::New {
+            if mode == DiscoverMode::Static && test.change == PlanTestChange::New {
                 continue;
             }
             let target = test.target.as_deref().map(|target| {
@@ -168,7 +168,7 @@ pub(super) fn resolve(
                 }
                 candidates
                     .sort_by(|left, right| (&left.check, &left.id).cmp(&(&right.check, &right.id)));
-                if test.change == DesignTestChange::Removed {
+                if test.change == PlanTestChange::Removed {
                     if !candidates.is_empty() {
                         Outcome::Problem(Problem::StillPresent(candidates))
                     } else if mode == DiscoverMode::Exact && !inventories.is_empty() {
@@ -325,7 +325,7 @@ mod tests {
 
     /// Resolve against the fixture configuration.
     fn resolve(
-        planned: &[DesignTestFile],
+        planned: &[PlanTestFile],
         mode: DiscoverMode,
         inventories: &[PlannedInventory],
     ) -> Vec<Resolution> {
@@ -351,7 +351,7 @@ mod tests {
     }
 
     /// Preserve valid authored test grammar without exposing plan implementation fields.
-    fn planned(entries: &[(&str, &str, DesignTestChange)]) -> Vec<DesignTestFile> {
+    fn planned(entries: &[(&str, &str, PlanTestChange)]) -> Vec<PlanTestFile> {
         entries
             .iter()
             .map(|(file, name, change)| {
@@ -366,7 +366,7 @@ mod tests {
     /// Check identities qualify equal adapter IDs, and a failed peer cannot hide ambiguity.
     #[test]
     fn cross_check_candidates_are_ambiguous_and_failures_block_partial_evidence() {
-        let planned = planned(&[("tests.rs", "works", DesignTestChange::Modified)]);
+        let planned = planned(&[("tests.rs", "works", PlanTestChange::Modified)]);
         let mut inventories = vec![
             inventory(
                 "a",
@@ -401,7 +401,7 @@ mod tests {
     /// Prefer known file ownership globally and use locationless names only in exact results.
     #[test]
     fn source_matching_respects_files_accuracy_and_namespace_boundaries() {
-        let planned = planned(&[("tests.rs", "works", DesignTestChange::Reused)]);
+        let planned = planned(&[("tests.rs", "works", PlanTestChange::Reused)]);
         let inventories = vec![
             inventory(
                 "a",
@@ -457,7 +457,7 @@ mod tests {
     /// Only complete exact inventories can verify removal; static absence remains a warning.
     #[test]
     fn removal_requires_all_participating_exact_inventories() {
-        let planned = planned(&[("tests.rs", "gone", DesignTestChange::Removed)]);
+        let planned = planned(&[("tests.rs", "gone", PlanTestChange::Removed)]);
         let exact = vec![inventory("a", DiscoverMode::Exact, Vec::new())];
         assert_eq!(
             resolve(&planned, DiscoverMode::Exact, &exact)[0].outcome,
@@ -523,14 +523,14 @@ mod tests {
         let exact =
             |items: &[TestItem]| vec![inventory("test", DiscoverMode::Exact, items.to_vec())];
         for name in ["splits", "money > splits", "money splits"] {
-            let planned = planned(&[(file, name, DesignTestChange::New)]);
+            let planned = planned(&[(file, name, PlanTestChange::New)]);
             assert!(
                 matches!(&resolve(&planned, DiscoverMode::Exact, &exact(&items))[0].outcome,
                     Outcome::Resolved(candidate) if candidate.id.as_str() == "money > splits"),
                 "{name} did not resolve"
             );
         }
-        let elsewhere = planned(&[(file, "rounds", DesignTestChange::New)]);
+        let elsewhere = planned(&[(file, "rounds", PlanTestChange::New)]);
         assert_eq!(
             resolve(&elsewhere, DiscoverMode::Exact, &exact(&items))[0].outcome,
             Outcome::Problem(Problem::NotFound)
@@ -543,7 +543,7 @@ mod tests {
             true,
             file,
         ));
-        let planned = planned(&[(file, "splits", DesignTestChange::New)]);
+        let planned = planned(&[(file, "splits", PlanTestChange::New)]);
         assert!(matches!(
             &resolve(&planned, DiscoverMode::Exact, &exact(&items))[0].outcome,
             Outcome::Problem(Problem::Ambiguous(candidates)) if candidates.len() == 2
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn a_target_label_selects_its_test_check() {
         let file = "tests/money.test.ts";
-        let mut planned = planned(&[(file, "money splits", DesignTestChange::New)]);
+        let mut planned = planned(&[(file, "money splits", PlanTestChange::New)]);
         planned[0].cases[0].target = Some("Vitest".into());
         let inventories = vec![inventory(
             "test",
@@ -571,8 +571,8 @@ mod tests {
     #[test]
     fn duplicate_entries_and_unsupported_targets_are_not_execution_selections() {
         let mut planned = planned(&[
-            ("tests.rs", "works", DesignTestChange::Modified),
-            ("tests.rs", "module::works", DesignTestChange::Reused),
+            ("tests.rs", "works", PlanTestChange::Modified),
+            ("tests.rs", "module::works", PlanTestChange::Reused),
         ]);
         let inventories = vec![inventory(
             "a",

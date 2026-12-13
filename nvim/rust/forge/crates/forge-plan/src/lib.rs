@@ -26,7 +26,7 @@ pub mod design;
 pub use declaration::{calls, comment_lint, conformance, documentation};
 pub use design::{
     artifact as design_artifact, document as design_document, flows as design_flows, source_edit,
-    test_selection as design_tests,
+    test_selection,
 };
 
 pub mod deviation;
@@ -51,10 +51,6 @@ pub use design::{DeclarationDesign, DeclarationFile, DesignPatchRequest, ParsedD
 pub use design_artifact::{PlanArtifact, authored_text as design_artifact_text};
 pub use design_document::DesignWalkthroughComment;
 pub use design_document::{PlanSection, PlanTestScope};
-pub use design_tests::DesignTestChange;
-pub use design_tests::DesignTestFile;
-pub use design_tests::DesignTestSelection;
-pub use design_tests::validate as validate_design_tests;
 pub use deviation::{
     EffectivePlan, PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
     PlanDeviationRequest, build_effective_plan,
@@ -73,6 +69,9 @@ pub use resolution::{
 pub use scheduler::{
     PlanScheduler, PlanTaskExecution, PlanTaskOutcome, PlanTaskReport, PlanTaskState,
     PlanTestResult, PlanTestStatus,
+};
+pub use test_selection::{
+    PlanTestChange, PlanTestFile, PlanTestSelection, validate as validate_plan_tests,
 };
 pub use validation::{
     PlanValidationError, PlanValidationPhase, PlanViolation, validate_plan_edit,

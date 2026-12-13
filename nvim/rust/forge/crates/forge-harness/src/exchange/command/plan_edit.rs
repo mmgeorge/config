@@ -26,7 +26,7 @@ pub(crate) enum PlanEditChange {
     },
     /// Remove selected planned tests without deleting source files.
     DeleteTests {
-        tests: Vec<crate::plan::DesignTestSelection>,
+        tests: Vec<crate::plan::PlanTestSelection>,
     },
     /// Update enabled checks and remove selected planned tests.
     UpdateChecks {
@@ -34,7 +34,7 @@ pub(crate) enum PlanEditChange {
         invocations: Option<Vec<forge_protocol::checks::Invocation>>,
         enabled: BTreeMap<String, bool>,
         test_scopes: BTreeMap<String, crate::plan::PlanTestScope>,
-        tests: Vec<crate::plan::DesignTestSelection>,
+        tests: Vec<crate::plan::PlanTestSelection>,
     },
 }
 

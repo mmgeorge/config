@@ -7,14 +7,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Identifies the planned change to a test, independently of execution results.
-pub enum DesignTestChange {
+pub enum PlanTestChange {
     New,
     Modified,
     Removed,
     Reused,
 }
 
-impl DesignTestChange {
+impl PlanTestChange {
     /// Supplies the review marker and shared foreground highlight.
     pub fn presentation(self) -> (&'static str, &'static str) {
         match self {
@@ -29,17 +29,17 @@ impl DesignTestChange {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Groups planned tests by source file, including inline test modules.
-pub struct DesignTestFile {
+pub struct PlanTestFile {
     /// Names a project-relative file with forward slash separators.
     pub file: String,
     /// Lists each changed or reused test once within this file.
-    pub cases: Vec<DesignTestCase>,
+    pub cases: Vec<PlanTestCase>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Specifies a named test and its observable contract without requiring source parsing.
-pub struct DesignTestCase {
+pub struct PlanTestCase {
     /// Includes the module qualification when needed to identify the test.
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,7 +47,7 @@ pub struct DesignTestCase {
     /// alone matches cases in several test checks.
     pub target: Option<String>,
     /// Distinguishes additions, edits, removals, and unchanged coverage.
-    pub change: DesignTestChange,
+    pub change: PlanTestChange,
     /// Describes the scenario and expected result, or the reason for removal.
     pub description: String,
 }
@@ -55,7 +55,7 @@ pub struct DesignTestCase {
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Identifies one inventory entry independently of its rendered row or array index.
-pub struct DesignTestSelection {
+pub struct PlanTestSelection {
     pub file: String,
     pub name: String,
 }
@@ -81,7 +81,7 @@ pub fn declaration_line(
 }
 
 /// Remove exactly the reviewed entries, rejecting stale or ambiguous selections before mutation.
-pub fn remove(files: &mut Vec<DesignTestFile>, selected: &[DesignTestSelection]) -> Result<()> {
+pub fn remove(files: &mut Vec<PlanTestFile>, selected: &[PlanTestSelection]) -> Result<()> {
     ensure!(!selected.is_empty(), "select at least one planned test");
     let selection: BTreeSet<_> = selected.iter().collect();
     ensure!(selection.len() == selected.len(), "duplicate selected test");
@@ -96,7 +96,7 @@ pub fn remove(files: &mut Vec<DesignTestFile>, selected: &[DesignTestSelection])
     }
     for file in files.iter_mut() {
         file.cases.retain(|case| {
-            !selection.contains(&DesignTestSelection {
+            !selection.contains(&PlanTestSelection {
                 file: file.file.clone(),
                 name: case.name.clone(),
             })
@@ -107,7 +107,7 @@ pub fn remove(files: &mut Vec<DesignTestFile>, selected: &[DesignTestSelection])
 }
 
 /// Validate unique file and test identities before committing a plan edit.
-pub fn validate(files: &[DesignTestFile]) -> Result<()> {
+pub fn validate(files: &[PlanTestFile]) -> Result<()> {
     let mut paths = BTreeSet::new();
     for file in files {
         crate::design::validate_relative_path(&file.file)?;
@@ -157,7 +157,7 @@ pub fn validate(files: &[DesignTestFile]) -> Result<()> {
 }
 
 /// Projects the complete inventory for section reads and revision diffs.
-pub fn text(files: &[DesignTestFile]) -> String {
+pub fn text(files: &[PlanTestFile]) -> String {
     if files.is_empty() {
         return "None planned".into();
     }

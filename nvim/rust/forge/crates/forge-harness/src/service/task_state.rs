@@ -763,7 +763,7 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
         entity_name: Option<String>,
         name: Option<String>,
         #[serde(default)]
-        tests: Vec<crate::plan::DesignTestSelection>,
+        tests: Vec<crate::plan::PlanTestSelection>,
         invocations: Option<Vec<forge_protocol::checks::Invocation>>,
         #[serde(default)]
         enabled: std::collections::BTreeMap<String, bool>,

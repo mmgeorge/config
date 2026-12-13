@@ -2130,7 +2130,7 @@ fn section_header(id: BlockId, title: &str) -> Result<BufferBlock> {
 fn test_file_change(
     has_baseline: bool,
     has_proposal: bool,
-    cases: &[super::design_tests::DesignTestCase],
+    cases: &[super::test_selection::PlanTestCase],
 ) -> FileChange {
     if !has_baseline {
         FileChange::Added
@@ -2138,7 +2138,7 @@ fn test_file_change(
         FileChange::Deleted
     } else if cases
         .iter()
-        .all(|case| case.change == super::DesignTestChange::Reused)
+        .all(|case| case.change == super::PlanTestChange::Reused)
     {
         FileChange::Unchanged
     } else {
@@ -2173,8 +2173,8 @@ pub(super) fn test_inventory(
         );
         let counts = file.cases.iter().fold((0, 0), |(added, removed), case| {
             (
-                added + u64::from(case.change == super::DesignTestChange::New),
-                removed + u64::from(case.change == super::DesignTestChange::Removed),
+                added + u64::from(case.change == super::PlanTestChange::New),
+                removed + u64::from(case.change == super::PlanTestChange::Removed),
             )
         });
         block.push(presenter.file(BlockId(id.clone()), change, &file.file, Some(counts))?);
@@ -2243,14 +2243,14 @@ pub(super) fn test_inventory(
             let case_start = block.len();
             let case_id = format!("{id}:{}", super::digest(case.name.as_bytes()));
             let change = match case.change {
-                super::DesignTestChange::New => forge_diff_view::presentation::RowChange::Added,
-                super::DesignTestChange::Modified => {
+                super::PlanTestChange::New => forge_diff_view::presentation::RowChange::Added,
+                super::PlanTestChange::Modified => {
                     forge_diff_view::presentation::RowChange::Modified
                 }
-                super::DesignTestChange::Removed => {
+                super::PlanTestChange::Removed => {
                     forge_diff_view::presentation::RowChange::Removed
                 }
-                super::DesignTestChange::Reused => {
+                super::PlanTestChange::Reused => {
                     forge_diff_view::presentation::RowChange::Context
                 }
             };
@@ -2260,11 +2260,11 @@ pub(super) fn test_inventory(
                 &case.name
             };
             let lines = [
-                (case.change != super::DesignTestChange::New)
-                    .then(|| super::design_tests::declaration_line(before.ordered(), &case.name))
+                (case.change != super::PlanTestChange::New)
+                    .then(|| super::test_selection::declaration_line(before.ordered(), &case.name))
                     .flatten(),
-                (case.change != super::DesignTestChange::Removed)
-                    .then(|| super::design_tests::declaration_line(after.ordered(), &case.name))
+                (case.change != super::PlanTestChange::Removed)
+                    .then(|| super::test_selection::declaration_line(after.ordered(), &case.name))
                     .flatten(),
             ];
             let mut heading =
@@ -2945,8 +2945,8 @@ mod tests {
     }
 
     use super::{FileChange, test_file_change};
-    use forge_plan::DesignTestChange;
-    use forge_plan::design_tests::DesignTestCase;
+    use forge_plan::PlanTestChange;
+    use forge_plan::test_selection::PlanTestCase;
 
     #[test]
     fn walkthrough_reunites_a_signature_with_its_detached_doc_comment() -> anyhow::Result<()> {
@@ -3157,8 +3157,8 @@ mod tests {
         Ok(())
     }
 
-    fn case(change: DesignTestChange) -> DesignTestCase {
-        DesignTestCase {
+    fn case(change: PlanTestChange) -> PlanTestCase {
+        PlanTestCase {
             name: "refund_rejects_unknown_products".into(),
             target: None,
             change,
@@ -3170,19 +3170,19 @@ mod tests {
     #[test]
     fn test_file_without_baseline_is_added() {
         assert!(matches!(
-            test_file_change(false, false, &[case(DesignTestChange::New)]),
+            test_file_change(false, false, &[case(PlanTestChange::New)]),
             FileChange::Added
         ));
         assert!(matches!(
-            test_file_change(false, true, &[case(DesignTestChange::New)]),
+            test_file_change(false, true, &[case(PlanTestChange::New)]),
             FileChange::Added
         ));
         assert!(matches!(
-            test_file_change(true, true, &[case(DesignTestChange::New)]),
+            test_file_change(true, true, &[case(PlanTestChange::New)]),
             FileChange::Modified
         ));
         assert!(matches!(
-            test_file_change(true, true, &[case(DesignTestChange::Reused)]),
+            test_file_change(true, true, &[case(PlanTestChange::Reused)]),
             FileChange::Unchanged
         ));
     }

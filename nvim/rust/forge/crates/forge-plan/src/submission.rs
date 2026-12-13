@@ -1,6 +1,6 @@
 //! Retain advisory discovery observations separately from execution evidence.
 
-use crate::{DeclarationDesign, DesignTestChange};
+use crate::{DeclarationDesign, PlanTestChange};
 use anyhow::{Result, ensure};
 use forge_checks::DiscoveryInputs;
 use schemars::JsonSchema;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub struct PlannedTestWarning {
     pub file: String,
     pub name: String,
-    pub change: DesignTestChange,
+    pub change: PlanTestChange,
     pub line: usize,
     pub message: String,
 }
@@ -82,7 +82,7 @@ impl TryFrom<RawSubmissionWarnings> for SubmissionWarnings {
                 "warning authored identity or message is missing"
             );
             ensure!(
-                warning.change != DesignTestChange::New,
+                warning.change != PlanTestChange::New,
                 "new tests have no submission discovery warning"
             );
             ensure!(
@@ -139,7 +139,7 @@ mod tests {
             warnings: vec![PlannedTestWarning {
                 file: "tests.rs".into(),
                 name: "missing".into(),
-                change: DesignTestChange::Modified,
+                change: PlanTestChange::Modified,
                 line: 2,
                 message: "planned test missing in tests.rs: not found".into(),
             }],

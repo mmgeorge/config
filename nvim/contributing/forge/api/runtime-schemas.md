@@ -1745,7 +1745,7 @@ pub enum PlanQuestionResponse {
 }
 ```
 
-## DesignTestSelection
+## PlanTestSelection
 
 Source: [forge-plan/src/design/test_selection.rs](../../../rust/forge/crates/forge-plan/src/design/test_selection.rs).
 
@@ -1753,7 +1753,7 @@ Source: [forge-plan/src/design/test_selection.rs](../../../rust/forge/crates/for
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Identifies one inventory entry independently of its rendered row or array index.
-pub(crate) struct DesignTestSelection {
+pub struct PlanTestSelection {
     pub file: String,
     pub name: String,
 }

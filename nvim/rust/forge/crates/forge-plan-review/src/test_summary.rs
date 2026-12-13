@@ -1,13 +1,13 @@
-use forge_plan::{DesignTestChange, DesignTestFile};
+use forge_plan::{PlanTestChange, PlanTestFile};
 /// Summarizes planned changes with foreground colors independent of the section label.
-pub(super) fn summary(files: &[DesignTestFile]) -> Vec<forge_buffer::block::TextChunk> {
+pub(super) fn summary(files: &[PlanTestFile]) -> Vec<forge_buffer::block::TextChunk> {
     let mut counts = [0usize; 4];
     for case in files.iter().flat_map(|file| &file.cases) {
         counts[match case.change {
-            DesignTestChange::New => 0,
-            DesignTestChange::Modified => 1,
-            DesignTestChange::Removed => 2,
-            DesignTestChange::Reused => 3,
+            PlanTestChange::New => 0,
+            PlanTestChange::Modified => 1,
+            PlanTestChange::Removed => 2,
+            PlanTestChange::Reused => 3,
         }] += 1;
     }
     let mut chunks = Vec::new();

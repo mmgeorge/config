@@ -10,10 +10,6 @@ pub use forge_plan::design::{
 pub use forge_plan::design_artifact::{PlanArtifact, authored_text as design_artifact_text};
 pub use forge_plan::design_document::DesignWalkthroughComment;
 pub use forge_plan::design_document::PlanTestScope;
-pub use forge_plan::design_tests::DesignTestChange;
-pub use forge_plan::design_tests::DesignTestFile;
-pub use forge_plan::design_tests::DesignTestSelection;
-pub use forge_plan::design_tests::validate as validate_design_tests;
 pub use forge_plan::deviation::{
     EffectivePlan, PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
     PlanDeviationRequest, build_effective_plan,
@@ -45,9 +41,10 @@ pub use forge_plan::{
     PlanQuestionResolution, PlanQuestionResolutionKind, PlanQuestionResponse, PlanQuestionSet,
     PlanQuestionWithdrawal, PlanReviewReferenceKind, PlanReviewTarget, PlanSection,
     ReviewDiffExcerpt, SubmissionWarnings, VerificationReport, VerificationStatus, calls,
-    conformance, design, design_artifact, design_tests, digest, document, edit, references,
-    resolution_deadline,
+    conformance, design, design_artifact, digest, document, edit, references, resolution_deadline,
+    test_selection,
 };
+pub use forge_plan::{PlanTestChange, PlanTestFile, PlanTestSelection, validate_plan_tests};
 use serde::{Deserialize, Serialize};
 pub(crate) use workspace_design::PlanWorkspace;
 pub use workspace_design::{validate_workspace_references, workspace_source};
@@ -422,7 +419,7 @@ pub(crate) struct PlanCheckSelection<'selection> {
     pub invocations: Option<&'selection [forge_protocol::checks::Invocation]>,
     pub enabled: &'selection std::collections::BTreeMap<String, bool>,
     pub test_scopes: &'selection std::collections::BTreeMap<String, PlanTestScope>,
-    pub removed_tests: &'selection [DesignTestSelection],
+    pub removed_tests: &'selection [PlanTestSelection],
 }
 
 /// The working plan changed after it was captured for an update.
@@ -1238,7 +1235,7 @@ impl PlanFileStore {
         plan_id: &str,
         expected_version: u64,
         expected_digest: &str,
-        selected: &[DesignTestSelection],
+        selected: &[PlanTestSelection],
         trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         self.update_checks(
@@ -1333,7 +1330,7 @@ impl PlanFileStore {
             design_artifact::revert_authored(PlanArtifact::Checks, design);
         }
         if !tests.is_empty() {
-            design_tests::remove(&mut design.document.tests, tests)?;
+            test_selection::remove(&mut design.document.tests, tests)?;
             design_artifact::revert_authored(PlanArtifact::Tests, design);
         }
         design.check_preview = crate::checks::preview_plan(&self.workspace, design).await?;

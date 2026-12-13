@@ -67,7 +67,7 @@ pub struct DesignDocument {
     /// `## Manual checks`.
     pub manual_checks: Vec<String>,
     /// Inventories changed and reused tests by file, independently of source language.
-    pub tests: Vec<crate::design_tests::DesignTestFile>,
+    pub tests: Vec<crate::test_selection::PlanTestFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Adds configured checks explicitly, independently of automatic triggers.
     pub checks: Vec<String>,
@@ -212,7 +212,7 @@ impl DesignDocument {
                 path: "tests",
                 title: "Tests",
                 section: PlanSection::Tests,
-                text: crate::design_tests::text(&self.tests),
+                text: crate::test_selection::text(&self.tests),
             },
         ]);
         if self.overview_markdown.is_none() {
@@ -317,7 +317,7 @@ impl DesignDocument {
                 .all(|id| !self.disabled_checks.contains(id)),
             "plan check cannot be enabled and disabled"
         );
-        crate::design_tests::validate(&self.tests)?;
+        crate::test_selection::validate(&self.tests)?;
         for step in &self.walkthrough {
             ensure!(
                 !step.path.trim().is_empty() && !step.path.contains('\0'),

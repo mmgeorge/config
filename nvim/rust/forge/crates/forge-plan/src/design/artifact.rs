@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use crate::declaration::{DeclarationDiagnostic, DeclarationDiagnosticKind};
 use crate::design::DeclarationDesign;
 use crate::design_document::{DesignDocument, DesignWalkthroughComment};
-use crate::design_tests::{DesignTestCase, DesignTestChange, DesignTestFile};
+use crate::test_selection::{PlanTestCase, PlanTestChange, PlanTestFile};
 
 /// Reserves the artifact namespace so it can never collide with a workspace path.
 pub const ARTIFACT_PREFIX: &str = "plan:";
@@ -822,7 +822,7 @@ fn check_flow(
 }
 
 /// Render the planned tests as one `## file` section per file with one item per test.
-fn tests_text(files: &[DesignTestFile]) -> String {
+fn tests_text(files: &[PlanTestFile]) -> String {
     let blocks = files
         .iter()
         .map(|file| {
@@ -850,23 +850,23 @@ fn tests_text(files: &[DesignTestFile]) -> String {
     }
 }
 
-fn change_word(change: DesignTestChange) -> &'static str {
+fn change_word(change: PlanTestChange) -> &'static str {
     match change {
-        DesignTestChange::New => "new",
-        DesignTestChange::Modified => "modified",
-        DesignTestChange::Removed => "removed",
-        DesignTestChange::Reused => "reused",
+        PlanTestChange::New => "new",
+        PlanTestChange::Modified => "modified",
+        PlanTestChange::Removed => "removed",
+        PlanTestChange::Reused => "reused",
     }
 }
 
 /// Parse one `- change \`name\` [target: t]: description` item.
-fn test_case(item: &str) -> Option<DesignTestCase> {
+fn test_case(item: &str) -> Option<PlanTestCase> {
     let (change, rest) = item.split_once(' ')?;
     let change = match change {
-        "new" => DesignTestChange::New,
-        "modified" => DesignTestChange::Modified,
-        "removed" => DesignTestChange::Removed,
-        "reused" => DesignTestChange::Reused,
+        "new" => PlanTestChange::New,
+        "modified" => PlanTestChange::Modified,
+        "removed" => PlanTestChange::Removed,
+        "reused" => PlanTestChange::Reused,
         _ => return None,
     };
     let (name, rest) = rest.trim_start().strip_prefix('`')?.split_once('`')?;
@@ -877,7 +877,7 @@ fn test_case(item: &str) -> Option<DesignTestCase> {
         target = Some(value.trim().to_owned());
         rest = after.trim_start();
     }
-    Some(DesignTestCase {
+    Some(PlanTestCase {
         name: name.into(),
         target,
         change,
@@ -892,10 +892,10 @@ fn parse_tests(
     text: &str,
     config: Option<&forge_checks::CheckConfig>,
     report: &mut ArtifactReport<'_>,
-) -> Vec<DesignTestFile> {
+) -> Vec<PlanTestFile> {
     const SHAPE: &str = "tests are `- new|modified|removed|reused `name` [target: check]: \
                          scenario`, where the optional target is a test check's ID or label";
-    let mut files: Vec<(usize, DesignTestFile, Vec<usize>)> = Vec::new();
+    let mut files: Vec<(usize, PlanTestFile, Vec<usize>)> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
         if line.trim().is_empty() {
@@ -904,7 +904,7 @@ fn parse_tests(
         if let Some(file) = line.strip_prefix("## ") {
             files.push((
                 number,
-                DesignTestFile {
+                PlanTestFile {
                     file: file.trim().into(),
                     cases: Vec::new(),
                 },
@@ -1323,19 +1323,19 @@ mod test {
     /// Test inventories round-trip, and malformed or duplicate items are reported at their line.
     #[test]
     fn tests_round_trip_and_report_bad_items() {
-        let files = vec![DesignTestFile {
+        let files = vec![PlanTestFile {
             file: "src/main.rs".into(),
             cases: vec![
-                DesignTestCase {
+                PlanTestCase {
                     name: "waves_spawn".into(),
                     target: None,
-                    change: DesignTestChange::New,
+                    change: PlanTestChange::New,
                     description: "Timers spawn waves.\nEnemies pursue.".into(),
                 },
-                DesignTestCase {
+                PlanTestCase {
                     name: "arena_bounds".into(),
                     target: Some("integration".into()),
-                    change: DesignTestChange::Reused,
+                    change: PlanTestChange::Reused,
                     description: "Clamp is unchanged.".into(),
                 },
             ],

@@ -31,12 +31,12 @@ struct TestChangeCounts {
 }
 
 impl TestChangeCounts {
-    fn add(&mut self, change: super::DesignTestChange) {
+    fn add(&mut self, change: super::PlanTestChange) {
         let count = match change {
-            super::DesignTestChange::New => &mut self.new,
-            super::DesignTestChange::Modified => &mut self.modified,
-            super::DesignTestChange::Removed => &mut self.removed,
-            super::DesignTestChange::Reused => &mut self.reused,
+            super::PlanTestChange::New => &mut self.new,
+            super::PlanTestChange::Modified => &mut self.modified,
+            super::PlanTestChange::Removed => &mut self.removed,
+            super::PlanTestChange::Reused => &mut self.reused,
         };
         *count += 1;
     }
@@ -2455,7 +2455,7 @@ impl ReadOnlyPlanReview {
                     .and_then(|target| self.target.get(&target.id))
                     .and_then(|anchor| match &anchor.target {
                         super::PlanReviewTarget::TestCase { path, name } => {
-                            Some(super::DesignTestSelection {
+                            Some(super::PlanTestSelection {
                                 file: path.clone(),
                                 name: name.clone(),
                             })
