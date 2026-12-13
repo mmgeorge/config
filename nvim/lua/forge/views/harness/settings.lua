@@ -54,7 +54,7 @@ local configuration_field_description = {
   ["approval_timeout"] = "Time allowed for approval. Enter to edit; Up/Down adjust from 15 seconds to 60 minutes.",
   ["tool_timeout"] = "Deadline for each tool call and shell command. Expiry stops execution with an error. Enter to edit.",
   ["subagent-tools"] = "Allow the assistant to delegate work to subagents.",
-  ["subagent_limit"] = "Maximum concurrent subagents in a session. Press Enter to edit.",
+  ["subagent_limit"] = "Maximum concurrent subagents in a session. Adjusts by one, with a minimum of one.",
   ["lsp-tools"] = "Allow the assistant to use language-server tools.",
   ["session-tools"] = "Allow the assistant to search and read session history.",
   ["status-thoughts"] = "Show model thoughts in the status display.",
@@ -925,8 +925,7 @@ function M.open(state, host, resume_state, defaults)
               field("subagent-tools", "toggle", (active.subagent_tools == nil and state.subagent_tools or active.subagent_tools) == true, "Enabled"),
             }),
             row("tools", "subagent-limit", "Tools", "Subagent limit", {
-              { id = "subagent_limit", kind = "input", value = tostring(active.subagent_limit or state.subagent_limit or 8),
-                input = { kind = "integer", minimum = 1 } },
+              field("subagent_limit", "choice", tostring(active.subagent_limit or state.subagent_limit or 8)),
             }),
             row("tools", "lsp-tools", "Tools", "LSP", {
               field("lsp-tools", "toggle", (active.lsp_tools == nil and state.lsp_tools or active.lsp_tools) == true, "Enabled"),
@@ -957,8 +956,6 @@ function M.open(state, host, resume_state, defaults)
           local setting
           if id == "approval_timeout" or id == "tool_timeout" then
             setting = duration.parse(value)
-          elseif id == "subagent_limit" then
-            setting = value
           else
             complete("This setting does not accept text input.")
             return
@@ -971,6 +968,12 @@ function M.open(state, host, resume_state, defaults)
           if not current() or pending then return end
           local id = context.field.id
           if context.page and context.page.id == "providers" then provider_features.toggle(id)
+          elseif id == "subagent_limit" then
+            local limit = active.subagent_limit or state.subagent_limit or 8
+            local next_limit = math.max(1, limit + direction)
+            if action == "change" and next_limit ~= limit then
+              configure({ subagent_limit = next_limit })
+            end
           elseif action == "activate" then activate(id)
           elseif id == "compact-threshold" then
             local policy = vim.deepcopy(active.auto_compaction or { enabled = false, threshold_tokens = 128000 })

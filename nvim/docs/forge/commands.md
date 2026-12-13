@@ -1768,6 +1768,8 @@ The picker groups settings under **Models**, **Workflow**, **Permissions**, **To
 **Providers**, and **System**. It fills the bottom 80% of the host at full width.
 Tab and Shift-Tab cycle through tabs. Up and Down select settings without wrapping.
 Enter activates a setting, Space also toggles booleans, and Left/Right cycle choices.
+Under **Tools**, the selected **Subagent limit** shows arrow hints. Left decreases it
+by one to a minimum of one, and Right increases it by one. Each adjustment saves immediately.
 Press `?` for the full key help. The right pane describes the selected setting.
 Narrow windows show help below the list. The picker keeps your selection through
 resizing, updates, and returns from child editors.
