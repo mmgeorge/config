@@ -53,7 +53,6 @@ impl ExchangeDriver {
     /// replaces the provider generation before any later command or turn runs. The failed work
     /// stays retained until that replacement succeeds. Queued turns fail now, because the
     /// restart starts only once the owner is idle and they cannot start while it waits.
-    /// `cause` names the failure in the trace.
     pub(in crate::exchange::driver) fn restart_after_failure(
         &mut self,
         env: &DriverEnv,
@@ -63,7 +62,6 @@ impl ExchangeDriver {
         cause: &'static str,
     ) {
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -86,14 +84,6 @@ impl ExchangeDriver {
             return;
         }
         self.execution_restart_begin(services);
-        trace.record(
-            session_id,
-            "exchange.restart.requested",
-            ExchangeTrace::Restart {
-                update_step: step,
-                kind: cause,
-            },
-        );
     }
 
     /// Reopen execution after the provider restarted, and release the failed turn it replaced.
@@ -104,7 +94,6 @@ impl ExchangeDriver {
         step: u64,
     ) {
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -112,11 +101,6 @@ impl ExchangeDriver {
         state.failed_work = None;
         services.cancellation.arm();
         self.execution_reopen(services);
-        trace.record(
-            session_id,
-            "exchange.restart.finished",
-            ExchangeTrace::Step { update_step: step },
-        );
     }
 
     /// Stop execution for the session's lifetime after a provider restart failed, and report it.
@@ -135,19 +119,10 @@ impl ExchangeDriver {
             return;
         }
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
         } = env;
-        trace.record(
-            session_id,
-            "exchange.restart.failed",
-            ExchangeTrace::StepFailure {
-                reason: error.to_string(),
-                update_step: step,
-            },
-        );
         services.tasks.mark_configuration_uncertain();
         // Prompts waiting on this recovery, and every later command and prompt, fail with this
         // cause rather than a generic one.
@@ -171,15 +146,6 @@ impl ExchangeDriver {
             },
         )
         .expect("provider diagnostic is serializable");
-        if let Err(publish_error) = services.publications.publish(event, None) {
-            trace.record(
-                session_id,
-                "exchange.restart.failure_unpublished",
-                ExchangeTrace::StepFailure {
-                    reason: publish_error.to_string(),
-                    update_step: step,
-                },
-            );
-        }
+        let _ = services.publications.publish(event, None);
     }
 }

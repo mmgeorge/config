@@ -914,16 +914,6 @@ impl NativeCommandRun {
         if !self.settings_committed_before_replacement() {
             return Err(OperationFailure::Domain(error));
         }
-        tracing::dispatcher::with_default(&broker.trace.dispatch(), || {
-            tracing::warn!(
-                target: "forge::exchange",
-                session_id = services.observer.session_id(),
-                event_name = "exchange.configuration.resume_failed",
-                command_id = self.command.record.request.id.as_str(),
-                error = %format!("{error:#}"),
-                "Settings committed but turn restart failed"
-            );
-        });
         Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED))
     }
 

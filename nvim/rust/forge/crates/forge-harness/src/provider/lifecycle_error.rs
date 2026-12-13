@@ -61,8 +61,6 @@ pub(crate) fn classify(operation: ProviderOperation, error: anyhow::Error) -> Pr
         Err(error) => error,
     };
     let classified = classify_source(operation, error.as_ref());
-    tracing::error!(target: "forge::provider", event_name = "provider.normalization",
-        operation = ?operation, kind = ?diagnostic(operation, &classified).kind());
     classified
 }
 

@@ -124,7 +124,6 @@ async fn scoped_check_and_apply_do_not_walk_child_modules() -> anyhow::Result<()
         forge_checks::CheckCategory::Format,
         receiver,
         Instant::now() + std::time::Duration::from_secs(10),
-        fixture.path().join("format.log"),
     );
     let context = AdapterContext {
         workspace: &workspace,

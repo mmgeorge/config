@@ -359,8 +359,7 @@ impl RepositoryJournal {
 
     /// Publish collection while retaining both kernel locks if publication fails.
     pub(super) fn finish_or_retain(journal: Self, source: File) {
-        if let Err(error) = journal.finish() {
-            tracing::error!(error = %error, "repository ownership retained after journal failure");
+        if journal.finish().is_err() {
             match QUARANTINED.lock() {
                 Ok(mut owners) => owners.push(QuarantinedOwner {
                     journal,

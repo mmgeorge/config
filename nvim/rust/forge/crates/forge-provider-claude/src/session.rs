@@ -1615,28 +1615,6 @@ impl ClaudeSessionState {
         // any retained message nothing shows that the result's output count is final.
         let output_known =
             !streamed_usage.is_empty() && streamed_usage.iter().all(|message| message.output_final);
-        let branch = match &result.usage {
-            Some(usage) if !usage.is_empty() => "result",
-            _ if unfinished => "streamed",
-            _ => "none",
-        };
-        // Record what decided the reported output, since the stream frames themselves are not
-        // retained anywhere.
-        let message_finals = streamed_usage
-            .iter()
-            .map(|message| {
-                if message.output_final {
-                    "final"
-                } else {
-                    "provisional"
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        tracing::info!(target: "forge::provider", event_name = "provider.usage.settled",
-            provider = "claude", subtype = result.subtype.as_str(),
-            terminal_reason = result.terminal_reason.as_deref().unwrap_or(""),
-            unfinished, output_known, branch, message_finals = message_finals.as_str());
         let usage = match result.usage {
             Some(mut usage) if !usage.is_empty() => {
                 if unfinished && !output_known {

@@ -413,16 +413,9 @@ impl DeclarationDesign {
         &self,
         workspace: &Path,
     ) -> Result<Vec<crate::declaration::DeclarationDiagnostic>> {
-        use super::submission_trace::measure;
-        let index = measure("declarations.reference_index", None, || {
-            super::references::PlanReferenceIndex::design(self, workspace)
-        })?;
-        let mut authored = measure("declarations.comment_lint", None, || {
-            super::comment_lint::diagnostics(self)
-        })?;
-        authored.extend(measure("declarations.documentation", None, || {
-            super::documentation::diagnostics(self, &index)
-        })?);
+        let index = super::references::PlanReferenceIndex::design(self, workspace)?;
+        let mut authored = super::comment_lint::diagnostics(self)?;
+        authored.extend(super::documentation::diagnostics(self, &index)?);
         Ok(authored)
     }
 
@@ -434,10 +427,9 @@ impl DeclarationDesign {
         sources: &impl DesignSources,
         load: impl FnOnce() -> Result<forge_checks::ConfigSnapshot>,
     ) -> Result<ValidatedDesign> {
-        use super::submission_trace::measure;
-        measure("declarations.validate_input", None, || self.validate())?;
+        self.validate()?;
         let mut design = self;
-        let (parsed, structure) = measure("declarations.parse", None, || design.derive_parsed())?;
+        let (parsed, structure) = design.derive_parsed()?;
         design.parsed = Some(parsed);
         let configuration = load()?;
         let artifacts = measure("declarations.artifacts", None, || {
@@ -743,9 +735,7 @@ impl DeclarationDesign {
         }
         for (path, file) in &self.baseline {
             validate_path(path)?;
-            super::submission_trace::measure("declarations.baseline_file", Some(path), || {
-                super::analysis::validated(path, &file.text)
-            })
+            super::analysis::validated(path, &file.text)
             .with_context(|| format!("validate baseline {path}"))?;
         }
         for path in self.proposed_source.keys() {
@@ -757,11 +747,7 @@ impl DeclarationDesign {
                 .get(path)
                 .with_context(|| format!("call metadata has no declaration file: {path}"))?
                 .text;
-            super::submission_trace::measure(
-                "declarations.validate_calls_file",
-                Some(path),
-                || validate_calls(path, text, calls),
-            )?;
+            validate_calls(path, text, calls)?;
         }
         for (from, to) in &self.moved {
             ensure!(
@@ -781,9 +767,7 @@ impl DeclarationDesign {
                 "parsed declarations do not cover the proposed files"
             );
             for (path, text) in &parsed.proposed {
-                super::submission_trace::measure("declarations.validate_file", Some(path), || {
-                    super::analysis::validated(path, text)
-                })
+                super::analysis::validated(path, text)
                 .with_context(|| format!("validate {path}"))?;
             }
             for (path, calls) in &parsed.proposed_calls {
@@ -890,9 +874,7 @@ impl DeclarationDesign {
         let mut diagnostic = Vec::new();
         for (path, text) in &self.proposed_source {
             super::resolution_deadline::ResolutionDeadline::check()?;
-            match super::submission_trace::measure("declarations.parse_file", Some(path), || {
-                super::calls::parse(path, text)
-            }) {
+            match super::calls::parse(path, text) {
                 Ok((declarations, calls)) => {
                     parsed.proposed.insert(path.clone(), declarations);
                     if !calls.is_empty() {

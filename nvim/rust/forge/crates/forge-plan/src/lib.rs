@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 pub mod analysis;
 pub mod declaration;
 mod submission;
-pub mod submission_trace;
 pub use submission::SubmissionWarnings;
 mod question;
 pub use question::*;

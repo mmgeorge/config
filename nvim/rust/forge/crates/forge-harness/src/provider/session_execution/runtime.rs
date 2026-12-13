@@ -19,100 +19,6 @@ use crate::provider::{
     ProviderRequest, ThreadOwner, TurnId,
 };
 
-#[derive(serde::Serialize)]
-struct ObservedEvent {
-    binding_id: Option<String>,
-    sequence: Option<u64>,
-    category: &'static str,
-    scope: String,
-}
-
-#[derive(serde::Serialize)]
-struct ConsumedEvent {
-    binding_id: forge_provider_api::BindingId,
-    sequence: forge_provider_api::EventSequence,
-    scope: forge_provider_api::EventScope,
-    category: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bytes: Option<usize>,
-}
-
-#[derive(serde::Serialize)]
-struct RejectedReplacement<'a> {
-    scope: &'a InvocationScope,
-    fence_id: &'a forge_provider_api::OperationId,
-    owner_failed: bool,
-    admitted: bool,
-    previous_collected: bool,
-    current_fence: bool,
-    latest_reservation: bool,
-}
-
-#[derive(serde::Serialize)]
-struct CollectedOperation<'a> {
-    operation_id: &'a forge_provider_api::OperationId,
-    operation: forge_provider_api::ProviderOperation,
-    phase: forge_provider_api::ProviderPhase,
-    scope: &'a InvocationScope,
-    success: bool,
-}
-
-#[derive(serde::Serialize)]
-struct CancellationRoute<'a> {
-    kind: &'static str,
-    exchange_id: &'a crate::provider::ExchangeId,
-    turn_id: &'a TurnId,
-}
-
-#[derive(serde::Serialize)]
-struct FinishedCancellation<'a> {
-    #[serde(flatten)]
-    route: CancellationRoute<'a>,
-    success: bool,
-    error: Option<String>,
-}
-
-#[derive(serde::Serialize)]
-struct LostQueue<'a> {
-    provider: &'a forge_provider_api::ProviderId,
-    stage: &'static str,
-    queued: usize,
-    capacity: usize,
-    queued_bytes: Option<usize>,
-    event_bytes: Option<usize>,
-    source_scope: Option<forge_provider_api::EventScope>,
-    owner: &'a ThreadOwner,
-}
-
-#[derive(serde::Serialize)]
-struct ReleasedExchange<'a> {
-    exchange_id: &'a crate::provider::ExchangeId,
-}
-
-#[derive(serde::Serialize)]
-struct UnprovenExchange<'a> {
-    exchange_id: &'a crate::provider::ExchangeId,
-    turn_id: &'a TurnId,
-    kind: String,
-    state: String,
-}
-
-#[derive(serde::Serialize)]
-struct RefusalFailure<'a> {
-    binding_id: &'a forge_provider_api::BindingId,
-    sequence: &'a forge_provider_api::EventSequence,
-    error: String,
-}
-
-#[derive(serde::Serialize)]
-struct OwnershipConflict {
-    stage: &'static str,
-    site: Option<String>,
-    admitted_owner: String,
-    already_failed: bool,
-    last_observed: Option<String>,
-}
-
 type AdmittedInvocationMap = Arc<Mutex<HashMap<InvocationScope, Arc<[String]>>>>;
 
 /// Preserve native and retained-work failures at the registry boundary.
@@ -1523,7 +1429,6 @@ struct Driver {
     owner: ThreadOwner,
     provider: Arc<Provider>,
     trace: Arc<forge_trace::TraceStore>,
-    queue_loss_reported: AtomicBool,
     state: ExecutionState,
     invocations: HashMap<TurnId, Invocation>,
     /// Retain completed authority to reject late native work and deduplicate terminal evidence.
@@ -1542,7 +1447,6 @@ struct Driver {
     first_failure: Option<ObservationFailure>,
     /// Identifiers of the last native observation this driver began reducing, so an ownership
     /// refusal record names the event even when the refusal surfaces from the receive loop.
-    last_observed: Option<ObservedEvent>,
     cleanup_failure: Option<Arc<forge_provider_api::error::ObservationCleanup>>,
     retiring: Option<OwnerCloseReason>,
     idle: SessionObserver,
@@ -1761,7 +1665,6 @@ impl SessionExecution {
             owner: owner.clone(),
             provider: provider.clone(),
             trace,
-            queue_loss_reported: AtomicBool::new(false),
             state: ExecutionState::new(owner.clone()),
             invocations: HashMap::new(),
             committed_invocations: HashMap::new(),
@@ -1777,7 +1680,6 @@ impl SessionExecution {
             failed: false,
             healthy: healthy.clone(),
             first_failure: None,
-            last_observed: None,
             cleanup_failure: None,
             retiring: None,
             idle: SessionObserver::Inbox(observer.clone()),
@@ -2576,22 +2478,6 @@ impl Driver {
     /// Reduce a binding event before acknowledging its stream position to operation waiters.
     async fn native_event(&mut self, envelope: crate::provider::bridge::ProviderObservation) {
         let crate::provider::bridge::ProviderObservation { event, native } = envelope;
-        self.last_observed = Some(ObservedEvent {
-            binding_id: native
-                .as_ref()
-                .map(|(binding, _)| binding.as_str().to_owned()),
-            sequence: native.as_ref().map(|(_, sequence)| sequence.get()),
-            category: match &event {
-                OwnerObservation::Event(event) => event_category(event),
-                OwnerObservation::HostFileChange { .. } => "host_file_change",
-                OwnerObservation::InputAcceptance { .. } => "input_acceptance",
-            },
-            scope: match &event {
-                OwnerObservation::Event(event) => format!("{:?}", event.scope()),
-                OwnerObservation::HostFileChange { scope, .. }
-                | OwnerObservation::InputAcceptance { scope, .. } => format!("{scope:?}"),
-            },
-        });
         let event = match event {
             OwnerObservation::Event(event) => event,
             OwnerObservation::HostFileChange {
@@ -2629,16 +2515,6 @@ impl Driver {
                 self.publish_acceptance(scope, receipt, presentation);
                 return;
             }
-        };
-        let category = event_category(&event);
-        // Measured before `event` moves into its reducer; the consumption record carries the
-        // length, never the text, so a trace shows how many bytes each delta batch held.
-        let output_bytes = match &event {
-            HarnessEvent::Native {
-                event: provider_event,
-                ..
-            } => provider_event.output_delta_bytes(),
-            HarnessEvent::Host { .. } => None,
         };
         let scope = event.scope().clone();
         if scope.owner() != self.owner {
@@ -2713,25 +2589,6 @@ impl Driver {
                 .await;
                 return;
             }
-            // Output deltas arrive at stream rate and carry no lifecycle decision, so the core
-            // log records every other native event and leaves deltas to the exchange text.
-            if !provider_event.is_output_delta() {
-                let core = crate::exchange::core_log::CoreRecord::provider_event_metadata(
-                    binding.clone(),
-                    *sequence,
-                    scope.clone(),
-                    provider_event,
-                );
-                if let Err(error) = self.provider.record_core_event(&self.owner, core) {
-                    self.refuse_native_event(
-                        native.as_ref(),
-                        ObservationFailure::LifecycleUnavailable,
-                        FailureOrigin::Error(error),
-                    )
-                    .await;
-                    return;
-                }
-            }
         }
         // Identity reducers consult consumed binding metadata; publish only after that metadata advances.
         // Native terminal and settlement events retain their reducer-before-watermark ordering.
@@ -2748,19 +2605,6 @@ impl Driver {
                     FailureOrigin::Error(error),
                 );
                 return;
-            } else {
-                let consumed = ConsumedEvent {
-                    binding_id: binding,
-                    sequence,
-                    scope,
-                    category,
-                    bytes: output_bytes,
-                };
-                self.trace.record(
-                    self.owner.session_id().as_str(),
-                    "provider.event.consumed",
-                    consumed,
-                );
             }
         }
         if let Some(event) = after_consumption
@@ -2812,13 +2656,7 @@ impl Driver {
                 Ok(())
             }
         }
-        .map_err(|error| {
-            tracing::dispatcher::with_default(&self.trace.dispatch(), || {
-                tracing::error!(target: "forge::provider", event_name = "provider.turn_validation_failed",
-                    session_id = self.owner.session_id().as_str(), %thread_id, %turn_id, %error);
-            });
-            ObservationFailure::Protocol
-        })
+        .map_err(|_| ObservationFailure::Protocol)
     }
     /// Preserve a failed owned task while keeping the first observation cause immutable.
     fn retain_collection_failure(
@@ -2959,19 +2797,6 @@ impl Driver {
                     || !current_fence
                     || !latest
                 {
-                    self.trace.record(
-                        self.owner.session_id().as_str(),
-                        "provider.replacement.rejected",
-                        RejectedReplacement {
-                            scope: &scope,
-                            fence_id: &collection.fence_id,
-                            owner_failed: self.failed,
-                            admitted,
-                            previous_collected,
-                            current_fence,
-                            latest_reservation: latest,
-                        },
-                    );
                     let _ = reply.send(Err(ProviderError::failure(
                         forge_provider_api::ProviderOperation::ThreadConfigure,
                         forge_provider_api::ProviderFailureKind::WrongInvocation,
@@ -3061,17 +2886,6 @@ impl Driver {
                 operation_id,
                 result,
             } => {
-                self.trace.record(
-                    self.owner.session_id().as_str(),
-                    "provider.operation.completed",
-                    CollectedOperation {
-                        operation_id: &operation_id,
-                        operation: forge_provider_api::ProviderOperation::TurnStart,
-                        phase: forge_provider_api::ProviderPhase::Collection,
-                        scope: &scope,
-                        success: result.is_ok(),
-                    },
-                );
                 let Some(invocation) =
                     self.invocations
                         .get_mut(&scope.turn_id)
@@ -3113,7 +2927,6 @@ impl Driver {
                             && matches!(invocation.host_collection, HostCollection::Settled)
                     })
                 {
-                    self.trace_cancellation(&scope, "already_settled");
                     reply.complete(Ok(()));
                     return;
                 }
@@ -3124,7 +2937,6 @@ impl Driver {
                             .retire_prepared_attempt(&reservation.attempt_id)
                         {
                             Ok(crate::provider::submission::SubmissionRetirement::Cancelled) => {
-                                self.trace_cancellation(&scope, "reservation_prevented");
                                 self.prevented_invocations.insert(
                                     scope,
                                     PreventedInput {
@@ -3138,19 +2950,16 @@ impl Driver {
                                 crate::provider::submission::SubmissionRetirement::Sending
                                 | crate::provider::submission::SubmissionRetirement::Accepted,
                             ) => {
-                                self.trace_cancellation(&scope, "reservation_in_flight");
                                 self.reservations.insert(scope, reservation);
                                 reply.complete(Err(ProviderError::MutationUnconfirmed));
                             }
                             Err(error) => {
-                                self.trace_cancellation(&scope, "reservation_unreadable");
                                 self.reservations.insert(scope, reservation);
                                 reply.complete(Err(error));
                             }
                         }
                         return;
                     }
-                    self.trace_cancellation(&scope, "not_admitted");
                     self.cancelled_admissions.insert(scope);
                     reply.complete(Ok(()));
                     return;
@@ -3181,13 +2990,6 @@ impl Driver {
                         CancellationKind::Native
                     }
                 };
-                self.trace_cancellation(
-                    &scope,
-                    match &kind {
-                        CancellationKind::Prevented(_) => "send_prevented",
-                        CancellationKind::Native => "native_interrupt",
-                    },
-                );
                 let commands = self.commands.clone();
                 self.deliveries.spawn(async move {
                     let result = match &kind {
@@ -3229,22 +3031,6 @@ impl Driver {
                 result,
                 reply,
             } => {
-                self.trace.record(
-                    self.owner.session_id().as_str(),
-                    "provider.cancel.finished",
-                    FinishedCancellation {
-                        route: CancellationRoute {
-                            kind: match &outcome {
-                                CancellationKind::Prevented(_) => "send_prevented",
-                                CancellationKind::Native => "native_interrupt",
-                            },
-                            exchange_id: &scope.exchange_id,
-                            turn_id: &scope.turn_id,
-                        },
-                        success: result.is_ok(),
-                        error: result.as_ref().err().map(ToString::to_string),
-                    },
-                );
                 if result.is_ok() && matches!(outcome, CancellationKind::Native) {
                     match self.state.cancel_unstarted(&scope) {
                         Ok(true) => {
@@ -4024,13 +3810,7 @@ impl Driver {
                     SendAttemptState::Cancelled => "cancelled",
                     SendAttemptState::Discarded => "discarded",
                 });
-                tracing::dispatcher::with_default(&self.trace.dispatch(), || {
-                    tracing::warn!(target: "forge::provider", event_name = "provider.acceptance_uncertain",
-                        session_id = self.owner.session_id().as_str(), exchange_id = scope.exchange_id.as_str(),
-                        turn_id = scope.turn_id.as_str(), submission_id = submission.as_ref().map(|id| id.as_str()),
-                        provider = %self.provider.descriptor().kind, ?operation, state,
-                        kind = ?crate::provider::lifecycle_error::diagnostic(operation, error).kind());
-                });
+                let _ = (submission, error, operation, state);
                 DeliveryState::Failed
             }
         };
@@ -4469,59 +4249,8 @@ impl Driver {
             self.pending_delivery.push_back(delivery);
             return true;
         }
-        if !self.queue_loss_reported.swap(true, Ordering::AcqRel) {
-            let (stage, source_scope, event_bytes) = match &delivery {
-                Delivery::Inbox { event, .. } => (
-                    "engine_idle",
-                    Some(event.scope()),
-                    event.encoded_event_bytes(),
-                ),
-                Delivery::Event { event, .. } => (
-                    "engine_foreground",
-                    Some(event.scope()),
-                    event.encoded_event_bytes(),
-                ),
-                Delivery::Complete { result, .. } => (
-                    "engine_completion",
-                    result
-                        .as_ref()
-                        .as_ref()
-                        .ok()
-                        .map(|ready| ready.ticket.scope.clone().into()),
-                    None,
-                ),
-            };
-            self.trace.record(
-                self.owner.session_id().as_str(),
-                "provider.observation_queue_lost",
-                LostQueue {
-                    provider: &self.provider.descriptor().kind,
-                    stage,
-                    queued: self.pending_delivery.len(),
-                    capacity: forge_protocol::MAX_PENDING_FRAMES,
-                    queued_bytes: None,
-                    event_bytes,
-                    source_scope,
-                    owner: &self.owner,
-                },
-            );
-        }
         delivery.fail(ObservationFailure::Overflow);
         false
-    }
-
-    /// Record which route a cancellation of `scope` takes, so a Stop that left the provider
-    /// working can be traced to the step that did not interrupt it.
-    fn trace_cancellation(&self, scope: &InvocationScope, kind: &'static str) {
-        self.trace.record(
-            self.owner.session_id().as_str(),
-            "provider.cancel.route",
-            CancellationRoute {
-                kind,
-                exchange_id: &scope.exchange_id,
-                turn_id: &scope.turn_id,
-            },
-        );
     }
 
     /// Answer the owner once a stopped exchange owns no invocation.
@@ -4538,13 +4267,6 @@ impl Driver {
             .get_mut(exchange)
             .and_then(Option::take)
         {
-            self.trace.record(
-                self.owner.session_id().as_str(),
-                "provider.abandon.released",
-                ReleasedExchange {
-                    exchange_id: exchange,
-                },
-            );
             let _ = reply.send(Ok(()));
         }
     }
@@ -4584,22 +4306,6 @@ impl Driver {
                 // The owner already stopped this exchange, so the unproven state is the answer
                 // to its release, not a session failure.
                 if let Some(reply) = reply.take() {
-                    self.trace.record(
-                        self.owner.session_id().as_str(),
-                        "provider.abandon.unproven",
-                        UnprovenExchange {
-                            exchange_id: &invocation.scope.exchange_id,
-                            turn_id: &invocation.scope.turn_id,
-                            kind: format!("{failure:?}"),
-                            state: format!(
-                                "{:?}",
-                                invocation
-                                    .terminal
-                                    .as_ref()
-                                    .map(|terminal| terminal.as_ref().map(drop))
-                            ),
-                        },
-                    );
                     let _ = reply.send(Err(ProviderError::Observation(failure)));
                 }
                 return;
@@ -4866,15 +4572,6 @@ impl Driver {
         if let Some((binding, sequence)) = native
             && let Err(error) = self.provider.event_rejected(binding, *sequence).await
         {
-            self.trace.record(
-                self.owner.session_id().as_str(),
-                "provider.event.refusal_unrecorded",
-                RefusalFailure {
-                    binding_id: binding,
-                    sequence,
-                    error: error.to_string(),
-                },
-            );
         }
     }
 
@@ -4895,41 +4592,9 @@ impl Driver {
         origin: FailureOrigin,
         detail: Option<&str>,
     ) {
-        if failure == ObservationFailure::OwnershipConflict {
-            self.trace.record(
-                self.owner.session_id().as_str(),
-                "provider.ownership_conflict",
-                OwnershipConflict {
-                    stage: "session_execution",
-                    site: forge_provider_api::lifecycle::take_ownership_conflict_site(),
-                    admitted_owner: self.owner.thread_id().to_string(),
-                    already_failed: self.failed,
-                    last_observed: self
-                        .last_observed
-                        .as_ref()
-                        .and_then(|event| serde_json::to_string(event).ok()),
-                },
-            );
-        }
         if self.failed {
             return;
         }
-        let site = std::panic::Location::caller();
-        let event = self.last_observed.as_ref();
-        let cause = match &origin {
-            FailureOrigin::Observation => None,
-            FailureOrigin::Error(error) => Some(error.to_string()),
-        };
-        tracing::dispatcher::with_default(&self.trace.dispatch(), || {
-            tracing::error!(target: "forge::provider", event_name = "provider.observation_failed",
-                session_id = self.owner.session_id().as_str(), thread_id = %self.owner.thread_id(),
-                provider = %self.provider.descriptor().kind, reason = %failure,
-                error = detail.or(cause.as_deref()), site = %site,
-                last_event = event.map(|event| event.category),
-                binding_id = event.and_then(|event| event.binding_id.as_deref()),
-                sequence = event.and_then(|event| event.sequence),
-                scope = event.map(|event| event.scope.as_str()));
-        });
         self.healthy.store(false, Ordering::Release);
         self.failed = true;
         self.first_failure = Some(failure.clone());
@@ -5107,28 +4772,6 @@ fn has_model_output(event: &forge_provider_api::message::ItemEvent) -> bool {
     }
 }
 
-/// Classify observation logs without recording prompt text, tool payloads, or native details.
-fn event_category(event: &HarnessEvent) -> &'static str {
-    match event {
-        HarnessEvent::Native { event, .. } => match event.as_ref() {
-            NativeEvent::Provider { .. } => "provider",
-            NativeEvent::Thread { .. } => "thread",
-            NativeEvent::Turn { .. } => "turn",
-            NativeEvent::Item { .. } => "item",
-            NativeEvent::Agent { .. } => "agent",
-        },
-        HarnessEvent::Host { event, .. } => match event {
-            crate::provider::HostEvent::PermissionApproval { .. } => "approval",
-            crate::provider::HostEvent::DirectoryAccessGranted(_) => "directory_access",
-            crate::provider::HostEvent::RetryUpdated { .. } => "retry",
-            crate::provider::HostEvent::ChildWait { .. } => "child_wait",
-            crate::provider::HostEvent::SkillRead { .. } => "skill_read",
-            crate::provider::HostEvent::CapabilitiesNegotiated { .. } => "capabilities",
-            crate::provider::HostEvent::Failure { .. } => "host_failure",
-        },
-    }
-}
-
 fn protocol(_message: &str) -> ProviderError {
     ProviderError::failure(
         forge_provider_api::ProviderOperation::TurnStart,
@@ -5249,7 +4892,6 @@ mod tests {
     async fn native_terminal_waits_for_settlement_and_host_effect_commit() -> anyhow::Result<()> {
         for not_started in [false, true] {
             let directory = tempfile::tempdir()?;
-            let trace = Arc::new(crate::trace::open(directory.path())?);
             let provider: Arc<Provider> = crate::provider::build(
                 &forge_test::provider::catalog().into(),
                 forge_provider_api::registry::ProviderPurpose::Session,
@@ -5263,7 +4905,6 @@ mod tests {
                     directory.path().join("permissions.json"),
                     directory.path(),
                 )?,
-                trace.clone(),
                 directory.path().into(),
             )?;
             let owner = ThreadOwner::root("idle-host-effects");
@@ -5333,7 +4974,6 @@ mod tests {
             let (commands, _receive) = mpsc::channel(1);
             let mut driver = Driver {
                 trace: Arc::new(crate::trace::open(directory.path())?),
-                queue_loss_reported: AtomicBool::new(false),
                 owner,
                 provider,
                 state,
@@ -5351,7 +4991,6 @@ mod tests {
                 failed: false,
                 healthy: Arc::new(AtomicBool::new(true)),
                 first_failure: None,
-                last_observed: None,
                 cleanup_failure: None,
                 retiring: None,
                 idle: SessionObserver::Inbox(Arc::default()),

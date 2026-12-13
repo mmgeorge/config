@@ -209,8 +209,6 @@ impl SourceAnalysis {
         request: ParseRequest,
         operation: Work,
     ) -> Result<Root, SyntaxError> {
-        let started = Instant::now();
-        let stage = operation.stage();
         loop {
             if request.deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err(SyntaxError::Deadline);
@@ -225,12 +223,6 @@ impl SourceAnalysis {
                     .map_err(|_| SyntaxError::Deadline)?,
                 None => work.await,
             };
-            tracing::trace!(
-                ?stage,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                cancelled = matches!(outcome, Err(SyntaxError::Cancelled | SyntaxError::Deadline)),
-                success = outcome.is_ok()
-            );
             match outcome {
                 Err(SyntaxError::Deadline)
                     if request.deadline.is_none_or(|end| Instant::now() < end) =>
@@ -275,10 +267,8 @@ impl SourceAnalysis {
                 Work::Parse => state.cache.get(&input),
             };
             if let Some(result) = ready {
-                tracing::trace!(stage = ?key.stage, lookup = "hit");
                 return Ok(result);
             }
-            tracing::trace!(stage = ?key.stage, joined = state.job.contains_key(&key), lookup = "miss");
             if let Some(job) = state.job.get(&key) {
                 job.consumer
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -413,10 +403,8 @@ impl Drop for SyntaxCompletion {
 
 impl Drop for SyntaxInterest {
     fn drop(&mut self) {
-        if self.job.consumer.fetch_sub(1, Ordering::AcqRel) == 1
-            && self.pool.cancel(&self.job.ticket)
-        {
-            tracing::trace!(cancelled = true, "last source consumer dropped");
+        if self.job.consumer.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.pool.cancel(&self.job.ticket);
         }
     }
 }

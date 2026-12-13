@@ -478,8 +478,6 @@ impl CodexNormalization {
             .as_ref()
             .map_or(ProviderFailureKind::Unknown, Failure::kind);
         if failure.will_retry {
-            tracing::info!(target: "forge::provider", event_name = "provider.native_retry",
-                provider = "codex", kind = ?kind, "Codex is retrying a failed model request");
             return Ok(Vec::new());
         }
         let message = native
@@ -869,15 +867,6 @@ impl CodexNormalization {
             let outcome = terminal_outcome(turn, failure)?;
             match self.terminal.entry(address.turn_id.clone()) {
                 Entry::Vacant(entry) => {
-                    if let forge_provider_api::turn::TurnOutcome::Failed { error, .. } = outcome {
-                        let code = failure.and_then(Failure::code);
-                        tracing::error!(target: "forge::provider", event_name = "provider.turn.failed",
-                            provider = "codex", method = "turn/completed", phase = "observation",
-                            exchange_id = address.scope.exchange_id.as_str(),
-                            turn_id = address.scope.turn_id.as_str(),
-                            thread_id = params.thread.text(), native_turn_id = turn.id.text(),
-                            kind = ?error.kind(), code, error = failure.and_then(|failure|failure.message));
-                    }
                     entry.insert((outcome, now_ms()));
                 }
                 Entry::Occupied(entry) if entry.get().0 != outcome => {

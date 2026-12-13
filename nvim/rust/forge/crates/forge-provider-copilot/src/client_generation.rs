@@ -1,7 +1,6 @@
 //! Scope native health and recovery proofs to one shared SDK client.
 
 use super::file_change::SpillDirectory;
-use super::request::SdkRequest;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -11,7 +10,6 @@ use forge_provider_api::lifecycle::ObservationFailure;
 use github_copilot_sdk::Client;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
-use tracing::{Instrument, instrument::WithSubscriber};
 
 /// Identifies a failed shared client without granting access to a successor.
 #[derive(Clone)]
@@ -199,18 +197,9 @@ impl ClientGeneration {
                 async move {
                     client
                         .stop()
-                        .trace_request("sdk.stop")
                         .await
-                        .map_err(|error| {
-                            super::handle::log_native_failure(
-                                forge_provider_api::ProviderOperation::Shutdown,
-                                &error,
-                            );
-                            Arc::new(super::error::shutdown_failure(&error))
-                        })
+                        .map_err(|error| Arc::new(super::error::shutdown_failure(&error)))
                 }
-                .in_current_span()
-                .with_current_subscriber(),
             ));
         }
         if let Collection::Running(task) = &mut *collection {

@@ -6,7 +6,6 @@ pub(crate) mod command;
 mod compaction;
 mod configuration;
 mod deliverable;
-mod diagnostics;
 mod failure;
 #[cfg(test)]
 pub(crate) mod fixture;

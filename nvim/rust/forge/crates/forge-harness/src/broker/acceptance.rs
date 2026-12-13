@@ -74,7 +74,6 @@ struct ExecutionFeedback {
 impl BrokerObserver {
     /// Apply one captured plan-document edit and return guarded finite domain effects.
     ///
-    /// `operation_id` correlates the edit's trace stages with the caller's request.
     pub(crate) async fn prepare_owner_plan_edit(
         &self,
         edit: &crate::exchange::command::PlanEdit,
@@ -116,24 +115,12 @@ impl BrokerObserver {
                     target: PlanEntitySelection::Symbol(symbol),
                     name,
                 } => {
-                    let trace = crate::plan::edit_trace::PlanEditTrace::new(
-                        Arc::clone(&self.trace),
-                        &self.session_id,
-                        "session.active.plan.entity.rename",
-                        crate::plan::edit_trace::EditSelection {
-                            operation_id: Some(operation_id.to_owned()),
-                            plan_id: Some(plan.id.clone()),
-                            revision: Some(document.version),
-                            document: None,
-                        },
-                    );
                     let (previous, document, _, checksum) =
                         self.plan_file.rename_symbol_from_document(
                             &self.session_id,
                             &document,
                             symbol,
                             name,
-                            Some(&trace),
                         )?;
                     Ok((
                         document,
@@ -173,7 +160,6 @@ impl BrokerObserver {
                             plan.document_version,
                             &digest,
                             tests,
-                            None,
                         )
                         .await?;
                     Ok((document, checksum, removed_test_edits(tests)))
@@ -197,7 +183,6 @@ impl BrokerObserver {
                                 test_scopes,
                                 removed_tests: tests,
                             },
-                            None,
                         )
                         .await?;
                     let mut edits = check_edits(enabled);
@@ -713,20 +698,11 @@ impl BrokerObserver {
     /// Validate immutable execution input and freeze its normalized configuration without writing artifacts.
     pub(crate) fn validate_plan_execution(
         &self,
-        command: &crate::exchange::command::CommandId,
         selection: &crate::exchange::command::PlanExecutionSelection,
     ) -> std::result::Result<ValidatedPlanExecution, crate::exchange::command::TaskCommandFailure>
     {
         let request = selection.normalized_request();
         let captured = self.capture_execution(&request).map_err(|error| {
-            tracing::dispatcher::with_default(&self.trace.dispatch(), || {
-                tracing::warn!(target: "forge::plan", session_id = %self.session_id, error = %format!("{error:#}"), "Plan execution validation failed");
-            });
-            self.trace.record(&self.session_id, "exchange.plan_execution.validation_failed", {
-                #[derive(Serialize)]
-                struct ValidationFailure<'a>{command_id:&'a str,plan_id:&'a str,reason:String}
-                ValidationFailure {command_id:command.as_str(),plan_id:selection.source().id().as_str(),reason:format!("{error:#}")}
-            });
             crate::exchange::command::TaskCommandFailure::preparation(&error)
         })?;
         selection.source().validate(&captured.plan)?;
@@ -747,13 +723,12 @@ impl BrokerObserver {
     /// Prepare reviewer input without writing plan artifacts or replacing an accepted execution.
     pub(crate) fn prepare_plan_execution(
         &self,
-        command: &crate::exchange::command::CommandId,
         selection: &crate::exchange::command::PlanExecutionSelection,
         now_ms: i64,
     ) -> std::result::Result<PlanExecutionPreparation, crate::exchange::command::TaskCommandFailure>
     {
         use crate::exchange::command::TaskCommandFailure;
-        let mut validated = self.validate_plan_execution(command, selection)?;
+        let mut validated = self.validate_plan_execution(selection)?;
         let store = crate::storage::HistoryReader::current(&self.data_root)
             .map_err(|_| TaskCommandFailure::StateUnavailable)?;
         let mut plan = store
@@ -1384,7 +1359,6 @@ impl HarnessBroker {
     pub(crate) fn review_approval_record(
         &mut self,
         exchange_id: String,
-        command: &crate::exchange::command::CommandId,
         selection: &crate::exchange::command::PlanExecutionSelection,
         validated: &ValidatedPlanExecution,
         record: impl FnOnce() -> Result<()>,
@@ -1610,20 +1584,6 @@ impl HarnessBroker {
             || forge_plan::digest_serialized(&working)? != approval.digest
             || stale_sources
         {
-            self.trace
-                .record(&session.id, "plan.approval_stale_at_close", {
-                    #[derive(Serialize)]
-                    struct StaleApproval<'a> {
-                        plan_id: &'a str,
-                        revision: u32,
-                        exchange_id: &'a str,
-                    }
-                    StaleApproval {
-                        plan_id: &plan.id,
-                        revision: plan.model_revision,
-                        exchange_id: &exchange.id,
-                    }
-                });
             return Ok(None);
         }
         let now_ms = self.clock.now_ms();
@@ -2200,11 +2160,7 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        let preparation = broker.observer.prepare_plan_execution(
-            &crate::exchange::command::CommandId::new("accept-resolve-revision")?,
-            &selection,
-            6,
-        )?;
+        let preparation = broker.observer.prepare_plan_execution(&selection, 6)?;
         let PlanExecutionPreparation::Ready(validated) = preparation else {
             panic!("accepting the Resolve revision asked the execution questions again");
         };

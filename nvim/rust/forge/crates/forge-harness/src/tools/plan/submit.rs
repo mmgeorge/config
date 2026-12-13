@@ -1,6 +1,5 @@
 use crate::plan::WorkspaceDesign;
 use crate::plan::resolution_deadline::{LIMIT, ResolutionDeadline};
-use crate::plan::submission_trace::{SubmissionLog, measure, observe};
 use crate::plan::{PlanState, render_plan, validate_workspace_references};
 use crate::tools::error::ToolContext;
 use crate::tools::runtime::ControlEffect;
@@ -14,14 +13,7 @@ pub(super) async fn execute(
     output: crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
     let deadline = ResolutionDeadline::new(LIMIT);
-    let call = invocation.call_id.clone();
-    SubmissionLog::scope(
-        runtime.context.submission_log.clone(),
-        call.as_ref().map(|id| id.as_str()),
-        deadline,
-        Box::pin(submit(runtime, output, deadline)),
-    )
-    .await
+    submit(runtime, output, deadline).await
 }
 
 async fn submit(
@@ -47,12 +39,7 @@ async fn submit(
             "Harness owns the submitted version"
         );
         let capture = authoring.clone();
-        let (original, mut document) = observe(
-            "draft.snapshot",
-            None,
-            deadline.process(move || capture.snapshot()),
-        )
-        .await?;
+        let (original, mut document) = deadline.process(move || capture.snapshot()).await?;
         runtime.plan_document = Some(document.clone());
         crate::tools::error::ensure!(
             document.plan_id == submission.plan_id,
@@ -119,10 +106,8 @@ async fn submit(
                 message,
             });
         }
-        let validation = observe(
-            "tool.validate",
-            None,
-            deadline.wait(
+        let validation = deadline
+            .wait(
                 document
                     .design
                     .as_ref()
@@ -132,9 +117,8 @@ async fn submit(
                         &document.title,
                         Some(authoring.settings_root()),
                     ),
-            ),
-        )
-        .await;
+            )
+            .await;
         let validated = match validation {
             Ok(validated) => validated,
             Err(error) => {
@@ -145,12 +129,8 @@ async fn submit(
         };
         let warnings = grouped_warnings(validated.warnings());
         document.design = Some(validated.into_design());
-        measure("tool.validate_document", None, || {
-            document.validate_for_submission()
-        })?;
-        let snapshot = measure("tool.seal_snapshot", None, || {
-            authoring.snapshot_save(&document)
-        })?;
+        document.validate_for_submission()?;
+        let snapshot = authoring.snapshot_save(&document)?;
         let effect = submission_effect(submission, original.version, Some(snapshot), deadline)?;
         runtime.plan_document = Some(document);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);

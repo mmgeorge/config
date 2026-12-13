@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use forge_provider_api::lifecycle::ObservationFailure;
-use forge_provider_api::trace::ProviderTrace;
 use forge_provider_runtime::error::now_ms;
 use github_copilot_sdk::SessionEvent;
 use github_copilot_sdk::subscription::RecvErrorKind;
@@ -83,14 +82,12 @@ impl SessionEventStream {
     pub fn new(
         session: &Arc<super::handle::CopilotSession>,
         accepts: fn(&SessionEvent) -> bool,
-        trace: Arc<dyn ProviderTrace>,
         harness_session_id: String,
     ) -> Self {
         Self::from_subscription(
             session.inner.subscribe(),
             session.id().to_string(),
             accepts,
-            trace,
             harness_session_id,
             StartupState::Finished(StartupOutcome::Started),
             session.generation.clone(),
@@ -102,7 +99,6 @@ impl SessionEventStream {
         mut subscription: github_copilot_sdk::subscription::EventSubscription,
         session_id: String,
         accepts: fn(&SessionEvent) -> bool,
-        _trace: Arc<dyn ProviderTrace>,
         _harness_session_id: String,
         initial: StartupState,
         generation: super::client_generation::ClientGeneration,

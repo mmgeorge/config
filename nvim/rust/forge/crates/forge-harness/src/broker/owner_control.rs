@@ -312,23 +312,12 @@ impl HarnessBroker {
         if let Some(task) = self.task_controller.current()?
             && interrupt_pauses(task.status())
         {
-            let paused = self.task_controller.change(
+            self.task_controller.change(
                 &mut self.store,
                 Some(&task.revision),
                 crate::task::TaskChange::Pause,
                 self.clock.now_ms(),
             )?;
-            self.trace.record_info(
-                &self.session.id,
-                "task.paused",
-                &TaskPaused::UserCancel {
-                    exchange_id: target,
-                    task_id: &task.id,
-                    phase: task.phase(),
-                    previous_revision: &task.revision,
-                    current_revision: paused.as_ref().map(|task| &task.revision),
-                },
-            );
             events.push(self.event(
                 forge_protocol::contract::SessionEventName::SessionChanged,
                 SessionChanged {
@@ -714,19 +703,6 @@ impl HarnessBroker {
             self.clock.now_ms(),
             None,
         )?;
-        if let crate::exchange::command::TaskCommandOutcome::Paused { task: selected } = &outcome {
-            self.trace.record_info(
-                &self.session.id,
-                "task.paused",
-                &TaskPaused::UserPause {
-                    command_id: id.as_str(),
-                    task_id: selected.id(),
-                    phase: task.phase(),
-                    previous_revision: &task.revision,
-                    current_revision: selected.revision(),
-                },
-            );
-        }
         events.push(self.event(
             forge_protocol::contract::SessionEventName::SessionChanged,
             SessionChanged {

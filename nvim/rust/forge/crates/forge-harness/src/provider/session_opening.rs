@@ -65,7 +65,6 @@ impl SessionOpening {
     pub(super) async fn collect(
         &self,
         provider: &dyn forge_provider_api::provider::Provider,
-        trace: Arc<forge_trace::TraceStore>,
         core: &crate::exchange::core_log::CoreEventLog,
         collection: Arc<super::bridge::BindingCollection>,
     ) -> Result<Option<OpenedSession>, ProviderError> {
@@ -107,9 +106,7 @@ impl SessionOpening {
         };
         let owner = request.owner().clone();
         let result = super::operation::observe_owned(
-            trace,
             core,
-            ProviderOperation::ThreadOpen,
             &operation,
             super::operation::OperationTarget {
                 scope: forge_provider_api::EventScope::Binding {
@@ -117,15 +114,14 @@ impl SessionOpening {
                 },
                 binding: None,
             },
-            super::operation::ObservationPurpose::RetainedCleanup,
             provider.thread_open(operation.clone(), request),
         )
         .await;
         // Provider-wide shutdown ends every native process that could have applied the open, so
-        // an open whose disposition stays uncertain afterwards has nothing left to collect. The
+        // an open whose result stays uncertain afterwards has nothing left to collect. The
         // Codex adapter, for one, repeats an uncertain answer for an open interrupted after its
         // `thread/start` request was written to every later collector.
-        let settled = self.complete(&operation, result.result.as_ref().err()) || {
+        let settled = self.complete(&operation, result.as_ref().err()) || {
             let collected = collection.collected();
             if collected {
                 self.release(&operation);
@@ -155,18 +151,15 @@ impl SessionOpening {
     pub(super) async fn open(
         &self,
         provider: &dyn forge_provider_api::provider::Provider,
-        trace: Arc<forge_trace::TraceStore>,
         core: &crate::exchange::core_log::CoreEventLog,
         request: SessionRequest,
         resources: Arc<crate::settings::SessionResources>,
         collection: Arc<super::bridge::BindingCollection>,
     ) -> Result<(OpenedSession, Arc<crate::settings::SessionResources>), ProviderError> {
-        let (operation, request, resources, purpose) = self.begin(request, resources)?;
+        let (operation, request, resources) = self.begin(request, resources)?;
         let owner = request.owner().clone();
         let result = super::operation::observe_owned(
-            trace,
             core,
-            ProviderOperation::ThreadOpen,
             &operation,
             super::operation::OperationTarget {
                 scope: forge_provider_api::EventScope::Binding {
@@ -174,7 +167,6 @@ impl SessionOpening {
                 },
                 binding: None,
             },
-            purpose,
             provider.thread_open(operation.clone(), request),
         )
         .await;
@@ -185,23 +177,20 @@ impl SessionOpening {
         result.map(|opened| (opened, resources))
     }
 
-    /// Collect a successful owned open before exposing its failed completion-evidence result.
+    /// Retain and collect an opened binding if the operation registry cannot bind its identity.
     async fn resolve_observation(
         &self,
         provider: &dyn forge_provider_api::provider::Provider,
         core: &crate::exchange::core_log::CoreEventLog,
         operation: &OperationContext,
-        mut observed: super::operation::ObservedResult<OpenedSession>,
+        observed: Result<OpenedSession, ProviderError>,
         collection: &super::bridge::BindingCollection,
     ) -> Result<OpenedSession, ProviderError> {
-        if observed
-            .result
-            .as_ref()
-            .is_ok_and(|opened| !collection.observe_returned(&opened.binding.id))
-        {
-            let opened = observed
-                .result
-                .expect("successful native opening was checked");
+        let opened = match observed {
+            Ok(opened) => opened,
+            Err(error) => return Err(error),
+        };
+        if !collection.observe_returned(&opened.binding.id) {
             *self
                 .quarantined
                 .lock()
@@ -213,60 +202,35 @@ impl SessionOpening {
             let conflict = ProviderError::Observation(
                 forge_provider_api::ObservationFailure::ownership_conflict(),
             );
-            return Err(match observed.completion_failure {
-                Some(primary) => ProviderError::Combined {
-                    primary: Box::new(primary),
-                    secondary: vec![conflict],
-                },
-                None => conflict,
+            return Err(conflict);
+        }
+        if let Err(primary) = core.operations().bind_open(operation.id(), opened.binding.id.clone()) {
+            let OpenedSession {
+                binding,
+                capabilities: _,
+                events,
+            } = opened;
+            *self
+                .failed_output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(FailedOpen {
+                binding,
+                events: Arc::new(tokio::sync::Mutex::new(events)),
+                close: None,
             });
-        }
-        if let Ok(opened) = &observed.result
-            && let Err(error) = core
-                .operations()
-                .bind_open(operation.id(), opened.binding.id.clone())
-        {
-            observed.completion_failure = Some(match observed.completion_failure.take() {
-                Some(primary) => ProviderError::Combined {
+            *self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = OpenState::Closed(None);
+            return match self.collect_failed_output(provider, collection).await {
+                Ok(()) => Err(primary),
+                Err(secondary) => Err(ProviderError::Combined {
                     primary: Box::new(primary),
-                    secondary: vec![error],
-                },
-                None => error,
-            });
+                    secondary: vec![secondary],
+                }),
+            };
         }
-        match (observed.result, observed.completion_failure) {
-            (result, None) => result,
-            (Err(primary), Some(secondary)) => Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![secondary],
-            }),
-            (Ok(opened), Some(primary)) => {
-                let OpenedSession {
-                    binding,
-                    capabilities: _,
-                    events,
-                } = opened;
-                *self
-                    .failed_output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(FailedOpen {
-                    binding,
-                    events: Arc::new(tokio::sync::Mutex::new(events)),
-                    close: None,
-                });
-                *self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = OpenState::Closed(None);
-                match self.collect_failed_output(provider, collection).await {
-                    Ok(()) => Err(primary),
-                    Err(secondary) => Err(ProviderError::Combined {
-                        primary: Box::new(primary),
-                        secondary: vec![secondary],
-                    }),
-                }
-            }
-        }
+        Ok(opened)
     }
 
     /// Drain the retained stream while closing its exact binding; explicit retries allocate a new cleanup attempt.
@@ -358,7 +322,6 @@ impl SessionOpening {
             OperationContext,
             SessionRequest,
             Arc<crate::settings::SessionResources>,
-            super::operation::ObservationPurpose,
         ),
         ProviderError,
     > {
@@ -366,22 +329,18 @@ impl SessionOpening {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let purpose = if matches!(*state, OpenState::Idle) {
+        if matches!(*state, OpenState::Idle) {
             *state = OpenState::Pending(PendingOpen {
                 operation: OperationControl::fresh(ProviderOperation::ThreadOpen)?,
                 request,
                 resources,
             });
-            super::operation::ObservationPurpose::Admission
-        } else {
-            super::operation::ObservationPurpose::RetainedCleanup
-        };
+        }
         match &*state {
             OpenState::Pending(pending) => Ok((
                 pending.operation.context(),
                 pending.request.clone(),
                 pending.resources.clone(),
-                purpose,
             )),
             OpenState::Closed(_) => Err(ProviderFailure::new(
                 ProviderOperation::ThreadOpen,

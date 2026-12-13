@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 once_cell = "1.21"
-tracing = { workspace = true }
 jsonc-parser = { workspace = true, features = ["serde"] }
 memchr = { workspace = true }
 regex = { workspace = true }

@@ -57,23 +57,8 @@ pub(crate) struct LiveHostState {
 
 impl LiveHostState {
     /// Resolve the current callback from its committed evidence when the foreground fails.
-    pub(super) fn fail_observer(&mut self, trace: &forge_trace::TraceStore, session: &str) {
+    pub(super) fn fail_observer(&mut self) {
         if let Some(reply) = self.reply.take() {
-            trace.record(
-                session,
-                "host_effect.lifecycle",
-                HostEffectTrace {
-                    scope: &self.scope,
-                    call_id: &self.call_id,
-                    batch_revision: self.batch.revision,
-                    stage: "replied",
-                    outcome: if self.committed {
-                        "committed_publication_pending"
-                    } else {
-                        "recovery_required"
-                    },
-                },
-            );
             let _ = reply.send(if self.committed {
                 Ok(self.commit_result())
             } else {
@@ -92,20 +77,6 @@ impl LiveHostState {
 }
 
 impl HarnessBroker {
-    fn trace_live_host(&self, live: &LiveHostState, stage: &str, outcome: &str) {
-        self.trace.record(
-            &self.session.id,
-            "host_effect.lifecycle",
-            HostEffectTrace {
-                scope: &live.scope,
-                call_id: &live.call_id,
-                batch_revision: live.batch.revision,
-                stage,
-                outcome,
-            },
-        );
-    }
-
     pub(super) fn begin_live_host_effect(
         &mut self,
         dispatch: &mut TurnTransaction,
@@ -116,17 +87,6 @@ impl HarnessBroker {
             return Ok(ForegroundAction::Wait);
         };
         if transaction.state.scope != request.scope || transaction.collection.is_some() {
-            self.trace.record(
-                &self.session.id,
-                "host_effect.lifecycle",
-                HostEffectTrace {
-                    scope: &request.scope,
-                    call_id: &request.call_id,
-                    batch_revision: request.batch.revision,
-                    stage: "rejected",
-                    outcome: "retired",
-                },
-            );
             request.reject(ProviderError::Cancelled);
             return Ok(ForegroundAction::Wait);
         }
@@ -231,12 +191,6 @@ impl HarnessBroker {
             let job = if let Some(submit) = completion.plan_submit.clone() {
                 ForegroundJob::LivePlanSubmission(Box::new(
                     execution::plan_effect::PlanSubmissionJob {
-                        log: crate::plan::submission_trace::SubmissionLog::new(
-                            self.trace.clone(),
-                            &self.session.id,
-                            &plan.id,
-                        ),
-                        call: Some(request.call_id.clone()),
                         store: self.plan_file.clone(),
                         session_id: self.session.id.clone(),
                         workspace: PathBuf::from(&self.session.workspace),
@@ -275,17 +229,6 @@ impl HarnessBroker {
         })();
         match prepared {
             Ok((job, plan, permit, id)) => {
-                self.trace.record(
-                    &self.session.id,
-                    "host_effect.lifecycle",
-                    HostEffectTrace {
-                        scope: &request.scope,
-                        call_id: &request.call_id,
-                        batch_revision: request.batch.revision,
-                        stage: "admitted",
-                        outcome: "plan",
-                    },
-                );
                 transaction.live_host = Some(LiveHostState {
                     scope: request.scope,
                     call_id: request.call_id,
@@ -301,17 +244,6 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Effect(job))
             }
             Err(error) => {
-                self.trace.record(
-                    &self.session.id,
-                    "host_effect.lifecycle",
-                    HostEffectTrace {
-                        scope: &request.scope,
-                        call_id: &request.call_id,
-                        batch_revision: request.batch.revision,
-                        stage: "rejected",
-                        outcome: "plan_preparation_failed",
-                    },
-                );
                 request.reject(live_host_failure(&error));
                 Err(error)
             }
@@ -337,7 +269,6 @@ impl HarnessBroker {
                 .take()
                 .context("expired plan submission has no owner")?;
             live.batch.reject();
-            self.trace_live_host(&live, "rejected", "plan_resolution_timeout");
             if let Some(reply) = live.reply.take() {
                 let _ = reply.send(Ok(crate::provider::LiveHostCommit::ResolutionTimedOut));
             }
@@ -384,7 +315,6 @@ impl HarnessBroker {
         if let Some(authority) = &transaction.task_authority {
             let _ = authority.advance(task.permit());
         }
-        self.trace_live_host(live, "committed", "plan_submission");
         let interaction = transaction.state.interaction.record();
         let patch = if let Some(projection) = submission.projection {
             let status = self.live_interaction_status(Some(interaction))?;
@@ -457,12 +387,10 @@ impl HarnessBroker {
         if let Some(authority) = &transaction.task_authority {
             let _ = authority.advance(task.permit());
         }
-        self.trace_live_host(live, "committed", "plan_mutation");
         let mut live = transaction
             .live_host
             .take()
             .expect("committed live mutation retains its reply");
-        self.trace_live_host(&live, "replied", "committed");
         if let Some(reply) = live.reply.take() {
             let _ = reply.send(Ok(live.commit_result()));
         }
@@ -485,22 +413,12 @@ impl HarnessBroker {
             .context("live host publication has no owner")?;
         match result {
             Ok(_) => {
-                self.trace_live_host(&live, "replied", "committed");
                 if let Some(reply) = live.reply.take() {
                     let _ = reply.send(Ok(live.commit_result()));
                 }
                 Ok(ForegroundAction::Wait)
             }
             Err(error) => {
-                self.trace_live_host(
-                    &live,
-                    "replied",
-                    if live.committed {
-                        "committed_publication_pending"
-                    } else {
-                        "uncommitted"
-                    },
-                );
                 if let Some(reply) = live.reply.take() {
                     let _ = reply.send(if live.committed {
                         Ok(live.commit_result())

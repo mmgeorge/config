@@ -6,21 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
-#[derive(Serialize)]
-struct SubmissionTrace<'a> {
-    submission_id: &'a str,
-    attempt_id: &'a DeliveryAttemptId,
-    owner: Option<&'a super::ThreadOwner>,
-    delivery: SubmissionPhase,
-    included: &'a [String],
-    error: Option<&'a str>,
-}
-
 use super::ProviderRequest;
 use super::contract::SubmissionInvocation;
 use forge_provider_api::{DeliveryAttemptId, RecoveryToken, SubmissionId};
-use forge_trace::TraceStore;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -69,28 +57,6 @@ pub(crate) enum SubmissionRetirement {
     Sending,
     /// Native acceptance proves delivery.
     Accepted,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum SubmissionPhase {
-    Prepared,
-    Sending,
-    Accepted,
-    Cancelled,
-    Discarded,
-}
-
-impl From<&SendAttemptState> for SubmissionPhase {
-    fn from(state: &SendAttemptState) -> Self {
-        match state {
-            SendAttemptState::Prepared => Self::Prepared,
-            SendAttemptState::Sending { .. } => Self::Sending,
-            SendAttemptState::Accepted { .. } => Self::Accepted,
-            SendAttemptState::Cancelled => Self::Cancelled,
-            SendAttemptState::Discarded => Self::Discarded,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -230,7 +196,6 @@ impl InputRetention {
 pub(crate) struct SubmissionStore {
     attempt_list: Mutex<Vec<LiveAttempt>>,
     live: Mutex<HashMap<String, Weak<Submission>>>,
-    trace: Arc<TraceStore>,
 }
 
 struct LiveAttempt {
@@ -291,7 +256,7 @@ impl SubmissionStore {
         Ok(submission)
     }
     /// Get the host process’s send-attempt registry for this history root.
-    pub fn open(root: &Path, trace: Arc<TraceStore>) -> Result<Arc<Self>> {
+    pub fn open(root: &Path) -> Result<Arc<Self>> {
         static STORE: OnceLock<Mutex<HashMap<PathBuf, Weak<SubmissionStore>>>> = OnceLock::new();
         std::fs::create_dir_all(root)?;
         let key = std::fs::canonicalize(root)?;
@@ -306,7 +271,6 @@ impl SubmissionStore {
         let created = Arc::new(Self {
             attempt_list: Mutex::new(Vec::new()),
             live: Mutex::new(HashMap::new()),
-            trace,
         });
         store.insert(key, Arc::downgrade(&created));
         Ok(created)
@@ -433,7 +397,6 @@ impl SubmissionStore {
             provider,
             record: record.clone(),
         });
-        self.log(&record);
         let submission = Arc::new(Submission {
             store: self.clone(),
             id: record.id.clone(),
@@ -586,20 +549,6 @@ impl SubmissionStore {
         }
     }
 
-    fn log(&self, record: &SubmissionRecord) {
-        self.trace.record(
-            &record.request.harness_session_id,
-            "provider.submission",
-            SubmissionTrace {
-                submission_id: &record.id,
-                attempt_id: &record.attempt_id,
-                owner: record.request.execution_owner.as_ref(),
-                delivery: SubmissionPhase::from(&record.delivery),
-                included: &record.included,
-                error: record.error.as_deref(),
-            },
-        );
-    }
 }
 
 impl std::fmt::Debug for SubmissionStore {
@@ -1070,7 +1019,6 @@ impl Submission {
             }
         }
         for changed in &published {
-            self.store.log(changed);
         }
         Ok(())
     }
@@ -1231,7 +1179,6 @@ impl Submission {
         let output = change(&mut record)?;
         let record = self.store.publish(&mut attempt_list, record)?;
         drop(attempt_list);
-        self.store.log(&record);
         Ok(output)
     }
 }

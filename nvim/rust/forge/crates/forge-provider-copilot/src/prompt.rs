@@ -1,5 +1,4 @@
 use super::event_decoder::CopilotEventDecoder;
-use super::request::SdkRequest;
 use super::turn::{CopilotTurnEvent, CopilotTurnEventGuard};
 use super::wire::{Identity, fields};
 use forge_provider_api::completion::ProviderCompletion;
@@ -92,7 +91,6 @@ impl NativeToolWaits {
 }
 
 pub struct TurnOptions {
-    pub(super) delivery_trace: Arc<super::input::DeliveryTrace>,
     pub scope: forge_provider_api::InvocationScope,
     /// Project directory of the binding, against which reported paths become relative.
     pub workspace: String,
@@ -157,7 +155,6 @@ pub async fn run(
             .rpc()
             .instructions()
             .get_sources()
-            .trace_request("session.instructions.getSources")
             .await;
         let mut included = Vec::new();
         let mut available = Vec::new();
@@ -179,7 +176,7 @@ pub async fn run(
                     }
                 }
             }
-            Err(error) => tracing::warn!(?error, "Copilot initial instruction sources unavailable"),
+            Err(_) => {}
         }
         owned_session.instructions.lock_unpoisoned().initialize(
             included,
@@ -271,14 +268,7 @@ pub async fn run(
                             options.workspace.clone(),
                             hex::encode(Sha256::digest(message.prompt.as_bytes())),
                         )?))
-                        .await
-                        .inspect_err(|error| {
-                            options.delivery_trace.failure(
-                                super::input::DeliveryStage::SendingReceipt,
-                                super::error::trace_failure_kind(error),
-                                None,
-                            )
-                        })?;
+                        .await?;
                 }
                 owned_session.ensure_healthy()?;
                 let receipt = super::input::send(
@@ -286,7 +276,7 @@ pub async fn run(
                     message,
                     options.dispatch.as_ref(),
                     authority,
-                    &options.delivery_trace,
+                    ProviderOperation::TurnStart,
                 )
                 .await?;
                 if let Some(submission) = &options.receipt {
@@ -304,14 +294,7 @@ pub async fn run(
                             session.id().to_string(),
                             receipt.clone(),
                         )?))
-                        .await
-                        .inspect_err(|error| {
-                            options.delivery_trace.failure(
-                                super::input::DeliveryStage::AcceptanceReceipt,
-                                super::error::trace_failure_kind(error),
-                                None,
-                            );
-                        })?;
+                .await?;
                 }
                 Ok(receipt)
             },
@@ -604,7 +587,6 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                 .rpc()
                 .skills()
                 .list()
-                .trace_request("session.skills.list")
                 .await
                 .map_err(|_| {
                     native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
@@ -626,7 +608,6 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                     name: name.clone(),
                     input: (!arguments.is_empty()).then(|| arguments.clone()),
                 })
-                .trace_request("session.commands.invoke")
                 .await
                 .map_err(|_| {
                     native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)

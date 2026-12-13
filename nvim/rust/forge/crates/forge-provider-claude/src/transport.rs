@@ -94,16 +94,8 @@ impl TransportShared {
         line.push(b'\n');
         let mut writer = self.writer.lock().await;
         let writer = writer.as_mut().ok_or(TransportFailure::Closed)?;
-        writer.write_all(&line).await.map_err(|error| {
-            tracing::error!(target: "forge::provider", event_name = "provider.write.failed",
-                    provider = "claude", error = %error);
-            TransportFailure::Write
-        })?;
-        writer.flush().await.map_err(|error| {
-            tracing::error!(target: "forge::provider", event_name = "provider.flush.failed",
-                provider = "claude", error = %error);
-            TransportFailure::Write
-        })
+        writer.write_all(&line).await.map_err(|_| TransportFailure::Write)?;
+        writer.flush().await.map_err(|_| TransportFailure::Write)
     }
 }
 
@@ -144,12 +136,7 @@ impl ClaudeTransport {
 
     /// Write one user or control frame.
     pub(crate) async fn send(&self, frame: &impl Serialize) -> Result<(), TransportFailure> {
-        forge_provider_runtime::request_trace::observe(
-            "claude",
-            "stream.write",
-            self.shared.write(frame),
-        )
-        .await
+        self.shared.write(frame).await
     }
 
     /// Send one control request and wait for its response.
@@ -157,13 +144,7 @@ impl ClaudeTransport {
         &self,
         request: OutboundControl,
     ) -> Result<serde_json::Result<T>, TransportFailure> {
-        let subtype = request.subtype();
-        forge_provider_runtime::request_trace::observe(
-            "claude",
-            subtype,
-            self.control_request(request),
-        )
-        .await
+        self.control_request(request).await
     }
 
     /// Resolve a control request only from its matched response or a transport failure.
@@ -235,11 +216,7 @@ async fn read_frames(
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => break None,
-            Err(error) => {
-                tracing::error!(target: "forge::provider", event_name = "provider.read.failed",
-                    provider = "claude", error = %error);
-                break Some(TransportFailure::Closed);
-            }
+            Err(_) => break Some(TransportFailure::Closed),
         };
         if line.trim().is_empty() {
             continue;

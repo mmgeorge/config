@@ -12,13 +12,11 @@ use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
 use forge_provider_api::permissions::ProviderPermissions;
 use forge_provider_api::session::McpLaunch;
 use forge_provider_api::terminal::TerminalInventory;
-use forge_provider_api::trace::ProviderTrace;
 use forge_provider_api::{Compaction, ProviderError, ProviderEventSink, ThreadId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{Instrument, instrument::WithSubscriber};
 
 /// Select a compatible binding or replace it before applying changed resources.
 #[derive(Clone, Copy, PartialEq)]
@@ -79,7 +77,6 @@ pub struct CopilotSessions<P> {
     terminals: Mutex<HashMap<ThreadId, CopilotTerminalMonitor>>,
     subscriptions: Mutex<HashMap<ThreadId, CompactionSubscription>>,
     turns: Mutex<HashMap<ThreadId, Arc<CopilotTurnEvent>>>,
-    trace: Arc<dyn ProviderTrace>,
     generations: Mutex<HashMap<ThreadId, GenerationBinding>>,
     collections: Mutex<Vec<SessionCollection>>,
 }
@@ -148,8 +145,8 @@ impl Drop for McpStartup {
 }
 
 impl<P: Send + Sync + 'static> CopilotSessions<P> {
-    /// Create an empty registry using the host's diagnostic sink.
-    pub fn new(trace: Arc<dyn ProviderTrace>) -> Self {
+    /// Create an empty registry.
+    pub fn new() -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
             provisional: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -159,7 +156,6 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
             terminals: Mutex::new(HashMap::new()),
             subscriptions: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
-            trace,
             generations: Mutex::new(HashMap::new()),
             collections: Mutex::new(Vec::new()),
         }
@@ -263,7 +259,6 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         }
         let startup_key = selection.execution_owner.clone();
         let provisional = self.provisional.clone();
-        let trace = self.trace.clone();
         let correlation_id = selection.correlation_id.clone();
         let isolated_text = prepared.options.isolated_text;
         let options = prepared.options;
@@ -285,7 +280,6 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                         options,
                         permissions,
                         tools,
-                        trace,
                         &correlation_id,
                     )
                     .await?,
@@ -301,8 +295,6 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                     .insert(startup_key, session.clone());
                 Ok(session)
             })
-            .in_current_span()
-            .with_current_subscriber(),
         );
         let startup = Arc::new(Mutex::new(Some(task)));
         self.startups
@@ -832,7 +824,7 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         }
         monitors.insert(
             publication.owner.clone(),
-            CopilotTerminalMonitor::new(&session, self.trace.clone(), publication),
+            CopilotTerminalMonitor::new(&session, publication),
         );
         Ok(())
     }
@@ -1295,7 +1287,6 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
                     session,
                     subscription,
                     turn,
-                    self.trace.clone(),
                     selection.correlation_id.clone(),
                 )
             })

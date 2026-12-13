@@ -73,7 +73,7 @@ impl ResolutionDeadline {
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.wait(async {
-            tokio::task::spawn_blocking(super::submission_trace::worker(move || {
+            tokio::task::spawn_blocking(super::analysis::worker(move || {
                 PROCESSING.sync_scope(self, || {
                     Self::check()?;
                     work()

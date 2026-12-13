@@ -4,23 +4,6 @@ use forge_provider_api::{ProviderError, ProviderFailure};
 
 /// Preserve explicit ACP messages without exposing process output or structured response data.
 pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> ProviderError {
-    let (summary, remote_failure, os_error) = match &error {
-        AcpConnectionError::Configuration(message)
-        | AcpConnectionError::Startup { message, .. } => (*message, None, None),
-        AcpConnectionError::Process { operation, source } => {
-            (*operation, None, source.raw_os_error())
-        }
-        AcpConnectionError::StartupExit { .. } => {
-            ("ACP process exited during initialization", None, None)
-        }
-        AcpConnectionError::Protocol { .. } => ("could not encode ACP request", None, None),
-        AcpConnectionError::Remote { failure, .. } => ("ACP request failed", *failure, None),
-        AcpConnectionError::Collection { .. } => ("ACP collection failed", None, None),
-        AcpConnectionError::Callback(_) => ("ACP callback failed", None, None),
-    };
-    tracing::error!(target: "forge::provider", event_name = "provider.failure",
-        provider = "antigravity", operation = ?operation, summary, remote_failure = ?remote_failure,
-        os_error);
     let mut message = None;
     let (kind, phase, disposition) = match error {
         AcpConnectionError::Protocol { .. } => (

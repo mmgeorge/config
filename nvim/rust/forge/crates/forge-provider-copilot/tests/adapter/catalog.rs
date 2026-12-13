@@ -4,35 +4,6 @@ use forge_provider_api::{
     catalog::{QueryContext, WorkspaceContext},
     provider::Provider,
 };
-use std::sync::Arc;
-use std::sync::Mutex;
-use tracing::{
-    field::{Field, Visit},
-    instrument::WithSubscriber,
-};
-use tracing_subscriber::{Layer, layer::SubscriberExt};
-
-struct CapturedError(Arc<Mutex<Vec<String>>>);
-
-impl Visit for CapturedError {
-    /// Capture only the emitted cause, never unrelated SDK fields.
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "error" {
-            self.0.lock().unwrap().push(format!("{value:?}"));
-        }
-    }
-}
-
-impl<SubscriberType: tracing::Subscriber> Layer<SubscriberType> for CapturedError {
-    /// Observe the real adapter's diagnostic emission before normalization.
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _context: tracing_subscriber::layer::Context<'_, SubscriberType>,
-    ) {
-        event.record(&mut CapturedError(self.0.clone()));
-    }
-}
 
 async fn catalog_peer(
     handler: impl FnMut(&test_peer::Request) -> Vec<test_peer::Outbound> + Send + 'static,
@@ -103,11 +74,9 @@ async fn model_list_distinguishes_single_tier_and_incomplete_tier_limits() {
     peer.collected().await;
 }
 
-/// Keep native catalog causes in diagnostics without changing normalized errors or logging RPC data.
+/// Keep native catalog causes in normalized errors without exposing RPC response data.
 #[tokio::test]
-async fn model_list_failure_logs_native_cause_before_normalization() {
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::Registry::default().with(CapturedError(captured.clone()));
+async fn model_list_failure_preserves_native_cause_without_rpc_payload() {
     let (provider, query, _root, peer) = catalog_peer(|request| {
         assert_eq!(request.method, "models.list");
         vec![test_peer::failure(
@@ -118,19 +87,9 @@ async fn model_list_failure_logs_native_cause_before_normalization() {
         )]
     })
     .await;
-    let error = provider
-        .model_list(context("models"), query)
-        .with_subscriber(subscriber)
-        .await
-        .unwrap_err();
+    let error = provider.model_list(context("models"), query).await.unwrap_err();
     assert_eq!(error.message(), Some("native-catalog-cause"));
     assert!(!error.to_string().contains("private-rpc-data"));
-    let recorded = captured.lock().unwrap().join("\n");
-    assert!(
-        recorded.contains("list Copilot models") && recorded.contains("native-catalog-cause"),
-        "{recorded}"
-    );
-    assert!(!recorded.contains("private-rpc-data"));
     provider.shutdown(context("shutdown")).await.unwrap();
     peer.collected().await;
 }

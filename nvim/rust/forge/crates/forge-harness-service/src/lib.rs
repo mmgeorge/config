@@ -437,8 +437,6 @@ fn command_response(
 
 fn initialize_failure(request_id: u64, error: &anyhow::Error) -> Response {
     eprintln!("Forge initialization failed: {error:#}");
-    tracing::error!(target: "forge::ipc", event_name = "ipc.initialize.failed",
-        request_id, error = %format_args!("{error:#}"));
     session_lease_conflict_response(request_id, error).unwrap_or_else(|| {
         Response::failure(
             request_id,

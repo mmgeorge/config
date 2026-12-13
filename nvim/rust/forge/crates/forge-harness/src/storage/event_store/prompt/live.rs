@@ -22,8 +22,7 @@ impl SqliteStore {
         root: &Path,
         receipt: &SubmissionId,
     ) -> Result<SubmissionRecord> {
-        let trace = Arc::new(crate::trace::open(root)?);
-        SubmissionStore::open(root, trace)?
+        SubmissionStore::open(root)?
             .submission(receipt.as_str())?
             .record()
     }

@@ -177,8 +177,6 @@ impl DriverState {
 pub(super) struct DriverEnv {
     /// The session broker that owns domain state.
     pub(super) broker: std::sync::Arc<tokio::sync::Mutex<crate::broker::HarnessBroker>>,
-    /// The session's diagnostic trace.
-    pub(super) trace: std::sync::Arc<forge_trace::TraceStore>,
     /// The session this driver owns.
     pub(super) session_id: String,
     /// The shared services the driver coordinates.
@@ -190,7 +188,6 @@ impl DriverEnv {
     pub(super) fn context(&self, step: u64) -> super::OwnerUpdateContext<'_> {
         super::OwnerUpdateContext {
             services: &self.services,
-            trace: &self.trace,
             session: &self.session_id,
             step,
         }

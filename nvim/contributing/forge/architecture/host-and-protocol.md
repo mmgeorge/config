@@ -10,15 +10,11 @@ The Rust host serves repository operations, GitHub operations, generated documen
 
 ## Executable
 
-The `forge` package builds a library and a thin executable. `src/main.rs` parses arguments and calls `forge::run`, and `src/lib.rs` owns the host, router, runtime, and shutdown modules. The entry point installs one Rust `tracing` subscriber; it routes diagnostics to the live Harness data-root writer rather than standard output. Major IPC calls emit Info start/completion events with method, request identity, and elapsed time; document polling and transport-credit traffic remain Trace-only. No freshness or fingerprint check ever triggers a build. Tokio worker threads use an 8 MiB stack so foreground provider settlement fits within the Windows host runtime.
+The `forge` package builds a library and a thin executable. `src/main.rs` parses arguments and calls `forge::run`, and `src/lib.rs` owns the host, router, runtime, and shutdown modules. The entry point installs one Rust `tracing` subscriber; it routes diagnostics to the live Harness data-root writer rather than standard output. No freshness or fingerprint check ever triggers a build. Tokio worker threads use an 8 MiB stack so foreground provider settlement fits within the Windows host runtime.
 
 Windows launches an immutable cached copy under `executables/<source>/<identity>/` in the sidecar cache, so Cargo can replace the build output while an editor runs. Concurrent launchers can share a cache directory once the cache verifies it exists. Each host pins its image with a read handle until exit. macOS and Linux launch the build output directly, because running processes keep the replaced file. A running host never adopts a rebuild, so verification needs a fresh host.
 
 Each host uses the `state/vN/` directory selected by its compiled `storage::state::VERSION` and retains that version's lease while using its files. New hosts can start while older hosts retain their own leased state. Persistent settings and permissions live outside those version directories.
-
-The Harness broker records RPC trace entries from the request ID, method,
-and failure code. The trace path borrows these fields at dispatch and leaves
-parameters, response bodies, and event payloads with their existing owners.
 
 ## Handshake and validation
 

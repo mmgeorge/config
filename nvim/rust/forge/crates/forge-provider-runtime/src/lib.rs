@@ -5,7 +5,6 @@ pub mod instructions;
 pub mod pending_input;
 pub mod permission_input;
 pub mod profile;
-pub mod request_trace;
 pub mod resource_cleanup;
 pub mod retained_task;
 pub mod terminal;

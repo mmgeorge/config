@@ -2,7 +2,6 @@
 
 use forge_plan::*;
 pub mod design_review;
-pub mod edit_trace;
 pub mod implementation_report;
 mod reference_context;
 mod reference_index;
@@ -48,7 +47,6 @@ pub fn project_fixture(
             focused: None,
         },
         &Default::default(),
-        None,
         None,
         design_review::ReviewSelection {
             filter: Default::default(),

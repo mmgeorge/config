@@ -2,11 +2,6 @@
 
 use super::*;
 
-#[derive(serde::Serialize)]
-struct PreviewCount {
-    count: usize,
-}
-
 use crate::buffer::session::{
     PresentationOpen, PresentationReply, PresentationRequest, PresentationSync,
     diff_view::DiffUpdate,
@@ -258,7 +253,6 @@ impl SessionDocument<'_> {
                 saved_source_digest,
                 focused_annotation,
             } => {
-                let capture_started = Instant::now();
                 let admission = controller.plan_review.admit(document.clone())?;
                 let mut source = if let Some(revision) = revision {
                     let source = controller
@@ -272,27 +266,6 @@ impl SessionDocument<'_> {
                 } else {
                     controller.observer.capture_plan_review(plan_id, digest)?
                 };
-                if source.document.design.is_some() {
-                    let trace = registry.runtime.trace();
-                    if trace.is_enabled() {
-                        let trace = crate::plan::review_source::ReviewTrace {
-                            store: trace,
-                            session_id: session_id.clone(),
-                        };
-                        source.trace = Some(trace);
-                    }
-                }
-                if let Some(trace) = &source.trace {
-                    trace.record(
-                        "plan.review.capture",
-                        capture_started.elapsed(),
-                        source
-                            .document
-                            .design
-                            .as_ref()
-                            .map_or(0, |design| design.proposed_source.len()),
-                    );
-                }
                 admission.check()?;
                 if let Some(expected) = saved_source_digest {
                     ensure!(
@@ -309,21 +282,12 @@ impl SessionDocument<'_> {
                         )
                     })?);
                 }
-                let syntax_started = Instant::now();
                 analyze_plan_source(
                     &mut source,
                     &self.runtime.syntax,
                     || Ok(admission.check()?),
-                    None,
                 )
                 .await?;
-                if let Some(trace) = &source.trace {
-                    trace.record(
-                        "plan.review.syntax",
-                        syntax_started.elapsed(),
-                        source.syntax.declaration.len(),
-                    );
-                }
                 admission.check()?;
                 controller.plan_review.reuse_symbols(&mut source)?;
                 let document = crate::plan::review_document::ReadOnlyPlanReview::new(
@@ -364,54 +328,16 @@ impl SessionDocument<'_> {
                             .await?,
                     )));
                 }
-                let preview_trace = (input.action == "rename_entity").then(|| {
-                    crate::plan::edit_trace::PlanEditTrace::new(
-                        registry.runtime.trace(),
-                        &session_id,
-                        "plan.rename.preview",
-                        crate::plan::edit_trace::EditSelection {
-                            operation_id: Some(format!(
-                                "preview:{}:{}",
-                                input.document.0, input.sequence.0
-                            )),
-                            document: Some(input.document.0.clone()),
-                            revision: Some(input.revision.0),
-                            plan_id: None,
-                        },
-                    )
-                });
-                let preview = preview_trace
-                    .as_ref()
-                    .map(|trace| trace.stage("preview.total"));
-                let trace = if matches!(input.action.as_str(), "jump_entity" | "open") {
-                    crate::declaration::trace::new(registry.runtime.trace(), &session_id, input)
-                } else {
-                    None
-                };
-                let total = trace.as_ref().map(|trace| trace.stage("total", None));
                 if matches!(input.action.as_str(), "jump_entity" | "open") {
                     controller
                         .plan_review
-                        .prepare_declaration_jump(input, trace.as_ref())
+                        .prepare_declaration_jump(input)
                         .await?;
                 }
-                let stage = trace.as_ref().map(|trace| trace.stage("action", None));
                 let result = controller
                     .plan_review
                     .action(input.clone(), selected_blocks.as_deref())?;
-                if let Some(stage) = preview {
-                    stage.complete(PreviewCount {
-                        count: result.preview_count(),
-                    });
-                }
-                if let Some(stage) = stage {
-                    stage.complete(Empty {});
-                }
-                let result = DocumentReply::Review(result);
-                if let Some(stage) = total {
-                    stage.complete(Empty {});
-                }
-                return Ok(result);
+                return Ok(DocumentReply::Review(result));
             }
             crate::buffer::session::PresentationRequest::PlanDefinition {
                 input,
@@ -456,7 +382,7 @@ impl SessionDocument<'_> {
                 .presentation
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-                .export_tool(&document, controller.trace.clone(), &session_id)?;
+                .export_tool(&document)?;
             return Ok(DocumentReply::Export { path });
         }
         let indexed = if matches!(&request, PresentationRequest::Open { .. }) {

@@ -12,14 +12,12 @@ use super::ProviderEvent;
 pub(crate) fn host_fixture_provider(
     root: &Path,
     permissions: Arc<super::approval::PermissionCoordinator>,
-    trace: Arc<forge_trace::TraceStore>,
     native: Arc<EventFixtureProvider>,
 ) -> Arc<super::Provider> {
     Arc::new(super::Provider::new(
         forge_test::provider::catalog(),
         native.registration(),
         permissions,
-        trace,
         root.to_owned(),
     ))
 }

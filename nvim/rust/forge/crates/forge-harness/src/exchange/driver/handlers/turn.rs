@@ -21,7 +21,7 @@ impl ExchangeDriver {
         ),
     ) -> WakeEnd {
         let DriverEnv {
-            trace, session_id, ..
+            session_id, ..
         } = env;
         let DriverState {
             foreground,
@@ -32,7 +32,7 @@ impl ExchangeDriver {
         if let Some(runtime) = foreground.as_mut()
             && runtime.id == id
         {
-            runtime.observe_handoff(outcome, trace, session_id, step);
+            runtime.observe_handoff(outcome, session_id, step);
             if matches!(runtime.handoff, TurnDispatch::Dispatched(_))
                 && let Some(input) = self.input_delivery.as_mut()
             {
@@ -48,15 +48,6 @@ impl ExchangeDriver {
                 }
             }
         } else {
-            trace.record(
-                session_id,
-                "exchange.dispatch.ignored",
-                ExchangeTrace::WorkFailure {
-                    work_id: id,
-                    update_step: step,
-                    reason: "foreground_owner_changed".to_owned(),
-                },
-            );
         }
         WakeEnd::Finished
     }
@@ -74,7 +65,6 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -99,15 +89,6 @@ impl ExchangeDriver {
                     Some(runtime) => (Some(runtime.id), runtime.messages.as_ref()),
                     None => (None, command_messages.as_ref()),
                 };
-                trace.record(
-                    session_id,
-                    "exchange.event.read",
-                    ExchangeTrace::PublicationRead {
-                        work_id,
-                        source: "committed_publication",
-                        update_step: step,
-                    },
-                );
                 publish_updates(
                     deferred_publications,
                     &mut self.commands,
@@ -122,42 +103,12 @@ impl ExchangeDriver {
                 let Some(runtime) = foreground.as_mut() else {
                     // The runtime that yielded this signal already left the driver, so no
                     // reducer can apply it. A live host request still needs its answer.
-                    trace.record(
-                        session_id,
-                        "exchange.event.ignored",
-                        ExchangeTrace::SignalIgnored {
-                            source: "foreground_input",
-                            signal: signal.diagnostic_name(),
-                            update_step: step,
-                            reason: "foreground_owner_changed".to_owned(),
-                        },
-                    );
                     if let ForegroundSignal::LiveHost(request) = *signal {
                         request.reject(crate::provider::ProviderError::MutationUnconfirmed);
                     }
                     return WakeEnd::Finished;
                 };
-                trace.record(
-                    session_id,
-                    "exchange.event.read",
-                    ExchangeTrace::Signal {
-                        work_id: runtime.id,
-                        update_step: step,
-                        source: if publication {
-                            "publication_result"
-                        } else {
-                            "foreground_input"
-                        },
-                        signal: signal.diagnostic_name(),
-                        running_jobs: runtime.jobs.len() + runtime.publication_job.len(),
-                        staged_effects: runtime
-                            .staged_effects
-                            .iter()
-                            .map(|job| job.diagnostic_name())
-                            .collect::<Vec<_>>(),
-                    },
-                );
-                runtime.read_handoff(trace, session_id, step);
+                runtime.read_handoff(session_id, step);
                 if matches!(runtime.handoff, TurnDispatch::Dispatched(_))
                     && let Some(input) = self.input_delivery.as_mut()
                 {
@@ -185,7 +136,7 @@ impl ExchangeDriver {
                     }
                     Err(error) => {
                         services.execution.close();
-                        self.commands.retention_failed(trace, session_id, step);
+                        self.commands.retention_failed(session_id, step);
                         match *signal {
                             ForegroundSignal::LiveHost(request) => {
                                 request.reject(crate::provider::ProviderError::MutationUnconfirmed);
@@ -214,9 +165,7 @@ impl ExchangeDriver {
                         // Settlement commits the turn's final state, so it runs on the blocking pool.
                         let (outcome, catalog) = {
                             let mut broker = broker.clone().lock_owned().await;
-                            let span = tracing::Span::current();
                             let settled = tokio::task::spawn_blocking(move || {
-                                let _entered = span.enter();
                                 (
                                     broker.finish_foreground(transaction),
                                     broker.provider_catalog_request(),
@@ -261,7 +210,7 @@ impl ExchangeDriver {
                                 None => command.dispatch_lost(id),
                             }
                         }
-                        notify(completion, id, outcome, trace, session_id, step);
+                        notify(completion, id, outcome, session_id, step);
                         // Readiness answers Waiting while foreground work is active, so input
                         // requeued during this turn needs a wake once the turn releases execution.
                         services.input.changed.notify_one();
@@ -292,7 +241,6 @@ impl ExchangeDriver {
                                 ForegroundRetirement::Interrupt,
                                 permissions,
                                 session,
-                                trace.clone(),
                             ));
                         }
                     }
@@ -315,7 +263,6 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -344,14 +291,11 @@ impl ExchangeDriver {
                         .await
                         .release_failed_host_settlement(&settlement)
                 {
-                    tracing::error!(session_id, %error, "could not release stopped host settlement");
                 }
                 if !collected_children.is_empty() {
                     let mut broker = broker.lock().await;
                     for (owner, task) in collected_children {
-                        if let Err(error) = broker.owner_release_stopped_child(&owner, &task) {
-                            tracing::error!(session_id, %error, "could not release stopped child ownership");
-                        }
+                        let _ = broker.owner_release_stopped_child(&owner, &task);
                     }
                 }
                 if stop.is_some() && broker.lock().await.stopped_close_pending() {
@@ -364,13 +308,9 @@ impl ExchangeDriver {
                     let result = broker.lock().await.finish_stopped_close(captured);
                     match result {
                         Ok(events) => {
-                            if let Err(error) = services.publications.publish_batch(events) {
-                                tracing::error!(session_id, %error, "could not publish stopped exchange");
-                            }
+                            let _ = services.publications.publish_batch(events);
                         }
-                        Err(error) => {
-                            tracing::error!(session_id, %error, "could not settle stopped exchange");
-                        }
+                        Err(_) => {}
                     }
                 }
                 publish_updates(
@@ -410,12 +350,9 @@ impl ExchangeDriver {
                         )
                         .expect("provider diagnostic is serializable"),
                     };
-                    if let Err(error) = services
+                    let _ = services
                         .publications
-                        .publish(event, command_messages.as_ref())
-                    {
-                        tracing::error!(session_id, %error, "could not publish stop cleanup result");
-                    }
+                        .publish(event, command_messages.as_ref());
                 }
                 if stop.is_some()
                     && let Some(runtime) = &mut runtime
@@ -424,15 +361,8 @@ impl ExchangeDriver {
                         .lock()
                         .await
                         .observe_stopped_steers(&mut runtime.transaction);
-                    match recovered {
-                        Ok(events) => {
-                            if let Err(error) = services.publications.publish_batch(events) {
-                                tracing::error!(session_id, %error, "could not publish stopped steering observations");
-                            }
-                        }
-                        Err(error) => {
-                            tracing::error!(session_id, %error, "could not retain stopped steering observations")
-                        }
+                    if let Ok(events) = recovered {
+                        let _ = services.publications.publish_batch(events);
                     }
                 }
                 let error = match cleanup {
@@ -442,7 +372,7 @@ impl ExchangeDriver {
                 let failed = if let Some(mut runtime) = runtime {
                     let completion =
                         std::mem::replace(&mut runtime.completion, ForegroundCompletion::Notified);
-                    notify(completion, runtime.id, Err(error), trace, session_id, step);
+                    notify(completion, runtime.id, Err(error), session_id, step);
                     FailedWork::Turn(Box::new(runtime))
                 } else {
                     FailedWork::Unknown
@@ -453,11 +383,6 @@ impl ExchangeDriver {
                     // `restart_advance` reopen execution once the owner is idle.
                     drop(failed);
                     services.cancellation.arm();
-                    trace.record(
-                        session_id,
-                        "exchange.stop.interrupted",
-                        ExchangeTrace::Step { update_step: step },
-                    );
                 } else if let Some(reason) = stop_failure {
                     // The provider failed the Stop's interrupt or did not answer it in time.
                     // The user reads that cause, the prompts that waited behind the Stop fail
@@ -473,7 +398,6 @@ impl ExchangeDriver {
                             queued.completion,
                             queued.id,
                             Err(anyhow::anyhow!(reason.clone())),
-                            trace,
                             session_id,
                             step,
                         );
@@ -488,12 +412,9 @@ impl ExchangeDriver {
                         },
                     )
                     .expect("provider diagnostic is serializable");
-                    if let Err(error) = services
+                    let _ = services
                         .publications
-                        .publish(event, state.command_messages.as_ref())
-                    {
-                        tracing::error!(session_id, %error, "could not publish the Stop interrupt failure");
-                    }
+                        .publish(event, state.command_messages.as_ref());
                     self.restart_after_failure(env, state, step, failed, code);
                 } else {
                     self.restart_after_failure(env, state, step, failed, "turn_failed");
@@ -502,44 +423,6 @@ impl ExchangeDriver {
             // The collection task ended without its result, so the provider state is unknown.
             Some(Err(_)) => {
                 self.restart_after_failure(env, state, step, FailedWork::Unknown, "turn_lost");
-            }
-            None => {}
-        }
-        WakeEnd::Finished
-    }
-
-    /// Record the forwarded response of a turn the driver started internally.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::exchange::driver) async fn internal_completed_wake(
-        &mut self,
-        env: &DriverEnv,
-        _state: &mut DriverState,
-        step: u64,
-        _foreground_status: &TurnStatus,
-        _closed: &mut bool,
-        wake: InternalCompletion,
-    ) -> WakeEnd {
-        let DriverEnv {
-            trace, session_id, ..
-        } = env;
-        match wake {
-            Some(Ok((id, result))) => {
-                trace.record(
-                    session_id,
-                    "exchange.turn.completion_forwarded",
-                    ExchangeTrace::Published {
-                        work_id: id,
-                        update_step: step,
-                        publication_succeeded: result.is_ok(),
-                    },
-                );
-            }
-            Some(Err(_)) => {
-                trace.record(
-                    session_id,
-                    "exchange.turn.internal_observation_lost",
-                    ExchangeTrace::Step { update_step: step },
-                );
             }
             None => {}
         }

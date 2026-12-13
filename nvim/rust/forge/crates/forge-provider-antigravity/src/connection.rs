@@ -1,7 +1,6 @@
 use agent_client_protocol::{ByteStreams, ConnectionTo, UntypedMessage, UntypedRole};
 use async_trait::async_trait;
 use forge_provider_runtime::error::LockUnpoisoned;
-use forge_provider_runtime::request_trace::RequestTrace;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -38,7 +37,6 @@ struct PromptPublication {
 /// turn's end.
 pub(super) struct PublishedPrompt {
     receiver: oneshot::Receiver<Result<super::response::NativePromptEnd, AcpConnectionError>>,
-    trace: RequestTrace,
     method: String,
     replied: ReplyFlag,
     handoff: Option<watch::Receiver<bool>>,
@@ -965,7 +963,6 @@ impl AcpConnection {
         // The SDK acknowledges an ordered callback before dispatching the next message.
         // Keep journal work outside the callback so it cannot delay other inbound traffic.
         let send = || {
-            let trace = RequestTrace::start("acp", method);
             let sent = prepared.on_receiving_result(move |response| async move {
                 let result = response_value(&response_method, response).and_then(|response| {
                     super::response::NativePromptEnd::parse(
@@ -985,24 +982,21 @@ impl AcpConnection {
                 Ok(())
             });
             match sent {
-                Ok(()) => Ok(trace),
-                Err(error) => {
-                    trace.finish(false);
-                    Err(error)
-                }
+                Ok(()) => Ok(()),
+                Err(error) => Err(error),
             }
         };
         let published = if let Some(cancellation) = cancellation {
             cancellation.publish(&replied, send)
         } else {
-            send().map(|trace| Some((trace, None)))
+            send().map(|()| Some(((), None)))
         }
         .map_err(|source| AcpConnectionError::Remote {
             method: method.into(),
             failure: remote_failure(&source),
             source: Box::new(source),
         })?;
-        let Some((trace, handoff)) = published else {
+        let Some(((), handoff)) = published else {
             return Ok(None);
         };
         if let Some(observation) = observation {
@@ -1013,7 +1007,6 @@ impl AcpConnection {
         }
         Ok(Some(PublishedPrompt {
             receiver,
-            trace,
             method: method.to_owned(),
             replied,
             handoff,
@@ -1031,7 +1024,6 @@ impl AcpConnection {
     ) -> Result<super::response::NativePromptEnd, AcpConnectionError> {
         let PublishedPrompt {
             mut receiver,
-            trace,
             method,
             replied,
             handoff: _,
@@ -1062,7 +1054,6 @@ impl AcpConnection {
                 }))
             }
         };
-        trace.finish(result.is_ok());
         result
     }
 
@@ -1072,12 +1063,9 @@ impl AcpConnection {
         method: &'a str,
         message: UntypedMessage,
     ) -> impl Future<Output = Result<Value, AcpConnectionError>> + 'a {
-        let trace = RequestTrace::start("acp", method);
         let request = self.connection.send_request(message);
         async move {
-            let result = response_value(method, request.block_task().await);
-            trace.finish(result.is_ok());
-            result
+            response_value(method, request.block_task().await)
         }
     }
 

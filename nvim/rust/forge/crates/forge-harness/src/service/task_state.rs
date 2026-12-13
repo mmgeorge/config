@@ -927,9 +927,9 @@ async fn refresh_edited_review(
     let expected_version = controller
         .plan_review
         .prepare_update(document, &mut source)?;
-    analyze_plan_source(&mut source, syntax, &validate, None).await?;
+    analyze_plan_source(&mut source, syntax, &validate).await?;
     validate()?;
     controller
         .plan_review
-        .update(document, source, expected_version, None)
+        .update(document, source, expected_version)
 }

@@ -152,8 +152,6 @@ pub(super) async fn apply(
             };
             Ok((event, response))
         })();
-        let trace = controller.trace.clone();
-        let session = controller.observer.session_id().to_owned();
         drop(controller);
         // Native/domain ownership has settled; outbound backpressure owns only these prepared UI messages.
         let _ = settled.send(());
@@ -167,15 +165,7 @@ pub(super) async fn apply(
             Ok(())
         }
         .await;
-        if let Err(error) = delivered {
-            trace.record(
-                &session,
-                "prompt.presentation_failed",
-                ServiceFailure {
-                    reason: format!("{error:#}"),
-                },
-            );
-        }
+        let _ = delivered;
     }));
     drop(workers);
     response

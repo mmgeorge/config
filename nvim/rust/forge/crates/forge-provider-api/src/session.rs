@@ -182,8 +182,6 @@ pub struct SessionRequest {
     pub tool_endpoint: Option<HostToolEndpoint>,
     /// Supply host-prepared base instructions for this session.
     pub system_instructions: String,
-    /// Record sanitized provider diagnostics.
-    pub trace: std::sync::Arc<dyn crate::trace::ProviderTrace>,
 }
 
 impl SessionRequest {
@@ -217,7 +215,6 @@ impl PartialEq for SessionRequest {
             && self.tools == other.tools
             && self.tool_endpoint == other.tool_endpoint
             && self.system_instructions == other.system_instructions
-            && std::sync::Arc::ptr_eq(&self.trace, &other.trace)
     }
 }
 impl Eq for SessionRequest {}

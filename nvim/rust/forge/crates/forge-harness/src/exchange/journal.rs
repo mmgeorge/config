@@ -11,7 +11,6 @@ use super::command::{
     CommandResult, InputChange, InputCommand, InputId, InputRevision, InputSubmission,
     InputSubmissionTarget,
 };
-use super::core_log::CoreRecord;
 
 /// Retain one live command's progress without resolver handles.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -146,7 +145,7 @@ impl CommandRecords {
     }
 }
 
-/// Own live command progress and route core observations to the session trace.
+/// Own live command progress for this session.
 pub(crate) struct CommandJournal {
     key: OwnerKey,
     records: Option<OwnerRecords>,
@@ -199,16 +198,6 @@ impl CommandJournal {
             key: owner_key(root, session)?,
             records: None,
         })
-    }
-
-    /// Record owner diagnostics using the active history format's evidence sink.
-    pub(crate) fn append_core(
-        &mut self,
-        record: CoreRecord,
-    ) -> Result<Option<u64>, CommandJournalError> {
-        let session = self.key.1.clone();
-        record.trace(&session);
-        Ok(None)
     }
 
     /// Read progress retained by this owner.
@@ -737,10 +726,7 @@ mod tests {
     /// Create a real accepted-input journal sharing the command database.
     fn input_queue(root: &Path) -> anyhow::Result<SessionInputQueue> {
         super::super::core_log::persist_test_session(root, "session")?;
-        let submissions = crate::provider::submission::SubmissionStore::open(
-            root,
-            std::sync::Arc::new(crate::trace::open(root)?),
-        )?;
+        let submissions = crate::provider::submission::SubmissionStore::open(root)?;
         SessionInputQueue::open(root, "session", &submissions, root)
     }
 

@@ -17,7 +17,7 @@ T["open_places_cursor_on_first_staged_or_unstaged_heading"] = function()
   local sections
   host:handle(rpc.repository_status_document, function(request)
     local params = request.spec.params
-    if params.operation == "open" then
+    if params.operation == "open" or params.operation == "snapshot" then
       local snapshot = fixture.snapshot(params.document)
       snapshot.file, snapshot.section = {}, {}
       for index, kind in ipairs(sections) do
@@ -781,6 +781,8 @@ T["commit_editor_preserves_manual_text_and_regenerates_amendments"] = function()
   buffer.set(editor, { "user authored commit" })
   request_list[1].callback({ state = "ready", fingerprint = "same-content", message = "generated commit" })
   eq(buffer.line(editor, 1), "user authored commit")
+  keymap.invoke("<C-c><C-c>")
+  eq(vim.fn.readfile(target), { "user authored commit" })
 
   local amend = workspace .. "/AMEND_EDITMSG"
   vim.fn.writefile({ "user authored commit" }, amend)
@@ -799,6 +801,7 @@ T["commit_editor_preserves_manual_text_and_regenerates_amendments"] = function()
   keymap.invoke("<C-a>")
   assert(buffer.line(editor, 1):find("Generating with ", 1, true) ~= nil,
     "pending amend omitted generation progress")
+  keymap.invoke("<C-q>")
 end
 
 T["manual_commit_draft_survives_a_shared_about_response"] = function()

@@ -5,6 +5,7 @@ use forge_provider_api::{
 };
 use forge_trace::LogLevel;
 use serde::{Deserialize, Serialize};
+use tempfile::tempdir;
 
 #[derive(Deserialize)]
 struct InspectedEvent {
@@ -54,7 +55,19 @@ struct ServerCredentials {
 struct ModelText {
     text: &'static str,
 }
-use tempfile::tempdir;
+
+/// Feed a structured event to the subscriber without relying on application instrumentation.
+fn record(
+    trace: &forge_trace::TraceStore,
+    session_id: &str,
+    event_name: &str,
+    payload: impl Serialize,
+) {
+    tracing::dispatcher::with_default(&trace.dispatch(), || {
+        tracing::trace!(target: "forge::record", session_id, event_name,
+            payload = %serde_json::to_string(&payload).unwrap());
+    });
+}
 
 /// Retain normalized collection diagnostics through storage and inspection without native text.
 #[test]
@@ -70,7 +83,8 @@ fn terminal_collection_diagnostics_survive_trace_policy() {
         forge_provider_api::ProviderPhase::Collection,
         forge_provider_api::FailureDisposition::Invalidated,
     );
-    trace.record(
+    record(
+        &trace,
         "session",
         "provider.operation.completed",
         CollectionDiagnostic {
@@ -107,7 +121,8 @@ fn detailed_logs_exclude_bodies_isolate_sessions_and_redact_credentials() {
     let directory = tempdir().unwrap();
     let trace = open(directory.path()).unwrap();
     trace.configure(LogLevel::Trace).unwrap();
-    trace.record(
+    record(
+        &trace,
         "session-a",
         "model.sent",
         ModelRequest {
@@ -117,7 +132,8 @@ fn detailed_logs_exclude_bodies_isolate_sessions_and_redact_credentials() {
             },
         },
     );
-    trace.record(
+    record(
+        &trace,
         "session-a",
         "model.sent",
         ModelRequest {
@@ -135,7 +151,8 @@ fn detailed_logs_exclude_bodies_isolate_sessions_and_redact_credentials() {
             },
         },
     );
-    trace.record(
+    record(
+        &trace,
         "session-b",
         "model.received",
         ModelText {
@@ -150,7 +167,7 @@ fn detailed_logs_exclude_bodies_isolate_sessions_and_redact_credentials() {
     assert!(!contents.contains("credential-value") && !contents.contains("header-value"));
     assert!(!contents.contains("other conversation"));
     trace.configure(LogLevel::None).unwrap();
-    trace.record("session-a", "model.sent", ModelText { text: "disabled" });
+    record(&trace, "session-a", "model.sent", ModelText { text: "disabled" });
     assert_eq!(
         contents,
         std::fs::read_to_string(trace.session_status("session-a").path).unwrap()

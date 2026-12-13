@@ -14,8 +14,6 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout};
-use tracing::Instrument;
-
 use crate::router::HostRouter;
 use crate::runtime::{ForgeRuntime, SHUTDOWN_DEADLINE};
 const WRITER_STOP_DEADLINE: Duration = Duration::from_millis(100);
@@ -322,7 +320,6 @@ impl ConnectionHost {
             forge_protocol::MAX_FRAME_BYTES,
         )?;
         let (sink, stream) = outbound::channel();
-        let _scheduling_lag = crate::runtime_lag::spawn();
         let writer_credit = Arc::clone(&credit);
         let (writer_stop, stopped) = oneshot::channel();
         let mut writer = tokio::spawn(async move {
@@ -485,32 +482,9 @@ impl ConnectionHost {
             let router = Arc::clone(&self.router);
             let sink = sink.clone();
             let preparation_turn = preparation_order.reserve(&envelope)?;
-            let method_name = envelope.request.method.clone();
-            let major = !matches!(
-                method_name.as_str(),
-                "host.transport.consumed"
-                    | "host.trace.status"
-                    | "session.active.document"
-                    | "repository.status"
-                    | "session.snapshot"
-                    | "session.active.command.status.get"
-            ) && !method_name.ends_with(".get")
-                && !method_name.ends_with(".list");
-            let span = tracing::info_span!(
-                "ipc",
-                session_id = envelope.session_id.as_deref().unwrap_or("global"),
-                request_id = envelope.request.id,
-                method = method_name.as_str()
-            );
             self.requests.spawn(envelope.request.id, async move {
                 let _permit = permit;
                 let request_id = envelope.request.id;
-                let started = Instant::now();
-                if major {
-                    tracing::info!(target: "forge::ipc", event_name = "ipc.started");
-                } else {
-                    tracing::trace!(target: "forge::ipc", event_name = "ipc.started");
-                }
                 let outcome = async {
                     if let Some(turn) = &preparation_turn {
                         turn.wait().await;
@@ -533,21 +507,13 @@ impl ConnectionHost {
                 }
                 .await;
                 if let Err(error) = outcome {
-                    tracing::error!(target: "forge::ipc", event_name = "ipc.failed",
-                        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0, error = %format_args!("{error:#}"));
                     // Wait for capacity: a stalled editor must delay this answer, not lose it or
                     // close the connection. The task's error reports only a broken transport.
                     sink.send_response(request_failure_response(request_id, &error))
                         .await?;
-                } else if major {
-                    tracing::info!(target: "forge::ipc", event_name = "ipc.completed",
-                        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
-                } else {
-                    tracing::trace!(target: "forge::ipc", event_name = "ipc.completed",
-                        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
                 }
                 Ok(())
-            }.instrument(span))?;
+            })?;
         }
     }
 
@@ -763,20 +729,9 @@ pub(crate) async fn run_nvim(runtime: Arc<ForgeRuntime>) -> NvimRunOutcome {
 }
 
 async fn reclaim_after_editor_exit(root: std::path::PathBuf) {
-    let reclamation =
+    let _ =
         tokio::task::spawn_blocking(move || forge_harness::storage::reclaim_pending_objects(&root))
             .await;
-    match reclamation {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => tracing::warn!(
-            error = %format!("{error:#}"),
-            "pending Forge object reclamation failed"
-        ),
-        Err(error) => tracing::warn!(
-            %error,
-            "pending Forge object reclamation task did not finish"
-        ),
-    }
 }
 
 fn handshake_response(
@@ -963,14 +918,8 @@ impl RejectionQueue {
     fn settle(&mut self, sink: &MessageSender, completion: RequestCompletion) -> Result<()> {
         match completion {
             RequestCompletion::Delivered => Ok(()),
-            RequestCompletion::DeliveryFailed(error) => {
-                tracing::warn!(target: "forge::ipc", event_name = "ipc.delivery_failed",
-                    error = %format_args!("{error:#}"));
-                Ok(())
-            }
+            RequestCompletion::DeliveryFailed(_) => Ok(()),
             RequestCompletion::Unanswered { request_id, error } => {
-                tracing::error!(target: "forge::ipc", event_name = "ipc.task_failed",
-                    request_id, error = %format_args!("{error:#}"));
                 self.deliver(sink, request_failure_response(request_id, &error))
             }
         }

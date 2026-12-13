@@ -4,7 +4,6 @@ use forge_provider_api::{
     ProviderError, ProviderFailure,
     error::{ProviderFailureKind, ProviderOperation},
 };
-use forge_provider_runtime::request_trace::RequestTrace;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -102,10 +101,7 @@ impl RpcHandle {
         ) else {
             return;
         };
-        if let Err(error) = rpc.connection.enqueue(encoded) {
-            tracing::warn!(target: "forge::provider", event_name = "provider.thread_rename",
-                provider = "codex", error = %error);
-        }
+        let _ = rpc.connection.enqueue(encoded);
     }
 
     pub(super) async fn replace_shared(&self, rpc: Arc<NativeRpc>) -> Arc<NativeRpc> {
@@ -211,11 +207,9 @@ impl McpStartup {
     }
 }
 
-/// Carry the write's trace until the caller observes or abandons its reply.
 pub(super) struct PendingRequest {
     /// Native correlation ID used to retire an unobserved reply.
     pub(super) id: u64,
-    trace: RequestTrace,
 }
 
 /// Own request correlation and continuously dispatch replies away from session notifications.
@@ -514,11 +508,7 @@ impl NativeRpc {
         request: PendingRequest,
         operation: ProviderOperation,
     ) -> Result<MethodReply<Response>, ProviderError> {
-        let result = self.receive_reply(request.id, operation).await;
-        request
-            .trace
-            .finish(matches!(result, Ok(MethodReply::Answered(_))));
-        result
+        self.receive_reply(request.id, operation).await
     }
 
     /// Collect the correlated response and decode the native method result.
@@ -635,9 +625,7 @@ impl NativeRpc {
         if mutates {
             super::operations::mark_changed();
         }
-        let trace = RequestTrace::start("codex", method);
         if self.connection.send(encoded).await.is_err() {
-            trace.finish(false);
             self.waiters.lock().await.remove(&id);
             self.responses.lock().await.remove(&id);
             self.methods.lock().await.remove(&id);
@@ -646,7 +634,7 @@ impl NativeRpc {
                 ProviderFailureKind::Transport,
             ));
         }
-        Ok(PendingRequest { id, trace })
+        Ok(PendingRequest { id })
     }
 
     /// Receive the next unsolicited notification or server request in wire order.
@@ -921,13 +909,6 @@ fn decode_result<Response: serde::de::DeserializeOwned>(
     };
     let code = error.code;
     let native_message = error.message;
-    let detail = if operation == ProviderOperation::UsageRead {
-        "Native usage request failed"
-    } else {
-        native_message.unwrap_or("Native error response omitted its message")
-    };
-    tracing::error!(target: "forge::provider", event_name = "provider.rpc.failed", provider = "codex",
-        operation = ?operation, method, code, error = detail);
 
     let kind = match (method, code, native_message) {
         ("thread/resume" | "thread/fork", Some(-32600), Some(text))

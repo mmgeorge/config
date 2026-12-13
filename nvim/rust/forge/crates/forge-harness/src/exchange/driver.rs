@@ -1,6 +1,5 @@
 //! Advance the session's exchange owner through update steps: intake, admission, effects, and wakes.
 
-use crate::exchange::diagnostics::ExchangeTrace;
 use crate::input::InputDeliveryPolicy;
 use std::{
     collections::{HashMap, VecDeque},
@@ -41,7 +40,6 @@ use crate::broker::{
     TurnTransaction,
 };
 use crate::input::{InputOfferError, InputReadiness};
-use forge_trace::TraceStore;
 
 mod admission;
 mod check_admission;
@@ -72,7 +70,6 @@ struct OwnerIntake<'a> {
 #[derive(Clone, Copy)]
 struct OwnerUpdateContext<'a> {
     services: &'a OwnerServices,
-    trace: &'a TraceStore,
     session: &'a str,
     step: u64,
 }
@@ -97,7 +94,6 @@ pub(crate) struct ExchangeDriver {
     input_receipts: InputReceipts,
     input_delivery: Option<InputDeliveryRun>,
     question_inputs: super::question_input::QuestionInputs,
-    deliverables: super::deliverable::Deliverables,
     question_waits: super::question_wait::QuestionWaits,
     question_tools: VecDeque<super::question_tool::QuestionTool>,
     pending_approval_timeout: Option<u64>,
@@ -148,7 +144,6 @@ impl ExchangeDriver {
             input_receipts: InputReceipts::default(),
             input_delivery: None,
             question_inputs: super::question_input::QuestionInputs::default(),
-            deliverables: super::deliverable::Deliverables::default(),
             question_waits: super::question_wait::QuestionWaits::default(),
             question_tools: VecDeque::new(),
             pending_approval_timeout: None,
@@ -215,7 +210,6 @@ impl ExchangeDriver {
     ) {
         let OwnerUpdateContext {
             services,
-            trace,
             session,
             step,
         } = context;
@@ -232,9 +226,7 @@ impl ExchangeDriver {
             // The capture may read saved history, so it runs on the blocking pool.
             let capture_broker = broker.clone();
             let capture_services = services.clone();
-            let span = tracing::Span::current();
             let result = tokio::task::spawn_blocking(move || {
-                let _entered = span.enter();
                 super::reconnect::capture(
                     || match capture_broker.try_lock() {
                         Ok(broker) => capture_services.observer.publish_client_snapshot(&broker),
@@ -259,14 +251,6 @@ impl ExchangeDriver {
                 return;
             }
             let observed = request.reply.send(result).is_ok();
-            trace.record(
-                session,
-                "exchange.reconnect.snapshot",
-                ExchangeTrace::Snapshot {
-                    update_step: step,
-                    observed,
-                },
-            );
             return;
         }
     }
@@ -275,19 +259,16 @@ impl ExchangeDriver {
     pub(crate) async fn run(
         mut self,
         broker: Arc<Mutex<HarnessBroker>>,
-        trace: Arc<TraceStore>,
         session_id: String,
         services: OwnerServices,
         check_runs: crate::checks::owner::CheckOwnerRuns,
     ) {
         let env = DriverEnv {
             broker,
-            trace,
             session_id,
             services,
         };
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -312,56 +293,26 @@ impl ExchangeDriver {
         })();
         if let Err(error) = recovered {
             self.startup_fail(services, "Recover owner state", &error);
-            trace.record(
-                session_id,
-                "task.terminal_recovery_failed",
-                ExchangeTrace::Failure {
-                    reason: error.to_string(),
-                },
-            );
         }
         if let Err(error) = services
             .checks
             .install_owner(check_sender, services.publications.clone())
         {
             self.startup_fail(services, "Install check owner", &error);
-            trace.record(
-                session_id,
-                "exchange.check.owner_unavailable",
-                ExchangeTrace::Failure {
-                    reason: error.to_string(),
-                },
-            );
         }
         match self.commands.restore_task_delivery(services) {
             Ok(Some(update)) => {
-                trace.record(
-                    session_id,
-                    "exchange.task_input.recovery_paused",
-                    ExchangeTrace::RecoveryPaused {
-                        update_step: step,
-                        command_id: update.operation_id.as_deref(),
-                    },
-                );
-                publish_input_observation(update, None, services, trace, session_id, step);
+                publish_input_observation(update, None, services, session_id, step);
             }
             Ok(None) => {}
             Err(error) => {
                 let error = anyhow::Error::new(error);
                 self.startup_fail(services, "Restore task input", &error);
-                trace.record(
-                    session_id,
-                    "exchange.task_input.recovery_failed",
-                    ExchangeTrace::StepFailure {
-                        update_step: step,
-                        reason: error.to_string(),
-                    },
-                );
             }
         }
         match super::task_input::retire_queue_copies(services) {
             Ok(Some(update)) => {
-                publish_input_observation(update, None, services, trace, session_id, step)
+                publish_input_observation(update, None, services, session_id, step)
             }
             Ok(None) => {}
             Err(error) => {
@@ -380,7 +331,7 @@ impl ExchangeDriver {
                 .events_receive(&env, &mut state, step, continuing_event_phase, &mut closed)
                 .await;
             self.publications_flush(&env, &mut state, step).await;
-            flush_visual_batch(services, trace, session_id, step);
+            flush_visual_batch(services, session_id, step);
             self.history_failure_apply(&env, step);
             self.storage_failure_apply(&env, &mut state, step, closed)
                 .await;
@@ -460,7 +411,7 @@ impl ExchangeDriver {
                 .await;
             // Admission, an attempt's start, and a command's end all arrive as wakes.
             self.compaction_wait_publish(&env, &mut state, step).await;
-            flush_visual_batch(services, trace, session_id, step);
+            flush_visual_batch(services, session_id, step);
             if matches!(wake_end, WakeEnd::RestartStep) {
                 continue;
             }
@@ -501,40 +452,20 @@ impl ExchangeDriver {
     ) {
         let OwnerUpdateContext {
             services,
-            trace,
             session,
             step,
         } = context;
         if self.commands.storage_unavailable() {
             let mut command = run.command;
             self.commands
-                .lose_observation(&mut command, trace, session, step);
-            trace.record(
-                session,
-                "exchange.command.uncommitted",
-                ExchangeTrace::CommandPending {
-                    command_id: command.record.request.id.as_str(),
-                    sequence: command.record.sequence,
-                    update_step: step,
-                },
-            );
+                .lose_observation(&mut command, session, step);
             return;
         }
         if let Err(error) = self.input_receipts.observe_acceptance(services) {
             services.execution.close();
-            trace.record(
-                session,
-                "exchange.input_receipt.apply_failed",
-                ExchangeTrace::CommandFailure {
-                    command_id: run.command.record.request.id.as_str(),
-                    update_step: step,
-                    reason: error.to_string(),
-                },
-            );
             self.commands.uncommitted(
                 run.command,
                 CommandJournalError::InputCommit,
-                trace,
                 session,
                 step,
             );
@@ -551,7 +482,7 @@ impl ExchangeDriver {
                     && let Ok(prepared) = prepared
                 {
                     for warning in prepared.warnings {
-                        if let Err(error) = retain_publication(
+                        let _ = retain_publication(
                             forge_protocol::message::SessionEvent::new(
                                 session.into(),
                                 forge_protocol::contract::SessionEventName::ProviderEvent,
@@ -564,20 +495,9 @@ impl ExchangeDriver {
                             .expect("provider diagnostic is serializable"),
                             messages,
                             services,
-                            trace,
                             session,
                             step,
-                        ) {
-                            trace.record(
-                                session,
-                                "exchange.input.publication_failed",
-                                ExchangeTrace::InputPublicationFailure {
-                                    command_id: run.command.record.request.id.as_str(),
-                                    update_step: step,
-                                    error: error.to_string(),
-                                },
-                            );
-                        }
+                        );
                     }
                 }
                 if matches!(&run.command.record.request.command,
@@ -586,48 +506,17 @@ impl ExchangeDriver {
                             | super::command::InputSubmissionTarget::StatusDiff { .. }))
                 {
                     self.question_inputs.request();
-                    if let Err(error) = super::question_input::present_question_change(services) {
-                        trace.record(
-                            session,
-                            "exchange.question.presentation_failed",
-                            ExchangeTrace::QuestionFailure {
-                                operation_id: run.command.record.request.id.as_str(),
-                                reason: format!("{error:#}"),
-                            },
-                        );
-                    }
+                    let _ = super::question_input::present_question_change(services);
                 }
                 // Explain a submission that stays in a paused queue: `operation_id` is the
                 // queue control the client says it follows, `route` whether the submission
                 // resumed the queue, and `state` the queue's state after the commit.
-                trace.record(
-                    session,
-                    "exchange.input.applied",
-                    ExchangeTrace::InputApplied {
-                        command_id: run.command.record.request.id.as_str(),
-                        update_step: step,
-                        operation_id: match &run.command.record.request.input_control {
-                            super::command::InputControl::Observed { after, .. } => {
-                                after.as_ref().map(|id| id.as_str().to_owned())
-                            }
-                            super::command::InputControl::AtExecution => None,
-                        },
-                        route: if update.prepend { "resumed" } else { "kept" },
-                        state: if update.suspended {
-                            "suspended"
-                        } else {
-                            "delivering"
-                        },
-                        error_code: update.error.as_deref(),
-                    },
-                );
-                publish_input_observation(update.clone(), messages, services, trace, session, step);
+                publish_input_observation(update.clone(), messages, services, session, step);
                 // The change can withdraw or supply the message an idle status predicts, so the
                 // status is re-projected before the command completes.
                 refresh_idle_status(
                     &mut *broker.lock().await,
                     services,
-                    trace,
                     session,
                     step,
                     run.command.record.request.id.as_str(),
@@ -636,7 +525,7 @@ impl ExchangeDriver {
                 match self.commands.committed(&run.command.record.request.id) {
                     Ok(Some(record)) if record.completion().is_some() => {
                         self.commands
-                            .complete(run.command, record, trace, session, step)
+                            .complete(run.command, record, session, step)
                     }
                     Ok(Some(_)) | Ok(None) => {
                         let super::command::Command::Input(command) =
@@ -646,32 +535,22 @@ impl ExchangeDriver {
                         };
                         let outcome = super::journal::input_outcome(command, &update);
                         self.commands
-                            .finish(run.command, outcome, trace, session, step);
+                            .finish(run.command, outcome, session, step);
                     }
                     Err(error) => {
                         self.commands
-                            .uncommitted(run.command, error, trace, session, step)
+                            .uncommitted(run.command, error, session, step)
                     }
                 }
             }
             Err(InputCommandFailure::Rejected(error)) => {
                 self.commands
-                    .finish(run.command, Err(error), trace, session, step)
+                    .finish(run.command, Err(error), session, step)
             }
             Err(error) => {
-                trace.record(
-                    session,
-                    "exchange.input.commit_failed",
-                    ExchangeTrace::CommandFailure {
-                        command_id: run.command.record.request.id.as_str(),
-                        update_step: step,
-                        reason: error.to_string(),
-                    },
-                );
                 self.commands.uncommitted(
                     run.command,
                     CommandJournalError::InputCommit,
-                    trace,
                     session,
                     step,
                 );
@@ -691,7 +570,6 @@ impl ExchangeDriver {
     ) -> Result<CandidateAdmission, InputOfferError> {
         let OwnerUpdateContext {
             services,
-            trace,
             session,
             step,
         } = context;
@@ -722,16 +600,8 @@ impl ExchangeDriver {
             .map_err(InputOfferError::Queue)?;
         for event in view.events {
             if let Err(error) =
-                retain_publication(event, Some(messages), services, trace, session, step)
+                retain_publication(event, Some(messages), services, session, step)
             {
-                trace.record(
-                    session,
-                    "exchange.input_readiness.publication_failed",
-                    ExchangeTrace::StepFailure {
-                        update_step: step,
-                        reason: error.to_string(),
-                    },
-                );
             }
         }
         let ready = services
@@ -823,15 +693,6 @@ impl ExchangeDriver {
                 .map_err(|error| InputOfferError::Queue(error.into()))?,
             revision: message.revision,
         };
-        trace.record(
-            session,
-            "exchange.input_readiness.selected",
-            ExchangeTrace::Input {
-                input_id: input.id.as_str(),
-                input_revision: input.revision,
-                update_step: step,
-            },
-        );
 
         // Install root or captured steering admission without lending permits to the readiness observer.
         match services.execution.clone().try_acquire_owned() {
@@ -907,7 +768,7 @@ impl ProviderObservationError {
         matches!(self, Self::OwnerClosed)
     }
 
-    /// Get the stable diagnostic code that traces record in place of free-form error text.
+    /// Get the stable diagnostic code for this failure.
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::OwnerClosed => "owner_closed",
@@ -1105,7 +966,6 @@ fn notify_input_readiness(
     id: InputReadinessId,
     reply: oneshot::Sender<Result<InputReadiness, InputOfferError>>,
     outcome: Result<InputReadiness, InputOfferError>,
-    trace: &TraceStore,
     session: &str,
     input: Option<&super::command::InputRevision>,
     step: u64,
@@ -1117,26 +977,12 @@ fn notify_input_readiness(
     });
     let code = outcome.as_ref().err().map(InputOfferError::code);
     let observed = reply.send(outcome).is_ok();
-    trace.record(
-        session,
-        "exchange.input_readiness.response",
-        ExchangeTrace::ReadinessResponse {
-            readiness_id: id.0.to_string(),
-            input_id: input.map(|input| input.id.as_str()),
-            input_revision: input.map(|input| input.revision),
-            update_step: step,
-            disposition,
-            error_code: code,
-            observed,
-        },
-    );
 }
 
 /// Notify readiness completion independently of whether its retained delivery still has a waiter.
 fn notify_input_offer(
     reply: InputOfferReply,
     outcome: Result<bool, InputOfferError>,
-    trace: &TraceStore,
     session: &str,
     input: &super::command::InputRevision,
     step: u64,
@@ -1153,7 +999,6 @@ fn notify_input_offer(
                         InputReadiness::Waiting
                     }
                 }),
-                trace,
                 session,
                 Some(input),
                 step,
@@ -1164,51 +1009,18 @@ fn notify_input_offer(
             let admitted = outcome.as_ref().ok().copied();
             let code = outcome.as_ref().err().map(InputOfferError::code);
             let observed = reply.send(outcome).is_ok();
-            trace.record(
-                session,
-                "exchange.input_offer.response",
-                ExchangeTrace::OfferResponse {
-                    input_id: input.id.as_str(),
-                    input_revision: input.revision,
-                    update_step: step,
-                    admitted,
-                    error_code: code,
-                    observed,
-                },
-            );
         }
     }
 }
 
 /// Publish task state without turning a lost notification into a failed task mutation or native effect.
 async fn publish_task_state(env: &DriverEnv, command: &CommandId, step: u64) {
-    if let Err(error) = publish_session_snapshot(env).await {
-        env.trace.record(
-            &env.session_id,
-            "exchange.command.publication_failed",
-            ExchangeTrace::CommitFailure {
-                command_id: command.as_str(),
-                source: "task_commit",
-                update_step: step,
-                reason: error.to_string(),
-            },
-        );
-    }
+    let _ = publish_session_snapshot(env).await;
 }
 
 /// Publish task state that native input acceptance committed outside any caller command.
 async fn publish_task_snapshot(env: &DriverEnv, step: u64) {
-    if let Err(error) = publish_session_snapshot(env).await {
-        env.trace.record(
-            &env.session_id,
-            "exchange.input_receipt.publication_failed",
-            ExchangeTrace::AcceptanceFailure {
-                source: "task_acceptance",
-                update_step: step,
-                reason: error.to_string(),
-            },
-        );
-    }
+    let _ = publish_session_snapshot(env).await;
 }
 
 /// Publish the committed session snapshot with any timeline presentation patch it implies.
@@ -1257,23 +1069,11 @@ fn publish_input_events(
     events: Vec<forge_protocol::message::SessionEvent>,
     _messages: Option<&MessageSender>,
     services: &OwnerServices,
-    trace: &TraceStore,
     session: &str,
     input: &super::command::InputRevision,
     step: u64,
 ) {
-    if let Err(error) = services.publications.publish_batch(events) {
-        trace.record(
-            session,
-            "exchange.input.publication_failed",
-            ExchangeTrace::InputFailure {
-                input_id: input.id.as_str(),
-                input_revision: input.revision,
-                update_step: step,
-                reason: error.to_string(),
-            },
-        );
-    }
+    let _ = services.publications.publish_batch(events);
 }
 
 /// Publish owner-committed receipt progress independently of the producer's response waiter.
@@ -1281,7 +1081,6 @@ fn publish_input_observation(
     update: crate::input::InputUpdate,
     messages: Option<&MessageSender>,
     services: &OwnerServices,
-    trace: &TraceStore,
     session: &str,
     step: u64,
 ) {
@@ -1294,22 +1093,12 @@ fn publish_input_observation(
             )?,
             messages,
             services,
-            trace,
             session,
             step,
         )?;
         Ok(())
     })();
-    if let Err(error) = published {
-        trace.record(
-            session,
-            "exchange.input_receipt.publication_failed",
-            ExchangeTrace::StepFailure {
-                update_step: step,
-                reason: error.to_string(),
-            },
-        );
-    }
+    let _ = published;
 }
 
 /// Re-project an idle status after a committed input change and publish what changed.
@@ -1317,11 +1106,10 @@ fn publish_input_observation(
 /// Between turns the status predicts the next queued turn as already `Working`. A change that
 /// settles or withdraws that message without an exchange event, such as an input command or a
 /// turn that failed before it started, leaves the prediction standing unless the status is
-/// projected again. `source` names the input or command for the failure trace.
+/// projected again.
 pub(super) fn refresh_idle_status(
     broker: &mut HarnessBroker,
     services: &OwnerServices,
-    trace: &TraceStore,
     session: &str,
     step: u64,
     source: &str,
@@ -1332,17 +1120,7 @@ pub(super) fn refresh_idle_status(
         }
         Ok(())
     });
-    if let Err(error) = published {
-        trace.record(
-            session,
-            "exchange.input.status_refresh_failed",
-            ExchangeTrace::CommandFailure {
-                command_id: source,
-                update_step: step,
-                reason: error.to_string(),
-            },
-        );
-    }
+    let _ = published;
 }
 
 /// Publish owner activity, keeping unavailable status visible even when its journal fails.
@@ -1355,7 +1133,6 @@ fn publish_activity(
 ) -> Result<()> {
     let OwnerUpdateContext {
         services,
-        trace,
         session,
         step,
     } = context;
@@ -1377,7 +1154,7 @@ fn publish_activity(
         },
     )
     .expect("session notification is serializable");
-    let publication = retain_publication(event.clone(), messages, services, trace, session, step);
+    let publication = retain_publication(event.clone(), messages, services, session, step);
     // Unavailable is a runtime fact even when the journal itself cannot accept writes.
     if phase != super::ActivityPhase::Unavailable && publication.is_err() {
         return publication.map_err(Into::into);
@@ -1408,7 +1185,7 @@ enum CancellationCleanupPhase {
 }
 
 /// Materialize a due document batch before the next delivery opportunity.
-fn flush_visual_batch(services: &OwnerServices, trace: &TraceStore, session: &str, step: u64) {
+fn flush_visual_batch(services: &OwnerServices, session: &str, step: u64) {
     if !services
         .publications
         .document_deadline()
@@ -1425,16 +1202,7 @@ fn flush_visual_batch(services: &OwnerServices, trace: &TraceStore, session: &st
                 .publications
                 .flush_document(&mut presentation, false)
         });
-    if let Err(error) = result {
-        trace.record(
-            session,
-            "exchange.document.projection_failed",
-            ExchangeTrace::StepFailure {
-                update_step: step,
-                reason: error.to_string(),
-            },
-        );
-    }
+    let _ = result;
 }
 
 /// Publish committed control observations without retaining the mutable broker guard.
@@ -1446,7 +1214,6 @@ fn publish_control<'a>(
 ) {
     let OwnerUpdateContext {
         services,
-        trace,
         session,
         step,
     } = context;
@@ -1461,17 +1228,7 @@ fn publish_control<'a>(
         services.publications.publish_batch(events)?;
         Ok(())
     })();
-    if let Err(error) = published {
-        trace.record(
-            session,
-            "exchange.command.publication_failed",
-            ExchangeTrace::CommandFailure {
-                command_id: command.as_str(),
-                update_step: step,
-                reason: error.to_string(),
-            },
-        );
-    }
+    let _ = published;
 }
 
 struct FailedForeground {
@@ -1511,7 +1268,6 @@ async fn publish_updates(
 ) {
     let OwnerUpdateContext {
         services,
-        trace,
         session,
         step,
     } = context;
@@ -1554,39 +1310,19 @@ async fn publish_updates(
         }
         let publication = (|| {
             let event = crate::broker::publication::encode_session_event(session, update)?;
-            let publication = services.publications.publish_once(
+            services.publications.publish_once(
                 super::publication::PublicationOrigin::OwnerUpdate(id.clone()),
                 event,
                 messages,
             )?;
             // A document wake has no sequence and no retained row to report.
-            if let Some(publication) = publication {
-                trace.record(
-                    session,
-                    "exchange.publication.committed",
-                    ExchangeTrace::Publication {
-                        publication_sequence: publication.sequence().get(),
-                        delivery: publication.state(),
-                        event: &publication.event().event,
-                        update_step: step,
-                    },
-                );
-            }
             Ok::<(), anyhow::Error>(())
         })();
-        if let Err(error) = publication {
-            commands.retention_failed(trace, session, step);
+        if publication.is_err() {
+            commands.retention_failed(session, step);
             services.execution.close();
             deferred.retry_at =
                 Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
-            trace.record(
-                session,
-                "exchange.publication.failed",
-                ExchangeTrace::StepFailure {
-                    update_step: step,
-                    reason: error.to_string(),
-                },
-            );
             return;
         }
         deferred.updates.pop_front();
@@ -1601,23 +1337,12 @@ fn retain_publication(
     event: forge_protocol::message::SessionEvent,
     messages: Option<&MessageSender>,
     services: &OwnerServices,
-    trace: &TraceStore,
     session: &str,
     step: u64,
 ) -> Result<(), super::publication::PublicationError> {
     let Some(publication) = services.publications.publish(event, messages)? else {
         return Ok(());
     };
-    trace.record(
-        session,
-        "exchange.publication.committed",
-        ExchangeTrace::Publication {
-            publication_sequence: publication.sequence().get(),
-            delivery: publication.state(),
-            event: &publication.event().event,
-            update_step: step,
-        },
-    );
     Ok(())
 }
 
@@ -1632,7 +1357,7 @@ const STOP_INTERRUPT_DEADLINE: std::time::Duration = std::time::Duration::from_s
 /// Wait this long for the interrupt before warning the user that it is still outstanding.
 const STOP_INTERRUPT_WARNING: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Name the steps of a Stop's interrupt, in order, for its trace records.
+/// Identify the stage that failed or timed out in the Stop warning.
 const STOP_INTERRUPT_STEPS: [&str; 4] = ["abandon", "cancel", "release", "done"];
 
 /// Bound the termination of a stopped provider and its child agents.
@@ -1679,12 +1404,9 @@ async fn collect_failed_foreground(
     retirement: ForegroundRetirement,
     permissions: Arc<crate::provider::approval::PermissionCoordinator>,
     session: String,
-    trace: Arc<TraceStore>,
 ) -> FailedForeground {
     if let Some(runtime) = runtime.as_mut() {
-        runtime
-            .transaction
-            .fail_live_host_observer(&trace, &session);
+        runtime.transaction.fail_live_host_observer();
         runtime.release_steering();
         runtime.reject_pending_live_effects();
         runtime.staged_effects.retain(|job| {
@@ -1740,12 +1462,6 @@ async fn collect_failed_foreground(
                     // has gone unanswered for `STOP_INTERRUPT_WARNING`. Only an interrupt that
                     // fails or stays unanswered for `STOP_INTERRUPT_DEADLINE` is an error: it
                     // is reported, and the provider, whose state is then unknown, restarts.
-                    //
-                    // `exchange.stop.interrupt.finished` names how the interrupt ended, so a
-                    // Stop that did not end the turn can be traced to its cause: `settled`,
-                    // `failed` or `timeout` with the step that did not finish, or the reason
-                    // no interrupt was sent.
-                    let started = tokio::time::Instant::now();
                     let step = std::sync::atomic::AtomicUsize::new(0);
                     let reached =
                         || STOP_INTERRUPT_STEPS[step.load(std::sync::atomic::Ordering::Relaxed)];
@@ -1754,11 +1470,6 @@ async fn collect_failed_foreground(
                     });
                     let (outcome, error) = match invocation {
                         Some((engine, Ok(Some(scope)))) => {
-                            trace.record(
-                                &session,
-                                "exchange.stop.interrupt.started",
-                                ExchangeTrace::InterruptStarted { exchange_id: scope.exchange_id.to_string() },
-                            );
                             let advance =
                                 || step.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let interrupt = async {
@@ -1784,19 +1495,21 @@ async fn collect_failed_foreground(
                             {
                                 Ok(result) => Ok(result),
                                 Err(_) => {
-                                    trace.record(
-                                        &session,
-                                        "exchange.stop.interrupt.slow",
-                                        ExchangeTrace::InterruptSlow { stage: reached(), elapsed_ms: started.elapsed().as_secs_f64() * 1000.0 },
-                                    );
-                                    let warning = forge_protocol::message::SessionEvent::new(session.clone(), forge_protocol::contract::SessionEventName::ProviderEvent, crate::exchange::notification::ProviderDiagnostic { code:Some("stop_interrupt_slow"), text:&format!(
+                                    let warning = forge_protocol::message::SessionEvent::new(
+                                        session.clone(),
+                                        forge_protocol::contract::SessionEventName::ProviderEvent,
+                                        crate::exchange::notification::ProviderDiagnostic {
+                                            code: Some("stop_interrupt_slow"),
+                                            text: &format!(
                                                 "The provider has not answered the interrupt after {} seconds. Forge keeps waiting for up to {} seconds.",
                                                 STOP_INTERRUPT_WARNING.as_secs(),
                                                 STOP_INTERRUPT_DEADLINE.as_secs(),
-                                            ), data:None }).expect("provider diagnostic is serializable");
-                                    if let Err(error) = publications.publish(warning, None) {
-                                        tracing::error!(session_id = %session, %error, "could not publish the slow interrupt warning");
-                                    }
+                                            ),
+                                            data: None,
+                                        },
+                                    )
+                                    .expect("provider diagnostic is serializable");
+                                    let _ = publications.publish(warning, None);
                                     tokio::time::timeout(
                                         STOP_INTERRUPT_DEADLINE - STOP_INTERRUPT_WARNING,
                                         &mut interrupt,
@@ -1814,11 +1527,6 @@ async fn collect_failed_foreground(
                         Some((_, Err(error))) => ("scope_unreadable", Some(format!("{error:#}"))),
                         None => ("no_turn", None),
                     };
-                    trace.record(
-                        &session,
-                        "exchange.stop.interrupt.finished",
-                        ExchangeTrace::InterruptFinished { outcome, stage: reached(), elapsed_ms: started.elapsed().as_secs_f64() * 1000.0, error: error.as_deref() },
-                    );
                     if !matches!(outcome, "failed" | "timeout" | "scope_unreadable") {
                         stop = Some(StopCollection::Interrupted);
                         drop(quiescence);
@@ -1829,13 +1537,6 @@ async fn collect_failed_foreground(
                     // is after any failure that leaves its state unknown: its processes are
                     // ended below and the owner restarts it. This is the only way a Stop
                     // without child agents ends a provider.
-                    tracing::warn!(
-                        session_id = %session,
-                        outcome,
-                        stage = reached(),
-                        error = error.as_deref().unwrap_or(""),
-                        "the Stop's native interrupt did not settle; the provider restarts"
-                    );
                     stop_failure = Some(match outcome {
                         "timeout" => format!(
                             "Interrupt timeout: the provider did not answer the Stop's interrupt within {} seconds (waiting on step `{}`). Forge restarts the provider. A command the stopped turn started may still be running.",
@@ -2148,7 +1849,6 @@ struct ActiveTurn {
     collection_signals: VecDeque<ForegroundSignal>,
     staged_effects: VecDeque<ForegroundJob>,
     publication_drain_requested: bool,
-    wait_trace: Option<wake::ForegroundWaitTrace>,
     /// The reducer finished the turn while work it started earlier was still running.
     settled: bool,
     handoff: TurnDispatch,
@@ -2182,7 +1882,6 @@ impl ActiveTurn {
             staged_effects: VecDeque::new(),
             publication_job: JoinSet::new(),
             publication_drain_requested: false,
-            wait_trace: None,
             settled: false,
             handoff: TurnDispatch::NotStarted,
             updates,
@@ -2226,7 +1925,7 @@ impl ActiveTurn {
     }
 
     /// Consume evidence already available before the foreground can retire its native request.
-    fn read_handoff(&mut self, trace: &TraceStore, session: &str, step: u64) {
+    fn read_handoff(&mut self, session: &str, step: u64) {
         let observed = match &self.handoff {
             TurnDispatch::InFlight { observer, .. } => match observer.current() {
                 Ok(Some(confirmation)) => Some(Ok(confirmation)),
@@ -2236,7 +1935,7 @@ impl ActiveTurn {
             TurnDispatch::NotStarted | TurnDispatch::Dispatched(_) | TurnDispatch::Lost => None,
         };
         if let Some(observed) = observed {
-            self.observe_handoff(observed, trace, session, step);
+            self.observe_handoff(observed, session, step);
         }
     }
 
@@ -2247,7 +1946,6 @@ impl ActiveTurn {
             forge_provider_api::submission::DispatchConfirmation,
             forge_provider_api::submission::DispatchObservationLost,
         >,
-        trace: &TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -2259,42 +1957,12 @@ impl ActiveTurn {
                 let target = match confirmation.target() {
                     forge_provider_api::submission::DispatchTarget::Input(_) => "input",
                 };
-                trace.record(
-                    session,
-                    "exchange.dispatch.confirmed",
-                    ExchangeTrace::DispatchConfirmed {
-                        work_id: self.id,
-                        scope,
-                        binding_id: confirmation.binding().as_str(),
-                        target,
-                        update_step: step,
-                    },
-                );
                 self.handoff = TurnDispatch::Dispatched(Box::new(confirmation));
             }
             Ok(_) => {
-                trace.record(
-                    session,
-                    "exchange.dispatch.ignored",
-                    ExchangeTrace::DispatchIgnored {
-                        work_id: self.id,
-                        scope,
-                        update_step: step,
-                        reason: "scope_mismatch".to_owned(),
-                    },
-                );
                 self.handoff = TurnDispatch::Lost;
             }
             Err(_) => {
-                trace.record(
-                    session,
-                    "exchange.dispatch.lost",
-                    ExchangeTrace::DispatchLost {
-                        work_id: self.id,
-                        scope,
-                        update_step: step,
-                    },
-                );
                 self.handoff = TurnDispatch::Lost;
             }
         }
@@ -2436,9 +2104,7 @@ impl ActiveTurn {
             // blocking pool. The transaction travels with it and returns with the outcome.
             let mut transaction =
                 std::mem::replace(&mut self.transaction, TurnTransaction::Transitioning);
-            let span = tracing::Span::current();
             let (transaction, action) = tokio::task::spawn_blocking(move || {
-                let _entered = span.enter();
                 let action = broker.with_publication_sink(&publication_sink, |broker| match broker
                     .step_foreground(&mut transaction, signal)
                 {
@@ -2678,7 +2344,6 @@ fn queued_turns_reject(
             queued.completion,
             queued.id,
             Err(anyhow::anyhow!(reason)),
-            context.trace,
             context.session,
             context.step,
         );
@@ -2705,7 +2370,6 @@ fn notify(
     completion: ForegroundCompletion,
     id: uuid::Uuid,
     outcome: Result<ForegroundResult>,
-    trace: &TraceStore,
     session_id: &str,
     step: u64,
 ) {
@@ -2721,47 +2385,11 @@ fn notify(
         } => {
             if let Ok(result) = outcome {
                 for event in result.event {
-                    if let Err(error) = publications.publish(event, messages.as_ref()) {
-                        trace.record(
-                            session_id,
-                            "exchange.turn.terminal_publication_failed",
-                            ExchangeTrace::WorkFailure {
-                                work_id: id,
-                                update_step: step,
-                                reason: error.to_string(),
-                            },
-                        );
-                    }
+                    let _ = publications.publish(event, messages.as_ref());
                 }
             }
             true
         }
         ForegroundCompletion::Notified => false,
     };
-    trace.record(
-        session_id,
-        "exchange.turn.response",
-        ExchangeTrace::TurnResponse {
-            work_id: id,
-            update_step: step,
-            settled,
-            response_succeeded,
-            observed,
-        },
-    );
-}
-
-/// Retain required lifecycle evidence before publication or dependent owner transitions.
-fn record_owner_core(
-    queue: &mut super::queue::CommandQueue,
-    record: super::core_log::CoreRecord,
-    trace: &forge_trace::TraceStore,
-    session: &str,
-    step: u64,
-) -> Result<(), TransitionFailure> {
-    if let Err(error) = queue.append_core(record) {
-        queue.retention_failed(trace, session, step);
-        return Err(TransitionFailure::Domain(error.into()));
-    }
-    Ok(())
 }

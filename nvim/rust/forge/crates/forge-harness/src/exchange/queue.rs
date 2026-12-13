@@ -1,12 +1,10 @@
 //! Retain FIFO admission and completion waiters inside the exchange owner.
 
-use crate::exchange::diagnostics::ExchangeTrace;
 use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::oneshot;
 
 use super::command::{CommandId, CommandRequest, CommandResult, ExecuteCommandError};
-use super::core_log::{CoreOutcome, CoreRecord};
 use super::journal::{CommandJournal, CommandJournalError, CommandRecord};
 
 /// Resolve one observer independently of the command's lifetime and retained result.
@@ -41,40 +39,19 @@ impl CommandQueue {
         self.availability.subscribe()
     }
 
-    /// Record owner diagnostics through the sink selected by the history format.
-    pub(super) fn append_core(
-        &mut self,
-        record: super::core_log::CoreRecord,
-    ) -> Result<Option<u64>, CommandJournalError> {
-        self.journal.append_core(record)
-    }
-
-    /// End live observation through the sole journal owner while retaining active cleanup.
+    /// Release live observers after the owner can no longer report an authoritative outcome.
     pub(super) fn lose_observation(
         &mut self,
         command: &mut QueuedCommand,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
-        if command
-            .lose_observation(&mut self.journal, trace, session, step)
-            .is_err()
-        {
-            self.retention_failed(trace, session, step);
-        }
+        command.lose_observation();
     }
 
     /// Persist response-attempt evidence before publishing a result to one observer.
-    fn respond(
-        &mut self,
-        log: CommandResponseLog<'_>,
-        reply: CommandReply,
-        result: Result<CommandResult, ExecuteCommandError>,
-    ) {
-        if log.send(&mut self.journal, reply, result).is_err() {
-            self.retention_failed(log.trace, log.session, log.step);
-        }
+    fn respond(&mut self, reply: CommandReply, result: Result<CommandResult, ExecuteCommandError>) {
+        let _ = reply.send(result);
     }
 
     /// Couple command certification to the session's required publication storage.
@@ -87,7 +64,6 @@ impl CommandQueue {
     /// Fence admission and terminate pending observers when committed output cannot be retained.
     pub(super) fn retention_failed(
         &mut self,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -99,17 +75,7 @@ impl CommandQueue {
         }
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
-        trace.record(
-            session,
-            "exchange.storage.outcome_uncommitted",
-            ExchangeTrace::Step { update_step: step },
-        );
-        self.fail_pending(
-            ExecuteCommandError::OutcomeUncommitted,
-            trace,
-            session,
-            step,
-        );
+        self.fail_pending(ExecuteCommandError::OutcomeUncommitted);
     }
     /// Start admission with an empty command epoch.
     pub(super) fn open(root: &std::path::Path, session: &str) -> Result<Self, CommandJournalError> {
@@ -171,7 +137,6 @@ impl CommandQueue {
         &mut self,
         admission: CommandAdmission,
         active: Option<&mut QueuedCommand>,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -181,34 +146,20 @@ impl CommandQueue {
             task_admission,
             stop_target,
         } = admission;
-        let response_log = CommandResponseLog {
-            id: &request.id,
-            trace,
-            session,
-            step,
-        };
         if self.storage_unavailable() {
-            self.retention_failed(trace, session, step);
-            self.respond(
-                response_log,
-                reply,
-                Err(ExecuteCommandError::OutcomeUncommitted),
-            );
+            self.retention_failed(session, step);
+            self.respond(reply, Err(ExecuteCommandError::OutcomeUncommitted));
             return;
         }
         let availability = *self.availability.borrow();
         match availability {
             QueueAvailability::Open => {}
             QueueAvailability::Closing => {
-                self.respond(response_log, reply, Err(ExecuteCommandError::OwnerClosed));
+                self.respond(reply, Err(ExecuteCommandError::OwnerClosed));
                 return;
             }
             QueueAvailability::StorageUnavailable => {
-                self.respond(
-                    response_log,
-                    reply,
-                    Err(ExecuteCommandError::OutcomeUncommitted),
-                );
+                self.respond(reply, Err(ExecuteCommandError::OutcomeUncommitted));
                 return;
             }
         }
@@ -221,18 +172,8 @@ impl CommandQueue {
                     question_continuation: None,
                 };
                 let id = &record.request.id;
-                let response_log = CommandResponseLog {
-                    id,
-                    trace,
-                    session,
-                    step,
-                };
                 if let Some(outcome) = record.completion() {
-                    self.respond(
-                        response_log,
-                        reply,
-                        outcome.map_err(ExecuteCommandError::Failed),
-                    );
+                    self.respond(reply, outcome.map_err(ExecuteCommandError::Failed));
                     return;
                 }
                 let destination = match active {
@@ -244,19 +185,9 @@ impl CommandQueue {
                     return;
                 }
                 if !matches!(record.state, super::journal::CommandState::Queued { .. }) {
-                    self.storage_failed(CommandJournalError::NotActive, reply, response_log);
+                    self.storage_failed(CommandJournalError::NotActive, reply);
                     return;
                 }
-                trace.record(
-                    session,
-                    "exchange.command.queued",
-                    ExchangeTrace::CommandQueued {
-                        command_id: id.as_str(),
-                        sequence: record.sequence,
-                        revision: record.state.revision(),
-                        update_step: step,
-                    },
-                );
                 self.order.push_back(id.clone());
                 let id = id.clone();
                 let command = QueuedCommand {
@@ -268,7 +199,7 @@ impl CommandQueue {
                 };
                 self.pending.insert(id, command);
             }
-            Err(error) => self.storage_failed(error, reply, response_log),
+            Err(error) => self.storage_failed(error, reply),
         }
     }
 
@@ -306,7 +237,6 @@ impl CommandQueue {
     pub(super) fn start(
         &mut self,
         selected_stop: Option<&CommandId>,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) -> Option<QueuedCommand> {
@@ -329,21 +259,10 @@ impl CommandQueue {
         match self.journal.start(&mut command.record) {
             Ok(()) => {
                 command.admitted_at = tokio::time::Instant::now();
-                trace.record(
-                    session,
-                    "exchange.command.started",
-                    ExchangeTrace::CommandStarted {
-                        command_id: id.as_str(),
-                        sequence: command.record.sequence,
-                        revision: command.record.state.revision(),
-                        command: command.record.request.command.name(),
-                        update_step: step,
-                    },
-                );
                 Some(command)
             }
             Err(error) => {
-                self.uncommitted(command, error, trace, session, step);
+                self.uncommitted(command, error, session, step);
                 None
             }
         }
@@ -362,7 +281,6 @@ impl CommandQueue {
         &mut self,
         command: QueuedCommand,
         outcome: Result<super::command::CommandOutcome, super::command::CommandFailure>,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -371,20 +289,17 @@ impl CommandQueue {
         }
         if self.storage_unavailable() {
             let mut command = command;
-            self.lose_observation(&mut command, trace, session, step);
+            self.lose_observation(&mut command, session, step);
             return;
         }
         match self.journal.finish(&command.record.request.id, outcome) {
             Ok(record) => {
-                self.publish_completion(&record, trace, session, step);
-                if command
-                    .notify(&mut self.journal, record, trace, session, step)
-                    .is_err()
-                {
-                    self.retention_failed(trace, session, step);
+                self.publish_completion(&record, session, step);
+                if command.notify(record).is_err() {
+                    self.retention_failed(session, step);
                 }
             }
-            Err(error) => self.uncommitted(command, error, trace, session, step),
+            Err(error) => self.uncommitted(command, error, session, step),
         }
     }
 
@@ -393,20 +308,16 @@ impl CommandQueue {
         &mut self,
         mut command: QueuedCommand,
         record: CommandRecord,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
         if self.storage_unavailable() {
-            self.lose_observation(&mut command, trace, session, step);
+            self.lose_observation(&mut command, session, step);
             return;
         }
-        self.publish_completion(&record, trace, session, step);
-        if command
-            .notify(&mut self.journal, record, trace, session, step)
-            .is_err()
-        {
-            self.retention_failed(trace, session, step);
+        self.publish_completion(&record, session, step);
+        if command.notify(record).is_err() {
+            self.retention_failed(session, step);
         };
     }
 
@@ -414,14 +325,13 @@ impl CommandQueue {
     fn publish_completion(
         &self,
         record: &CommandRecord,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
         let Some(publications) = &self.publications else {
             return;
         };
-        if let Err(error) = publications.publish_batch(vec![
+        let _ = publications.publish_batch(vec![
             forge_protocol::message::SessionEvent::new(
                 session.into(),
                 forge_protocol::contract::SessionEventName::CommandCompleted,
@@ -431,17 +341,7 @@ impl CommandQueue {
                 },
             )
             .expect("session notification is serializable"),
-        ]) {
-            trace.record(
-                session,
-                "exchange.command.notification_failed",
-                ExchangeTrace::CommandFailure {
-                    command_id: record.request.id.as_str(),
-                    update_step: step,
-                    reason: error.to_string(),
-                },
-            );
-        }
+        ]);
     }
 
     /// Terminate live observation after a failed write; never require a second failing write.
@@ -449,38 +349,17 @@ impl CommandQueue {
         &mut self,
         command: QueuedCommand,
         error: CommandJournalError,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
-        trace.record(
-            session,
-            "exchange.command.uncommitted",
-            ExchangeTrace::QueuedFailure {
-                command_id: command.record.request.id.as_str(),
-                sequence: command.record.sequence,
-                update_step: step,
-                reason: error.to_string(),
-            },
-        );
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
-        command.fail_observers(
-            ExecuteCommandError::OutcomeUncommitted,
-            trace,
-            session,
-            step,
-        );
-        self.fail_pending(
-            ExecuteCommandError::OutcomeUncommitted,
-            trace,
-            session,
-            step,
-        );
+        command.fail_observers(ExecuteCommandError::OutcomeUncommitted);
+        self.fail_pending(ExecuteCommandError::OutcomeUncommitted);
     }
 
     /// Preserve durable queued intent and release waiters while the host shuts down.
-    pub(super) fn close(&mut self, trace: &forge_trace::TraceStore, session: &str, step: u64) {
+    pub(super) fn close(&mut self, session: &str, step: u64) {
         if matches!(
             *self.availability.borrow(),
             QueueAvailability::StorageUnavailable
@@ -496,7 +375,6 @@ impl CommandQueue {
             self.finish(
                 command,
                 Err(super::command::CommandFailure::OwnerStopping),
-                trace,
                 session,
                 step,
             );
@@ -534,43 +412,21 @@ impl CommandQueue {
         &mut self,
         error: CommandJournalError,
         reply: CommandReply,
-        response_log: CommandResponseLog<'_>,
     ) {
-        response_log.trace.record(
-            response_log.session,
-            "exchange.command.storage_failed",
-            ExchangeTrace::CommandFailure {
-                command_id: response_log.id.as_str(),
-                update_step: response_log.step,
-                reason: error.to_string(),
-            },
-        );
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
-        self.respond(
-            response_log,
-            reply,
-            Err(ExecuteCommandError::OutcomeUncommitted),
-        );
-        self.fail_pending(
-            ExecuteCommandError::OutcomeUncommitted,
-            response_log.trace,
-            response_log.session,
-            response_log.step,
-        );
+        self.respond(reply, Err(ExecuteCommandError::OutcomeUncommitted));
+        self.fail_pending(ExecuteCommandError::OutcomeUncommitted);
     }
 
     /// Consume every queued resolver while retaining authoritative journal rows for recovery.
     fn fail_pending(
         &mut self,
         error: ExecuteCommandError,
-        trace: &forge_trace::TraceStore,
-        session: &str,
-        step: u64,
     ) {
         self.order.clear();
         for (_, command) in self.pending.drain() {
-            command.fail_observers(error.clone(), trace, session, step);
+            command.fail_observers(error.clone());
         }
     }
 }
@@ -592,96 +448,33 @@ impl QueuedCommand {
     /// End live observation while retaining the command and its in-flight resource ownership.
     fn lose_observation(
         &mut self,
-        journal: &mut CommandJournal,
-        trace: &forge_trace::TraceStore,
-        session: &str,
-        step: u64,
-    ) -> Result<(), CommandJournalError> {
-        let log = CommandResponseLog {
-            id: &self.record.request.id,
-            trace,
-            session,
-            step,
-        };
-        let mut failure = None;
+    ) {
         for waiter in self.waiters.drain(..) {
-            if failure.is_some() {
-                log.send_unretained(waiter, Err(ExecuteCommandError::OutcomeUncommitted));
-                continue;
-            }
-            if let Err(error) = log.send(
-                journal,
-                waiter,
-                Err(ExecuteCommandError::OutcomeUncommitted),
-            ) {
-                failure.get_or_insert(error);
-            }
+            let _ = waiter.send(Err(ExecuteCommandError::OutcomeUncommitted));
         }
-        failure.map_or(Ok(()), Err)
     }
     /// Notify each attached observer after the journal proves the terminal outcome.
     fn notify(
         self,
-        journal: &mut CommandJournal,
         record: CommandRecord,
-        trace: &forge_trace::TraceStore,
-        session: &str,
-        step: u64,
     ) -> Result<(), CommandJournalError> {
         let Some(completion) = record.completion() else {
-            self.fail_observers(ExecuteCommandError::ObservationLost, trace, session, step);
+            self.fail_observers(ExecuteCommandError::ObservationLost);
             return Err(CommandJournalError::NotActive);
         };
-        trace.record(
-            session,
-            "exchange.command.completed",
-            ExchangeTrace::CommandCompleted {
-                command_id: record.request.id.as_str(),
-                sequence: record.sequence,
-                revision: record.state.revision(),
-                update_step: step,
-                succeeded: completion.is_ok(),
-            },
-        );
-        let log = CommandResponseLog {
-            id: &record.request.id,
-            trace,
-            session,
-            step,
-        };
-        let mut failure = None;
         for reply in self.waiters {
-            if failure.is_some() {
-                log.send_unretained(reply, Err(ExecuteCommandError::OutcomeUncommitted));
-                continue;
-            }
-            if let Err(error) = log.send(
-                journal,
-                reply,
-                completion.clone().map_err(ExecuteCommandError::Failed),
-            ) {
-                failure.get_or_insert(error);
-            }
+            let _ = reply.send(completion.clone().map_err(ExecuteCommandError::Failed));
         }
-        failure.map_or(Ok(()), Err)
+        Ok(())
     }
 
     /// Release observers after storage failure without retrying the unavailable journal per waiter.
     fn fail_observers(
         self,
         error: ExecuteCommandError,
-        trace: &forge_trace::TraceStore,
-        session: &str,
-        step: u64,
     ) {
-        let log = CommandResponseLog {
-            id: &self.record.request.id,
-            trace,
-            session,
-            step,
-        };
         for reply in self.waiters {
-            log.send_unretained(reply, Err(error.clone()));
+            let _ = reply.send(Err(error.clone()));
         }
     }
 }
@@ -691,65 +484,4 @@ pub(super) enum QueueAvailability {
     Open,
     Closing,
     StorageUnavailable,
-}
-
-/// Correlate every response attempt, including replay, admission rejection, and lost observation.
-#[derive(Clone, Copy)]
-struct CommandResponseLog<'scope> {
-    /// Immutable identity received from the caller.
-    id: &'scope CommandId,
-    /// Session trace retaining structured completion/response observations.
-    trace: &'scope forge_trace::TraceStore,
-    /// Session containing the command's identity and FIFO sequence.
-    session: &'scope str,
-    /// Owner update step consuming or resolving this observer.
-    step: u64,
-}
-
-impl CommandResponseLog<'_> {
-    /// Notify one observer and record its exact identity even if the receiver was dropped.
-    fn send(
-        self,
-        journal: &mut CommandJournal,
-        reply: CommandReply,
-        result: Result<CommandResult, ExecuteCommandError>,
-    ) -> Result<(), CommandJournalError> {
-        let persisted = journal.append_core(CoreRecord::CommandResponded {
-            command: self.id.clone(),
-            outcome: CoreOutcome::response(&result),
-        });
-        let result = if persisted.is_ok() {
-            result
-        } else {
-            Err(ExecuteCommandError::OutcomeUncommitted)
-        };
-        self.send_unretained(reply, result);
-        persisted.map(|_| ())
-    }
-
-    /// Publish an explicitly uncertified response without blocking required control progress on failed storage.
-    fn send_unretained(
-        self,
-        reply: CommandReply,
-        result: Result<CommandResult, ExecuteCommandError>,
-    ) {
-        let (sequence, revision) = match &result {
-            Ok(result) => (Some(result.sequence), Some(result.revision)),
-            Err(_) => (None, None),
-        };
-        let code = result.as_ref().err().map(ExecuteCommandError::code);
-        let observed = reply.send(result).is_ok();
-        self.trace.record(
-            self.session,
-            "exchange.command.response",
-            ExchangeTrace::CommandResponse {
-                command_id: self.id.as_str(),
-                sequence,
-                revision,
-                update_step: self.step,
-                error_code: code,
-                observed,
-            },
-        );
-    }
 }

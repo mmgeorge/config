@@ -1149,8 +1149,6 @@ impl HarnessBroker {
             .as_ref()
             .and_then(|task| task.entry.as_ref())
             .map(|entry| entry.id.clone());
-        self.trace
-            .record(&self.session.id, "model.requested", &request);
         Ok(ForegroundProviderContext {
             request,
             repository_lease,

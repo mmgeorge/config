@@ -215,10 +215,8 @@ impl Drop for RepositoryReservation {
             if let Some(level) = state.levels.iter_mut().find(|level| level.id == self.id) {
                 level.live = false;
             }
-            if state.levels.first().is_some_and(|level| !level.live)
-                && let Err(error) = self.core.journal().collecting()
-            {
-                tracing::error!(error = %error, "failed to record repository collection");
+            if state.levels.first().is_some_and(|level| !level.live) {
+                let _ = self.core.journal().collecting();
             }
             state.collect_retired();
         }

@@ -16,7 +16,6 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -44,27 +43,6 @@ impl ExchangeDriver {
                 let mut stop_failed = false;
                 match phase {
                     CancellationCleanupPhase::Native(outcome) => {
-                        let record = crate::exchange::core_log::CoreRecord::TransitionCommitted {
-                            command: Some(command_id.clone()),
-                            invocation: None,
-                            kind: if outcome.is_ok() {
-                                crate::exchange::core_log::CoreTransitionKind::CollectionCompleted
-                            } else {
-                                crate::exchange::core_log::CoreTransitionKind::CollectionFailed
-                            },
-                            outcome: if outcome.is_ok() {
-                                crate::exchange::core_log::CoreOutcome::Succeeded
-                            } else {
-                                crate::exchange::core_log::CoreOutcome::ObservationLost
-                            },
-                        };
-                        if record_owner_core(&mut self.commands, record, trace, session_id, step)
-                            .is_err()
-                        {
-                            self.execution_fail(services);
-                            *retained_cancellation = Some(retained);
-                            return WakeEnd::RestartStep;
-                        }
                         let facts = retained.apply_compaction_facts(&mut *broker.lock().await);
                         match facts {
                             Ok(updates) => {
@@ -77,17 +55,7 @@ impl ExchangeDriver {
                                 )
                                 .await
                             }
-                            Err(error) => {
-                                trace.record(
-                                    session_id,
-                                    "exchange.stop.history_commit_failed",
-                                    ExchangeTrace::CommandFailure {
-                                        command_id: command_id.as_str(),
-                                        update_step: step,
-                                        reason: error.to_string(),
-                                    },
-                                );
-                            }
+                            Err(_) => {}
                         }
                         // The turn hears both results: a turn that waits for this collection
                         // before it settles would otherwise wait forever on a failed one, and
@@ -103,15 +71,6 @@ impl ExchangeDriver {
                             Ok(()) => retained.apply_collected(&mut *broker.lock().await),
                             Err(_) => Err(TransitionFailure::Uncertain),
                         };
-                        trace.record(
-                            session_id,
-                            "exchange.stop.finished",
-                            ExchangeTrace::Stopped {
-                                command_id: command_id.as_str(),
-                                update_step: step,
-                                succeeded: outcome.is_ok(),
-                            },
-                        );
                         let collected = outcome.is_ok();
                         if let Ok(events) = outcome {
                             publish_control(events, None, env.context(step), &command_id);
@@ -126,17 +85,7 @@ impl ExchangeDriver {
                         });
                     }
                     CancellationCleanupPhase::HostDrained { collected } => {
-                        if let Err(error) = retained.abandon_settlement(&mut *broker.lock().await) {
-                            trace.record(
-                                session_id,
-                                "exchange.stop.settlement_release_failed",
-                                ExchangeTrace::CommandFailure {
-                                    command_id: command_id.as_str(),
-                                    update_step: step,
-                                    reason: error.to_string(),
-                                },
-                            );
-                        }
+                        let _ = retained.abandon_settlement(&mut *broker.lock().await);
                         retained.release_legacy_control();
                         *retained_cancellation = Some(retained);
                         if matches!(self.execution_state, ExecutionState::Stopping) {
@@ -191,7 +140,6 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -230,15 +178,6 @@ impl ExchangeDriver {
                         services.publications.expedite_document();
                     }
                     Err(error) => {
-                        trace.record(
-                            session_id,
-                            "exchange.rollback.recovery_failed",
-                            ExchangeTrace::StopFailure {
-                                command_id: id.as_str(),
-                                error_code: error.code(),
-                                update_step: step,
-                            },
-                        );
                         self.execution_fail(services);
                         retained_rollbacks.push(recovery);
                         return WakeEnd::RestartStep;
@@ -249,11 +188,6 @@ impl ExchangeDriver {
             }
             Some(Err(_)) => {
                 self.execution_fail(services);
-                trace.record(
-                    session_id,
-                    "exchange.rollback.recovery_observation_lost",
-                    ExchangeTrace::Step { update_step: step },
-                );
             }
             None => {}
         }
@@ -273,7 +207,6 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -311,15 +244,6 @@ impl ExchangeDriver {
                                 !self.commands.storage_unavailable()
                             }
                             Err(error) => {
-                                trace.record(
-                                    session_id,
-                                    "exchange.input.stop_fact_commit_failed",
-                                    ExchangeTrace::InputError {
-                                        input_id: input.id.as_str(),
-                                        update_step: step,
-                                        reason: error.to_string(),
-                                    },
-                                );
                                 false
                             }
                         };
@@ -343,7 +267,6 @@ impl ExchangeDriver {
                                 events,
                                 collected.work.messages.as_ref(),
                                 services,
-                                trace,
                                 session_id,
                                 input,
                                 step,

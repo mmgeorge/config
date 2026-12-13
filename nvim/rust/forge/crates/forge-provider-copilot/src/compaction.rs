@@ -78,7 +78,6 @@ impl CompactionMonitor {
         session: &std::sync::Arc<super::handle::CopilotSession>,
         subscription_state: CompactionSubscription,
         turn_event: Arc<CopilotTurnEvent>,
-        trace: Arc<dyn forge_provider_api::trace::ProviderTrace>,
         harness_session_id: String,
     ) -> Self {
         let subscription = super::event_stream::SessionEventStream::new(
@@ -89,7 +88,6 @@ impl CompactionMonitor {
                     "session.compaction_start" | "session.compaction_complete"
                 )
             },
-            trace.clone(),
             harness_session_id.clone(),
         );
         Self::from_stream(
@@ -97,7 +95,6 @@ impl CompactionMonitor {
             session.inner.id().to_string(),
             subscription_state,
             turn_event,
-            trace,
             harness_session_id,
         )
     }
@@ -108,7 +105,6 @@ impl CompactionMonitor {
         thread_id: String,
         subscription_state: CompactionSubscription,
         _turn_event: Arc<CopilotTurnEvent>,
-        _trace: Arc<dyn forge_provider_api::trace::ProviderTrace>,
         _harness_session_id: String,
     ) -> Self {
         let manual = Arc::clone(&subscription_state.manual);

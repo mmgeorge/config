@@ -28,43 +28,8 @@ use support::{credit, initialize, result, routed};
 static BROKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(serde::Deserialize)]
-#[serde(tag = "event")]
-enum BackgroundTrace {
-    #[serde(rename = "provider.startup.failed")]
-    Startup {
-        session_id: String,
-        payload: StartupFailure,
-    },
-    #[serde(rename = "isolated.generation.failed")]
-    Generation { payload: GenerationFailure },
-    #[serde(other)]
-    Other,
-}
-
-#[derive(serde::Deserialize)]
-struct StartupFailure {
-    request_id: u64,
-    process_id: u64,
-    operation_id: String,
-    error: String,
-}
-
-#[derive(serde::Deserialize)]
-struct GenerationFailure {
-    request_id: u64,
-}
-
-#[derive(serde::Deserialize)]
-struct HostTrace {
+struct TraceEvent {
     event: String,
-    payload: HostFields,
-}
-
-#[derive(serde::Deserialize)]
-struct HostFields {
-    method: Option<String>,
-    elapsed_ms: Option<f64>,
-    level: Option<String>,
 }
 
 struct BrokerProcess {
@@ -199,15 +164,15 @@ fn serial_test() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Keep Background preparation diagnostics after its failed runtime releases the last writer.
+/// Surface a missing Copilot executable to the background caller even without a session.
 #[test]
-fn background_model_failure_retains_native_cause_and_request_identity() {
+fn background_copilot_failure_reaches_caller_without_session() {
     verify_background_failure_logs(None, BackgroundFailureProvider::Copilot);
 }
 
-/// Route diagnostics to their owning Background root rather than the interactive writer.
+/// Keep a background startup failure out of an interactive session's log.
 #[test]
-fn background_model_failure_isolates_logging_roots() {
+fn background_copilot_failure_keeps_interactive_log_private() {
     let interactive_data = tempfile::tempdir().unwrap();
     verify_background_failure_logs(
         Some(interactive_data.path()),
@@ -307,42 +272,24 @@ fn verify_background_failure_logs(
     assert!(broker.read_response(42).error().is_none());
     assert!(broker.child.wait().unwrap().success());
     let path = forge_harness::storage::state::directory(data.path()).join("harness-trace.jsonl");
-    let contents = std::fs::read_to_string(path).unwrap();
-    let records = contents
-        .lines()
-        .map(|line| forge_protocol::codec::from_str::<BackgroundTrace>(line).unwrap())
-        .collect::<Vec<_>>();
-    for request_id in [41, 43] {
-        let (session_id, failure) = records
-            .iter()
-            .find_map(|record| match record {
-                BackgroundTrace::Startup {
-                    session_id,
-                    payload,
-                } if payload.request_id == request_id => Some((session_id, payload)),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing native startup diagnostic: {contents}"));
-        assert!(!failure.error.is_empty());
-        if let BackgroundFailureProvider::Codex = provider {
-            let native_error = &failure.error;
-            assert!(native_error.contains("os error"), "{native_error}");
-            assert!(
-                native_error.contains(missing_program.to_string_lossy().as_ref()),
-                "{native_error}"
-            );
-        }
-        assert!(failure.process_id > 0);
-        assert!(!failure.operation_id.is_empty());
-        assert_ne!(session_id, "global");
-        assert!(records.iter().any(|record|matches!(record,BackgroundTrace::Generation {payload} if payload.request_id==request_id)), "{contents}");
-    }
+    let contents = read_optional_log(&path);
+    assert!(!contents.contains("provider.startup.failed"), "{contents}");
+    assert!(!contents.contains("isolated.generation.failed"), "{contents}");
     assert!(!contents.contains("Background fixture"));
     if let Some(interactive_data) = interactive_data {
         let path =
             forge_harness::storage::state::directory(interactive_data).join("harness-trace.jsonl");
-        let contents = std::fs::read_to_string(path).unwrap();
+        let contents = read_optional_log(&path);
         assert!(!contents.contains("provider.startup.failed"), "{contents}");
+    }
+}
+
+/// A writer that received no events may never create the log.
+fn read_optional_log(path: &Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("read {}: {error}", path.display()),
     }
 }
 
@@ -395,25 +342,18 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
             forge_harness::exchange::ExchangeState::Cancelled
         );
     }
-    let path = forge_harness::storage::state::directory(data.path()).join("harness-trace.jsonl");
-    let contents = std::fs::read_to_string(path).unwrap();
-    let records = contents
+    let trace_path =
+        forge_harness::storage::state::directory(data.path()).join("harness-trace.jsonl");
+    let trace_contents = read_optional_log(&trace_path);
+    let trace_events = trace_contents
         .lines()
-        .map(|line| forge_protocol::codec::from_str::<HostTrace>(line).unwrap())
+        .map(|line| forge_protocol::codec::from_str::<TraceEvent>(line).unwrap())
         .collect::<Vec<_>>();
-    assert!(records.iter().any(|record| record.event == "ipc.started"
-        && record.payload.method.as_deref() == Some("session.active.prompt.submit")));
+    assert!(trace_events.iter().all(|record| !record.event.starts_with("ipc.")));
     assert!(
-        records
-            .iter()
-            .any(|record| record.event == "ipc.completed" && record.payload.elapsed_ms.is_some())
+        !trace_contents.contains("first active turn")
+            && !trace_contents.contains("second active turn")
     );
-    assert!(
-        records
-            .iter()
-            .all(|record| record.payload.level.as_deref() != Some("trace"))
-    );
-    assert!(!contents.contains("first active turn") && !contents.contains("second active turn"));
 }
 
 #[test]

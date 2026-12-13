@@ -96,9 +96,6 @@ impl VitestAdapter {
         tokio::select! {
             biased;
             result = &mut stream => {
-                tracing::info!(target: "forge::harness", event_name = "check.vitest.reporter_finished",
-                    log = %context.scratch.display(), succeeded = result.is_ok(),
-                    "Vitest reporter finished before process collection");
                 if result.is_err() {
                     process.cancel();
                 }
@@ -107,9 +104,6 @@ impl VitestAdapter {
                 exited
             }
             exited = process.collect() => {
-                tracing::info!(target: "forge::harness", event_name = "check.vitest.process_collected",
-                    log = %context.scratch.display(), succeeded = exited.is_ok(),
-                    "Vitest process collection finished before reporter EOF");
                 let exited = exited?;
                 // A failed launch may never connect. A finished CLI cannot supply new events,
                 // but the socket may still have buffered records to drain.
@@ -192,8 +186,6 @@ async fn events_read(
             .await
             .map_err(AdapterError::Process)?;
         if count == 0 {
-            tracing::info!(target: "forge::harness", event_name = "check.vitest.reporter_eof",
-                log = %context.scratch.display(), "Vitest reporter socket reached EOF");
             break;
         }
         decoder.push(&bytes[..count], |record| match record {
@@ -202,12 +194,7 @@ async fn events_read(
                 Ok(())
             }
             ReporterRecord::Event(event) if connected => {
-                let complete = matches!(&event, TestEvent::Complete);
                 events.accept(event)?;
-                if complete {
-                    tracing::info!(target: "forge::harness", event_name = "check.vitest.reporter_complete",
-                        log = %context.scratch.display(), "Accepted Vitest reporter completion");
-                }
                 context.processes.watchdog().update();
                 Ok(())
             }
@@ -318,7 +305,6 @@ mod tests {
             CheckCategory::Test,
             stopped,
             Instant::now() + Duration::from_secs(3),
-            directory.path().join("test.log"),
         );
         let context = AdapterContext {
             workspace: directory.path(),

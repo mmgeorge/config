@@ -1734,10 +1734,6 @@ impl ClaudeProvider {
                 // Every wait the interrupt reaches is bounded, so a turn still unsettled here is
                 // held by something the adapter cannot name. Invalidating the binding fails the
                 // stop, and Harness restarts the provider instead of staying `Stopping`.
-                tracing::error!(
-                    grace_ms = INTERRUPT_SETTLEMENT_GRACE.as_millis() as u64,
-                    "Claude turn did not settle after its interrupt"
-                );
                 session.invalidate(unanswered_interrupt()).await;
                 Err(unanswered_interrupt())
             }
@@ -1967,13 +1963,6 @@ async fn reconcile_or_release_stopped_input(
 ) -> Result<(), ProviderError> {
     match reconcile_stopped_input(conversation, journal, operation).await {
         Err(error) if repair_unproven(&error) => {
-            tracing::warn!(
-                target: "forge::provider",
-                event_name = "provider.claude.repair_released",
-                operation = ?operation,
-                error = %error,
-                "Claude kept a stopped input that its repair could not prove; history is left uncut"
-            );
             journal
                 .clear()
                 .map_err(|cause| super::recovery::failure(operation, cause))
@@ -2122,9 +2111,6 @@ async fn rewind_by_resume(
 ) -> Result<String, ProviderError> {
     const OPERATION: ProviderOperation = ProviderOperation::ThreadRewind;
     let session_id = session.conversation.id().to_owned();
-    tracing::info!(target: "forge::provider", event_name = "provider.rewind.requested",
-        provider = "claude", session_id = %session_id, resume_at = %resume_at,
-        drops_turn = ?drops_turn);
     let rewound = session
         .conversation
         .restart(

@@ -322,23 +322,9 @@ impl AgentRuntime {
                     let Err(first) = self.collect_child().await else {
                         return (None, None);
                     };
-                    tracing::dispatcher::with_default(&self.trace.dispatch(), || {
-                        tracing::warn!(target: "forge::provider", event_name = "agent.cleanup_failed",
-                            session_id = self.assignment_owner.session_id().as_str(),
-                            agent_id = self.assignment_owner.agent_id().as_str(),
-                            task_id = %self.task_id, provider = %self.provider.descriptor().kind,
-                            error = %first);
-                    });
                     // Closing a joined driver can return its original observation failure once.
                     // Recheck all owners before deciding that the child still holds a slot.
                     let retained = self.collect_child().await.err();
-                    tracing::dispatcher::with_default(&self.trace.dispatch(), || {
-                        tracing::warn!(target: "forge::provider", event_name = "agent.cleanup_retry",
-                            session_id = self.assignment_owner.session_id().as_str(),
-                            agent_id = self.assignment_owner.agent_id().as_str(),
-                            task_id = %self.task_id, provider = %self.provider.descriptor().kind,
-                            collected = retained.is_none(), retry_error = retained.as_deref());
-                    });
                     (Some(first), retained)
                 })
                 .await;
@@ -356,7 +342,7 @@ impl AgentRuntime {
                 {
                     output = Err(anyhow::Error::msg(first));
                 }
-                Ok(retained.map(|_| "Child shutdown is still unconfirmed after retry. See agent.cleanup_retry in the session log.".to_owned()))
+                Ok(retained.map(|_| "Child shutdown is still unconfirmed after retry.".to_owned()))
             }
             Err(error) => Err(error),
         };

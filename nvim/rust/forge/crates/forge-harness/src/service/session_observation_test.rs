@@ -30,7 +30,6 @@ fn install_observation_provider(
     let provider = crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),
-        broker.trace.clone(),
         native.clone(),
     );
     broker.set_provider_for_test(provider.clone());

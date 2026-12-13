@@ -24,7 +24,6 @@ impl ExchangeDriver {
         ready_wake: &Option<DriverWake>,
     ) -> StepGate {
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -34,7 +33,6 @@ impl ExchangeDriver {
             foreground,
             deferred_publications,
             retained_cancellation,
-            failed_work,
             steering_ready,
             automatic_action,
             ..
@@ -44,27 +42,7 @@ impl ExchangeDriver {
             runtime.run_effects(ForegroundEffectGate::CollectionOnly);
         }
         if ready_wake.is_none() && admission.finish_shutdown {
-            if let Some(FailedWork::Turn(runtime)) = failed_work.as_ref() {
-                trace.record(
-                    session_id,
-                    "exchange.failed_work.retained",
-                    ExchangeTrace::Work {
-                        work_id: runtime.id,
-                        update_step: step,
-                    },
-                );
-            }
-            self.commands.close(trace, session_id, step);
-            if !deferred_publications.updates.is_empty() {
-                trace.record(
-                    session_id,
-                    "exchange.publication.shutdown_uncommitted",
-                    ExchangeTrace::Deferred {
-                        remaining_updates: deferred_publications.updates.len(),
-                        update_step: step,
-                    },
-                );
-            }
+            self.commands.close(session_id, step);
             drop(retained_cancellation.take());
             return StepGate::Exit;
         }
@@ -122,7 +100,6 @@ impl ExchangeDriver {
         refresh_idle_status(
             &mut *env.broker.lock().await,
             &env.services,
-            &env.trace,
             &env.session_id,
             step,
             "compaction_wait",
@@ -141,7 +118,6 @@ impl ExchangeDriver {
     ) {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -150,14 +126,6 @@ impl ExchangeDriver {
             && self.admission(services, state, closed).start_turn
             && let Some(prepared) = state.pending.pop_front()
         {
-            trace.record(
-                session_id,
-                "exchange.turn.started",
-                ExchangeTrace::Work {
-                    work_id: prepared.id,
-                    update_step: step,
-                },
-            );
             state.foreground = Some(if closed {
                 ActiveTurn::stopping(prepared, services.publications.clone())
             } else {
@@ -189,7 +157,6 @@ impl ExchangeDriver {
     ) {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -236,27 +203,11 @@ impl ExchangeDriver {
                                 Err(ExecuteCommandError::QueueFull) => {}
                                 Err(error) => {
                                     self.deferred_configuration = None;
-                                    trace.record(
-                                        session_id,
-                                        "exchange.configuration.retry_failed",
-                                        ExchangeTrace::StepFailure {
-                                            update_step: step,
-                                            reason: error.to_string(),
-                                        },
-                                    );
                                 }
                             }
                         }
                         Err(error) => {
-                            trace.record(
-                                session_id,
-                                "exchange.configuration.retry_failed",
-                                ExchangeTrace::StepFailure {
-                                    update_step: step,
-                                    reason: error.to_string(),
-                                },
-                            );
-                            self.commands.retention_failed(trace, session_id, step);
+                            self.commands.retention_failed(session_id, step);
                         }
                     }
                 }
@@ -298,17 +249,8 @@ impl ExchangeDriver {
             .lock()
             .await
             .owner_fail_parked_exchange(&reason, target.as_ref());
-        match released {
-            Ok(events) => publish_control(events, None, env.context(step), &command),
-            Err(error) => env.trace.record(
-                &env.session_id,
-                "exchange.parked_release_failed",
-                ExchangeTrace::CommandFailure {
-                    command_id: command.as_str(),
-                    update_step: step,
-                    reason: error.to_string(),
-                },
-            ),
+        if let Ok(events) = released {
+            publish_control(events, None, env.context(step), &command);
         }
     }
 
@@ -322,7 +264,6 @@ impl ExchangeDriver {
         closed: bool,
     ) {
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -366,7 +307,6 @@ impl ExchangeDriver {
                 admission,
                 services,
                 &mut self.question_waits,
-                trace,
                 session_id,
                 step,
             ) {
@@ -387,7 +327,6 @@ impl ExchangeDriver {
         command_at_entry: bool,
     ) {
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -405,7 +344,7 @@ impl ExchangeDriver {
             && admission.start_command
             && let Some(queued) =
                 self.commands
-                    .start(admission.bypass_stop.as_ref(), trace, session_id, step)
+                    .start(admission.bypass_stop.as_ref(), session_id, step)
         {
             // A fatal owner never reopens execution, so every command fails at once with the
             // owner's failure instead of waiting for a recovery that will not come.
@@ -421,15 +360,8 @@ impl ExchangeDriver {
                     )
                 };
                 self.commands
-                    .finish(queued, Err(failure), trace, session_id, step);
+                    .finish(queued, Err(failure), session_id, step);
             } else {
-                let record = crate::exchange::core_log::CoreRecord::OperationStarted {
-                    operation: crate::exchange::core_log::CoreOperation::Command {
-                        command: queued.record.request.id.clone(),
-                        kind: (&queued.record.request.command).into(),
-                    },
-                };
-                if record_owner_core(&mut self.commands, record, trace, session_id, step).is_ok() {
                     if matches!(
                         &queued.record.request.command,
                         Command::ConfigureSession(
@@ -482,7 +414,6 @@ impl ExchangeDriver {
                             Ok(CommandOutcome::Cancelled(
                                 crate::exchange::command::CancellationOutcome::NoWork,
                             )),
-                            trace,
                             session_id,
                             step,
                         );
@@ -498,11 +429,6 @@ impl ExchangeDriver {
                         return;
                     }
                     *command = Some(ActiveCommand::start(queued, services));
-                } else {
-                    let mut queued = queued;
-                    self.commands
-                        .lose_observation(&mut queued, trace, session_id, step);
-                }
             }
         }
     }
@@ -522,7 +448,6 @@ impl ExchangeDriver {
         let DriverEnv {
             broker,
             services,
-            trace,
             session_id,
             ..
         } = env;
@@ -603,26 +528,6 @@ impl ExchangeDriver {
                     || task_has_work
                     || broker.exchange_waits_for_deliverables()?);
             if stops_work {
-                // The trace store keeps only allowlisted scalar fields, so the choice between
-                // interrupt and termination goes into `route`, the send's progress into
-                // `stage`, and every blocker of an interrupt into `kind`.
-                let foreground = state.foreground.as_ref();
-                let blockers = [(child_work, "child_work")]
-                    .into_iter()
-                    .filter_map(|(blocks, name)| blocks.then_some(name))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                trace.record(
-                    session_id,
-                    "exchange.stop.path",
-                    ExchangeTrace::StopPath {
-                        update_step: step,
-                        route: if interrupt { "interrupt" } else { "terminate" },
-                        kind: blockers,
-                        stage: foreground
-                            .map(|runtime| format!("{:?}", runtime.transaction.dispatch_stage())),
-                    },
-                );
                 if provider_work || child_work {
                     services.cancellation.request();
                     let hold = services.children.begin_quiescence();
@@ -807,19 +712,14 @@ impl ExchangeDriver {
             .is_some_and(|(_, children)| children.is_empty());
         let mut engine = None;
         if quiescence.is_some() {
-            match broker
+            if let Ok(Some(actor)) = broker
                 .execution_registry()
                 .existing_owner(&crate::provider::ThreadOwner::root(session_id))
             {
-                // An interrupted actor keeps running. Only a Stop that also ends child agents
-                // fences it, because that Stop terminates the provider.
-                Ok(Some(actor)) if interrupt => engine = Some(actor),
-                Ok(Some(actor)) => actor.begin_forced_stop(),
-                // No actor means no turn reached the provider, so there is nothing to
-                // interrupt and nothing to terminate.
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::error!(session_id, %error, "could not read the stopped execution actor")
+                if interrupt {
+                    engine = Some(actor);
+                } else {
+                    actor.begin_forced_stop();
                 }
             }
         }
@@ -854,7 +754,6 @@ impl ExchangeDriver {
                 },
                 services.permissions.clone(),
                 session_id.clone(),
-                trace.clone(),
             ));
         }
         let mut cleanup_events = Vec::new();
@@ -871,7 +770,6 @@ impl ExchangeDriver {
                 self.commands.finish(
                     interrupted,
                     Err(CommandFailure::Interrupted),
-                    trace,
                     session_id,
                     step,
                 );
@@ -929,14 +827,13 @@ impl ExchangeDriver {
                 publish_control(cleanup_events, None, env.context(step), &id);
                 if let Some(failure) = error.downcast_ref::<CommandFailure>() {
                     self.commands
-                        .finish(queued, Err(failure.clone()), trace, session_id, step);
+                        .finish(queued, Err(failure.clone()), session_id, step);
                     return;
                 }
                 if let Some(failure) = error.downcast_ref::<TaskCommandFailure>() {
                     self.commands.finish(
                         queued,
                         Err(CommandFailure::Task(failure.clone())),
-                        trace,
                         session_id,
                         step,
                     );
@@ -965,10 +862,9 @@ impl ExchangeDriver {
                 env.context(step),
             )
         {
-            tracing::error!(session_id, %error, "could not publish Stop activity");
         }
         self.commands
-            .finish(queued, Ok(outcome), trace, session_id, step);
+            .finish(queued, Ok(outcome), session_id, step);
     }
 
     /// Advance a provider restart once the owner is idle.
@@ -982,7 +878,6 @@ impl ExchangeDriver {
     ) {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -996,14 +891,6 @@ impl ExchangeDriver {
                 .observation_recovery
                 .request_after_failure(services.observer.session_events())
         {
-            trace.record(
-                session_id,
-                "exchange.restart.requested",
-                ExchangeTrace::Restart {
-                    update_step: step,
-                    kind: "observation_closed",
-                },
-            );
         }
         if self.observation_recovery.active() {
             let progress = if self.commands.storage_unavailable() {
@@ -1053,7 +940,6 @@ impl ExchangeDriver {
     ) {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -1067,69 +953,14 @@ impl ExchangeDriver {
             ..
         } = state;
         if !closed && !self.commands.storage_unavailable() {
-            match self
-                .question_inputs
-                .update(services, command_messages.as_ref())
-            {
-                Ok(Some(progress)) => {
-                    trace.record(
-                        session_id,
-                        "exchange.question_input.applied",
-                        ExchangeTrace::QuestionInput {
-                            question_revision: progress.revision,
-                            update_step: step,
-                        },
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    trace.record(
-                        session_id,
-                        "exchange.question_input.failed",
-                        ExchangeTrace::QuestionInputFailure {
-                            error_code: error.code(),
-                            reason: error.to_string(),
-                            update_step: step,
-                        },
-                    );
-                }
-            }
+            let _ = self.question_inputs.update(services, command_messages.as_ref());
         }
         let publication_transport = self
             .reconnect_requests
             .is_empty()
             .then_some(command_messages.as_ref())
             .flatten();
-        match publication_delivery.update(&services.publications, publication_transport) {
-            Ok(Some(progress)) => {
-                use crate::exchange::publication::PublicationProgress;
-                let (sequence, delivery) = match progress {
-                    PublicationProgress::Offering(sequence) => (sequence, "offering"),
-                    PublicationProgress::Admitted(sequence) => (sequence, "admitted"),
-                    PublicationProgress::Uncertain(sequence) => (sequence, "uncertain"),
-                };
-                trace.record(
-                    session_id,
-                    "exchange.publication.delivery",
-                    ExchangeTrace::Delivery {
-                        publication_sequence: sequence.get(),
-                        delivery,
-                        update_step: step,
-                    },
-                );
-            }
-            Ok(None) => {}
-            Err(error) => {
-                trace.record(
-                    session_id,
-                    "exchange.publication.delivery_failed",
-                    ExchangeTrace::StepFailure {
-                        update_step: step,
-                        reason: error.to_string(),
-                    },
-                );
-            }
-        }
+        let _ = publication_delivery.update(&services.publications, publication_transport);
         self.advance_reconnect(broker, env.context(step)).await;
         if steering_ready.is_none()
             && !matches!(
@@ -1167,16 +998,8 @@ impl ExchangeDriver {
         let Some(failure) = env.services.history.failure(&scope) else {
             return;
         };
-        env.trace.record(
-            &env.session_id,
-            "exchange.storage.write_behind_failed",
-            ExchangeTrace::StepFailure {
-                update_step: step,
-                reason: failure.to_string(),
-            },
-        );
         self.commands
-            .retention_failed(&env.trace, &env.session_id, step);
+            .retention_failed(&env.session_id, step);
         env.services.execution.close();
     }
 
@@ -1193,7 +1016,6 @@ impl ExchangeDriver {
     ) {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -1217,7 +1039,7 @@ impl ExchangeDriver {
             && let Some(command) = command.as_mut()
         {
             self.commands
-                .lose_observation(command.queued_mut(), trace, session_id, step);
+                .lose_observation(command.queued_mut(), session_id, step);
         }
         if self.commands.storage_unavailable()
             && let Some(mut runtime) = foreground.take()
@@ -1257,7 +1079,6 @@ impl ExchangeDriver {
                 ForegroundRetirement::Interrupt,
                 permissions,
                 session_id.clone(),
-                trace.clone(),
             ));
         }
         if self.commands.storage_unavailable() {
@@ -1287,7 +1108,6 @@ impl ExchangeDriver {
                     crate::exchange::question_tool::QuestionToolAdmission::Closed,
                     services,
                     &mut self.question_waits,
-                    trace,
                     session_id,
                     step,
                 );
@@ -1303,7 +1123,6 @@ impl ExchangeDriver {
         step: u64,
     ) {
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -1315,22 +1134,13 @@ impl ExchangeDriver {
             ..
         } = state;
         if services.publications.storage_failed() {
-            self.commands.retention_failed(trace, session_id, step);
+            self.commands.retention_failed(session_id, step);
         }
         if services.publications.has_recovery()
             && publication_recovery_at
                 .is_none_or(|deadline| tokio::time::Instant::now() >= deadline)
         {
-            if let Err(error) = services.publications.retry_recovery() {
-                trace.record(
-                    session_id,
-                    "exchange.publication.recovery_failed",
-                    ExchangeTrace::StepFailure {
-                        reason: error.to_string(),
-                        update_step: step,
-                    },
-                );
-            }
+            let _ = services.publications.retry_recovery();
             *publication_recovery_at = services
                 .publications
                 .has_recovery()
@@ -1432,7 +1242,6 @@ impl ExchangeDriver {
             self.execution_fail(&env.services);
         }
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -1490,16 +1299,8 @@ impl ExchangeDriver {
             command_messages.as_ref(),
             env.context(step),
         ) {
-            self.commands.retention_failed(trace, session_id, step);
+            self.commands.retention_failed(session_id, step);
             services.execution.close();
-            trace.record(
-                session_id,
-                "exchange.activity.publication_failed",
-                ExchangeTrace::StepFailure {
-                    reason: error.to_string(),
-                    update_step: step,
-                },
-            );
         }
         if closed && command.is_none() && shutdown.is_none() && !self.observation_recovery.active()
         {
@@ -1518,22 +1319,12 @@ impl ExchangeDriver {
         }
         if let Err(error) = self
             .question_waits
-            .update(services, trace, session_id, step)
+            .update(services, session_id, step)
         {
             if error.error().requires_storage_fence() {
-                self.commands.retention_failed(trace, session_id, step);
+                self.commands.retention_failed(session_id, step);
                 services.execution.close();
             }
-            trace.record(
-                session_id,
-                "exchange.question_wait.retirement_failed",
-                ExchangeTrace::RetirementFailure {
-                    wait_id: error.wait_id().to_string(),
-                    error_code: error.error().code(),
-                    reason: error.to_string(),
-                    update_step: step,
-                },
-            );
         }
     }
 }

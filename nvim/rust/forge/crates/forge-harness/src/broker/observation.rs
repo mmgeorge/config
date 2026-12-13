@@ -144,7 +144,6 @@ pub(crate) struct BrokerObserver {
     pub(super) permission_store: Arc<RwLock<PermissionStore>>,
     pub(super) agent_coordinator: Arc<crate::agent::AgentCoordinator>,
     pub(super) check_runner: Arc<crate::checks::CheckSupervisor>,
-    pub(super) trace: Arc<TraceStore>,
 }
 
 /// Root binding that receives committed names for this session.
@@ -732,13 +731,6 @@ impl BrokerObserver {
             }
             _ => None,
         };
-        if let Some(plan) = active_plan.as_ref() {
-            self.trace.record(
-                &source_session.id,
-                "snapshot_plan_state",
-                plan_trace_fields(plan),
-            );
-        }
         let questions = self.questions.snapshot()?;
         let check_snapshot = self.check_runner.snapshot()?;
         let mut check_history = check_snapshot.history;
@@ -979,17 +971,6 @@ impl BrokerObserver {
             .hand_off_phase(task, status)?
             .blocked_by(task)
             .preparing_fork(&source_session.provider_fork_state);
-        self.trace.record(&source_session.id, "status_projected", {
-            #[derive(Serialize)]
-            struct StatusProjection<'a> {
-                session_id: &'a str,
-                status: &'a crate::session::state_machine::SessionPhase,
-            }
-            StatusProjection {
-                session_id: &source_session.id,
-                status: &status,
-            }
-        });
 
         let agent_exchange_list = if resident.is_some() {
             Vec::new()

@@ -3,21 +3,11 @@ use anyhow::Result;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
-#[derive(serde::Serialize)]
-struct DeliveryFailure {
-    error: String,
-}
-
-#[derive(serde::Serialize)]
-struct WorkerClosed {}
-
 /// Coalesces view invalidations without retaining a completed run's transport.
 pub(super) struct CheckNotification {
     pending: Arc<std::sync::Mutex<PendingNotice>>,
     wake: tokio::sync::mpsc::Sender<()>,
     _worker: JoinHandle<()>,
-    trace: Arc<forge_trace::TraceStore>,
-    session_id: String,
 }
 
 #[derive(Default)]
@@ -32,15 +22,12 @@ struct PendingNotice {
 impl CheckNotification {
     /// Starts a delivery worker with one pending progress slot.
     pub(super) fn new(
-        trace: Arc<forge_trace::TraceStore>,
         session_id: String,
         publications: Option<Arc<crate::exchange::SessionPublications>>,
     ) -> Self {
         let pending = Arc::new(std::sync::Mutex::new(PendingNotice::default()));
         let (wake, mut receiver) = tokio::sync::mpsc::channel(1);
         let queue = Arc::clone(&pending);
-        let worker_trace = trace.clone();
-        let worker_session = session_id.clone();
         let worker = tokio::spawn(async move {
             while receiver.recv().await.is_some() {
                 let (latest, errors) = {
@@ -49,7 +36,7 @@ impl CheckNotification {
                 };
                 if let Some(publications) = &publications {
                     use crate::broker::publication::encode_session_event;
-                    let result = (|| -> Result<()> {
+                    let _ = (|| -> Result<()> {
                         let mut updates = errors
                             .into_iter()
                             .map(|(_, event)| event)
@@ -60,54 +47,21 @@ impl CheckNotification {
                         }
                         let events = updates
                             .iter()
-                            .map(|update| encode_session_event(&worker_session, update))
+                            .map(|update| encode_session_event(&session_id, update))
                             .collect::<Result<Vec<_>, _>>()?;
                         publications.publish_batch(events)?;
                         Ok(())
                     })();
-                    if let Err(error) = result {
-                        worker_trace.record(
-                            &worker_session,
-                            "checks.presentation_delivery_failed",
-                            DeliveryFailure {
-                                error: error.to_string(),
-                            },
-                        );
-                    }
                     continue;
                 }
                 for (sink, event) in errors {
-                    if let Err(error) = sink.send_wait(event).await {
-                        worker_trace.record(
-                            &worker_session,
-                            "checks.error_delivery_failed",
-                            DeliveryFailure {
-                                error: error.to_string(),
-                            },
-                        );
-                    }
+                    let _ = sink.send_wait(event).await;
                 }
                 if let Some((Some(sink), patch)) = latest {
-                    if let Err(error) = sink.send_wait(SessionUpdate::ChecksChanged).await {
-                        worker_trace.record(
-                            &worker_session,
-                            "checks.catalog_delivery_failed",
-                            DeliveryFailure {
-                                error: error.to_string(),
-                            },
-                        );
-                    }
+                    let _ = sink.send_wait(SessionUpdate::ChecksChanged).await;
                     let event = SessionUpdate::DocumentChanged { patch };
                     // Finish an admitted multipart transfer before replacing pending progress.
-                    if let Err(error) = sink.send_wait(event).await {
-                        worker_trace.record(
-                            &worker_session,
-                            "checks.presentation_delivery_failed",
-                            DeliveryFailure {
-                                error: error.to_string(),
-                            },
-                        );
-                    }
+                    let _ = sink.send_wait(event).await;
                 }
             }
         });
@@ -115,8 +69,6 @@ impl CheckNotification {
             pending,
             wake,
             _worker: worker,
-            trace,
-            session_id,
         }
     }
 
@@ -144,16 +96,7 @@ impl CheckNotification {
     }
 
     fn signal(&self) {
-        if matches!(
-            self.wake.try_send(()),
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
-        ) {
-            self.trace.record(
-                &self.session_id,
-                "checks.notification_worker_closed",
-                WorkerClosed {},
-            );
-        }
+        let _ = self.wake.try_send(());
     }
 }
 
@@ -166,12 +109,7 @@ mod tests {
     async fn standalone_notifications_preserve_errors_and_coalesce_progress() -> Result<()> {
         use crate::timeline::stream::TimelinePatch;
 
-        let root = tempfile::tempdir()?;
-        let observer = CheckNotification::new(
-            Arc::new(crate::trace::open(root.path())?),
-            "session".into(),
-            None,
-        );
+        let observer = CheckNotification::new("session".into(), None);
         let (sink, mut stream) = crate::broker::publication::channel();
         for revision in 1..=2 {
             observer.publish(

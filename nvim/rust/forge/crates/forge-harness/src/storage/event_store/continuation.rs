@@ -126,7 +126,7 @@ fn assemble(
     for (index, exchange) in exchanges.iter_mut().enumerate() {
         exchange.number = u32::try_from(index + 1).context("handoff has too many exchanges")?;
     }
-    let checks = latest_checks(connection, objects, &source.source_session_id, &exchanges)?;
+    let checks = latest_checks(connection, objects, &exchanges)?;
     let mut handoff = Handoff {
         source_session_id: source.source_session_id,
         source_name: source.source_name,
@@ -148,7 +148,6 @@ fn assemble(
 fn latest_checks(
     connection: &Connection,
     objects: &ObjectStore,
-    source_session_id: &str,
     exchanges: &[HandoffExchange],
 ) -> Result<Vec<HandoffCheck>> {
     Ok(summarize_checks(exchanges, |run_id| {
@@ -156,13 +155,7 @@ fn latest_checks(
         // damaged result never blocks the handoff.
         match CheckOwner::saved_by_id(connection, objects, run_id, None) {
             Ok(Some(run)) => Some((handoff_state(run.state), diagnostic_lines(&run))),
-            Ok(None) => None,
-            Err(error) => {
-                tracing::warn!(target: "forge::harness", event_name = "handoff.check_unreadable",
-                    source_session_id, run_id, error = %format!("{error:#}"),
-                    "a handed-off check result could not be read");
-                None
-            }
+            Ok(None) | Err(_) => None,
         }
     }))
 }

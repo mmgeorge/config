@@ -212,9 +212,8 @@ impl ControlServer {
                         let Some(accepted) = accepted else { break };
                         let (socket, permit) = match accepted {
                             Ok(accepted) => accepted,
-                            Err(error) => {
+                            Err(_) => {
                                 // Keep the provider's advertised URL live through transient accept errors.
-                                tracing::debug!(%error, "Retrying Forge control endpoint accept");
                                 retry_at = Some(tokio::time::Instant::now() + ACCEPT_RETRY_DELAY);
                                 continue;
                             }

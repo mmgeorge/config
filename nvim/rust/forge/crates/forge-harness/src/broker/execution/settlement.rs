@@ -1259,22 +1259,6 @@ impl HarnessBroker {
                         "provider_failed"
                     }
                 };
-                let trace = self.trace.clone();
-                let session_id = self.session.id.clone();
-                let settlement_stage = |phase: &'static str| {
-                    trace.record(&session_id, "exchange.turn.settlement", {
-                        #[derive(Serialize)]
-                        struct SettlementStage {
-                            phase: &'static str,
-                            outcome: &'static str,
-                        }
-                        SettlementStage {
-                            phase,
-                            outcome: native_outcome,
-                        }
-                    });
-                };
-                settlement_stage("native_commit");
                 let action = finalization.settlement_committed(
                     transaction.engine.clone(),
                     transaction.state.scope.clone(),
@@ -1541,14 +1525,6 @@ impl HarnessBroker {
         {
             output.goal_control.take();
             finalization.goal_request_rejected = true;
-            self.trace.record(
-                &self.session.id,
-                "goal.request_rejected",
-                ExchangeReason {
-                    exchange_id: &transaction.state.interaction.record().id,
-                    reason: "the original turn did not complete normally or was stopped",
-                },
-            );
         }
         output.dispatched_task_permit = transaction.dispatched_task_permit.clone();
         output.dispatched_execution_id = transaction.dispatched_execution_id.clone();
@@ -2133,12 +2109,6 @@ impl HarnessBroker {
             None => self.resident_foreground_plan()?,
         };
         let job = execution::plan_effect::PlanSubmissionJob {
-            log: crate::plan::submission_trace::SubmissionLog::new(
-                self.trace.clone(),
-                &self.session.id,
-                &plan.id,
-            ),
-            call: None,
             store: self.plan_file.clone(),
             session_id: self.session.id.clone(),
             workspace: PathBuf::from(&self.session.workspace),

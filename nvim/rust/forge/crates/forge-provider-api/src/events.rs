@@ -806,23 +806,6 @@ impl ProviderEventSink {
                     .is_none_or(|scope| scope.turn_id().as_ref() != Ok(turn))
             })
         {
-            // Name the misaddressed event and the writer's own scope: the adapter chose the
-            // writer, so only this pair shows which of its routing decisions was wrong.
-            let kinds = event_kind(event);
-            tracing::warn!(
-                target: "forge::provider",
-                event_name = "provider.ownership_conflict.scope",
-                kind = kinds,
-                thread_id = thread.map(crate::ThreadId::as_str),
-                turn_id = turn.map(crate::TurnId::as_str),
-                admitted_owner = self.scope.thread_id().as_str(),
-                resolved_scope = self
-                    .scope
-                    .invocation()
-                    .and_then(|scope| scope.turn_id().ok())
-                    .map(|turn| turn.as_str().to_owned()),
-                "provider event addressed outside its writer's scope"
-            );
             return Err(EventDeliveryError::Observation(
                 crate::ObservationFailure::ownership_conflict(),
             ));

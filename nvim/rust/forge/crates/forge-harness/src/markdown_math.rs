@@ -149,14 +149,7 @@ impl MarkdownMath {
                 let _permit = self.slots.acquire().await.ok()?;
                 match tokio::time::timeout(CONVERSION_TIMEOUT, convert()).await {
                     Ok(Ok(converted)) => Some(converted),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "Markdown math conversion failed");
-                        None
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "Markdown math conversion timed out");
-                        None
-                    }
+                    Ok(Err(_)) | Err(_) => None,
                 }
             })
             .await

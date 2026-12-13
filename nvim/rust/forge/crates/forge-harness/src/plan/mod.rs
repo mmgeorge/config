@@ -50,15 +50,12 @@ pub(crate) use workspace_design::PlanWorkspace;
 pub use workspace_design::{validate_workspace_references, workspace_source};
 
 use forge_plan_review::review_annotation::AnnotationSession;
-pub(crate) use forge_plan_review::{
-    design_review, edit_trace, review_cache, review_files, revision,
-};
+pub(crate) use forge_plan_review::{design_review, review_cache, review_files, revision};
 pub(crate) use workspace_design::WorkspaceDesign;
 mod workspace_design;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use self::edit_trace::{PlanEditTrace, measure};
 use crate::session::{ApprovalMode, continuation::ContinuationBudget};
 
 pub(crate) mod analysis;
@@ -74,7 +71,6 @@ pub use forge_plan_review::{DefinitionLocation, WorkspaceDefinition};
 use implementation_report::ReportStore;
 mod entry;
 pub(crate) mod question_answer;
-pub(crate) mod submission_trace;
 pub(crate) use question_answer::{
     PlanQuestionAnswerCommit, PlanQuestionAnswerError, PlanQuestionAnswerRequest, PlanQuestionOwner,
 };
@@ -792,24 +788,16 @@ impl PlanFileStore {
         document: &PlanDocument,
         identity: &str,
         name: &str,
-        trace: Option<&PlanEditTrace>,
     ) -> Result<(String, PlanDocument, RenderedPlan, String)> {
         let plan_id = &document.plan_id;
-        let index = measure(trace, "rename.reference_index", || {
-            references::PlanReferenceIndex::planned(document, &self.workspace)
-        })?;
+        let index = references::PlanReferenceIndex::planned(document, &self.workspace)?;
         let (_, definition) = index.rename_definition(document, identity)?;
-        let renamed = measure(trace, "rename.semantic_edit", || {
-            index.renamed(document, identity, name)
-        })?;
-        let rendered = measure(trace, "rename.render_changed_plan", || {
-            design_review::render(&renamed)
-        })?;
+        let renamed = index.renamed(document, identity, name)?;
+        let rendered = design_review::render(&renamed)?;
         let (document, rendered, digest) = self.persist_review_draft_if_unchanged(
             session_id,
             document,
             PlanReviewRevision::new(plan_id, renamed, rendered)?,
-            trace,
         )?;
         Ok((definition.name, document, rendered, digest))
     }
@@ -829,7 +817,6 @@ impl PlanFileStore {
             session_id,
             document,
             PlanReviewRevision::new(plan_id, result.document.clone(), rendered)?,
-            None,
         )?;
         Ok(result)
     }
@@ -910,12 +897,9 @@ impl PlanFileStore {
             "plan version changed before validated submission"
         );
         let sealed = matches!(&source, PlanSubmissionSource::AuthoringSnapshot(_));
-        use submission_trace::measure;
         let mut document = match source {
             PlanSubmissionSource::AuthoringSnapshot(snapshot) => {
-                measure("broker.read_snapshot", None, || {
-                    self.authoring_snapshot_read(session_id, plan_id, &snapshot)
-                })?
+                self.authoring_snapshot_read(session_id, plan_id, &snapshot)?
             }
             PlanSubmissionSource::Document(document) => *document,
         };
@@ -937,9 +921,7 @@ impl PlanFileStore {
                 .as_ref()
                 .filter(|design| design.authoring_fingerprint.is_some())
                 .context("submission snapshot has no captured authoring inputs")?;
-            measure("broker.check_workspace", None, || {
-                design.check_workspace(&self.workspace)
-            })?;
+            design.check_workspace(&self.workspace)?;
             let configuration = crate::checks::load_effective(&self.workspace, &self.root)?;
             anyhow::ensure!(
                 design.check_configuration.as_ref() == Some(&configuration),
@@ -960,13 +942,11 @@ impl PlanFileStore {
         }
 
         // Use the accepted document to build the review before acquiring mutation authority.
-        let rendered = measure("broker.render_review", None, || {
-            if sealed {
-                self.render_validated_review(&document)
-            } else {
-                self.render_review(&document)
-            }
-        })?;
+        let rendered = if sealed {
+            self.render_validated_review(&document)?
+        } else {
+            self.render_review(&document)?
+        };
         Ok(PreparedPlanSubmission {
             session_id: session_id.into(),
             plan_id: plan_id.into(),
@@ -1034,7 +1014,6 @@ impl PlanFileStore {
             revision,
             PlanReviewRevision::new(&plan_id, document, rendered)?,
             Some(&expected),
-            None,
         )
     }
 
@@ -1067,7 +1046,7 @@ impl PlanFileStore {
             .ensure_valid()?;
         document.validate_for_submission()?;
         resolution_deadline::ResolutionDeadline::check()?;
-        self.persist_revision(session_id, plan_id, revision, document, Some(current), None)
+        self.persist_revision(session_id, plan_id, revision, document, Some(current))
     }
 
     fn persist_revision(
@@ -1077,11 +1056,8 @@ impl PlanFileStore {
         revision: u32,
         document: PlanDocument,
         expected: Option<&PlanDocument>,
-        trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        let rendered = measure(trace, "persist.render_plan", || {
-            self.render_review(&document)
-        })?;
+        let rendered = self.render_review(&document)?;
         resolution_deadline::ResolutionDeadline::check()?;
         self.persist_rendered_revision(
             session_id,
@@ -1089,7 +1065,6 @@ impl PlanFileStore {
             revision,
             PlanReviewRevision::new(plan_id, document, rendered)?,
             expected,
-            trace,
         )
     }
 
@@ -1124,7 +1099,6 @@ impl PlanFileStore {
         revision: u32,
         review: PlanReviewRevision,
         expected: Option<&PlanDocument>,
-        trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
@@ -1148,28 +1122,19 @@ impl PlanFileStore {
             )?;
             return Ok(review.into_parts());
         }
-        let (document, rendered, checksum) =
-            self.persist_review_draft_locked(session_id, review, trace)?;
+        let (document, rendered, checksum) = self.persist_review_draft_locked(session_id, review)?;
         let revision_directory = self.plan_dir(session_id, plan_id).join("revisions");
-        measure(trace, "persist.revision_directory", || {
-            Ok(fs::create_dir_all(&revision_directory)?)
-        })?;
+        fs::create_dir_all(&revision_directory)?;
         let stem = format!("submitted-{revision:04}");
-        measure(trace, "persist.submitted_json", || {
-            write_json_atomically(&revision_directory.join(format!("{stem}.json")), &document)
-        })?;
-        measure(trace, "persist.submitted_markdown", || {
-            write_text_atomically(
-                &revision_directory.join(format!("{stem}.md")),
-                &rendered.markdown,
-            )
-        })?;
-        measure(trace, "persist.submitted_navigation", || {
-            write_json_atomically(
-                &revision_directory.join(format!("{stem}.index.json")),
-                &rendered.navigation,
-            )
-        })?;
+        write_json_atomically(&revision_directory.join(format!("{stem}.json")), &document)?;
+        write_text_atomically(
+            &revision_directory.join(format!("{stem}.md")),
+            &rendered.markdown,
+        )?;
+        write_json_atomically(
+            &revision_directory.join(format!("{stem}.index.json")),
+            &rendered.navigation,
+        )?;
         Ok((document, rendered, checksum))
     }
 
@@ -1179,7 +1144,6 @@ impl PlanFileStore {
         session_id: &str,
         expected: &PlanDocument,
         revision: PlanReviewRevision,
-        trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         anyhow::ensure!(
             expected.plan_id == revision.document.plan_id,
@@ -1192,14 +1156,13 @@ impl PlanFileStore {
         if self.read_working_document(session_id, &expected.plan_id)? != *expected {
             return Err(WorkingDocumentChanged.into());
         }
-        self.persist_review_draft_locked(session_id, revision, trace)
+        self.persist_review_draft_locked(session_id, revision)
     }
 
     fn persist_review_draft_locked(
         &self,
         session_id: &str,
         mut revision: PlanReviewRevision,
-        trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         if revision
             .document
@@ -1216,9 +1179,7 @@ impl PlanFileStore {
             && let Some(prior) = crate::storage::HistoryReader::current(&self.root)?
                 .load_plan(&revision.document.plan_id)?
         {
-            measure(trace, "persist.journal_revision", || {
-                self.journal_revision_locked(&prior, None, &revision.document, &revision.rendered)
-            })?;
+            self.journal_revision_locked(&prior, None, &revision.document, &revision.rendered)?;
             return Ok(revision.into_parts());
         }
         let plan_directory = self.plan_dir(session_id, &revision.document.plan_id);
@@ -1234,21 +1195,13 @@ impl PlanFileStore {
         }
         let document = &revision.document;
         let rendered = &revision.rendered;
-        measure(trace, "persist.working_directory", || {
-            Ok(fs::create_dir_all(&plan_directory)?)
-        })?;
-        measure(trace, "persist.working_json", || {
-            write_json_atomically(&plan_directory.join("working.json"), &document)
-        })?;
-        measure(trace, "persist.working_markdown", || {
-            write_text_atomically(&plan_directory.join("working.md"), &rendered.markdown)
-        })?;
-        measure(trace, "persist.working_navigation", || {
-            write_json_atomically(
-                &plan_directory.join("working.index.json"),
-                &rendered.navigation,
-            )
-        })?;
+        fs::create_dir_all(&plan_directory)?;
+        write_json_atomically(&plan_directory.join("working.json"), &document)?;
+        write_text_atomically(&plan_directory.join("working.md"), &rendered.markdown)?;
+        write_json_atomically(
+            &plan_directory.join("working.index.json"),
+            &rendered.navigation,
+        )?;
         self.review_cache.remember(&revision)?;
         Ok(revision.into_parts())
     }
@@ -1264,7 +1217,6 @@ impl PlanFileStore {
         expected_version: u64,
         expected_digest: &str,
         selected: &[PlanTestSelection],
-        trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         self.update_checks(
             session_id,
@@ -1277,7 +1229,6 @@ impl PlanFileStore {
                 test_scopes: &std::collections::BTreeMap::new(),
                 removed_tests: selected,
             },
-            trace,
         )
         .await
     }
@@ -1290,7 +1241,6 @@ impl PlanFileStore {
         expected_version: u64,
         expected_digest: &str,
         selection: PlanCheckSelection<'_>,
-        trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         let PlanCheckSelection {
             invocations,
@@ -1374,7 +1324,6 @@ impl PlanFileStore {
             PlanReviewRevision::new(plan_id, document, rendered)?,
             &before,
             annotation,
-            trace,
         )
     }
 
@@ -1385,7 +1334,6 @@ impl PlanFileStore {
         revision: PlanReviewRevision,
         before: &RenderedPlan,
         annotation: Vec<ReviewAnnotation>,
-        trace: Option<&PlanEditTrace>,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
         let gate = self.working_document_gate(session_id, &expected.plan_id)?;
         let _guard = gate
@@ -1397,16 +1345,11 @@ impl PlanFileStore {
         let path = self
             .plan_dir(session_id, &revision.document.plan_id)
             .join("working.json");
-        let (document, rendered, checksum) =
-            self.persist_review_draft_locked(session_id, revision, trace)?;
-        let reanchor = trace.map(|trace| trace.stage("delete.reanchor_annotations"));
+        let (document, rendered, checksum) = self.persist_review_draft_locked(session_id, revision)?;
         let (retained, _) = review_annotation::relocate_annotations(before, &rendered, annotation);
         if !retained.is_empty() {
             review_annotation::ReviewAnnotationStore::open(path.clone(), digest(&fs::read(path)?))?
                 .replace(retained)?;
-        }
-        if let Some(stage) = reanchor {
-            stage.complete(());
         }
         Ok((document, rendered, checksum))
     }

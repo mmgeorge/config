@@ -7,7 +7,7 @@ impl HarnessBroker {
     /// Normalize a local prompt before entering the same owned admission as the service.
     pub(crate) async fn dispatch_local_prompt(&mut self, request: Request) -> DispatchResult {
         let id = request.id;
-        self.trace_foreground_request(&request);
+        self.begin_foreground_request();
         let result = async {
             let attachments = self.request_attachments(&request)?;
             let (sink, updates) = publication::channel();
@@ -20,11 +20,9 @@ impl HarnessBroker {
         .await;
         match result {
             Ok(result) => {
-                self.trace_foreground_response(id, &result);
                 result
             }
             Err(error) => {
-                self.trace_foreground_error(id, &error);
                 let response = if let Some(retracted) = error.downcast_ref::<TurnRetracted>() {
                     Response::failure_with_details(
                         id,
@@ -141,16 +139,6 @@ impl HarnessBroker {
                     }
                 }
             };
-            // Match the service owner's per-signal diagnostics so a hot reducer loop is visible.
-            self.trace.record(&self.session.id, "exchange.event.read", {
-                #[derive(Serialize)]
-                struct SignalRead {
-                    signal: &'static str,
-                }
-                SignalRead {
-                    signal: signal.diagnostic_name(),
-                }
-            });
             let signal = match signal {
                 ForegroundSignal::ObservationPublicationNeedsForward { events } => {
                     forwarded.extend(events);

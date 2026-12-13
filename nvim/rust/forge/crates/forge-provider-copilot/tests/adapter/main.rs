@@ -17,7 +17,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use support::{AcceptedReceipt, NullTrace, configuration, context, queued_request};
+use support::{AcceptedReceipt, configuration, context, queued_request};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -847,7 +847,6 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
                 tools: Vec::new(),
                 tool_endpoint: None,
                 system_instructions: String::new(),
-                trace: Arc::new(NullTrace),
             },
         )
         .await;
@@ -1386,7 +1385,6 @@ async fn terminating_a_binding_preserves_the_sibling_client() {
                     tools: Vec::new(),
                     tool_endpoint: None,
                     system_instructions: String::new(),
-                    trace: Arc::new(NullTrace),
                 },
             )
             .await

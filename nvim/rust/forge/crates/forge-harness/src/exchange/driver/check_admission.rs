@@ -15,7 +15,6 @@ impl ExchangeDriver {
     ) {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -116,17 +115,7 @@ impl ExchangeDriver {
                             });
                         }
                     }
-                    Err(error) => {
-                        trace.record(
-                            session_id,
-                            "exchange.approval_timeout.failed",
-                            ExchangeTrace::ScheduleFailure {
-                                schedule_revision: revision,
-                                reason: error.to_string(),
-                                update_step: step,
-                            },
-                        );
-                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -151,16 +140,7 @@ impl ExchangeDriver {
                                 stream: updates,
                             });
                         }
-                        Err(error) => {
-                            trace.record(
-                                session_id,
-                                "exchange.check.automatic_failed",
-                                ExchangeTrace::StepFailure {
-                                    reason: error.to_string(),
-                                    update_step: step,
-                                },
-                            );
-                        }
+                        Err(_) => {}
                     }
                 }
                 Err(_) => {
@@ -330,7 +310,6 @@ impl ExchangeDriver {
     ) {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -377,7 +356,6 @@ impl ExchangeDriver {
                                     event,
                                     command_messages.as_ref(),
                                     services,
-                                    trace,
                                     session_id,
                                     step,
                                 )
@@ -393,16 +371,7 @@ impl ExchangeDriver {
                                 {
                                     let _ = check_runs.retire_scope(&prior);
                                 }
-                                if let Err(error) = check_runs.accept(request) {
-                                    trace.record(
-                                        session_id,
-                                        "exchange.check.admission_failed",
-                                        ExchangeTrace::StepFailure {
-                                            reason: error.to_string(),
-                                            update_step: step,
-                                        },
-                                    );
-                                }
+                                let _ = check_runs.accept(request);
                             } else {
                                 request.reject(crate::checks::owner::CheckOwnerFailure::StaleScope);
                             }
@@ -418,26 +387,10 @@ impl ExchangeDriver {
                 }
             }
         }
-        if closed && let Err(error) = check_runs.cancel_all() {
-            trace.record(
-                session_id,
-                "exchange.check.shutdown_cancel_failed",
-                ExchangeTrace::StepFailure {
-                    reason: error.to_string(),
-                    update_step: step,
-                },
-            );
+        if closed {
+            let _ = check_runs.cancel_all();
         }
         check_runs.advance_queue(admission.open_check_tools);
-        if let Err(error) = check_runs.publish_queue(tool_check_sink) {
-            trace.record(
-                session_id,
-                "exchange.check.queue_publication_failed",
-                ExchangeTrace::StepFailure {
-                    reason: error.to_string(),
-                    update_step: step,
-                },
-            );
-        }
+        let _ = check_runs.publish_queue(tool_check_sink);
     }
 }

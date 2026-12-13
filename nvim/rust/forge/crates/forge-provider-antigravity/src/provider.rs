@@ -894,11 +894,6 @@ impl AcpProvider {
                 if !previous.history_released.load(Ordering::Acquire) {
                     return Err(error);
                 }
-                let failure = error.primary_failure().copied();
-                tracing::warn!(target: "forge::provider", event_name = "provider.acp.replaced_after_close_failure",
-                    provider = "antigravity", operation = ?ProviderOperation::ThreadClose,
-                    kind = ?failure.map(ProviderFailure::kind), phase = ?failure.map(ProviderFailure::phase),
-                    disposition = ?failure.map(ProviderFailure::disposition));
             }
         }
         if let Some(resume) = request.history.resume_id() {
@@ -2670,8 +2665,6 @@ async fn settle_prompt(
     // Handoff replies end only the request a steer interrupted; the latest reply ends the turn.
     let native_end = steering_end.map_or(native_end, |end| native_end.latest(end));
     let completed_at_ms = native_end.completed_at_ms();
-    tracing::debug!(target: "forge::provider", event_name = "provider.acp.prompt_end",
-        turn_id = %request.turn_id, outcome = ?native_end.outcome());
     let outcome = match native_end.outcome() {
         super::PromptOutcome::Completed(reason) => {
             forge_provider_api::turn::TurnOutcome::Completed {
@@ -2737,8 +2730,6 @@ fn turn_usage(
                 None,
             )
             .map_err(|error| {
-                tracing::error!(target: "forge::provider", event_name = "provider.acp.accounting_failed",
-                    turn_id = %request.turn_id, error_code = ?error);
                 ProviderError::from_failure(
                     ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
                     Some(format!("Antigravity turn accounting failed: {error}")),

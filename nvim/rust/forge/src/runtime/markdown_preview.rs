@@ -180,16 +180,13 @@ pub(crate) async fn render(
     });
     let stream = apply_suggestion(&mut rendered, suggestion.as_ref(), retained.as_ref())?;
     let syntax_deadline = Instant::now() + Duration::from_secs(10);
-    if let Err(error) = markdown_code_decorate(
+    let _ = markdown_code_decorate(
         &mut rendered.block,
         &rendered.code,
         &host.syntax,
         syntax_deadline,
     )
-    .await
-    {
-        tracing::warn!(%error, "Markdown preview syntax analysis failed");
-    }
+    .await;
     {
         let mut previews = host.previews.0.lock().unwrap();
         if let Some(base) = previous {

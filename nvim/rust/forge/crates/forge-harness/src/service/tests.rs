@@ -166,7 +166,6 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
     let provider = host_fixture_provider(
         &controller.data_root,
         controller.permission.clone(),
-        controller.trace.clone(),
         native,
     );
     *controller.provider.write().unwrap() = provider.clone();

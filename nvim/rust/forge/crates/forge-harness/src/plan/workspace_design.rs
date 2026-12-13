@@ -132,9 +132,7 @@ async fn resolve_submission(
         deadline
             .process(move || {
                 if check_workspace {
-                    super::submission_trace::measure("validation.workspace", None, || {
-                        design.check_workspace(&root)
-                    })?;
+                    design.check_workspace(&root)?;
                 }
                 design.resolve_declarations(&root, &title, &PlanWorkspace(&root), || {
                     match settings_root.as_deref() {
@@ -144,12 +142,9 @@ async fn resolve_submission(
                 })
             })
             .await?;
-    let preview = super::submission_trace::observe(
-        "validation.check_preview",
-        None,
-        deadline.wait(crate::checks::preview_plan(workspace, validated.design())),
-    )
-    .await?;
+    let preview = deadline
+        .wait(crate::checks::preview_plan(workspace, validated.design()))
+        .await?;
     validated.install_preview(preview)?;
     deadline.remaining()?;
     Ok(validated)

@@ -75,18 +75,10 @@ impl OutputDocument {
         })
     }
 
-    pub fn export(
-        &mut self,
-        trace: std::sync::Arc<forge_trace::TraceStore>,
-        session_id: &str,
-    ) -> Result<PathBuf> {
+    pub fn export(&mut self) -> Result<PathBuf> {
         let export = match &mut self.export {
             Some(export) => export,
-            missing @ None => missing.insert(OwnedToolExport::create(
-                self.output.saved(),
-                trace,
-                session_id,
-            )?),
+            missing @ None => missing.insert(OwnedToolExport::create(self.output.saved())?),
         };
         Ok(export
             .path()

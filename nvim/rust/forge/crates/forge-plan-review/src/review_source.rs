@@ -78,7 +78,6 @@ pub struct ReviewSourceData {
     pub analysis: std::sync::Arc<super::analysis::PlanAnalysisCache>,
     pub files: Option<super::review_files::ReviewFiles>,
     pub execution_review: Option<String>,
-    pub trace: Option<ReviewTrace>,
     pub resolver: std::sync::Arc<
         tokio::sync::OnceCell<
             std::sync::Mutex<(
@@ -226,29 +225,6 @@ impl std::ops::DerefMut for PlanReviewSource {
             Self::Working(source) => &mut source.0,
             Self::Historical(source) | Self::Report(source) => source,
         }
-    }
-}
-
-pub struct ReviewTrace {
-    pub store: std::sync::Arc<forge_trace::TraceStore>,
-    pub session_id: String,
-}
-
-impl ReviewTrace {
-    pub fn record(&self, event: &str, elapsed: std::time::Duration, count: usize) {
-        #[derive(serde::Serialize)]
-        struct ReviewTiming {
-            elapsed_ms: f64,
-            count: usize,
-        }
-        self.store.record(
-            &self.session_id,
-            event,
-            ReviewTiming {
-                elapsed_ms: elapsed.as_secs_f64() * 1000.0,
-                count,
-            },
-        );
     }
 }
 

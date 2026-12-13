@@ -9,7 +9,6 @@ use anyhow::{Context, Result, ensure};
 use forge_trace::TraceStore;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
-use tracing::{Instrument, instrument::WithSubscriber};
 
 pub(super) struct GenerationRuntimes {
     providers: forge_provider_api::registry::ProviderSource,
@@ -60,7 +59,7 @@ impl GenerationRuntimes {
         config: &TextGenerationConfig,
         workspace: &str,
         purpose: TextGeneration,
-        request_id: Option<u64>,
+        _request_id: Option<u64>,
     ) -> Result<()> {
         let selection = GenerationSelection::new(config, workspace, purpose)?;
         let mut state = self.state.lock().await;
@@ -70,7 +69,7 @@ impl GenerationRuntimes {
             .as_ref()
             .is_some_and(PreparedGeneration::available)
         {
-            state.spare = Some(runtime.prepare(&selection, request_id)?);
+            state.spare = Some(runtime.prepare(&selection)?);
         }
         Ok(())
     }
@@ -91,12 +90,11 @@ impl GenerationRuntimes {
             let runtime = state.activate(self.providers.clone(), &selection)?;
             let prepared = match state.spare.take().filter(PreparedGeneration::available) {
                 Some(prepared) => prepared,
-                None => runtime.prepare(&selection, request_id)?,
+                None => runtime.prepare(&selection)?,
             };
             (runtime, prepared)
         };
         let mut ready = prepared.readiness();
-        let (span, dispatch) = runtime.span(&selection, request_id);
         async {
             let refill = async {
                 let prepared = tokio::select! {
@@ -109,9 +107,9 @@ impl GenerationRuntimes {
                 }
                 let mut state = self.state.lock().await;
                 if !state.closed && state.active.as_ref() == Some(&selection) && state.spare.is_none() {
-                    match runtime.prepare(&selection, None) {
+                    match runtime.prepare(&selection) {
                         Ok(spare) => state.spare = Some(spare),
-                        Err(error) => tracing::debug!(target: "forge::provider", event_name = "isolated.generation.spare_failed", %error),
+                        Err(_) => {}
                     }
                 }
             };
@@ -122,13 +120,8 @@ impl GenerationRuntimes {
             let result = result.with_context(|| {
                 format!("{} {} generation failed", runtime.provider.descriptor().label, purpose.name())
             });
-            if let Err(error) = &result {
-                tracing::error!(target: "forge::provider", event_name = "isolated.generation.failed", error = %format_args!("{error:#}"));
-            }
             result
         }
-        .instrument(span)
-        .with_subscriber(dispatch)
         .await
     }
 
@@ -244,7 +237,6 @@ impl GenerationRuntime {
                 providers.catalog(),
                 native,
                 permission,
-                trace.clone(),
                 key.data_root.clone(),
             ),
             trace,
@@ -256,40 +248,14 @@ impl GenerationRuntime {
     fn prepare(
         &self,
         selection: &GenerationSelection,
-        request_id: Option<u64>,
     ) -> Result<PreparedGeneration> {
-        let (span, dispatch) = self.span(selection, request_id);
-        tracing::dispatcher::with_default(&dispatch, || {
-            let _entered = span.enter();
-            self.provider
-                .prepare_text_generation(
-                    selection.runtime.workspace.clone(),
-                    selection.purpose,
-                    selection.model.clone(),
-                )
-                .map_err(Into::into)
-        })
-    }
-
-    fn span(
-        &self,
-        selection: &GenerationSelection,
-        request_id: Option<u64>,
-    ) -> (tracing::Span, tracing::Dispatch) {
-        let dispatch = self.trace.dispatch();
-        let generation_id = format!("generation-{}", uuid::Uuid::new_v4());
-        let span = tracing::dispatcher::with_default(&dispatch, || {
-            tracing::info_span!(
-                parent: None,
-                "isolated.generation",
-                request_id,
-                process_id = std::process::id(),
-                session_id = generation_id.as_str(),
-                method = "repository.generation",
-                provider = selection.runtime.provider.as_str()
+        self.provider
+            .prepare_text_generation(
+                selection.runtime.workspace.clone(),
+                selection.purpose,
+                selection.model.clone(),
             )
-        });
-        (span, dispatch)
+            .map_err(Into::into)
     }
 
     /// Keep collection independently scheduled and retain its join across host deadlines.
@@ -307,7 +273,6 @@ impl GenerationRuntime {
     async fn collect(&self) -> Result<()> {
         self.provider
             .shutdown()
-            .with_subscriber(self.trace.dispatch())
             .await?;
         let trace = self.trace.clone();
         tokio::task::spawn_blocking(move || trace.close())

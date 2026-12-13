@@ -1,4 +1,3 @@
-use super::request::SdkRequest;
 use forge_provider_api::ProviderError;
 use forge_provider_api::usage::{
     AdditionalUsage, CreditSubtotal, NativeUsageBreakdown, ProviderUsage, SessionUsageAmount,
@@ -210,7 +209,6 @@ pub(super) async fn read(session: &Session) -> Result<Option<ProviderUsage>, Pro
         super::operation::wait(
             metrics
                 .get_metrics()
-                .trace_request("session.usage.getMetrics")
         ),
     );
     let (projection, usage) = quota?;
@@ -227,7 +225,7 @@ async fn read_quota(
 ) -> Result<(Option<SessionQuotaProjection>, Option<ProviderUsage>), ProviderError> {
     let quota = session.rpc().quota();
     let projection =
-        super::operation::wait(quota.refresh().trace_request("session.quota.refresh")).await;
+        super::operation::wait(quota.refresh()).await;
     let projection = projection?.ok();
     let mut usage = decode_copilot_usage(projection.as_ref(), None);
     if usage.as_ref().is_none_or(|usage| usage.groups.is_empty()) {
@@ -292,7 +290,6 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
         .rpc()
         .account()
         .get_quota()
-        .trace_request("account.getQuota")
         .await
         .ok()
 }

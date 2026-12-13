@@ -8,7 +8,6 @@ mod router;
 pub mod rpc;
 pub use runtime::repository_write::{WriteAction, WriteRequest, WriteResponse};
 mod runtime;
-mod runtime_lag;
 mod shutdown;
 
 pub use protocol_version::WIRE_VERSION;

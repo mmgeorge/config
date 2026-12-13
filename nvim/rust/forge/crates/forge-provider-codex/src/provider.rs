@@ -37,7 +37,6 @@ use std::{
     },
 };
 use tokio::sync::{Mutex, mpsc, watch};
-use tracing::{Instrument, instrument::WithSubscriber};
 
 type BindingOperation = (
     BindingId,
@@ -134,10 +133,7 @@ impl CodexProvider {
                 ProviderFailureKind::BindingClosed,
             ));
         }
-        let started = std::time::Instant::now();
         let mut catalog = self.catalog.lock().await;
-        tracing::info!(target: "forge::provider", event_name = "provider.startup.phase",
-            provider = "codex", phase = "catalog_lock", elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
         super::operations::check()?;
         if catalog.is_none() {
             let runtime = self.runtime.clone();
@@ -170,8 +166,6 @@ impl CodexProvider {
                         None => connect.await,
                     }
                 }
-                .instrument(tracing::Span::current())
-                .with_current_subscriber(),
             )));
         }
         let result = match catalog.as_mut().expect("catalog initialization installed") {
@@ -399,8 +393,6 @@ impl CodexProvider {
                 .await
             {
                 Err(error) if resume.is_some() && lacks_saved_conversation(&error) => {
-                    tracing::warn!(target: "forge::provider", event_name = "provider.thread.restarted_without_history",
-                    provider = "codex", "Codex has no saved conversation for this session; starting a new thread");
                     resume = None;
                 }
                 result => break result?,
@@ -1219,9 +1211,6 @@ impl CodexProvider {
         // `thread/revert` cuts history where the first removed turn starts, so items injected
         // before that turn's start, such as its developer context, stay in native history; the
         // rollback note appended after verification voids them.
-        tracing::info!(target: "forge::provider", event_name = "provider.rewind.requested",
-            provider = "codex", thread_id = %thread_id, before_turn_id = %first_removed,
-            retained_turns = retained, removed_turns = turns.len() - retained);
         super::operations::mark_changed();
         super::operations::check()?;
         *session.rollback.lock().await = None;
@@ -1266,14 +1255,7 @@ impl CodexProvider {
             .await;
         match delivered {
             Ok(true) => {}
-            Ok(false) => {
-                tracing::debug!(target: "forge::provider", event_name = "provider.rewind.note_skipped",
-                    provider = "codex", thread_id = %thread_id);
-            }
-            Err(error) => {
-                tracing::warn!(target: "forge::provider", event_name = "provider.rewind.note_failed",
-                    provider = "codex", thread_id = %thread_id, error = %error);
-            }
+            Ok(false) | Err(_) => {}
         }
         Ok(())
     }
@@ -2298,19 +2280,9 @@ impl CodexProvider {
         &self,
         context: QueryContext,
     ) -> Result<Vec<ProviderModel>, ProviderError> {
-        let started = std::time::Instant::now();
         let connection = self.query_connection(context).await;
-        tracing::info!(target: "forge::provider", event_name = "provider.startup.phase",
-            provider = "codex", phase = "catalog_connection", success = connection.is_ok(),
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
         let (rpc, _, _) = connection?;
-        let started = std::time::Instant::now();
-        tracing::info!(target: "forge::provider", event_name = "provider.startup.started",
-            provider = "codex", phase = "model_list");
         let catalog = rpc.models(ProviderOperation::ModelList).await;
-        tracing::info!(target: "forge::provider", event_name = "provider.startup.phase",
-            provider = "codex", phase = "model_list", success = catalog.is_ok(),
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
         catalog
     }
 
@@ -2769,11 +2741,8 @@ impl CodexProvider {
             .shutdown()
             .await
             .map_err(|_| failure(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime))?;
-        if let Some(profile) = session.profile.lock().await.as_mut()
-            && let Err(error) = profile.close()
-        {
-            tracing::warn!(target: "forge::provider", event_name = "provider.terminate.profile_retained",
-                provider = "codex", error = %error);
+        if let Some(profile) = session.profile.lock().await.as_mut() {
+            let _ = profile.close();
         }
         session.sink.fail(events::EventDeliveryError::Closed);
         self.closed_bindings.lock().await.insert(binding.clone());
@@ -4581,9 +4550,7 @@ fn invalidate_configuration(
 fn connection_failure(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
     match error.downcast::<ProviderError>() {
         Ok(error) => error.for_operation(operation),
-        Err(error) => {
-            tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
-                provider = "codex", error = %format_args!("{error:#}"));
+        Err(_error) => {
             failure(operation, ProviderFailureKind::Transport)
         }
     }
@@ -4910,9 +4877,6 @@ async fn initialize_connection(
     command: &[String],
     operation: ProviderOperation,
 ) -> Result<forge_provider_api::version::ValidatedRuntime, ProviderError> {
-    let started = std::time::Instant::now();
-    tracing::info!(target: "forge::provider", event_name = "provider.startup.started",
-        provider = "codex", phase = "initialize");
     let result = async {
         let initialized = rpc
             .request::<Initialization>("initialize", requests::Initialize::FORGE, operation)
@@ -4941,9 +4905,6 @@ async fn initialize_connection(
         Ok(validated)
     }
     .await;
-    tracing::info!(target: "forge::provider", event_name = "provider.startup.phase",
-        provider = "codex", phase = "initialize", success = result.is_ok(),
-        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
     result
 }
 

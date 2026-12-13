@@ -1,4 +1,3 @@
-use super::request::SdkRequest;
 use anyhow::{Context, Result};
 use forge_provider_api::session::McpLaunch;
 use forge_provider_api::{SanitizedMessage, catalog::McpStatus};
@@ -130,7 +129,6 @@ pub async fn exclude_unselected<'a>(
             .rpc()
             .mcp()
             .list_configured()
-            .trace_request("session.mcp.listConfigured")
             .await
             .context("inspect Copilot MCP selection")?;
         for server in loaded.servers.iter().filter(|server| {
@@ -142,7 +140,6 @@ pub async fn exclude_unselected<'a>(
                 .disable(McpDisableRequest {
                     server_name: server.name.clone(),
                 })
-                .trace_request("session.mcp.disable")
                 .await
                 .with_context(|| {
                     format!("exclude unselected Copilot MCP server {}", server.name)
@@ -152,7 +149,6 @@ pub async fn exclude_unselected<'a>(
             .rpc()
             .mcp()
             .list_configured()
-            .trace_request("session.mcp.listConfigured")
             .await
             .context("verify excluded Copilot MCP servers")?;
         anyhow::ensure!(
@@ -203,7 +199,6 @@ pub fn start_selected(
                     .rpc()
                     .mcp()
                     .start_server(request)
-                    .trace_request("session.mcp.startServer")
                     .await;
                 result.err().map(|error| {
                     let detail = rpc_error_detail(&error)
@@ -257,7 +252,6 @@ async fn verify_selected(
             .rpc()
             .mcp()
             .list_configured()
-            .trace_request("session.mcp.listConfigured"),
     )
     .await
     .context("Copilot MCP status inspection timed out")?

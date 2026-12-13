@@ -1,5 +1,4 @@
 use super::event_stream;
-use super::request::SdkRequest;
 use anyhow::Context;
 use forge_provider_api::ProviderError;
 use std::sync::Arc;
@@ -251,13 +250,11 @@ impl CopilotTerminalMonitor {
     /// Subscribe before the first query so terminal transitions cannot be lost at attachment.
     pub fn new(
         session: &std::sync::Arc<super::handle::CopilotSession>,
-        trace: Arc<dyn forge_provider_api::trace::ProviderTrace>,
         publication: TerminalPublication,
     ) -> Self {
         let event = event_stream::SessionEventStream::new(
             session,
             |event| event.event_type == "session.background_tasks_changed",
-            trace,
             publication.owner.to_string(),
         );
         Self::from_stream(event, Arc::downgrade(&session.inner), publication)
@@ -292,7 +289,6 @@ impl CopilotTerminalMonitor {
                                 .rpc()
                                 .tasks()
                                 .refresh()
-                                .trace_request("session.tasks.refresh")
                                 .await
                                 .context("refresh Copilot background terminals")?;
                         }
@@ -300,7 +296,6 @@ impl CopilotTerminalMonitor {
                             .rpc()
                             .tasks()
                             .list()
-                            .trace_request("session.tasks.list")
                             .await
                             .context("list Copilot background terminals")?;
                         Ok(crate::task::parse_snapshot(

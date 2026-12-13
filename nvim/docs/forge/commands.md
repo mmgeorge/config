@@ -810,8 +810,7 @@ Harness automatically retries recognized network and model-capacity failures
 before any tool or model output, up to five times with delays of 1, 5, 30, 60, and
 300 seconds. The status shows the retry count and a countdown, such as
 `Working · retry 2/5 · retrying in 5s`. Cancellation remains available while
-waiting. If recovery fails, Forge shows the last attempt's error. Retry traces
-record attempts and failure categories. Authentication, quota, tool,
+waiting. If recovery fails, Forge shows the last attempt's error. Authentication, quota, tool,
 unknown, and potentially partially executed failures do not trigger this retry.
 
 Failed prompt delivery preserves your input and attachments. Your next prompt
@@ -1122,9 +1121,7 @@ for the first turn to finish on a new thread. Antigravity receives the request
 when it advertises ACP title support. Forge keeps the name even if the provider
 cannot apply it.
 
-`ForgeHarnessLog` requires an open Harness session. Check-worker and tool-export
-cleanup diagnostics follow the same `/log` setting instead of printing to process
-streams. Operation failures remain visible when logging is off.
+`ForgeHarnessLog` requires an open Harness session. Operation failures remain visible when logging is off.
 
 Inside Harness, `/sessions` (or `/s`) opens durable session search in a picker
 with a fixed height of 35% of the Harness area. `/undo` opens the interaction list directly.
@@ -1925,16 +1922,10 @@ step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
 The endpoints do not wrap.
 **System** contains Thoughts, Token usage, Context growth, and Transcript guides under Display and Logging under Debug.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
-Info is the default and records major IPC and provider lifecycle operations plus
-warnings and errors. It also records rate-limited slow UI and queue-edit diagnostics
-locally in `stdpath("cache")/forge/harness-perf.log`. Trace adds verbose diagnostics
-and detailed Harness performance logging. Use `/log trace` to diagnose an adapter call:
-match `provider.request.started` to `provider.request.finished` by `request_id`.
-The pair records the provider, method, outcome, and elapsed time, not the request
-or reply body. `/log info` disables these pairs, including for polling and discovery.
-For a slow `plan_submit`, enable `/log trace` before submitting and look for
-`plan.submit.stage`. Compare `duration_ms` with `remaining_ms` at stage entry
-to see which file or submission stage used the budget.
+Info is the default. It records rate-limited slow UI and queue-edit diagnostics
+locally in `stdpath("cache")/forge/harness-perf.log`. Trace enables detailed
+editor performance logging. The Rust host currently emits no Forge application
+events. Its log can still contain dependency diagnostics and earlier records.
 `/log none|error|warn|info|trace` sets a level directly; `/log open` opens
 the current session's JSONL log in Normal mode, with `N records lost` in its header when the host
 failed to write records, and `/log clear` clears it. Saved choices persist

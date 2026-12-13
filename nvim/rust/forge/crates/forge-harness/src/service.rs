@@ -109,19 +109,6 @@ const FAILED_OWNER_STOP_BOUND: Duration = Duration::from_secs(10);
 const FAILED_OWNER_RETIREMENT_ATTEMPTS: u32 = 2;
 
 #[derive(serde::Serialize)]
-struct Empty {}
-
-#[derive(serde::Serialize)]
-struct ServiceError {
-    error: String,
-}
-
-#[derive(serde::Serialize)]
-struct ServiceFailure {
-    reason: String,
-}
-
-#[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ProviderNotice {
     Error {
@@ -157,46 +144,6 @@ struct DocumentChange<'a> {
 struct CommandCompletionNotice<'a> {
     id: &'a str,
     revision: u64,
-}
-
-#[derive(serde::Serialize)]
-struct SyntaxAnalysis {
-    cached: bool,
-    source_bytes: usize,
-}
-
-#[derive(serde::Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum ReviewStage {
-    Completed,
-    Failed,
-    Unsupported,
-}
-
-#[derive(serde::Serialize)]
-#[serde(tag = "stage", rename_all = "snake_case")]
-enum ShutdownStage {
-    ExchangeOwner,
-    PromptSettlement,
-    ProviderStartup,
-    InputWorker,
-    Subscriptions,
-    ServiceActivity,
-    ServiceActivityCollected,
-    ProviderRuntime,
-    SessionObservation,
-}
-
-#[derive(serde::Serialize)]
-#[serde(tag = "cause", rename_all = "snake_case")]
-enum RetirementFailure {
-    ProviderError { attempt: u32, kind: String },
-    Timeout { attempt: u32 },
-}
-
-#[derive(serde::Serialize)]
-struct RetirementExhausted {
-    attempts: u32,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -869,32 +816,6 @@ impl SessionRuntime {
             return Ok(None);
         }
         let session_id = session_id.context("an explicit session_id is required")?;
-        let edit_trace = if matches!(
-            method,
-            RuntimeMethod::SessionPlanEntityRename
-                | RuntimeMethod::SessionPlanTestDelete
-                | RuntimeMethod::SessionPlanCheckUpdate
-        ) {
-            let fallback_id = format!("request:{}", request.id);
-            identify_operation(&mut request, &fallback_id)?;
-            Some(crate::plan::edit_trace::PlanEditTrace::new(
-                registry.runtime.trace(),
-                &session_id,
-                &request.method,
-                // Leave request validation to the command owner even when trace fields are malformed.
-                request
-                    .decode_params::<crate::plan::edit_trace::EditSelection>()
-                    .unwrap_or_default(),
-            ))
-        } else {
-            None
-        };
-        let edit_total = edit_trace
-            .as_ref()
-            .map(|trace| trace.stage("service.total"));
-        let capture_stage = edit_trace
-            .as_ref()
-            .map(|trace| trace.stage("service.capture_submission"));
         // Normalization rewrites `session.active.plan.accept` into the `execute` owner command,
         // so acceptance from PlanReview is recognized by its review document. Without
         // this capture the command carries no reviewed digest and would accept
@@ -940,20 +861,20 @@ impl SessionRuntime {
                         let digest = draft
                             .draft_source_digest
                             .context("plan annotation capture requires its saved source digest")?;
-                        let annotation_stage = edit_trace
-                            .as_ref()
-                            .map(|trace| trace.stage("service.save_draft_annotations"));
                         controller.plan_review.save_annotations(
                             &input.document,
                             &digest,
                             annotation,
                         )?;
                         request.discard_review_draft();
-                        if let Some(stage) = annotation_stage {
-                            stage.complete(Empty {});
-                        }
                     }
-                    let review_document = edit_trace.as_ref().map(|_| input.document.clone());
+                    let review_document = matches!(
+                        method,
+                        RuntimeMethod::SessionPlanEntityRename
+                            | RuntimeMethod::SessionPlanTestDelete
+                            | RuntimeMethod::SessionPlanCheckUpdate
+                    )
+                    .then(|| input.document.clone());
                     let captured = controller.plan_review.submission(input)?;
                     // Acceptance carries only the identity. Comments remain draft annotations.
                     let source = forge_protocol::message::ReviewSource::Editor;
@@ -985,9 +906,6 @@ impl SessionRuntime {
                 }
             }
         }
-        if let Some(stage) = capture_stage {
-            stage.complete(Empty {});
-        }
         let request_id = request.id;
         let mut admission = None;
         let result = Box::pin(dispatch_session(
@@ -1004,13 +922,6 @@ impl SessionRuntime {
             },
         ))
         .await;
-        if let Some(stage) = edit_total {
-            stage.complete(if result.is_ok() {
-                ReviewStage::Completed
-            } else {
-                ReviewStage::Failed
-            });
-        }
         Ok(result?.map(|reply| PendingCommandReply {
             _activity,
             request_id,
@@ -1086,12 +997,6 @@ impl SessionRuntime {
                     controller.exchange_owner.close().await;
                 }
                 for controller in &controllers {
-                    let session = controller.observer.session_id();
-                    controller.trace.record(
-                        session,
-                        "service.shutdown.stage",
-                        ShutdownStage::ExchangeOwner,
-                    );
                     controller.finish_exchange_owner().await?;
                     // Retire unclaimed fixture holds only after the owner has recorded and
                     // collected its shutdown stop. Cancelling them first fabricates a native
@@ -1101,38 +1006,18 @@ impl SessionRuntime {
                             .cancel_session(controller.observer.session_id())
                             .await?;
                     }
-                    controller.trace.record(
-                        session,
-                        "service.shutdown.stage",
-                        ShutdownStage::PromptSettlement,
-                    );
                     controller.finish_prompt_workers().await?;
-                    controller.trace.record(
-                        session,
-                        "service.shutdown.stage",
-                        ShutdownStage::ProviderStartup,
-                    );
                     let mut startup = controller.provider_startup.lock().await;
                     if let Some(task) = startup.as_mut() {
                         task.await
                             .context("provider startup failed during shutdown")?;
                         startup.take();
                     }
-                    controller.trace.record(
-                        session,
-                        "service.shutdown.stage",
-                        ShutdownStage::InputWorker,
-                    );
                     let mut input = controller.input_task.lock().await;
                     if let Some(task) = input.as_mut() {
                         task.await.context("input worker shutdown failed")?;
                         input.take();
                     }
-                    controller.trace.record(
-                        session,
-                        "service.shutdown.stage",
-                        ShutdownStage::Subscriptions,
-                    );
                     for subscription in [&controller.timeout_task, &controller.agent_task] {
                         let mut subscription = subscription.lock().await;
                         if let Some(task) = subscription.as_mut() {
@@ -1147,25 +1032,7 @@ impl SessionRuntime {
                     }
                 }
             }
-            if let Some(registry) = &registry {
-                for controller in registry.controller_by_id.read().await.values() {
-                    controller.trace.record(
-                        controller.observer.session_id(),
-                        "service.shutdown.stage",
-                        ShutdownStage::ServiceActivity,
-                    );
-                }
-            }
             let _quiescence = self.activity.write().await;
-            if let Some(registry) = &registry {
-                for controller in registry.controller_by_id.read().await.values() {
-                    controller.trace.record(
-                        controller.observer.session_id(),
-                        "service.shutdown.stage",
-                        ShutdownStage::ServiceActivityCollected,
-                    );
-                }
-            }
             let mut owner = self.registry.lock().await;
             if let Some(registry) = owner.as_ref() {
                 // Every admitted request has finished, so none can retain the connection again.
@@ -1187,24 +1054,12 @@ impl SessionRuntime {
                     controller.finish_exchange_owner().await?;
                     controller.finish_prompt_workers().await?;
                 }
-                for controller in &controllers {
-                    controller.trace.record(
-                        controller.observer.session_id(),
-                        "service.shutdown.stage",
-                        ShutdownStage::ProviderRuntime,
-                    );
-                }
                 registry
                     .runtime
                     .shutdown()
                     .await
                     .context("collect Harness provider runtime")?;
                 for controller in controllers {
-                    controller.trace.record(
-                        controller.observer.session_id(),
-                        "service.shutdown.stage",
-                        ShutdownStage::SessionObservation,
-                    );
                     controller.finish_session_events().await?;
                     controller
                         .presentation
@@ -1401,11 +1256,7 @@ impl SessionRuntime {
         // A failed take leaves the session usable and the notice pending for the next start.
         let storage_notice = match crate::storage::layout::take_reset_notice(&data_root) {
             Ok(notice) => notice,
-            Err(error) => {
-                tracing::warn!(target: "forge::harness", event_name = "storage.reset_notice.failed",
-                    error = %format_args!("{error:#}"));
-                None
-            }
+            Err(_) => None,
         };
         Ok(InitializationReply::Session(StartedSession {
             snapshot: serialized_snapshot,
@@ -1552,12 +1403,7 @@ impl SessionController {
         let session_id = observer.session_id().to_owned();
         // The inherited model settings are checked against the catalog after the open, in
         // `resolve_inherited_model_settings`, because a slow model list must not hold the open.
-        let started = Instant::now();
         observer.publish_client_snapshot(&broker)?;
-        tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
-            session_id, phase = "controller_snapshot",
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
-        let started = Instant::now();
         let catalog_request = broker.provider_catalog_request()?;
         let store = crate::storage::HistoryReader::current(&broker.data_root)?;
         for plan in store.list_plan(observer.session_id())? {
@@ -1635,7 +1481,6 @@ impl SessionController {
         });
         let task = tokio::spawn(exchange_driver.run(
             controller.broker.clone(),
-            controller.trace.clone(),
             controller.observer.session_id().to_owned(),
             crate::exchange::OwnerServices {
                 provider_lifecycle: controller.provider_lifecycle(),
@@ -1667,9 +1512,6 @@ impl SessionController {
             .exchange_task
             .try_lock()
             .expect("new controller has no exchange-task waiter") = Some(task);
-        tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
-            session_id, phase = "controller_services",
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
         Ok(controller)
     }
 
@@ -1711,76 +1553,27 @@ impl SessionController {
         self.plan_review.close_all()?;
         if let Some(task) = self.exchange_task.lock().await.take() {
             task.abort();
-            if let Err(error) = task.await
-                && !error.is_cancelled()
-            {
-                tracing::warn!(target: "forge::harness", event_name = "service.reopen.owner_panicked",
-                    session_id = %session_id, error = %error);
-            }
+            let _ = task.await;
         }
-        for (stage, stopped) in [
-            (
-                "prompt_workers",
-                tokio::time::timeout(FAILED_OWNER_STOP_BOUND, self.finish_prompt_workers())
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|stopped| stopped),
-            ),
-            (
-                "session_tasks",
-                tokio::time::timeout(
-                    FAILED_OWNER_STOP_BOUND,
-                    self.stop_session_tasks("before reopening"),
-                )
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|stopped| stopped),
-            ),
-        ] {
-            if let Err(error) = stopped {
-                tracing::warn!(target: "forge::harness", event_name = "service.reopen.task_unfinished",
-                    session_id = %session_id, stage, error = %format_args!("{error:#}"));
-            }
-        }
+        let _ = tokio::time::timeout(FAILED_OWNER_STOP_BOUND, self.finish_prompt_workers()).await;
+        let _ = tokio::time::timeout(
+            FAILED_OWNER_STOP_BOUND,
+            self.stop_session_tasks("before reopening"),
+        )
+        .await;
         let owner = crate::provider::ThreadOwner::root(&session_id);
         let registry = self.broker.lock().await.execution_registry();
         let mut retired = false;
-        for attempt in 1..=FAILED_OWNER_RETIREMENT_ATTEMPTS {
+        for _ in 1..=FAILED_OWNER_RETIREMENT_ATTEMPTS {
             match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, registry.forget(&owner)).await {
                 Ok(Ok(())) => {
                     retired = true;
                     break;
                 }
-                Ok(Err(error)) => self.trace.record(
-                    &session_id,
-                    "service.session.reopen.retirement_failed",
-                    RetirementFailure::ProviderError {
-                        attempt,
-                        kind: format!(
-                            "{:?}",
-                            crate::provider::lifecycle_error::diagnostic(
-                                forge_provider_api::ProviderOperation::ThreadClose,
-                                &error
-                            )
-                            .kind()
-                        ),
-                    },
-                ),
-                Err(_) => self.trace.record(
-                    &session_id,
-                    "service.session.reopen.retirement_failed",
-                    RetirementFailure::Timeout { attempt },
-                ),
+                Ok(Err(_)) | Err(_) => {}
             }
         }
         if !retired {
-            self.trace.record(
-                &session_id,
-                "service.session.reopen.terminated",
-                RetirementExhausted {
-                    attempts: FAILED_OWNER_RETIREMENT_ATTEMPTS,
-                },
-            );
             tokio::time::timeout(FAILED_OWNER_STOP_BOUND, registry.terminate(&owner))
                 .await
                 .context("the failed provider binding did not terminate in time")?
@@ -1790,10 +1583,7 @@ impl SessionController {
             .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .close_all()?;
-        if let Err(error) = self.broker.lock().await.release_lease() {
-            tracing::warn!(target: "forge::harness", event_name = "service.reopen.lease_retained",
-                session_id = %session_id, error = %format_args!("{error:#}"));
-        }
+        let _ = self.broker.lock().await.release_lease();
         self.coordinator.execution.close();
         self.coordinator.control.close();
         Ok(())
@@ -1887,13 +1677,7 @@ impl SessionController {
                 Ok(()) => controller.attach_session_events(&message_sink).await,
                 Err(error) => Err(error.into()),
             };
-            if let Err(error) = attached {
-                tracing::warn!(
-                    session_id = controller.observer.session_id(),
-                    %error,
-                    "provider recovery behind a queued input did not finish"
-                );
-            }
+            let _ = attached;
         });
         Ok(())
     }
@@ -2363,9 +2147,6 @@ impl SessionControllerRegistry {
         if !controller.execution_failed() {
             return Ok(controller);
         }
-        controller
-            .trace
-            .record(session_id, "service.session.reopen", Empty {});
         // Every phase of the stop is bounded inside it, so it cannot hold the reopen lock forever.
         let stopped = Box::pin(controller.stop_failed_owner()).await;
         // A stopping controller refuses every request whether or not it stopped cleanly, so it is
@@ -2674,13 +2455,7 @@ async fn publish_provider_fork(
             let mut events = vec![event];
             match broker.provider_fork_status_events() {
                 Ok(status_events) => events.extend(status_events),
-                Err(error) => child_controller.trace.record(
-                    &child_session_id,
-                    "service.fork.status_failed",
-                    ServiceError {
-                        error: format!("{error:#}"),
-                    },
-                ),
+                Err(_) => {}
             }
             events
         })
@@ -2731,7 +2506,6 @@ async fn analyze_plan_source(
     source: &mut crate::plan::review_source::ReviewSourceData,
     syntax: &Arc<SourceAnalysis>,
     check: impl Fn() -> Result<()> + Send + Sync,
-    trace: Option<&crate::plan::edit_trace::PlanEditTrace>,
 ) -> Result<()> {
     source.analyze_narrative(syntax, &check).await?;
     if let Some(design) = &source.revision.document.design {
@@ -2755,18 +2529,11 @@ async fn analyze_plan_source(
                 ("proposed", parsed.proposed.get(&path)),
             ] {
                 let Some(text) = text else { continue };
-                let stage = trace.map(|trace| trace.stage(&format!("syntax.{side}.{path}")));
                 if source
                     .syntax
                     .declaration
                     .contains_key(&(path.clone(), side.into()))
                 {
-                    if let Some(stage) = stage {
-                        stage.complete(SyntaxAnalysis {
-                            cached: true,
-                            source_bytes: text.len(),
-                        });
-                    }
                     continue;
                 }
                 let calls = if side == "baseline" {
@@ -2795,16 +2562,7 @@ async fn analyze_plan_source(
                         .declaration
                         .insert((path.clone(), side.into()), handle);
                 } else {
-                    if let Some(stage) = stage {
-                        stage.complete(ReviewStage::Unsupported);
-                    }
                     continue;
-                }
-                if let Some(stage) = stage {
-                    stage.complete(SyntaxAnalysis {
-                        cached: false,
-                        source_bytes: text.len(),
-                    });
                 }
             }
         }
@@ -3467,7 +3225,6 @@ async fn route_new_session(
     params: crate::protocol::session::NewSessionRequest,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    let started = Instant::now();
     let model_verified = model.is_some();
     let child = prepare_new_session_with_model(
         registry.runtime.providers,
@@ -3488,9 +3245,6 @@ async fn route_new_session(
             .as_millis() as i64,
         model,
     )?;
-    tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
-        session_id = child.id, phase = "persist_new_session",
-        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
     let child_controller = registry.resolve(&child.id).await?;
     if model_verified {
         child_controller
@@ -3502,11 +3256,7 @@ async fn route_new_session(
     if params.wait_for_provider {
         child_controller.wait_for_provider(message_sink).await?;
     }
-    let started = Instant::now();
     let snapshot = child_controller.broker.lock().await.snapshot()?;
-    tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
-        session_id = child.id, phase = "response_snapshot",
-        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
     message_sink
         .send_response(Response::success(request_id, snapshot)?)
         .await?;

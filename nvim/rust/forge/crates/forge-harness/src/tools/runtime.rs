@@ -46,8 +46,6 @@ pub struct ControlTurnContext {
     pub plan_document: Option<PlanDocument>,
     /// Limit filesystem authoring controls to the active planning directory.
     pub(crate) plan_authoring: Option<crate::plan::PlanAuthoringScope>,
-    /// Session-bound diagnostics for automatic plan submission.
-    pub(crate) submission_log: Option<crate::plan::submission_trace::SubmissionLog>,
     /// Plan, Execute, or Goal workflow material the provider prompt delivers as the task section.
     pub(crate) task_instructions: Option<crate::provider::TaskInstructions>,
     pub resolved_question_digest_set: HashSet<String>,
@@ -268,7 +266,6 @@ impl ControlTurnContext {
             plan_state: None,
             plan_document: None,
             plan_authoring: None,
-            submission_log: None,
             task_instructions: None,
             resolved_question_digest_set: HashSet::new(),
             has_active_elicitation: false,

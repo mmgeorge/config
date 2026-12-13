@@ -1,9 +1,7 @@
-use super::request::SdkRequest;
 use super::workspace_config::CopilotConfig;
 use anyhow::{Context, Result};
 use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
 use forge_provider_api::permissions::ProviderPermissions;
-use forge_provider_api::trace::ProviderTrace;
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use github_copilot_sdk::session_events::ReasoningSummary;
 use github_copilot_sdk::types::ToolSearchConfig;
@@ -54,7 +52,6 @@ pub async fn open(
     options: SessionOptions,
     _permissions: Arc<dyn ProviderPermissions>,
     _tools: Arc<dyn ProviderTools>,
-    trace: Arc<dyn ProviderTrace>,
     correlation_id: &str,
 ) -> Result<super::handle::CopilotSession, ProviderError> {
     super::operation::check()?;
@@ -254,12 +251,11 @@ pub async fn open(
             prepared.subscribe(),
             native_id,
             |_| true,
-            trace.clone(),
             correlation_id.to_owned(),
             super::event_stream::StartupState::Pending,
             generation.clone(),
         );
-        let start = || prepared.start().trace_request(method);
+        let start = || prepared.start();
         let started = async {
             super::operation::dispatch()?;
             start()
@@ -284,8 +280,6 @@ pub async fn open(
         let session = match started {
             Ok(session) => session,
             Err(error) => {
-                tracing::error!(target: "forge::provider", event_name = "provider.session.failed",
-                    provider = "copilot", error = %format_args!("{error:#}"));
                 let cause = error.downcast::<ProviderError>().unwrap_or_else(|error| {
                     generation
                         .failure()
@@ -341,8 +335,6 @@ pub async fn open(
     }
     .await;
     result.map_err(|error| {
-        tracing::error!(target: "forge::provider", event_name = "provider.session.failed",
-            provider = "copilot", error = %format_args!("{error:#}"));
         error
             .downcast::<ProviderError>()
             .unwrap_or_else(|error| startup_failure(&error))
@@ -391,7 +383,6 @@ pub(super) async fn confirm_isolated_instructions(
         .rpc()
         .options()
         .update(patch)
-        .trace_request("session.options.update")
         .await
         .map_err(|error| {
             ProviderError::from_failure(
@@ -451,10 +442,6 @@ mod tests {
         }
     }
 
-    impl ProviderTrace for Host {
-        fn record(&self, _: forge_provider_api::trace::ProviderTraceRecord) {}
-    }
-
     /// Start with no selected resources or inherited workspace settings.
     fn options(workspace: PathBuf) -> SessionOptions {
         SessionOptions {
@@ -488,7 +475,6 @@ mod tests {
         let session = open(
             &client,
             options,
-            Arc::new(Host),
             Arc::new(Host),
             Arc::new(Host),
             "startup-fixture",

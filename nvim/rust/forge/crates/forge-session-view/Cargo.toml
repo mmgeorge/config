@@ -13,7 +13,6 @@ forge-exchange = { workspace = true }
 forge-diff-view = { workspace = true }
 forge-markdown = { workspace = true }
 forge-syntax = { workspace = true }
-forge-trace = { workspace = true }
 forge-transcript = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

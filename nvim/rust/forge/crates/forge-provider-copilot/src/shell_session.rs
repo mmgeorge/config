@@ -1,6 +1,5 @@
 //! Keep native shell tasks outside the model session's autonomous notification queue.
 
-use super::request::SdkRequest;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -458,7 +457,6 @@ impl ShellSession {
             .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
                 id: native_id.to_owned(),
             })
-            .trace_request("session.tasks.cancel")
             .await
             .map(|_| ())
             .map_err(|error| {
@@ -554,7 +552,6 @@ impl ShellSession {
                                 .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
                                     id: id.as_str().to_owned(),
                                 })
-                                .trace_request("session.tasks.cancel")
                                 .await
                             {
                                 task_failures.push(super::error::sdk_failure(
@@ -650,7 +647,6 @@ impl ShellSession {
                 match shell
                     .session
                     .disconnect()
-                    .trace_request("session.detach")
                     .await
                 {
                     Ok(()) => cleanup.disconnect = CollectionPhase::Complete,
@@ -1123,7 +1119,7 @@ impl ShellSession {
         let tasks_api = shell.session.rpc().tasks();
         let tasks = tokio::select! {
             _ = shutdown.changed() => return Ok(()),
-            result = tasks_api.list().trace_request("session.tasks.list") => result.map_err(|error| super::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, &error))?,
+            result = tasks_api.list() => result.map_err(|error| super::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, &error))?,
         };
         let native = crate::task::parse_snapshot(tasks.tasks.iter().map(crate::wire::fields))
             .map_err(|error| {
@@ -1183,7 +1179,6 @@ async fn open(
         .client
         .inner
         .delete_session(&id)
-        .trace_request("session.delete")
         .await
         && !matches!(
             error.kind(),
@@ -1246,7 +1241,6 @@ async fn open(
             .client
             .inner
             .create_session(config)
-            .trace_request("session.create")
             .await
             .map_err(|error| {
                 super::error::sdk_failure(
@@ -1361,7 +1355,6 @@ async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderEr
         .rpc()
         .tasks()
         .list()
-        .trace_request("session.tasks.list")
         .await
         .map_err(|error| {
             super::error::sdk_failure(
@@ -1403,7 +1396,6 @@ async fn command_processes(
         .get_progress(github_copilot_sdk::rpc::TasksGetProgressRequest {
             id: native_id.to_owned(),
         })
-        .trace_request("session.tasks.getProgress")
         .await;
     let Some(wrapper) = progress
         .ok()
@@ -1428,12 +1420,7 @@ async fn command_processes(
     .await;
     match selected {
         Ok(Ok(processes)) => processes,
-        Ok(Err(error)) => {
-            tracing::warn!(target: "forge::provider", event_name = "provider.shell.tree_unavailable",
-                provider = "copilot", error = %error,
-                "Interrupted command's processes could not be read");
-            Vec::new()
-        }
+        Ok(Err(_)) => Vec::new(),
         Err(_) => Vec::new(),
     }
 }
@@ -1445,11 +1432,7 @@ async fn stop_surviving_processes(processes: Vec<forge_process::process_tree::Pr
     }
     let _ = tokio::task::spawn_blocking(move || {
         for process in processes {
-            if let Err(error) = forge_process::process_tree::terminate(process) {
-                tracing::warn!(target: "forge::provider", event_name = "provider.shell.process_survived",
-                    provider = "copilot", process_id = process.id, error = %error,
-                    "Interrupted command's process could not be stopped");
-            }
+            let _ = forge_process::process_tree::terminate(process);
         }
     })
     .await;
@@ -1466,7 +1449,6 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
             .cancel(github_copilot_sdk::rpc::TasksCancelRequest {
                 id: id.as_str().to_owned(),
             })
-            .trace_request("session.tasks.cancel")
             .await
         {
             failures.push(super::error::sdk_failure(
@@ -1512,7 +1494,6 @@ async fn delete_native_history(
 ) -> Result<(), ProviderError> {
     match client
         .delete_session(id)
-        .trace_request("session.delete")
         .await
     {
         Ok(()) => Ok(()),

@@ -716,21 +716,6 @@ impl HarnessBroker {
                 self.reconcile_committed_live_interaction(&interaction)?,
             ),
         });
-        self.trace.record(&self.session.id, "turn.state", {
-            #[derive(Serialize)]
-            struct InputTransition<'a> {
-                exchange_id: &'a str,
-                message_id: &'a Option<String>,
-                from_state: &'static str,
-                to_state: &'static str,
-            }
-            InputTransition {
-                exchange_id: &interaction.id,
-                message_id: &interaction.input_message_id,
-                from_state: "queued",
-                to_state: "working",
-            }
-        });
         if mode == PromptMode::Plan || admission.is_some_and(|value| value.plan_event_id.is_some())
         {
             effects.push(AppliedProviderEvent::Timeline(self.reconcile_timeline()?));
@@ -887,8 +872,6 @@ impl HarnessBroker {
             output.control_error = None;
             mode = PromptMode::Chat;
         }
-        self.trace
-            .record(&self.session.id, "model.completed", &output);
         if let Some(context_usage) = output
             .metrics
             .context_usage

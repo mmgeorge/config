@@ -21,7 +21,6 @@ impl ExchangeDriver {
         } = admission;
         let OwnerUpdateContext {
             services,
-            trace,
             session,
             step,
         } = context;
@@ -32,15 +31,6 @@ impl ExchangeDriver {
                 messages: output,
                 reply,
             } => {
-                trace.record(
-                    session,
-                    "exchange.event.read",
-                    ExchangeTrace::Readiness {
-                        source: "input_readiness",
-                        readiness_id: id.0.to_string(),
-                        update_step: step,
-                    },
-                );
                 *messages = Some(output.clone());
                 match self
                     .prepare_candidate_offer(
@@ -51,7 +41,6 @@ impl ExchangeDriver {
                         broker,
                         OwnerUpdateContext {
                             services,
-                            trace,
                             session,
                             step,
                         },
@@ -73,7 +62,6 @@ impl ExchangeDriver {
                             id,
                             reply,
                             Ok(InputReadiness::Waiting),
-                            trace,
                             session,
                             None,
                             step,
@@ -85,7 +73,6 @@ impl ExchangeDriver {
                             id,
                             reply,
                             Ok(InputReadiness::WaitExecution),
-                            trace,
                             session,
                             None,
                             step,
@@ -93,7 +80,7 @@ impl ExchangeDriver {
                         return;
                     }
                     Err(error) => {
-                        notify_input_readiness(id, reply, Err(error), trace, session, None, step);
+                        notify_input_readiness(id, reply, Err(error), session, None, step);
                         return;
                     }
                 }
@@ -107,17 +94,6 @@ impl ExchangeDriver {
                     return;
                 }
                 let operation = answer.operation_id().to_owned();
-                trace.record(
-                    session,
-                    "exchange.event.read",
-                    ExchangeTrace::PlanAnswer {
-                        source: "plan_question_answer",
-                        operation_id: &operation,
-                        question_id: answer.question_id(),
-                        question_revision: answer.revision(),
-                        update_step: step,
-                    },
-                );
                 let permit = QuestionUpdatePermit::for_update_step(session);
                 let result = crate::exchange::plan_question::commit(&permit, &answer, services);
                 if result.is_ok() {
@@ -130,18 +106,6 @@ impl ExchangeDriver {
                     .map(crate::exchange::QuestionEventError::code);
                 let reason = result.as_ref().err().map(|error| format!("{error:?}"));
                 let observed = reply.send(result).is_ok();
-                trace.record(
-                    session,
-                    "exchange.question.response",
-                    ExchangeTrace::PlanResponse {
-                        operation_id: &operation,
-                        question_id: answer.question_id(),
-                        observed,
-                        error_code: code,
-                        reason,
-                        update_step: step,
-                    },
-                );
             }
             OwnerEvent::QuestionChange { change, reply } => {
                 if self.commands.storage_unavailable() {
@@ -154,58 +118,19 @@ impl ExchangeDriver {
                     );
                     return;
                 }
-                if let Err(error) = self.question_waits.update(services, trace, session, step) {
+                if let Err(error) = self.question_waits.update(services, session, step) {
                     if error.error().requires_storage_fence() {
-                        self.commands.retention_failed(trace, session, step);
+                        self.commands.retention_failed(session, step);
                         services.execution.close();
                     }
-                    trace.record(
-                        session,
-                        "exchange.question_wait.retirement_failed",
-                        ExchangeTrace::RetirementFailure {
-                            wait_id: error.wait_id().to_string(),
-                            error_code: error.error().code(),
-                            reason: error.to_string(),
-                            update_step: step,
-                        },
-                    );
                 }
-                let operation = change.operation_id().to_owned();
-                let question = change.question().as_str().to_owned();
                 let result = change.apply(&services.questions, &services.tasks);
                 if result.is_ok() {
                     self.question_inputs.request();
                     services.input.changed.notify_one();
-                    if let Err(error) =
-                        crate::exchange::question_input::present_question_change(services)
-                    {
-                        trace.record(
-                            session,
-                            "exchange.question.presentation_failed",
-                            ExchangeTrace::PresentationFailure {
-                                operation_id: &operation,
-                                reason: format!("{error:#}"),
-                                update_step: step,
-                            },
-                        );
-                    }
+                    let _ = crate::exchange::question_input::present_question_change(services);
                 }
-                let code = result
-                    .as_ref()
-                    .err()
-                    .map(crate::exchange::QuestionEventError::code);
-                let observed = reply.send(result).is_ok();
-                trace.record(
-                    session,
-                    "exchange.question.response",
-                    ExchangeTrace::QuestionChanged {
-                        operation_id: &operation,
-                        question_id: &question,
-                        observed,
-                        error_code: code,
-                        update_step: step,
-                    },
-                );
+                let _ = reply.send(result);
             }
             OwnerEvent::QuestionCreate { creation, reply } => {
                 self.stage_question_tool(crate::exchange::question_tool::QuestionTool::Create {
@@ -252,16 +177,6 @@ impl ExchangeDriver {
                     order,
                 } = offer;
                 *messages = Some(output.clone());
-                trace.record(
-                    session,
-                    "exchange.event.read",
-                    ExchangeTrace::Offer {
-                        source: "input_steering_offer",
-                        input_id: input.id.as_str(),
-                        input_revision: input.revision,
-                        update_step: step,
-                    },
-                );
                 let unavailable = active.is_some()
                     || matches!(steering_admission, SteeringAdmission::Closed)
                     || self.receiver.is_closed()
@@ -334,11 +249,6 @@ impl ExchangeDriver {
                             .exchange()
                             .is_none_or(|owner| owner.as_str() != exchange_id)
                     {
-                        self.deliverables.defer(
-                            session,
-                            &message,
-                            super::super::deliverable::DeliveryDeferral::OtherExchange,
-                        );
                         return Ok(false);
                     }
                     let view = broker
@@ -348,7 +258,6 @@ impl ExchangeDriver {
                         view.events,
                         Some(&output),
                         services,
-                        trace,
                         session,
                         &input,
                         step,
@@ -359,11 +268,6 @@ impl ExchangeDriver {
                         crate::provider::ThreadOwner::root(session),
                     );
                     if outbox_reply {
-                        self.deliverables.dispatched(
-                            session,
-                            &message,
-                            crate::input::InputRoute::Steering,
-                        );
                         self.steering.insert(
                             input.id.clone(),
                             InputDeliveryRun::start_steering(
@@ -389,11 +293,6 @@ impl ExchangeDriver {
                     };
                     let message = claim.message;
                     let claimed_revision = message.revision;
-                    self.deliverables.dispatched(
-                        session,
-                        &message,
-                        crate::input::InputRoute::Steering,
-                    );
                     self.steering.insert(
                         input.id.clone(),
                         InputDeliveryRun::start_steering(
@@ -410,26 +309,14 @@ impl ExchangeDriver {
                             update,
                             Some(&output),
                             services,
-                            trace,
                             session,
                             step,
                         );
                     }
-                    trace.record(
-                        session,
-                        "exchange.event.applied",
-                        ExchangeTrace::OfferApplied {
-                            source: "input_steering_offer",
-                            input_id: input.id.as_str(),
-                            input_revision: input.revision,
-                            claimed_revision,
-                            update_step: step,
-                        },
-                    );
                     Ok(true)
                 }
                 .await;
-                notify_input_offer(reply, outcome, trace, session, &input, step);
+                notify_input_offer(reply, outcome, session, &input, step);
             }
             OwnerEvent::InputOffer {
                 offer,
@@ -443,16 +330,6 @@ impl ExchangeDriver {
                     control,
                 } = offer;
                 *messages = Some(output.clone());
-                trace.record(
-                    session,
-                    "exchange.event.read",
-                    ExchangeTrace::Offer {
-                        source: "input_delivery_offer",
-                        input_id: input.id.as_str(),
-                        input_revision: input.revision,
-                        update_step: step,
-                    },
-                );
                 if active.is_some()
                     || self.receiver.is_closed()
                     || self.commands.has_pending()
@@ -465,7 +342,7 @@ impl ExchangeDriver {
                 {
                     drop(control);
                     drop(execution);
-                    notify_input_offer(reply, Ok(false), trace, session, &input, step);
+                    notify_input_offer(reply, Ok(false), session, &input, step);
                     return;
                 }
                 if let Some(selected) = direct {
@@ -484,7 +361,6 @@ impl ExchangeDriver {
                             view.events,
                             Some(&output),
                             services,
-                            trace,
                             session,
                             &input,
                             step,
@@ -555,11 +431,6 @@ impl ExchangeDriver {
                         {
                             return Ok(false);
                         }
-                        self.deliverables.dispatched(
-                            session,
-                            &current,
-                            crate::input::InputRoute::Turn,
-                        );
                         services.cancellation.arm();
                         self.input_delivery = Some(InputDeliveryRun::start(
                             current,
@@ -572,7 +443,7 @@ impl ExchangeDriver {
                         Ok(true)
                     }
                     .await;
-                    notify_input_offer(reply, result, trace, session, &input, step);
+                    notify_input_offer(reply, result, session, &input, step);
                     return;
                 }
                 let selected =
@@ -621,7 +492,7 @@ impl ExchangeDriver {
                                     let outcome =
                                         other.map(|_| false).map_err(InputOfferError::Queue);
                                     notify_input_offer(
-                                        reply, outcome, trace, session, &input, step,
+                                        reply, outcome, session, &input, step,
                                     );
                                     return;
                                 }
@@ -635,7 +506,6 @@ impl ExchangeDriver {
                                         view.events,
                                         Some(&output),
                                         services,
-                                        trace,
                                         session,
                                         &input,
                                         step,
@@ -647,7 +517,6 @@ impl ExchangeDriver {
                                     notify_input_offer(
                                         reply,
                                         Err(InputOfferError::Queue(error)),
-                                        trace,
                                         session,
                                         &input,
                                         step,
@@ -671,7 +540,7 @@ impl ExchangeDriver {
                             Ok(None) => {
                                 drop(control);
                                 drop(execution);
-                                notify_input_offer(reply, Ok(false), trace, session, &input, step);
+                                notify_input_offer(reply, Ok(false), session, &input, step);
                                 return;
                             }
                             Err(error) => {
@@ -680,7 +549,6 @@ impl ExchangeDriver {
                                 notify_input_offer(
                                     reply,
                                     Err(InputOfferError::Queue(error)),
-                                    trace,
                                     session,
                                     &input,
                                     step,
@@ -693,18 +561,12 @@ impl ExchangeDriver {
                                 update,
                                 Some(&output),
                                 services,
-                                trace,
                                 session,
                                 step,
                             );
                         }
                         let message = claim.message;
                         let claimed_revision = message.revision;
-                        self.deliverables.dispatched(
-                            session,
-                            &message,
-                            crate::input::InputRoute::Turn,
-                        );
                         services.cancellation.arm();
                         self.input_delivery = Some(InputDeliveryRun::start(
                             message,
@@ -714,28 +576,17 @@ impl ExchangeDriver {
                             check_owner,
                             services,
                         ));
-                        trace.record(
-                            session,
-                            "exchange.event.applied",
-                            ExchangeTrace::OfferApplied {
-                                source: "input_delivery_offer",
-                                input_id: input.id.as_str(),
-                                input_revision: input.revision,
-                                claimed_revision,
-                                update_step: step,
-                            },
-                        );
-                        notify_input_offer(reply, Ok(true), trace, session, &input, step);
+                        notify_input_offer(reply, Ok(true), session, &input, step);
                     }
                     Ok(None) => {
                         drop(control);
                         drop(execution);
-                        notify_input_offer(reply, Ok(false), trace, session, &input, step);
+                        notify_input_offer(reply, Ok(false), session, &input, step);
                     }
                     Err(error) => {
                         drop(control);
                         drop(execution);
-                        notify_input_offer(reply, Err(error), trace, session, &input, step);
+                        notify_input_offer(reply, Err(error), session, &input, step);
                     }
                 }
             }
@@ -751,24 +602,12 @@ impl ExchangeDriver {
                 let source = fact.name();
                 let submission = fact.submission().cloned();
                 let input = fact.input().cloned();
-                trace.record(
-                    session,
-                    "exchange.event.read",
-                    ExchangeTrace::Receipt {
-                        source,
-                        submission_id: submission.as_ref().map(|id| id.as_str()),
-                        input_id: input.as_ref().map(|input| input.id.as_str()),
-                        input_revision: input.as_ref().map(|input| input.revision),
-                        update_step: step,
-                    },
-                );
                 let result = self.input_receipts.apply(fact, services);
                 if let Ok(Some(update)) = &result {
                     publish_input_observation(
                         update.clone(),
                         messages.as_ref(),
                         services,
-                        trace,
                         session,
                         step,
                     );
@@ -783,42 +622,10 @@ impl ExchangeDriver {
                         self.input_receipts.suspend_observation(submission);
                     }
                 }
-                trace.record(
-                    session,
-                    if result.is_ok() {
-                        "exchange.event.applied"
-                    } else {
-                        "exchange.event.rejected"
-                    },
-                    ExchangeTrace::ReceiptApplied {
-                        source,
-                        submission_id: submission.as_ref().map(|id| id.as_str()),
-                        update_step: step,
-                        reason: result.as_ref().err().map(ToString::to_string),
-                    },
-                );
                 let observed = reply.send(result).is_ok();
-                trace.record(
-                    session,
-                    "exchange.input_receipt.response",
-                    ExchangeTrace::ReceiptResponse {
-                        source,
-                        submission_id: submission.as_ref().map(|id| id.as_str()),
-                        update_step: step,
-                        observed,
-                    },
-                );
             }
             OwnerEvent::CommandStorageFailed(reason) => {
-                trace.record(
-                    session,
-                    "exchange.command.storage_failed",
-                    ExchangeTrace::StepFailure {
-                        update_step: step,
-                        reason,
-                    },
-                );
-                self.commands.retention_failed(trace, session, step);
+                self.commands.retention_failed(session, step);
             }
             OwnerEvent::Command {
                 request,
@@ -827,15 +634,6 @@ impl ExchangeDriver {
                 reply,
             } => {
                 let request = *request;
-                trace.record(
-                    session,
-                    "exchange.command.received",
-                    ExchangeTrace::CommandReceived {
-                        command_id: request.id.as_str(),
-                        command: request.command.name(),
-                        update_step: step,
-                    },
-                );
                 if let Some(output) = output {
                     *messages = Some(output);
                 }
@@ -854,7 +652,6 @@ impl ExchangeDriver {
                         task_admission,
                     },
                     observed,
-                    trace,
                     session,
                     step,
                 );
@@ -925,14 +722,6 @@ impl ExchangeDriver {
                 messages: output,
                 reply,
             } => {
-                trace.record(
-                    session,
-                    "exchange.event.read",
-                    ExchangeTrace::Inbox {
-                        source: "provider_session_inbox",
-                        update_step: step,
-                    },
-                );
                 if messages.is_none() {
                     *messages = output.clone();
                 }
@@ -951,20 +740,10 @@ impl ExchangeDriver {
                                 event,
                                 output.as_ref(),
                                 services,
-                                trace,
                                 session,
                                 step,
                             )?;
                         }
-                        trace.record(
-                            session,
-                            "exchange.event.applied",
-                            ExchangeTrace::InboxApplied {
-                                source: "provider_session_inbox",
-                                update_step: step,
-                                events: event_count,
-                            },
-                        );
                         Ok(())
                     })
                     .map_err(ProviderObservationError::Commit);
@@ -974,15 +753,6 @@ impl ExchangeDriver {
                             == Some(&forge_provider_api::ObservationFailure::OwnershipConflict)
                     })
                 {
-                    trace.record(
-                        session,
-                        "provider.ownership_conflict",
-                        ExchangeTrace::Conflict {
-                            stage: "observation_commit",
-                            site: forge_provider_api::lifecycle::take_ownership_conflict_site(),
-                            update_step: step,
-                        },
-                    );
                 }
                 let _ = reply.send(observed);
             }
@@ -1003,14 +773,6 @@ impl ExchangeDriver {
                 if result.is_ok() && output.is_some() {
                     *messages = output;
                 }
-                trace.record(
-                    session,
-                    "exchange.reconnect.confirmed",
-                    ExchangeTrace::Confirmation {
-                        update_step: step,
-                        succeeded: result.is_ok(),
-                    },
-                );
                 let _ = reply.send(result);
             }
             OwnerEvent::Status { id, reply } => {
@@ -1028,7 +790,7 @@ impl ExchangeDriver {
                 }
                 self.question_waits.close();
                 self.receiver.close();
-                self.commands.close(trace, session, step);
+                self.commands.close(session, step);
             }
         }
     }

@@ -104,13 +104,6 @@ impl MockOwnerFixture {
         SqliteStore::read_only(&self.controller.data_root)?.list_exchange(&self.session)
     }
 
-    /// Read flushed command stages to distinguish host commit from native reconciliation.
-    fn trace(&self) -> Result<String> {
-        self.controller.trace.flush()?;
-        let path = self.controller.trace.session_status(&self.session).path;
-        Ok(std::fs::read_to_string(path)?)
-    }
-
     /// Stop the owner and its publication reader.
     async fn finish(self) -> Result<()> {
         self.controller.finish_exchange_owner().await?;
@@ -213,10 +206,6 @@ fn write_scope_command(operation_id: &str) -> Result<crate::exchange::command::C
 #[tokio::test]
 async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     let fixture = MockOwnerFixture::start("write-scope-commit-failure").await?;
-    fixture
-        .controller
-        .trace
-        .configure_default(forge_trace::LogLevel::Trace)?;
     {
         let broker = fixture.controller.broker.lock().await;
         crate::broker::test::execute_owner_fixture_sql(
@@ -250,13 +239,7 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
         ),
     )
     .await
-    .with_context(|| {
-        format!(
-            "write-scope acknowledgement was lost
-{}",
-            fixture.trace().unwrap_or_default()
-        )
-    })?;
+    .context("write-scope acknowledgement was lost")?;
     assert!(result.is_err(), "{result:?}");
     assert_eq!(
         fixture

@@ -37,7 +37,6 @@ pub mod terminal;
 pub mod testing;
 mod todo;
 pub mod tool;
-pub mod trace;
 pub mod turn;
 pub mod turn_control;
 pub mod turn_result;
@@ -86,7 +85,6 @@ pub use tool::{
     InspectableArguments, TextUpdate, ToolCompletion, ToolDescriptor, ToolDiagnostic,
     ToolInputUpdate, ToolItemEvent, ToolOutcome, ToolStatus,
 };
-pub use trace::{ProviderTrace, ProviderTraceEvent, ProviderTraceRecord};
 pub use turn_result::{CompletedTurn, CoveredInput, TurnResult, TurnResultError};
 pub use turn_usage::{TurnUsageReport, UsageReportError};
 

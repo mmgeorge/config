@@ -15,7 +15,6 @@ use std::{
 };
 
 use tokio::sync::{oneshot, watch};
-use tracing::{Instrument, instrument::WithSubscriber};
 
 type Collection = Shared<BoxFuture<'static, Result<(), ProviderError>>>;
 
@@ -120,7 +119,6 @@ impl TextGenerationJobs {
     pub(crate) async fn generate(
         &self,
         provider: Arc<dyn api::provider::Provider>,
-        trace: Arc<dyn api::trace::ProviderTrace>,
         access: api::access::AccessPolicy,
         mut request: api::TextGenerationRequest,
         request_cancellation: Option<tokio_util::sync::CancellationToken>,
@@ -137,7 +135,6 @@ impl TextGenerationJobs {
         let input = std::mem::take(&mut request.input);
         self.prepare(
             provider,
-            trace,
             access,
             request,
             request_cancellation.is_some(),
@@ -150,7 +147,6 @@ impl TextGenerationJobs {
     pub(crate) fn prepare(
         &self,
         provider: Arc<dyn api::provider::Provider>,
-        trace: Arc<dyn api::trace::ProviderTrace>,
         access: api::access::AccessPolicy,
         request: api::TextGenerationRequest,
         early_delivery: bool,
@@ -177,7 +173,7 @@ impl TextGenerationJobs {
                 let mut send = Some(send);
                 let mut operations = api::provider::TemporaryGenerationOperations::default();
                 let result = generate(
-                    provider.clone(), trace, access, request, observer, &mut operations,
+                    provider.clone(), access, request, observer, &mut operations,
                     (turn, ready),
                     |text| {
                         if early_delivery && let Some(send) = send.take() {
@@ -186,21 +182,11 @@ impl TextGenerationJobs {
                     },
                 )
                 .await;
-                if let Err(error) = provider.release_temporary_generation(operations).await {
-                    tracing::warn!(target: "forge::provider", event_name = "isolated.generation.release_failed", %error);
-                }
+                let _ = provider.release_temporary_generation(operations).await;
                 if let Some(send) = send {
-                    if let Err(Err(error)) = send.send(result)
-                        && !matches!(error, ProviderError::Cancelled)
-                    {
-                        tracing::debug!(target: "forge::provider", event_name = "isolated.generation.unclaimed_failed", %error);
-                    }
-                } else if let Err(error) = result {
-                    tracing::warn!(target: "forge::provider", event_name = "isolated.generation.cleanup_failed", %error);
+                    let _ = send.send(result);
                 }
             }
-            .in_current_span()
-            .with_current_subscriber(),
         );
         let collection = async move {
             worker
@@ -397,7 +383,6 @@ impl api::ProviderHostEffects for IsolatedCallbacks {
 )]
 async fn generate(
     provider: Arc<dyn api::provider::Provider>,
-    trace: Arc<dyn api::trace::ProviderTrace>,
     access: api::access::AccessPolicy,
     request: api::TextGenerationRequest,
     cancellation: api::OperationCancellation,
@@ -405,7 +390,6 @@ async fn generate(
     turn: (oneshot::Receiver<GenerationInput>, watch::Sender<bool>),
     deliver: impl FnOnce(&str) + Send,
 ) -> Result<String, ProviderError> {
-    let started = std::time::Instant::now();
     if cancellation.is_cancelled() {
         return Err(failure(
             ProviderOperation::TurnStart,
@@ -450,7 +434,6 @@ async fn generate(
                 tools: Vec::new(),
                 tool_endpoint: None,
                 system_instructions: request.instructions,
-                trace,
             },
         ),
     )
@@ -490,8 +473,6 @@ async fn generate(
         )
         .await?;
         let (input, ready) = turn;
-        tracing::info!(target: "forge::provider", event_name = "isolated.generation.prepared",
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
         ready.send_replace(true);
         let input = wait_for_input(input, &cancellation, &binding, &mut events).await?;
         let submit_operation = OperationControl::fresh(ProviderOperation::TurnStart)?;
@@ -515,11 +496,7 @@ async fn generate(
                 input.text,
                 request.validator.as_ref(),
             ),
-        )
-        .instrument(tracing::info_span!(
-            "isolated.generation.claim",
-            request_id = input.request_id
-        ));
+        );
         let result = if let Some(cancelled) = input.cancellation {
             tokio::pin!(work);
             tokio::select! {
@@ -747,8 +724,6 @@ async fn observe_operation<T>(
     work: impl std::future::Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
     let context = control.context();
-    let span = tracing::info_span!("provider.operation", operation_id = context.id().as_str(), operation = ?control.operation());
-    let work = work.instrument(span);
     tokio::select! {
         result = work => result,
         _ = cancellation.cancelled() => {
@@ -1039,12 +1014,6 @@ mod tests {
     use crate::provider::test_support::EventFixtureProvider;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Trace;
-    impl api::trace::ProviderTrace for Trace {
-        /// Accept normalized traces without acquiring persistent session state.
-        fn record(&self, _: api::trace::ProviderTraceRecord) {}
-    }
-
     struct Validator {
         calls: Arc<AtomicUsize>,
         reject: bool,
@@ -1232,7 +1201,6 @@ mod tests {
                 running
                     .generate(
                         native,
-                        Arc::new(Trace),
                         api::access::AccessPolicy {
                             write_access: api::access::WriteScope::Off,
                             ..Default::default()

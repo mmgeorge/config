@@ -234,7 +234,6 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     broker.provider = host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator.clone(),
-        broker.trace.clone(),
         provider.fixture(),
     );
     let lane = broker.parent_input.clone();
@@ -306,7 +305,6 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         broker.provider = host_fixture_provider(
             &broker.data_root,
             broker.permission_coordinator.clone(),
-            broker.trace.clone(),
             provider.fixture(),
         );
         let provider_id = broker.provider.descriptor().kind.clone();
@@ -316,7 +314,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         let history = broker.history_writer.clone();
         let session_id = broker.session.id.clone();
         let store = crate::storage::SqliteStore::open(data.path())?;
-        let journal = crate::provider::submission::SubmissionStore::open(data.path(), broker.trace.clone())?;
+        let journal = crate::provider::submission::SubmissionStore::open(data.path())?;
         let mut running = tokio::spawn(async move {
             let result = broker.run_interaction("initial request".into(), PromptMode::Chat,
                 Some(ExchangeAdmission::chat("initial request".into()))).await;

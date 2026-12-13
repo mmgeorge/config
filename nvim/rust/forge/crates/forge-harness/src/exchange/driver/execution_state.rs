@@ -77,7 +77,6 @@ impl ExchangeDriver {
         error: &anyhow::Error,
     ) {
         let reason = format!("{stage}: {}", crate::storage::error_message(error));
-        tracing::error!(session_id = services.observer.session_id(), %reason, "Harness session startup failed");
         if self.failure_reason.is_none() {
             self.failure_reason = Some(reason);
         }

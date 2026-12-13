@@ -82,7 +82,7 @@ impl Fixture {
     fn new() -> Result<Self> {
         let directory = Arc::new(tempfile::tempdir()?);
         let trace = Arc::new(crate::trace::open(directory.path())?);
-        let store = SubmissionStore::open(directory.path(), trace.clone())?;
+        let store = SubmissionStore::open(directory.path())?;
         let (calls_tx, calls) = mpsc::unbounded_channel();
         let (steer_tx, steering) = mpsc::unbounded_channel();
         type CoverageByScope =

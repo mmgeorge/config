@@ -80,13 +80,9 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     broker.set_provider_for_test(crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),
-        broker.trace.clone(),
         native,
     ));
     let controller = SessionController::new(broker).await?;
-    controller
-        .trace
-        .configure_default(forge_trace::LogLevel::Trace)?;
     let (sink, output) = forge_protocol::outbound::channel();
     let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;

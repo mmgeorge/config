@@ -1,6 +1,5 @@
 use super::error::native_failure;
 use super::handle::{CopilotSession, ForkCut};
-use super::request::SdkRequest;
 use super::runtime::CopilotRuntime;
 use super::sessions::{CopilotSessions, PreparedSession, SessionReuse, SessionSelection};
 use super::turn::CopilotTurnEvent;
@@ -467,7 +466,6 @@ impl CallbackRouter {
                 .list_tools(github_copilot_sdk::rpc::McpListToolsRequest {
                     server_name: server.to_owned(),
                 })
-                .trace_request("session.mcp.listTools"),
         )
         .await
         else {
@@ -1336,9 +1334,6 @@ impl BindingState {
             .into()),
         };
         if result.is_err() && self.turn.is_active() {
-            tracing::error!(target: "forge::provider", event_name = "provider.interrupt.unsettled",
-                provider = "copilot", error = ?result.as_ref().err(),
-                "Native execution did not settle after interruption");
             session
                 .generation
                 .fail(forge_provider_api::ObservationFailure::LifecycleUnavailable);
@@ -1477,12 +1472,11 @@ pub struct CopilotProvider {
 impl CopilotProvider {
     /// Create the native owner with its private runtime resource root.
     pub fn new(command: Vec<String>, runtime_root: PathBuf) -> Result<Self, ProviderError> {
-        let trace: Arc<dyn forge_provider_api::trace::ProviderTrace> = Arc::new(NullTrace);
         Ok(Self {
             runtime: Arc::new(CopilotRuntime::new(command)),
             generation_only: false,
             binding_runtimes: Default::default(),
-            sessions: Arc::new(CopilotSessions::new(trace)),
+            sessions: Arc::new(CopilotSessions::new()),
             runtime_root,
             profiles: Arc::new(std::sync::Mutex::new(Vec::new())),
             bindings: Arc::new(Mutex::new(HashMap::new())),
@@ -1574,9 +1568,7 @@ impl CopilotProvider {
         {
             runtimes.remove(owner);
             tokio::spawn(async move {
-                if let Err(error) = closed.shutdown().await {
-                    tracing::warn!(%error, "closed Copilot runtime did not shut down cleanly");
-                }
+                let _ = closed.shutdown().await;
             });
         }
         runtimes
@@ -1664,11 +1656,6 @@ impl CopilotProvider {
     }
 }
 
-struct NullTrace;
-impl forge_provider_api::trace::ProviderTrace for NullTrace {
-    fn record(&self, _: forge_provider_api::trace::ProviderTraceRecord) {}
-}
-
 #[async_trait]
 impl forge_provider_api::provider::Provider for CopilotProvider {
     fn thread_rename(&self, binding: &BindingId, name: &str) {
@@ -1692,7 +1679,6 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
                     .rpc()
                     .name()
                     .set(github_copilot_sdk::rpc::NameSetRequest { name })
-                    .trace_request("session.name.set")
                     .await;
             }
         });
@@ -2237,9 +2223,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
                 if include_token_credits {
                     match super::usage::token_credits(&client.inner, id).await {
                         Ok(split) => breakdown.token_credits = split,
-                        Err(error) => {
-                            tracing::debug!(%error, "Copilot itemized billing unavailable")
-                        }
+                        Err(_) => {}
                     }
                 }
                 Ok(Some(breakdown))
@@ -2605,7 +2589,6 @@ impl CopilotProvider {
             std::time::Duration::from_secs(30),
             instructions
                 .get_sources()
-                .trace_request("session.instructions.getSources"),
         )
         .await
         .map_err(|_| native_failure(operation, ProviderFailureKind::Timeout))?
@@ -3578,11 +3561,6 @@ impl CopilotProvider {
         if !state.turn.is_active() || active_scope.is_none() {
             return Err(ProviderError::NotConsumed);
         }
-        let delivery_trace = super::input::DeliveryTrace::new(
-            &request.scope,
-            covered_input.clone(),
-            ProviderOperation::TurnSteer,
-        );
         if let Some(input) = covered_input {
             state
                 .turn
@@ -3637,7 +3615,6 @@ impl CopilotProvider {
                             &request.scope,
                             &workspace,
                             authority,
-                            &delivery_trace,
                         )
                         .await
                         .map_err(anyhow::Error::new)
@@ -3782,7 +3759,6 @@ impl CopilotProvider {
                         .inner
                         .client()
                         .delete_session(session.inner.id())
-                        .trace_request("session.delete"),
                 )
                 .await
                 {
@@ -3918,10 +3894,6 @@ impl CopilotProvider {
             if self.generation_only {
                 self.collect_failed_runtime(&runtime).await?;
                 self.sessions.retire(thread).await.map_err(|error| {
-                    super::handle::log_native_failure(
-                        ProviderOperation::ThreadClose,
-                        error.as_ref(),
-                    );
                     super::error::contextual_failure(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Transport,
@@ -4721,16 +4693,7 @@ impl CopilotProvider {
                 .push_notice(forge_provider_api::forge::Notice::HistoryRepaired);
         }
         let instructions = request.user_message_block();
-        let delivery_trace = Arc::new(super::input::DeliveryTrace::new(
-            &request.scope,
-            Some(forge_provider_api::CoveredInput::new(
-                submission_id.clone(),
-                request.attempt_id.clone(),
-            )),
-            ProviderOperation::TurnStart,
-        ));
         let options = super::prompt::TurnOptions {
-            delivery_trace: delivery_trace.clone(),
             workspace,
             reported_event_types: state.reported_event_types.clone(),
             model: selected_model,
@@ -4885,11 +4848,6 @@ impl CopilotProvider {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {
-                delivery_trace.failure(
-                    super::input::DeliveryStage::AcceptanceChannel,
-                    ProviderFailureKind::Runtime,
-                    None,
-                );
                 return Err(retained
                     .join()
                     .await

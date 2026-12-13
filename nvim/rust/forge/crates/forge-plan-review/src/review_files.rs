@@ -111,21 +111,12 @@ impl ReviewFiles {
     pub(super) fn symbols(
         &self,
         design: &DeclarationDesign,
-        trace: Option<&super::review_source::ReviewTrace>,
     ) -> Result<&super::review_symbols::NarrativeSymbols> {
         if let Some(symbols) = self.symbols.get() {
             return Ok(symbols);
         }
-        let started = std::time::Instant::now();
         let symbols =
             super::review_symbols::NarrativeSymbols::new(design, std::path::Path::new(""))?;
-        if let Some(trace) = trace {
-            trace.record(
-                "plan.review.narrative_symbols",
-                started.elapsed(),
-                symbols.proposed.len(),
-            );
-        }
         Ok(self.symbols.get_or_init(|| symbols))
     }
 

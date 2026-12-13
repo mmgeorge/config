@@ -639,10 +639,7 @@ mod tests {
                 test::allocate_fixture_turn(&history, &exchange, 1)?.scope
             };
             let trace = Arc::new(crate::trace::open(directory.path())?);
-            let store = crate::provider::submission::SubmissionStore::open(
-                directory.path(),
-                trace.clone(),
-            )?;
+            let store = crate::provider::submission::SubmissionStore::open(directory.path())?;
             let started = Arc::new(tokio::sync::Semaphore::new(0));
             let entered = started.clone();
             let native = crate::provider::test_support::EventFixtureProvider::new(

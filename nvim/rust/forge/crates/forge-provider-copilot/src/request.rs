@@ -1,22 +1,5 @@
-use std::future::Future;
-
 use github_copilot_sdk::Client;
 use github_copilot_sdk::rpc::{EventLogReadRequest, EventsAgentScope};
-
-/// Observe an SDK operation without inspecting its request, response, or error.
-pub(super) trait SdkRequest<Reply, Error>:
-    Future<Output = Result<Reply, Error>> + Sized
-{
-    /// Pair the first poll with completion or abandonment under a fixed method name.
-    fn trace_request(self, method: &'static str) -> impl Future<Output = Result<Reply, Error>> {
-        forge_provider_runtime::request_trace::observe("copilot", method, self)
-    }
-}
-
-impl<Reply, Error, Request: Future<Output = Result<Reply, Error>>> SdkRequest<Reply, Error>
-    for Request
-{
-}
 
 /// Identify the session for methods without additional options.
 #[derive(serde::Serialize)]
@@ -46,7 +29,6 @@ pub(super) async fn call<Response: serde::de::DeserializeOwned>(
     let params = params.map(serde_json::to_value).transpose()?;
     client
         .call(method, params)
-        .trace_request(method)
         .await
         .map(serde_json::from_value)
 }

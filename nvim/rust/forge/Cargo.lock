@@ -1089,7 +1089,6 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "toml",
- "tracing",
 ]
 
 [[package]]
@@ -1123,7 +1122,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
- "tracing",
  "tree-sitter",
  "tree-sitter-rust",
  "uuid",
@@ -1410,7 +1408,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1473,7 +1470,6 @@ dependencies = [
  "forge-plan",
  "forge-protocol",
  "forge-syntax",
- "forge-trace",
  "hex",
  "once_cell",
  "pulldown-cmark",
@@ -1502,7 +1498,6 @@ dependencies = [
  "forge-plan",
  "forge-protocol",
  "forge-syntax",
- "forge-trace",
  "serde",
  "serde_json",
  "similar",
@@ -1560,7 +1555,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "tracing",
  "uuid",
  "windows",
 ]
@@ -1587,7 +1581,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -1623,8 +1616,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -1661,8 +1652,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -1701,8 +1690,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
- "tracing",
- "tracing-subscriber",
  "uuid",
  "windows",
 ]
@@ -1744,8 +1731,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1781,7 +1766,6 @@ dependencies = [
  "forge-markdown",
  "forge-provider-api",
  "forge-syntax",
- "forge-trace",
  "forge-transcript",
  "serde",
  "serde_json",
@@ -1859,7 +1843,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
- "tracing",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-c-sharp",

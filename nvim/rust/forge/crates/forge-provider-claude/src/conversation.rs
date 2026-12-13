@@ -598,17 +598,7 @@ impl ClaudeConversation {
         };
         match answer {
             Ok(Ok(usage)) => usage.ok(),
-            Ok(Err(error)) => {
-                tracing::warn!(?error, "Claude context usage unavailable");
-                None
-            }
-            Err(_) => {
-                tracing::warn!(
-                    deadline_ms = CONTEXT_USAGE_DEADLINE.as_millis() as u64,
-                    "Claude context usage did not arrive before its deadline"
-                );
-                None
-            }
+            Ok(Err(_)) | Err(_) => None,
         }
     }
 
@@ -1488,8 +1478,6 @@ pub(crate) fn transport_error(
     operation: ProviderOperation,
     error: TransportFailure,
 ) -> ProviderError {
-    tracing::error!(target: "forge::provider", event_name = "provider.failure",
-        provider = "claude", operation = ?operation, error = %error);
     let (kind, disposition, message) = match error {
         TransportFailure::Encode => return failure(operation, ProviderFailureKind::Protocol),
         TransportFailure::Rejected { code, message, .. } => (
@@ -1520,8 +1508,6 @@ pub(crate) fn transport_error(
 
 /// Prefer the CLI's startup result over a rejection of the initialize control.
 fn initialization_failure(error: TransportFailure, refusal: Option<String>) -> ProviderError {
-    tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
-        provider = "claude", error = %error);
     let (kind, message) = match error {
         TransportFailure::Rejected { message, .. } => {
             (ProviderFailureKind::Initialization, Some(message))
@@ -1538,10 +1524,6 @@ fn initialization_failure(error: TransportFailure, refusal: Option<String>) -> P
             .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged),
         refusal.or(message),
     );
-    if let Some(explanation) = cause.message() {
-        tracing::error!(target: "forge::provider", event_name = "provider.startup.refused",
-            provider = "claude", error = %explanation);
-    }
     cause
 }
 

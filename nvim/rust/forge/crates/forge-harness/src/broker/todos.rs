@@ -62,10 +62,7 @@ pub(super) struct TodoRefresh {
 
 impl TodoRefresh {
     fn apply(&mut self, result: Result<Vec<Todo>, ProviderError>) -> Result<bool> {
-        let todos = result.unwrap_or_else(|error| {
-            tracing::warn!(%error, turn_id = %self.turn.turn_id, "failed to read foreground todos");
-            Vec::new()
-        });
+        let todos = result.unwrap_or_default();
         if todos == self.todos {
             return Ok(false);
         }
@@ -84,10 +81,8 @@ impl TodoRefresh {
 
 impl Drop for TodoRefresh {
     fn drop(&mut self) {
-        if !self.todos.is_empty()
-            && let Err(error) = self.publish(&[])
-        {
-            tracing::warn!(%error, "failed to clear foreground todos");
+        if !self.todos.is_empty() {
+            let _ = self.publish(&[]);
         }
     }
 }

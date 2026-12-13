@@ -36,16 +36,12 @@ pub(crate) enum TurnTransaction {
 
 impl TurnTransaction {
     /// Release a callback observer on failure while retaining its mutation evidence for recovery.
-    pub(crate) fn fail_live_host_observer(
-        &mut self,
-        trace: &forge_trace::TraceStore,
-        session: &str,
-    ) {
+    pub(crate) fn fail_live_host_observer(&mut self) {
         let transaction = match self {
             Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => transaction,
             Self::Admitting(_) | Self::Done(_) | Self::Transitioning => return,
         };
-        transaction.fail_live_host_observer(trace, session);
+        transaction.fail_live_host_observer();
     }
 
     /// Get the committed exchange still owned by this foreground.
@@ -566,27 +562,12 @@ pub(crate) struct ForegroundTransaction {
 
 impl ForegroundTransaction {
     /// Resolve callback waiters before collecting their native invocation, retaining durable effects.
-    pub(crate) fn fail_live_host_observer(
-        &mut self,
-        trace: &forge_trace::TraceStore,
-        session: &str,
-    ) {
+    pub(crate) fn fail_live_host_observer(&mut self) {
         if let Some(live) = self.live_host.as_mut() {
-            live.fail_observer(trace, session);
+            live.fail_observer();
         }
         self.live_host_receiver.close();
         while let Ok(request) = self.live_host_receiver.try_recv() {
-            trace.record(
-                session,
-                "host_effect.lifecycle",
-                HostEffectTrace {
-                    scope: &request.scope,
-                    call_id: &request.call_id,
-                    batch_revision: request.batch.revision,
-                    stage: "rejected",
-                    outcome: "retired",
-                },
-            );
             request.reject(ProviderError::Cancelled);
         }
     }
@@ -778,83 +759,9 @@ impl HarnessBroker {
 }
 
 impl HarnessBroker {
-    /// Record the external prompt boundary before attachment or admission work begins.
-    pub(crate) fn trace_foreground_request(&mut self, request: &Request) {
+    /// Reset request-local state before admission work begins.
+    pub(crate) fn begin_foreground_request(&mut self) {
         self.timeline_reconciled_after_dispatch = false;
         self.active_operation_id = None;
-        self.trace.record(
-            &self.session.id,
-            "lua.rpc.received",
-            RequestStarted {
-                request_id: request.id,
-                method: &request.method,
-            },
-        );
-        self.record_plan_trace(
-            "request_received",
-            RequestStarted {
-                request_id: request.id,
-                method: &request.method,
-            },
-        );
-    }
-
-    /// Record the final owned prompt response after its ordered events have been delivered.
-    pub(crate) fn trace_foreground_response(&self, id: u64, result: &DispatchResult) {
-        if let Some(failure) = result.response.error() {
-            if failure.code == "turn_retracted" {
-                return;
-            }
-            self.record_plan_trace(
-                "request_failed",
-                RequestFailed {
-                    request_id: id,
-                    code: &failure.code,
-                },
-            );
-            self.trace.record(
-                &self.session.id,
-                "lua.rpc.failed",
-                RequestFailed {
-                    request_id: id,
-                    code: &failure.code,
-                },
-            );
-        } else {
-            self.trace.record(
-                &self.session.id,
-                "lua.rpc.completed",
-                RequestCompleted { request_id: id },
-            );
-            self.record_plan_trace(
-                "request_succeeded",
-                RequestPublication {
-                    request_id: id,
-                    event_count: result.event.len(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn trace_foreground_error(&self, id: u64, error: &anyhow::Error) {
-        if error.is::<TurnRetracted>() {
-            return;
-        }
-        let code = crate::broker::request_failure_code(error);
-        self.record_plan_trace(
-            "request_failed",
-            RequestFailed {
-                request_id: id,
-                code,
-            },
-        );
-        self.trace.record(
-            &self.session.id,
-            "lua.rpc.failed",
-            RequestFailed {
-                request_id: id,
-                code,
-            },
-        );
     }
 }

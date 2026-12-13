@@ -237,7 +237,6 @@ impl OwnedCheckCompletion {
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(Err(CheckOwnerFailure::Worker(error)));
         } else if !error.is::<TurnCancelled>() {
-            tracing::error!(%error, "Detached automatic checks failed");
             self.failure = Some(error);
         }
     }

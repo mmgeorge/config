@@ -80,9 +80,7 @@ impl OwnerServices {
             }
             Ok(())
         })();
-        if let Err(error) = updated {
-            tracing::error!(session_id, %error, "could not publish settled task notices");
-        }
+        let _ = updated;
     }
 
     /// Replace the provider catalog and advance the resource revision its readers watch.

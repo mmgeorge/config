@@ -9,7 +9,6 @@ use tokio::{
     task::JoinHandle,
     time::Instant,
 };
-use tracing::{Instrument, instrument::WithSubscriber};
 
 const READ_SIZE: usize = 8192;
 const LINE_LIMIT: usize = 8 * 1024 * 1024;
@@ -22,7 +21,6 @@ pub struct AdapterProcesses {
     category: forge_checks::CheckCategory,
     cancelled: watch::Receiver<bool>,
     deadline: Instant,
-    scratch: PathBuf,
     output: crate::LiveCheckOutput,
     owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
 }
@@ -42,14 +40,12 @@ impl AdapterProcesses {
         category: forge_checks::CheckCategory,
         cancelled: watch::Receiver<bool>,
         deadline: Instant,
-        scratch: PathBuf,
     ) -> Self {
         Self {
             watchdog: crate::watchdog::CheckWatchdog::new(),
             category,
             cancelled,
             deadline,
-            scratch,
             output: crate::LiveCheckOutput::new(),
             owner: None,
         }
@@ -119,10 +115,6 @@ impl AdapterProcesses {
             None => forge_process::process::spawn_owned(command),
         }
         .map_err(AdapterError::Launch)?;
-        let pid = child.id();
-        let scratch = self.scratch.clone();
-        tracing::info!(target: "forge::harness", event_name = "check.process.started",
-            ?pid, scratch = %scratch.display(), "Started check process");
         let stdin = child.stdin().take();
         let mut stdout = child
             .stdout()
@@ -175,9 +167,6 @@ impl AdapterProcesses {
                         _ = tokio::time::sleep_until(deadline) => return Err(AdapterError::Timeout),
                         result = &mut exit, if status.is_none() => {
                             let exit = result.map_err(AdapterError::Process)?;
-                            tracing::info!(target: "forge::harness", event_name = "check.process.exit_collected",
-                                ?pid, scratch = %scratch.display(), exit_code = ?exit.code(),
-                                stdout_done, stderr_done, "Collected check process exit");
                             status = Some(exit);
                         }
                         result = &mut input, if !input_done => {
@@ -190,10 +179,6 @@ impl AdapterProcesses {
                         result = stdout.read(&mut stdout_buffer), if !stdout_done && pending.is_none() => {
                             let count = result.map_err(AdapterError::Process)?;
                             stdout_done = count == 0;
-                            if stdout_done {
-                                tracing::info!(target: "forge::harness", event_name = "check.process.stdout_eof",
-                                    ?pid, scratch = %scratch.display(), "Check process stdout reached EOF");
-                            }
                             if count > 0 {
                                 watchdog.update();
                                 output.adapter_stdout(&stdout_buffer[..count], log_stdout, format);
@@ -203,10 +188,6 @@ impl AdapterProcesses {
                         result = stderr.read(&mut stderr_buffer), if !stderr_done => {
                             let count = result.map_err(AdapterError::Process)?;
                             stderr_done = count == 0;
-                            if stderr_done {
-                                tracing::info!(target: "forge::harness", event_name = "check.process.stderr_eof",
-                                    ?pid, scratch = %scratch.display(), "Check process stderr reached EOF");
-                            }
                             if count > 0 {
                                 watchdog.update();
                                 stderr_tail.append(&stderr_buffer[..count]);
@@ -225,9 +206,6 @@ impl AdapterProcesses {
                 })
             };
             let result = operation.await;
-            tracing::info!(target: "forge::harness", event_name = "check.process.drain_finished",
-                ?pid, scratch = %scratch.display(), succeeded = result.is_ok(),
-                "Check process collection and output drain finished");
             if result.is_err() {
                 // Collect the owned tree before exposing an interrupted or failed command.
                 child.start_kill().map_err(AdapterError::Process)?;
@@ -236,7 +214,7 @@ impl AdapterProcesses {
             drop(owner);
             result
         };
-        let worker = tokio::spawn(collect.in_current_span().with_current_subscriber());
+        let worker = tokio::spawn(collect);
         Ok(AdapterProcess {
             worker: Some(worker),
             stop,

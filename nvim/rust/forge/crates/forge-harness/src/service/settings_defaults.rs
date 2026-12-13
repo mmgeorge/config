@@ -61,7 +61,6 @@ fn workspace_adapter(
         Arc::new(crate::provider::approval::PermissionCoordinator::new(
             registry.runtime.permission_store.clone(),
         )),
-        registry.runtime.trace(),
         PathBuf::from(&registry.initialize.data_root),
     )
 }

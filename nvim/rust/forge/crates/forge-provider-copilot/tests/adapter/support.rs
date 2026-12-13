@@ -15,11 +15,6 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-pub(crate) struct NullTrace;
-impl forge_provider_api::trace::ProviderTrace for NullTrace {
-    fn record(&self, _: forge_provider_api::trace::ProviderTraceRecord) {}
-}
-
 pub(crate) struct Authority;
 
 #[async_trait]
@@ -235,7 +230,6 @@ pub(crate) fn session_request(workspace: &std::path::Path) -> SessionRequest {
         tools: Vec::new(),
         tool_endpoint: None,
         system_instructions: String::new(),
-        trace: Arc::new(NullTrace),
     }
 }
 

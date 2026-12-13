@@ -343,7 +343,7 @@ fn admit_indexed_inspection_steer(
     let root = fixture.root.path();
     let id = "next";
     let text = "Next parity prompt";
-    let submissions = SubmissionStore::open(root, fixture.scope.trace.clone())?;
+    let submissions = SubmissionStore::open(root)?;
     let queue = SessionInputQueue::open(root, &source.session_id, &submissions, root)?;
     let admitted = queue.apply(InputOperation {
         id: "admit-follow-up".into(),

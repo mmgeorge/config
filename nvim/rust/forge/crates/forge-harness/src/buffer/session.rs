@@ -3304,12 +3304,7 @@ impl SessionPresentation {
         Ok(())
     }
 
-    pub fn export_tool(
-        &mut self,
-        document: &DocumentId,
-        trace: std::sync::Arc<forge_trace::TraceStore>,
-        session_id: &str,
-    ) -> Result<std::path::PathBuf> {
+    pub fn export_tool(&mut self, document: &DocumentId) -> Result<std::path::PathBuf> {
         self.open
             .as_mut()
             .context("session presentation is not open")?
@@ -3317,7 +3312,7 @@ impl SessionPresentation {
             .output
             .get_mut(document)
             .context("unknown tool output document")?
-            .export(trace, session_id)
+            .export()
     }
 
     fn document(&self, document: &DocumentId) -> Result<&OpenSession> {

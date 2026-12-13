@@ -1102,13 +1102,9 @@ async fn a_steer_turn_stopped_before_any_answer_is_withdrawn() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// A rewind the CLI refuses at startup logs the CLI's own reason, which it prints as an error
-/// `result` before it exits, instead of only the closed output.
+/// A refused rewind preserves the CLI's reason, which it prints as an error `result` before exit.
 #[tokio::test]
-async fn a_refused_rewind_logs_the_cli_reason() {
-    use forge_test_support::diagnostics::CapturedFields;
-    use tracing::instrument::WithSubscriber;
-    use tracing_subscriber::layer::SubscriberExt;
+async fn a_refused_rewind_preserves_the_cli_reason() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::with_arguments(|arguments| {
         argument_value(arguments, "--resume-session-at")
@@ -1119,24 +1115,14 @@ async fn a_refused_rewind_logs_the_cli_reason() {
     let binding = opened.binding.id.clone();
     let kept = checkpoint(&provider, &mut opened, "turn-1").await;
     run_turn(&provider, &mut opened, "turn-2", false).await;
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::Registry::default().with(CapturedFields(captured.clone()));
-
     let rewound = provider
         .thread_rewind(
             operation_context(),
             &binding,
             forge_provider_api::ThreadRewindRequest { after: Some(kept) },
         )
-        .with_subscriber(subscriber)
         .await;
 
     assert_eq!(rewound.unwrap_err().message(), Some(peer::LAUNCH_REFUSAL));
-    let recorded = captured.lock().unwrap().join("\n");
-    // The host's log keeps `error` among an event's free-text fields and drops other names.
-    assert!(
-        recorded.contains(&format!("error={}", peer::LAUNCH_REFUSAL)),
-        "the CLI's reason is missing from the diagnostics: {recorded}"
-    );
     provider.shutdown(operation_context()).await.unwrap();
 }

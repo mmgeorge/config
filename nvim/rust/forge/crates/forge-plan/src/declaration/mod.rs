@@ -6,13 +6,12 @@ pub mod conformance;
 pub mod documentation;
 pub mod exposure;
 mod sources;
-pub mod trace;
 mod typescript;
 
 use crate::DeclarationDesign;
 use anyhow::Result;
 use forge_syntax::syntax::{
-    DeclarationIndex, DeclarationIndexTiming, DeclarationPosition, DeclarationReference,
+    DeclarationIndex, DeclarationPosition, DeclarationReference,
     DeclarationSymbol, LanguageSpec, SymbolVisibility, SyntaxLanguage,
 };
 use schemars::JsonSchema;
@@ -20,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// A resolved declaration in the proposal or an exact source file.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
@@ -312,9 +310,6 @@ pub struct DeclarationResolver {
     pending_module: HashMap<(String, Vec<String>), (PathBuf, bool)>,
     warning: Vec<String>,
     bytes: usize,
-    /// Correlates navigation work with the currently admitted review input.
-    pub trace: Option<trace::DeclarationTrace>,
-    work: ResolutionWork,
     returns: HashMap<PathBuf, Arc<forge_syntax::syntax::Callables>>,
 }
 
@@ -332,33 +327,6 @@ impl ResolutionCache {
             .filter(|slot| slot.lock().expect("resolution cache poisoned").is_some())
             .count()
     }
-}
-
-#[derive(Clone, Default, Serialize)]
-struct ResolutionWork {
-    member_calls: usize,
-    max_depth: usize,
-    cycle_or_depth_stops: usize,
-    glob_branches: usize,
-    file_scans: usize,
-    parse_cache_hits: usize,
-    parse_cache_misses: usize,
-    file_load_ms: f64,
-    file_read_ms: f64,
-    file_parse_ms: f64,
-    file_extract_ms: f64,
-    module_probe_ms: f64,
-    module_probes: usize,
-}
-
-#[derive(serde::Serialize)]
-struct ResolutionStatistics<'a> {
-    #[serde(flatten)]
-    work: &'a ResolutionWork,
-    files: usize,
-    packages: usize,
-    pending_modules: usize,
-    bytes: usize,
 }
 
 impl DeclarationResolver {
@@ -391,7 +359,6 @@ impl DeclarationResolver {
 
     /// Resolve declarations exclusively from saved plan files without consulting workspace sources.
     pub fn planned(workspace: &Path, design: &DeclarationDesign, baseline: bool) -> Result<Self> {
-        let started = std::time::Instant::now();
         let cache = crate::analysis::active();
         let slot = cache.as_ref().map(|cache| {
             if baseline {
@@ -409,14 +376,6 @@ impl DeclarationResolver {
             && previous.workspace_files == resolver.workspace_files
             && previous.changed == resolver.changed
         {
-            if let Some(cache) = &cache {
-                cache.log(
-                    "resolution",
-                    if baseline { "baseline" } else { "proposed" },
-                    true,
-                    started,
-                );
-            }
             return Ok((*previous).clone());
         }
         let paths = resolver
@@ -442,14 +401,6 @@ impl DeclarationResolver {
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(saved);
             }
-        }
-        if let Some(cache) = &cache {
-            cache.log(
-                "resolution",
-                if baseline { "baseline" } else { "proposed" },
-                false,
-                started,
-            );
         }
         Ok(resolver)
     }
@@ -491,26 +442,9 @@ impl DeclarationResolver {
             pending_module: HashMap::new(),
             warning: Vec::new(),
             bytes: 0,
-            trace: None,
-            work: Default::default(),
             returns: HashMap::new(),
         };
         Ok(resolver)
-    }
-
-    /// Capture graph size and aggregate traversal work without recording source text.
-    pub fn statistics(&self) -> impl serde::Serialize + '_ {
-        self.resolution_statistics()
-    }
-
-    fn resolution_statistics(&self) -> ResolutionStatistics<'_> {
-        ResolutionStatistics {
-            work: &self.work,
-            files: self.file.len(),
-            packages: self.package.len(),
-            pending_modules: self.pending_module.len(),
-            bytes: self.bytes,
-        }
     }
 
     fn read(&self, path: &Path) -> Option<String> {
@@ -538,42 +472,15 @@ impl DeclarationResolver {
         if self.file.contains_key(&path) {
             return Ok(true);
         }
-        let stage = self
-            .trace
-            .as_ref()
-            .map(|trace| trace.stage("index_file", Some(self.baseline)));
-        let started = Instant::now();
-        let read_started = Instant::now();
         let Some(text) = self.read(&path) else {
-            if let Some(stage) = stage {
-                #[derive(serde::Serialize)]
-                struct MissingFile<'a> {
-                    path: &'a Path,
-                    available: bool,
-                }
-                stage.complete(MissingFile {
-                    path: &path,
-                    available: false,
-                });
-            }
             return Ok(false);
         };
-        let read_ms = read_started.elapsed().as_secs_f64() * 1000.0;
         self.bytes += text.len();
-        let mut timing = DeclarationIndexTiming::default();
         let relative = path.strip_prefix(&self.workspace).unwrap_or(&path);
-        let (analysis, cache_hit) = crate::analysis::indexed(
+        let analysis = crate::analysis::indexed(
             &relative.to_string_lossy().replace('\\', "/"),
             &text,
-            &mut timing,
         )?;
-        if self.trace.is_some() {
-            if cache_hit {
-                self.work.parse_cache_hits += 1;
-            } else {
-                self.work.parse_cache_misses += 1;
-            }
-        }
         let proposed = !self.baseline
             && path.strip_prefix(&self.workspace).ok().is_some_and(|path| {
                 self.changed
@@ -596,40 +503,6 @@ impl DeclarationResolver {
         if strategy == ResolverStrategy::Cargo {
             self.module
                 .insert((package.into(), module.to_vec()), path.clone());
-        }
-        if let Some(stage) = stage {
-            let load_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let parse_ms = timing.parse.as_secs_f64() * 1000.0;
-            let extract_ms = timing.extract.as_secs_f64() * 1000.0;
-            self.work.file_load_ms += load_ms;
-            self.work.file_read_ms += read_ms;
-            self.work.file_parse_ms += parse_ms;
-            self.work.file_extract_ms += extract_ms;
-            #[derive(serde::Serialize)]
-            struct FileLoad<'a> {
-                path: &'a Path,
-                package: &'a str,
-                module: &'a [String],
-                available: bool,
-                bytes: usize,
-                cached: bool,
-                read_ms: f64,
-                parse_ms: f64,
-                extract_ms: f64,
-                load_ms: f64,
-            }
-            stage.complete(FileLoad {
-                path: &path,
-                package,
-                module,
-                available: true,
-                bytes: text.len(),
-                cached: cache_hit,
-                read_ms,
-                parse_ms,
-                extract_ms,
-                load_ms,
-            });
         }
         Ok(true)
     }
@@ -702,12 +575,7 @@ impl DeclarationResolver {
                     .map(|relative| container.join(relative));
                 let direct = container.join(format!("{}.rs", declaration.name));
                 let target = explicit.unwrap_or_else(|| {
-                    let probe_started = Instant::now();
                     let available = self.read(&direct).is_some();
-                    if self.trace.is_some() {
-                        self.work.module_probe_ms += probe_started.elapsed().as_secs_f64() * 1000.0;
-                        self.work.module_probes += 1;
-                    }
                     if available {
                         direct
                     } else {
@@ -883,12 +751,6 @@ impl DeclarationResolver {
 
     /// Resolve the exact signature token selected in saved declaration coordinates.
     pub fn at(&mut self, path: &str, line: u32, column: u32) -> DeclarationResolution {
-        let stage = self
-            .trace
-            .as_ref()
-            .map(|trace| trace.stage("resolve", Some(self.baseline)));
-        self.work = Default::default();
-        let before_files = self.file.len();
         let result = (|| {
             let absolute = normalize(&self.workspace.join(path));
             let Some(file) = self.file.get(&absolute).cloned() else {
@@ -969,26 +831,6 @@ impl DeclarationResolver {
             }
             unverified("cursor is not on a declaration type or import")
         })();
-        if let Some(stage) = stage {
-            #[derive(serde::Serialize)]
-            struct ResolutionDetails<'a> {
-                #[serde(flatten)]
-                statistics: ResolutionStatistics<'a>,
-                path: &'a str,
-                line: u32,
-                column: u32,
-                loaded_files: usize,
-                resolution: &'a DeclarationResolution,
-            }
-            stage.complete(ResolutionDetails {
-                statistics: self.resolution_statistics(),
-                path,
-                line,
-                column,
-                loaded_files: self.file.len() - before_files,
-                resolution: &result,
-            });
-        }
         result
     }
     /// Release redundant original text from indexed declaration snapshots.
@@ -1579,15 +1421,8 @@ impl DeclarationResolver {
         if crate::resolution_deadline::ResolutionDeadline::check().is_err() {
             return unverified("plan resolution expired");
         }
-        if self.trace.is_some() {
-            self.work.member_calls += 1;
-            self.work.max_depth = self.work.max_depth.max(visited.members.len());
-        }
         let key = format!("{package}:{}:{}:{value}", scope.join("::"), path.join("::"));
         if visited.members.len() > 256 || !visited.members.insert(key.clone()) {
-            if self.trace.is_some() {
-                self.work.cycle_or_depth_stops += 1;
-            }
             return unverified("cyclic or excessively deep re-export chain");
         }
         let result = self.rust_member_inner(package, scope, path, value, origin, visited);
@@ -1633,9 +1468,6 @@ impl DeclarationResolver {
             .cloned()
             .into_iter()
             .collect::<Vec<_>>();
-        if self.trace.is_some() {
-            self.work.file_scans += files.len();
-        }
         for file in &files {
             let relative = scope.strip_prefix(file.module.as_slice());
             let Some(relative) = relative else {
@@ -1754,9 +1586,6 @@ impl DeclarationResolver {
                 if import.conditional {
                     results.push(unverified("re-export is conditionally compiled"));
                     continue;
-                }
-                if self.trace.is_some() {
-                    self.work.glob_branches += 1;
                 }
                 let target = joined(&import.path, path);
                 let result = self.resolve_rust_path(

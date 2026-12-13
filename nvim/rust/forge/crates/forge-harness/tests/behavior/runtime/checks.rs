@@ -21,7 +21,6 @@ fn reopening_checks_skips_incompatible_and_torn_runs_without_erasing_them() -> R
     let workspace = tempfile::tempdir()?;
     let data = root.path();
     let checks = state::directory(data).join("session/checks");
-    let trace = Arc::new(forge_harness::trace::open(data)?);
     let mut presentation = SessionPresentation::new("session".into());
     presentation.initialize(Vec::new())?;
     let torn = checks.join("torn");
@@ -57,7 +56,6 @@ fn reopening_checks_skips_incompatible_and_torn_runs_without_erasing_them() -> R
             root: checks.clone(),
         },
         Arc::new(Mutex::new(presentation)),
-        trace,
     )?;
     let history = supervisor.history()?;
     assert_eq!(history.len(), 1);

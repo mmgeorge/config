@@ -16,21 +16,12 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
         } = env;
         let DriverState { shutdown, .. } = state;
         let event = wake;
-        trace.record(
-            session_id,
-            "exchange.shutdown.event",
-            ExchangeTrace::Shutdown {
-                event: event.name(),
-                update_step: step,
-            },
-        );
         let progress = shutdown
             .as_mut()
             .expect("shutdown evidence retains its collection owner")
@@ -40,30 +31,11 @@ impl ExchangeDriver {
                 &mut *broker.lock().await,
                 services,
             );
-        if let Some(failure) = progress.failure {
-            trace.record(
-                session_id,
-                "exchange.shutdown.stop_failed",
-                ExchangeTrace::StepFailure {
-                    update_step: step,
-                    reason: failure.to_string(),
-                },
-            );
-        }
         if let Some(input) = progress.input {
-            publish_input_observation(input, None, services, trace, session_id, step);
+            publish_input_observation(input, None, services, session_id, step);
         }
         for event in progress.events {
-            if let Err(error) = retain_publication(event, None, services, trace, session_id, step) {
-                trace.record(
-                    session_id,
-                    "exchange.shutdown.publication_failed",
-                    ExchangeTrace::StepFailure {
-                        update_step: step,
-                        reason: error.to_string(),
-                    },
-                );
-            }
+            let _ = retain_publication(event, None, services, session_id, step);
         }
         WakeEnd::Finished
     }

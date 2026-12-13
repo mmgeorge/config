@@ -208,18 +208,6 @@ struct WalkthroughProgress {
 }
 
 #[derive(serde::Serialize)]
-struct EditCount {
-    count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cached: Option<bool>,
-}
-
-#[derive(serde::Serialize)]
-struct EditRevision {
-    revision: u64,
-}
-
-#[derive(serde::Serialize)]
 struct RenameOccurrence {
     block: BlockId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,7 +449,6 @@ impl PlanReviewStore {
         file: &str,
         syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
     ) -> Result<FileDelivery> {
-        let started = std::time::Instant::now();
         let sides = {
             let store = self
                 .document
@@ -564,9 +551,6 @@ impl PlanReviewStore {
         }
         document.source.syntax.declaration.extend(handles);
         let result = document.materialize_file(file)?;
-        if let Some(trace) = &document.source.trace {
-            trace.record("plan.review.file_body", started.elapsed(), 1);
-        }
         Ok(result)
     }
 
@@ -668,16 +652,11 @@ impl PlanReviewStore {
         id: &DocumentId,
         source: super::review_source::EditableReviewSource,
         expected_version: u64,
-        trace: Option<&super::edit_trace::PlanEditTrace>,
     ) -> Result<ReviewDelivery> {
-        let wait = trace.map(|trace| trace.stage("review.lock_wait"));
         let mut store = self
             .document
             .lock()
             .map_err(|_| anyhow::anyhow!("plan review store lock poisoned"))?;
-        if let Some(stage) = wait {
-            stage.complete(());
-        }
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -686,14 +665,13 @@ impl PlanReviewStore {
             document.source.document.version == expected_version,
             "plan changed while preparing its projection"
         );
-        document.editable()?.update(source, trace)
+        document.editable()?.update(source)
     }
 
     /// Prepare only the saved proposal and baseline declaration indexes.
     pub async fn prepare_declaration_jump(
         &self,
         input: &DocumentInput,
-        trace: Option<&crate::declaration::trace::DeclarationTrace>,
     ) -> Result<()> {
         let store = self
             .document
@@ -721,22 +699,20 @@ impl PlanReviewStore {
             return Ok(());
         };
         if document.source.resolver.get().is_none() {
-            let mut proposed = document.source.analysis.clone().run(|| {
+            let proposed = document.source.analysis.clone().run(|| {
                 crate::declaration::DeclarationResolver::planned(
                     &document.source.workspace,
                     design,
                     false,
                 )
             })?;
-            let mut baseline = document.source.analysis.clone().run(|| {
+            let baseline = document.source.analysis.clone().run(|| {
                 crate::declaration::DeclarationResolver::planned(
                     &document.source.workspace,
                     design,
                     true,
                 )
             })?;
-            proposed.trace = trace.cloned();
-            baseline.trace = trace.cloned();
             document
                 .source
                 .resolver
@@ -1220,12 +1196,10 @@ impl EditablePlanReview<'_> {
     fn update(
         self,
         source: super::review_source::EditableReviewSource,
-        trace: Option<&super::edit_trace::PlanEditTrace>,
     ) -> Result<ReviewDelivery> {
         let document = self.0;
         let mut source = source.into_source();
         source.viewed_files = source.read_viewed_files()?;
-        let total = trace.map(|trace| trace.stage("review.update"));
         ensure!(
             source.document.plan_id == document.source.document.plan_id
                 && source.document.version > document.source.document.version,
@@ -1259,7 +1233,6 @@ impl EditablePlanReview<'_> {
             .cloned()
             .collect();
         source.collapse = document.source.collapse.clone();
-        let annotation_stage = trace.map(|trace| trace.stage("review.load_reanchor_annotations"));
         let mut annotation = source.storage.annotations(
             source.path.with_extension("json"),
             source.saved_digest.clone(),
@@ -1268,13 +1241,6 @@ impl EditablePlanReview<'_> {
             annotation.reanchor(&source.rendered.navigation)?;
         }
         document.retain_annotation_revision();
-        if let Some(stage) = annotation_stage {
-            stage.complete(EditCount {
-                count: annotation.annotation().len(),
-                cached: None,
-            });
-        }
-        let projection = trace.map(|trace| trace.stage("review.project"));
         let mut expected = document.source.document.clone();
         expected.version = source.document.version;
         let tests_only = match (&mut expected.design, &source.document.design) {
@@ -1308,13 +1274,6 @@ impl EditablePlanReview<'_> {
                 document.focused_annotation.as_deref(),
             )?
         };
-        if let Some(stage) = projection {
-            stage.complete(EditCount {
-                count: block.len(),
-                cached: Some(tests_only),
-            });
-        }
-        let reanchor = trace.map(|trace| trace.stage("review.retain_annotations"));
         let previous = document.document.snapshot();
         // A comment keeps its row inside its section, as a review edit's own re-anchoring does;
         // the first row with the same target would be the section heading.
@@ -1376,19 +1335,9 @@ impl EditablePlanReview<'_> {
         if retained.len() != annotation.annotation().len() {
             annotation.replace(retained)?;
         }
-        if let Some(stage) = reanchor {
-            stage.complete(EditCount {
-                count: annotation.annotation().len(),
-                cached: None,
-            });
-        }
-        let edit = trace.map(|trace| trace.stage("review.edit_document"));
         let patch = document
             .document
             .splice(0..document.document.block_count(), block)?;
-        if let Some(stage) = edit {
-            stage.complete(());
-        }
         document.source = source;
         let walkthrough = WalkthroughStep::index(&document.source);
         if walkthrough != document.walkthrough {
@@ -1401,7 +1350,6 @@ impl EditablePlanReview<'_> {
         }
         document.target = target;
         document.annotation = annotation;
-        let response = trace.map(|trace| trace.stage("review.build_delivery"));
         let source_edit = document.source_edit();
         let result = ReviewDelivery(Delivery::ReviewUpdate(Box::new(ReviewUpdate {
             change: ReviewPatch {
@@ -1413,14 +1361,6 @@ impl EditablePlanReview<'_> {
             state: document.review_state()?,
         })));
 
-        if let Some(stage) = response {
-            stage.complete(());
-        }
-        if let Some(stage) = total {
-            stage.complete(EditRevision {
-                revision: document.source.document.version,
-            });
-        }
         Ok(result)
     }
 
@@ -1940,7 +1880,6 @@ impl ReadOnlyPlanReview {
                         focused: None,
                     },
                     &self.source.syntax,
-                    self.source.trace.as_ref(),
                     self.source.files.as_ref(),
                     super::design_review::ReviewSelection {
                         filter: self.source.filter,
@@ -3215,7 +3154,6 @@ impl ReadOnlyPlanReview {
                     focused: None,
                 },
                 &self.source.syntax,
-                self.source.trace.as_ref(),
                 self.source.files.as_ref(),
                 super::design_review::ReviewSelection {
                     filter: self.source.filter,

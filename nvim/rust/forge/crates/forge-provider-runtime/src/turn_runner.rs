@@ -10,7 +10,6 @@ use forge_provider_api::{
 use futures_util::FutureExt;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{Instrument, instrument::WithSubscriber};
 
 use crate::retained_task::RetainedTask;
 
@@ -119,7 +118,7 @@ impl RetainedTurn {
         };
         let worker = RetainedTask::new(
             ProviderOperation::TurnStart,
-            tokio::spawn(work.in_current_span().with_current_subscriber()),
+            tokio::spawn(work),
         );
         Self {
             driver,

@@ -66,7 +66,6 @@ pub(super) async fn discover(
         CheckCategory::Test,
         stopped,
         deadline,
-        scratch.path().join("discovery.output"),
     )
     .owner_bind(process_owner);
     let operation = collect(runner, inputs, request, &processes, scratch.path());

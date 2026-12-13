@@ -351,7 +351,6 @@ pub fn build(
     purpose: forge_provider_api::registry::ProviderPurpose,
     launch: ProviderLaunch,
     permission_coordinator: std::sync::Arc<approval::PermissionCoordinator>,
-    trace: std::sync::Arc<forge_trace::TraceStore>,
     settings_root: std::path::PathBuf,
 ) -> Result<std::sync::Arc<Provider>> {
     let providers = source.catalog();
@@ -364,7 +363,6 @@ pub fn build(
         providers,
         native,
         permission_coordinator,
-        trace,
         settings_root,
     )))
 }

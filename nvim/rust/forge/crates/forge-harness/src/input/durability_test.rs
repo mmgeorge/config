@@ -1,7 +1,6 @@
 use super::*;
 use crate::provider::submission::SubmissionStore;
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
 
 /// Create a steering message in the order it entered the editor queue.
 fn queued_operation(id: &str) -> InputOperation {
@@ -52,7 +51,7 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
     let mut exchange = parked_fixture_exchange(&mut store)?;
     let exchange_id = exchange.id.clone();
     let submissions =
-        SubmissionStore::open(root.path(), Arc::new(crate::trace::open(root.path())?))?;
+        SubmissionStore::open(root.path())?;
     let open = || SessionInputQueue::open(root.path(), "session", &submissions, root.path());
     let queue = open()?;
     for id in ["before", "clarification", "between", "follow-up", "after"] {

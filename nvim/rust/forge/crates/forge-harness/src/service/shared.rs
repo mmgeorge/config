@@ -1124,7 +1124,6 @@ pub(super) async fn create_session(
     .context("new session initialization worker failed")??;
     drop(idle);
     let controller = SessionController::new(broker).await?;
-    let started = std::time::Instant::now();
     let session_id = controller.observer.session_id().to_owned();
     registry
         .controller_by_id
@@ -1136,9 +1135,6 @@ pub(super) async fn create_session(
     }
     let snapshot = controller.observer.snapshot()?;
     let session = snapshot.session.clone();
-    tracing::info!(target: "forge::harness", event_name = "session.startup.phase",
-        session_id = session.id, phase = "response_snapshot",
-        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
     message_sink
         .send_response(Response::success(request.id, snapshot)?)
         .await?;

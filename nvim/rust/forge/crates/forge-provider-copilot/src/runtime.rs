@@ -1,11 +1,9 @@
-use super::request::SdkRequest;
 use forge_process::process::ProcessOwner;
 use forge_provider_api::ProviderError;
 use github_copilot_sdk::{CliProgram, Client, ClientOptions};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{path::PathBuf, process::Stdio};
 use tokio::sync::Mutex;
-use tracing::{Instrument, instrument::WithSubscriber};
 
 use super::file_change::SpillDirectory;
 use super::handle::CopilotClient;
@@ -198,10 +196,7 @@ impl CopilotRuntime {
         owner: Option<&dyn ProcessOwner>,
     ) -> Result<CopilotClient, ProviderError> {
         let spill_directory = SpillDirectory::new().map_or_else(
-            |error| {
-                tracing::warn!(kind = ?error.kind(), "Copilot spill directory unavailable");
-                None
-            },
+            |_| None,
             Some,
         );
         let explicit = self.command.first().map(PathBuf::from);
@@ -236,7 +231,6 @@ impl CopilotRuntime {
             *self.process.lock().await = Some(process);
             client
                 .verify_protocol_version()
-                .trace_request("sdk.verifyProtocolVersion")
                 .await
                 .map_err(start_error)?;
             return Ok(CopilotClient::new(client, spill_directory));
@@ -255,7 +249,6 @@ impl CopilotRuntime {
             }
         }
         let client = Client::start(options)
-            .trace_request("sdk.start")
             .await
             .map_err(start_error)?;
         if let (Some(owner), Some(process_id)) = (owner, client.pid()) {
@@ -268,7 +261,7 @@ impl CopilotRuntime {
         let mut retained = self.process.lock().await;
         if let Some(process) = retained.as_mut() {
             Box::into_pin(process.kill()).await.map_err(|error| {
-                process_error(error)
+                process_error()
                     .for_operation(forge_provider_api::error::ProviderOperation::ThreadClose)
             })?;
         }
@@ -358,17 +351,11 @@ impl CopilotRuntime {
                 async move {
                     match client {
                         Some(client) => client.client().stop().await.map_err(|error| {
-                            super::handle::log_native_failure(
-                                forge_provider_api::ProviderOperation::Shutdown,
-                                &error,
-                            );
                             std::sync::Arc::new(super::error::shutdown_failure(&error))
                         }),
                         None => Ok(()),
                     }
                 }
-                .in_current_span()
-                .with_current_subscriber(),
             ));
         }
         if let Shutdown::Running(task) = &mut *shutdown {
@@ -396,8 +383,7 @@ impl CopilotRuntime {
     }
 }
 
-fn process_error(error: std::io::Error) -> ProviderError {
-    tracing::error!(target: "forge::provider", provider = "copilot", %error, "Copilot process ownership failed");
+fn process_error() -> ProviderError {
     provider_failure(
         forge_provider_api::error::ProviderOperation::ThreadOpen,
         forge_provider_api::error::ProviderFailureKind::Runtime,
@@ -405,8 +391,6 @@ fn process_error(error: std::io::Error) -> ProviderError {
 }
 
 fn start_error(error: github_copilot_sdk::Error) -> ProviderError {
-    tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
-        provider = "copilot", error = %forge_provider_runtime::error::Diagnostic(&error));
     let kind = if matches!(
         error.kind(),
         github_copilot_sdk::ErrorKind::BinaryNotFound { .. }
@@ -450,9 +434,7 @@ pub(crate) async fn validate_version(
         None::<()>,
     ))
     .await?
-    .map_err(|error| {
-        tracing::error!(target: "forge::provider", event_name = "provider.version.failed",
-                provider = "copilot", error = %forge_provider_runtime::error::Diagnostic(&error));
+    .map_err(|_| {
         requirement.probe_failed(forge_provider_api::version::RuntimeProbeFailure::Unavailable)
     })?;
     #[derive(serde::Deserialize)]

@@ -11,7 +11,6 @@ use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 tokio::task_local! {
@@ -28,7 +27,6 @@ pub struct PlanAnalysisCache {
     analysis: Mutex<AnalysisStore>,
     runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
     inputs: Mutex<Entries<Input, Arc<Observed>>>,
-    trace: Option<(Arc<forge_trace::TraceStore>, String)>,
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -109,14 +107,9 @@ impl PlanAnalysisCache {
             .len();
     }
 
-    pub fn new(
-        trace: Arc<forge_trace::TraceStore>,
-        session: String,
-        runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
-    ) -> Self {
+    pub fn new(runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>) -> Self {
         Self {
             runtime,
-            trace: Some((trace, session)),
             ..Self::default()
         }
     }
@@ -150,27 +143,6 @@ impl PlanAnalysisCache {
         value
     }
 
-    pub fn log(&self, kind: &str, path: &str, hit: bool, started: Instant) {
-        if let Some((trace, session)) = &self.trace {
-            #[derive(serde::Serialize)]
-            struct Lookup<'a> {
-                kind: &'a str,
-                stage_item: &'a str,
-                cached: bool,
-                duration_ms: f64,
-            }
-            trace.record(
-                session,
-                "plan.cache.lookup",
-                Lookup {
-                    kind,
-                    stage_item: path,
-                    cached: hit,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                },
-            );
-        }
-    }
 }
 pub use forge_syntax::syntax::{Callables, Indexed, Positions};
 
@@ -251,7 +223,6 @@ pub(crate) fn exposure(
     current: impl FnOnce(&super::conformance::Exposure) -> Result<bool>,
     build: impl FnOnce() -> Result<super::conformance::Exposure>,
 ) -> Result<Arc<super::conformance::Exposure>> {
-    let started = Instant::now();
     let Some(cache) = active() else {
         return build().map(Arc::new);
     };
@@ -268,14 +239,12 @@ pub(crate) fn exposure(
     if let Some(previous) = previous
         && current(&previous)?
     {
-        cache.log("exposure", path, true, started);
         return Ok(previous);
     }
     let value = Arc::new(build()?);
     if let Ok(mut slot) = entry.exposure.lock() {
         *slot = Some(value.clone());
     }
-    cache.log("exposure", path, false, started);
     Ok(value)
 }
 
@@ -291,29 +260,24 @@ pub(crate) fn worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     }
 }
 
-pub(crate) fn indexed(
-    path: &str,
-    text: &str,
-    timing: &mut DeclarationIndexTiming,
-) -> Result<(Arc<Indexed>, bool)> {
-    project(path, text, "index", |analysis| analysis.indexed(timing))
+pub(crate) fn indexed(path: &str, text: &str) -> Result<Arc<Indexed>> {
+    let mut timing = DeclarationIndexTiming::default();
+    project(path, text, |analysis| analysis.indexed(&mut timing))
+        .map(|pair| pair.0)
         .map_err(|error| anyhow::anyhow!("{path}: {error:?}"))
 }
 
 pub fn index(path: &str, text: &str) -> Result<Arc<DeclarationIndex>> {
-    Ok(indexed(path, text, &mut DeclarationIndexTiming::default())?
-        .0
-        .index
-        .clone())
+    Ok(indexed(path, text)?.index.clone())
 }
 
 pub fn overview(path: &str, source: &str) -> Result<Arc<String>> {
-    project(path, source, "overview", |analysis| analysis.overview()).map(|pair| pair.0)
+    project(path, source, |analysis| analysis.overview()).map(|pair| pair.0)
 }
 
 pub(crate) fn formatted(path: &str, source: &str, width: usize) -> Result<String> {
     let text = overview(path, source)?;
-    project(path, &text, "formatted", |analysis| {
+    project(path, &text, |analysis| {
         analysis.formatted(width)
     })
     .map(|pair| (*pair.0).clone())
@@ -321,11 +285,11 @@ pub(crate) fn formatted(path: &str, source: &str, width: usize) -> Result<String
 }
 
 pub(crate) fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract>> {
-    project(path, text, "contract", |analysis| analysis.contract()).map(|pair| pair.0)
+    project(path, text, |analysis| analysis.contract()).map(|pair| pair.0)
 }
 
 pub(crate) fn validated(path: &str, text: &str) -> Result<String> {
-    project(path, text, "declarations", |analysis| {
+    project(path, text, |analysis| {
         analysis.declarations()
     })
     .map(|pair| (*pair.0).clone())
@@ -339,49 +303,34 @@ pub(crate) fn proposal(
     let Some(cache) = active() else {
         return parse();
     };
-    let started = Instant::now();
     let input = cache.observe(text);
     let entry = cache
         .analysis
         .lock()
         .unwrap()
         .entry(path, input.text.clone());
-    let mut hit = true;
     let value = entry.proposal.get_or_try_init(|| {
-        hit = false;
         parse()
     });
-    cache.log("proposal", path, hit, started);
     value.cloned()
 }
 
 pub fn callables(path: &str, text: &str) -> Result<Arc<Callables>> {
-    project(path, text, "callables", |analysis| analysis.callables()).map(|pair| pair.0)
+    project(path, text, |analysis| analysis.callables()).map(|pair| pair.0)
 }
 
 pub(crate) fn comments(path: &str, text: &str) -> Result<Arc<Vec<DeclarationComment>>> {
-    project(path, text, "comments", |analysis| analysis.comments()).map(|pair| pair.0)
+    project(path, text, |analysis| analysis.comments()).map(|pair| pair.0)
 }
 
 fn project<T>(
     path: &str,
     text: &str,
-    kind: &str,
     build: impl FnOnce(
         &DeclarationAnalysis,
     ) -> Result<(Arc<T>, bool), forge_syntax::syntax::SyntaxError>,
 ) -> Result<(Arc<T>, bool)> {
-    let started = Instant::now();
-    let cache = active();
     let result = DeclarationAnalysis::for_input(path, text).and_then(|analysis| build(&analysis));
-    if let Some(cache) = cache {
-        cache.log(
-            kind,
-            path,
-            result.as_ref().is_ok_and(|pair| pair.1),
-            started,
-        );
-    }
     super::resolution_deadline::ResolutionDeadline::check()?;
     result.map_err(|error| anyhow::anyhow!("{error:?}"))
 }

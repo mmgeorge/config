@@ -196,12 +196,6 @@ impl forge_provider_api::session::ProviderHostEffects for SettledHostEffects {
     }
 }
 
-struct IgnoreTrace;
-
-impl forge_provider_api::trace::ProviderTrace for IgnoreTrace {
-    fn record(&self, _: forge_provider_api::trace::ProviderTraceRecord) {}
-}
-
 fn operation_context() -> forge_provider_api::OperationContext {
     let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
     forge_provider_api::OperationContext::new(
@@ -241,7 +235,6 @@ fn session_request(workspace: &std::path::Path) -> forge_provider_api::SessionRe
         tools: Vec::new(),
         tool_endpoint: None,
         system_instructions: "fixture system".into(),
-        trace: Arc::new(IgnoreTrace),
     }
 }
 

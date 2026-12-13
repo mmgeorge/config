@@ -329,8 +329,7 @@ pub(super) async fn respond_billing(
                 unavailable |= owner.copilot;
                 NativeUsageBreakdown::default()
             }
-            Err(error) => {
-                tracing::warn!(%error, "Copilot usage breakdown unavailable");
+            Err(_) => {
                 unavailable = true;
                 NativeUsageBreakdown::default()
             }

@@ -1,21 +1,14 @@
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
 pub struct OwnedToolExport {
     file: Option<tempfile::NamedTempFile>,
-    trace: Arc<forge_trace::TraceStore>,
-    session_id: String,
 }
 
 impl OwnedToolExport {
-    pub fn create(
-        saved: &forge_exchange::turn::ToolOutputText,
-        trace: Arc<forge_trace::TraceStore>,
-        session_id: &str,
-    ) -> Result<Self> {
+    pub fn create(saved: &forge_exchange::turn::ToolOutputText) -> Result<Self> {
         let mut file = tempfile::Builder::new()
             .prefix("forge-tool-output-")
             .suffix(".txt")
@@ -26,8 +19,6 @@ impl OwnedToolExport {
         }
         Ok(Self {
             file: Some(file),
-            trace,
-            session_id: session_id.into(),
         })
     }
 
@@ -49,18 +40,6 @@ impl OwnedToolExport {
 
 impl Drop for OwnedToolExport {
     fn drop(&mut self) {
-        if let Err(error) = self.close() {
-            #[derive(serde::Serialize)]
-            struct CleanupFailure {
-                error: String,
-            }
-            self.trace.record(
-                &self.session_id,
-                "tool.export_cleanup_failed",
-                CleanupFailure {
-                    error: format!("{error:#}"),
-                },
-            );
-        }
+        let _ = self.close();
     }
 }

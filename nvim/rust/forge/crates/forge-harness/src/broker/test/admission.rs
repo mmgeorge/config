@@ -93,7 +93,6 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             broker.provider = host_fixture_provider(
                 &broker.data_root,
                 broker.permission_coordinator.clone(),
-                broker.trace.clone(),
                 provider,
             );
         }

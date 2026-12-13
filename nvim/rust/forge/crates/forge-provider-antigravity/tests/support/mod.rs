@@ -442,13 +442,6 @@ impl WireFixture {
     }
 }
 
-/// Discard trace entries while the fixture records requests on the wire.
-pub(crate) struct IgnoreTrace;
-
-impl forge_provider_api::trace::ProviderTrace for IgnoreTrace {
-    fn record(&self, _: forge_provider_api::trace::ProviderTraceRecord) {}
-}
-
 /// Open a production ACP binding against the deterministic native-wire peer.
 pub(crate) async fn provider_fixture(
     mode: &str,
@@ -478,7 +471,6 @@ pub(crate) async fn provider_fixture(
                 tools: Vec::new(),
                 tool_endpoint: None,
                 system_instructions: system_instructions.to_owned(),
-                trace: Arc::new(IgnoreTrace),
             },
         )
         .await

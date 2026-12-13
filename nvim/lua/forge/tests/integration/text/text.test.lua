@@ -214,11 +214,9 @@ local function expect_request(fixture, count)
 end
 
 T["async_lifecycle"] = function()
+  local host = mock_client.new()
   local fixture = text_fixture.open()
   fixture.hold = true
-  local client = require("forge.client")
-  local generation = client.host_get_generation()
-  stub(client, "host_get_generation", function() return generation end)
   text_fixture.run(function()
     fixture.type("iPlease recieve ")
     expect_request(fixture, 1)
@@ -230,7 +228,7 @@ T["async_lifecycle"] = function()
 
     fixture.type("recieve ")
     expect_request(fixture, 3)
-    generation = generation + 1
+    host.generation = host.generation + 1
     fixture.reply(3)
     fixture.wait("Please recieve the recieve ")
 

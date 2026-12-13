@@ -5,39 +5,6 @@ use crate::provider::lifecycle_error::display;
 use crate::broker::checkpoint_settlement::FinalCheckpointJob;
 use crate::broker::*;
 
-#[derive(Serialize)]
-struct TurnFailure<'a> {
-    exchange_id: &'a crate::provider::ExchangeId,
-    error_code: &'static str,
-    storage_cause: Option<&'static str>,
-    error: String,
-}
-#[derive(Serialize)]
-struct AdmissionFailure<'a> {
-    error_code: &'static str,
-    exchange_id: Option<&'a str>,
-}
-#[derive(Serialize)]
-struct FailureProgress<'a> {
-    exchange_id: &'a str,
-    cause: String,
-    cleanup: Option<String>,
-    checkpoint_pending: bool,
-    checkpoint_done: bool,
-    baseline_pending: bool,
-    tools_blocked: bool,
-    retraction_eligible: bool,
-    native_rollback: bool,
-    restore_unconsumed_prompt: bool,
-}
-#[derive(Serialize)]
-struct SettledFailure<'a> {
-    reason: String,
-    cleanup: Option<String>,
-    secondary: &'a [String],
-    owner_collected: bool,
-}
-
 /// Preserve the first failure and any distinct cleanup or presentation failure.
 pub(crate) struct ForegroundFailure {
     original: anyhow::Error,
@@ -413,27 +380,6 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
         error: anyhow::Error,
     ) -> Result<ForegroundAction> {
-        self.trace.record(
-            &self.session.id,
-            "exchange.turn.failure_classified",
-            TurnFailure {
-                exchange_id: &transaction.state.scope.exchange_id,
-                error_code: if error.is::<crate::task::StaleTask>() {
-                    "task_authority_revoked"
-                } else if error.is::<TurnCancelled>() {
-                    "turn_cancelled"
-                } else if error
-                    .downcast_ref::<ProviderError>()
-                    .is_some_and(ProviderError::is_clean_cancellation)
-                {
-                    "provider_cancelled"
-                } else {
-                    "foreground_failure"
-                },
-                storage_cause: crate::storage::database::storage_cause(&error),
-                error: display(&error),
-            },
-        );
         // Cancellation revokes the old task authority before its final worker results drain.
         // Preserve scoped cancellation instead of closing the binding for that expected revocation.
         let error = if matches!(
@@ -453,7 +399,7 @@ impl HarnessBroker {
                 crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed,
             ));
         }
-        transaction.fail_live_host_observer(&self.trace, &self.session.id);
+        transaction.fail_live_host_observer();
         if transaction.failure_cleanup_active {
             if error.is::<TurnCancelled>()
                 && matches!(
@@ -489,7 +435,6 @@ impl HarnessBroker {
                 engine: transaction.engine.clone(),
                 native,
                 original: error,
-                trace: self.trace.clone(),
                 scope: transaction.state.scope.clone(),
             },
         ))
@@ -507,7 +452,7 @@ impl HarnessBroker {
         let TurnTransaction::Running { transaction, .. } = dispatch else {
             anyhow::bail!("collected cancellation has no running foreground owner");
         };
-        transaction.fail_live_host_observer(&self.trace, &self.session.id);
+        transaction.fail_live_host_observer();
         transaction.failure_cleanup_active = true;
         transaction.failure_inbox_open = true;
         self.complete_foreground_cleanup(dispatch, TurnCancelled.into(), Ok(()))
@@ -673,7 +618,7 @@ impl HarnessBroker {
         dispatch: &mut TurnTransaction,
         error: anyhow::Error,
     ) -> Result<ForegroundAction> {
-        dispatch.fail_live_host_observer(&self.trace, &self.session.id);
+        dispatch.fail_live_host_observer();
         match dispatch {
             TurnTransaction::Admitting(admission) => {
                 let error = if admission.owner_collection_requested()
@@ -693,30 +638,6 @@ impl HarnessBroker {
                         .secondary
                         .push(format!("additional admission failure: {}", display(&error)));
                     return Ok(ForegroundAction::Wait);
-                }
-                // The editor receives this failure only as a provider event, so record it in the
-                // session log and put its cause text in the host log beside it, where a later
-                // diagnosis of a paused task can find it.
-                if !error.is::<TurnCancelled>() {
-                    let text = display(&error);
-                    self.trace.record_info(
-                        &self.session.id,
-                        "foreground.admission.failed",
-                        &AdmissionFailure {
-                            error_code: if error.is::<crate::task::StaleTask>() {
-                                "task_authority_revoked"
-                            } else {
-                                "admission_failed"
-                            },
-                            exchange_id: admission
-                                .staged_interaction
-                                .as_ref()
-                                .map(|staged| staged.exchange.id.as_str()),
-                        },
-                    );
-                    tracing::warn!(target: "forge::harness",
-                        event_name = "foreground.admission.failed", error = %text,
-                        "Foreground admission failed before the provider received input");
                 }
                 admission.failure = Some(ForegroundFailure {
                     original: error,
@@ -1229,39 +1150,6 @@ impl HarnessBroker {
             None
         };
         let failure = transaction.failure.as_mut().unwrap();
-        self.trace.record(
-            &self.session.id,
-            "foreground.failure.advance",
-            FailureProgress {
-                exchange_id: &transaction.state.interaction.record().id,
-                cause: display(&failure.original),
-                cleanup: failure.cleanup.as_ref().map(ToString::to_string),
-                checkpoint_pending: failure.checkpoint_pending,
-                checkpoint_done: failure.checkpoint_done,
-                baseline_pending: transaction
-                    .state
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.checkpoint.is_some()),
-                tools_blocked: transaction
-                    .state
-                    .runtime
-                    .as_ref()
-                    .is_some_and(ExchangeRuntime::tools_blocked),
-                retraction_eligible: transaction
-                    .state
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.retraction_eligibility.is_output_free()),
-                native_rollback: self.capability.native_turn_rollback,
-                restore_unconsumed_prompt: matches!(
-                    transaction.collection,
-                    Some(ForegroundCollection::Cancel(
-                        crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed
-                    ))
-                ),
-            },
-        );
         if matches!(failure.baseline_cleanup, FailureBaselinePhase::Pending) {
             return Ok(ForegroundAction::Wait);
         }
@@ -2044,27 +1932,10 @@ impl HarnessBroker {
         };
         if !restarting
             && let Some(permit) = failed_task
-            && let Some((previous_revision, paused)) = self
-                .task_controller
-                .observe_foreground_failure(&mut self.store, &permit, self.clock.now_ms())?
         {
-            let scope = match &*dispatch {
-                TurnTransaction::Running { transaction, .. }
-                | TurnTransaction::Finalizing { transaction, .. } => Some(&transaction.state.scope),
-                _ => None,
-            };
-            self.trace.record_info(
-                &self.session.id,
-                "task.paused",
-                &TaskPaused::ForegroundFailure {
-                    exchange_id: scope.map(|s| &s.exchange_id),
-                    turn_id: scope.map(|s| &s.turn_id),
-                    task_id: &paused.id,
-                    phase: paused.phase(),
-                    previous_revision: &previous_revision,
-                    current_revision: &paused.revision,
-                },
-            );
+            let _ = self
+                .task_controller
+                .observe_foreground_failure(&mut self.store, &permit, self.clock.now_ms())?;
         }
         let settlement = match &*dispatch {
             TurnTransaction::Running { transaction, .. }
@@ -2104,16 +1975,6 @@ impl HarnessBroker {
         if admission.automatic_check_owner.is_none() {
             self.event_sink = None;
         }
-        self.trace.record(
-            &self.session.id,
-            "exchange.turn.failure_settled",
-            SettledFailure {
-                reason: display(&failure.original),
-                cleanup: failure.cleanup.as_ref().map(ToString::to_string),
-                secondary: &failure.secondary,
-                owner_collected: admission.owner_collection_complete(),
-            },
-        );
         // Positive owner collection makes admission cancellation, and the output-free
         // retraction it authorized, a settled result. An elapsed tool deadline is settled by the
         // failure cleanup's own scoped collection. Sending any of them through fatal recovery

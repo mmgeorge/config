@@ -74,32 +74,6 @@ pub enum ControlOutcome {
 }
 
 #[derive(Serialize)]
-struct DiscardedScan<'a> {
-    disposition: ScanDiscard,
-    exchange_id: &'a crate::provider::ExchangeId,
-    turn_id: &'a crate::provider::TurnId,
-    execution_id: &'a str,
-    task_id: &'a crate::task::TaskId,
-    previous_revision: &'a crate::task::TaskRevision,
-    current_revision: Option<&'a crate::task::TaskRevision>,
-    current_task_id: Option<&'a crate::task::TaskId>,
-    success: bool,
-}
-
-#[derive(Serialize)]
-struct CommittedPhase<'a> {
-    operation: &'static str,
-    request_id: &'a str,
-    task_id: &'a crate::task::TaskId,
-    exchange_id: &'a str,
-    execution_id: &'a str,
-    previous_revision: &'a crate::task::TaskRevision,
-    current_revision: Option<&'a crate::task::TaskRevision>,
-    state: &'a PlanExecutionState,
-    generation: u64,
-}
-
-#[derive(Serialize)]
 pub struct Deviation {
     id: String,
     path: String,
@@ -771,24 +745,6 @@ impl HarnessBroker {
             progress,
         } = result;
         let current = self.task_controller.current()?;
-        let scan_ok = progress.is_ok();
-        let discarded = |broker: &Self, cause: ScanDiscard, current: Option<&crate::task::Task>| {
-            broker.trace.record_info(
-                &broker.session.id,
-                "execution.scan.discarded",
-                &DiscardedScan {
-                    disposition: cause,
-                    exchange_id: &scope.exchange_id,
-                    turn_id: &scope.turn_id,
-                    execution_id: &execution_id,
-                    task_id: permit.task_id(),
-                    previous_revision: permit.revision(),
-                    current_revision: current.map(|task| &task.revision),
-                    current_task_id: current.map(|task| &task.id),
-                    success: scan_ok,
-                },
-            );
-        };
         let stale = permit.validate(current.as_ref()).is_err();
         if let Some(cause) = stale
             .then_some(ScanDiscard::TaskChanged)
@@ -799,7 +755,6 @@ impl HarnessBroker {
                     .then_some(ScanDiscard::Collecting)
             })
         {
-            discarded(self, cause, current.as_ref());
             return Ok(None);
         }
         let current = current.context("execution scan has no task")?;
@@ -825,11 +780,6 @@ impl HarnessBroker {
             if !error.is::<crate::task::StaleTask>() {
                 return Err(error);
             }
-            discarded(
-                self,
-                ScanDiscard::TaskChanged,
-                self.task_controller.current()?.as_ref(),
-            );
             return Ok(None);
         }
         Ok(Some(super::publication::PlanProgressUpdate {
@@ -1542,22 +1492,6 @@ impl HarnessBroker {
             {
                 current_interaction.append_projected_plan_event(std::sync::Arc::new(event));
             }
-            let task = self.task_controller.current()?;
-            self.trace.record_info(
-                &self.session.id,
-                "execution.phase_committed",
-                &CommittedPhase {
-                    operation: "plan_complete",
-                    request_id: &request_id,
-                    task_id: permit.task_id(),
-                    exchange_id: &current_interaction.id,
-                    execution_id: &execution.id,
-                    previous_revision: permit.revision(),
-                    current_revision: task.as_ref().map(|t| &t.revision),
-                    state: &execution.state,
-                    generation: execution.generation,
-                },
-            );
         }
         let projection = if phase_completion {
             None

@@ -281,11 +281,6 @@ impl ObservationRecovery {
                         // an open whose result stays uncertain. Terminating the owner removes
                         // them with the owner's slot.
                         Err(error) => {
-                            tracing::warn!(
-                                session_id = lease.owner.session_id().as_str(),
-                                %error,
-                                "previous provider owner did not retire; terminating it"
-                            );
                             lease.registry.terminate(&lease.owner).await?;
                             // Termination removed the owner's slot, so this installs a fresh
                             // observer and leaves the native open to the next prompt.

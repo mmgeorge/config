@@ -220,26 +220,11 @@ impl SessionController {
                     .lock()
                     .expect("provider startup state poisoned") = Some(message.clone());
                 let session_id = controller.observer.session_id().to_owned();
-                controller.trace.record(
-                    &session_id,
-                    "provider.initialization_failed",
-                    ServiceFailure {
-                        reason: error.to_string(),
-                    },
-                );
                 // Keep startup collection independent of a disconnected or saturated UI.
-                if let Err(publication) = controller.publications.publish(
+                let _ = controller.publications.publish(
                     ProviderNotice::error(message.clone(), None).event(session_id.clone()),
                     Some(&sink),
-                ) {
-                    controller.trace.record(
-                        &session_id,
-                        "provider.initialization_failure_publication_failed",
-                        ServiceFailure {
-                            reason: publication.to_string(),
-                        },
-                    );
-                }
+                );
                 complete.send_replace(Some(Err(message)));
             } else {
                 complete.send_replace(Some(Ok(())));
@@ -272,17 +257,7 @@ impl SessionController {
             // Consume the old task only after its actual completion; cancelled joins retain it.
             let result = previous.await;
             slot.take();
-            if let Err(error) =
-                result.map_err(|_| ProviderLifecycleFailure::ObservationUnavailable)?
-            {
-                self.trace.record(
-                    self.observer.session_id(),
-                    "provider.previous_observation_collected",
-                    ObservationCollected {
-                        failure: format!("{error:#}"),
-                    },
-                );
-            }
+            let _ = result.map_err(|_| ProviderLifecycleFailure::ObservationUnavailable)?;
         }
         let session_id = self.observer.session_id().to_owned();
         let controller = Arc::downgrade(self);
@@ -364,11 +339,6 @@ impl SessionController {
             if let Err(error) = &result
                 && let Some(controller) = controller.upgrade()
             {
-                controller.trace.record(
-                    &session_id,
-                    "provider.observation_failed",
-                    observation_failure_trace(error),
-                );
                 // Retain the diagnostic before a nonblocking offer; observer collection never waits on stale UI capacity.
                 controller
                     .publications
@@ -412,40 +382,5 @@ impl SessionController {
             result.context("session observation task failed during shutdown")??;
         }
         Ok(())
-    }
-}
-
-#[derive(serde::Serialize)]
-struct ObservationCollected {
-    failure: String,
-}
-
-#[derive(serde::Serialize)]
-struct ObservationFailureTrace<'a> {
-    error_code: &'static str,
-    #[serde(flatten)]
-    kind: Option<&'a forge_provider_api::lifecycle::ObservationFailure>,
-    reason: String,
-}
-
-/// Describe a provider observation failure through the trace policy's typed fields.
-///
-/// The trace keeps only allowlisted metadata, so free-form error text never reaches it;
-/// the stage code and normalized observation kind identify the cause instead.
-fn observation_failure_trace(error: &anyhow::Error) -> ObservationFailureTrace<'_> {
-    let error_code = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<crate::exchange::ProviderObservationError>())
-        .map_or(
-            "observation_intake_failed",
-            crate::exchange::ProviderObservationError::code,
-        );
-    let kind = error.chain().find_map(|cause| {
-        cause.downcast_ref::<forge_provider_api::lifecycle::ObservationFailure>()
-    });
-    ObservationFailureTrace {
-        error_code,
-        kind,
-        reason: format!("{error:#}"),
     }
 }

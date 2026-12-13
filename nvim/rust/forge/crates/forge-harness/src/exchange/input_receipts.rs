@@ -867,10 +867,6 @@ impl TrackedInput {
             run_id,
         } = &self.purpose
         {
-            tracing::info!(target: "forge::harness", event_name = "check_result.accepted",
-                session_id = services.observer.session_id(), exchange_id, run_id,
-                input_id = self.input.id.as_str(), submission_id = self.submission.receipt_id().as_str(),
-                "Provider accepted check result");
         }
         let acknowledgement = self.purpose.task_receipt();
         if let Some((kind, revision, id)) = acknowledgement {

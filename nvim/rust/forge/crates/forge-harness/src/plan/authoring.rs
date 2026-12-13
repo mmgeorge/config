@@ -1462,7 +1462,6 @@ mod tests {
                     file: "tests.rs".into(),
                     name: "checks_state".into(),
                 }],
-                None,
             )
             .await?;
         assert!(fs::read_to_string(directory.join("docs/tests.md"))?.is_empty());

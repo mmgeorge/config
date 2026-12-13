@@ -8,11 +8,6 @@ use forge_protocol::{
 use serde::Deserialize;
 
 #[derive(serde::Serialize)]
-struct ObservationEnd {
-    reason: &'static str,
-}
-
-#[derive(serde::Serialize)]
 pub struct BackgroundTimeline<Session> {
     sessions: Vec<Session>,
     session: Option<Session>,
@@ -75,7 +70,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore, oneshot};
 use tokio::task::JoinSet;
-use tracing::{Instrument, instrument::WithSubscriber};
 
 use super::BackgroundContext;
 use crate::{
@@ -227,24 +221,7 @@ impl BackgroundManager {
                     .clone(),
             }
         };
-        let dispatch = trace.dispatch();
-        let span = tracing::dispatcher::with_default(&dispatch, || {
-            tracing::info_span!(
-                "background.generation",
-                request_id = request.delivery.as_ref().map(|(_, request_id)| *request_id),
-                process_id = std::process::id(),
-                session_id = tracing::field::Empty,
-                method = "repository.generation",
-                provider = request.config.provider.kind.as_str(),
-            )
-        });
-        tasks.spawn(
-            async move {
-                owner.run(request, sender, trace).await;
-            }
-            .instrument(span)
-            .with_subscriber(dispatch),
-        );
+        tasks.spawn(async move { owner.run(request, sender, trace).await });
         drop(tasks);
         receiver
             .await
@@ -294,8 +271,6 @@ impl BackgroundManager {
         let (mut broker, runtime, model) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                tracing::error!(target: "forge::provider", event_name = "background.preparation.failed",
-                    error = %format_args!("{error:#}"));
                 let _ = sender.send(Err(error));
                 return;
             }
@@ -308,11 +283,7 @@ impl BackgroundManager {
         let (sink, events) = crate::broker::publication::channel();
         let delivery = request.delivery.clone();
         let progress_session = session_id.clone();
-        let forward = tokio::spawn(
-            forward_progress(events, delivery, progress_session)
-                .in_current_span()
-                .with_current_subscriber(),
-        );
+        let forward = tokio::spawn(forward_progress(events, delivery, progress_session));
         let policy = crate::settings::SettingsStore::open(&request.config.data_root)
             .and_then(|store| {
                 store.get(
@@ -338,8 +309,6 @@ impl BackgroundManager {
                         error.context(format!("Background lease release also failed: {release:#}"))
                     }
                 };
-                tracing::error!(target: "forge::provider", event_name = "background.preparation.failed",
-                    error = %format_args!("{error:#}"));
                 let _ = sender.send(Err(error));
                 return;
             }
@@ -376,10 +345,6 @@ impl BackgroundManager {
                 "Background publication also failed: {publication:#}"
             ))),
         };
-        if let Err(error) = &result {
-            tracing::error!(target: "forge::provider", event_name = "background.generation.failed",
-                error = %format_args!("{error:#}"));
-        }
         let succeeded = result.is_ok();
         let _ = sender.send(result.map(|text| BackgroundResult {
             text,
@@ -417,15 +382,9 @@ impl BackgroundManager {
                         match end {
                             Some(
                                 crate::provider::session_execution::ObservationEnd::Collected {
-                                    reason,
+                                    ..
                                 },
                             ) => {
-                                let reason = match reason { crate::provider::session_execution::OwnerCloseReason::Shutdown => "shutdown" };
-                                broker.trace.record(
-                                    &session_id,
-                                    "background.observation_collected",
-                                    ObservationEnd { reason },
-                                );
                                 if matches!(observation, ObservationContinuity::Reliable) {
                                     observation = ObservationContinuity::Collected;
                                 }
@@ -619,15 +578,7 @@ impl BackgroundManager {
             {
                 Some(previous.id)
             }
-            previous => {
-                let reason = if previous.is_some() {
-                    "Background provider or model changed"
-                } else {
-                    "No retained Background conversation"
-                };
-                tracing::debug!(target: "forge::provider", event_name = "background.conversation.opening", reason);
-                None
-            }
+            _ => None,
         };
         let new_session_name = session_id.is_none().then_some("Background");
         // Explicit generation settings are validated before the broker commits them.
@@ -676,7 +627,6 @@ impl BackgroundManager {
                 retained.retained.runtime.clone(),
                 presentation,
             )?;
-            tracing::Span::current().record("session_id", retained.retained.session_id.as_str());
             let recovery = async {
                 let registry = broker.execution_registry();
                 let owner = crate::provider::ThreadOwner::root(&retained.retained.session_id);
@@ -692,14 +642,7 @@ impl BackgroundManager {
                                     broker.observe_session_event(event)?;
                                 }
                             }
-                            Err(error) => {
-                                tracing::error!(
-                                    target: "forge::provider",
-                                    event_name = "background.observation.lost",
-                                    error = %format_args!("{error:#}")
-                                );
-                                break;
-                            }
+                            Err(_) => break,
                         }
                     }
                     let observer = registry.replace(owner).await?;
@@ -815,7 +758,6 @@ impl BackgroundManager {
             presentations.insert(session_id.clone(), broker.presentation());
             (broker, session_id, Arc::new(ownership))
         };
-        tracing::Span::current().record("session_id", session_id.as_str());
         let registry = broker.execution_registry();
         let owner = crate::provider::ThreadOwner::root(&session_id);
         let observation = async {
@@ -1097,19 +1039,7 @@ impl BackgroundManager {
 
 /// Collect a retired Background owner's trace only after native execution cleanup succeeds.
 async fn collect_retained_runtime(retained: &RetainedBackground) -> Result<()> {
-    let dispatch = retained.trace.dispatch();
-    let span = tracing::dispatcher::with_default(&dispatch, || {
-        tracing::info_span!(
-            "background.collection",
-            session_id = retained.session_id.as_str()
-        )
-    });
-    retained
-        .runtime
-        .shutdown()
-        .instrument(span)
-        .with_subscriber(dispatch)
-        .await?;
+    retained.runtime.shutdown().await?;
     // Background runtimes own separate trace leases even when they share a data
     // root with Main. Releasing this lease leaves other live owners usable.
     let trace = retained.runtime.trace();
@@ -1161,8 +1091,6 @@ async fn forward_progress(
 }
 
 async fn report(delivery: &Option<(MessageSender, u64)>, session: &str, error: String) {
-    tracing::error!(target: "forge::provider", event_name = "background.cleanup.failed",
-        session_id = session, error = %error);
     if let Some((delivery, _)) = delivery {
         let _ = delivery
             .send_event(

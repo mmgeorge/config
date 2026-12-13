@@ -39,7 +39,6 @@ pub struct ProviderBridge {
     utility: super::text_generation::TextGenerationJobs,
     history_operations: history_operation::HistoryOperations,
     permissions: Arc<PermissionCoordinator>,
-    trace: Arc<forge_trace::TraceStore>,
     core_events: crate::exchange::core_log::CoreEventLog,
     root: std::path::PathBuf,
     sessions: Mutex<HashMap<ThreadOwner, Arc<HostSession>>>,
@@ -50,30 +49,6 @@ pub struct ProviderBridge {
     admission: tokio::sync::RwLock<()>,
     resource_admission: tokio::sync::RwLock<()>,
     closed: Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// Report an admission wait in the session log once it lasts this long.
-const ADMISSION_WAIT_REPORT: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Name the admission lock an operation waited on.
-#[derive(Clone, Copy)]
-enum AdmissionLock {
-    ProviderShared,
-    ProviderExclusive,
-    OwnerShared,
-    OwnerExclusive,
-}
-
-impl AdmissionLock {
-    /// Get the lock's scope and mode for the wait report.
-    fn describe(self) -> (&'static str, &'static str) {
-        match self {
-            Self::ProviderShared => ("provider", "shared"),
-            Self::ProviderExclusive => ("provider", "exclusive"),
-            Self::OwnerShared => ("owner", "shared"),
-            Self::OwnerExclusive => ("owner", "exclusive"),
-        }
-    }
 }
 
 struct HostSession {
@@ -439,7 +414,6 @@ impl ProviderBridge {
         providers: forge_provider_api::registry::ProviderCatalog,
         registration: forge_provider_api::registry::RegisteredProvider,
         permissions: Arc<PermissionCoordinator>,
-        trace: Arc<forge_trace::TraceStore>,
         root: std::path::PathBuf,
     ) -> Self {
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -454,7 +428,6 @@ impl ProviderBridge {
             utility: Default::default(),
             history_operations: Default::default(),
             permissions,
-            trace,
             core_events: crate::exchange::core_log::CoreEventLog::new(),
             root,
             sessions: Mutex::new(HashMap::new()),
@@ -466,20 +439,8 @@ impl ProviderBridge {
     }
 
     /// Enter the provider gate shared, which only shutdown excludes.
-    async fn provider_shared(
-        &self,
-        operation: ProviderOperation,
-        owner: Option<&ThreadOwner>,
-    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        let started = tokio::time::Instant::now();
+    async fn provider_shared(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
         let guard = self.admission.read().await;
-        self.report_admission_wait(
-            operation,
-            owner,
-            AdmissionLock::ProviderShared,
-            started,
-            true,
-        );
         guard
     }
 
@@ -490,13 +451,10 @@ impl ProviderBridge {
     async fn provider_shared_before(
         &self,
         operation: ProviderOperation,
-        owner: &ThreadOwner,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, ProviderError> {
         self.admit_before(
             operation,
-            owner,
-            AdmissionLock::ProviderShared,
             deadline,
             self.admission.read(),
         )
@@ -506,18 +464,9 @@ impl ProviderBridge {
     /// Enter the owner's admission shared, after the caller entered the provider gate.
     async fn owner_shared(
         &self,
-        operation: ProviderOperation,
         owner: &ThreadOwner,
     ) -> tokio::sync::OwnedRwLockReadGuard<()> {
-        let started = tokio::time::Instant::now();
         let guard = self.binding_collection.owner_lock(owner).read_owned().await;
-        self.report_admission_wait(
-            operation,
-            Some(owner),
-            AdmissionLock::OwnerShared,
-            started,
-            true,
-        );
         guard
     }
 
@@ -532,8 +481,6 @@ impl ProviderBridge {
     ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, ProviderError> {
         self.admit_before(
             operation,
-            owner,
-            AdmissionLock::OwnerExclusive,
             deadline,
             self.binding_collection.owner_lock(owner).write_owned(),
         )
@@ -544,17 +491,13 @@ impl ProviderBridge {
     async fn admit_before<G>(
         &self,
         operation: ProviderOperation,
-        owner: &ThreadOwner,
-        lock: AdmissionLock,
         deadline: Option<tokio::time::Instant>,
         acquire: impl std::future::Future<Output = G>,
     ) -> Result<G, ProviderError> {
-        let started = tokio::time::Instant::now();
         let acquired = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, acquire).await.ok(),
             None => Some(acquire.await),
         };
-        self.report_admission_wait(operation, Some(owner), lock, started, acquired.is_some());
         acquired.ok_or_else(|| {
             forge_provider_api::OperationInterruption::DeadlineElapsed.failure(
                 operation,
@@ -564,54 +507,16 @@ impl ProviderBridge {
         })
     }
 
-    /// Record an admission wait that lasted long enough to explain a stall, or that expired.
-    fn report_admission_wait(
-        &self,
-        operation: ProviderOperation,
-        owner: Option<&ThreadOwner>,
-        lock: AdmissionLock,
-        started: tokio::time::Instant,
-        acquired: bool,
-    ) {
-        let waited = started.elapsed();
-        if acquired && waited < ADMISSION_WAIT_REPORT {
-            return;
-        }
-        #[derive(serde::Serialize)]
-        struct AdmissionWait<'a> {
-            operation: ProviderOperation,
-            agent_id: Option<&'a str>,
-            kind: &'static str,
-            phase: &'static str,
-            elapsed_ms: u64,
-            succeeded: bool,
-        }
-        let (kind, phase) = lock.describe();
-        let session_id = owner.map_or("", |owner| owner.session_id().as_str());
-        self.trace.record_info(
-            session_id,
-            "provider.admission.wait",
-            &AdmissionWait {
-                operation,
-                agent_id: owner.map(|owner| owner.agent_id().as_str()),
-                kind,
-                phase,
-                elapsed_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                succeeded: acquired,
-            },
-        );
-    }
-
     /// Take the one host consumer before native setup or input dispatch begins.
     pub(crate) async fn session_events(
         &self,
         owner: ThreadOwner,
     ) -> Result<HostEventStream, ProviderError> {
         let _admission = self
-            .provider_shared(ProviderOperation::ThreadOpen, Some(&owner))
+            .provider_shared()
             .await;
         let _owner = self
-            .owner_shared(ProviderOperation::ThreadOpen, &owner)
+            .owner_shared(&owner)
             .await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(failure(
@@ -640,10 +545,10 @@ impl ProviderBridge {
         // An open holds the provider gate through native initialization; shutdown cancels the
         // pending open before it waits for the gate.
         let _admission = self
-            .provider_shared(ProviderOperation::ThreadOpen, Some(&owner))
+            .provider_shared()
             .await;
         let _owner = self
-            .owner_shared(ProviderOperation::ThreadOpen, &owner)
+            .owner_shared(&owner)
             .await;
         self.binding_under_admission(request).await
     }
@@ -773,13 +678,11 @@ impl ProviderBridge {
                     tools,
                     tool_endpoint,
                     system_instructions,
-                    trace: Arc::new(super::provider_trace::BindingTrace(self.trace.clone())),
                 };
                 let (opened, resources) = session
                     .open_operation
                     .open(
                         self.binding_collection.adapter().as_ref(),
-                        self.trace.clone(),
                         &self.core_events,
                         opening_request,
                         resources,
@@ -928,7 +831,7 @@ impl ProviderBridge {
             )))
         })?;
         let _admission = self
-            .provider_shared(ProviderOperation::TurnStart, Some(&owner))
+            .provider_shared()
             .await;
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ProviderError::PreparationFailed(Box::new(failure(
@@ -937,7 +840,7 @@ impl ProviderBridge {
             ))));
         }
         let _owner = self
-            .owner_shared(ProviderOperation::TurnStart, &owner)
+            .owner_shared(&owner)
             .await;
         let host = self.session(owner).await;
         let _preparation = host.preparation.lock().await;
@@ -966,9 +869,7 @@ impl ProviderBridge {
         drop(_admission);
         let native_scope = request.scope.clone();
         let result = super::operation::observe(
-            self.trace.clone(),
             &self.core_events,
-            ProviderOperation::TurnStart,
             &context,
             native_scope.clone().into(),
             Some(binding.clone()),
@@ -1354,9 +1255,9 @@ impl ProviderBridge {
         publication: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<(), ProviderError> {
         let admission = self
-            .provider_shared(ProviderOperation::TurnSteer, Some(owner))
+            .provider_shared()
             .await;
-        let owner_admission = self.owner_shared(ProviderOperation::TurnSteer, owner).await;
+        let owner_admission = self.owner_shared(owner).await;
         let (binding, mut request) =
             self.prepare_steering(owner, scope, input)
                 .await
@@ -1375,9 +1276,7 @@ impl ProviderBridge {
         drop(owner_admission);
         drop(admission);
         let work = super::operation::observe(
-            self.trace.clone(),
             &self.core_events,
-            ProviderOperation::TurnSteer,
             &context,
             request.scope.clone().into(),
             Some(binding.clone()),
@@ -1764,7 +1663,7 @@ impl ProviderBridge {
         // Configuration excludes only this owner's operations, and it waits for them no longer
         // than its own deadline: a configure the user already gave up on must not stay queued.
         let _admission = self
-            .provider_shared_before(ProviderOperation::ThreadConfigure, &owner, deadline)
+            .provider_shared_before(ProviderOperation::ThreadConfigure, deadline)
             .await?;
         let _owner = self
             .owner_exclusive(ProviderOperation::ThreadConfigure, &owner, deadline)
@@ -1850,9 +1749,7 @@ impl ProviderBridge {
             resources,
         };
         let configured = super::operation::observe(
-            self.trace.clone(),
             &self.core_events,
-            ProviderOperation::ThreadConfigure,
             &context,
             forge_provider_api::EventScope::Binding {
                 thread_id: forge_provider_api::ThreadId::from(owner.clone()),
@@ -1951,16 +1848,7 @@ impl ProviderBridge {
         };
         context.check_admission(ProviderOperation::ModelList)?;
         self.register_query_operation(&context, &query).await?;
-        let span = tracing::info_span!(
-            "provider.catalog",
-            operation_id = context.id().as_str(),
-            operation = ?ProviderOperation::ModelList,
-        );
-        tracing::Instrument::instrument(
-            self.binding_collection.adapter().model_list(context, query),
-            span,
-        )
-        .await
+        self.binding_collection.adapter().model_list(context, query).await
     }
 
     /// Read account and session usage only from the current native binding.
@@ -2046,18 +1934,10 @@ impl ProviderBridge {
         self.ensure_admission(ProviderOperation::SkillList)?;
         let operation = OperationControl::fresh(ProviderOperation::SkillList)?.context();
         self.register_query_operation(&operation, &context).await?;
-        let span = tracing::info_span!(
-            "provider.catalog",
-            operation_id = operation.id().as_str(),
-            operation = ?ProviderOperation::SkillList,
-        );
-        tracing::Instrument::instrument(
-            self.binding_collection
-                .adapter()
-                .skill_list(operation, context),
-            span,
-        )
-        .await
+        self.binding_collection
+            .adapter()
+            .skill_list(operation, context)
+            .await
     }
 
     /// Inspect or save a future instruction exclusion for the current Copilot binding.
@@ -2154,16 +2034,7 @@ impl ProviderBridge {
         let context = OperationControl::fresh(ProviderOperation::McpList)?.context();
         self.register_query_operation(&context, query.context())
             .await?;
-        let span = tracing::info_span!(
-            "provider.catalog",
-            operation_id = context.id().as_str(),
-            operation = ?ProviderOperation::McpList,
-        );
-        tracing::Instrument::instrument(
-            self.binding_collection.adapter().mcp_list(context, query),
-            span,
-        )
-        .await
+        self.binding_collection.adapter().mcp_list(context, query).await
     }
 
     /// Register an operation against the exact retained generation before native request dispatch.
@@ -2360,7 +2231,7 @@ impl ProviderBridge {
     ) -> Result<super::ProviderForkResult, ProviderError> {
         let source = request.source.owner().ok();
         let _admission = self
-            .provider_shared(ProviderOperation::ThreadFork, source.as_ref())
+            .provider_shared()
             .await;
         self.ensure_admission(ProviderOperation::ThreadFork)?;
         let id = forge_provider_api::OperationId::new(format!(
@@ -2371,7 +2242,6 @@ impl ProviderBridge {
         self.history_operations
             .fork(
                 self.binding_collection.adapter().as_ref(),
-                self.trace.clone(),
                 &self.core_events,
                 id,
                 self.prepare_fork_request(request),
@@ -2413,7 +2283,6 @@ impl ProviderBridge {
         self.utility
             .generate(
                 self.binding_collection.adapter().clone(),
-                Arc::new(super::provider_trace::BindingTrace(self.trace.clone())),
                 self.generation_access(),
                 request,
                 cancellation,
@@ -2436,7 +2305,6 @@ impl ProviderBridge {
             Self::generation_request(&manifest, workspace, purpose, selection, String::new())?;
         self.utility.prepare(
             self.binding_collection.adapter().clone(),
-            Arc::new(super::provider_trace::BindingTrace(self.trace.clone())),
             self.generation_access(),
             request,
             true,
@@ -2533,9 +2401,7 @@ impl ProviderBridge {
         // Retracting a turn can also remove the context delivered with it.
         host.clear_context();
         super::operation::observe(
-            self.trace.clone(),
             &self.core_events,
-            ProviderOperation::InputRetract,
             &context,
             request.scope.clone().into(),
             Some(bound.binding.id.clone()),
@@ -2570,10 +2436,10 @@ impl ProviderBridge {
             .map_err(|_| rejected())?;
         let owner = request.owner().map_err(|_| rejected())?;
         let _admission = self
-            .provider_shared(ProviderOperation::ThreadRewind, Some(&owner))
+            .provider_shared()
             .await;
         let _owner = self
-            .owner_shared(ProviderOperation::ThreadRewind, &owner)
+            .owner_shared(&owner)
             .await;
         let binding = self.binding_under_admission(&request).await?;
         self.rewind_at_binding(owner, binding.id, after).await
@@ -2592,9 +2458,7 @@ impl ProviderBridge {
         let control = OperationControl::fresh(ProviderOperation::ThreadRewind)?;
         let context = control.context();
         super::operation::observe(
-            self.trace.clone(),
             &self.core_events,
-            ProviderOperation::ThreadRewind,
             &context,
             forge_provider_api::EventScope::Binding {
                 thread_id: forge_provider_api::ThreadId::from(owner),
@@ -2621,17 +2485,16 @@ impl ProviderBridge {
             )
         })?;
         let _admission = self
-            .provider_shared(ProviderOperation::ThreadCompact, Some(&owner))
+            .provider_shared()
             .await;
         let _owner = self
-            .owner_shared(ProviderOperation::ThreadCompact, &owner)
+            .owner_shared(&owner)
             .await;
         self.ensure_admission(ProviderOperation::ThreadCompact)?;
         let id = forge_provider_api::OperationId::new(request.id)?;
         self.history_operations
             .compact(
                 self.binding_collection.adapter().as_ref(),
-                self.trace.clone(),
                 &self.core_events,
                 id,
                 async {
@@ -2735,9 +2598,7 @@ impl ProviderBridge {
         }
         let context = operation.context();
         let native = super::operation::observe(
-            self.trace.clone(),
             &self.core_events,
-            ProviderOperation::TurnInterrupt,
             &context,
             scope.clone().into(),
             Some(bound.binding.id.clone()),
@@ -2858,26 +2719,6 @@ impl ProviderBridge {
             Ok(())
         };
         let collection = self.collect_host_effects(scope).await;
-        #[derive(serde::Serialize)]
-        struct Preparation<'a> {
-            scope: &'a forge_provider_api::InvocationScope,
-            native_requested: bool,
-            native_collected: bool,
-            host_collected: bool,
-        }
-        self.trace.record(
-            scope.owner().session_id().as_str(),
-            "provider.preparation.collected",
-            Preparation {
-                scope,
-                native_requested: matches!(
-                    native_input,
-                    super::host_invocation::NativeInputAdmission::Requested
-                ),
-                native_collected: result.is_ok(),
-                host_collected: collection.is_ok(),
-            },
-        );
         match (result, collection) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
@@ -2939,7 +2780,7 @@ impl ProviderBridge {
         }
         // Close excludes only this owner's operations; other sessions keep running.
         let _admission = self
-            .provider_shared(ProviderOperation::ThreadClose, Some(owner))
+            .provider_shared()
             .await;
         let _owner = self
             .owner_exclusive(ProviderOperation::ThreadClose, owner, None)
@@ -2953,7 +2794,7 @@ impl ProviderBridge {
         owner: &ThreadOwner,
     ) -> Result<bool, ProviderError> {
         let _admission = self
-            .provider_shared(ProviderOperation::ThreadClose, Some(owner))
+            .provider_shared()
             .await;
         let _owner = self
             .owner_exclusive(ProviderOperation::ThreadClose, owner, None)
@@ -3145,15 +2986,7 @@ impl ProviderBridge {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
         }
-        let started = tokio::time::Instant::now();
         let _admission = self.admission.write().await;
-        self.report_admission_wait(
-            ProviderOperation::Shutdown,
-            None,
-            AdmissionLock::ProviderExclusive,
-            started,
-            true,
-        );
         let owners = self
             .sessions
             .lock()
@@ -3258,7 +3091,6 @@ impl ProviderBridge {
                 .open_operation
                 .collect(
                     self.binding_collection.adapter().as_ref(),
-                    self.trace.clone(),
                     &self.core_events,
                     self.binding_collection.clone(),
                 )
@@ -3298,9 +3130,7 @@ impl ProviderBridge {
                     let context =
                         OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
                     match super::operation::observe(
-                        self.trace.clone(),
                         &self.core_events,
-                        ProviderOperation::ThreadClose,
                         &context,
                         forge_provider_api::EventScope::Binding {
                             thread_id: forge_provider_api::ThreadId::from(owner.clone()),
@@ -3433,29 +3263,6 @@ impl ProviderBridge {
         scope: &forge_provider_api::InvocationScope,
     ) -> Result<super::ObservedAgentAssociation, ProviderError> {
         self.binding_collection.observed_scope(scope)
-    }
-
-    /// Persist consumption metadata before publishing the native consumer's watermark.
-    /// Callers skip output deltas, whose only durable form is the exchange text.
-    pub(crate) fn record_core_event(
-        &self,
-        owner: &ThreadOwner,
-        record: crate::exchange::core_log::CoreRecord,
-    ) -> Result<(), ProviderError> {
-        self.core_events
-            .append(owner.session_id().as_str(), record)
-            .map(|_| ())
-            .map_err(|_| {
-                forge_provider_api::ProviderFailure::new(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Persistence,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Persistence,
-                    forge_provider_api::FailureDisposition::Invalidated,
-                )
-                .into()
-            })
     }
 
     /// Commit owner-consumed stream progress and apply ordered binding metadata.
@@ -3791,202 +3598,6 @@ fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderE
     ProviderError::from(ProviderFailure::new(operation, kind))
 }
 
-/// Record which ownership check refused a native observation, naming identifiers and kinds only.
-///
-/// Every ownership check reports the same `OwnershipConflict`, so without this record the host
-/// log can say that an event was refused but not which check refused it or which event it was.
-fn record_ownership_conflict(
-    owner: &ThreadOwner,
-    binding: &forge_provider_api::BindingId,
-    stage: &'static str,
-    observation: Option<&forge_provider_api::BoundProviderEvent>,
-    scope: Option<&super::EventScope>,
-    conflict: bool,
-) {
-    if !conflict {
-        return;
-    }
-    let site = forge_provider_api::lifecycle::take_ownership_conflict_site();
-    let event = observation.map(|observation| ownership_identity(&observation.event));
-    tracing::warn!(
-        target: "forge::provider",
-        event_name = "provider.ownership_conflict",
-        session_id = owner.session_id().as_str(),
-        stage,
-        site = site.as_deref().unwrap_or("unknown"),
-        admitted_owner = %owner.thread_id(),
-        binding_id = binding.as_str(),
-        observation_binding_id = observation.map(|observation| observation.binding_id.as_str().to_owned()),
-        sequence = observation.map(|observation| observation.sequence.get()),
-        event = event.and_then(|event|serde_json::to_string(&event).ok()),
-        resolved_scope = scope.map(|scope| format!("{scope:?}")),
-        "provider observation refused for ownership"
-    );
-}
-
-/// Report whether an observation delivery failure is an ownership refusal.
-fn delivery_conflict(error: &EventDeliveryError) -> bool {
-    matches!(
-        error,
-        EventDeliveryError::Observation(forge_provider_api::ObservationFailure::OwnershipConflict)
-            | EventDeliveryError::OwnershipMismatch { .. }
-    )
-}
-
-#[derive(Default, serde::Serialize)]
-struct OwnershipIdentity<'a> {
-    kinds: Vec<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    thread_id: Option<&'a forge_provider_api::ThreadId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<&'a forge_provider_api::TurnId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    item_id: Option<&'a forge_provider_api::ItemId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_id: Option<&'a forge_provider_api::agent::AgentId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_thread_id: Option<&'a Option<forge_provider_api::ThreadId>>,
-    #[serde(flatten)]
-    delegation: Option<&'a forge_provider_api::agent::AgentDelegation>,
-}
-
-/// Keep only the identity and kind fields of a native event, never its content.
-fn ownership_identity(event: &ProviderEvent) -> OwnershipIdentity<'_> {
-    use forge_provider_api::{
-        ProviderConnectionEvent, ThreadEvent, TurnEvent,
-        agent::{AgentEvent, AgentLifecycleEvent},
-    };
-    let mut identity = OwnershipIdentity::default();
-    identity.kinds = match event {
-        ProviderEvent::Provider { event } => vec![
-            "provider",
-            match event {
-                ProviderConnectionEvent::CapabilitiesChanged(_) => "capabilities_changed",
-                ProviderConnectionEvent::Warning(_) => "warning",
-                ProviderConnectionEvent::Unavailable(_) => "unavailable",
-            },
-        ],
-        ProviderEvent::Thread { thread_id, event } => {
-            identity.thread_id = Some(thread_id);
-            vec![
-                "thread",
-                match event {
-                    ThreadEvent::Error { .. } => "error",
-                    ThreadEvent::IdentityResolved(_) => "identity_resolved",
-                    ThreadEvent::ContextUsage(_) => "context_usage",
-                    ThreadEvent::TerminalsUpdated(_) => "terminals_updated",
-                    ThreadEvent::CompactionUpdated { .. } => "compaction_updated",
-                },
-            ]
-        }
-        ProviderEvent::Turn {
-            thread_id,
-            turn_id,
-            event,
-        } => {
-            identity.thread_id = Some(thread_id);
-            identity.turn_id = Some(turn_id);
-            vec![
-                "turn",
-                match event {
-                    TurnEvent::Completed(_) => "completed",
-                    TurnEvent::Error { .. } => "error",
-                    TurnEvent::TodosChanged => "todos_changed",
-                    TurnEvent::Started(_) => "started",
-                    TurnEvent::Usage(_) => "usage",
-                    TurnEvent::ModelResolved(_) => "model_resolved",
-                    TurnEvent::InstructionRead(_) => "instruction_read",
-                },
-            ]
-        }
-        ProviderEvent::Item {
-            thread_id,
-            turn_id,
-            item_id,
-            event,
-        } => {
-            identity.thread_id = Some(thread_id);
-            identity.turn_id = Some(turn_id);
-            identity.item_id = Some(item_id);
-            item_kinds(event)
-        }
-        ProviderEvent::Agent { agent_id, event } => {
-            identity.agent_id = Some(agent_id);
-            match event {
-                AgentEvent::ConversationResolved { thread_id } => {
-                    identity.thread_id = Some(thread_id);
-                    vec!["agent", "conversation_resolved"]
-                }
-                AgentEvent::Lifecycle { event } => {
-                    let (kind, agent) = match event {
-                        AgentLifecycleEvent::Started { agent, .. } => ("started", agent),
-                        AgentLifecycleEvent::Updated { agent, .. } => ("updated", agent),
-                        AgentLifecycleEvent::Finished { agent, .. } => ("finished", agent),
-                    };
-                    identity.agent_thread_id = Some(&agent.thread_id);
-                    identity.delegation = agent.delegation.as_ref();
-                    vec!["agent", "lifecycle", kind]
-                }
-            }
-        }
-    };
-    identity
-}
-
-/// Get the lifecycle and item kinds without visiting tool arguments or message text.
-fn item_kinds(event: &forge_provider_api::ItemEvent) -> Vec<&'static str> {
-    use forge_provider_api::{
-        ItemCompletion, ItemEvent, ItemStart, MessageItemEvent, tool::ToolItemEvent,
-    };
-    match event {
-        ItemEvent::Started(start) => vec![
-            "item",
-            "started",
-            match start {
-                ItemStart::UserMessage(_) => "user_message",
-                ItemStart::AgentMessage(_) => "agent_message",
-                ItemStart::Reasoning(_) => "reasoning",
-                ItemStart::CommandExecution(_) => "command_execution",
-                ItemStart::FileChange(_) => "file_change",
-                ItemStart::ToolCall(_) => "tool_call",
-            },
-        ],
-        ItemEvent::Completed(completion) => vec![
-            "item",
-            "completed",
-            match completion {
-                ItemCompletion::UserMessage(_) => "user_message",
-                ItemCompletion::AgentMessage(_) => "agent_message",
-                ItemCompletion::Reasoning(_) => "reasoning",
-                ItemCompletion::CommandExecution(_) => "command_execution",
-                ItemCompletion::FileChange(_) => "file_change",
-                ItemCompletion::ToolCall(_) => "tool_call",
-            },
-        ],
-        ItemEvent::Message { event } => vec![
-            "item",
-            "message",
-            match event {
-                MessageItemEvent::Classified(_) => "classified",
-                MessageItemEvent::Delta(_) => "delta",
-            },
-        ],
-        ItemEvent::Tool { event } => vec![
-            "item",
-            "tool",
-            match event {
-                ToolItemEvent::DescriptorUpdated(_) => "descriptor_updated",
-                ToolItemEvent::TitleChanged(_) => "title_changed",
-                ToolItemEvent::Input(_) => "input",
-                ToolItemEvent::ExecutionStarted => "execution_started",
-                ToolItemEvent::Backgrounded => "backgrounded",
-                ToolItemEvent::Output(_) => "output",
-                ToolItemEvent::Changes(_) => "changes",
-            },
-        ],
-    }
-}
-
 /// Check binding identity before forwarding an event without reinterpreting its lifecycle.
 async fn relay_events(
     owner: ThreadOwner,
@@ -4099,19 +3710,6 @@ async fn relay_events(
                     {
                         host.clear_context();
                     }
-                    ProviderEvent::Provider {
-                        event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
-                    } => tracing::warn!(target: "forge::provider", event_name = "provider.warning",
-                        session_id = owner.session_id().as_str(), message = %warning.message),
-                    ProviderEvent::Provider {
-                        event: forge_provider_api::ProviderConnectionEvent::Unavailable(unavailable),
-                    } => {
-                        tracing::error!(target: "forge::provider", event_name = "provider.unavailable",
-                        kind = ?unavailable.failure.kind(), phase = ?unavailable.failure.phase(),
-                        disposition = ?unavailable.failure.disposition(),
-                        session_id = owner.session_id().as_str(), error = %unavailable.failure,
-                        message = %unavailable.message)
-                    }
                     _ => {}
                 }
                 let thread_owner = match &observation.event {
@@ -4192,14 +3790,6 @@ async fn relay_events(
                 let scope = match resolved {
                     Ok(scope) => scope,
                     Err(error) => {
-                        record_ownership_conflict(
-                            &owner,
-                            &binding,
-                            "resolve",
-                            Some(&observation),
-                            None,
-                            delivery_conflict(&error),
-                        );
                         let _ = sender.send(Err(error.clone()));
                         return retire_failed_observer(
                             &binding,
@@ -4222,14 +3812,6 @@ async fn relay_events(
                 ) {
                     Ok(events) => events,
                     Err(error) => {
-                        record_ownership_conflict(
-                            &owner,
-                            &binding,
-                            "host_events",
-                            Some(&observation),
-                            Some(&scope),
-                            delivery_conflict(&error),
-                        );
                         let _ = sender.send(Err(error.clone()));
                         return retire_failed_observer(
                             &binding,
@@ -4293,14 +3875,6 @@ async fn relay_events(
                 let failure =
                     forge_provider_api::lifecycle::ObservationFailure::ownership_conflict();
                 let error = EventDeliveryError::Observation(failure);
-                record_ownership_conflict(
-                    &owner,
-                    &binding,
-                    "foreign_binding",
-                    Some(&observation),
-                    None,
-                    true,
-                );
                 let _ = sender.send(Err(error.clone()));
                 return retire_failed_observer(
                     &binding,
@@ -4330,14 +3904,6 @@ async fn relay_events(
                 return Ok(());
             }
             Err(error) => {
-                record_ownership_conflict(
-                    &owner,
-                    &binding,
-                    "receive",
-                    None,
-                    None,
-                    delivery_conflict(&error),
-                );
                 let _ = sender.send(Err(error.clone()));
                 return retire_failed_observer(
                     &binding,
@@ -4399,7 +3965,6 @@ async fn collect_selected_invocations(
     let mut errors = Vec::new();
     for invocation in invocations {
         if let Err(error) = invocation.collect().await {
-            tracing::error!(?error, "host invocation collection failed");
             errors.push(failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Unknown,

@@ -9,7 +9,6 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
-forge-trace = { workspace = true }
 anyhow = { workspace = true }
 forge-diff = { workspace = true }
 forge-protocol = { workspace = true }

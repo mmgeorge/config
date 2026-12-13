@@ -132,7 +132,6 @@ impl HarnessBroker {
             .require_settled_resident_descendants(&state.exchange)
             .context("prior exchange finalization requires settled child work")
         {
-            self.trace_child_lifecycle_failure("prior_finalization", &error);
             state.exchange.finalization_error = Some(format!("{error:#}"));
             self.store
                 .save_event_finalization(&state.exchange, self.clock.now_ms())?;

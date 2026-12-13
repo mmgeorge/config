@@ -1,6 +1,6 @@
 //! Complete immutable replay keys which do not retain callback or resource ownership.
 
-use crate::{control::ControlToolDefinition, trace::ProviderTrace, *};
+use crate::{control::ControlToolDefinition, *};
 use std::sync::{Arc, Weak};
 
 struct AuthorityIdentity<T: ?Sized>(Weak<T>);
@@ -26,7 +26,7 @@ impl<T: ?Sized> Eq for AuthorityIdentity<T> {}
 
 /// Retain every immutable open value and weak authority identity for exact operation replay.
 /// This key owns normalized values, including secret-bearing launch configuration, and must
-/// never be logged. Cached keys do not extend resource leases, trace owners, or callback lives.
+/// never be logged. Cached keys do not extend resource leases or callback lives.
 /// Weak allocation identity remains comparable after owners are released; the key cannot
 /// upgrade or exercise that authority. The enclosing retained record determines key lifetime.
 #[derive(Clone, Eq, PartialEq)]
@@ -40,7 +40,6 @@ pub struct SessionRequestIdentity {
     tools: Vec<ControlToolDefinition>,
     tool_endpoint: Option<HostToolEndpoint>,
     system_instructions: String,
-    trace: AuthorityIdentity<dyn ProviderTrace>,
 }
 impl From<&SessionRequest> for SessionRequestIdentity {
     /// Snapshot the complete open request without retaining live resource owners.
@@ -55,7 +54,6 @@ impl From<&SessionRequest> for SessionRequestIdentity {
             tools,
             tool_endpoint,
             system_instructions,
-            trace,
         } = request;
         Self {
             thread_id: thread_id.clone(),
@@ -67,7 +65,6 @@ impl From<&SessionRequest> for SessionRequestIdentity {
             tools: tools.clone(),
             tool_endpoint: tool_endpoint.clone(),
             system_instructions: system_instructions.clone(),
-            trace: AuthorityIdentity::new(trace),
         }
     }
 }

@@ -2,13 +2,11 @@
 
 use crate::storage::objects::{FileStamp, source_stamp};
 use anyhow::Result;
-use forge_trace::TraceStore;
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 use forge_plan::analysis::PlanAnalysisCache as DeclarationCache;
@@ -39,13 +37,9 @@ impl PlanAnalysisCache {
             .len();
     }
 
-    pub(crate) fn new(
-        trace: Arc<TraceStore>,
-        session: String,
-        runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
-    ) -> Self {
+    pub(crate) fn new(runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>) -> Self {
         Self {
-            declarations: Arc::new(DeclarationCache::new(trace, session, runtime)),
+            declarations: Arc::new(DeclarationCache::new(runtime)),
             ..Self::default()
         }
     }
@@ -59,19 +53,16 @@ impl PlanAnalysisCache {
     }
     /// Only immutable object identities supplied by the capture store are accepted here.
     pub(super) fn object(&self, id: &str, load: impl FnOnce() -> Result<String>) -> Result<String> {
-        let started = Instant::now();
         if let Ok(entries) = self.objects.lock()
             && let Some(text) = entries.values.get(id).cloned()
         {
             drop(entries);
-            self.declarations.log("object", id, true, started);
             return Ok(text.text().to_owned());
         }
         let text = load()?;
         if let Ok(mut entries) = self.objects.lock() {
             entries.insert(id.into(), self.declarations.observe(&text));
         }
-        self.declarations.log("object", id, false, started);
         Ok(text)
     }
 
@@ -86,10 +77,7 @@ impl PlanAnalysisCache {
 
     /// Only initial draft observation may trust a stamp. Commit reads bypass this method.
     pub(super) fn read_draft(&self, path: &Path) -> Result<String> {
-        let started = Instant::now();
         let Ok(before) = source_stamp(path) else {
-            self.declarations
-                .log("draft", &path.to_string_lossy(), false, started);
             return Ok(std::fs::read_to_string(path)?);
         };
         if let Ok(entries) = self.drafts.lock()
@@ -98,8 +86,6 @@ impl PlanAnalysisCache {
         {
             let text = text.clone();
             drop(entries);
-            self.declarations
-                .log("draft", &path.to_string_lossy(), true, started);
             return Ok(text.text().to_owned());
         }
         use std::io::Read;
@@ -114,8 +100,6 @@ impl PlanAnalysisCache {
         {
             entries.insert(path.into(), (before, self.declarations.observe(&text)));
         }
-        self.declarations
-            .log("draft", &path.to_string_lossy(), false, started);
         Ok(text)
     }
 }

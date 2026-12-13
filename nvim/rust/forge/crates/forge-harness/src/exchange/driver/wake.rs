@@ -2,96 +2,6 @@
 
 use super::*;
 
-const FOREGROUND_WAIT_REMINDER: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Remember the last observed wait and emit at most one reminder while it stays the same.
-pub(super) struct ForegroundWaitTrace {
-    snapshot: ForegroundWaitSnapshot,
-    started_at: tokio::time::Instant,
-    reminder_at: Option<tokio::time::Instant>,
-}
-
-/// Keep only state that can change which signal the foreground is waiting for.
-#[derive(Eq, PartialEq, serde::Serialize)]
-struct ForegroundWaitSnapshot {
-    #[serde(flatten)]
-    transaction: crate::broker::TurnWaitDetails,
-    dispatch: &'static str,
-    reducer_settled: bool,
-    running_jobs: usize,
-    staged_effect_count: usize,
-    staged_effect: Option<&'static str>,
-    effects_admitted: bool,
-    queued_publications: usize,
-    publication_active: bool,
-    publication_drain_requested: bool,
-    deferred_publications: usize,
-    broker_deferred: bool,
-    checks_pending: bool,
-    question_wait_active: bool,
-}
-
-impl ActiveTurn {
-    /// Record transitions at Trace and one persistent wait at Info.
-    fn trace_wait(
-        &mut self,
-        trace: &TraceStore,
-        session_id: &str,
-        step: u64,
-        snapshot: ForegroundWaitSnapshot,
-    ) -> Option<tokio::time::Instant> {
-        let now = tokio::time::Instant::now();
-        let changed = self
-            .wait_trace
-            .as_ref()
-            .is_none_or(|wait| wait.snapshot != snapshot);
-        if changed {
-            self.wait_trace = Some(ForegroundWaitTrace {
-                snapshot,
-                started_at: now,
-                reminder_at: Some(now + FOREGROUND_WAIT_REMINDER),
-            });
-        }
-        let wait = self.wait_trace.as_mut()?;
-        if changed && trace.is_enabled() {
-            trace.record(
-                session_id,
-                "exchange.turn.waiting",
-                wait.payload(self.id, step),
-            );
-        }
-        if wait.reminder_at.is_some_and(|deadline| now >= deadline) {
-            wait.reminder_at = None;
-            let mut payload = wait.payload(self.id, step);
-            payload.elapsed_ms = Some(now.duration_since(wait.started_at).as_millis());
-            trace.record_info(session_id, "exchange.turn.wait_stalled", &payload);
-        }
-        wait.reminder_at
-    }
-}
-
-#[derive(serde::Serialize)]
-struct WaitDetails<'a> {
-    #[serde(flatten)]
-    snapshot: &'a ForegroundWaitSnapshot,
-    work_id: uuid::Uuid,
-    update_step: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    elapsed_ms: Option<u128>,
-}
-
-impl ForegroundWaitTrace {
-    /// Add correlation metadata without resetting the wait timer.
-    fn payload(&self, work_id: uuid::Uuid, update_step: u64) -> WaitDetails<'_> {
-        WaitDetails {
-            snapshot: &self.snapshot,
-            work_id,
-            update_step,
-            elapsed_ms: None,
-        }
-    }
-}
-
 /// Report whether the driver applies a wake now or keeps the one it waited for until the next pass.
 pub(super) enum WakeSelection {
     /// Apply this wake under the turn status the selection observed.
@@ -128,7 +38,7 @@ impl ExchangeDriver {
         if matches!(&wake, DriverWake::Command(_))
             && let Some(runtime) = state.foreground.as_mut()
         {
-            runtime.read_handoff(&env.trace, &env.session_id, step);
+            runtime.read_handoff(&env.session_id, step);
             if let TurnDispatch::Dispatched(confirmation) = &runtime.handoff {
                 if let Some(input) = self.input_delivery.as_mut() {
                     input.observe_dispatch(runtime.id);
@@ -162,10 +72,7 @@ impl ExchangeDriver {
                 self.failed_foreground_wake(env, state, step, foreground_status, closed, wake)
                     .await
             }
-            DriverWake::InternalCompleted(wake) => {
-                self.internal_completed_wake(env, state, step, foreground_status, closed, wake)
-                    .await
-            }
+            DriverWake::InternalCompleted(_) => WakeEnd::Finished,
             DriverWake::Event(wake) => {
                 let wake = *wake;
                 self.event_wake(env, state, step, foreground_status, closed, wake)
@@ -252,7 +159,6 @@ impl ExchangeDriver {
     ) -> WakeSelection {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -311,41 +217,9 @@ impl ExchangeDriver {
                 foreground_status,
             };
         }
-        let wait_reminder_at = foreground.as_mut().and_then(|runtime| {
-            if !trace.allows(tracing::Level::INFO) {
-                runtime.wait_trace = None;
-                return None;
-            }
-            let snapshot = ForegroundWaitSnapshot {
-                transaction: runtime.transaction.wait_details(),
-                dispatch: runtime.transaction.diagnostic_name(),
-                reducer_settled: runtime.settled,
-                running_jobs: runtime.jobs.len(),
-                staged_effect_count: runtime.staged_effects.len(),
-                staged_effect: runtime
-                    .staged_effects
-                    .front()
-                    .map(ForegroundJob::diagnostic_name),
-                effects_admitted: admission.run_turn_effects,
-                queued_publications: runtime.publications.len(),
-                publication_active: !runtime.publication_job.is_empty(),
-                publication_drain_requested: runtime.publication_drain_requested,
-                deferred_publications: deferred_publications.updates.len(),
-                broker_deferred,
-                checks_pending,
-                question_wait_active: !self.question_waits.is_idle(),
-            };
-            runtime.trace_wait(trace, session_id, step, snapshot)
-        });
         {
             let group_ready = check_runs.group_ready.clone();
             let wake = tokio::select! {
-                _ = async {
-                    match wait_reminder_at {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => return WakeSelection::Deferred,
                 _ = std::future::ready(()), if question_tool_ready => DriverWake::QuestionTool,
                 _ = self.question_waits.next() => DriverWake::QuestionWait,
                 _ = async {

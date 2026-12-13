@@ -438,12 +438,8 @@ impl CheckOwnerRuns {
             let _ = reply.send(Err(CheckOwnerFailure::Worker(error)));
             return Ok(());
         }
-        let run_id = run.id.clone();
         let receipt_commit = if indexed_history {
-            if let Err(error) = write_receipt(&receipt_path, &receipt) {
-                tracing::warn!(target: "forge::checks", run_id = %run_id, error = %format!("{error:#}"),
-                    "could not refresh check receipt file after indexed admission");
-            }
+            let _ = write_receipt(&receipt_path, &receipt);
             Ok(())
         } else {
             write_receipt(&receipt_path, &receipt)
@@ -454,6 +450,7 @@ impl CheckOwnerRuns {
             let _ = reply.send(Err(CheckOwnerFailure::Worker(anyhow::anyhow!(message))));
             return settled.map_err(CheckOwnerFailure::Worker);
         }
+        let run_id = run.id.clone();
         self.admitted.insert(key, (receipt.request, run_id.clone()));
         self.queued.push_back(QueuedToolCheck {
             ticket: super::serial_group::Ticket::register(

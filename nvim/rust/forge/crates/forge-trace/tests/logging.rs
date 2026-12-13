@@ -67,9 +67,9 @@ fn shared_writer_initializes_once_and_drains_after_the_final_lease() {
     assert_eq!(second.status().level, LogLevel::Trace);
     first.close().unwrap();
     assert!(lease.upgrade().is_some());
-    #[derive(serde::Serialize)]
-    struct Closed {}
-    second.record("session", "after.close", Closed {});
+    tracing::dispatcher::with_default(&second.dispatch(), || {
+        tracing::trace!(target: "forge::test", session_id = "session", event_name = "after.close");
+    });
     let path = second.session_status("session").path;
     second.close().unwrap();
     assert!(lease.upgrade().is_none());

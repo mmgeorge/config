@@ -1,18 +1,5 @@
 use super::*;
 
-#[derive(serde::Serialize)]
-struct LostObservation {
-    job_id: String,
-    cancelled: bool,
-    panicked: bool,
-}
-
-#[derive(serde::Serialize)]
-#[serde(tag = "reason", rename_all = "snake_case")]
-enum AcceptanceStopped<'a> {
-    OperationAlreadyFinished { command_id: &'a str },
-}
-
 use crate::input::{InputDelivery, InputRoute, InputUpdate};
 
 impl SessionController {
@@ -215,9 +202,8 @@ impl SessionController {
                     result = jobs.join_next_with_id(), if !jobs.is_empty() => {
                         match result {
                             Some(Ok(_)) => {}
-                            Some(Err(error)) => {
+                            Some(Err(_)) => {
                                 let Some(controller) = owner.upgrade() else { break };
-                                controller.trace.record(controller.observer.session_id(), "local_work.observation_lost", LostObservation { job_id:error.id().to_string(),cancelled:error.is_cancelled(),panicked:error.is_panic() });
                                 let _ = sink.send_event(ProviderNotice::error("Queued local work ended before its outcome could be observed".into(),Some("local_work_observation_lost")).event(controller.catalog_request.read().await.harness_session_id.clone())).await;
                             }
                             None => {}
@@ -374,13 +360,6 @@ impl SessionController {
             }
             *reported = Some(operation_id.to_owned());
         }
-        self.trace.record(
-            self.observer.session_id(),
-            "plan.automatic_acceptance_stopped",
-            AcceptanceStopped::OperationAlreadyFinished {
-                command_id: operation_id,
-            },
-        );
         let _ = sink
             .send_event(ProviderNotice::error("Automatic plan acceptance stopped: this revision's acceptance already finished, so it was not submitted again. Accept the plan from the review, or run /plan accept off and /plan accept on to accept it as a new decision.".into(),Some("automatic_acceptance_stopped")).event(self.observer.session_id().to_owned()))
             .await;

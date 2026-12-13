@@ -28,7 +28,7 @@ Provider metadata was checked against the sources below on 2026-10-20.
 
 All other errors fail without a Forge retry, including authentication, authorization, quota, policy, context limits, generic internal errors, HTTP 429, unknown codes, and tool errors. A generic internal error alone does not prove a temporary problem.
 
-Copilot SDK 1.0.26 classifies `errorType: "model_call"` as a native transient error and its agent loop continues, so Forge keeps reading and does not start an overlapping retry. Codex nonterminal error notifications likewise start no retry. Codex retries a timed-out or disconnected model request itself, up to five times within the same turn, and announces each retry with an `error` notification whose `willRetry` is true; the protocol states that such an error does not interrupt the turn. The Codex decoder therefore attributes no error to the turn or thread for it and only traces `provider.native_retry`, because a recorded error would draw a `Provider turn error` row under a turn that went on to complete. An `error` notification without `willRetry`, including the one Codex sends after its last retry, still becomes the turn's error.
+Copilot SDK 1.0.26 classifies `errorType: "model_call"` as a native transient error and its agent loop continues, so Forge keeps reading and does not start an overlapping retry. Codex nonterminal error notifications likewise start no retry. Codex retries a timed-out or disconnected model request itself, up to five times within the same turn, and announces each retry with an `error` notification whose `willRetry` is true; the protocol states that such an error does not interrupt the turn. The Codex decoder therefore attributes no error to the turn or thread for it, because a recorded error would draw a `Provider turn error` row under a turn that went on to complete. An `error` notification without `willRetry`, including the one Codex sends after its last retry, still becomes the turn's error.
 
 Sources:
 
@@ -40,7 +40,7 @@ Sources:
 
 ## Allow a newly observed error
 
-1. Capture the final error and the provider lifecycle before it from the session log, including the provider version, exact code, HTTP status, turn identity, and whether the provider continues on its own.
+1. Capture the final error and the provider lifecycle before it from the provider's diagnostics, including the provider version, exact code, HTTP status, turn identity, and whether the provider continues on its own.
 2. Verify the metadata against the provider's schema or implementation. Establish whether the failure is temporary, whether native execution has ended, and whether any tool or model output can already have occurred. A message substring, a generic `recoverable` flag, or a broad HTTP range is not proof.
 3. Add the smallest exact match inside the corresponding private module in `forge-providers`, and keep unknown codes rejected. If safe termination or replay cannot be established, leave the error out and design reconciliation separately. The shared API and Harness must never inspect native codes or messages.
 4. Add a positive classifier case and neighboring negative cases. Exercise the adapter's terminal event, recovery, exhausted budget, cancellation, and output-before-failure paths. Leave the shared schedule and status logic unchanged.
@@ -54,4 +54,4 @@ With Harness tracing enabled, `/log` keeps `provider.retry` entries for failed, 
 
 When retries run out or completed effects prevent continuation, Harness shows the last failed attempt's own message. If that attempt has no nonblank explanation, Harness falls back to its typed failure. A later success clears the retry status and carries no earlier error into the answer.
 
-Test exhaustion with distinct messages on successive attempts and again with a blank final message. Check that the schedule and submission identities follow the same rules in both cases, that only the final attempt supplies the terminal explanation, and that retry traces omit the messages.
+Test exhaustion with distinct messages on successive attempts and again with a blank final message. Check that the schedule and submission identities follow the same rules in both cases and that only the final attempt supplies the terminal explanation.

@@ -288,9 +288,6 @@ impl RetainedProfile {
         if let Some(retained) = profile.as_mut()
             && let Err(error) = retained.close()
         {
-            // An io error names an OS condition, never profile content or a credential.
-            tracing::warn!(target: "forge::provider", event_name = "provider.profile.close_failed",
-                operation = ?operation, error = %format_args!("{:?}: {error}", error.io_kind()));
             return Err(match error.into_provider_error(operation) {
                 ProviderError::Failure { failure, message } => ProviderError::from_failure(
                     failure.at_phase(

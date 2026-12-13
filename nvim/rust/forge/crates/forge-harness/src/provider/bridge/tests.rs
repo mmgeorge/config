@@ -611,7 +611,6 @@ async fn bridge(
         forge_test::provider::catalog(),
         forge_provider_api::registry::RegisteredProvider::new(descriptor, native, None),
         PermissionCoordinator::load(root.join("permissions.json"), root)?,
-        Arc::new(crate::trace::open(root)?),
         root.to_owned(),
     ))
 }
@@ -835,10 +834,7 @@ async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> 
     let native = BridgeFixtureProvider::new(false);
     *native.input_failure.lock().unwrap() = Some(rejection.clone());
     let bridge = bridge(root.path(), native.clone()).await?;
-    let store = super::super::submission::SubmissionStore::open(
-        root.path(),
-        Arc::new(crate::trace::open(root.path())?),
-    )?;
+    let store = super::super::submission::SubmissionStore::open(root.path())?;
     let mut request = provider_request(root.path());
     let owner = request.owner()?;
     request.submission = Some(store.prepare(

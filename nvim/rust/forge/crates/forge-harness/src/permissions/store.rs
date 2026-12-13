@@ -22,19 +22,6 @@ pub struct PermissionStore {
     compiled: Arc<CompiledPermissionDocument>,
 }
 
-/// One saved rule whose decision differs between two documents.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RuleChange {
-    /// Rule category, such as `bash` or `edit`.
-    pub(crate) category: String,
-    /// Rule pattern within the category.
-    pub(crate) pattern: String,
-    /// Decision before the change, absent for an added rule.
-    pub(crate) before: Option<PermissionDecision>,
-    /// Decision after the change, absent for a removed rule.
-    pub(crate) after: Option<PermissionDecision>,
-}
-
 impl PermissionStore {
     pub fn load(path: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
@@ -97,12 +84,10 @@ impl PermissionStore {
         Ok(self.compiled())
     }
 
-    /// Adopt the shared rules and record which rules another writer changed.
+    /// Adopt the shared rules when another writer changes the document.
     fn observe(&mut self, document: PermissionDocument) -> Result<()> {
         if self.compiled.document != document {
             let source = serialize_permission_document(&document)?;
-            let changes = rule_changes(&self.compiled.document, &document);
-            log_rule_changes(&self.path, &self.workspace, "observed", &changes);
             self.install(document, source);
         }
         Ok(())
@@ -120,8 +105,6 @@ impl PermissionStore {
         if !disk_matches {
             atomic_write(&self.path, &source)?;
         }
-        let changes = rule_changes(&self.compiled.document, &document);
-        log_rule_changes(&self.path, &self.workspace, "saved", &changes);
         self.install(document, source);
         Ok(())
     }
@@ -228,70 +211,6 @@ impl PermissionStore {
                 })
             })
     }
-}
-
-/// List every rule whose decision differs between two documents, in category and pattern order.
-pub(crate) fn rule_changes(
-    previous: &PermissionDocument,
-    current: &PermissionDocument,
-) -> Vec<RuleChange> {
-    let decision = |document: &PermissionDocument, category: &str, pattern: &str| {
-        document
-            .permission
-            .get(category)
-            .and_then(|rules| rules.get(pattern))
-            .copied()
-    };
-    let keys: std::collections::BTreeSet<(&String, &String)> = previous
-        .permission
-        .iter()
-        .chain(current.permission.iter())
-        .flat_map(|(category, rules)| rules.keys().map(move |pattern| (category, pattern)))
-        .collect();
-    keys.into_iter()
-        .filter_map(|(category, pattern)| {
-            let before = decision(previous, category, pattern);
-            let after = decision(current, category, pattern);
-            (before != after).then(|| RuleChange {
-                category: category.clone(),
-                pattern: pattern.clone(),
-                before,
-                after,
-            })
-        })
-        .collect()
-}
-
-/// Record changed rules in the host log.
-///
-/// One store serves every session of a workspace runtime, so the event names the document and
-/// workspace rather than a session.
-fn log_rule_changes(path: &Path, workspace: &Path, source: &str, changes: &[RuleChange]) {
-    if changes.is_empty() {
-        return;
-    }
-    let summary = changes
-        .iter()
-        .map(|change| {
-            let label = |decision: Option<PermissionDecision>| match decision {
-                Some(PermissionDecision::Allow) => "allow",
-                Some(PermissionDecision::Ask) => "ask",
-                Some(PermissionDecision::Deny) => "deny",
-                None => "none",
-            };
-            format!(
-                "{}:{} {}->{}",
-                change.category,
-                change.pattern,
-                label(change.before),
-                label(change.after)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    tracing::info!(target: "forge::harness", event_name = "permission.rules_changed",
-        path = %path.display(), workspace = %workspace.display(), source,
-        count = changes.len(), changes = %summary);
 }
 
 /// Serialize read-merge-write cycles across every host that shares the permission document.

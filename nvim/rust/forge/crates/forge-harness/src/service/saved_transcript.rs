@@ -1,7 +1,7 @@
 use crate::protocol::history::{DetailRequest, TranscriptRequest, TranscriptResponse};
 
 use super::{
-    Arc, Instant, MessageSender, PathBuf, Request, Response, Result, RuntimeMethod,
+    Arc, MessageSender, PathBuf, Request, Response, Result, RuntimeMethod,
     RwLockReadGuard, SessionControllerRegistry, SessionRuntime,
 };
 use crate::broker::SessionNotFound;
@@ -35,8 +35,6 @@ impl SessionHistory<'_> {
         preview: crate::broker::SessionPreviewRequest,
     ) -> Result<Response> {
         let root = PathBuf::from(&self.registry.initialize.data_root);
-        let trace_id = Some(request_id);
-        let submitted = Instant::now();
         self.runtime
             .repositories
             .reads
@@ -44,12 +42,8 @@ impl SessionHistory<'_> {
                 root.as_os_str().len() + preview.session_id.len(),
                 move |cancellation| {
                     cancellation.check()?;
-                    preview.trace_phase(trace_id, "read_queue", submitted);
-                    let snapshot = preview.read(&root, trace_id)?;
-                    let started = Instant::now();
-                    let result = Response::success(request_id, snapshot)?;
-                    preview.trace_phase(trace_id, "encode_result", started);
-                    Ok(result)
+                    let snapshot = preview.read(&root)?;
+                    Ok(Response::success(request_id, snapshot)?)
                 },
             )
             .await?

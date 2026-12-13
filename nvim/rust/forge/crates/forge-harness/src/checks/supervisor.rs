@@ -19,15 +19,8 @@ use std::{
     },
 };
 use tokio::io::AsyncReadExt;
-use tracing::{Instrument, instrument::WithSubscriber};
 
 const CHECK_HISTORY_VERSION: u32 = crate::storage::state::VERSION;
-
-#[derive(serde::Serialize)]
-struct ExecutionFailure<'a> {
-    run_id: &'a str,
-    error: &'a str,
-}
 
 #[derive(serde::Serialize)]
 struct SavedRecord<'a> {
@@ -99,7 +92,6 @@ pub struct CheckSupervisor {
 
     notification: OnceLock<CheckNotification>,
     owner: OnceLock<CheckOwner>,
-    trace: Arc<forge_trace::TraceStore>,
     changed: tokio::sync::Notify,
 }
 
@@ -329,7 +321,6 @@ impl CheckSupervisor {
     pub fn open(
         scope: CheckSupervisorContext,
         presentation: Arc<Mutex<SessionPresentation>>,
-        trace: Arc<forge_trace::TraceStore>,
     ) -> Result<Arc<Self>> {
         let CheckSupervisorContext {
             executor,
@@ -376,15 +367,14 @@ impl CheckSupervisor {
             history_writer: OnceLock::new(),
             notification: OnceLock::new(),
             owner: OnceLock::new(),
-            trace,
             changed: Default::default(),
         }))
     }
 
     /// Reads saved history for session previews without mutating another live runner's state.
     ///
-    /// A record that cannot be read or decoded, such as one torn by a crash, is skipped and
-    /// reported in the log. One damaged run must not block resume, preview, or fork of the whole
+    /// A record that cannot be read or decoded, such as one torn by a crash, is skipped. One
+    /// damaged run must not block resume, preview, or fork of the whole
     /// session, and the skipped file is left in place for inspection.
     pub(crate) fn saved_history(root: &Path) -> Result<Vec<CheckRun>> {
         if !root.exists() {
@@ -403,13 +393,7 @@ impl CheckSupervisor {
             match saved_record(&path, &directory.file_name().to_string_lossy()) {
                 Ok(Some(run)) => records.push(run),
                 Ok(None) => {}
-                Err(error) => tracing::warn!(
-                    target: "forge::checks",
-                    event_name = "checks.history_skipped",
-                    path = %path.display(),
-                    error = %format!("{error:#}"),
-                    "skipping undecodable check history record"
-                ),
+                Err(_) => continue,
             }
         }
         records.sort_by_key(|run| run.started_at_ms);
@@ -2211,7 +2195,6 @@ impl CheckSupervisor {
             command.category,
             stopped,
             deadline.instant(),
-            scratch.path().to_owned(),
         )
         .bind_output(run.commands[index].live_output.clone())
         .owner_bind(Some(target.process_owner.clone()));
@@ -2276,8 +2259,6 @@ impl CheckSupervisor {
         check.preview = setup.borrow().clone().unwrap_or_default();
         check.adapter_progress = progress.borrow().clone().map(AdapterProgress::Tests);
         let result = outcome?;
-        tracing::info!(target: "forge::harness", event_name = "check.explicit.execution_finished",
-            scratch = %scratch.path().display(), "Explicit check adapter returned to the supervisor");
         use forge_protocol::checks::ProcessOutcome;
         command.outcome = match &result.outcome {
             Outcome::Exited(exit) => exit.code.map(|code| ProcessOutcome::Exited { code }),
@@ -2382,7 +2363,6 @@ impl CheckSupervisor {
             context.category,
             receiver,
             deadline.instant(),
-            scratch.path().to_owned(),
         )
         .bind_output(run.commands[index].live_output.clone())
         .owner_bind(Some(target.process_owner.clone()));
@@ -2831,7 +2811,6 @@ impl CheckSupervisor {
     fn notification(&self) -> &CheckNotification {
         self.notification.get_or_init(|| {
             CheckNotification::new(
-                self.trace.clone(),
                 self.session_id.clone(),
                 self.owner.get().map(|owner| owner.publications.clone()),
             )
@@ -2945,33 +2924,18 @@ impl CheckSupervisor {
             .lock()
             .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
         state.task.retain(|_, task| !task.is_finished());
-        let dispatch = self.trace.dispatch();
-        let span = tracing::dispatcher::with_default(&dispatch, || {
-            tracing::info_span!(target: "forge::harness", "check_run",
-                session_id = %self.session_id, run_id = %id)
-        });
         let work = async move {
             let result = supervisor
                 .run_admitted(admitted, sink, external_cancelled)
                 .await
                 .map_err(|error| format!("{error:#}"));
-            if let Err(error) = &result {
-                supervisor.trace.record(
-                    &supervisor.session_id,
-                    "checks.execution_failed",
-                    ExecutionFailure {
-                        run_id: &task_id,
-                        error,
-                    },
-                );
-            }
             drop(ticket);
             let _ = completed.send(result);
             if let Ok(mut state) = supervisor.state.lock() {
                 state.task.remove(&task_id);
             }
         };
-        let task = tokio::spawn(work.instrument(span).with_subscriber(dispatch));
+        let task = tokio::spawn(work);
         state.task.insert(id.clone(), task);
         Ok((id, receiver))
     }

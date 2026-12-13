@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 use anyhow::{Context, Result};
 use forge_buffer::block::{
@@ -20,7 +19,6 @@ use forge_syntax::syntax::{
 };
 
 use super::review_annotation::ReviewAnnotation;
-use super::review_source::ReviewTrace;
 use super::{
     PlanDocument, PlanNavigationAnchor, PlanNavigationIndex, PlanReviewTarget, RenderedPlan,
 };
@@ -110,7 +108,6 @@ pub fn render(document: &PlanDocument) -> Result<RenderedPlan> {
         None,
         &HashMap::new(),
         false,
-        None,
         None,
         ReviewSelection {
             filter: DeclarationFilter::default(),
@@ -227,7 +224,6 @@ pub(super) fn project(
     width: &WidthProfile,
     annotations: ReviewAnnotationView<'_>,
     syntax: &super::review_source::ReviewSyntaxCache,
-    trace: Option<&ReviewTrace>,
     files: Option<&super::review_files::ReviewFiles>,
     selection: ReviewSelection<'_>,
 ) -> Result<(Vec<BufferBlock>, HashMap<TargetId, PlanNavigationAnchor>)> {
@@ -249,7 +245,6 @@ pub(super) fn project(
         Some(width),
         &syntax.declaration,
         true,
-        trace,
         files,
         selection,
     )?;
@@ -285,7 +280,7 @@ pub(super) fn project(
         uncached = super::review_symbols::NarrativeSymbols::default();
         &uncached
     } else if let Some(files) = files {
-        files.symbols(design, trace)?
+        files.symbols(design)?
     } else {
         uncached = super::review_symbols::NarrativeSymbols::new(design, std::path::Path::new(""))?;
         &uncached
@@ -722,7 +717,6 @@ fn rows(
     width: Option<&WidthProfile>,
     syntax: &HashMap<(String, String), super::review_source::ReviewSyntax>,
     inspection: bool,
-    trace: Option<&ReviewTrace>,
     files: Option<&super::review_files::ReviewFiles>,
     selection: ReviewSelection<'_>,
 ) -> Result<DesignReviewRows> {
@@ -753,7 +747,6 @@ fn rows(
     let mut visibility = HashMap::<(String, String), DeclarationVisibility>::new();
     let mut presentation =
         HashMap::<(String, String), std::sync::Arc<super::calls::CallPresentation>>::new();
-    let started = Instant::now();
     let included: HashSet<_> = revealed.iter().map(|(path, _, _)| path.clone()).collect();
     if let Some(body) = body.filter(|body| body.id.starts_with("plan:tests:file:")) {
         let (block, anchors) =
@@ -804,13 +797,6 @@ fn rows(
         } else {
             super::review_file_layout::order(design, &included)?
         };
-    if let Some(trace) = trace {
-        trace.record(
-            "plan.review.file_order",
-            started.elapsed(),
-            ordered_files.len(),
-        );
-    }
     let mut steps_by_path = HashMap::<_, Vec<_>>::new();
     for (index, step) in design.document.walkthrough.iter().enumerate() {
         steps_by_path

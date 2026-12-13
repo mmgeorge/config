@@ -649,23 +649,6 @@ impl HarnessBroker {
             selected.context_usage = None;
         }
         self.store.save_owned_session(&selected, &self.client_id)?;
-        #[derive(Serialize)]
-        struct InheritedSettings<'a> {
-            model: &'a str,
-            effort: &'a str,
-            context_window: Option<&'a str>,
-            service_tier: crate::provider::ServiceTier,
-        }
-        self.trace.record(
-            &selected.id,
-            "session.inherited_model_settings_resolved",
-            InheritedSettings {
-                model: &selected.model,
-                effort: &selected.effort,
-                context_window: selected.context_window.as_deref(),
-                service_tier: selected.service_tier,
-            },
-        );
         self.session = selected;
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
@@ -781,19 +764,6 @@ impl HarnessBroker {
             if self.mcp_notice.get(id) == Some(message) {
                 continue;
             }
-            #[derive(Serialize)]
-            struct SkippedLaunch<'a> {
-                resource_id: &'a str,
-                reason: &'a str,
-            }
-            self.trace.record(
-                &self.session.id,
-                "mcp.start_skipped",
-                SkippedLaunch {
-                    resource_id: id,
-                    reason: message,
-                },
-            );
             deliveries.push(
                 self.prepare_provider_delivery(AppliedProviderEvent::Update(
                     SessionUpdate::Diagnostic {

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::Serialize;
-use serde_json::Value;
 
 use super::writer::{Admission, TraceError, TraceResult, TraceStorage, TraceWriter, session_path};
 use super::{LogLevel, subscriber::LoggingLayer};
@@ -120,39 +119,6 @@ impl TraceStore {
         self.ensure_open()?;
         self.writer.clear_session(session_id)?;
         Ok(self.session_status(session_id))
-    }
-
-    /// Convert typed diagnostic fields once, and only when this session records traces.
-    pub fn record(&self, session_id: &str, event: &str, payload: impl Serialize) {
-        if self.is_enabled()
-            && let Ok(value) = serde_json::to_value(payload)
-        {
-            self.record_ref(session_id, event, &value);
-        }
-    }
-
-    fn record_ref(&self, session_id: &str, event: &str, payload: &Value) {
-        if !self.is_enabled() {
-            return;
-        }
-        tracing::dispatcher::with_default(&self.dispatch, || {
-            tracing::trace!(target: "forge::record", session_id, event_name = event,
-                payload = %super::policy::metadata_payload(payload));
-        });
-    }
-
-    /// Enqueue an operational event with the same metadata-only policy as Trace events.
-    pub fn record_info(&self, session_id: &str, event: &str, payload: &impl Serialize) {
-        if !self.allows(tracing::Level::INFO) {
-            return;
-        }
-        let Ok(payload) = serde_json::to_value(payload) else {
-            return;
-        };
-        tracing::dispatcher::with_default(&self.dispatch, || {
-            tracing::info!(target: "forge::record", session_id, event_name = event,
-                payload = %super::policy::metadata_payload(&payload));
-        });
     }
 
     /// Get a dispatcher for scoped instrumentation without changing the process subscriber.

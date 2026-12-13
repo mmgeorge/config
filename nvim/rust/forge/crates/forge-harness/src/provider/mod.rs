@@ -69,7 +69,6 @@ pub(crate) mod tool_timeout;
 pub use tool_status::{TextUpdate, ToolDiagnostic, ToolOutcome, ToolStatus};
 mod capability;
 pub mod capability_menu;
-mod provider_trace;
 pub use capability::{CapabilityManifest, UnsupportedCapability};
 
 pub use forge_provider_api::model::*;

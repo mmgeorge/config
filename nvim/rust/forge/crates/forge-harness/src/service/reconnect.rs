@@ -46,16 +46,6 @@ pub(super) async fn respond(
         through: Option<u64>,
         runtime_epoch: &'a str,
     }
-    #[derive(serde::Serialize)]
-    struct ConfirmationFailure {
-        request_id: u64,
-        code: &'static str,
-    }
-    #[derive(serde::Serialize)]
-    struct LostAcknowledgment {
-        request_id: u64,
-        error: String,
-    }
     let acknowledgment = SessionEvent::new(
         controller.observer.session_id().to_owned(),
         forge_protocol::contract::SessionEventName::PublicationConfirmed,
@@ -69,30 +59,14 @@ pub(super) async fn respond(
     sink.send_response(Response::success(request.id, payload)?)
         .await?;
     // The response has already completed; a lost confirmation must never produce a second RPC reply.
-    if let Err(error) = controller
+    if controller
         .exchange_owner
         .confirm_reconnect_to(confirmation, Some(sink.clone()))
         .await
+        .is_err()
     {
-        controller.trace.record(
-            controller.observer.session_id(),
-            "exchange.reconnect.confirmation_failed",
-            ConfirmationFailure {
-                request_id: request.id,
-                code: error.code(),
-            },
-        );
         return Ok(());
     }
-    if let Err(error) = sink.send_event(acknowledgment).await {
-        controller.trace.record(
-            controller.observer.session_id(),
-            "exchange.reconnect.acknowledgment_lost",
-            LostAcknowledgment {
-                request_id: request.id,
-                error: error.to_string(),
-            },
-        );
-    }
+    let _ = sink.send_event(acknowledgment).await;
     Ok(())
 }

@@ -78,7 +78,6 @@ pub(crate) mod plan_entry;
 mod project_checks;
 use check_admission::AutomaticCheckAction;
 mod host_settlement;
-mod review_question;
 pub(crate) use observation::BrokerObserver;
 
 pub use fork::ForkPreparation;
@@ -306,20 +305,13 @@ impl SessionPreviewRequest {
     }
 
     /// Read a saved timeline without opening a session controller or acquiring its lease.
-    pub(crate) fn read(&self, data_root: &Path, request_id: Option<u64>) -> Result<SessionPreview> {
-        let started = Instant::now();
+    pub(crate) fn read(&self, data_root: &Path) -> Result<SessionPreview> {
         let session_id = self.session_id.as_str();
         let store = crate::storage::HistoryReader::current(data_root)?;
-        self.trace_phase(request_id, "history_reader", started);
-        let started = Instant::now();
         let (workspace, provider) =
             SessionNotFound::require(store.indexed_preview_scope(session_id)?, session_id)?;
-        self.trace_phase(request_id, "load_session", started);
-        let started = Instant::now();
         let settings = crate::settings::SettingsStore::read_only(data_root)?
             .get(&workspace, session_id, &provider)?;
-        self.trace_phase(request_id, "read_settings", started);
-        let started = Instant::now();
         let entries = store
             .indexed_session_preview_with_usage(
                 session_id,
@@ -327,29 +319,13 @@ impl SessionPreviewRequest {
                 settings.desired.heading_display(),
             )?
             .entries;
-        self.trace_phase(request_id, "project_history", started);
-        let started = Instant::now();
         let transcript = crate::buffer::session::preview_snapshot(session_id, entries)?;
-        self.trace_phase(request_id, "build_snapshot", started);
         Ok(SessionPreview {
             transcript,
             show_transcript_guides: settings.desired.show_transcript_guides.unwrap_or(true),
         })
     }
 
-    /// Record a completed preview phase in the saved session's diagnostic log.
-    pub(crate) fn trace_phase(
-        &self,
-        request_id: Option<u64>,
-        phase: &'static str,
-        started: Instant,
-    ) {
-        if let Some(request_id) = request_id {
-            tracing::trace!(target: "forge::harness", event_name = "session.preview.phase",
-                session_id = self.session_id.as_str(), request_id, phase,
-                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
-        }
-    }
 }
 
 /// Represents the durable owner and question state presented by the Harness question UI.
@@ -1006,7 +982,6 @@ pub(crate) enum ForegroundJob {
         engine: Arc<crate::provider::session_execution::SessionExecution>,
         native: tokio::task::JoinSet<Result<ProviderAttempt>>,
         original: anyhow::Error,
-        trace: Arc<TraceStore>,
         scope: crate::provider::InvocationScope,
     },
     QuestionStop {
@@ -1289,17 +1264,8 @@ impl ForegroundJob {
                 engine,
                 mut native,
                 original,
-                trace,
                 scope,
             } => {
-                trace.record(
-                    scope.owner().session_id().as_str(),
-                    "foreground.cleanup",
-                    ForegroundCleanup::EngineCloseStarted {
-                        exchange_id: &scope.exchange_id,
-                        cause: format!("{original:#}"),
-                    },
-                );
                 // Scoped collection keeps the observation stream open until the interrupted
                 // turn's terminal event is drained; closing the engine drops it and records the
                 // turn as a disconnected failure instead of an interruption.
@@ -1308,14 +1274,6 @@ impl ForegroundJob {
                 } else {
                     engine.close().await
                 };
-                trace.record(
-                    scope.owner().session_id().as_str(),
-                    "foreground.cleanup",
-                    ForegroundCleanup::EngineClosed {
-                        exchange_id: &scope.exchange_id,
-                        failure: cleanup.as_ref().err().map(ToString::to_string),
-                    },
-                );
                 while let Some(result) = native.join_next().await {
                     if let Err(error) = result
                         && cleanup.is_ok()
@@ -1326,14 +1284,6 @@ impl ForegroundJob {
                         ));
                     }
                 }
-                trace.record(
-                    scope.owner().session_id().as_str(),
-                    "foreground.cleanup",
-                    ForegroundCleanup::NativeJoined {
-                        exchange_id: &scope.exchange_id,
-                        failure: cleanup.as_ref().err().map(ToString::to_string),
-                    },
-                );
                 Ok(ForegroundSignal::CleanupCompleted { original, cleanup })
             }
             Self::FailureBaseline(job) => {
@@ -2157,7 +2107,6 @@ impl BrokerRuntime {
             forge_provider_api::registry::ProviderPurpose::Session,
             configured,
             self.permission_coordinator.clone(),
-            self.trace.clone(),
             self.data_root.clone(),
         )?;
         let runtime = Arc::new(RootProviderRuntime::new(provider, self.trace.clone()));
@@ -3006,7 +2955,7 @@ impl HarnessBroker {
         startup_timing.settings_applied_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         store.lock_session(&session.id, &request.client_id)?;
         let submission_store =
-            crate::provider::submission::SubmissionStore::open(&data_root, trace.clone())?;
+            crate::provider::submission::SubmissionStore::open(&data_root)?;
         if let Some((_, reservation)) = discussion {
             store.event_standalone_discussion_create(&session, reservation)?;
         } else if let Some(source) = continuation {
@@ -3113,7 +3062,6 @@ impl HarnessBroker {
             root_launch,
             child_launches,
             permission_coordinator.clone(),
-            trace.clone(),
             data_root.clone(),
             Arc::new(crate::agent::AgentProfileStore::new(
                 runtime.providers,
@@ -3141,12 +3089,9 @@ impl HarnessBroker {
                     .join("checks"),
             },
             Arc::clone(&presentation),
-            trace.clone(),
         )?;
         let mut plan_file = PlanFileStore::new(&data_root, &session.workspace)?;
         plan_file.analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::new(
-            trace.clone(),
-            session.id.clone(),
             Some(runtime.diff.source_analysis()),
         ));
         let plan_file = Arc::new(plan_file);
@@ -3207,7 +3152,6 @@ impl HarnessBroker {
             permission_store: Arc::clone(&permission_store),
             agent_coordinator: Arc::clone(&agent_coordinator),
             check_runner: Arc::clone(&check_runner),
-            trace: Arc::clone(&trace),
         });
         startup_timing.services_created_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         // Decided once: only a chat forked to another provider ever owes a handoff, so other
@@ -3318,24 +3262,6 @@ impl HarnessBroker {
         }
         broker.startup_timing.presentation_initialized_ms =
             startup_started.elapsed().as_secs_f64() * 1000.0;
-        // Keep the original trace order while reporting the milestones from one clock.
-        let timing = &broker.startup_timing;
-        for (phase, elapsed_ms) in [
-            ("database_open_ms", timing.database_open_ms),
-            ("deletion_recovery_ms", timing.deletion_recovery_ms),
-            (
-                "presentation_initialized_ms",
-                timing.presentation_initialized_ms,
-            ),
-            ("services_created_ms", timing.services_created_ms),
-            ("session_recovered_ms", timing.session_recovered_ms),
-            ("session_selected_ms", timing.session_selected_ms),
-            ("settings_applied_ms", timing.settings_applied_ms),
-            ("timeline_loaded_ms", timing.timeline_loaded_ms),
-        ] {
-            tracing::info!(target: "forge::harness", event_name = "session.startup.milestone",
-                session_id = broker.session.id, phase, elapsed_ms);
-        }
         Ok(broker)
     }
 
@@ -3463,13 +3389,6 @@ impl HarnessBroker {
             mode,
             plan_state: plan.as_ref().map(|plan| plan.state),
             plan_document: document,
-            submission_log: plan.as_ref().map(|plan| {
-                crate::plan::submission_trace::SubmissionLog::new(
-                    self.trace.clone(),
-                    &self.session.id,
-                    &plan.id,
-                )
-            }),
             plan_authoring: if mode == PromptMode::ExecutePlan && !self.question_discussion {
                 self.current_execution()?
                     .map(|execution| self.amendment_scope(&execution))
@@ -3652,21 +3571,6 @@ impl HarnessBroker {
             return Box::pin(self.dispatch_local_prompt(request)).await;
         }
         self.timeline_reconciled_after_dispatch = false;
-        self.trace.record(
-            &self.session.id,
-            "lua.rpc.received",
-            RequestStarted {
-                request_id: id,
-                method: &request.method,
-            },
-        );
-        self.record_plan_trace(
-            "request_received",
-            RequestStarted {
-                request_id: id,
-                method: &request.method,
-            },
-        );
         if method == RuntimeMethod::SessionCommandApply {
             #[derive(Deserialize)]
             struct CommandIdentity {
@@ -3743,20 +3647,6 @@ impl HarnessBroker {
                         }
                     }
                 }
-                self.trace.record(
-                    &self.session.id,
-                    "lua.rpc.completed",
-                    RequestCompleted {
-                        request_id: response.id,
-                    },
-                );
-                self.record_plan_trace(
-                    "request_succeeded",
-                    RequestPublication {
-                        request_id: id,
-                        event_count: event.len(),
-                    },
-                );
                 DispatchResult { response, event }
             }
             Err(error) => {
@@ -3786,21 +3676,6 @@ impl HarnessBroker {
                     };
                 }
                 let code = request_failure_code(&error);
-                self.record_plan_trace(
-                    "request_failed",
-                    RequestFailed {
-                        request_id: id,
-                        code,
-                    },
-                );
-                self.trace.record(
-                    &self.session.id,
-                    "lua.rpc.failed",
-                    RequestFailed {
-                        request_id: id,
-                        code,
-                    },
-                );
                 DispatchResult {
                     response: Response::failure(id, code, crate::storage::error_message(&error)),
                     event,
@@ -4208,7 +4083,7 @@ impl HarnessBroker {
                 (
                     request
                         .decode_params::<SessionPreviewRequest>()?
-                        .read(&self.data_root, None)?,
+                        .read(&self.data_root)?,
                     Vec::new(),
                 ),
             ),
@@ -4447,21 +4322,6 @@ impl HarnessBroker {
                     }
                     _ => MessageOutcome::Unconfirmed,
                 };
-                #[derive(Serialize)]
-                struct QueuedMessage<'a> {
-                    agent_id: &'a str,
-                    outcome: MessageOutcome,
-                    error: String,
-                }
-                self.trace.record(
-                    &self.session.id,
-                    "agent.message_queued",
-                    QueuedMessage {
-                        agent_id,
-                        outcome,
-                        error: error.to_string(),
-                    },
-                );
                 outcome
             }
         };
@@ -4740,7 +4600,6 @@ impl HarnessBroker {
                         selection,
                     )
                     .inspect_err(|error| {
-                        self.trace_child_lifecycle_failure("child_admission", error);
                     })?
             }
         }
@@ -4756,23 +4615,6 @@ impl HarnessBroker {
                 crate::agent::AgentCommit::Existing(work) => (work, false),
             };
         self.agent_registry.insert(admission.agent.clone());
-        #[derive(Serialize)]
-        struct AdmittedTask<'a> {
-            agent_id: &'a str,
-            exchange_id: &'a str,
-            parent_exchange_id: &'a str,
-            source: AgentSource,
-        }
-        self.trace.record(
-            &self.session.id,
-            "agent.admitted",
-            AdmittedTask {
-                agent_id: &admission.agent.id,
-                exchange_id: &admission.task.id,
-                parent_exchange_id: &admission.task.parent_exchange_id,
-                source: admission.task.source,
-            },
-        );
         let warning = if matches!(request.operation, AgentOperation::Spawn(_)) {
             self.agent_provider_factory.profiles.snapshot()?.error
         } else {
@@ -4830,7 +4672,6 @@ impl HarnessBroker {
         }
         match (result, reserved) {
             (Err(error), Some(admission)) => {
-                self.trace_child_lifecycle_failure("child_admission", &error);
                 Err(match admission.cancel() {
                     Ok(()) => error,
                     Err(cancel) => error.context(format!("release child reservation: {cancel:#}")),
@@ -5052,36 +4893,6 @@ impl HarnessBroker {
             )?;
         }
         Ok(agent)
-    }
-
-    /// Record identifying metadata for typed child-lifecycle failures.
-    ///
-    /// Inspection keeps only allowlisted fields, so the identities travel as separate fields
-    /// rather than inside freeform error text that a later investigation could not read.
-    fn trace_child_lifecycle_failure(&self, operation: &str, error: &anyhow::Error) {
-        #[derive(Serialize)]
-        struct UnsettledChild<'a> {
-            operation: &'a str,
-            parent_exchange_id: &'a Option<String>,
-            agent_id: &'a str,
-            exchange_id: &'a str,
-            state: Option<ExchangeState>,
-            obligation: String,
-        }
-        if let Some(unsettled) = error.downcast_ref::<crate::storage::DescendantUnsettled>() {
-            self.trace.record(
-                &self.session.id,
-                "exchange.descendant_unsettled",
-                UnsettledChild {
-                    operation,
-                    parent_exchange_id: &unsettled.parent_exchange_id,
-                    agent_id: &unsettled.agent_id,
-                    exchange_id: &unsettled.exchange_id,
-                    state: unsettled.state,
-                    obligation: format!("{:?}", unsettled.obligation),
-                },
-            );
-        }
     }
 
     /// Build the terminal record of an admitted task that never dispatched.
@@ -5525,13 +5336,6 @@ impl HarnessBroker {
         let Err(error) = result else {
             return;
         };
-        self.trace.record(
-            &self.session.id,
-            "agent.command_failed",
-            FailureTrace {
-                error: format!("{error:#}"),
-            },
-        );
         event.push(
             SessionEvent::new(
                 self.session.id.clone(),
@@ -6093,23 +5897,6 @@ impl HarnessBroker {
             self.project_resident_agent_state(&mut presentation, None)?
         };
         drop(presentation);
-        #[derive(Serialize)]
-        struct AgentCompleted<'a> {
-            agent_id: &'a str,
-            exchange_id: &'a str,
-            state: ExchangeState,
-            cleanup_error: Option<String>,
-        }
-        self.trace.record(
-            &self.session.id,
-            "agent.completed",
-            AgentCompleted {
-                agent_id: owner.agent_id().as_str(),
-                exchange_id: &task_id,
-                state: task.state,
-                cleanup_error,
-            },
-        );
         let mut effects = vec![
             AppliedProviderEvent::Timeline(patch),
             AppliedProviderEvent::Update(SessionUpdate::Agent { snapshot }),
@@ -6406,10 +6193,6 @@ impl HarnessBroker {
         if self.active_plan_awaits_input()? {
             let mut plan = self.active_elicitation_plan()?;
             let Some(question) = plan.question_ledger.unresolved(question) else {
-                self.record_plan_trace(
-                    "resolved_plan_question_suppressed",
-                    plan_trace_fields(&plan),
-                );
                 return Ok(true);
             };
             plan.elicitation
@@ -6955,16 +6738,8 @@ impl HarnessBroker {
             let objects = self.store.objects.clone();
             let repositories = Arc::clone(&self.repositories);
             let session_id = self.session.id.clone();
-            let trace = self.trace.clone();
-            let exchange_id = interaction.id.clone();
             crate::checkpoint::CheckpointTask(tokio::spawn(async move {
-                trace
-                    .instrument(
-                        &session_id,
-                        &exchange_id,
-                        "checkpoint.capture",
-                        checkpoint.capture(&objects, &repositories, &session_id, now_ms),
-                    )
+                checkpoint.capture(&objects, &repositories, &session_id, now_ms)
                     .await
                     .map_err(
                         |source| crate::checkpoint::CheckpointFailure::SnapshotCapture {
@@ -7065,19 +6840,6 @@ impl HarnessBroker {
                     .map_err(|_| crate::checkpoint::CheckpointGateError::Persistence),
             );
         }
-        self.trace.record(&self.session.id, "turn.dependency", {
-            #[derive(Serialize)]
-            struct CheckpointStatus<'a> {
-                exchange_id: &'a str,
-                phase: &'static str,
-                status: &'static str,
-            }
-            CheckpointStatus {
-                exchange_id: &interaction.id,
-                phase: "checkpoint.persist",
-                status: if saved.is_ok() { "ready" } else { "failed" },
-            }
-        });
         saved
     }
 
@@ -7226,7 +6988,6 @@ impl HarnessBroker {
             .require_settled_resident_descendants(&exchange)
             .context("finalization retry requires settled child work")
         {
-            self.trace_child_lifecycle_failure("finalization_retry", &error);
             exchange.finalization_error = Some(format!("{error:#}"));
             self.store
                 .save_event_finalization(&exchange, self.clock.now_ms())?;
@@ -8509,7 +8270,6 @@ impl HarnessBroker {
                             prepared.map(|prepared| prepared.selection),
                         )
                         .inspect_err(|error| {
-                            self.trace_child_lifecycle_failure("child_admission", error);
                         })?
                 }
                 _ => anyhow::bail!("child admission has another operation"),
@@ -9039,10 +8799,6 @@ impl HarnessBroker {
                     && let Some(wakeup) = &self.input_wakeup
                 {
                     wakeup.notify_one();
-                }
-                if self.trace.is_enabled() {
-                    self.trace
-                        .record(&self.session.id, "lua.event.emitted", &update);
                 }
                 if self.event_sink.is_none() {
                     events.push(publication::encode_session_event(
@@ -10190,7 +9946,6 @@ impl HarnessBroker {
                     {
                         *baseline = following;
                     }
-                    self.record_discussion_model_usage(&exchange_id, &mutation);
                     let patch = self
                         .presentation
                         .lock()
@@ -10583,17 +10338,8 @@ impl HarnessBroker {
         {
             wakeup.notify_one();
         }
-        self.trace
-            .record(&self.session.id, "lua.event.emitted", &update);
         if let Some(event_sink) = self.event_sink.as_ref() {
             if let Err(error) = event_sink.send_wait(update).await {
-                self.trace.record(
-                    &self.session.id,
-                    "presentation.delivery_failed",
-                    FailureTrace {
-                        error: error.to_string(),
-                    },
-                );
                 self.event_sink = None;
                 return Err(error.into());
             }
@@ -10902,9 +10648,6 @@ impl HarnessBroker {
             self.store
                 .remove_collected_check_results(&parked.session_id, &parked.id)
         })?;
-        tracing::info!(target: "forge::harness", event_name = "exchange.parked.checks_retired",
-            exchange_id = %parked.id,
-            "Retired the cancelled checks of a parked exchange before superseding it");
         Ok(())
     }
 
@@ -11087,14 +10830,6 @@ impl HarnessBroker {
             };
             if let Some(reason) = refusal {
                 evidence.structured_complete = false;
-                self.trace
-                    .record(&self.session.id, "goal.completion_refused", {
-                        #[derive(Serialize)]
-                        struct GoalRefusal<'a> {
-                            reason: &'a str,
-                        }
-                        GoalRefusal { reason: &reason }
-                    });
                 refused_control = control.map(|control| crate::goal::GoalControl {
                     refusal: Some(reason),
                     ..control.clone()
@@ -12638,17 +12373,6 @@ impl HarnessBroker {
         &self.data_root
     }
 
-    /// Record plan lifecycle metadata without persisting prompts or plan content.
-    fn record_plan_trace(&self, event: &str, fields: impl Serialize) {
-        self.trace.record(
-            &self.session.id,
-            event,
-            PlanTrace {
-                active_plan_id: self.current_plan_id().ok().flatten(),
-                fields,
-            },
-        );
-    }
 }
 
 impl Drop for HarnessBroker {
@@ -12856,73 +12580,6 @@ struct SessionChanged<'a> {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "pause_cause", rename_all = "snake_case")]
-enum TaskPaused<'a> {
-    UserCancel {
-        exchange_id: Option<&'a crate::provider::ExchangeId>,
-        task_id: &'a crate::task::TaskId,
-        phase: crate::task::TaskPhase,
-        previous_revision: &'a crate::task::TaskRevision,
-        current_revision: Option<&'a crate::task::TaskRevision>,
-    },
-    UserPause {
-        command_id: &'a str,
-        task_id: &'a crate::task::TaskId,
-        phase: crate::task::TaskPhase,
-        previous_revision: &'a crate::task::TaskRevision,
-        current_revision: &'a crate::task::TaskRevision,
-    },
-    ForegroundFailure {
-        exchange_id: Option<&'a crate::provider::ExchangeId>,
-        turn_id: Option<&'a crate::provider::TurnId>,
-        task_id: &'a crate::task::TaskId,
-        phase: crate::task::TaskPhase,
-        previous_revision: &'a crate::task::TaskRevision,
-        current_revision: &'a crate::task::TaskRevision,
-    },
-}
-
-#[derive(Serialize)]
-struct RequestStarted<'a> {
-    request_id: u64,
-    method: &'a str,
-}
-#[derive(Serialize)]
-struct RequestFailed<'a> {
-    request_id: u64,
-    code: &'a str,
-}
-#[derive(Serialize)]
-struct RequestCompleted {
-    request_id: u64,
-}
-#[derive(Serialize)]
-struct RequestPublication {
-    request_id: u64,
-    event_count: usize,
-}
-#[derive(Serialize)]
-struct PlanTrace<Fields> {
-    active_plan_id: Option<String>,
-    fields: Fields,
-}
-#[derive(Serialize)]
-struct PlanTraceFields<'a> {
-    plan_id: &'a str,
-    state: String,
-    document_version: u64,
-    submitted_version: Option<u64>,
-    model_revision: u32,
-    user_revision: u32,
-    has_elicitation: bool,
-    resolved_question_count: usize,
-    generation_turn: u32,
-    generation_max_turn: u32,
-    generation_no_progress: u8,
-    generation_max_no_progress: u8,
-    canonical_revision: u32,
-}
-#[derive(Serialize)]
 struct ExchangeStatus<'a> {
     id: &'a str,
     state: ExchangeState,
@@ -13082,30 +12739,6 @@ struct RestoreReceipt {
     scope: Option<&'static str>,
 }
 #[derive(Serialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-enum ForegroundCleanup<'a> {
-    EngineCloseStarted {
-        exchange_id: &'a crate::provider::ExchangeId,
-        cause: String,
-    },
-    EngineClosed {
-        exchange_id: &'a crate::provider::ExchangeId,
-        failure: Option<String>,
-    },
-    NativeJoined {
-        exchange_id: &'a crate::provider::ExchangeId,
-        failure: Option<String>,
-    },
-}
-#[derive(Serialize)]
-struct HostEffectTrace<'a> {
-    scope: &'a crate::provider::InvocationScope,
-    call_id: &'a forge_provider_api::control::ToolCallId,
-    batch_revision: u64,
-    stage: &'a str,
-    outcome: &'a str,
-}
-#[derive(Serialize)]
 struct FailureTrace {
     error: String,
 }
@@ -13113,24 +12746,6 @@ struct FailureTrace {
 struct ProviderErrorEvent {
     kind: &'static str,
     text: String,
-}
-
-fn plan_trace_fields(plan: &PlanRecord) -> PlanTraceFields<'_> {
-    PlanTraceFields {
-        plan_id: &plan.id,
-        state: format!("{:?}", plan.state),
-        document_version: plan.document_version,
-        submitted_version: plan.submitted_version,
-        model_revision: plan.model_revision,
-        user_revision: plan.user_revision,
-        has_elicitation: plan.elicitation.is_some(),
-        resolved_question_count: plan.question_ledger.resolution.len(),
-        generation_turn: plan.generation.budget.turn_count,
-        generation_max_turn: plan.generation.budget.max_turn_count,
-        generation_no_progress: plan.generation.budget.consecutive_no_progress,
-        generation_max_no_progress: plan.generation.budget.max_consecutive_no_progress,
-        canonical_revision: plan.generation.canonical_revision,
-    }
 }
 
 fn resolve_fork_name(

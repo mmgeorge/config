@@ -1,6 +1,5 @@
 //! Retain question-wait observation and retirement independently of caller intake capacity.
 
-use crate::exchange::diagnostics::ExchangeTrace;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
@@ -16,7 +15,6 @@ use crate::question::{
     LocalQuestionWait, OwnedQuestionWait, QuestionId, QuestionWaitEnd, QuestionWaitError,
     QuestionWaitPolicy, QuestionWaitReport,
 };
-use forge_trace::TraceStore;
 
 /// Production limit on concurrently registered waits for one session owner.
 const MAX_WAITS: usize = 1024;
@@ -205,7 +203,6 @@ impl QuestionWaits {
         &mut self,
         creation: super::QuestionCreation,
         services: &super::OwnerServices,
-        trace: &TraceStore,
         session: &str,
         step: u64,
     ) -> Result<OwnedQuestionWait, super::QuestionEventError> {
@@ -217,14 +214,13 @@ impl QuestionWaits {
             return Err(super::QuestionEventError::WaitCapacity);
         }
         let local = creation.prepare_wait(&services.questions, services)?;
-        Ok(self.register(local, trace, session, step))
+        Ok(self.register(local, session, step))
     }
 
     /// Apply ready retirement facts before another event can interpret answer-destination ownership.
     pub(super) fn update(
         &mut self,
         services: &super::OwnerServices,
-        trace: &TraceStore,
         session: &str,
         step: u64,
     ) -> Result<(), QuestionWaitFailure> {
@@ -235,7 +231,7 @@ impl QuestionWaits {
             return Ok(());
         }
         self.retry_at = None;
-        let result = self.advance(services, trace, session, step);
+        let result = self.advance(services, session, step);
         if result.is_err() {
             self.retry_at = Some(Instant::now() + std::time::Duration::from_millis(250));
         }
@@ -246,7 +242,6 @@ impl QuestionWaits {
     fn advance(
         &mut self,
         services: &super::OwnerServices,
-        trace: &TraceStore,
         session: &str,
         step: u64,
     ) -> Result<(), QuestionWaitFailure> {
@@ -319,17 +314,6 @@ impl QuestionWaits {
                         return Err(QuestionWaitFailure { wait_id, error });
                     }
                 };
-            trace.record(
-                session,
-                "exchange.question_wait.retired",
-                ExchangeTrace::WaitRetired {
-                    wait_id: retired.id.0.to_string(),
-                    question_ids: &registration.questions,
-                    question_count: registration.questions.len(),
-                    outcome: retired.end.name(),
-                    update_step: step,
-                },
-            );
             self.active.remove(&retired.id);
             if let Some(retired) = self.retained.pop_front()
                 && let Some(reply) = retired.reply
@@ -391,7 +375,6 @@ impl QuestionWaits {
     fn register(
         &mut self,
         local: LocalQuestionWait,
-        trace: &TraceStore,
         session: &str,
         step: u64,
     ) -> OwnedQuestionWait {
@@ -422,16 +405,6 @@ impl QuestionWaits {
                 }
             }
             .boxed(),
-        );
-        trace.record(
-            session,
-            "exchange.question_wait.registered",
-            ExchangeTrace::WaitRegistered {
-                wait_id: id.0.to_string(),
-                question_ids: &questions,
-                question_count: questions.len(),
-                update_step: step,
-            },
         );
         local.into_owned(QuestionWaitRetirement {
             report: Some(report),

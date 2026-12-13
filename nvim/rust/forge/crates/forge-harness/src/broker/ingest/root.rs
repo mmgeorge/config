@@ -40,9 +40,6 @@ impl HarnessBroker {
         {
             runtime.observe_native_item(scope, item_id, event);
         }
-        if let ExchangeChange::Usage(usage) = &change {
-            self.record_discussion_model_usage(&interaction.id, usage);
-        }
         if matches!(change, ExchangeChange::Started { .. }) {
             self.context_growth
                 .start_exchange_turn(&interaction.id, &interaction.turn);

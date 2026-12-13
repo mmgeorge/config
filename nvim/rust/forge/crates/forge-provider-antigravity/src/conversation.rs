@@ -629,9 +629,6 @@ pub(super) fn launch_failure(
         std::io::ErrorKind::PermissionDenied => RuntimeLaunchFailure::PermissionDenied,
         _ => RuntimeLaunchFailure::Unavailable,
     };
-    tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
-        provider = "antigravity", operation = ?operation, failure = ?failure,
-        os_error = source.raw_os_error());
     ProviderError::RuntimeLaunch {
         provider: requirement.provider().clone(),
         runtime: requirement.runtime().to_owned(),
@@ -685,8 +682,6 @@ fn validate_initialization(
     } else {
         return Ok(());
     };
-    tracing::error!(target: "forge::provider", event_name = "provider.startup.failed",
-        provider = "antigravity", operation = ?operation, explanation);
     Err(ProviderError::from_failure(
         ProviderFailure::new(operation, ProviderFailureKind::Protocol),
         Some(explanation.to_owned()),

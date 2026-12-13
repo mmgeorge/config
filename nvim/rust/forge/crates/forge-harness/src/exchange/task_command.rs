@@ -1235,7 +1235,6 @@ impl TaskCommandRun {
                 .map_err(rejected)?;
             let now_ms = owner_now_ms()?;
             let preparation = match services.observer.prepare_plan_execution(
-                &self.command.record.request.id,
                 &selection,
                 now_ms,
             ) {
@@ -1281,7 +1280,6 @@ impl TaskCommandRun {
                     broker
                         .review_approval_record(
                             exchange_id,
-                            &self.command.record.request.id,
                             &selection,
                             &validated,
                             || {

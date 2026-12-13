@@ -12,7 +12,7 @@ The threshold uses fresh provider-reported context usage after a completed turn.
 
 Generated text is delivered before optional maintenance completes. A later compaction failure does not retract that text. Maintenance requires successful continuation settlement, runs at most once per completed native turn, and skips a turn that already observed native compaction. Failed settlement retires the retained runtime instead of attempting further maintenance on it.
 
-The `compaction.started` trace records the operation ID, manual/automatic origin, background flag, reported context tokens and capacity, and configured threshold. Codex adapter compaction errors identify `CompactSession`; native codes and unsanitized messages remain inside the adapter.
+Codex adapter compaction errors identify `CompactSession`; native codes and unsanitized messages remain inside the adapter.
 
 ## `background.session.document`
 

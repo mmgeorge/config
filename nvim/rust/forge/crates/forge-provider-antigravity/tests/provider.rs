@@ -9,7 +9,7 @@ use forge_provider_api::ProviderError;
 use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
 use forge_provider_api::submission::InputReceipt;
 use std::sync::Arc;
-use support::{FixtureReceipt, IgnoreTrace, WireFixture, operation_context, provider_fixture};
+use support::{FixtureReceipt, WireFixture, operation_context, provider_fixture};
 
 const BASE_INSTRUCTIONS: &str = "Keep the fixture base instructions.";
 
@@ -807,7 +807,6 @@ fn resume_request(fixture: &WireFixture, owner: &str) -> forge_provider_api::Ses
         tools: Vec::new(),
         tool_endpoint: None,
         system_instructions: String::new(),
-        trace: Arc::new(IgnoreTrace),
     }
 }
 

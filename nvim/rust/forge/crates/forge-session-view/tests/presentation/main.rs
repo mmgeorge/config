@@ -23,7 +23,6 @@ use forge_session_view::{
     source_excerpt::ExcerptCache,
 };
 use forge_transcript::{message::MarkdownRole, tool::ToolOutputView};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 fn block(text: &str) -> Result<BufferBlock> {
@@ -576,20 +575,6 @@ fn reflow_reuses_the_settled_suggestion_target() -> Result<()> {
     Ok(())
 }
 
-struct Storage(PathBuf);
-
-impl forge_trace::TraceStorage for Storage {
-    fn directory(&self) -> &std::path::Path {
-        &self.0
-    }
-    fn saved_level(&self) -> Option<forge_trace::LogLevel> {
-        None
-    }
-    fn save_level(&self, _: forge_trace::LogLevel) -> forge_trace::TraceResult<()> {
-        Ok(())
-    }
-}
-
 #[test]
 fn rejected_demand_preserves_complete_source_and_export_lifetime() -> Result<()> {
     let source = (0..1001)
@@ -619,12 +604,7 @@ fn rejected_demand_preserves_complete_source_and_export_lifetime() -> Result<()>
         1001
     );
     let directory = tempfile::tempdir()?;
-    let path = document.export(
-        std::sync::Arc::new(forge_trace::TraceStore::open(directory.path(), |root| {
-            Ok(Storage(root.to_owned()))
-        })?),
-        "output-test",
-    )?;
+    let path = document.export()?;
     assert!(!path.starts_with(directory.path()));
     assert_eq!(std::fs::read_to_string(&path)?, source);
     document.close()?;

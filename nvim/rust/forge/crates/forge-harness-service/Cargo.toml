@@ -15,7 +15,6 @@ forge-harness = { workspace = true }
 forge-protocol = { workspace = true }
 forge-syntax = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tracing = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

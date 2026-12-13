@@ -90,7 +90,6 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     let provider = host_fixture_provider(
         &controller.data_root,
         controller.permission.clone(),
-        controller.trace.clone(),
         provider,
     );
     *controller.provider.write().unwrap() = provider.clone();
@@ -507,7 +506,6 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     let provider = host_fixture_provider(
         &controller.data_root,
         controller.permission.clone(),
-        controller.trace.clone(),
         native,
     );
     *controller.provider.write().unwrap() = provider.clone();

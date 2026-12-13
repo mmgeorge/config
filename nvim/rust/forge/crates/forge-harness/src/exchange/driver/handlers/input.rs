@@ -16,7 +16,6 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverEnv {
             broker,
-            trace,
             session_id,
             services,
             ..
@@ -41,17 +40,6 @@ impl ExchangeDriver {
         .expect("input event belongs to its retained delivery");
         let input = run.input.clone();
         let output = run.messages.clone();
-        trace.record(
-            session_id,
-            "exchange.event.read",
-            ExchangeTrace::InputDelivery {
-                source: "input_delivery",
-                input_id: input.id.as_str(),
-                input_revision: input.revision,
-                event: event.name(),
-                update_step: step,
-            },
-        );
         let progress = run.update(
             event,
             foreground_status.clone(),
@@ -73,7 +61,6 @@ impl ExchangeDriver {
                     events,
                     output.as_ref(),
                     services,
-                    trace,
                     session_id,
                     &input,
                     step,
@@ -91,7 +78,6 @@ impl ExchangeDriver {
                         changed,
                         output.as_ref(),
                         services,
-                        trace,
                         session_id,
                         step,
                     );
@@ -103,19 +89,6 @@ impl ExchangeDriver {
                     && let InputForegroundSource::Input(receipt) = &start.source
                     && run.input_foreground(&input, start.id, receipt.clone())
                 {
-                    trace.record(
-                        session_id,
-                        "exchange.command.effect_requested",
-                        ExchangeTrace::Foreground {
-                            command_id: run.command.record.request.id.as_str(),
-                            effect: "task_input_foreground",
-                            input_id: input.id.as_str(),
-                            input_revision: input.revision,
-                            work_id: start.id,
-                            submission_id: receipt.as_str(),
-                            update_step: step,
-                        },
-                    );
                 }
                 publish_updates(
                     deferred_publications,
@@ -130,7 +103,6 @@ impl ExchangeDriver {
                         changed,
                         output.as_ref(),
                         services,
-                        trace,
                         session_id,
                         step,
                     );
@@ -163,7 +135,6 @@ impl ExchangeDriver {
                     events,
                     output.as_ref(),
                     services,
-                    trace,
                     session_id,
                     &input,
                     step,
@@ -173,7 +144,6 @@ impl ExchangeDriver {
                         changed,
                         output.as_ref(),
                         services,
-                        trace,
                         session_id,
                         step,
                     );
@@ -183,19 +153,9 @@ impl ExchangeDriver {
                 super::super::refresh_idle_status(
                     &mut *broker.lock().await,
                     services,
-                    trace,
                     session_id,
                     step,
                     input.id.as_str(),
-                );
-                trace.record(
-                    session_id,
-                    "exchange.input.completed",
-                    ExchangeTrace::Input {
-                        input_id: input.id.as_str(),
-                        input_revision: input.revision,
-                        update_step: step,
-                    },
                 );
                 services.input.changed.notify_one();
             }
@@ -208,21 +168,8 @@ impl ExchangeDriver {
                     OperationFailure::Validation(_)
                         | OperationFailure::Transition(TransitionFailure::Rejected(_))
                 );
-                trace.record(
-                    session_id,
-                    "exchange.input.failed",
-                    ExchangeTrace::DeliveryFailure {
-                        input_id: input.id.as_str(),
-                        input_revision: input.revision,
-                        update_step: step,
-                        code: error.code(),
-                        reason: error.diagnostic(),
-                        collection_required: !safe,
-                    },
-                );
                 // The record above keeps only metadata, and the published text names a code.
                 // The cause itself goes to the local log.
-                tracing::error!(session_id, input_id = input.id.as_str(), code = error.code(), error = ?error, "input delivery failed");
                 publish_input_events(
                     vec![
                         forge_protocol::message::SessionEvent::new(
@@ -238,7 +185,6 @@ impl ExchangeDriver {
                     ],
                     output.as_ref(),
                     services,
-                    trace,
                     session_id,
                     &input,
                     step,
@@ -263,15 +209,6 @@ impl ExchangeDriver {
                     Ok(changed) => changed,
                     Err(failure) => {
                         self.execution_fail(services);
-                        trace.record(
-                            session_id,
-                            "exchange.input.failure_commit_failed",
-                            ExchangeTrace::InputError {
-                                input_id: input.id.as_str(),
-                                update_step: step,
-                                reason: failure.to_string(),
-                            },
-                        );
                         None
                     }
                 };
@@ -284,7 +221,6 @@ impl ExchangeDriver {
                         std::mem::take(&mut work.terminal_events),
                         work.messages.as_ref(),
                         services,
-                        trace,
                         session_id,
                         &work.input,
                         step,
@@ -315,7 +251,6 @@ impl ExchangeDriver {
                         changed,
                         output.as_ref(),
                         services,
-                        trace,
                         session_id,
                         step,
                     );
@@ -337,7 +272,6 @@ impl ExchangeDriver {
         wake: InputReceiptWake,
     ) -> WakeEnd {
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -350,26 +284,9 @@ impl ExchangeDriver {
             InputReceiptWake::Unavailable(id) => {
                 services.execution.close();
                 self.input_receipts.suspend_observation(&id);
-                trace.record(
-                    session_id,
-                    "exchange.input_receipt.observation_lost",
-                    ExchangeTrace::Submission {
-                        submission_id: id.as_str(),
-                        update_step: step,
-                    },
-                );
                 return WakeEnd::RestartStep;
             }
         };
-        trace.record(
-            session_id,
-            "exchange.event.read",
-            ExchangeTrace::ReceiptWatch {
-                source: "input_receipt_watch",
-                submission_id: submission.as_str(),
-                update_step: step,
-            },
-        );
         let carries_task_input = self.input_receipts.carries_task_input(&submission);
         match self.input_receipts.apply(
             InputReceiptFact::Acceptance {
@@ -378,21 +295,11 @@ impl ExchangeDriver {
             services,
         ) {
             Ok(update) => {
-                trace.record(
-                    session_id,
-                    "exchange.event.applied",
-                    ExchangeTrace::ReceiptWatch {
-                        source: "input_receipt_watch",
-                        submission_id: submission.as_str(),
-                        update_step: step,
-                    },
-                );
                 if let Some(update) = update {
                     publish_input_observation(
                         update,
                         command_messages.as_ref(),
                         services,
-                        trace,
                         session_id,
                         step,
                     );
@@ -409,15 +316,6 @@ impl ExchangeDriver {
                 if error.fences_execution() {
                     services.execution.close();
                 }
-                trace.record(
-                    session_id,
-                    "exchange.input_receipt.apply_failed",
-                    ExchangeTrace::SubmissionFailure {
-                        submission_id: submission.as_str(),
-                        update_step: step,
-                        reason: error.to_string(),
-                    },
-                );
             }
         }
         WakeEnd::Finished

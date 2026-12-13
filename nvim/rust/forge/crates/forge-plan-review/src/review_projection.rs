@@ -13,7 +13,6 @@ use forge_diff_view::code::{MarkdownCodeSource, markdown_code_apply};
 use forge_markdown::markdown::MarkdownRenderer;
 use forge_syntax::syntax::HighlightedSource;
 use std::collections::HashMap;
-use std::time::Instant;
 
 const UNVIEWED_GROUP: &str = "plan:section:changes:unviewed";
 const VIEWED_GROUP: &str = "plan:section:changes:viewed";
@@ -198,7 +197,6 @@ pub fn project(
     focused: Option<&str>,
 ) -> Result<(Vec<BufferBlock>, HashMap<TargetId, PlanNavigationAnchor>)> {
     if source.document.design.is_some() {
-        let started = Instant::now();
         let result = source
             .analysis
             .clone()
@@ -212,7 +210,6 @@ pub fn project(
                         focused,
                     },
                     &source.syntax,
-                    source.trace.as_ref(),
                     source.files.as_ref(),
                     super::design_review::ReviewSelection {
                         filter: source.filter,
@@ -266,13 +263,6 @@ pub fn project(
                 target.retain(|id, _| visible.contains(id));
                 Ok((block, target))
             });
-        if let Some(trace) = &source.trace {
-            trace.record(
-                "plan.review.projection",
-                started.elapsed(),
-                result.as_ref().map_or(0, |(block, _)| block.len()),
-            );
-        }
         return result;
     }
     let rendered = MarkdownRenderer::source(

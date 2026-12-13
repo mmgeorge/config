@@ -100,7 +100,6 @@ impl HistoryOperations {
     pub(super) async fn fork(
         &self,
         native: &dyn forge_provider_api::provider::Provider,
-        trace: Arc<forge_trace::TraceStore>,
         core: &crate::exchange::core_log::CoreEventLog,
         id: OperationId,
         prepare: impl Future<Output = Result<SessionForkRequest, ProviderError>>,
@@ -114,9 +113,7 @@ impl HistoryOperations {
             let request = retained.request.get_or_try_init(|| prepare).await?;
             let context = retained.control.context();
             operation::observe(
-                trace,
                 core,
-                ProviderOperation::ThreadFork,
                 &context,
                 EventScope::SessionOperation {
                     thread_id: forge_provider_api::ThreadId::from(request.target.owner().clone()),
@@ -143,7 +140,6 @@ impl HistoryOperations {
     pub(super) async fn compact(
         &self,
         native: &dyn forge_provider_api::provider::Provider,
-        trace: Arc<forge_trace::TraceStore>,
         core: &crate::exchange::core_log::CoreEventLog,
         id: OperationId,
         prepare: impl Future<Output = Result<CompactionTarget, ProviderError>>,
@@ -169,9 +165,7 @@ impl HistoryOperations {
             })
             .await?;
         let result = operation::observe(
-            trace,
             core,
-            ProviderOperation::ThreadCompact,
             &context,
             prepared.request.scope.clone(),
             Some(prepared.target.binding.clone()),

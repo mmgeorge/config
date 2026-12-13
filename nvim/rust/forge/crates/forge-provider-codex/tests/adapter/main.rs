@@ -97,7 +97,6 @@ async fn open_version(
         tools: Vec::new(),
         tool_endpoint: None,
         system_instructions: String::new(),
-        trace: Arc::new(FixtureAuthority),
     };
     let peer = async {
         let (stream, _) = listener.accept().await.unwrap();
@@ -311,10 +310,6 @@ fn context() -> OperationContext {
 }
 
 struct FixtureAuthority;
-
-impl forge_provider_api::ProviderTrace for FixtureAuthority {
-    fn record(&self, _: forge_provider_api::ProviderTraceRecord) {}
-}
 
 #[async_trait]
 impl ProviderPermissions for FixtureAuthority {

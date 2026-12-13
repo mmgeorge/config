@@ -94,7 +94,6 @@ async fn duplicate_resume_is_excluded_until_invalidated_history_owner_is_collect
         tools: Vec::new(),
         tool_endpoint: None,
         system_instructions: String::new(),
-        trace: Arc::new(FixtureAuthority),
     };
     let (first, second) = tokio::select! {
         opened = async {tokio::join!(

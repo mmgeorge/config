@@ -1,5 +1,4 @@
 //! Stage authenticated question-tool effects until the owner has applied same-step lifecycle transitions.
-use crate::exchange::diagnostics::ExchangeTrace;
 use crate::provider::ScopeOwner;
 
 use super::{
@@ -67,43 +66,36 @@ impl QuestionTool {
         admission: QuestionToolAdmission<'_>,
         services: &OwnerServices,
         waits: &mut QuestionWaits,
-        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) -> bool {
         match self {
             Self::Change { change, reply } => {
-                let operation = change.operation_id().to_owned();
-                trace_call(change.tool_call(), &operation, trace, session, step);
                 let result = match change.replay(&services.questions) {
                     Ok(Some(snapshot)) => Ok(snapshot),
                     Ok(None) => validate_new_effect(change.tool_call(), admission, services)
                         .and_then(|()| change.apply(&services.questions, &services.tasks)),
                     Err(error) => Err(error),
                 };
-                respond(reply, result, &operation, trace, session, step)
+                respond(reply, result)
             }
             Self::Create { creation, reply } => {
-                let operation = creation.operation_id().to_owned();
-                trace_call(creation.call(), &operation, trace, session, step);
                 let result = match creation.replay(&services.questions) {
                     Ok(Some(ids)) => Ok(ids),
                     Ok(None) => validate_new_effect(creation.call(), admission, services)
                         .and_then(|()| creation.publish(&services.questions, services)),
                     Err(error) => Err(error),
                 };
-                respond(reply, result, &operation, trace, session, step)
+                respond(reply, result)
             }
             Self::Wait { creation, reply } => {
-                let operation = creation.operation_id().to_owned();
-                trace_call(creation.call(), &operation, trace, session, step);
                 let result = match creation.replay_wait(&services.questions) {
-                    Ok(Some(_)) => waits.begin(creation, services, trace, session, step),
+                    Ok(Some(_)) => waits.begin(creation, services, session, step),
                     Ok(None) => validate_new_effect(creation.call(), admission, services)
-                        .and_then(|()| waits.begin(creation, services, trace, session, step)),
+                        .and_then(|()| waits.begin(creation, services, session, step)),
                     Err(error) => Err(error),
                 };
-                respond(reply, result, &operation, trace, session, step)
+                respond(reply, result)
             }
         }
     }
@@ -159,47 +151,12 @@ fn validate_live_source(
     Ok(())
 }
 
-/// Log the authenticated tool provenance without trusting arguments to supply an invocation identity.
-fn trace_call(
-    call: Option<&QuestionToolCall>,
-    operation: &str,
-    trace: &forge_trace::TraceStore,
-    session: &str,
-    step: u64,
-) {
-    trace.record(
-        session,
-        "exchange.question.tool_admission",
-        ExchangeTrace::QuestionTool {
-            operation_id: operation,
-            scope: call.map(QuestionToolCall::scope),
-            call_id: call.map(QuestionToolCall::call_id),
-            update_step: step,
-        },
-    );
-}
-
-/// Retain the original response category in correlated logs even when its observer has disconnected.
+/// Report whether the effect succeeded even if the observer disconnected.
 fn respond<T>(
     reply: oneshot::Sender<Result<T, QuestionEventError>>,
     result: Result<T, QuestionEventError>,
-    operation: &str,
-    trace: &forge_trace::TraceStore,
-    session: &str,
-    step: u64,
 ) -> bool {
     let changed = result.is_ok();
-    let code = result.as_ref().err().map(QuestionEventError::code);
-    let observed = reply.send(result).is_ok();
-    trace.record(
-        session,
-        "exchange.question.response",
-        ExchangeTrace::QuestionResponse {
-            operation_id: operation,
-            observed,
-            error_code: code,
-            update_step: step,
-        },
-    );
+    let _ = reply.send(result);
     changed
 }

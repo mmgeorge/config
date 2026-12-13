@@ -1,4 +1,3 @@
-use super::request::SdkRequest;
 use anyhow::{Context, Result};
 use forge_provider_api::catalog::{
     McpDefinition, McpStatus, McpToolDefinition, McpTransportKind, SkillDefinition,
@@ -77,7 +76,7 @@ impl CopilotClient {
 
     /// Collect the SDK runtime before marking its shared generation unavailable.
     pub(crate) async fn stop(&self) -> Result<(), github_copilot_sdk::StopErrors> {
-        self.inner.stop().trace_request("sdk.stop").await?;
+        self.inner.stop().await?;
         self.generation.mark_stopped();
         Ok(())
     }
@@ -92,7 +91,6 @@ impl CopilotClient {
             let models = self
                 .inner
                 .list_models()
-                .trace_request("models.list")
                 .await
                 .context("list Copilot models")?;
             let mut models: Vec<_> = models
@@ -104,8 +102,6 @@ impl CopilotClient {
         }
         .await;
         result.map_err(|error| {
-            tracing::error!(target: "forge::provider", event_name = "provider.catalog.failed",
-                provider = "copilot", operation = "model_list", error = %format_args!("{error:#}"));
             super::error::contextual_failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Transport,
@@ -123,7 +119,6 @@ impl CopilotClient {
                     include_effective_source: Some(true),
                     working_directory: Some(workspace.to_owned()),
                 })
-                .trace_request("mcp.discover")
                 .await
                 .context("discover configured Copilot MCP servers")?;
             let mut servers = discovery
@@ -175,7 +170,6 @@ impl CopilotClient {
                     session_id: SessionId::new(session_id),
                     to_event_id: checkpoint,
                 })
-                .trace_request("sessions.fork")
                 .await
                 .context("fork Copilot session")?
                 .session_id
@@ -183,8 +177,6 @@ impl CopilotClient {
         }
         .await;
         result.map_err(|error| {
-            tracing::error!(target: "forge::provider", event_name = "provider.fork.failed",
-                provider = "copilot", error = %format_args!("{error:#}"));
             error.downcast::<ProviderError>().unwrap_or_else(|error| {
                 super::error::contextual_failure(
                     ProviderOperation::ThreadFork,
@@ -214,7 +206,6 @@ impl CopilotClient {
                         direction: Some(EventsReadDirection::Forward),
                         max: Some(100),
                     })
-                    .trace_request("sessions.readPersistedEvents")
                     .await
                     .map_err(|error| transport_failure(ProviderOperation::ThreadFork, &error))
             },
@@ -239,7 +230,6 @@ impl CopilotSession {
                     max: Some(100),
                     ..super::request::history_page(cursor)
                 })
-                .trace_request("session.eventLog.read")
                 .await
                 .map_err(|error| transport_failure(operation, &error))
         })
@@ -302,7 +292,6 @@ impl CopilotSession {
         let native = self
             .inner
             .disconnect()
-            .trace_request("session.detach")
             .await
             .map_err(|error| {
                 transport_failure(
@@ -374,10 +363,8 @@ impl CopilotSession {
             .inner
             .rpc()
             .abort(AbortRequest::default())
-            .trace_request("session.abort")
             .await
             .map_err(|error| {
-                log_native_failure(forge_provider_api::ProviderOperation::TurnInterrupt, &error);
                 ProviderError::from_failure(
                     forge_provider_api::ProviderFailure::new(
                         forge_provider_api::ProviderOperation::TurnInterrupt,
@@ -415,7 +402,6 @@ impl CopilotSession {
                 .rpc()
                 .plan()
                 .read_sql_todos_with_dependencies()
-                .trace_request("session.plan.readSqlTodosWithDependencies"),
         )
         .await?
         .map_err(|error| transport_failure(operation, &error))?;
@@ -445,7 +431,6 @@ impl CopilotSession {
             .rpc()
             .tasks()
             .refresh()
-            .trace_request("session.tasks.refresh")
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TerminalList, &error)
@@ -454,7 +439,6 @@ impl CopilotSession {
             .rpc()
             .tasks()
             .list()
-            .trace_request("session.tasks.list")
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TerminalList, &error)
@@ -495,7 +479,6 @@ impl CopilotSession {
     ) -> Result<(), ProviderError> {
         self.inner
             .set_model(model, Some(model_options(effort, context)?))
-            .trace_request("session.model.switchTo")
             .await
             .map(|_| ())
             .map_err(|error| {
@@ -525,7 +508,6 @@ impl CopilotSession {
                 context_tier: options.context_tier,
                 ..Default::default()
             })
-            .trace_request("session.model.switchTo")
             .await
             .map_err(|error| {
                 transport_failure(
@@ -542,7 +524,6 @@ impl CopilotSession {
                 .rpc()
                 .skills()
                 .list()
-                .trace_request("session.skills.list")
                 .await
                 .context("list Copilot skills")?;
             Ok(skill_list
@@ -602,7 +583,6 @@ impl CopilotSession {
             )),
             result = async {
                 match metadata.get_context_attribution()
-                    .trace_request("session.metadata.getContextAttribution").await
                 {
                     Ok(reply) => {
                         if let Some(report) = reply.context_attribution {
@@ -634,7 +614,6 @@ impl CopilotSession {
                 provider_id: None,
                 selected_model: None,
             })
-            .trace_request("session.metadata.contextInfo")
             .await;
         match reply {
             Ok(reply) => reply
@@ -654,11 +633,8 @@ impl CopilotSession {
         let (tools, attribution) = tokio::join!(
             mcp.list_tools(McpListToolsRequest {
                 server_name: row.name.clone()
-            })
-            .trace_request("session.mcp.listTools"),
-            metadata
-                .get_context_attribution()
-                .trace_request("session.metadata.getContextAttribution"),
+            }),
+            metadata.get_context_attribution()
         );
         row.token_count = attribution
             .ok()
@@ -716,7 +692,6 @@ impl CopilotSession {
                 .rpc()
                 .tasks()
                 .cancel(github_copilot_sdk::rpc::TasksCancelRequest { id: id.into() })
-                .trace_request("session.tasks.cancel")
                 .await?;
             anyhow::ensure!(
                 result.cancelled,
@@ -742,7 +717,6 @@ impl CopilotSession {
             .rpc()
             .event_log()
             .tail()
-            .trace_request("session.eventLog.tail")
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TurnStart, &error)
@@ -761,7 +735,6 @@ impl CopilotSession {
                 max: Some(1),
                 wait_ms: Some(0),
             })
-            .trace_request("session.eventLog.read")
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TurnStart, &error)
@@ -807,7 +780,6 @@ impl CopilotSession {
                         max: Some(100),
                         wait_ms: Some(0),
                     })
-                    .trace_request("session.eventLog.read")
                     .await
                     .context("check exact cancelled input before native truncation")?;
                 anyhow::ensure!(
@@ -847,7 +819,6 @@ impl CopilotSession {
                 .rpc()
                 .history()
                 .truncate(HistoryTruncateRequest { event_id })
-                .trace_request("session.history.truncate")
                 .await
                 .context("rewind output-free Copilot turn")?;
             anyhow::ensure!(
@@ -884,7 +855,6 @@ impl CopilotSession {
             .rpc()
             .history()
             .truncate(HistoryTruncateRequest { event_id })
-            .trace_request("session.history.truncate")
             .await;
         if result.is_err() || self.first_input_after(after).await?.is_some() {
             return Err(ProviderError::from_failure(
@@ -931,7 +901,6 @@ impl CopilotSession {
                     max: Some(100),
                     wait_ms: Some(0),
                 })
-                .trace_request("session.eventLog.read")
                 .await
                 .map_err(|error| transport_failure(OPERATION, &error))?;
             if history.cursor_status != EventsCursorStatus::Ok {
@@ -992,7 +961,6 @@ impl CopilotSession {
             .rpc()
             .history()
             .compact()
-            .trace_request("session.history.compact")
             .await
         {
             Ok(native) => Ok(compaction(
@@ -1004,7 +972,6 @@ impl CopilotSession {
                 native_compaction_result(native),
             )),
             Err(error) if error.rpc_code().is_some() => {
-                log_native_failure(OPERATION, &error);
                 Ok(compaction(
                     CompactionState::Failed,
                     forge_provider_api::compaction::CompactionResult {
@@ -1029,7 +996,6 @@ impl CopilotSession {
         scope: &forge_provider_api::InvocationScope,
         workspace: &str,
         authority: super::turn::NativeSendAuthority<'_>,
-        trace: &super::input::DeliveryTrace,
     ) -> Result<String, ProviderError> {
         self.ensure_healthy()?;
         let message = super::input::message(input.prompt, input.attachments.iter())
@@ -1051,17 +1017,17 @@ impl CopilotSession {
                     workspace.to_owned(),
                     hex::encode(Sha256::digest(message.prompt.as_bytes())),
                 )?))
-                .await
-                .inspect_err(|error| {
-                    trace.failure(
-                        super::input::DeliveryStage::SendingReceipt,
-                        super::error::trace_failure_kind(error),
-                        None,
-                    )
-                })?;
+                .await?;
         }
         self.ensure_healthy()?;
-        let accepted = match super::input::send(&self.inner, message, None, authority, trace).await
+        let accepted = match super::input::send(
+            &self.inner,
+            message,
+            None,
+            authority,
+            ProviderOperation::TurnSteer,
+        )
+        .await
         {
             Ok(accepted) => accepted,
             Err(error) => {
@@ -1084,14 +1050,7 @@ impl CopilotSession {
                     self.id(),
                     accepted.clone(),
                 )?))
-                .await
-                .inspect_err(|error| {
-                    trace.failure(
-                        super::input::DeliveryStage::AcceptanceReceipt,
-                        super::error::trace_failure_kind(error),
-                        None,
-                    );
-                })?;
+                .await?;
         }
         Ok(accepted)
     }
@@ -1104,7 +1063,6 @@ impl CopilotSession {
                     .rpc()
                     .skills()
                     .list()
-                    .trace_request("session.skills.list")
                     .await
                     .context("inspect Copilot skill selection")?;
                 for skill in loaded.skills.iter().filter(|skill| {
@@ -1119,7 +1077,6 @@ impl CopilotSession {
                         .disable(SkillsDisableRequest {
                             name: skill.name.clone(),
                         })
-                        .trace_request("session.skills.disable")
                         .await
                         .with_context(|| {
                             format!("exclude unselected Copilot skill {}", skill.name)
@@ -1131,7 +1088,6 @@ impl CopilotSession {
                     .rpc()
                     .skills()
                     .list()
-                    .trace_request("session.skills.list")
                     .await
                     .context("verify Copilot skill selection")?;
                 for skill in selected {
@@ -1509,7 +1465,6 @@ fn contextual_transport_failure(
     operation: ProviderOperation,
     error: &anyhow::Error,
 ) -> ProviderError {
-    log_native_failure(operation, error.as_ref());
     super::error::contextual_failure(operation, ProviderFailureKind::Transport, error)
 }
 
@@ -1518,17 +1473,7 @@ fn transport_failure(
     operation: forge_provider_api::ProviderOperation,
     error: &github_copilot_sdk::Error,
 ) -> ProviderError {
-    log_native_failure(operation, error);
     super::error::sdk_failure(operation, ProviderFailureKind::Transport, error)
-}
-
-/// Record native display causes without serializing SDK response payloads.
-pub(super) fn log_native_failure(
-    operation: forge_provider_api::ProviderOperation,
-    error: &(dyn std::error::Error + 'static),
-) {
-    tracing::error!(target: "forge::provider", event_name = "provider.failure",
-        provider = "copilot", operation = ?operation, error = %forge_provider_runtime::error::Diagnostic(error));
 }
 
 fn native_failure(

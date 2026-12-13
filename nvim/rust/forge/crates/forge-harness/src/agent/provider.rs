@@ -64,7 +64,6 @@ pub struct AgentProviderFactory {
     source: forge_provider_api::registry::ProviderSource,
     launch_by_provider: HashMap<ProviderId, ProviderLaunch>,
     permission: Arc<crate::provider::approval::PermissionCoordinator>,
-    trace: Arc<forge_trace::TraceStore>,
     settings_root: PathBuf,
     pub profiles: Arc<super::AgentProfileStore>,
 }
@@ -151,7 +150,6 @@ impl AgentProviderFactory {
         root: ProviderLaunch,
         configured: HashMap<ProviderId, ProviderLaunch>,
         permission: Arc<crate::provider::approval::PermissionCoordinator>,
-        trace: Arc<forge_trace::TraceStore>,
         settings_root: PathBuf,
         profiles: Arc<super::AgentProfileStore>,
     ) -> Self {
@@ -162,7 +160,6 @@ impl AgentProviderFactory {
             source,
             launch_by_provider,
             permission,
-            trace,
             settings_root,
             profiles,
         }
@@ -186,7 +183,6 @@ impl AgentProviderFactory {
             forge_provider_api::registry::ProviderPurpose::Child,
             launch,
             self.permission.clone(),
-            self.trace.clone(),
             self.settings_root.clone(),
         )
     }

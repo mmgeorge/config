@@ -1,4 +1,3 @@
-use super::request::SdkRequest;
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::catalog::{InstructionScope, InstructionSource as CatalogSource};
 use github_copilot_sdk::rpc::{
@@ -151,7 +150,6 @@ pub(super) async fn apply_exclusions(
         let sources = super::operation::wait(
             instructions
                 .get_sources()
-                .trace_request("session.instructions.getSources"),
         )
         .await?
         .context("list Copilot instruction sources for workspace exclusions")?;
@@ -169,7 +167,6 @@ pub(super) async fn apply_exclusions(
                 disabled_instruction_sources: Some(ids.iter().cloned().collect()),
                 ..Default::default()
             })
-            .trace_request("session.options.update"),
     )
     .await?
     .context("set Copilot workspace instruction exclusions")?;

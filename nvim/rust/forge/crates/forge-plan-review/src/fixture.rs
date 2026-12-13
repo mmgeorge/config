@@ -64,7 +64,6 @@ pub(crate) fn source(document: PlanDocument) -> Result<PlanReviewSource> {
             storage: Arc::new(Storage::default()),
             analysis: Default::default(),
             files: None,
-            trace: None,
             execution_review: None,
             resolver: Default::default(),
             filter: Default::default(),

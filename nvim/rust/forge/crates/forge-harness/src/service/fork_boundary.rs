@@ -1,6 +1,5 @@
 //! Hand the committed native fork boundary to the provider owner.
 
-use super::ServiceError;
 use super::{
     MessageSender, ProviderForkGate, ProviderForkState, SessionController,
     SessionControllerRegistry, complete_fork_gate, run_provider_fork,
@@ -139,15 +138,7 @@ pub(super) fn spawn_waiting(
         {
             // A previous host may have left the selected turn executing. Reopening the source
             // applies detached-owner recovery. A source leased elsewhere can still settle there.
-            if let Err(error) = registry.resolve(&waiting.source_session).await {
-                child.trace.record(
-                    &child_id,
-                    "service.fork.source_reopen_failed",
-                    ServiceError {
-                        error: format!("{error:#}"),
-                    },
-                );
-            }
+            let _ = registry.resolve(&waiting.source_session).await;
         }
         let boundary = wait_for_boundary(
             &child_id,
@@ -257,16 +248,7 @@ async fn install(
         let mut broker = child.broker.lock().await;
         let request = broker.install_committed_fork_boundary(source, turn, state)?;
         let changes = broker.provider_fork_status_events();
-        let mut events = changes.unwrap_or_else(|error| {
-            child.trace.record(
-                child.observer.session_id(),
-                "service.fork.status_failed",
-                ServiceError {
-                    error: format!("{error:#}"),
-                },
-            );
-            Vec::new()
-        });
+        let mut events = changes.unwrap_or_default();
         if failure.is_some() {
             events.push(SessionEvent::new(
                 child.observer.session_id().to_owned(),
@@ -280,14 +262,7 @@ async fn install(
         (request, events)
     };
     for event in events {
-        if let Err(error) = child.publish_request_event(event, sink).await {
-            child.trace.record(
-                child.observer.session_id(),
-                "service.fork.status_failed",
-                ServiceError {
-                    error: format!("{error:#}"),
-                },
-            );
+        if child.publish_request_event(event, sink).await.is_err() {
             break;
         }
     }

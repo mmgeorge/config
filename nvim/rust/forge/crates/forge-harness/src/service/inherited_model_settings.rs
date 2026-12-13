@@ -31,37 +31,18 @@ impl SessionController {
                 return;
             };
             let session_id = started_controller.observer.session_id().to_owned();
-            let started = Instant::now();
             // Discovery must not keep a closed session's controller alive.
             drop(started_controller);
             let result = match catalog {
-                Ok(catalog) => {
-                    tracing::Instrument::instrument(
-                        catalog.run(),
-                        tracing::info_span!("session_model_validation", session_id),
-                    )
-                    .await
-                }
+                Ok(catalog) => catalog.run().await,
                 Err(error) => Err(error),
             };
-            tracing::info!(target: "forge::harness", event_name = "session.model_validation.finished",
-                session_id, success = result.is_ok(),
-                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
             let Some(controller) = controller.upgrade() else {
                 return;
             };
             let (inherited, models) = match result {
                 Ok(catalog) => catalog,
-                Err(error) => {
-                    controller.trace.record(
-                        &session_id,
-                        "session.inherited_model_settings_unchecked",
-                        ServiceFailure {
-                            reason: format!("{error:#}"),
-                        },
-                    );
-                    return;
-                }
+                Err(_) => return,
             };
             let applied = controller
                 .broker
@@ -72,13 +53,6 @@ impl SessionController {
                 Ok(Some(event)) => event,
                 Ok(None) => return,
                 Err(error) => {
-                    controller.trace.record(
-                        &session_id,
-                        "session.inherited_model_settings_rejected",
-                        ServiceFailure {
-                            reason: format!("{error:#}"),
-                        },
-                    );
                     ProviderNotice::error(
                         format!(
                             "The saved model settings do not match the provider's model list: \
@@ -89,15 +63,7 @@ impl SessionController {
                     .event(session_id.clone())
                 }
             };
-            if let Err(publication) = controller.publications.publish(event, Some(&sink)) {
-                controller.trace.record(
-                    &session_id,
-                    "session.inherited_model_settings_publication_failed",
-                    ServiceFailure {
-                        reason: publication.to_string(),
-                    },
-                );
-            }
+            let _ = controller.publications.publish(event, Some(&sink));
         }));
     }
 

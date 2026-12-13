@@ -15,6 +15,7 @@ Read the [architecture overview](architecture/README.md) first, then select the 
 | Write or run an editor fixture | [Editor tests](editor-tests.md) | [Buffers and rendering](architecture/buffers-and-rendering.md) |
 | Find what to run for an area | [Verification by area](verification-by-area.md) | The area's chapter |
 | Diagnose an editor that closes unexpectedly | [Debugging](debugging.md) | [Host and protocol](architecture/host-and-protocol.md) |
+| Review proposed tracing locations and levels | [Trace locations](trace-locations.md) | [Host and protocol](architecture/host-and-protocol.md), [Providers](architecture/providers.md) |
 | Call the native host from Lua | [Lua client API](api/lua-client.md) | [Host and protocol](architecture/host-and-protocol.md) |
 | Change generated buffers, folds, or editing | [Building and testing](building-and-testing.md) | [Buffers and rendering](architecture/buffers-and-rendering.md) |
 | Change sessions, tasks, or goals | [Building and testing](building-and-testing.md) | [Harness](architecture/harness.md) |

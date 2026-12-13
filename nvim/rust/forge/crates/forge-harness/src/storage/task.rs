@@ -738,11 +738,8 @@ impl SqliteStore {
         }
         if result.is_ok() {
             for record in &effects.plan {
-                if record.state == crate::plan::PlanState::Rejected
-                    && let Err(error) = artifacts.authoring_remove(session_id, &record.id)
-                {
-                    tracing::warn!(target: "forge::plan", session_id, plan_id = %record.id, error = %format!("{error:#}"),
-                        "Rejected plan workspace was not removed");
+                if record.state == crate::plan::PlanState::Rejected {
+                    let _ = artifacts.authoring_remove(session_id, &record.id);
                 }
             }
         }

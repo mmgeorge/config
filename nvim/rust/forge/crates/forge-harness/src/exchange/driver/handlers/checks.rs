@@ -11,10 +11,7 @@ impl ExchangeDriver {
         step: u64,
         closed: bool,
     ) {
-        if let Err(error) = self.deliverable_dispatch(env, state, step, closed).await {
-            tracing::error!(target: "forge::harness", event_name = "deliverable.dispatch_failed",
-                session_id = env.session_id, error = %format!("{error:#}"), "Deliverable dispatch failed");
-        }
+        let _ = self.deliverable_dispatch(env, state, step, closed).await;
     }
 
     /// Claim a result only after its original exchange and provider destination remain eligible.
@@ -25,7 +22,6 @@ impl ExchangeDriver {
         step: u64,
         closed: bool,
     ) -> Result<()> {
-        use crate::exchange::deliverable::DeliveryDeferral;
         let services = &env.services;
         if services.pending.is_empty() {
             return Ok(());
@@ -68,7 +64,7 @@ impl ExchangeDriver {
         else {
             return Ok(());
         };
-        let reason = if closed
+        if closed
             || self.commands.has_pending()
             || self.commands.storage_unavailable()
             || state.command.is_some()
@@ -79,23 +75,14 @@ impl ExchangeDriver {
                 .is_some_and(InputDeliveryRun::blocks_input_admission)
             || !matches!(self.execution_state, ExecutionState::Ready)
             || services.tasks.configuration_is_uncertain()
+        || services.observer.input_readiness()?.has_approval
         {
-            Some(DeliveryDeferral::OwnerBusy)
-        } else if services.observer.input_readiness()?.has_approval {
-            Some(DeliveryDeferral::ApprovalPending)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            self.deliverables.defer(&env.session_id, &message, reason);
             return Ok(());
         }
         let Some(output) = state.command_messages.clone() else {
             return Ok(());
         };
         let Ok(control) = services.control.clone().try_acquire_owned() else {
-            self.deliverables
-                .defer(&env.session_id, &message, DeliveryDeferral::ControlBusy);
             return Ok(());
         };
         let input = super::super::super::command::InputRevision {
@@ -122,19 +109,9 @@ impl ExchangeDriver {
                 if !services.observer.native_steer_supported()?
                     || self.steering.len() >= crate::provider::SteeringLane::CAPACITY
                 {
-                    self.deliverables.defer(
-                        &env.session_id,
-                        &message,
-                        DeliveryDeferral::ProviderBusy,
-                    );
                     return Ok(());
                 }
                 let Ok(order) = self.steering_order.clone().try_acquire_owned() else {
-                    self.deliverables.defer(
-                        &env.session_id,
-                        &message,
-                        DeliveryDeferral::ProviderBusy,
-                    );
                     return Ok(());
                 };
                 OwnerEvent::SteeringOffer {
@@ -184,7 +161,7 @@ impl ExchangeDriver {
         wake: std::io::Result<Option<crate::broker::publication::SessionUpdate>>,
     ) -> WakeEnd {
         let DriverEnv {
-            trace, session_id, ..
+            session_id, ..
         } = env;
         let DriverState {
             command_messages,
@@ -204,16 +181,7 @@ impl ExchangeDriver {
             }
             // The owner retains a sender, so the stream closes only when the owner exits.
             Ok(None) => {}
-            Err(error) => {
-                trace.record(
-                    session_id,
-                    "exchange.tool_check.stream_failed",
-                    ExchangeTrace::StepFailure {
-                        reason: error.to_string(),
-                        update_step: step,
-                    },
-                );
-            }
+            Err(_) => {}
         }
         WakeEnd::Finished
     }
@@ -410,7 +378,6 @@ impl ExchangeDriver {
         wake: Option<Result<crate::checks::owner::CheckOwnerCompletion, tokio::task::JoinError>>,
     ) -> WakeEnd {
         let DriverEnv {
-            trace,
             session_id,
             services,
             ..
@@ -422,19 +389,7 @@ impl ExchangeDriver {
         } = state;
         match wake {
             Some(Ok(completion)) => {
-                trace.record(
-                    session_id,
-                    "exchange.check.collected",
-                    ExchangeTrace::CheckCollected {
-                        run_id: &completion.run_id,
-                        succeeded: completion.outcome.is_ok(),
-                        update_step: step,
-                    },
-                );
                 check_runs.settle(&completion);
-                tracing::info!(target: "forge::harness", event_name = "check_result.collected",
-                    session_id, run_id = completion.run_id, succeeded = completion.outcome.is_ok(),
-                    "Collected check run for result delivery");
                 if check_scope.as_ref() != Some(&completion.scope) {
                     let _ = check_runs.retire_scope(&completion.scope);
                 }
@@ -442,14 +397,6 @@ impl ExchangeDriver {
             }
             Some(Err(error)) => {
                 self.execution_fail(services);
-                trace.record(
-                    session_id,
-                    "exchange.check.collection_lost",
-                    ExchangeTrace::StepFailure {
-                        reason: error.to_string(),
-                        update_step: step,
-                    },
-                );
             }
             None => {}
         }

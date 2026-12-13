@@ -22,7 +22,7 @@ The host passes its provider catalog to `HarnessService` at construction. The se
 
 A **session** is one durable conversation with its settings and history. An **exchange** covers one admitted request from admission to resolution. A **turn** is one host-admitted provider response cycle inside an exchange, identified before native acknowledgement, so an exchange can contain several turns. A **task** is the durable owner of a Plan, Implement, or Goal workflow in the session's `active_task` slot. Its `TaskId` survives Plan becoming Implement, while `TaskRevision` changes whenever control admission changes.
 
-The exchange owner (`ExchangeDriver`) uses the following terms, each with one meaning. Code names and trace event names follow them, while stable failure codes such as `execution_collection_timeout` keep their original spellings, because the editor matches on them.
+The exchange owner (`ExchangeDriver`) uses the following terms, each with one meaning. Code names follow them, while stable failure codes such as `execution_collection_timeout` keep their original spellings, because the editor matches on them.
 
 | Term | Meaning | Code |
 | --- | --- | --- |
@@ -268,7 +268,7 @@ those measurements in either view. With a live binding, the picker requests
 native billing separately through `session.active.usage.billing.get`. An
 unavailable provider read leaves retained measurements visible.
 
-With indexed history, the session owner retains command order and progress in memory. The owner publishes progress for input or task mutations after their domain transaction commits. Provider and command diagnostics go to tracing. Recovery uses the prompt, task, and execution records committed by the relevant handler.
+With indexed history, the session owner retains command order and progress in memory. The owner publishes progress for input or task mutations after their domain transaction commits. Recovery uses the prompt, task, and execution records committed by the relevant handler.
 
 History readers order exchanges by their opening time and row ID. Native fork selection addresses the owning exchange and turn directly, so a later turn in the same exchange leaves the selected boundary intact.
 
@@ -482,7 +482,7 @@ the earlier ones, and the child's record refused each earlier event as a sequenc
 `has_unclaimed_pending` and `unclaimed_notified` keep the listener waiting, and
 `drain_session_events` drains nothing, until the claim drops and wakes the listener for any
 remainder. A foreground whose inbox closed or failed releases its claim early.
-Success reopens execution, lifts the collection fence, and traces `exchange.restart.finished`. Failure closes execution for the
+Success reopens execution and lifts the collection fence. Failure closes execution for the
 session's lifetime and publishes a `provider_restart_failed` error. Its text becomes the owner's
 failure reason, so every command queued behind the restart and every later one fails at once:
 `Admission::evaluate` starts commands of a failed owner even while its observation stream is
@@ -882,7 +882,7 @@ session until recovery and keeps serving other scopes. WAL readers keep their
 own snapshots.
 
 
-History owners can borrow the writer's store through `HistoryWriter::lease`. The writer hands the store to the calling thread in queue order and waits until the lease returns. The question controller takes a lease per operation. `HistoryWriter::lease_for` serves one-off writes. A lease stays on its thread and cannot cross an `await`. A thread holds at most one, so session deletion keeps its own connection when it runs another owner inside its transaction. `HistoryWriter::commit` joins the next batch and returns after that batch commits. `CommandJournal::append_core` sends diagnostic records to tracing. `HistoryReader::current` (`forge-harness-storage/src/reader.rs`) lends a standing read-only handle from the root's pool, which closes with the last writer handle. Other direct opens include the broker's session-long store, Background preparation, session deletion, and history clearing.
+History owners can borrow the writer's store through `HistoryWriter::lease`. The writer hands the store to the calling thread in queue order and waits until the lease returns. The question controller takes a lease per operation. `HistoryWriter::lease_for` serves one-off writes. A lease stays on its thread and cannot cross an `await`. A thread holds at most one, so session deletion keeps its own connection when it runs another owner inside its transaction. `HistoryWriter::commit` joins the next batch and returns after that batch commits. `HistoryReader::current` (`forge-harness-storage/src/reader.rs`) lends a standing read-only handle from the root's pool, which closes with the last writer handle. Other direct opens include the broker's session-long store, Background preparation, session deletion, and history clearing.
 
 The reducer step runs off the runtime workers. `ForegroundRuntime::apply_update`, `finish_foreground`, and the reconnect capture take the broker with `lock_owned` and run inside `spawn_blocking`, so the step's remaining synchronous commits and its projection work never hold a worker that the transport and other sessions queue behind. `off_worker` gives the same protection to a lease or an awaited commit taken on a multi-thread runtime worker.
 
@@ -1189,15 +1189,10 @@ route that `ExchangeDriver::step` chose:
   a Stop with managed children (`child_work`) or provider-native children
   (`native_child_work`) terminates the provider processes and the owner
   restarts the provider. This is the only Stop that terminates by design.
-- **Path record.** Every Stop that has work to end records `exchange.stop.path`
-  in the session log. `route` is `interrupt` or `terminate`, `stage` is the
-  turn's `DispatchStage`, and `kind` lists what blocked an interrupt, which is
-  only `child_work` or `native_child_work`. The record uses these three field
-  names because the trace store keeps only allowlisted scalar fields.
 - **Interrupt deadline.** The abandonment, the interrupt, and the release
   share `STOP_INTERRUPT_DEADLINE`, twenty seconds, the longest settlement grace
   any adapter allows. After `STOP_INTERRUPT_WARNING`, five seconds, the
-  collection records `exchange.stop.interrupt.slow` and publishes the
+  collection publishes the
   `stop_interrupt_slow` warning. An interrupt that fails, or that is still
   unanswered at the deadline, is an error and not a route: the collection
   publishes `stop_interrupt_failed` or `stop_interrupt_timeout` with error
@@ -1223,21 +1218,6 @@ interruption on the original turn and closes the exchange as `Cancelled` in the
 same transaction. A matching native result that arrives after acknowledgement
 can add its provider boundary to the original turn while preserving the
 committed terminal outcome.
-
-These records explain a Stop that did not end its turn. Each keeps only
-allowlisted scalar fields, and the cause text of a failure goes to the host
-log as a `tracing` event beside it.
-
-| Record | Fields | Meaning |
-| --- | --- | --- |
-| `exchange.stop.path` | `route`, `kind`, `stage` | The route the Stop chose and the send's progress. |
-| `exchange.stop.interrupt.started` | `exchange_id` | The collection began interrupting this exchange. |
-| `exchange.stop.interrupt.slow` | `stage`, `elapsed_ms` | Five seconds passed, with the step still waiting. |
-| `exchange.stop.interrupt.finished` | `outcome`, `stage`, `elapsed_ms` | `settled`, `failed`, `timeout`, or why no interrupt was sent: `no_invocation`, `no_turn`, `scope_unreadable`. |
-| `provider.cancel.route` | `kind`, `exchange_id`, `turn_id` | How the actor cancelled the exchange. |
-| `provider.cancel.finished` | `kind`, `success` | The cancellation's result. |
-| `provider.abandon.released` | `exchange_id` | The abandoned exchange's native work ended. |
-| `provider.abandon.unproven` | `kind`, `state` | The actor could not prove the provider idle, with the failure and the terminal state it saw. |
 
 Stop retires applicable workflow deliveries in the same commit as the
 exchange outcome. Recovery honors that decision. When a task was active,
@@ -1447,7 +1427,7 @@ the original row and commit any summary stream with the corresponding event.
 
 `/compact` during a turn follows the configuration restart described under [Commands and operations](#commands-and-operations): the owner collects the turn, compacts, and resumes the same exchange. `ContextCompactionRun::update` passes the exchange the collection stopped to `HarnessBroker::prepare_owned_compaction`, which records the attempt as an `ExchangeNode::Compaction` inside that still-running exchange instead of as a session event, and clears its `ExchangeCollection` label because the collection has finished. The heading therefore reads `Compacting`, since `Exchange::activity` follows a Running compaction node, rather than the stopped turn's label for the length of the compaction. `heading_compaction` in the projection gives the heading the compaction's own interval, from its start to now or to its end, which is what the status row counts; the stopped turn's clock is paused and would hold the heading at the second the turn stopped. The heading advances between host events the way a running turn's does: the editor synchronizes again after each `activity_due_in_ms`, and `SessionPresentation::sync` redraws the headings of the timeline's ticking entries. `heading_clock_runs` decides which headings count, the execution clock or a Running compaction, for the timeline's `ticking` set, `timing_blocks`, and `timing_label_due` alike; reading only the execution clock left the heading at `Compacting 0s` while the status row counted, because a fresh projection gave the right figure but no refresh ever drew it. `SessionPhase::Compacting::turn_waiting` says whether an unfinished exchange's turn waits for the compaction; the editor's `activity.turn_awaited` reads it, so a compaction between turns, such as one while a plan waits in review, keeps the winbar at `plan · review` instead of the draft label a pending planning turn gets. It also keeps a completed manual compaction on the heading while the exchange waits, paused, for its replay, until a turn starts after the compaction began, so the heading never reads `Paused` between the compaction and the restart; the row sits above the output the resumed turn appends; and the projection appends `turn ran again` to a completed manual compaction that a later turn of the same exchange followed. A session-wide row placed the replayed output above the compaction, and an attempt that failed left the collection label, so the heading read `Stopping` until the next prompt.
 
-Codex runs `thread/compact/start` as an ordinary turn on the compacted thread. While its normalizer is bound to the compaction's `SessionOperation`, that turn belongs to the operation: it admits no host invocation, its turn and item notifications contribute only thread-level facts, and an error on it settles the attempt as failed. Admitting it as an invocation would publish activity under a scope Harness never created, which `validate_native_event` rejects as an ownership conflict. The native `contextCompaction` item also takes the host operation ID as its compaction ID, so the host attempt and native progress settle one record. Every adapter keeps this rule: Claude names its `/compact` attempt after the operation ID rather than after the input frame's uuid, and Copilot's `CompactionMonitor` maps the native start notification onto the operation ID, so a second identity would draw a second row for one compaction. A manual compaction releases the binding afterward, so later provider-initiated compaction keeps its native identity. Because `SessionPhase::Compacting` follows any Running compaction record, an attempt that ends without completion evidence, through a failed result, unconfirmed evidence, or lost worker observation, marks every Running root-thread compaction Unconfirmed. The `provider.observation_failed` trace records the failing stage as `error_code` and the normalized `ObservationFailure` as `kind`, because the trace policy drops free-form error text.
+Codex runs `thread/compact/start` as an ordinary turn on the compacted thread. While its normalizer is bound to the compaction's `SessionOperation`, that turn belongs to the operation: it admits no host invocation, its turn and item notifications contribute only thread-level facts, and an error on it settles the attempt as failed. Admitting it as an invocation would publish activity under a scope Harness never created, which `validate_native_event` rejects as an ownership conflict. The native `contextCompaction` item also takes the host operation ID as its compaction ID, so the host attempt and native progress settle one record. Every adapter keeps this rule: Claude names its `/compact` attempt after the operation ID rather than after the input frame's uuid, and Copilot's `CompactionMonitor` maps the native start notification onto the operation ID, so a second identity would draw a second row for one compaction. A manual compaction releases the binding afterward, so later provider-initiated compaction keeps its native identity. Because `SessionPhase::Compacting` follows any Running compaction record, an attempt that ends without completion evidence, through a failed result, unconfirmed evidence, or lost worker observation, marks every Running root-thread compaction Unconfirmed.
 
 If the provider returns an error from manual compaction, Harness saves its explanation on the failed row and reports `compaction_provider_failed`. It classifies the outcome before storing the text because an explanation on the native result can signal a decline (`compaction_declined`). A Codex thread error during compaction can also explain the failure through a live diagnostic. That diagnostic leaves the command outcome and the interrupted turn's handoff unchanged.
 

@@ -52,12 +52,10 @@ impl ProviderTestSession {
         permissions: Arc<harness::provider::approval::PermissionCoordinator>,
         directory: Arc<tempfile::TempDir>,
     ) -> anyhow::Result<Self> {
-        let trace = Arc::new(harness::trace::open(directory.path())?);
         let provider = Arc::new(harness::provider::Provider::new(
             forge_test::provider::catalog(),
             registration,
             permissions,
-            trace.clone(),
             directory.path().to_path_buf(),
         ));
         Ok(Self {

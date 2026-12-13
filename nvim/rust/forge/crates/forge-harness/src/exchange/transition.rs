@@ -159,11 +159,6 @@ impl StopBackstop {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let terminated = provider.session_terminate_native(&self.owner).await;
-        tracing::error!(target: "forge::harness", event_name = "exchange.stop.backstop",
-            reason = "collection_unsettled",
-            backstop_ms = STOP_COLLECTION_BACKSTOP.as_millis() as u64,
-            terminated = terminated.is_ok(),
-            "Stop collection never returned, so the binding was force-terminated");
         terminated.is_ok()
     }
 }
