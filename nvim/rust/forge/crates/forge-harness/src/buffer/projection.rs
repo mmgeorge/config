@@ -36,9 +36,9 @@ pub(super) mod tool;
 use forge_exchange::checks::facts::CheckRunFacts;
 use forge_transcript::tool_group::{refresh_retained_tool_labels, refresh_tool_group_heading};
 pub(super) use heading::heading_width;
-use heading::{HeadingDisplay, HeadingFiles, HeadingMeasurements, compose_heading};
 #[cfg(test)]
-use heading::{settled_exchange_heading, tool_count_label};
+use heading::settled_exchange_heading;
+use heading::{HeadingDisplay, HeadingFiles, HeadingMeasurements, compose_heading};
 pub(crate) use message::MarkdownRole;
 pub(super) use message::message_suffix_block;
 use message::render_message;
@@ -713,10 +713,6 @@ impl<'source> ProjectionSource<'source> {
     }
 }
 
-/// Places projection-test time after every fixture timestamp, as the system clock does.
-#[cfg(test)]
-pub(crate) const FIXTURE_NOW_MS: i64 = 1_800_000_000_000;
-
 /// Project one entry, rendering elapsed labels against the caller's presentation time.
 pub fn project<'source>(
     entry: impl Into<ProjectionSource<'source>>,
@@ -1106,19 +1102,6 @@ pub(super) fn activity_heading_with_child(
     TranscriptRenderer::fold_marker(&mut heading);
     TranscriptRenderer::resolve_marker(&mut heading)?;
     Ok(heading)
-}
-
-#[cfg(test)]
-fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Result<ProjectedEntry> {
-    project(
-        entry,
-        width,
-        now_ms,
-        false,
-        &HashMap::new(),
-        &HashMap::new(),
-        &mut crate::buffer::identity::DisplayRegistry::default(),
-    )
 }
 
 pub(super) struct ProjectionOptions<'a> {
@@ -4013,269 +3996,27 @@ fn instruction_display_path(path: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::exchange::ExchangeObservation as _;
 
-    use super::{HeadingDisplay, live_measurements, project_at, settled_exchange_heading};
+    use super::{HeadingDisplay, live_measurements, settled_exchange_heading};
 
     use forge_buffer::{identity::BlockId, width::WidthProfile};
     use serde_json::json;
     use std::collections::HashMap;
 
-    use crate::{
-        exchange::{Exchange, ExchangeState},
-        timeline::TimelineEntry,
-    };
-
-    fn project_exchange_at(
-        exchange: &Exchange,
-        now_ms: i64,
-    ) -> anyhow::Result<super::ProjectedEntry> {
-        super::project_with_options(
-            super::ProjectionSource::Exchange(exchange),
-            &WidthProfile::default(),
-            now_ms,
-            super::ProjectionOptions {
-                excerpts: &Default::default(),
-                leading_separator: false,
-                heading_display: HeadingDisplay::default(),
-            },
-            &HashMap::new(),
-            &HashMap::new(),
-            &mut Default::default(),
-        )
-    }
-
-    /// Persist one instruction row per turn and show its full navigation path.
-    #[test]
-    fn instruction_reads_render_paths_and_preserve_navigation_after_reload() -> anyhow::Result<()> {
-        let mut exchange = crate::storage::test::running_exchange("instruction-timeline");
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 0)?;
-        let read = forge_provider_api::InstructionRead {
-            path: "/fixture/nested/AGENTS.md".into(),
-            file_name: "AGENTS.md".into(),
-        };
-        let event = crate::provider::test_support::native_event(
-            crate::provider::EventScope::Invocation {
-                invocation: address.scope.clone(),
-            },
-            forge_provider_api::ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: forge_provider_api::TurnEvent::InstructionRead(read),
-            },
-        );
-        assert!(exchange.observe_event(&event, 1)?);
-        assert!(!exchange.observe_event(&event, 1)?);
-        let exchange: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
-        let mut display = crate::buffer::identity::DisplayRegistry::default();
-        let projected = super::project(
-            super::ProjectionSource::Exchange(&exchange),
-            &WidthProfile::default(),
-            2,
-            false,
-            &HashMap::new(),
-            &HashMap::new(),
-            &mut display,
-        )?;
-        let text = projected
-            .entry
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            text.contains(&format!(
-                "Instruction · {}",
-                super::instruction_display_path("/fixture/nested/AGENTS.md")
-            )),
-            "{text}"
-        );
-        assert_eq!(
-            exchange
-                .node_list
-                .iter()
-                .filter(|node| matches!(
-                    node,
-                    crate::exchange::ExchangeNode::InstructionRead { .. }
-                ))
-                .count(),
-            1
-        );
-        assert!(projected.action.values().any(|action| matches!(action, super::TranscriptAction::File { path, .. } if path == "/fixture/nested/AGENTS.md")));
-        Ok(())
-    }
-
-    /// A planning exchange's heading counts the workspace files it changed, not its plan drafts.
-    ///
-    /// The planner writes its design and proposed files in the plan's authoring tree under the
-    /// Harness state directory, so a plan draft read `3 files changed` while the workspace had
-    /// no change at all.
-    #[test]
-    fn exchange_heading_counts_workspace_files_only() -> anyhow::Result<()> {
-        use forge_provider_api::{
-            InspectableArguments, ItemCompletion, ItemEvent, ItemStart, ToolCompletion,
-            ToolDescriptor, ToolItemEvent,
-        };
-        let mut exchange = crate::storage::test::running_exchange("plan-draft");
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 0)?;
-        let state = crate::storage::state::directory(std::path::Path::new("D:/forge-data"));
-        let authoring = state
-            .join("plan-workspaces")
-            .join(exchange.session_id.as_str())
-            .join("plan");
-        let paths = [
-            authoring.join("docs").join("overview.md"),
-            authoring.join("files").join("src").join("order.ts"),
-            std::path::PathBuf::from("src/order.ts"),
-        ];
-        for (index, path) in paths.iter().enumerate() {
-            crate::turn::test_support::tool(
-                &mut exchange,
-                &address,
-                &format!("change-{index}"),
-                ItemStart::FileChange(ToolDescriptor {
-                    semantics: Default::default(),
-                    name: "edit".into(),
-                    title: "edit".into(),
-                    arguments: InspectableArguments::new(json!({})),
-                }),
-                [
-                    ItemEvent::Tool {
-                        event: ToolItemEvent::ExecutionStarted,
-                    },
-                    ItemEvent::Tool {
-                        event: ToolItemEvent::Changes(crate::provider::ProviderChangeSet::from(
-                            vec![crate::provider::ProviderFileChange {
-                                path: path.display().to_string(),
-                                move_path: None,
-                                kind: crate::provider::ProviderChangeKind::Update,
-                                diff: "@@ -1 +1,2 @@\n-old\n+new\n+extra\n".into(),
-                            }],
-                        )),
-                    },
-                    ItemEvent::Completed(ItemCompletion::FileChange(ToolCompletion {
-                        outcome: forge_provider_api::ToolOutcome::Succeeded,
-                        descriptor: None,
-                        output: None,
-                        changes: Default::default(),
-                    })),
-                ],
-                1,
-            )?;
-        }
-        let width = WidthProfile::default();
-        let heading =
-            super::exchange_activity_heading(&exchange, 2, &width, HeadingDisplay::default())?;
-        assert!(
-            heading
-                .text
-                .row(0)
-                .unwrap()
-                .contains("│ 1 file · +2 -1 │ 3/3 tools")
-        );
-        for columns in [80, 20, 3] {
-            let width = WidthProfile {
-                columns,
-                ..WidthProfile::default()
-            };
-            let heading = super::exchange_activity_heading(
-                &exchange,
-                10_000,
-                &width,
-                HeadingDisplay::default(),
-            )?;
-            for (capture, text) in [("ForgeAddRange", "+2"), ("ForgeDeleteRange", "-1")] {
-                let count: String = heading
-                    .metadata
-                    .decoration
-                    .iter()
-                    .filter(|span| span.capture == capture)
-                    .map(|span| {
-                        let range = &span.range;
-                        let row = heading.text.row(range.start.row).unwrap();
-                        &row[range.start.column..range.end.column]
-                    })
-                    .collect();
-                assert_eq!(count, text, "width {columns}");
-            }
-        }
-        Ok(())
-    }
+    use crate::{exchange::ExchangeState, timeline::TimelineEntry};
 
     /// Check all combinations against the same measured exchange before and after settlement.
     #[test]
     fn live_and_settled_metrics_match_for_each_display_setting() -> anyhow::Result<()> {
-        use crate::exchange::metrics::context::TurnContext;
-
-        let mut exchange = crate::storage::test::running_exchange("heading-parity");
-        exchange.metrics.reported_output_tokens = Some(60);
-        let turn = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(turn.clone(), 0)?;
-        exchange.metrics.context.apply(
-            turn.turn_id.as_str(),
-            TurnContext {
-                before: Some(0),
-                after: Some(58_700),
-                compacted: None,
-            },
-        );
-        let width = WidthProfile::default();
-        let measurements = live_measurements(&exchange, &exchange.tool_clock(), 2);
-        for tokens in [false, true] {
-            for growth in [false, true] {
-                let display = HeadingDisplay::from_settings(Some(tokens), Some(growth));
-                let live = super::exchange_activity_heading(&exchange, 2, &width, display)?;
-                let settled = settled_exchange_heading(
-                    &width,
-                    BlockId("saved:summary".into()),
-                    ExchangeState::Complete,
-                    &measurements,
-                    display,
-                )?;
-                let live = live.text.wire_rows().join("");
-                let settled = settled.text.wire_rows().join("");
-                assert_eq!(live.contains("out 60"), tokens, "{live}");
-                assert_eq!(live.contains("ctx 0 → 58.7k"), growth, "{live}");
-                assert_eq!(
-                    live.split(" │ ").skip(1).collect::<Vec<_>>(),
-                    settled.split(" │ ").skip(1).collect::<Vec<_>>()
-                );
-            }
-        }
-        let display = HeadingDisplay::from_settings(Some(true), Some(true));
-        exchange.metrics.context.apply(
-            turn.turn_id.as_str(),
-            TurnContext {
-                before: None,
-                after: Some(58_700),
-                compacted: None,
-            },
-        );
-        let live = super::exchange_activity_heading(&exchange, 2, &width, display)?;
-        assert!(!live.text.wire_rows().join("").contains("ctx"));
-        let mut missing = measurements;
-        missing.context_after = None;
-        let settled = settled_exchange_heading(
-            &width,
-            BlockId("saved:missing".into()),
-            ExchangeState::Complete,
-            &missing,
-            display,
-        )?;
-        assert!(!settled.text.wire_rows().join("").contains("ctx"));
-        Ok(())
-    }
-
-    /// Keep root display settings on child results without borrowing root context counts.
-    #[test]
-    fn child_results_honor_the_parent_token_setting() -> anyhow::Result<()> {
         use crate::exchange::{ExchangeOutcome, metrics::context::TurnContext};
 
         let mut entry = delegating_exchange(&["research"], &[None])?;
-        let TimelineEntry::Exchange { agent_by_id, .. } = &mut entry else {
+        let TimelineEntry::Exchange {
+            agent_by_id,
+            exchange: parent,
+            ..
+        } = &mut entry
+        else {
             unreachable!("parent exchange")
         };
         let Some(TimelineEntry::AgentLifecycle { exchange, .. }) = agent_by_id.get_mut("child-0")
@@ -4306,482 +4047,93 @@ pub(crate) mod tests {
                 compacted: None,
             },
         );
-        for shown in [false, true] {
-            let projected = super::project_with_options(
-                super::ProjectionSource::Entry(&entry),
-                &WidthProfile::default(),
-                6_000,
-                super::ProjectionOptions {
-                    excerpts: &Default::default(),
-                    leading_separator: false,
-                    heading_display: HeadingDisplay::from_settings(Some(shown), Some(true)),
-                },
-                &HashMap::new(),
-                &HashMap::new(),
-                &mut Default::default(),
-            )?;
-            let child = projected
-                .entry
-                .block
-                .iter()
-                .find(|block| block.id.0.starts_with("parent:agents:"))
-                .expect("child result");
-            let label = child.text.wire_rows().join("");
-            assert_eq!(label.contains("out 60"), shown, "{label}");
-            assert!(!label.contains("ctx"), "{label}");
-            assert!(child.metadata.target.iter().any(|target| matches!(
-                projected.action.get(&target.id),
-                Some(super::TranscriptAction::Agent { run_id }) if run_id == "child-0"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Retain internal evidence for replay without duplicating the visible check categories.
-    #[test]
-    fn check_result_inputs_do_not_add_timeline_rows() -> anyhow::Result<()> {
-        let mut exchange = crate::storage::test::running_exchange("check-timeline");
-        let result = forge_provider_api::forge::CheckResult {
-            run_id: "run".into(),
-            exchange_id: exchange.id.to_string(),
-            state: forge_provider_api::forge::CheckResultState::Passed,
-            complete: true,
-            checks: Vec::new(),
-        };
-        exchange.append_input(
-            crate::exchange::InputIntent::User {
-                content: crate::input::UserInputContent::CheckResult {
-                    result: Box::new(result),
-                    additional_results: Vec::new(),
-                },
+        parent.metrics.reported_output_tokens = Some(60);
+        let turn = crate::turn::test_support::address(parent, "turn");
+        parent.metrics.context.apply(
+            turn.turn_id.as_str(),
+            TurnContext {
+                before: Some(0),
+                after: Some(58_700),
+                compacted: None,
             },
-            "Check run passed".into(),
-            1,
-        )?;
-        exchange.append_input(
-            crate::exchange::InputIntent::user_text("Keep this steering message".into()),
-            "Keep this steering message".into(),
-            2,
-        )?;
-        let mut display = crate::buffer::identity::DisplayRegistry::default();
-        let projected = super::project(
-            super::ProjectionSource::Exchange(&exchange),
-            &WidthProfile::default(),
-            3,
-            false,
-            &HashMap::new(),
-            &HashMap::new(),
-            &mut display,
-        )?;
-        let text = projected
-            .entry
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(!text.contains("Check run passed"), "{text}");
-        assert!(text.contains("Keep this steering message"), "{text}");
-        assert_eq!(
-            exchange
-                .node_list
-                .iter()
-                .filter(|node| matches!(node, crate::exchange::ExchangeNode::ExchangeInput { .. }))
-                .count(),
-            2
         );
-        Ok(())
-    }
-
-    /// Explain each stopped call on its own row, and count a denial the same way in the Thought
-    /// heading and its Tools group.
-    ///
-    /// A call the user cancelled used to show only an interrupted marker with no line saying the
-    /// turn stopped, and a call interrupted before it finished had no line at all. The heading
-    /// counted denials as unsuccessful calls while the group named them, so the two disagreed.
-    #[test]
-    fn stopped_and_denied_calls_explain_themselves_and_agree_in_every_summary() -> anyhow::Result<()>
-    {
-        use crate::provider::ToolStatus;
-        use forge_provider_api::ItemStart;
-
-        let outcomes = [
-            ToolStatus::Succeeded,
-            ToolStatus::Denied,
-            ToolStatus::Interrupted,
-            ToolStatus::Cancelled,
-        ];
-        let mut exchange: Exchange = serde_json::from_value(json!({
-            "id":"stopped-calls", "session_id":"session", "agent_id":"primary", "ordinal":1,
-            "prompt":"Inspect", "state":"running", "created_at_ms":0,
-            "attributed_matches_checkpoint":false, "node_list":[]
-        }))?;
-        exchange.resume(0)?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 0)?;
-        for (index, status) in outcomes.iter().enumerate() {
-            let start = ItemStart::CommandExecution(forge_provider_api::ToolDescriptor {
-                semantics: Default::default(),
-                name: "command".into(),
-                title: format!("Run {index}"),
-                arguments: forge_provider_api::InspectableArguments::new(json!({})),
-            });
-            let updates =
-                crate::turn::test_support::tool_updates(&start, *status, None, Default::default());
-            crate::turn::test_support::tool(
-                &mut exchange,
-                &address,
-                &index.to_string(),
-                start,
-                updates,
-                1,
-            )?;
-        }
-        exchange
-            .approval_resolution
-            .push(crate::provider::PermissionApprovalEvent::Cancelled(
-                crate::provider::PermissionApprovalCancellation {
-                    request_id: crate::provider::ApprovalRequestId::new("cancelled")?,
-                    scope: crate::provider::ApprovalScope::Item {
-                        thread_id: address.thread_id.clone(),
-                        turn_id: address.turn_id.clone(),
-                        item_id: forge_provider_api::ItemId::new("3")?,
-                    },
-                    reason: crate::provider::ApprovalCancellationReason::UserCancelled,
-                    cancelled_at_ms: 1,
-                },
-            ));
-        exchange.rebuild_tool_counter();
-        let project = |expansion: &HashMap<String, bool>| {
-            super::project(
-                super::ProjectionSource::Exchange(&exchange),
-                &WidthProfile::default(),
-                2,
-                false,
-                expansion,
-                &HashMap::new(),
-                &mut crate::buffer::identity::DisplayRegistry::default(),
-            )
+        let width = WidthProfile::default();
+        let TimelineEntry::Exchange { exchange, .. } = &entry else {
+            unreachable!()
         };
-        let folded = project(&HashMap::new())?;
-        let expansion = folded
-            .entry
-            .block
-            .iter()
-            .filter_map(|block| block.metadata.node.as_ref())
-            .map(|node| (node.id.0.clone(), true))
-            .collect::<HashMap<_, _>>();
-        let rows = project(&expansion)?
-            .entry
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        for line in [
-            "Interrupted before it finished.",
-            "Cancelled by you; the turn stopped.",
-        ] {
-            assert!(
-                rows.iter().any(|row| row.contains(line)),
-                "missing {line:?}: {rows:#?}"
-            );
-        }
-        let measurements = live_measurements(&exchange, &exchange.tool_clock(), 2);
-        let heading = super::tool_count_label(measurements.tools, measurements.tool_duration_ms)
-            .expect("tools are counted");
-        assert!(heading.starts_with("1/4 tools · (1 denied)"), "{heading}");
-        let group = rows
-            .iter()
-            .find(|row| row.contains("Tools ·"))
-            .expect("the group has a heading");
-        assert!(group.contains("Tools · 1/4 · (1 denied)"), "{group}");
-        Ok(())
-    }
-
-    /// Show the output and speed of the turn that ran again when the turn it replaced was stopped
-    /// before its output count was known.
-    ///
-    /// A compaction or a configuration change stops a turn and runs it again in the same
-    /// exchange. The stopped turn's unknown output made the exchange total unknown, so the
-    /// heading dropped the rerun's output and speed although the rerun reported both.
-    #[test]
-    fn a_turn_that_ran_again_shows_the_output_of_its_rerun() -> anyhow::Result<()> {
-        use forge_provider_api::{TurnUsageReport, UsageReportId};
-        let mut exchange = crate::storage::test::running_exchange("rerun");
-        let stopped = crate::turn::test_support::address(&exchange, "stopped");
-        let rerun = crate::turn::test_support::address(&exchange, "rerun");
-        for (address, report_id, observed_at_ms, output, duration_ms) in [
-            (&stopped, "stopped-call", 1_000, None, 4_000),
-            (&rerun, "rerun-call", 6_000, Some(40), 2_000),
-        ] {
-            exchange.start_turn(address.clone(), observed_at_ms - 1)?;
-            exchange.observe_event(
-                &crate::provider::test_support::native_event(
-                    crate::provider::EventScope::Invocation {
-                        invocation: address.scope.clone(),
-                    },
-                    forge_provider_api::ProviderEvent::Turn {
-                        thread_id: address.thread_id.clone(),
-                        turn_id: address.turn_id.clone(),
-                        event: forge_provider_api::TurnEvent::Usage(TurnUsageReport::accounting(
-                            UsageReportId::new(report_id)?,
-                            observed_at_ms,
-                            Some(forge_provider_api::usage::TokenUsage {
-                                input: Some(150),
-                                cached_input: Some(120),
-                                output,
-                                ..Default::default()
-                            }),
-                            Some(duration_ms),
-                        )?),
-                    },
-                ),
-                observed_at_ms,
-            )?;
-            if output.is_none() {
-                exchange.settle_running_turns(
-                    crate::exchange::ExchangeOutcome::Interrupted,
-                    observed_at_ms,
+        let measurements = live_measurements(exchange, &exchange.tool_clock(), 2);
+        for tokens in [false, true] {
+            for growth in [false, true] {
+                let display = HeadingDisplay::from_settings(Some(tokens), Some(growth));
+                let live = super::exchange_activity_heading(exchange, 2, &width, display)?;
+                let settled = settled_exchange_heading(
+                    &width,
+                    BlockId("saved:summary".into()),
+                    ExchangeState::Complete,
+                    &measurements,
+                    display,
                 )?;
-            }
-        }
-
-        let session_id = exchange.session_id.clone();
-        let heading_id = format!("{}:summary", exchange.id);
-        let entry = TimelineEntry::Exchange {
-            id: exchange.id.clone(),
-            created_at_ms: 0,
-            exchange: exchange.into(),
-            agent_by_id: HashMap::new(),
-        };
-        let heading = project_rows(&entry)?.join("\n");
-        let usage = "300 (80% cached) -> 40";
-        assert!(heading.contains(usage), "{heading}");
-        let mut presentation = crate::buffer::session::SessionPresentation::new(session_id);
-        presentation.initialize(vec![entry])?;
-        let document = forge_buffer::identity::DocumentId("token-usage".into());
-        let mut replica = presentation
-            .open(
-                document.clone(),
-                forge_buffer::identity::ViewId("token-usage-view".into()),
-                WidthProfile::default(),
-            )?
-            .transcript;
-        for enabled in [false, true] {
-            presentation.set_heading_display(HeadingDisplay {
-                token_usage: enabled,
-                ..HeadingDisplay::default()
-            })?;
-            let synced = presentation.sync(&document, replica.revision)?;
-            if let Some(snapshot) = synced.snapshot {
-                replica = snapshot;
-            }
-            for patch in &synced.patch {
-                replica = forge_buffer::patch::apply_snapshot_reference(&replica, patch)?;
-            }
-            let heading = replica
-                .block
-                .iter()
-                .find(|block| block.id.0 == heading_id)
-                .unwrap();
-            let heading = heading.text.wire_rows().join("\n");
-            assert_eq!(heading.contains(usage), enabled, "{heading}");
-            assert_eq!(heading.contains(" │ "), enabled, "{heading}");
-        }
-        Ok(())
-    }
-
-    /// Keep a call's throughput when its end arrives as an endpoint no call identity claims.
-    ///
-    /// Copilot reports a model call's tokens and duration under the call's identity, then ends
-    /// the call with an event that carries neither. Counting that endpoint as a second call
-    /// without timing erased the first call's duration, so the heading lost its rate.
-    #[test]
-    fn provider_timing_alone_does_not_display_throughput() -> anyhow::Result<()> {
-        use forge_provider_api::{ModelCallId, TurnUsageReport, UsageReportId};
-        let mut exchange = crate::storage::test::running_exchange("throughput");
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 0)?;
-        let usage = |report| {
-            crate::provider::test_support::native_event(
-                crate::provider::EventScope::Invocation {
-                    invocation: address.scope.clone(),
-                },
-                forge_provider_api::ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: forge_provider_api::TurnEvent::Usage(report),
-                },
-            )
-        };
-        let heading = |exchange: &Exchange| -> anyhow::Result<String> {
-            Ok(project_exchange_at(exchange, 6_000)?
-                .entry
-                .block
-                .iter()
-                .flat_map(|block| block.text.wire_rows())
-                .collect::<Vec<_>>()
-                .join("\n"))
-        };
-        exchange.observe_event(
-            &usage(TurnUsageReport::call(
-                UsageReportId::new("call-1")?,
-                Some(ModelCallId::new("call-1")?),
-                1_000,
-                Some(forge_provider_api::usage::TokenUsage {
-                    output: Some(6),
-                    ..Default::default()
-                }),
-                Some(2_000),
-            )?),
-            1_000,
-        )?;
-        let reported = heading(&exchange)?;
-        assert!(!reported.contains("tps"), "{reported}");
-        exchange.observe_event(
-            &usage(TurnUsageReport::interval(
-                UsageReportId::new("copilot:call-end:event")?,
-                None,
-                1_060,
-                None,
-                Some(1_060),
-            )?),
-            1_060,
-        )?;
-        let ended = heading(&exchange)?;
-        assert!(!ended.contains("tps"), "{ended}");
-        Ok(())
-    }
-
-    fn suggestion_exchange(prompt: &str, complete: bool) -> anyhow::Result<Exchange> {
-        let mut exchange: Exchange = serde_json::from_value(json!({
-            "id":"suggest", "session_id":"session", "agent_id":"primary", "ordinal":1,
-            "prompt": prompt, "state":"running", "created_at_ms":0,
-            "attributed_matches_checkpoint":false, "node_list":[]
-        }))?;
-        exchange.resume(0)?;
-        let address = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 0)?;
-        let reply = "Clearer.\n\n```suggestion 2-2\nTWO\n```\n";
-        exchange.observe_event(
-            &crate::turn::test_support::message(
-                &address,
-                "answer",
-                Some(forge_provider_api::AgentMessageRole::Response),
-                reply,
-            ),
-            1,
-        )?;
-        if complete {
-            exchange.observe_event(
-                &crate::turn::test_support::message_completed(&address, "answer", reply),
-                2,
-            )?;
-        }
-        Ok(exchange)
-    }
-
-    fn suggestion_actions(projected: &super::ProjectedEntry) -> usize {
-        projected
-            .action
-            .values()
-            .filter(|action| matches!(action, super::TranscriptAction::Suggestion { .. }))
-            .count()
-    }
-
-    #[test]
-    fn only_settled_replies_to_a_selection_offer_suggestion_actions() -> anyhow::Result<()> {
-        let prompt = "Improve this\n\n```lua a.lua#L1-L3\none\ntwo\nthree\n```";
-        let projected = project_exchange_at(&suggestion_exchange(prompt, true)?, 3)?;
-        assert_eq!(suggestion_actions(&projected), 1);
-        assert_eq!(projected.suggestion.len(), 1);
-        let mut block = projected
-            .entry
-            .block
-            .iter()
-            .find(|block| projected.suggestion.contains_key(&block.id))
-            .unwrap()
-            .clone();
-        let file = block
-            .metadata
-            .fold
-            .iter()
-            .find(|fold| fold.id.0.ends_with(":suggestion"))
-            .unwrap()
-            .id
-            .clone();
-        let mut nodes = super::super::nodes::NodeMap::default();
-        nodes.register(&block)?;
-        assert_eq!(
-            nodes.file_owner(&file.0),
-            block.metadata.node.as_ref().unwrap().id.0
-        );
-        assert!(nodes.generation(&file.0).is_some());
-        forge_buffer::region::project_children(&mut block, |id| (id == file.0).then_some(false))?;
-        assert!(block.metadata.gutter.is_empty());
-        assert!(block.text.rows().any(|row| row.contains("a.lua +1 -1")));
-        assert!(!block.text.rows().any(|row| row.contains("TWO")));
-        assert!(
-            block
-                .metadata
-                .target
-                .iter()
-                .any(|target| target.id.0 == file.0)
-        );
-
-        let streaming = project_exchange_at(&suggestion_exchange(prompt, false)?, 3)?;
-        assert_eq!(suggestion_actions(&streaming), 0);
-        let plain = project_exchange_at(&suggestion_exchange("Improve this", true)?, 3)?;
-        assert_eq!(suggestion_actions(&plain), 0);
-        assert!(plain.suggestion.is_empty());
-        Ok(())
-    }
-
-    /// Project one timeline entry and return its transcript rows.
-    pub(crate) fn project_rows(entry: &TimelineEntry) -> anyhow::Result<Vec<String>> {
-        Ok(project_at(entry, &WidthProfile::default(), 6_000)?
-            .entry
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .map(str::to_owned)
-            .collect())
-    }
-
-    /// Project one timeline entry with every fold open, as a reader who expanded each row sees it.
-    pub(crate) fn project_rows_expanded(entry: &TimelineEntry) -> anyhow::Result<Vec<String>> {
-        let mut expansion = HashMap::new();
-        loop {
-            let projected = super::project(
-                entry,
-                &WidthProfile::default(),
-                6_000,
-                false,
-                &expansion,
-                &HashMap::new(),
-                &mut crate::buffer::identity::DisplayRegistry::default(),
-            )?;
-            let opened = expansion.len();
-            for node in projected
-                .entry
-                .block
-                .iter()
-                .filter_map(|block| block.metadata.node.as_ref())
-            {
-                expansion.insert(node.id.0.clone(), true);
-            }
-            // Opening a fold can reveal folds nested inside it, so stop once nothing new appears.
-            if expansion.len() == opened {
-                return Ok(projected
+                let live = live.text.wire_rows().join("");
+                let settled = settled.text.wire_rows().join("");
+                assert_eq!(live.contains("out 60"), tokens, "{live}");
+                assert_eq!(live.contains("ctx 0 → 58.7k"), growth, "{live}");
+                assert_eq!(
+                    live.split(" │ ").skip(1).collect::<Vec<_>>(),
+                    settled.split(" │ ").skip(1).collect::<Vec<_>>()
+                );
+                let projected = super::project_with_options(
+                    super::ProjectionSource::Entry(&entry),
+                    &WidthProfile::default(),
+                    6_000,
+                    super::ProjectionOptions {
+                        excerpts: &Default::default(),
+                        leading_separator: false,
+                        heading_display: display,
+                    },
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &mut Default::default(),
+                )?;
+                let child = projected
                     .entry
                     .block
                     .iter()
-                    .flat_map(|block| block.text.wire_rows())
-                    .map(str::to_owned)
-                    .collect());
+                    .find(|block| block.id.0.starts_with("parent:agents:"))
+                    .expect("child result");
+                let label = child.text.wire_rows().join("");
+                assert_eq!(label.contains("out 60"), tokens, "{label}");
+                assert!(!label.contains("ctx"), "{label}");
+                assert!(child.metadata.target.iter().any(|target| matches!(
+                    projected.action.get(&target.id),
+                    Some(super::TranscriptAction::Agent { run_id }) if run_id == "child-0"
+                )));
             }
         }
+        let display = HeadingDisplay::from_settings(Some(true), Some(true));
+        let TimelineEntry::Exchange { exchange, .. } = &mut entry else {
+            unreachable!()
+        };
+        exchange.metrics.context.apply(
+            turn.turn_id.as_str(),
+            TurnContext {
+                before: None,
+                after: Some(58_700),
+                compacted: None,
+            },
+        );
+        let live = super::exchange_activity_heading(exchange, 2, &width, display)?;
+        assert!(!live.text.wire_rows().join("").contains("ctx"));
+        let mut missing = measurements;
+        missing.context_after = None;
+        let settled = settled_exchange_heading(
+            &width,
+            BlockId("saved:missing".into()),
+            ExchangeState::Complete,
+            &missing,
+            display,
+        )?;
+        assert!(!settled.text.wire_rows().join("").contains("ctx"));
+        Ok(())
     }
 
     /// Build a delegated child record for agent presentation fixtures.
@@ -4844,315 +4196,5 @@ pub(crate) mod tests {
             exchange: parent.into(),
             agent_by_id,
         })
-    }
-
-    /// Record each delegation as one static event and summarize only finished children.
-    #[test]
-    fn delegations_render_spawn_events_and_summarize_finished_children() -> anyhow::Result<()> {
-        use crate::exchange::ExchangeOutcome;
-        let entry = delegating_exchange(
-            &["explorer-done", "explorer-running", "explorer-cancelled"],
-            &[
-                Some(ExchangeOutcome::Complete),
-                None,
-                Some(ExchangeOutcome::Cancelled),
-            ],
-        )?;
-        let projected = project_at(&entry, &WidthProfile::default(), 6_000)?;
-        let rows = projected
-            .entry
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .collect::<Vec<_>>();
-        for task_name in ["explorer-done", "explorer-running", "explorer-cancelled"] {
-            assert!(
-                rows.contains(&format!("◇ Spawned {task_name}").as_str()),
-                "{rows:#?}"
-            );
-        }
-        assert!(rows.contains(&"Agents"), "{rows:#?}");
-        assert!(
-            rows.iter()
-                .any(|row| row.starts_with("✓ Ran ") && row.ends_with(" · explorer-done"))
-        );
-        assert!(
-            rows.iter().any(
-                |row| row.starts_with("✗ Cancelled ") && row.ends_with(" · explorer-cancelled")
-            )
-        );
-        assert!(
-            !rows
-                .iter()
-                .any(|row| row.contains("explorer-running") && !row.starts_with("◇ Spawned")),
-            "a running child appears only as its spawn event: {rows:#?}"
-        );
-        let spawn = rows
-            .iter()
-            .position(|row| *row == "◇ Spawned explorer-done")
-            .unwrap();
-        let summary = rows.iter().position(|row| *row == "Agents").unwrap();
-        assert!(spawn < summary, "spawn events precede the exchange summary");
-        let agent_block = projected
-            .entry
-            .block
-            .iter()
-            .find(|block| block.id.0 == "parent:agents")
-            .expect("agents root block");
-        let node = agent_block
-            .metadata
-            .node
-            .as_ref()
-            .expect("agents root node");
-        assert_eq!(node.id.0, "parent:agents");
-        let opened = projected
-            .action
-            .values()
-            .filter_map(|action| match action {
-                super::TranscriptAction::Agent { run_id } => Some(run_id.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for run_id in ["child-0", "child-1", "child-2"] {
-            assert!(opened.contains(&run_id), "{opened:?}");
-        }
-        Ok(())
-    }
-
-    /// A child the parent ran twice in one exchange is summarized once, by its latest run. The
-    /// summary once listed it twice with the two runs' different results.
-    #[test]
-    fn agents_summary_names_a_child_run_twice_once() -> anyhow::Result<()> {
-        use crate::exchange::ExchangeOutcome;
-        let mut parent = crate::storage::test::running_exchange("parent");
-        let address = crate::turn::test_support::address(&parent, "turn");
-        parent.start_turn(address, 0)?;
-        let mut child_exchange = Vec::new();
-        for (index, completed_at_ms) in [(0, 2_000), (1, 5_000)] {
-            assert!(parent.append_delegation(
-                "child-0",
-                &format!("call-{index}"),
-                "explore",
-                40
-            )?);
-            let Some(crate::exchange::ExchangeNode::AgentReference { agent: delegation }) =
-                parent.node_list.last()
-            else {
-                unreachable!("delegation appends a reference")
-            };
-            let mut child = crate::storage::test::running_exchange(&delegation.child_exchange_id);
-            child.created_at_ms = 50 + index;
-            child.finish(ExchangeOutcome::Complete, completed_at_ms)?;
-            child.tool_counter.completed = 2;
-            child.tool_counter.total = 3;
-            child_exchange.push(child);
-        }
-        let mut run = child_agent("child-0", "explorer");
-        run.selection = Some(crate::agent::AgentSelection {
-            profile: "code-explorer".into(),
-            instructions: String::new(),
-            builtin: None,
-            provider: crate::provider::ProviderId::new("codex")?,
-            forked: false,
-            model: "gpt-6-luna".into(),
-            reasoning_effort: String::new(),
-            context_window: None,
-            service_tier: crate::provider::ServiceTier::Fast,
-            access: Default::default(),
-            approval_mode: Default::default(),
-        });
-        let entry = TimelineEntry::Exchange {
-            id: parent.id.clone(),
-            created_at_ms: parent.created_at_ms,
-            agent_by_id: HashMap::from([(
-                "child-0".to_owned(),
-                TimelineEntry::AgentLifecycle {
-                    id: "child-0".into(),
-                    created_at_ms: 50,
-                    run: Box::new(run),
-                    exchange: child_exchange,
-                    agent: Vec::new(),
-                },
-            )]),
-            exchange: parent.into(),
-        };
-        let rows = project_at(&entry, &WidthProfile::default(), 6_000)?
-            .entry
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        assert!(rows.iter().any(|row| *row == "Agents"), "{rows:#?}");
-        let leaves = rows
-            .iter()
-            .filter(|row| row.starts_with("✓ Ran "))
-            .collect::<Vec<_>>();
-        assert_eq!(leaves.len(), 1, "{rows:#?}");
-        assert!(
-            leaves[0].starts_with("✓ Ran 4s · explorer · gpt-6-luna + │ 2/3 tools"),
-            "{rows:#?}"
-        );
-        Ok(())
-    }
-
-    /// A configuration change restarts the delegating turn and cancels its children, and the
-    /// restarted turn may delegate again before the user stops it. The Agents summary withheld
-    /// every cancelled child while any collection ran, so it blanked during the restart, and the
-    /// later stop removed the children the restart had cancelled and shortened the heading's
-    /// span. Each frame now keeps every row the one before it showed, and only the children the
-    /// stop itself cancels wait for the exchange to settle.
-    #[test]
-    fn the_agents_summary_keeps_every_row_it_showed_through_a_restart_and_a_stop()
-    -> anyhow::Result<()> {
-        use crate::exchange::{ExchangeCollection, ExchangeOutcome};
-        fn parent_mut(entry: &mut TimelineEntry) -> &mut Exchange {
-            let TimelineEntry::Exchange { exchange, .. } = entry else {
-                unreachable!("the fixture owns its parent exchange");
-            };
-            exchange
-        }
-        fn delegate(entry: &mut TimelineEntry, run_id: &str, at_ms: i64) -> anyhow::Result<()> {
-            let TimelineEntry::Exchange {
-                exchange: parent,
-                agent_by_id,
-                ..
-            } = entry
-            else {
-                unreachable!("the fixture owns its parent exchange");
-            };
-            assert!(parent.append_delegation(
-                run_id,
-                &format!("call-{run_id}"),
-                "explore",
-                at_ms
-            )?);
-            let Some(crate::exchange::ExchangeNode::AgentReference { agent: delegation }) =
-                parent.node_list.last()
-            else {
-                unreachable!("delegation appends a reference")
-            };
-            let mut child = crate::storage::test::running_exchange(&delegation.child_exchange_id);
-            child.created_at_ms = at_ms;
-            agent_by_id.insert(
-                run_id.to_owned(),
-                TimelineEntry::AgentLifecycle {
-                    id: run_id.to_owned(),
-                    created_at_ms: at_ms,
-                    run: Box::new(child_agent(run_id, run_id)),
-                    exchange: vec![child],
-                    agent: Vec::new(),
-                },
-            );
-            Ok(())
-        }
-        fn finish_child(
-            entry: &mut TimelineEntry,
-            run_id: &str,
-            outcome: ExchangeOutcome,
-            at_ms: i64,
-        ) -> anyhow::Result<()> {
-            let TimelineEntry::Exchange { agent_by_id, .. } = entry else {
-                unreachable!("the fixture owns its parent exchange");
-            };
-            let Some(TimelineEntry::AgentLifecycle { exchange, .. }) = agent_by_id.get_mut(run_id)
-            else {
-                unreachable!("the fixture owns its delegated exchange");
-            };
-            exchange[0].finish(outcome, at_ms)
-        }
-        fn frame(entry: &TimelineEntry, now_ms: i64) -> Vec<String> {
-            project_at(entry, &WidthProfile::default(), now_ms)
-                .expect("the parent projects")
-                .entry
-                .block
-                .iter()
-                .filter(|block| block.id.0.starts_with("parent:agents"))
-                .flat_map(|block| block.text.wire_rows())
-                .map(str::to_owned)
-                .collect()
-        }
-        let leaf_names = |rows: &[String]| -> Vec<String> {
-            rows.iter()
-                .filter(|row| row.starts_with("✓ ") || row.starts_with("✗ "))
-                .filter_map(|row| row.split(" │ ").next()?.split(" · ").nth(1))
-                .map(str::to_owned)
-                .collect()
-        };
-        let heading_seconds = |rows: &[String]| -> u64 {
-            rows.first()
-                .and_then(|heading| heading.split(" │ ").next())
-                .and_then(|heading| heading.rsplit(" · ").next())
-                .and_then(|span| span.trim_end_matches('s').parse().ok())
-                .unwrap_or_default()
-        };
-
-        let mut parent = crate::storage::test::running_exchange("parent");
-        parent.start_turn(crate::turn::test_support::address(&parent, "first"), 0)?;
-        let mut entry = TimelineEntry::Exchange {
-            id: parent.id.clone(),
-            created_at_ms: parent.created_at_ms,
-            exchange: parent.into(),
-            agent_by_id: HashMap::new(),
-        };
-        delegate(&mut entry, "explorer-1", 100)?;
-        delegate(&mut entry, "explorer-2", 200)?;
-        assert!(
-            frame(&entry, 250).is_empty(),
-            "running children have no result rows"
-        );
-        // The restart cancels the first turn's children before it marks the exchange stopping.
-        finish_child(&mut entry, "explorer-1", ExchangeOutcome::Cancelled, 900)?;
-        finish_child(&mut entry, "explorer-2", ExchangeOutcome::Cancelled, 950)?;
-        let mut frames = vec![("the restart cancelled the children", frame(&entry, 960))];
-        let parent = parent_mut(&mut entry);
-        parent.collection = Some(ExchangeCollection::Pending);
-        parent.pause_for_restart(1_000)?;
-        frames.push(("the restart is collecting", frame(&entry, 1_100)));
-        let parent = parent_mut(&mut entry);
-        parent.collection = None;
-        parent.start_turn(crate::turn::test_support::address(parent, "second"), 2_000)?;
-        delegate(&mut entry, "explorer-3", 2_100)?;
-        delegate(&mut entry, "explorer-4", 2_200)?;
-        finish_child(&mut entry, "explorer-4", ExchangeOutcome::Complete, 4_000)?;
-        frames.push(("the restarted turn runs", frame(&entry, 5_000)));
-        let parent = parent_mut(&mut entry);
-        parent.collection = Some(ExchangeCollection::Pending);
-        parent.cancellation_requested = true;
-        parent.pause(5_100);
-        frames.push(("the user stopped the turn", frame(&entry, 5_200)));
-        finish_child(&mut entry, "explorer-3", ExchangeOutcome::Cancelled, 5_300)?;
-        let stopping = frame(&entry, 5_400);
-        assert_eq!(
-            leaf_names(&stopping),
-            leaf_names(&frames[frames.len() - 1].1),
-            "the child the stop cancelled joined the summary before the stop settled"
-        );
-        frames.push(("the stop cancelled the last child", stopping));
-        parent_mut(&mut entry).finish(ExchangeOutcome::Cancelled, 5_500)?;
-        let settled = frame(&entry, 5_600);
-        assert_eq!(
-            leaf_names(&settled),
-            ["explorer-1", "explorer-2", "explorer-3", "explorer-4"],
-            "{settled:#?}"
-        );
-        frames.push(("the stop settled", settled));
-        for pair in frames.windows(2) {
-            let ((earlier_name, earlier), (later_name, later)) = (&pair[0], &pair[1]);
-            let shown = leaf_names(later);
-            for name in leaf_names(earlier) {
-                assert!(
-                    shown.contains(&name),
-                    "{name} left the summary between \"{earlier_name}\" and \"{later_name}\": \
-                     {earlier:#?} then {later:#?}"
-                );
-            }
-            assert!(
-                heading_seconds(later) >= heading_seconds(earlier),
-                "the summary's span fell between \"{earlier_name}\" and \"{later_name}\": \
-                 {earlier:#?} then {later:#?}"
-            );
-        }
-        Ok(())
     }
 }

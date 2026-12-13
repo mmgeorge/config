@@ -7,14 +7,14 @@ use forge_diff::{display::RowKind, patch::UnifiedPatch};
 use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 
 /// Own the temp directory shared by a Copilot process and its file-change decoder.
-pub(super) struct SpillDirectory {
+pub struct SpillDirectory {
     root: PathBuf,
     _directory: tempfile::TempDir,
 }
 
 impl SpillDirectory {
     /// Create a private directory with an absolute path for the CLI's temp environment.
-    pub(super) fn new() -> std::io::Result<Self> {
+    pub fn new() -> std::io::Result<Self> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("forge-copilot-");
         #[cfg(unix)]
@@ -31,7 +31,7 @@ impl SpillDirectory {
     }
 
     /// Set only the child-process variables used by the CLI to locate its temporary directory.
-    pub(super) fn environment(&self) -> impl Iterator<Item = (&'static str, &Path)> {
+    pub fn environment(&self) -> impl Iterator<Item = (&'static str, &Path)> {
         let names: &[&str] = if cfg!(windows) {
             &["TEMP", "TMP"]
         } else {
@@ -41,7 +41,7 @@ impl SpillDirectory {
     }
 
     /// Get the directory path passed to the CLI.
-    pub(super) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.root
     }
 

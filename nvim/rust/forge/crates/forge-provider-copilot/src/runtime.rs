@@ -74,8 +74,7 @@ impl CopilotRuntime {
     }
 
     /// Bind an externally supplied transport before this runtime starts a client.
-    #[cfg(test)]
-    pub async fn attach_streams<R, W>(
+    pub(super) async fn attach_streams<R, W>(
         &self,
         reader: R,
         writer: W,

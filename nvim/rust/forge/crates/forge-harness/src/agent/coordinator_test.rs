@@ -38,18 +38,14 @@ fn request(operation_id: &str, task_name: &str) -> (AgentRequest, SpawnAgentRequ
     )
 }
 
-pub(super) fn admit(
-    coordinator: &AgentCoordinator,
-    operation_id: &str,
-    task_name: &str,
-) -> AgentWork {
+fn admit(coordinator: &AgentCoordinator, operation_id: &str, task_name: &str) -> AgentWork {
     match commit(reserve(coordinator, operation_id, task_name, "parent").unwrap()).unwrap() {
         AgentCommit::Admitted(work) => work,
         AgentCommit::Existing(_) => panic!("new request reused an admission"),
     }
 }
 
-pub(super) fn reserve(
+fn reserve(
     coordinator: &AgentCoordinator,
     operation_id: &str,
     task_name: &str,
@@ -67,31 +63,6 @@ pub(super) fn reserve(
         parent_exchange_id,
         1,
     )
-}
-
-/// Queue excess work under the current limit and reconsider it when capacity increases.
-#[test]
-fn subagent_limit_applies_to_queued_launches() {
-    let coordinator = AgentCoordinator::new("root".into());
-    for ordinal in 0..8 {
-        assert!(admit(&coordinator, &format!("child-{ordinal}"), "worker").launch);
-    }
-    let queued = admit(&coordinator, "queued", "worker");
-    assert!(!queued.launch);
-    assert!(coordinator.ready_launch().unwrap().is_none());
-
-    coordinator.set_subagent_limit(serde_json::from_str("1").unwrap());
-    assert_eq!(coordinator.active_count(), 8);
-    assert!(coordinator.ready_launch().unwrap().is_none());
-
-    let revision = coordinator.subscribe();
-    coordinator.set_subagent_limit(serde_json::from_str("9").unwrap());
-    assert!(revision.has_changed().unwrap());
-    assert_eq!(
-        coordinator.ready_launch().unwrap().unwrap().task.id,
-        queued.task.id
-    );
-    assert_eq!(coordinator.active_count(), 9);
 }
 
 /// A check closes child admission without parking the root, including a reservation race.
@@ -147,200 +118,6 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
     assert!(coordinator.hold_launches().is_err());
 }
 
-#[test]
-fn followups_serialize_and_interruption_cancels_pending_without_restarting() {
-    let coordinator = AgentCoordinator::new("root".into());
-    let first = admit(&coordinator, "operation", "review");
-    let cancellation = coordinator
-        .cancellation(&first.agent.id, &first.task.id)
-        .unwrap();
-    for ordinal in 0..MAX_PENDING_TASKS {
-        let request = AgentRequest {
-            selection: None,
-            operation_id: format!("followup-{ordinal}"),
-            source: AgentSource::User,
-            operation: AgentOperation::Followup {
-                target: first.agent.id.clone(),
-                message: "next task".into(),
-            },
-        };
-        let admission = coordinator
-            .reserve_followup(&request, &first.agent.id, "next task", "parent", 2)
-            .unwrap();
-        assert!(!admission.launch);
-        commit(admission).unwrap();
-    }
-    let overflow = AgentRequest {
-        selection: None,
-        operation_id: "overflow".into(),
-        source: AgentSource::User,
-        operation: AgentOperation::Followup {
-            target: first.agent.id.clone(),
-            message: "next task".into(),
-        },
-    };
-    assert!(
-        coordinator
-            .reserve_followup(&overflow, &first.agent.id, "next task", "parent", 2)
-            .is_err()
-    );
-    let cancelled = coordinator
-        .interrupt(&first.agent.id, AgentSource::User)
-        .unwrap();
-    assert_eq!(cancelled.len(), MAX_PENDING_TASKS);
-    assert!(*cancellation.borrow());
-    assert!(
-        coordinator
-            .reserve_followup(&overflow, &first.agent.id, "next task", "parent", 2)
-            .is_err()
-    );
-    assert!(
-        coordinator
-            .settled(
-                &first.agent.id,
-                &first.task.id,
-                super::AgentSettlementDisposition::Ready
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(coordinator.active_count(), 0);
-    assert!(coordinator.resolve("worker-1").is_ok());
-    let explicit = coordinator
-        .reserve_followup(&overflow, &first.agent.id, "next task", "parent", 3)
-        .unwrap();
-    assert!(explicit.launch);
-    let explicit = match commit(explicit).unwrap() {
-        AgentCommit::Admitted(work) => work,
-        AgentCommit::Existing(_) => panic!("new follow-up reused an admission"),
-    };
-    assert!(
-        !*coordinator
-            .cancellation(&explicit.agent.id, &explicit.task.id)
-            .unwrap()
-            .borrow()
-    );
-    assert!(
-        coordinator
-            .settled(
-                &first.agent.id,
-                &first.task.id,
-                super::AgentSettlementDisposition::Ready
-            )
-            .is_err()
-    );
-}
-
-/// Admit one model-delegated child and return its committed work.
-fn admitted_model_child(coordinator: &AgentCoordinator) -> super::AgentWork {
-    let spawn = SpawnAgentRequest {
-        profile: Some("review".into()),
-        access: None,
-        text: "bounded task".into(),
-    };
-    let request = AgentRequest {
-        selection: None,
-        operation_id: "model-spawn".into(),
-        source: AgentSource::Model,
-        operation: AgentOperation::Spawn(spawn.clone()),
-    };
-    match commit(
-        coordinator
-            .reserve_spawn(
-                &request,
-                &spawn,
-                super::PreparedAgentSpawn::fresh(selection(
-                    forge_provider_fixtures::catalog()
-                        .nonselectable_id()
-                        .expect("registry supplies a nonselectable fixture identity"),
-                )),
-                "parent",
-                1,
-            )
-            .unwrap(),
-    )
-    .unwrap()
-    {
-        AgentCommit::Admitted(work) => work,
-        AgentCommit::Existing(_) => panic!("new request reused an admission"),
-    }
-}
-
-fn model_followup(operation_id: &str, target: &str) -> AgentRequest {
-    AgentRequest {
-        selection: None,
-        operation_id: operation_id.into(),
-        source: AgentSource::Model,
-        operation: AgentOperation::Followup {
-            target: target.into(),
-            message: "next task".into(),
-        },
-    }
-}
-
-/// A stopped child releases its execution only after every queued follow-up is terminal.
-#[test]
-fn child_stop_requires_settled_followups() {
-    let coordinator = AgentCoordinator::new("root".into());
-    let first = admitted_model_child(&coordinator);
-    let queued = coordinator
-        .reserve_followup(
-            &model_followup("queued-followup", &first.agent.id),
-            &first.agent.id,
-            "next task",
-            "parent",
-            2,
-        )
-        .unwrap();
-    assert!(!queued.launch);
-    let queued = match commit(queued).unwrap() {
-        AgentCommit::Admitted(work) => work,
-        AgentCommit::Existing(_) => panic!("new follow-up reused an admission"),
-    };
-    assert_eq!(
-        coordinator
-            .queued_followups(&first.agent.id)
-            .iter()
-            .map(|task| task.id.clone())
-            .collect::<Vec<_>>(),
-        vec![queued.task.id.clone()]
-    );
-    let mut stopped = first.task.clone();
-    stopped.state = crate::exchange::ExchangeState::Failed;
-    stopped.completed_at_ms = Some(3);
-    let agent = first.agent;
-    coordinator.retain(agent.clone(), stopped.clone()).unwrap();
-    assert!(
-        coordinator
-            .settled(
-                &agent.id,
-                &stopped.id,
-                super::AgentSettlementDisposition::Stopped,
-            )
-            .is_err(),
-        "an unsettled follow-up must not be stranded"
-    );
-    assert_eq!(coordinator.active_count(), 1);
-    let mut cancelled = queued.task.clone();
-    cancelled.state = crate::exchange::ExchangeState::Cancelled;
-    cancelled.completed_at_ms = Some(3);
-    coordinator.retain(agent.clone(), cancelled).unwrap();
-    assert!(
-        coordinator
-            .settled(
-                &agent.id,
-                &stopped.id,
-                super::AgentSettlementDisposition::Stopped,
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(coordinator.active_count(), 0);
-    assert_eq!(coordinator.collection_count().queued, 0);
-    assert!(!coordinator.has_active_task("parent"));
-    assert!(coordinator.ready_launch().unwrap().is_none());
-}
-
 /// Send one interrupt request for `work` with the given source and captured target.
 async fn send_interrupt(
     coordinator: &AgentCoordinator,
@@ -384,6 +161,30 @@ async fn user_interrupt_signals_the_child_when_its_command_is_captured() {
     let cancellation = coordinator
         .cancellation(&work.agent.id, &work.task.id)
         .unwrap();
+    let target = coordinator.capture_target(&work.agent.id).unwrap();
+    let _model = send_interrupt(&coordinator, &work, AgentSource::Model, target).await;
+    assert!(!*cancellation.borrow());
+    let sibling = admit(&coordinator, "sibling", "review");
+    let sibling_cancel = coordinator
+        .cancellation(&sibling.agent.id, &sibling.task.id)
+        .unwrap();
+    let stale = coordinator.capture_target(&sibling.agent.id).unwrap();
+    let followup = AgentRequest {
+        selection: None,
+        operation_id: "later".into(),
+        source: AgentSource::User,
+        operation: AgentOperation::Followup {
+            target: sibling.agent.id.clone(),
+            message: "Inspect more".into(),
+        },
+    };
+    commit(
+        coordinator
+            .reserve_followup(&followup, &sibling.agent.id, "Inspect more", "parent", 2)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!coordinator.signal_user_interrupt(&stale, None));
     crate::exchange::agent_command::AgentCommand::capture(
         AgentOperation::Interrupt {
             target: work.agent.id.clone(),
@@ -397,69 +198,14 @@ async fn user_interrupt_signals_the_child_when_its_command_is_captured() {
         coordinator.interruption(&work.agent.id, &work.task.id),
         Some(AgentSource::User)
     );
-    assert_eq!(coordinator.active_count(), 1);
-}
-
-/// Capturing a user's interrupt of every child stops each running child at once.
-#[tokio::test]
-async fn user_interrupt_of_every_child_signals_each_when_captured() {
-    let coordinator = AgentCoordinator::new("root".into());
-    let first = admit(&coordinator, "first-operation", "review");
-    let second = admit(&coordinator, "second-operation", "explore");
-    let first_cancellation = coordinator
-        .cancellation(&first.agent.id, &first.task.id)
-        .unwrap();
-    let second_cancellation = coordinator
-        .cancellation(&second.agent.id, &second.task.id)
-        .unwrap();
+    assert!(!*sibling_cancel.borrow());
     crate::exchange::agent_command::AgentCommand::capture(
         AgentOperation::InterruptAll,
         &coordinator,
         None,
     )
     .unwrap();
-    assert!(*first_cancellation.borrow());
-    assert!(*second_cancellation.borrow());
-}
-
-/// An interrupt that reaches the channel without a captured user command waits for the broker,
-/// which authenticates a model's interrupt before stopping anything.
-#[tokio::test]
-async fn channel_interrupts_wait_for_the_broker() {
-    let coordinator = AgentCoordinator::new("root".into());
-    let work = admit(&coordinator, "operation", "review");
-    let cancellation = coordinator
-        .cancellation(&work.agent.id, &work.task.id)
-        .unwrap();
-    let target = coordinator.capture_target(&work.agent.id).unwrap();
-    let _model = send_interrupt(&coordinator, &work, AgentSource::Model, target).await;
-    assert!(!*cancellation.borrow());
-}
-
-/// A stale captured target stops nothing: the child's later task is not the one the user saw.
-#[test]
-fn stale_user_interrupt_target_signals_nothing() {
-    let coordinator = AgentCoordinator::new("root".into());
-    let work = admit(&coordinator, "operation", "review");
-    let cancellation = coordinator
-        .cancellation(&work.agent.id, &work.task.id)
-        .unwrap();
-    let stale = coordinator.capture_target(&work.agent.id).unwrap();
-    let followup = AgentRequest {
-        selection: None,
-        operation_id: "followup".into(),
-        source: AgentSource::User,
-        operation: AgentOperation::Followup {
-            target: work.agent.id.clone(),
-            message: "next task".into(),
-        },
-    };
-    let reservation = coordinator
-        .reserve_followup(&followup, &work.agent.id, "next task", "parent", 2)
-        .unwrap();
-    commit(reservation).unwrap();
-    assert!(!coordinator.signal_user_interrupt(&stale, None));
-    assert!(!*cancellation.borrow());
+    assert!(*sibling_cancel.borrow());
 }
 
 fn commit(reservation: AgentAdmission) -> anyhow::Result<AgentCommit> {

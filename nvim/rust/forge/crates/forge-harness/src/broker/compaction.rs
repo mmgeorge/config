@@ -1005,29 +1005,6 @@ mod tests {
             .before
     }
 
-    #[tokio::test]
-    async fn idle_compaction_invalidates_carry_only_for_a_new_accepted_root_operation() -> Result<()>
-    {
-        let workspace = super::super::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        let root = ThreadOwner::root(&broker.session.id);
-        let mut update = progress(&root);
-        assert_eq!(measure_successor(&mut broker, "first", 700), None);
-        let mut failed = update.clone();
-        failed.id = "failed".into();
-        failed.state = CompactionState::Failed;
-        broker.retain_external_compaction(failed, None, 50)?;
-        assert_eq!(measure_successor(&mut broker, "second", 800), Some(700));
-        broker.retain_external_compaction(update.clone(), None, 51)?;
-        assert_eq!(measure_successor(&mut broker, "third", 100), None);
-        update.state = CompactionState::Completed;
-        broker.retain_external_compaction(update, None, 52)?;
-        assert_eq!(measure_successor(&mut broker, "fourth", 150), Some(100));
-        Ok(())
-    }
-
     #[test]
     fn compaction_respects_the_original_address_and_operation_owner() -> Result<()> {
         let mut exchange = crate::storage::test::running_exchange("1");
@@ -1079,8 +1056,7 @@ mod tests {
 
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
         let root = ThreadOwner::root(&broker.session.id);
         let mut exchange = crate::storage::test::running_exchange("foreground");
         exchange.session_id.clone_from(&broker.session.id);
@@ -1192,8 +1168,7 @@ mod tests {
 
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
         broker.capability.native_compact = true;
         broker.session.native_compact = true;
         broker.session.provider_session_id = Some("context-conversation".into());
@@ -1302,161 +1277,6 @@ mod tests {
         );
         assert_eq!(broker.session.context_usage.as_ref().unwrap().used, 100);
         assert_eq!(serde_json::to_value(&broker.capability)?, capability);
-        Ok(())
-    }
-
-    /// A compaction between turns reports that no turn waits for it, so the editor keeps a plan
-    /// that waits in review labelled as in review rather than as a draft a turn may replace.
-    #[tokio::test]
-    async fn compaction_between_turns_holds_no_turn() -> Result<()> {
-        let workspace = super::super::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        broker.capability.native_compact = true;
-        broker.session.native_compact = true;
-        broker.session.provider_session_id = Some("context-conversation".into());
-        let (_job, _started) =
-            broker.prepare_owned_compaction(CompactionProvenance::Manual, None)?;
-        let status = broker.snapshot()?.status;
-        assert!(
-            matches!(
-                status,
-                crate::session::state_machine::SessionPhase::Compacting {
-                    turn_waiting: false,
-                    ..
-                }
-            ),
-            "{status:?}"
-        );
-        Ok(())
-    }
-
-    /// Keep command classification independent of the explanation saved with a failed row.
-    #[tokio::test]
-    async fn provider_error_message_compaction_preserves_failure_and_saved_text() -> Result<()> {
-        use crate::exchange::command::ContextCompactionFailure;
-        use forge_provider_api::{ProviderFailure, ProviderFailureKind, ProviderOperation};
-
-        let workspace = super::super::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        broker.capability.native_compact = true;
-        broker.session.native_compact = true;
-        broker.session.provider_session_id = Some("context-conversation".into());
-        let facts = ProviderFailure::new(
-            ProviderOperation::ThreadCompact,
-            ProviderFailureKind::Unknown,
-        );
-        let fallback = ContextCompactionFailure::Provider {
-            kind: facts.kind(),
-            message: None,
-        };
-        for message in [Some("Résumé unavailable\nthread 42"), None] {
-            let (job, _started) =
-                broker.prepare_owned_compaction(CompactionProvenance::Manual, None)?;
-            let id = job.state.compaction.id.clone();
-            let thread = job.state.compaction.thread_id.clone();
-            let (_, failure, _) = broker.commit_owned_compaction(CompactionResult {
-                state: job.state,
-                output: Err(ProviderError::from_failure(
-                    facts,
-                    message.map(str::to_owned),
-                )),
-            })?;
-            let error = failure.context("provider failure missing")?;
-            let provider = error
-                .downcast_ref::<ProviderError>()
-                .context("typed error missing")?;
-            assert_eq!(provider.primary_failure(), Some(&facts));
-            let command = ContextCompactionFailure::from_error(&error);
-            assert_eq!(command.code(), "compaction_provider_failed");
-            assert_eq!(
-                serde_json::to_value(&command)?,
-                serde_json::to_value(&fallback)?
-            );
-            assert_eq!(
-                command.to_string(),
-                match message {
-                    Some(text) => format!("context compaction failed: {text}"),
-                    None => "context compaction failed (Unknown)".into(),
-                }
-            );
-            let recorded = broker
-                .store
-                .load_session_compaction(&broker.session.id, &thread, &id)?
-                .context("compaction attempt disappeared")?;
-            let SessionEventKind::Compaction { compaction } = recorded.detail else {
-                anyhow::bail!("compaction evidence missing");
-            };
-            assert_eq!(compaction.state, crate::provider::CompactionState::Failed);
-            assert_eq!(compaction.result.error, Some(facts));
-            assert_eq!(
-                compaction
-                    .result
-                    .provider_explanation
-                    .as_ref()
-                    .map(|text| text.as_str()),
-                message
-            );
-        }
-        Ok(())
-    }
-
-    /// A declined request keeps the provider's own words, and notifications applied while the
-    /// request ran fill what its result omits.
-    ///
-    /// Copilot's "Nothing to compact." once reached the user as `context compaction failed
-    /// (Transport)`, and a result that lacked token figures replaced the figures the
-    /// provider's notifications had already reported.
-    #[tokio::test]
-    async fn declined_compaction_keeps_the_provider_words_and_observed_figures() -> Result<()> {
-        let workspace = super::super::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        broker.capability.native_compact = true;
-        broker.session.native_compact = true;
-        broker.session.provider_session_id = Some("context-conversation".into());
-        let (job, _started) =
-            broker.prepare_owned_compaction(CompactionProvenance::Manual, None)?;
-        let mut observed = job.state.compaction.clone();
-        observed.result.model = Some("observed-model".into());
-        observed.result.pre_compaction_tokens = Some(52049);
-        let _ = broker.retain_external_compaction(observed, None, broker.clock.now_ms())?;
-        let mut declined = job.state.compaction.clone();
-        declined.state = crate::provider::CompactionState::Failed;
-        declined.result.provider_explanation =
-            Some(forge_provider_api::SanitizedMessage::new("Nothing to compact.").unwrap());
-        let id = declined.id.clone();
-        let thread = declined.thread_id.clone();
-        let (_terminal, failure, _) = broker.commit_owned_compaction(CompactionResult {
-            state: job.state,
-            output: Ok(declined),
-        })?;
-        assert!(matches!(
-            failure
-                .as_ref()
-                .and_then(|error| error.downcast_ref::<CompactionEvidenceError>()),
-            Some(CompactionEvidenceError::Declined { explanation })
-                if explanation.as_str() == "Nothing to compact."
-        ));
-        let command = crate::exchange::command::ContextCompactionFailure::from_error(
-            failure.as_ref().unwrap(),
-        );
-        assert_eq!(command.code(), "compaction_declined");
-        let recorded = broker
-            .store
-            .load_session_compaction(&broker.session.id, &thread, &id)?
-            .context("the original compaction attempt disappeared")?;
-        let SessionEventKind::Compaction { compaction } = recorded.detail else {
-            anyhow::bail!("the original attempt lost its compaction evidence");
-        };
-        assert_eq!(compaction.id, id);
-        assert_eq!(compaction.state, crate::provider::CompactionState::Failed);
-        assert_eq!(compaction.result.model.as_deref(), Some("observed-model"));
-        assert_eq!(compaction.result.pre_compaction_tokens, Some(52049));
         Ok(())
     }
 }

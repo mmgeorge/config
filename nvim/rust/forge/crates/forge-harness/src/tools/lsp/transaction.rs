@@ -730,150 +730,58 @@ mod tests {
         serde_json::from_value(serde_json::json!({"operations": value})).unwrap()
     }
 
-    /// Keep checks excluded until the owning transaction is collected, including after commit.
-    #[test]
-    fn repository_reservation_covers_transaction_commit_and_collection() {
-        use crate::checks::{CheckPurpose, CheckReservation};
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("a"), b"old").unwrap();
-        let (scope, _lease, policy) = fixture(root.path());
-        let edits =
-            serde_json::json!([{"kind":"text","path":"a","before":"old","after":"new","edits":1}]);
-        let reader = CheckReservation::acquire(
-            &(root.path()).join("harness-state"),
-            root.path(),
-            CheckPurpose::Verify,
-        )
-        .unwrap();
-        assert!(matches!(
-            Transaction::prepare(&scope, &policy, prepared(edits.clone()), None),
-            Err(MutationError::Reservation(_))
-        ));
-        assert_eq!(fs::read(root.path().join("a")).unwrap(), b"old");
-        drop(reader);
-        let mut transaction = Transaction::prepare(&scope, &policy, prepared(edits), None).unwrap();
-        assert!(
-            CheckReservation::acquire(
-                &(root.path()).join("harness-state"),
-                root.path(),
-                CheckPurpose::Verify
-            )
-            .is_err()
-        );
-        transaction.commit().unwrap();
-        assert_eq!(fs::read(root.path().join("a")).unwrap(), b"new");
-        assert!(
-            CheckReservation::acquire(
-                &(root.path()).join("harness-state"),
-                root.path(),
-                CheckPurpose::Verify
-            )
-            .is_err()
-        );
-        drop(transaction);
-        assert!(
-            CheckReservation::acquire(
-                &(root.path()).join("harness-state"),
-                root.path(),
-                CheckPurpose::Verify
-            )
-            .is_ok()
-        );
-    }
-
-    /// Commit under the caller's reservation and return its slot only after durable publication.
-    #[test]
-    fn borrowed_mutation_suspends_parent_until_recording() -> anyhow::Result<()> {
-        use crate::workspace_lock::{RepositoryAccess, RepositoryReservation};
-        let root = tempfile::tempdir()?;
-        fs::write(root.path().join("a"), b"old")?;
-        let owner = RepositoryReservation::acquire(
-            &(root.path()).join("harness-state"),
-            root.path(),
-            RepositoryAccess::Write,
-        )?;
-        let parent = owner.scope();
-        let (scope, _lease, policy) = fixture(root.path());
-        let edits = prepared(serde_json::json!([
-            {"kind":"text","path":"a","before":"old","after":"new","edits":1}
-        ]));
-        let mut transaction = Transaction::prepare(&scope, &policy, edits, Some(&parent))?;
-        let publication = transaction.reservation();
-        assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
-        transaction.commit()?;
-        drop(transaction);
-        assert_eq!(fs::read(root.path().join("a"))?, b"new");
-        assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
-        publication.recorded()?;
-        let _resumed = parent.enter(root.path(), RepositoryAccess::Write)?;
-        assert!(
-            crate::checks::CheckReservation::acquire(
-                &(root.path()).join("harness-state"),
-                root.path(),
-                crate::checks::CheckPurpose::Verify
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-
     /// Parent revocation prevents a prepared descendant from applying its first disk change.
     #[test]
     fn revoked_borrow_rejects_commit_without_releasing_uncollected_work() -> anyhow::Result<()> {
         use crate::workspace_lock::{RepositoryAccess, RepositoryReservation};
-        let root = tempfile::tempdir()?;
-        fs::write(root.path().join("a"), b"old")?;
-        let owner = RepositoryReservation::acquire(
-            &(root.path()).join("harness-state"),
-            root.path(),
-            RepositoryAccess::Write,
-        )?;
-        let parent = owner.scope();
-        let (scope, _lease, policy) = fixture(root.path());
-        let edits = prepared(serde_json::json!([
-            {"kind":"text","path":"a","before":"old","after":"new","edits":1}
-        ]));
-        let mut transaction = Transaction::prepare(&scope, &policy, edits, Some(&parent))?;
-        drop(owner);
-        assert!(matches!(
-            transaction.commit(),
-            Err(MutationError::Reservation(_))
-        ));
-        assert_eq!(fs::read(root.path().join("a"))?, b"old");
-        assert!(
-            crate::checks::CheckReservation::acquire(
+        for revoked in [false, true] {
+            let root = tempfile::tempdir()?;
+            fs::write(root.path().join("a"), b"old")?;
+            let owner = RepositoryReservation::acquire(
                 &(root.path()).join("harness-state"),
                 root.path(),
-                crate::checks::CheckPurpose::Verify
-            )
-            .is_err()
-        );
-        drop(transaction);
-        let _reader = crate::checks::CheckReservation::acquire(
-            &(root.path()).join("harness-state"),
-            root.path(),
-            crate::checks::CheckPurpose::Verify,
-        )?;
+                RepositoryAccess::Write,
+            )?;
+            let parent = owner.scope();
+            let (scope, _lease, policy) = fixture(root.path());
+            let edits = prepared(serde_json::json!([
+                {"kind":"text","path":"a","before":"old","after":"new","edits":1}
+            ]));
+            let mut transaction = Transaction::prepare(&scope, &policy, edits, Some(&parent))?;
+            let publication = transaction.reservation();
+            assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
+            if !revoked {
+                transaction.commit()?;
+                drop(transaction);
+                assert_eq!(fs::read(root.path().join("a"))?, b"new");
+                assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
+                publication.recorded()?;
+                let _resumed = parent.enter(root.path(), RepositoryAccess::Write)?;
+                continue;
+            }
+            drop(publication);
+            drop(owner);
+            assert!(matches!(
+                transaction.commit(),
+                Err(MutationError::Reservation(_))
+            ));
+            assert_eq!(fs::read(root.path().join("a"))?, b"old");
+            assert!(
+                crate::checks::CheckReservation::acquire(
+                    &(root.path()).join("harness-state"),
+                    root.path(),
+                    crate::checks::CheckPurpose::Verify
+                )
+                .is_err()
+            );
+            drop(transaction);
+            let _reader = crate::checks::CheckReservation::acquire(
+                &(root.path()).join("harness-state"),
+                root.path(),
+                crate::checks::CheckPurpose::Verify,
+            )?;
+        }
         Ok(())
-    }
-
-    #[test]
-    fn denied_destination_leaves_prior_text_edit_untouched() {
-        let root = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("a"), b"old").unwrap();
-        let (scope, _lease, policy) = fixture(root.path());
-        let result = Transaction::prepare(
-            &scope,
-            &policy,
-            prepared(serde_json::json!([
-                {"kind":"text","path":"a","before":"old","after":"new","edits":1},
-                {"kind":"rename","old_path":"a","new_path":other.path().join("a")}
-            ])),
-            None,
-        );
-        assert!(matches!(result, Err(MutationError::PathDenied(_))));
-        assert_eq!(fs::read(root.path().join("a")).unwrap(), b"old");
     }
 
     #[test]
@@ -914,6 +822,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a"), b"old").unwrap();
         let (scope, _lease, mut policy) = fixture(root.path());
+        let other = tempfile::tempdir().unwrap();
+        let result = Transaction::prepare(
+            &scope,
+            &policy,
+            prepared(serde_json::json!([
+                {"kind":"text","path":"a","before":"old","after":"new","edits":1},
+                {"kind":"rename","old_path":"a","new_path":other.path().join("a")}
+            ])),
+            None,
+        );
+        assert!(matches!(result, Err(MutationError::PathDenied(_))));
+        assert_eq!(fs::read(root.path().join("a")).unwrap(), b"old");
         let edits =
             serde_json::json!([{"kind":"text","path":"a","before":"old","after":"new","edits":1}]);
         let mut transaction =

@@ -377,24 +377,3 @@ struct RawPlanRevisionSelection {
     source: PlanSelection,
     revision: u32,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::PlanSelection;
-
-    #[test]
-    fn plan_selection_codec_preserves_journal_fields_and_validates_authority()
-    -> serde_json::Result<()> {
-        let wire = concat!(
-            r#"{"id":"plan","session_id":"session","document_version":3,"model_revision":2,"#,
-            r#""user_revision":1,"state":"awaiting_review","accepted_revision":null,"#,
-            r#""review_digest":"captured","review_evidence":null}"#,
-        );
-        let selection: PlanSelection = serde_json::from_str(wire)?;
-        assert_eq!(serde_json::to_string(&selection)?, wire);
-
-        let invalid = wire.replace(r#""accepted_revision":null"#, r#""accepted_revision":0"#);
-        assert!(serde_json::from_str::<PlanSelection>(&invalid).is_err());
-        Ok(())
-    }
-}

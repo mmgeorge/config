@@ -1600,11 +1600,11 @@ fn transition_failure(error: anyhow::Error) -> TransitionFailure {
 mod tests {
     use crate::agent::{
         AgentCommit, AgentCoordinator, AgentOperation, AgentRequest, AgentSelection,
-        AgentSettlementDisposition, AgentSource, AgentWork, SpawnAgentRequest,
+        AgentSettlementDisposition, AgentSource, SpawnAgentRequest,
     };
 
-    /// Admit and launch one child task in a coordinator with no other work.
-    fn launched_child(coordinator: &AgentCoordinator) -> AgentWork {
+    /// Reserve one child before the launch decision or a quiescence fence.
+    fn reserve_child(coordinator: &AgentCoordinator) -> crate::agent::AgentAdmission {
         let spawn = SpawnAgentRequest {
             profile: Some("review".into()),
             access: None,
@@ -1631,7 +1631,7 @@ mod tests {
             access: Default::default(),
             approval_mode: crate::session::ApprovalMode::Ask,
         };
-        let admission = coordinator
+        coordinator
             .reserve_spawn(
                 &request,
                 &spawn,
@@ -1639,12 +1639,7 @@ mod tests {
                 "parent",
                 1,
             )
-            .expect("an idle coordinator admits one child");
-        let task = admission.task.clone();
-        match admission.commit(task).expect("the child admission commits") {
-            AgentCommit::Admitted(work) => work,
-            AgentCommit::Existing(_) => panic!("a new request reused an admission"),
-        }
+            .expect("an idle coordinator admits one child")
     }
 
     /// End child collection once the only child settled with failed cleanup.
@@ -1654,7 +1649,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn child_collection_ends_when_child_cleanup_failed() {
         let coordinator = AgentCoordinator::new("root".into());
-        let child = launched_child(&coordinator);
+        let admission = reserve_child(&coordinator);
+        let task = admission.task.clone();
+        let AgentCommit::Admitted(child) = admission.commit(task).unwrap() else {
+            panic!("a new request reused an admission");
+        };
         assert_eq!(coordinator.active_count(), 1);
         let mut changed = coordinator.activity();
         let collection = super::children_settled(&coordinator, &mut changed);
@@ -1688,41 +1687,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancel_collects_pending_children_without_execution_slots() {
         let coordinator = AgentCoordinator::new("root".into());
-        let spawn = SpawnAgentRequest {
-            profile: Some("review".into()),
-            access: None,
-            text: "bounded task".into(),
-        };
-        let request = AgentRequest {
-            selection: None,
-            operation_id: "queued-child".into(),
-            source: AgentSource::User,
-            operation: AgentOperation::Spawn(spawn.clone()),
-        };
-        let selection = AgentSelection {
-            builtin: None,
-            forked: false,
-            profile: "worker".into(),
-            instructions: String::new(),
-            provider: forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .expect("registry supplies a nonselectable fixture identity"),
-            model: "model".into(),
-            reasoning_effort: "low".into(),
-            context_window: None,
-            service_tier: crate::provider::ServiceTier::Standard,
-            access: Default::default(),
-            approval_mode: crate::session::ApprovalMode::Ask,
-        };
-        let admission = coordinator
-            .reserve_spawn(
-                &request,
-                &spawn,
-                crate::agent::PreparedAgentSpawn::fresh(selection),
-                "parent",
-                1,
-            )
-            .expect("an idle coordinator admits one child");
+        let admission = reserve_child(&coordinator);
         // A launch fence that begins between reservation and commit queues the task instead.
         let quiescence = coordinator.begin_quiescence();
         let task = admission.task.clone();

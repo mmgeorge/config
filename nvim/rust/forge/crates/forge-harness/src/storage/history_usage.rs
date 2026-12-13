@@ -1,8 +1,6 @@
 use anyhow::{Result, ensure};
 
 use crate::provider::ScopeOwner;
-#[cfg(test)]
-use forge_exchange::UsageMutation;
 use forge_provider_api::{TurnAddress, TurnUsageReport};
 
 use super::SqliteStore;
@@ -47,83 +45,6 @@ mod tests {
             store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         }
         Ok(exchange)
-    }
-
-    #[test]
-    fn session_token_spend_matches_editor_recording() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        for (owner, parent) in [
-            ("session", None),
-            ("child", Some("session")),
-            ("nested", Some("child")),
-            ("unrelated", None),
-        ] {
-            store.save_session(&super::super::test::session(owner, "D:/work"))?;
-            if let Some(parent) = parent {
-                store.connection().execute(
-                    "UPDATE session SET session_type = 4, parent_id = ?2 WHERE id = ?1",
-                    params![owner, parent],
-                )?;
-                store.connection().execute(
-                    "INSERT INTO subagent (session_id, profile, model_id, service_tier, source,
-                                          instructions, forked, reasoning_effort, approval_mode, write_access)
-                     VALUES (?1, 'worker', 'mock', 0, 'model', '', 0, 'medium', 'ask', 'read_only')",
-                    [owner],
-                )?;
-            }
-            store.save_agent_run(&crate::agent::Agent::primary(owner, 0))?;
-        }
-
-        for (owner, exchange_id, ordinal, input, output) in [
-            ("session", "main", 1, 52_000, Some(8_100)),
-            ("child", "first", 1, 20_000, Some(2_000)),
-            ("child", "follow-up", 2, 8_000, None),
-            ("nested", "nested", 1, 4_000, Some(2_300)),
-            ("unrelated", "other", 1, 18_000, Some(10_000)),
-        ] {
-            let mut exchange = super::super::test::running_exchange(exchange_id);
-            exchange.session_id = owner.into();
-            exchange.agent_id = forge_thread_identity::primary_agent_id(owner);
-            exchange.ordinal = ordinal;
-            store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-            let address = crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
-            start_usage_turn(&mut store, &mut exchange, &address, 30)?;
-            let report = TurnUsageReport::tokens(
-                UsageReportId::new("tokens")?,
-                None,
-                35,
-                Some(TokenUsage {
-                    input: Some(input),
-                    output,
-                    ..Default::default()
-                }),
-                None,
-                None,
-            )?;
-            let mutation = exchange
-                .metrics
-                .prepare_usage_report(&address, &report)?
-                .context("token report must add new accounting")?;
-            assert!(exchange.project_usage(mutation, 5));
-            finish_indexed_usage_turn(
-                &mut store,
-                &mut exchange,
-                &address,
-                crate::turn::TurnOutcome::Interrupted,
-                36,
-            )?;
-
-            let queued = crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
-            super::super::test::seed_event_turn_request(&store, &queued.scope, 40)?;
-        }
-
-        let result = serde_json::to_value(store.session_token_spend("session")?.report())?;
-        assert_eq!(result["total"][0]["count"], "84000");
-        assert_eq!(result["total"][1]["count"], "12400");
-        assert_eq!(result["subagents"][1]["partial"], true);
-        forge_protocol_fixtures::assert_matches_recording("session-token-spend.json", &result);
-        Ok(())
     }
 
     fn start_usage_turn(
@@ -192,66 +113,6 @@ mod tests {
                 _ => Authorization::Allow,
             }))
             .expect("install the transcript-read guard");
-    }
-
-    #[test]
-    fn settled_usage_applies_without_source_history() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        let mut exchange = usage_exchange(&mut store, "settled-usage")?;
-        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
-        start_usage_turn(&mut store, &mut exchange, &address, 30)?;
-        let report = TurnUsageReport::timing(UsageReportId::new("first")?, 48, 7);
-        assert!(matches!(
-            store.save_settled_usage(&exchange.session_id, &address, &report)?,
-            SettledUsage::Unresolved
-        ));
-
-        let outcome = crate::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        };
-        {
-            finish_indexed_usage_turn(&mut store, &mut exchange, &address, outcome, 44)?;
-        }
-        close_usage_exchange(&mut store, &mut exchange)?;
-        let SettledUsage::Committed {
-            exchange_id,
-            elapsed_ms,
-            mutation,
-            ..
-        } = store.save_settled_usage(&exchange.session_id, &address, &report)?
-        else {
-            anyhow::bail!("settled usage was not committed");
-        };
-        assert_eq!(exchange_id, exchange.id);
-        assert!(exchange.project_usage(*mutation, elapsed_ms));
-        let reopened = store
-            .load_exchange(&exchange.id)?
-            .context("settled exchange")?;
-        assert_eq!(
-            reopened.metrics.observed_elapsed_ms,
-            exchange.metrics.observed_elapsed_ms
-        );
-        assert_eq!(
-            reopened
-                .turn_by_address(&address)
-                .context("settled turn")?
-                .duration_ms(),
-            Some(7)
-        );
-
-        deny_transcript_reads(store.connection());
-        assert!(store.load_exchange(&exchange.id).is_err());
-        assert!(matches!(
-            store.save_settled_usage(&exchange.session_id, &address, &report)?,
-            SettledUsage::Duplicate
-        ));
-        let late = TurnUsageReport::timing(UsageReportId::new("second")?, 56, 2);
-        assert!(matches!(
-            store.save_settled_usage(&exchange.session_id, &address, &late)?,
-            SettledUsage::Committed { .. }
-        ));
-        Ok(())
     }
 
     #[test]
@@ -339,101 +200,6 @@ mod tests {
             store.save_settled_usage(&exchange.session_id, &target, &next,)?,
             SettledUsage::Duplicate
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn usage_stays_resident_until_settlement_and_reopens() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        let mut exchange = usage_exchange(&mut store, "usage")?;
-        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
-        start_usage_turn(&mut store, &mut exchange, &address, 30)?;
-        {
-            let reports: i64 = store.connection().query_row(
-                "SELECT count(*) FROM turn WHERE exchange_id = ?1 AND usage_reports_json <> '{}'",
-                [&exchange.id],
-                |row| row.get(0),
-            )?;
-            assert_eq!(
-                reports, 0,
-                "turn admission should not create accounting evidence"
-            );
-        }
-        let scope = address.scope.clone().into();
-        let observe = |exchange: &mut Exchange, report| -> Result<UsageMutation> {
-            let event = ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Usage(report),
-            };
-            let crate::exchange::ExchangeChange::Usage(edit) =
-                exchange.observe_provider_evidence(&scope, &event, 65, Vec::new())?
-            else {
-                anyhow::bail!("usage was not accepted");
-            };
-            Ok(edit)
-        };
-        let id = UsageReportId::new("first")?;
-        observe(
-            &mut exchange,
-            TurnUsageReport::tokens(
-                id.clone(),
-                None,
-                35,
-                Some(TokenUsage {
-                    output: Some(37),
-                    ..Default::default()
-                }),
-                Some(TokenUsage {
-                    output: Some(37),
-                    ..Default::default()
-                }),
-                Some(37),
-            )?,
-        )?;
-        observe(&mut exchange, TurnUsageReport::timing(id, 42, 7))?;
-        let saved_before: String = store.connection().query_row(
-            "SELECT usage_reports_json FROM turn WHERE id = ?1",
-            [address.scope.turn_id.as_str()],
-            |row| row.get(0),
-        )?;
-        assert_eq!(saved_before, "{}");
-        finish_indexed_usage_turn(
-            &mut store,
-            &mut exchange,
-            &address,
-            crate::turn::TurnOutcome::Interrupted,
-            65,
-        )?;
-        drop(store);
-
-        let reopened = SqliteStore::read_only(root.path())?;
-        let restored = reopened
-            .load_exchange(&exchange.id)?
-            .context("persisted usage owner")?;
-        assert_eq!(restored.usage(), exchange.usage());
-        assert_eq!(
-            restored.metrics.observed_elapsed_ms,
-            exchange.metrics.observed_elapsed_ms
-        );
-        let turn = restored
-            .turn_by_address(&address)
-            .context("restored turn")?;
-        assert_eq!(turn.usage().and_then(|usage| usage.output), Some(37));
-        assert_eq!(turn.duration_ms(), Some(7));
-        let baseline = serde_json::to_value(exchange.metrics.following_usage_baseline())?;
-        let read_baseline = || -> Result<_> {
-            let (id, following) = reopened
-                .following_session_metrics(&exchange.session_id)?
-                .context("usage predecessor")?;
-            assert_eq!(id, exchange.id);
-            Ok(serde_json::to_value(following)?)
-        };
-        assert_eq!(read_baseline()?, baseline);
-        deny_transcript_reads(reopened.connection());
-        assert!(reopened.load_exchange(&exchange.id).is_err());
-        assert_eq!(read_baseline()?, baseline);
         Ok(())
     }
 }

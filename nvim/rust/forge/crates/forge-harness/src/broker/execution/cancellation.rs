@@ -8,7 +8,10 @@ use crate::provider::InvocationScope;
 use anyhow::Result;
 
 /// Reject a stale selection even if the selected exchange is still resident.
-pub(in crate::broker) fn validate_target(current: Option<&Exchange>, selected: &Exchange) -> Result<()> {
+pub(in crate::broker) fn validate_target(
+    current: Option<&Exchange>,
+    selected: &Exchange,
+) -> Result<()> {
     anyhow::ensure!(
         current.is_some_and(|exchange| exchange.id == selected.id),
         "selected cancellation exchange changed"
@@ -31,9 +34,14 @@ pub(in crate::broker) fn pending_steering(
 }
 
 /// Reject a transfer if collection parked a different invocation.
-pub(in crate::broker) fn validate_restart(parked: &Exchange, scope: &InvocationScope) -> Result<()> {
+pub(in crate::broker) fn validate_restart(
+    parked: &Exchange,
+    scope: &InvocationScope,
+) -> Result<()> {
     anyhow::ensure!(
-        parked.id == scope.exchange_id.as_str() && parked.is_waiting() && owns_last_turn(parked, scope),
+        parked.id == scope.exchange_id.as_str()
+            && parked.is_waiting()
+            && owns_last_turn(parked, scope),
         "interrupted invocation no longer owns continuation"
     );
     Ok(())
@@ -59,5 +67,8 @@ pub(super) fn restores_prompt(transaction: &ForegroundTransaction) -> bool {
 
 /// Match the exact invocation even when a continuation reuses the exchange.
 fn owns_last_turn(exchange: &Exchange, scope: &InvocationScope) -> bool {
-    exchange.turn.last().is_some_and(|turn| &turn.provider().scope == scope)
+    exchange
+        .turn
+        .last()
+        .is_some_and(|turn| &turn.provider().scope == scope)
 }

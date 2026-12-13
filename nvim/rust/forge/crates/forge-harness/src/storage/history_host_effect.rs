@@ -103,30 +103,33 @@ mod tests {
             deny_selects(&store)?;
             record(&mut exchange, &mut store, &first)?;
             allow_selects(&store)?;
-            let start = crate::exchange::fixture::start(&mut exchange, &scope,
-                    &forge_provider_api::ProviderEvent::Turn {
-                        thread_id: address.thread_id.clone(),
-                        turn_id: address.turn_id.clone(),
-                        event: forge_provider_api::TurnEvent::Started(
-                            forge_provider_api::turn::TurnStarted::new(30),
-                        ),
-                    })?
-                .context("fixture turn did not start")?;
+            let start = crate::exchange::fixture::start(
+                &mut exchange,
+                &scope,
+                &forge_provider_api::ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: forge_provider_api::TurnEvent::Started(
+                        forge_provider_api::turn::TurnStarted::new(30),
+                    ),
+                },
+            )?
+            .context("fixture turn did not start")?;
             assert!(store.save_native_turn_start(&exchange, &start, &[])?);
-            let tool = crate::exchange::fixture::lifecycle(exchange
-                .observe_provider_evidence(
-                    &scope,
-                    &forge_provider_api::ProviderEvent::Item {
-                        thread_id: address.thread_id.clone(),
-                        turn_id: address.turn_id.clone(),
-                        item_id: ItemId::new("native")?,
-                        event: forge_provider_api::ItemEvent::Started(ItemStart::CommandExecution(
-                            descriptor,
-                        )),
-                    },
-                    40,
-                    Vec::new(),
-                )?).context("fixture tool did not start")?;
+            let tool = crate::exchange::fixture::lifecycle(exchange.observe_provider_evidence(
+                &scope,
+                &forge_provider_api::ProviderEvent::Item {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    item_id: ItemId::new("native")?,
+                    event: forge_provider_api::ItemEvent::Started(ItemStart::CommandExecution(
+                        descriptor,
+                    )),
+                },
+                40,
+                Vec::new(),
+            )?)
+            .context("fixture tool did not start")?;
             assert!(store.save_addressed_item_admission(&exchange, None, Some(&tool))?);
         }
         record(&mut exchange, &mut store, &last)?;

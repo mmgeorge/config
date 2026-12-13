@@ -303,6 +303,12 @@ mod test {
             arguments: serde_json::json!({"summary":"Finish the old goal"}).into(),
             task_permit: None,
         };
+        let decoded: ControlToolInvocation = serde_json::from_value(serde_json::json!({
+            "name":"goal_complete", "arguments":{"summary":"untrusted"},
+            "task_permit":{"revision":controller.current()?.unwrap().revision},
+            "call_id":"forged-model-identity",
+        }))?;
+        assert!(decoded.task_permit.is_none() && decoded.call_id.is_none());
         let mut running = Box::pin(executor.execute(invocation()));
         let mut queued = Box::pin(executor.execute(invocation()));
         assert!(futures_util::poll!(running.as_mut()).is_pending());
@@ -321,6 +327,7 @@ mod test {
             )?
             .unwrap();
         checkpoint.complete(Ok(()));
+        checkpoint.complete(Err(crate::checkpoint::CheckpointGateError::OwnerEnded));
         let running = running.await?.result.unwrap_err();
         let queued = queued.await.unwrap_err();
         // The running call loses its task authority when it commits. The queued call reaches its
@@ -340,6 +347,13 @@ mod test {
             refused.is::<crate::tools::invocation::TaskReplaced>()
                 && refused.to_string().contains("the goal \"Replacement\""),
             "{refused}"
+        );
+        let failed = crate::checkpoint::ToolGate::new();
+        failed.complete(Err(crate::checkpoint::CheckpointGateError::Persistence));
+        failed.complete(Ok(()));
+        assert_eq!(
+            failed.wait().await,
+            Err(crate::checkpoint::CheckpointGateError::Persistence)
         );
         let mut fresh = ControlTurnContext::inactive(PromptMode::Chat);
         fresh.bind_test_task_controller(controller.clone());

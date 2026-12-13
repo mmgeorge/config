@@ -49,7 +49,9 @@ impl ConversationRewind {
 
 impl HarnessBroker {
     /// Describe this session's provider for the shared conversation rewind rule.
-    pub(in crate::broker) fn rewind_provider(&self) -> Result<crate::exchange::rollback::RewindProvider<'_>> {
+    pub(in crate::broker) fn rewind_provider(
+        &self,
+    ) -> Result<crate::exchange::rollback::RewindProvider<'_>> {
         Ok(crate::exchange::rollback::RewindProvider {
             label: &self.session.provider_label,
             capability: &self.capability,
@@ -227,8 +229,7 @@ mod tests {
     fn rewind_uses_the_latest_session_compaction_that_may_have_replaced_history() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
-        let mut broker =
-            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut broker = crate::broker::test::fixture_broker(workspace.path(), data.path());
         let session_id = broker.session.id.clone();
         let thread_id = crate::provider::ThreadOwner::root(&session_id)
             .thread_id()

@@ -160,33 +160,6 @@ mod tests {
     }
 
     #[test]
-    fn indexed_start_during_collection_preserves_the_frozen_clock() -> Result<()> {
-        use super::super::test::{running_exchange, seed_event_turn_request, session};
-        use crate::exchange::ExchangeCollection;
-
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&session("session", "D:/work"))?;
-        let mut exchange = running_exchange("1");
-        store.save_event_exchange_opening(&exchange)?;
-        let address = crate::storage::test::indexed_turn_address(&exchange, "1");
-        seed_event_turn_request(&store, &address.scope, 10)?;
-        exchange.collection = Some(ExchangeCollection::Pending);
-        exchange.cancellation_requested = true;
-        exchange.pause(20);
-        let frozen_clock = exchange.clock;
-
-        let start = observe_start(&mut exchange, "1", 30)?;
-        exchange.cancellation_requested = start.previous_cancellation_requested;
-        assert!(store.save_native_turn_start(&exchange, &start, &[])?);
-        assert!(store.event_native_start_replay(&exchange.session_id, &start.address, 30)?);
-        assert_eq!(exchange.collection, Some(ExchangeCollection::Pending));
-        assert!(exchange.cancellation_requested);
-        assert_eq!(exchange.clock, frozen_clock);
-        Ok(())
-    }
-
-    #[test]
     fn native_start_and_pending_acceptance_rollback_together() -> Result<()> {
         use super::super::pending_messages::{PendingMessage, load_for_recipient};
 
@@ -231,60 +204,6 @@ mod tests {
         assert!(store.save_native_turn_start(&exchange, &start, &pending)?);
         assert!(store.event_native_start_replay(&exchange.session_id, &start.address, 40)?);
         assert!(load_for_recipient(&store.connection, &exchange.session_id)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn addressed_turn_start_requires_the_committed_predecessor() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("1");
-
-        {
-            store.save_event_exchange_opening(&exchange)?;
-            let address = crate::storage::test::indexed_turn_address(&exchange, "1");
-            super::super::test::seed_event_turn_request(&store, &address.scope, 39)?;
-        }
-        let first = observe_start(&mut exchange, "1", 40)?;
-        {
-            assert!(store.save_native_turn_start(&exchange, &first, &[])?);
-            let result = forge_provider_api::TurnResult::new(
-                crate::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                },
-                45,
-                None,
-                Vec::new(),
-                Vec::new(),
-                None,
-            )?;
-            let completed =
-                crate::provider::test_support::completed_turn(first.address.scope.clone(), result)?;
-            let terminal = exchange
-                .prepare_terminal_turn(&first.address, &completed, 45)?
-                .context("preceding terminal evidence")?;
-            exchange.apply_terminal_turn(&terminal);
-
-            let second = observe_start(&mut exchange, "2", 50)?;
-            let failure = store
-                .save_native_turn_start(&exchange, &second, &[])
-                .unwrap_err();
-            assert!(format!("{failure:#}").contains("native start lost its admitted turn"));
-            assert!(!store.event_native_start_replay(&exchange.session_id, &second.address, 50)?);
-            exchange.restore_native_turn_start(&second);
-            store.save_terminal_turn(&exchange, &terminal, &[])?;
-            super::super::test::seed_event_turn_request(&store, &second.address.scope, 49)?;
-        }
-        let second = observe_start(&mut exchange, "2", 50)?;
-        assert!(store.save_native_turn_start(&exchange, &second, &[])?);
-        let durable = store
-            .load_exchange(&exchange.id)?
-            .context("durable exchange")?;
-        assert_eq!(durable.turn.len(), 2);
-        assert_eq!(durable.turn[0].provider(), &first.address);
-        assert_eq!(durable.turn[1].provider(), &second.address);
         Ok(())
     }
 }

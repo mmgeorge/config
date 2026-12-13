@@ -20,8 +20,6 @@ use std::{
 };
 
 use super::ConfigureChecks;
-#[cfg(test)]
-use forge_checks::request::CheckHelper;
 enum DefinitionEdit {
     Replace {
         request: ConfigureChecks,
@@ -1122,78 +1120,5 @@ impl CheckSupervisor {
             self.publish(&run, sink).await?;
         }
         self.catalog(None)
-    }
-}
-
-#[cfg(test)]
-mod review_tests {
-    use super::*;
-
-    #[test]
-    fn definition_replacement_preserves_ignored_entries() -> Result<()> {
-        let original = json!([
-            {"name":"old","builtin":"rust-nextest"},
-            {"name":"hidden","builtin":"rust-nextest","ignore":true}
-        ]);
-        let config = |name| -> Result<_> {
-            Ok(ConfigureChecks {
-                expected_revision: String::new(),
-                config: serde_json::from_value(json!([{"name":name,"builtin":"rust-nextest"}]))?,
-                helpers: Vec::new(),
-            })
-        };
-        let ignored = std::collections::BTreeSet::from(["hidden".into()]);
-        assert_eq!(visible_checks(&original, &ignored), json!([original[0]]));
-        let replacement = config("new")?.replacement(&original, &ignored)?;
-        assert_eq!(replacement[0]["name"], "new");
-        assert_eq!(
-            replacement[1],
-            json!({"name":"hidden","builtin":"rust-nextest"})
-        );
-        assert!(config("hidden")?.replacement(&original, &ignored).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn check_approval_review_matches_editor_recording() -> Result<()> {
-        let workspace = tempfile::tempdir()?;
-        let original = json!({"checks":[{"name":"lua-test","command":{"type":"test","run":{"select":[
-            {"type":"all","argv":["nu","tests.nu"]},
-            {"type":"file","argv":["nu","tests.nu","{path}"]}
-        ]}}}]});
-        std::fs::write(
-            workspace.path().join(".forge.json"),
-            serde_json::to_vec(&original)?,
-        )?;
-        let mut proposed = original["checks"].clone();
-        proposed[0]["command"]["run"]["select"][0]["argv"] =
-            json!(["nu", "tests.nu", "--partition", "non-host"]);
-        let request = ConfigureChecks {
-            expected_revision: crate::plan::digest(&serde_json::to_vec(&original)?),
-            config: serde_json::from_value(proposed)?,
-            helpers: vec![CheckHelper {
-                path: ".forge/checks/example.nu".into(),
-                source: "print 'ready'\n".into(),
-                expected_digest: None,
-            }],
-        };
-        let directory = workspace.path().join(".forge");
-        let detail = request.review(workspace.path(), &directory, &Default::default())?;
-        assert!(detail.contains("Raw configuration diff"));
-        assert!(detail.contains("--partition"));
-        assert!(detail.contains(".forge/checks/example.nu"));
-        assert_eq!(
-            super::super::config::read_document(workspace.path())?,
-            original
-        );
-        assert!(!workspace.path().join(".forge/checks/example.nu").exists());
-        let mut stale = request;
-        stale.expected_revision = "stale".into();
-        assert!(
-            stale
-                .review(workspace.path(), &directory, &Default::default())
-                .is_err()
-        );
-        Ok(())
     }
 }

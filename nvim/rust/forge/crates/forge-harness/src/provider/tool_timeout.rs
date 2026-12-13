@@ -849,51 +849,6 @@ mod tests {
         )
     }
 
-    /// Hold a previously admitted callback through approval and actual tool completion.
-    #[tokio::test]
-    async fn write_scope_drain_closes_new_calls_and_preserves_admitted_work() -> Result<()> {
-        use forge_provider_api::permissions::PermissionSubject;
-
-        let watchdog = Arc::new(watchdog()?);
-        let tool = address("approved");
-        let subject = PermissionSubject::Tool(tool.item_id.clone());
-        let mut existing = watchdog
-            .permission_call(&tool.turn.scope, &subject)?
-            .unwrap();
-        let drain = watchdog.drain_write_scope()?;
-        assert!(
-            watchdog
-                .permission_call(&tool.turn.scope, &subject)?
-                .is_none()
-        );
-        let mut settled = Box::pin(drain.settled());
-        assert!(futures_util::poll!(settled.as_mut()).is_pending());
-        existing.allow();
-        drop(existing);
-        assert!(futures_util::poll!(settled.as_mut()).is_pending());
-        watchdog.observe(&requested(&tool, TestTool::Tool, serde_json::json!({})))?;
-        watchdog.observe(&item(
-            &tool,
-            ItemEvent::Completed(ItemCompletion::ToolCall(
-                forge_provider_api::ToolCompletion {
-                    outcome: forge_provider_api::ToolOutcome::Succeeded,
-                    descriptor: None,
-                    output: None,
-                    changes: Default::default(),
-                },
-            )),
-        ))?;
-        assert!(futures_util::poll!(settled.as_mut()).is_ready());
-        drop(settled);
-        drop(drain);
-        assert!(
-            watchdog
-                .permission_call(&tool.turn.scope, &subject)?
-                .is_some()
-        );
-        Ok(())
-    }
-
     /// Publish one approval transition scoped to `address`'s tool item.
     fn approval(address: &ToolAddress, request_id: &str, transition: &str) -> HarnessEvent {
         let request_id = crate::provider::ApprovalRequestId::new(request_id).unwrap();
@@ -954,82 +909,22 @@ mod tests {
         ))
     }
 
-    /// Time spent waiting for approval does not count toward the tool's deadline.
-    ///
-    /// The deadline keeps the time it had left when the approval opened and resumes only after
-    /// every approval for the tool resolves, whether by decision or cancellation.
-    #[tokio::test(start_paused = true)]
-    async fn approval_suspends_its_tool_deadline_until_every_approval_resolves() -> Result<()> {
-        let watchdog = watchdog()?;
-        let command = address("command");
-        start_command(&watchdog, &command)?;
-        tokio::time::advance(Duration::from_millis(400)).await;
-        watchdog.observe(&approval(&command, "first", "requested"))?;
-        watchdog.observe(&approval(&command, "second", "requested"))?;
-        let mut pending = Box::pin(watchdog.expired());
-        tokio::time::advance(Duration::from_secs(60)).await;
-        assert!(
-            futures_util::poll!(pending.as_mut()).is_pending(),
-            "a pending approval let the tool deadline expire"
-        );
-        watchdog.observe(&approval(&command, "first", "resolved"))?;
-        tokio::time::advance(Duration::from_secs(60)).await;
-        assert!(
-            futures_util::poll!(pending.as_mut()).is_pending(),
-            "the deadline resumed while another approval was pending"
-        );
-        watchdog.observe(&approval(&command, "second", "cancelled"))?;
-        tokio::time::advance(Duration::from_millis(500)).await;
-        assert!(
-            futures_util::poll!(pending.as_mut()).is_pending(),
-            "the resumed deadline lost the time it had left"
-        );
-        tokio::time::advance(Duration::from_millis(200)).await;
-        assert_eq!(pending.await?.unwrap().address, command);
-        Ok(())
-    }
-
-    /// A tool whose deadline was armed before its start event still expires under its own title.
-    ///
-    /// An approval or execution report can reach the watchdog before the item's start, which
-    /// armed the deadline under the item identifier. The start kept that placeholder, so the
-    /// expiry read "Stopped: `25781846-…` exceeded its 15s tool timeout".
-    #[tokio::test(start_paused = true)]
-    async fn early_deadline_takes_the_title_from_the_item_start() -> Result<()> {
-        for early in ["approval", "execution"] {
-            let watchdog = watchdog()?;
-            let command = address("command");
-            watchdog.observe(&match early {
-                "approval" => approval(&command, "first", "requested"),
-                _ => item(
-                    &command,
-                    ItemEvent::Tool {
-                        event: ToolItemEvent::ExecutionStarted,
-                    },
-                ),
-            })?;
-            watchdog.observe(&item(
-                &command,
-                ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
-                    semantics: Default::default(),
-                    name: "shell".into(),
-                    title: "sleep 45sec".into(),
-                    arguments: InspectableArguments::new(serde_json::json!({})),
-                })),
-            ))?;
-            if early == "approval" {
-                watchdog.observe(&approval(&command, "first", "resolved"))?;
-            }
-            tokio::time::advance(Duration::from_secs(2)).await;
-            let expired = watchdog.expired().await?.unwrap();
-            assert_eq!(expired.record(0).title, "sleep 45sec", "armed by {early}");
-        }
-        Ok(())
-    }
-
     /// User waits and owner-timed discovery do not disable unrelated tool deadlines.
     #[tokio::test(start_paused = true)]
     async fn waiting_questions_do_not_expire_but_other_tools_do() -> Result<()> {
+        let question = address("question_ask");
+        let planning = watchdog()?.for_turn_mode(crate::provider::PromptMode::Plan);
+        planning.observe(&requested(&question, TestTool::Tool, serde_json::json!({})))?;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let pending = std::pin::pin!(planning.expired());
+        assert!(
+            futures_util::poll!(pending).is_pending(),
+            "a waiting planning question expired"
+        );
+        let chat = watchdog()?;
+        chat.observe(&requested(&question, TestTool::Tool, serde_json::json!({})))?;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(chat.expired().await?.unwrap().address, question);
         let watchdog = watchdog()?;
         for (name, arguments) in [
             ("question_ask", serde_json::json!({"wait":true})),
@@ -1050,27 +945,28 @@ mod tests {
         let command = address("command");
         start_command(&watchdog, &command)?;
         watchdog.observe(&approval(&address("other"), "other", "requested"))?;
-        assert_eq!(pending.await?.unwrap().address, command);
-        Ok(())
-    }
-
-    /// A planning turn's question waits for its answer without a deadline, as a planning
-    /// question always does, while the same call in a chat turn returns at once and keeps one.
-    #[tokio::test(start_paused = true)]
-    async fn planning_questions_wait_without_a_deadline() -> Result<()> {
-        let question = address("question_ask");
-        let planning = watchdog()?.for_turn_mode(crate::provider::PromptMode::Plan);
-        planning.observe(&requested(&question, TestTool::Tool, serde_json::json!({})))?;
-        tokio::time::advance(Duration::from_secs(10)).await;
-        let pending = std::pin::pin!(planning.expired());
+        tokio::time::advance(Duration::from_millis(400)).await;
+        watchdog.observe(&approval(&command, "first", "requested"))?;
+        watchdog.observe(&approval(&command, "second", "requested"))?;
+        tokio::time::advance(Duration::from_secs(60)).await;
         assert!(
-            futures_util::poll!(pending).is_pending(),
-            "a waiting planning question expired"
+            futures_util::poll!(pending.as_mut()).is_pending(),
+            "a pending approval let the tool deadline expire"
         );
-        let chat = watchdog()?;
-        chat.observe(&requested(&question, TestTool::Tool, serde_json::json!({})))?;
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(chat.expired().await?.unwrap().address, question);
+        watchdog.observe(&approval(&command, "first", "resolved"))?;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(
+            futures_util::poll!(pending.as_mut()).is_pending(),
+            "the deadline resumed while another approval was pending"
+        );
+        watchdog.observe(&approval(&command, "second", "cancelled"))?;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(
+            futures_util::poll!(pending.as_mut()).is_pending(),
+            "the resumed deadline lost the time it had left"
+        );
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert_eq!(pending.await?.unwrap().address, command);
         Ok(())
     }
 }

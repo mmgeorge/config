@@ -19,8 +19,7 @@ use forge_buffer::{
 };
 use forge_protocol::outbound::{self, MessageSender};
 use forge_provider_api::{
-    InspectableArguments, ItemId, ProviderFailureKind, ToolDescriptor, ToolOutcome,
-    TurnUsageReport, UsageReportId,
+    InspectableArguments, ItemId, ToolDescriptor, ToolOutcome, TurnUsageReport, UsageReportId,
     testing::{
         TestHoldId, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
         TestToolEvent,
@@ -38,64 +37,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{sync::Notify, task::JoinHandle};
-
-/// Show a failed turn's explanation once after the host settles the exchange.
-#[tokio::test]
-async fn provider_error_message_survives_exchange_close() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let fixture = Box::pin(LiveHistoryFixture::start(initialize(&root, "mock"))).await?;
-    let database = fixture.database()?;
-    let message = "The amber ledger declined revision Ω42.";
-    fixture
-        .script_terminal(
-            vec![],
-            TestPromptTerminal::FailedWithMessage {
-                kind: ProviderFailureKind::Unknown,
-                message: message.into(),
-            },
-        )
-        .await?;
-    fixture.submit("first", "First question").await?;
-    let exchange = fixture.wait_for_started_exchange(&database).await?;
-    wait_for_close(&database, exchange).await?;
-    while fixture.controller.coordinator.execution.available_permits() == 0 {
-        tokio::task::yield_now().await;
-    }
-    let snapshot = fixture.snapshot().await?;
-    let live = snapshot
-        .block
-        .iter()
-        .flat_map(|block| block.text.rows())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(live.matches(message).count(), 1, "{live}");
-    let saved = fixture.saved_exchange_text(exchange)?;
-    assert_eq!(saved.matches(message).count(), 1, "{saved}");
-
-    fixture
-        .script(vec![TestPromptStep::Message {
-            content: TestMessageContent::Response,
-            text: "Second answer.".into(),
-        }])
-        .await?;
-    fixture.submit("second", "Second question").await?;
-    fixture.wait_for_text("Second answer.").await?;
-    let second: i64 = database.query_row(
-        "SELECT id FROM exchange WHERE session_id = ?1 AND id > ?2 ORDER BY id LIMIT 1",
-        params![fixture.session, exchange],
-        |row| row.get(0),
-    )?;
-    wait_for_close(&database, second).await?;
-    let saved = fixture.saved_exchange_text(second)?;
-    assert!(saved.contains("Second answer."), "{saved}");
-    assert!(!saved.contains(message), "{saved}");
-    let history = crate::storage::SqliteStore::read_only(&fixture.controller.data_root)?
-        .list_exchange(&fixture.session)?;
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[0].state(), crate::exchange::ExchangeState::Failed);
-    assert_eq!(history[1].state(), crate::exchange::ExchangeState::Complete);
-    fixture.finish().await
-}
 
 /// Revealing hidden usage shows the current measurement. Later reports update it
 /// even before the next message, and estimates never replace the recorded endpoints.
@@ -217,122 +158,6 @@ async fn context_growth_reaches_live_and_reopened_exchange() -> Result<()> {
             );
         }
     }
-    fixture.finish().await
-}
-
-/// Keep completed source visible across a later prose append in the same message.
-#[tokio::test]
-async fn streaming_prose_preserves_completed_fence() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let workspace = crate::broker::test::git_repository();
-    let mut request = initialize(&root, "mock");
-    request.workspace = workspace.path().to_string_lossy().into_owned();
-    let fixture = Box::pin(LiveHistoryFixture::start(request)).await?;
-    let incomplete = TestHoldId::new("incomplete")?;
-    let code = TestHoldId::new("code")?;
-    let prose = TestHoldId::new("prose")?;
-    fixture
-        .script(vec![
-            TestPromptStep::UnclassifiedMessageStart {
-                item: "answer".into(),
-                text: "Intro\n\n```rust\nfn sta".into(),
-            },
-            TestPromptStep::Barrier {
-                id: incomplete.clone(),
-            },
-            TestPromptStep::MessageDelta {
-                item: "answer".into(),
-                text: "ble() {}".into(),
-            },
-            TestPromptStep::MessageDelta {
-                item: "answer".into(),
-                text: "\n```\n\nMore".into(),
-            },
-            TestPromptStep::Barrier { id: code.clone() },
-            TestPromptStep::MessageDelta {
-                item: "answer".into(),
-                text: " prose".into(),
-            },
-            TestPromptStep::Barrier { id: prose.clone() },
-            TestPromptStep::MessageCompletion {
-                item: "answer".into(),
-                content: TestMessageContent::Response,
-            },
-        ])
-        .await?;
-    fixture.submit("fence-input", "Show code").await?;
-    fixture.wait(&incomplete).await?;
-    fixture.wait_for_text("fn sta").await?;
-    let pending = fixture.snapshot().await?;
-    let partial = pending
-        .block
-        .iter()
-        .find(|block| block.text.rows().any(|row| row.contains("fn sta")))
-        .context("missing partial fence")?;
-    assert!(partial.metadata.visible_decoration.is_empty());
-    assert!(!partial.text.rows().any(|row| row.contains("Intro")));
-    fixture.release(&incomplete).await?;
-    fixture.wait(&code).await?;
-    fixture.wait_for_text("More").await?;
-    let initial = fixture.snapshot().await?;
-    let sync = Box::pin(fixture.service.document(
-        Some(fixture.session.clone()),
-        PresentationRequest::Sync {
-            document: fixture.document.clone(),
-            revision: initial.revision,
-        },
-        &fixture.sink,
-    ))
-    .await?;
-    assert_eq!(sync["syntax_pending"], false);
-    let before = loop {
-        let snapshot = fixture.snapshot().await?;
-        if snapshot.block.iter().any(|block| {
-            block.text.rows().any(|row| row.contains("fn stable"))
-                && !block.metadata.visible_decoration.is_empty()
-        }) {
-            break snapshot;
-        }
-        tokio::task::yield_now().await;
-    };
-    let fence = before
-        .block
-        .iter()
-        .find(|block| block.text.rows().any(|row| row.contains("fn stable")))
-        .context("missing fence")?;
-    assert!(!fence.metadata.visible_decoration.is_empty());
-    assert_eq!(partial.id, fence.id);
-    fixture.release(&code).await?;
-    fixture.wait(&prose).await?;
-    fixture.wait_for_text("More prose").await?;
-    let after = fixture.snapshot().await?;
-    let current = after
-        .block
-        .iter()
-        .find(|block| block.id == fence.id)
-        .context("lost fence")?;
-    assert_eq!(
-        current.metadata.visible_decoration,
-        fence.metadata.visible_decoration
-    );
-    assert_eq!(current.text, fence.text);
-    let sync = Box::pin(fixture.service.document(
-        Some(fixture.session.clone()),
-        PresentationRequest::Sync {
-            document: fixture.document.clone(),
-            revision: before.revision,
-        },
-        &fixture.sink,
-    ))
-    .await?;
-    assert!(sync["snapshot"].is_null());
-    let patch = sync["patch"].to_string();
-    assert!(patch.contains("prose"), "{patch}");
-    assert!(
-        !patch.contains("fn stable") && !patch.contains("@keyword"),
-        "{patch}"
-    );
-    fixture.release(&prose).await?;
     fixture.finish().await
 }
 
@@ -535,99 +360,6 @@ async fn resident_exchange() -> Result<()> {
     })).await;
     fixture.disarm().await?;
     outcome?;
-    fixture.finish().await
-}
-
-/// Save the completed answer and admit the next prompt when only checkpoint storage fails.
-#[tokio::test]
-async fn closing_checkpoint_failure_does_not_block_the_next_prompt() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let workspace = tempfile::tempdir()?;
-    forge_git::test_support::init_repository(workspace.path());
-    forge_git::test_support::set_identity(workspace.path());
-    std::fs::write(workspace.path().join("seed.txt"), "before\n")?;
-    forge_git::test_support::stage_and_commit(workspace.path(), &["seed.txt"], "Seed");
-    crate::checks::configure_fixture(workspace.path());
-    let mut request = initialize(&root, "mock");
-    request.workspace = workspace.path().to_string_lossy().into_owned();
-    let fixture = Box::pin(LiveHistoryFixture::start(request)).await?;
-    let database = fixture.database()?;
-    let hold = TestHoldId::new("before-closing-checkpoint")?;
-    fixture
-        .script(vec![
-            TestPromptStep::Barrier { id: hold.clone() },
-            TestPromptStep::Message {
-                content: TestMessageContent::Response,
-                text: "First answer.".into(),
-            },
-        ])
-        .await?;
-    fixture.submit("first", "First question").await?;
-    fixture.wait(&hold).await?;
-    let exchange = fixture.wait_for_started_exchange(&database).await?;
-    loop {
-        let baseline: bool = database.query_row(
-            "SELECT baseline_checkpoint_id IS NOT NULL FROM exchange WHERE id = ?1",
-            [exchange],
-            |row| row.get(0),
-        )?;
-        if baseline {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    std::fs::write(workspace.path().join("seed.txt"), "after\n")?;
-    database.execute_batch(
-        "CREATE TRIGGER reject_closing_checkpoint BEFORE UPDATE OF closing_checkpoint_id ON exchange
-         WHEN NEW.closing_checkpoint_id IS NOT NULL
-         BEGIN SELECT RAISE(ABORT, 'test refused closing checkpoint'); END;",
-    )?;
-    fixture.release(&hold).await?;
-    SelectAudit::default()
-        .observe(
-            &fixture.errors,
-            Box::pin(async {
-                loop {
-                    let (closed, failed): (bool, bool) = database.query_row(
-                        "SELECT closed_at_ms IS NOT NULL,
-                 COALESCE(json_extract(close_intent_json, '$.outcome') = 'failed', FALSE)
-                 FROM exchange WHERE id = ?1",
-                        [exchange],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
-                    assert!(
-                        !failed,
-                        "the checkpoint failure prevented the successful exchange close"
-                    );
-                    if closed {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-                let (state, after, diagnostic): (i64, Option<String>, String) = database.query_row(
-            "SELECT state, closing_checkpoint_id, close_diagnostic FROM exchange WHERE id = ?1",
-            [exchange],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-                assert_eq!(state, 3);
-                assert!(after.is_none());
-                assert!(
-                    diagnostic.contains("test refused closing checkpoint"),
-                    "{diagnostic}"
-                );
-                database.execute_batch("DROP TRIGGER reject_closing_checkpoint")?;
-                fixture
-                    .script(vec![TestPromptStep::Message {
-                        content: TestMessageContent::Response,
-                        text: "Second answer.".into(),
-                    }])
-                    .await?;
-                fixture.submit("second", "Second question").await?;
-                fixture.wait_for_text("Second answer.").await?;
-                Ok(())
-            }),
-        )
-        .await?;
     fixture.finish().await
 }
 
@@ -1049,10 +781,6 @@ impl LiveHistoryFixture {
     }
 
     /// Render committed rows from a fresh reader without replaying session events.
-    fn saved_exchange_text(&self, exchange: i64) -> Result<String> {
-        self.saved_exchange_with_display(exchange, Default::default())
-    }
-
     fn saved_exchange_with_display(
         &self,
         exchange: i64,

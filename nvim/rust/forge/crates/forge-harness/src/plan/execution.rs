@@ -116,13 +116,8 @@ mod tests {
             ("config.json".into(), "{\"enabled\":true}\n".into()),
         ]))
         .unwrap();
-        assert_eq!(
-            crate::plan::execution::scan_progress(&design, workspace.path())
-                .unwrap()
-                .missing
-                .len(),
-            2
-        );
+        let missing = scan_progress(&design, workspace.path()).unwrap().missing;
+        assert_eq!(missing, ["config.json", "main.rs"]);
         std::fs::write(workspace.path().join("main.rs"), "fn run() {}\n").unwrap();
         std::fs::write(workspace.path().join("config.json"), "{\"enabled\":true}\n").unwrap();
         assert!(
@@ -131,24 +126,20 @@ mod tests {
                 .conforms()
         );
         std::fs::write(workspace.path().join("main.rs"), "fn run( broken").unwrap();
-        assert_eq!(
-            crate::plan::execution::scan_progress(&design, workspace.path())
-                .unwrap()
-                .unverified
-                .len(),
-            1
-        );
+
         std::fs::write(
             workspace.path().join("config.json"),
             "{\"enabled\":false}\n",
         )
         .unwrap();
-        assert_eq!(
-            crate::plan::execution::scan_progress(&design, workspace.path())
-                .unwrap()
-                .different
-                .len(),
-            1
+        let progress = scan_progress(&design, workspace.path()).unwrap();
+        assert!(
+            matches!(progress.unverified.as_slice(), [file] if file.starts_with("main.rs:")),
+            "{progress:?}"
+        );
+        assert!(
+            matches!(progress.different.as_slice(), [file] if file.starts_with("config.json:")),
+            "{progress:?}"
         );
     }
 }

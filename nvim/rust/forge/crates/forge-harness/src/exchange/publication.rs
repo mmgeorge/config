@@ -1027,83 +1027,6 @@ impl PublicationError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn owner_snapshot_holds_queued_events_until_confirmation() -> Result<(), PublicationError> {
-        let owner = Arc::new(SessionPublications::new("session")?);
-        let first = owner
-            .publish_once(PublicationOrigin::Questions(1), event("committed"), None)?
-            .unwrap();
-        let lease = owner.begin_reconciliation()?;
-        assert_eq!(owner.live_boundary().sequence, first.sequence().get());
-        assert!(owner.begin_offer()?.is_none());
-        owner.confirm_reconciliation(&lease)?;
-        drop(lease);
-
-        let offered = owner.begin_offer()?.unwrap();
-        assert_eq!(
-            offered.event().payload["_live_publication"]["sequence"],
-            first.sequence().get()
-        );
-        assert!(matches!(
-            owner.begin_reconciliation(),
-            Err(PublicationError::DeliveryInProgress)
-        ));
-        owner.complete_offer(offered.sequence(), DeliveryOutcome::Uncertain)?;
-        let replay = owner
-            .publish_once(PublicationOrigin::Questions(1), event("committed"), None)?
-            .unwrap();
-        assert_eq!(replay.sequence(), first.sequence());
-        assert_eq!(replay.state(), PublicationState::Uncertain);
-        assert!(matches!(
-            owner.publish_once(PublicationOrigin::Questions(1), event("conflict"), None),
-            Err(PublicationError::IdentityConflict)
-        ));
-
-        let replacement = SessionPublications::new("session")?;
-        assert_ne!(
-            replacement.live_boundary().epoch,
-            owner.live_boundary().epoch
-        );
-        assert_eq!(replacement.live_boundary().sequence, 0);
-        assert!(replacement.begin_offer()?.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn live_sequence_is_scoped_to_each_owner() -> Result<(), PublicationError> {
-        let owner = Arc::new(SessionPublications::new("session")?);
-        let (transport, mut output) = forge_protocol::outbound::channel();
-        let mut delivery = PublicationDelivery::default();
-        let offered = owner.publish(event("offered"), None)?.unwrap();
-        admit_next(&mut delivery, &owner, &transport, offered.sequence()).await?;
-        let frame = output.try_recv().unwrap();
-        let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
-        assert_eq!(sent.payload["_live_publication"]["sequence"], 1);
-        assert_eq!(
-            sent.payload["_live_publication"]["epoch"],
-            serde_json::json!(owner.live_boundary().epoch)
-        );
-        let lease = owner.begin_reconciliation()?;
-        let held = owner.publish(event("held"), Some(&transport))?.unwrap();
-        assert!(delivery.update(&owner, Some(&transport))?.is_none());
-        assert!(output.try_recv().is_err());
-        assert_eq!(owner.live_boundary().sequence, 2);
-        drop(lease);
-        admit_next(&mut delivery, &owner, &transport, held.sequence()).await?;
-        let frame = output.try_recv().unwrap();
-        let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
-        assert_eq!(sent.payload["text"], "held");
-        assert_eq!(sent.payload["_live_publication"]["sequence"], 2);
-
-        let replacement = SessionPublications::new("session")?;
-        assert_ne!(
-            replacement.live_boundary().epoch,
-            owner.live_boundary().epoch
-        );
-        assert_eq!(replacement.live_boundary().sequence, 0);
-        Ok(())
-    }
-
     /// A lost caller cannot pin output forever, and its late token cannot release a newer lease.
     #[tokio::test(start_paused = true)]
     async fn reconnect_lease_expiration_rejects_late_confirmation() -> Result<(), PublicationError>
@@ -1126,27 +1049,84 @@ mod tests {
             publications.begin_reconciliation(),
             Err(PublicationError::DeliveryInProgress)
         ));
+        assert!(publications.begin_offer()?.is_none());
+        publications.confirm_reconciliation(&current)?;
         drop(current);
         assert!(publications.begin_offer()?.is_some());
         Ok(())
     }
 
-    /// A direct offer records admission behind the send; a failed record fences the session
-    /// and never resends the event.
     #[tokio::test]
     async fn failed_admission_record_fences_the_session_without_resending()
     -> Result<(), PublicationError> {
-        let publications = Arc::new(SessionPublications::new("session")?);
-        {
-            return closed_transport_leaves_uncertain_offer_without_replay(&publications).await;
-        }
+        let publications = &SessionPublications::new("session")?;
+        let (sender, receiver) = forge_protocol::outbound::channel();
+        let mut delivery = PublicationDelivery::default();
+        let origin = || PublicationOrigin::Questions(1);
+        let first = publications
+            .publish_once(origin(), event("uncertain"), None)?
+            .unwrap();
+        assert!(matches!(delivery.update(publications, Some(&sender))?,
+            Some(PublicationProgress::Offering(sequence)) if sequence == first.sequence()));
+        drop(receiver);
+        delivery.next().await;
+        assert!(matches!(delivery.update(publications, Some(&sender))?,
+            Some(PublicationProgress::Uncertain(sequence)) if sequence == first.sequence()));
+
+        let (replacement, mut output) = forge_protocol::outbound::channel();
+        let replay = publications
+            .publish_once(origin(), event("uncertain"), Some(&replacement))?
+            .unwrap();
+        assert_eq!(replay.sequence(), first.sequence());
+        assert_eq!(replay.state(), PublicationState::Uncertain);
+        assert!(delivery.update(publications, Some(&replacement))?.is_none());
+        assert!(output.try_recv().is_err());
+        let later = publications
+            .publish(event("after uncertainty"), None)?
+            .unwrap();
+        admit_next(&mut delivery, publications, &replacement, later.sequence()).await?;
+        let frame = output.try_recv().unwrap();
+        let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
+        assert_eq!(sent.payload["text"], "after uncertainty");
+        assert_eq!(
+            sent.payload["_live_publication"]["sequence"],
+            later.sequence().get()
+        );
+        assert!(output.try_recv().is_err());
+        Ok(())
     }
 
     #[test]
     fn failed_batch_recovers_original_order_and_later_producer_identity()
     -> Result<(), PublicationError> {
-        let publications = SessionPublications::new("session")?;
-        invalid_live_batch_preserves_order_and_producer_identity(&publications)
+        let publications = &SessionPublications::new("session")?;
+        let mut foreign = event("second");
+        foreign.session_id = "other-session".into();
+        assert!(matches!(
+            publications.publish_batch(vec![event("first"), foreign]),
+            Err(PublicationError::SessionMismatch)
+        ));
+        assert_eq!(publications.live_boundary().sequence, 0);
+        assert!(publications.begin_offer()?.is_none());
+        assert!(!publications.has_recovery());
+
+        publications.publish_batch(vec![event("first"), event("second")])?;
+        let origin = || PublicationOrigin::Questions(2);
+        let later = publications
+            .publish_once(origin(), event("third"), None)?
+            .unwrap();
+        let replay = publications
+            .publish_once(origin(), event("third"), None)?
+            .unwrap();
+        assert_eq!(later.sequence(), replay.sequence());
+        for (sequence, text) in [(1, "first"), (2, "second"), (3, "third")] {
+            let offered = publications.begin_offer()?.unwrap();
+            assert_eq!(offered.sequence().get(), sequence);
+            assert_eq!(offered.event().payload["text"], text);
+            publications.complete_offer(offered.sequence(), DeliveryOutcome::Admitted)?;
+        }
+        assert!(publications.begin_offer()?.is_none());
+        Ok(())
     }
 
     /// Document wakes merge in memory, never reach SQLite, and never pass a sequenced event.
@@ -1239,77 +1219,6 @@ mod tests {
         admit_next(&mut delivery, &publications, &sender, handoff.sequence()).await?;
         assert_eq!(received().unwrap().payload["revision"], 12);
         assert!(received().is_none());
-        Ok(())
-    }
-
-    async fn closed_transport_leaves_uncertain_offer_without_replay(
-        publications: &SessionPublications,
-    ) -> Result<(), PublicationError> {
-        let (sender, receiver) = forge_protocol::outbound::channel();
-        let mut delivery = PublicationDelivery::default();
-        let origin = || PublicationOrigin::Questions(1);
-        let first = publications
-            .publish_once(origin(), event("uncertain"), None)?
-            .unwrap();
-        assert!(matches!(delivery.update(publications, Some(&sender))?,
-            Some(PublicationProgress::Offering(sequence)) if sequence == first.sequence()));
-        drop(receiver);
-        delivery.next().await;
-        assert!(matches!(delivery.update(publications, Some(&sender))?,
-            Some(PublicationProgress::Uncertain(sequence)) if sequence == first.sequence()));
-
-        let (replacement, mut output) = forge_protocol::outbound::channel();
-        let replay = publications
-            .publish_once(origin(), event("uncertain"), Some(&replacement))?
-            .unwrap();
-        assert_eq!(replay.sequence(), first.sequence());
-        assert_eq!(replay.state(), PublicationState::Uncertain);
-        assert!(delivery.update(publications, Some(&replacement))?.is_none());
-        assert!(output.try_recv().is_err());
-        let later = publications
-            .publish(event("after uncertainty"), None)?
-            .unwrap();
-        admit_next(&mut delivery, publications, &replacement, later.sequence()).await?;
-        let frame = output.try_recv().unwrap();
-        let sent: SessionEvent = serde_json::from_slice(frame.bytes())?;
-        assert_eq!(sent.payload["text"], "after uncertainty");
-        assert_eq!(
-            sent.payload["_live_publication"]["sequence"],
-            later.sequence().get()
-        );
-        assert!(output.try_recv().is_err());
-        Ok(())
-    }
-
-    fn invalid_live_batch_preserves_order_and_producer_identity(
-        publications: &SessionPublications,
-    ) -> Result<(), PublicationError> {
-        let mut foreign = event("second");
-        foreign.session_id = "other-session".into();
-        assert!(matches!(
-            publications.publish_batch(vec![event("first"), foreign]),
-            Err(PublicationError::SessionMismatch)
-        ));
-        assert_eq!(publications.live_boundary().sequence, 0);
-        assert!(publications.begin_offer()?.is_none());
-        assert!(!publications.has_recovery());
-
-        publications.publish_batch(vec![event("first"), event("second")])?;
-        let origin = || PublicationOrigin::Questions(2);
-        let later = publications
-            .publish_once(origin(), event("third"), None)?
-            .unwrap();
-        let replay = publications
-            .publish_once(origin(), event("third"), None)?
-            .unwrap();
-        assert_eq!(later.sequence(), replay.sequence());
-        for (sequence, text) in [(1, "first"), (2, "second"), (3, "third")] {
-            let offered = publications.begin_offer()?.unwrap();
-            assert_eq!(offered.sequence().get(), sequence);
-            assert_eq!(offered.event().payload["text"], text);
-            publications.complete_offer(offered.sequence(), DeliveryOutcome::Admitted)?;
-        }
-        assert!(publications.begin_offer()?.is_none());
         Ok(())
     }
 

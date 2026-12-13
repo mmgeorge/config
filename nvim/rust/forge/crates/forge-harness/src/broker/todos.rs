@@ -218,14 +218,8 @@ fn start(provider: &Arc<Provider>, turn: &TurnAddress, binding: &BindingId) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::mock_response::MockResponseCommand;
     use forge_buffer::identity::{DocumentId, ViewId};
     use forge_provider_api::TodoStatus;
-    use forge_provider_api::testing::{
-        TestHoldId, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
-    };
-    use serde_json::json;
-
     #[tokio::test]
     async fn failed_read_and_owner_retirement_remove_rows_and_cancel_unfinished_reads() -> Result<()>
     {
@@ -306,107 +300,5 @@ mod tests {
                 .is_empty()
         );
         assert!(futures_util::poll!(std::pin::pin!(state.read())).is_pending());
-    }
-
-    #[tokio::test]
-    async fn mock_todos_replace_clear_and_retire_with_the_foreground() -> Result<()> {
-        let workspace = super::super::test::repository();
-        crate::checks::configure_fixture(workspace.path());
-        let data = tempfile::tempdir()?;
-        let mut broker = HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
-            serde_json::from_value(json!({
-                "workspace":workspace.path(), "data_root":data.path(), "client_id":"todo-test",
-                "provider":{"kind":"mock","command":["mock"]},
-            }))?,
-        )?;
-        let session = broker.session.id.clone();
-        let control = broker.provider.mock_response_control().unwrap();
-        let presentation = broker.presentation.clone();
-        let status = presentation
-            .lock()
-            .unwrap()
-            .open(
-                DocumentId("todo-test".into()),
-                ViewId("todo-view".into()),
-                Default::default(),
-            )?
-            .status
-            .document;
-        let current = || -> Result<Option<String>> {
-            let snapshot = presentation.lock().unwrap().snapshot(&status)?;
-            Ok(snapshot
-                .block
-                .iter()
-                .find(|block| block.id.0 == "harness:todos")
-                .map(|block| block.text.rows().collect::<Vec<_>>().join("\n")))
-        };
-
-        let expected = [Some("alpha"), Some("beta"), None, Some("gamma")];
-        let mut steps = Vec::new();
-        for (index, text) in expected.into_iter().enumerate() {
-            steps.push(TestPromptStep::Todos {
-                todos: text
-                    .into_iter()
-                    .map(|text| Todo {
-                        text: text.into(),
-                        status: TodoStatus::Pending,
-                    })
-                    .collect(),
-            });
-            steps.push(TestPromptStep::Barrier {
-                id: TestHoldId::new(format!("todo-{index}"))?,
-            });
-        }
-        steps.push(TestPromptStep::Message {
-            content: TestMessageContent::Response,
-            text: "Finished".into(),
-        });
-        control
-            .dispatch(
-                &session,
-                MockResponseCommand::Script {
-                    script: TestPromptScript {
-                        acceptance: Default::default(),
-                        steps,
-                        terminal: TestPromptTerminal::Completed,
-                    },
-                },
-            )
-            .await?;
-
-        let prompt = broker.submit_prompt(json!({"text":"Show progress"}));
-        tokio::pin!(prompt);
-        let observe = async {
-            for (index, text) in expected.into_iter().enumerate() {
-                let id = format!("todo-{index}");
-                control
-                    .dispatch(&session, MockResponseCommand::Wait { id: id.clone() })
-                    .await?;
-                loop {
-                    let rows = current()?;
-                    if rows.as_ref().map(|rows| rows.lines().count()) == text.map(|_| 2)
-                        && text.is_none_or(|text| rows.unwrap().contains(text))
-                    {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-                control
-                    .dispatch(&session, MockResponseCommand::Release { id })
-                    .await?;
-            }
-            Ok::<(), anyhow::Error>(())
-        };
-        tokio::select! {
-            result = &mut prompt => {
-                result?;
-                anyhow::bail!("foreground settled before the last todo read");
-            }
-            result = observe => result?,
-        }
-        prompt.await?;
-        assert!(current()?.is_none());
-        Ok(())
     }
 }

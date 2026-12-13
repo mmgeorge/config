@@ -1,6 +1,5 @@
 use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
-use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
 use forge_protocol::outbound::MessageSender;
@@ -12,7 +11,6 @@ pub(super) struct OwnerTransitionFixture {
     pub(super) service: SessionFixture,
     pub(super) controller: Arc<SessionController>,
     pub(super) session: String,
-    pub(super) provider: Arc<crate::provider::Provider>,
     /// Holds the root execution owner so the held invocation stays admitted.
     _engine: Arc<crate::provider::session_execution::SessionExecution>,
     pub(super) sink: MessageSender,
@@ -21,7 +19,7 @@ pub(super) struct OwnerTransitionFixture {
     _root: tempfile::TempDir,
 }
 
-/// Start one held root invocation without using retired restart or cancellation flags.
+/// Hold a running root turn while admission and document requests overlap.
 pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture> {
     use crate::provider::mock_response::MockResponseCommand;
     let root = tempfile::tempdir()?;
@@ -31,19 +29,6 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
     let registry = service.registry().await?;
     let session = registry.initial_session_id().to_owned();
     let controller = registry.resolve(&session).await?;
-    controller
-        .trace
-        .configure_default(forge_trace::LogLevel::Trace)?;
-    controller.task_controller.change(
-        &mut SqliteStore::open(&controller.data_root)?,
-        None,
-        crate::task::TaskChange::Install(Box::new(crate::task::Task::goal(
-            "Preserve the original task".into(),
-            Default::default(),
-            1,
-        ))),
-        1,
-    )?;
     let provider = controller.provider_handle();
     let script = provider
         .mock_response_control()
@@ -79,7 +64,6 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
         service,
         controller,
         session,
-        provider,
         _engine: engine,
         sink,
         reader,

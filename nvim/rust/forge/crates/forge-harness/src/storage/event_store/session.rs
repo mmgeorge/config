@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::session::ProviderForkPoint;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -343,6 +341,3 @@ impl ForkProjection for ForkState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -11,16 +11,3 @@ pub(super) fn fenced(language: &str, source: &str) -> String {
         if source.ends_with('\n') { "" } else { "\n" }
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn review_fences_retain_helper_fences_as_source() {
-        assert_eq!(
-            fenced("diff", "+```\n+### text\n"),
-            "````diff\n+```\n+### text\n````\n"
-        );
-    }
-}

@@ -45,6 +45,13 @@ snapshot digests, and selects checks from the supplied changes. Harness reads
 worktree exclusions, captures task preferences and translates plans into preview
 inputs. Selection and preview never construct a runner.
 
+The interactive session runtime supplies a `CheckCommandExecutor` for configured
+commands and their setup steps. The host uses `LocalCheckCommands` to launch
+them through the supervisor's `AdapterProcesses`. Service tests supply a
+channel-backed executor that can observe cancellation and delay collection
+independently. The supervisor still owns admission, result persistence and
+delivery. Builtin adapters retain their own execution paths.
+
 `forge-check-adapters` builds the selected runner and owns discovery, progress
 decoding and inactivity tracking. It uses `forge-process` to launch and collect
 processes under the owner supplied by Harness. It writes to the live byte

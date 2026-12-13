@@ -16,10 +16,6 @@ const SHOWN: HeadingDisplay = HeadingDisplay {
     token_usage: true,
     context_growth: false,
 };
-const HIDDEN: HeadingDisplay = HeadingDisplay {
-    token_usage: false,
-    context_growth: false,
-};
 
 #[test]
 fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<()> {
@@ -173,29 +169,8 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         .iter()
         .find(|block| block.id.0 == "1:summary")
         .context("saved Thought heading is missing")?;
-    let heading = thought.text.wire_rows().join(" ");
-    assert!(heading.contains("Thought"));
-    assert!(heading.trim_start().starts_with('▸'));
-    assert!(heading.contains("1/1 tools"));
-    assert!(heading.contains("50% cached"));
-    assert!(heading.contains("30 tps"));
     assert_eq!(thought.metadata.fold[0].id, FoldId("1:exchange".into()));
     assert!(thought.metadata.fold[0].closed);
-    let without_tokens = store
-        .indexed_transcript_summary_with_usage("session", "1", &width, HIDDEN)?
-        .context("visible exchange missing")?;
-    let heading = without_tokens
-        .entry
-        .block
-        .iter()
-        .find(|block| block.id.0 == "1:summary")
-        .context("saved Thought heading is missing")?
-        .text
-        .wire_rows()
-        .join(" ");
-    assert!(heading.contains("1/1 tools"));
-    assert!(!heading.contains("cached"));
-    assert!(!heading.contains("tps"));
     assert!(
         store
             .indexed_transcript_summary_with_usage("session", "3", &width, SHOWN)?
@@ -212,41 +187,6 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         FoldId("1:question-set:fixture-set".into()),
         FoldId("1:agents".into()),
     ]);
-    for token_usage in [false, true] {
-        for context_growth in [false, true] {
-            let display = HeadingDisplay::from_settings(Some(token_usage), Some(context_growth));
-            let reopened = store
-                .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, display)?
-                .context("expanded saved exchange")?;
-            for (id, root) in [("1:summary", true), ("1:agents:5", false)] {
-                let block = reopened
-                    .entry
-                    .block
-                    .iter()
-                    .find(|block| block.id.0 == id)
-                    .context("missing saved heading")?;
-                // Wrapped continuation rows include the section's hanging indent.
-                let row = block
-                    .text
-                    .wire_rows()
-                    .iter()
-                    .map(|line| line.trim())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                assert_eq!(row.contains("30 tps"), token_usage, "{row}");
-                assert_eq!(row.contains("cached"), token_usage, "{row}");
-                assert_eq!(
-                    row.contains("ctx 0 → 58.7k"),
-                    root && context_growth,
-                    "{row}"
-                );
-                if !root {
-                    assert!(row.contains("fixture-model"), "{row}");
-                    assert!(row.contains("1 file changed"), "{row}");
-                }
-            }
-        }
-    }
     let expanded = store
         .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, SHOWN)?
         .context("missing expanded save")?;
@@ -284,18 +224,6 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         .position(|row| row.contains("Steer later"))
         .context("missing later steer")?;
     assert!(earlier_answer < steer && steer < tool && tool < question && question < later_steer);
-    for (id, highlight) in [
-        ("steer:8", Some("ForgeHarnessReadOnlyPrompt")),
-        ("steer:9", None),
-    ] {
-        let steer = expanded
-            .entry
-            .block
-            .iter()
-            .find(|block| block.id.0 == id)
-            .context("missing saved steer block")?;
-        assert_eq!(steer.metadata.marker_highlight.as_deref(), highlight);
-    }
     let compaction = body_page(
         connection,
         objects,
@@ -618,65 +546,5 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         )?
         .is_none()
     );
-    Ok(())
-}
-
-#[test]
-fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "open an isolated history fixture through the production store"
-    )]
-    let store = crate::storage::SqliteStore::open(fixture.path())?;
-    let connection = &store.connection;
-    connection.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, session_type, provider,
-             settings, deleted, created_at_ms, updated_at_ms)
-         VALUES ('session', 'workspace', 'Conversation', 0, 'mock', '{}', 0, 1, 10);
-         INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
-             body_stream_id, body_end_byte, body_text)
-         VALUES (2, 'session', 11, 9, 'Deferred notice', '/other',
-             'deferred-notice', 1, CAST(X'FF' AS TEXT));",
-    )?;
-    let edge = crate::buffer::sections::PAGE_BYTES - 1;
-    let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
-    let source = format!("{prefix}💡\n\nlast line");
-    connection.execute(
-        "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
-             body_stream_id, body_end_byte, body_text)
-         VALUES (1, 'session', 10, 9, 'Paged notice', '/paged', 'paged-notice', ?1, ?2)",
-        rusqlite::params![i64::try_from(source.len())?, source],
-    )?;
-
-    let width = WidthProfile::default();
-    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    let targets = serde_json::to_value(targets)?;
-    let target = targets
-        .as_array()
-        .context("missing saved targets")?
-        .iter()
-        .find(|target| target["block_id"] == "notice:1")
-        .context("missing paged notice target")?;
-    let read = |target: &serde_json::Value| -> Result<serde_json::Value> {
-        Ok(serde_json::to_value(store.saved_transcript_detail(
-            "session",
-            &width,
-            SHOWN,
-            serde_json::from_value(target.clone())?,
-        )?)?)
-    };
-    let first = read(target)?;
-    assert_eq!(first["status"], "ok");
-    let next = &first["target"][0];
-    assert_eq!(next["next_offset"], edge);
-    assert_eq!(next["prefix"], prefix);
-    let last = read(next)?;
-    assert_eq!(last["status"], "ok");
-    assert_eq!(last["target"], serde_json::json!([]));
-    let rows = last["block"].to_string();
-    assert!(rows.contains("Beginning"));
-    assert!(rows.contains("💡"));
-    assert!(rows.contains("last line"));
     Ok(())
 }

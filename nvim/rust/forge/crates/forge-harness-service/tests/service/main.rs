@@ -3,13 +3,20 @@
 mod cancellation;
 mod checks;
 mod composer;
+mod coordination;
 mod history;
 mod input;
 mod lifecycle;
+mod owners;
+mod persistence;
 mod plan_review;
+mod projection;
 mod routing;
+mod runtime;
 mod settings;
+mod startup;
 mod tasks;
+mod workflows;
 
 use anyhow::{Context, Result};
 use forge_diff::cache::CacheLimits;
@@ -21,6 +28,7 @@ use forge_protocol::{
     message::Request,
     outbound::{self, MessageReceiver, MessageSender},
 };
+use forge_provider_fixtures::{EventFixtureProvider, RegistrationGuard};
 use forge_syntax::syntax::SourceAnalysis;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -46,6 +54,26 @@ fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {
     }))?)
 }
 
+/// Resolve the same mock identity as the service catalog.
+fn descriptor() -> forge_provider_api::ProviderDescriptor {
+    let catalog = forge_provider_fixtures::catalog();
+    catalog
+        .descriptor(&catalog.nonselectable_id().unwrap())
+        .unwrap()
+}
+
+/// Give a scripted provider the default model expected by the test client.
+fn install(
+    root: &tempfile::TempDir,
+    native: Arc<EventFixtureProvider>,
+) -> Result<RegistrationGuard> {
+    native.with_models(vec![serde_json::from_value(json!({
+        "id":"fixture-model", "reasoning":["low","medium","high"],
+        "context_window":[], "vision":false, "is_default":true,
+    }))?]);
+    Ok(forge_provider_fixtures::install(root.path(), native))
+}
+
 /// Read the matching response, skipping interleaved publication events.
 async fn response_for(
     output: &mut forge_protocol::outbound::MessageReceiver,
@@ -65,6 +93,7 @@ struct Client<'a> {
     service: &'a HarnessService,
     sink: MessageSender,
     output: MessageReceiver,
+    pending: std::collections::VecDeque<Value>,
     next_id: u64,
 }
 
@@ -75,6 +104,7 @@ impl<'a> Client<'a> {
             service,
             sink,
             output,
+            pending: Default::default(),
             next_id: 100,
         }
     }
@@ -86,6 +116,12 @@ impl<'a> Client<'a> {
         method: &str,
         params: Value,
     ) -> Result<Value> {
+        let id = self.send(session, method, params).await?;
+        self.response(id).await
+    }
+
+    /// Dispatch separately when another request must be sent before reading this reply.
+    async fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
         self.service
@@ -100,7 +136,30 @@ impl<'a> Client<'a> {
             )
             .await
             .with_context(|| format!("dispatch {method}"))?;
-        response_for(&mut self.output, id).await
+        Ok(id)
+    }
+
+    async fn response(&mut self, id: u64) -> Result<Value> {
+        self.wait_for_frame(|message| message["id"] == id).await
+    }
+
+    async fn frame(&mut self) -> Result<Value> {
+        self.wait_for_frame(|_| true).await
+    }
+
+    /// Preserve interleaved notifications and other replies in wire order.
+    async fn wait_for_frame(&mut self, matches: impl Fn(&Value) -> bool) -> Result<Value> {
+        if let Some(index) = self.pending.iter().position(&matches) {
+            return self.pending.remove(index).context("missing buffered frame");
+        }
+        loop {
+            let frame = self.output.recv().await?.context("service output closed")?;
+            let message = serde_json::from_slice(frame.bytes())?;
+            if matches(&message) {
+                return Ok(message);
+            }
+            self.pending.push_back(message);
+        }
     }
 
     /// Require a successful response and preserve the diagnostic on failure.
@@ -114,7 +173,12 @@ impl<'a> Client<'a> {
     /// Open a live mock session with a separate reader for persisted outcomes.
     async fn open_session(&self, root: &tempfile::TempDir) -> Result<(String, SqliteStore)> {
         std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
-        let opened = self.service.open_session(1, initialize(root)?).await?;
+        self.open_with(initialize(root)?).await
+    }
+
+    async fn open_with(&self, options: InitializeRequest) -> Result<(String, SqliteStore)> {
+        let data_root = std::path::PathBuf::from(&options.data_root);
+        let opened = self.service.open_session(1, options).await?;
         let session = opened.result().context("session did not open")?["session"]["id"]
             .as_str()
             .context("session identity missing")?;
@@ -126,7 +190,7 @@ impl<'a> Client<'a> {
             clippy::disallowed_methods,
             reason = "observe saved history from an independent reader"
         )]
-        let store = SqliteStore::read_only(&root.path().join("data"))?;
+        let store = SqliteStore::read_only(&data_root)?;
         Ok((session.to_owned(), store))
     }
 

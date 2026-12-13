@@ -336,33 +336,6 @@ fn grouped_warnings(warnings: Vec<crate::plan::PlanViolation>) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn warning_groups_preserve_first_seen_order_and_single_positions() {
-    assert!(grouped_warnings(Vec::new()).is_empty());
-    let warnings = [
-        ("a:1", "x"),
-        ("b:2:3", "x"),
-        ("a:4", "y"),
-        ("a:5", "x"),
-        ("c", "x"),
-    ]
-    .into_iter()
-    .map(|(path, message)| crate::plan::PlanViolation {
-        path: path.into(),
-        message: message.into(),
-    })
-    .collect();
-    assert_eq!(
-        grouped_warnings(warnings),
-        [
-            "a: warning: x (2 references)",
-            "b:2:3: warning: x",
-            "a:4: warning: y",
-            "c:: warning: x",
-        ]
-    );
-}
-
 /// Decode the tool's replayable completion fields.
 pub(super) fn record(
     invocation: &crate::tools::ControlToolInvocation,

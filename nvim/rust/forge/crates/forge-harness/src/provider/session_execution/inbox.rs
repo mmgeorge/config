@@ -593,23 +593,6 @@ mod tests {
     use super::*;
     use anyhow::Result;
 
-    /// Repeated queue wakes can see one native loss until the next generation opens.
-    #[test]
-    fn terminal_failure_matches_only_the_failed_generation_and_cause() {
-        use forge_provider_api::lifecycle::ObservationFailure;
-
-        let inbox = SessionObservationInbox::default();
-        let failure = ObservationFailure::LifecycleUnavailable;
-        let error = anyhow::Error::new(ProviderError::Observation(failure.clone()))
-            .context("input admission");
-        inbox.fail(failure);
-        inbox.close();
-        assert!(inbox.is_terminal_failure(&error));
-        assert!(!inbox.is_terminal_failure(&anyhow::anyhow!("queue unavailable")));
-        assert!(!SessionObservationInbox::default().is_terminal_failure(&error));
-        assert!(inbox.drain().is_err());
-    }
-
     /// Create a scoped host notification for queue ordering fixtures.
     fn notice(scope: crate::provider::EventScope, message: impl Into<String>) -> HarnessEvent {
         HarnessEvent::Host {
@@ -821,28 +804,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn successor_invocation_tools_reach_the_exchange_watchdog() -> Result<()> {
         let inbox = SessionObservationInbox::default();
-        let watchdog = one_second_watchdog()?;
-        let initial = crate::provider::InvocationScope::new(
-            crate::provider::ThreadOwner::root("session"),
-            "exchange",
-        );
-        inbox.watch_tools(&initial, &watchdog)?;
-        let successor = crate::provider::InvocationScope::new(initial.owner().clone(), "exchange");
-        assert_ne!(successor.turn_id, initial.turn_id);
-        inbox.push(tool_started(&successor, "continuation-tool")?)?;
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        let expired = watchdog.expired().await?;
-        assert_eq!(
-            expired.map(|timeout| timeout.address.turn.scope),
-            Some(successor)
-        );
-        Ok(())
-    }
-
-    /// A newer foreground retires the previous watchdog, so its parked monitor ends.
-    #[tokio::test(start_paused = true)]
-    async fn newer_foreground_retires_the_previous_idle_watchdog() -> Result<()> {
-        let inbox = SessionObservationInbox::default();
         let previous = one_second_watchdog()?;
         let first = crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root("session"),
@@ -852,16 +813,26 @@ mod tests {
         assert!(!previous.finish_foreground()?);
         let mut resumed = Box::pin(previous.resumed());
         assert!(futures_util::poll!(resumed.as_mut()).is_pending());
-        let second = crate::provider::InvocationScope::new(
+        let watchdog = one_second_watchdog()?;
+        let initial = crate::provider::InvocationScope::new(
             crate::provider::ThreadOwner::root("session"),
-            "second-exchange",
+            "exchange",
         );
-        inbox.watch_tools(&second, &one_second_watchdog()?)?;
+        inbox.watch_tools(&initial, &watchdog)?;
         assert!(
             !resumed.await?,
             "the retired watchdog's monitor must stop waiting"
         );
         assert!(previous.expired().await?.is_none());
+        let successor = crate::provider::InvocationScope::new(initial.owner().clone(), "exchange");
+        assert_ne!(successor.turn_id, initial.turn_id);
+        inbox.push(tool_started(&successor, "continuation-tool")?)?;
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        let expired = watchdog.expired().await?;
+        assert_eq!(
+            expired.map(|timeout| timeout.address.turn.scope),
+            Some(successor)
+        );
         Ok(())
     }
 

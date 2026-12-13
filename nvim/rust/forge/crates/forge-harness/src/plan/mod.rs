@@ -65,8 +65,6 @@ pub(crate) mod analysis;
 mod artifact_recovery;
 mod authoring;
 pub(crate) mod capture_store;
-#[cfg(test)]
-pub(crate) use authoring::capture_fixture_source;
 pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label};
 pub(crate) mod comparison;
 pub(crate) mod implementation_report;
@@ -1569,6 +1567,24 @@ fn write_bytes_atomically(path: &Path, value: &[u8]) -> Result<()> {
     result
 }
 
+struct PlanDiagnostics(std::sync::Arc<forge_trace::TraceStore>);
+
+/// Forward planning events to the session trace without exposing its writer or lifetime.
+pub(crate) fn diagnostics(
+    trace: std::sync::Arc<forge_trace::TraceStore>,
+) -> std::sync::Arc<dyn forge_plan::diagnostics::PlanTrace> {
+    std::sync::Arc::new(PlanDiagnostics(trace))
+}
+
+impl forge_plan::diagnostics::PlanTrace for PlanDiagnostics {
+    fn is_enabled(&self) -> bool {
+        self.0.is_enabled()
+    }
+    fn record_ref(&self, session: &str, event: &str, payload: &serde_json::Value) {
+        self.0.record_ref(session, event, payload)
+    }
+}
+
 #[cfg(test)]
 mod test {
     /// Selecting a check and then clearing it, or changing a coverage scope and changing it back,
@@ -1632,55 +1648,5 @@ mod test {
                 },
             ]
         );
-    }
-}
-
-struct PlanDiagnostics(std::sync::Arc<forge_trace::TraceStore>);
-
-/// Forward planning events to the session trace without exposing its writer or lifetime.
-pub(crate) fn diagnostics(
-    trace: std::sync::Arc<forge_trace::TraceStore>,
-) -> std::sync::Arc<dyn forge_plan::diagnostics::PlanTrace> {
-    std::sync::Arc::new(PlanDiagnostics(trace))
-}
-
-impl forge_plan::diagnostics::PlanTrace for PlanDiagnostics {
-    fn is_enabled(&self) -> bool {
-        self.0.is_enabled()
-    }
-    fn record_ref(&self, session: &str, event: &str, payload: &serde_json::Value) {
-        self.0.record_ref(session, event, payload)
-    }
-}
-
-#[cfg(test)]
-mod deadline_tests {
-    use super::resolution_deadline::*;
-    use anyhow::Result;
-    use std::time::Duration;
-    use tokio::time::Instant;
-    /// Expiry at the owner uses the unused portion of the original allowance and gives the
-    /// agent a Harness diagnostic without the authored-plan retry instruction.
-    #[tokio::test(start_paused = true)]
-    async fn resolution_timeout_uses_the_remaining_budget_and_requests_a_bug_report() -> Result<()>
-    {
-        let tool = ResolutionDeadline::new(LIMIT);
-        tokio::time::advance(Duration::from_secs(57)).await;
-        let remaining = tool.remaining()?;
-        tokio::time::advance(Duration::from_secs(20)).await;
-        let owner = ResolutionDeadline::new(remaining);
-        let start = Instant::now();
-        let error = owner
-            .wait(std::future::pending::<Result<()>>())
-            .await
-            .unwrap_err();
-        assert_eq!(start.elapsed(), Duration::from_secs(3));
-        let text =
-            crate::tools::control_tool_failure_text("plan_submit", error.as_ref(), None, None);
-        assert_eq!(
-            text,
-            format!("plan_submit: error[harness_plan_resolution_timeout]: {ResolutionTimeout}")
-        );
-        Ok(())
     }
 }

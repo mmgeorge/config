@@ -109,7 +109,10 @@ impl CaptureStore<'_> {
         &self,
         cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<BTreeMap<String, DeclarationFile>> {
-        ensure!(!self.directory.join(REFRESH).try_exists()?, "interrupted baseline refresh");
+        ensure!(
+            !self.directory.join(REFRESH).try_exists()?,
+            "interrupted baseline refresh"
+        );
         let mut files = BTreeMap::new();
         visit_records(
             &self.directory,
@@ -119,7 +122,10 @@ impl CaptureStore<'_> {
                 // name without resolving all ancestors again for every sibling.
                 super::design::validate_path(&record.path)?;
                 ensure!(
-                    path == self.directory.join("captures").join(format!("{}.json", record.path)),
+                    path == self
+                        .directory
+                        .join("captures")
+                        .join(format!("{}.json", record.path)),
                     "misplaced capture for {}",
                     record.path
                 );
@@ -190,7 +196,8 @@ impl CaptureStore<'_> {
             Ok(fs::remove_file(&journal)?)
         };
         if let Err(error) = apply() {
-            self.recover_refresh().with_context(|| format!("rollback after {error:#}"))?;
+            self.recover_refresh()
+                .with_context(|| format!("rollback after {error:#}"))?;
             return Err(error);
         }
         Ok(())
@@ -225,7 +232,10 @@ fn visit_records(
 ) -> Result<()> {
     let mut pending = vec![directory.join("captures")];
     while let Some(root) = pending.pop() {
-        ensure!(fs::symlink_metadata(&root)?.is_dir(), "invalid capture directory");
+        ensure!(
+            fs::symlink_metadata(&root)?.is_dir(),
+            "invalid capture directory"
+        );
         for entry in fs::read_dir(root)? {
             check()?;
             let entry = entry?;
@@ -258,7 +268,10 @@ pub(crate) fn visit_objects(
     let mut pending = vec![(plans, 0)];
     while let Some((root, depth)) = pending.pop() {
         check()?;
-        ensure!(fs::symlink_metadata(&root)?.is_dir(), "invalid plan directory");
+        ensure!(
+            fs::symlink_metadata(&root)?.is_dir(),
+            "invalid plan directory"
+        );
         if depth == 4 || (depth == 2 && !root.ends_with("amendments")) {
             if root.join("captures").try_exists()? {
                 visit_records(&root, check, |record, _| record.visit(&mut mark))?;

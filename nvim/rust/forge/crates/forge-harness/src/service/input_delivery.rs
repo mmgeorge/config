@@ -410,22 +410,6 @@ impl SessionController {
         });
         Ok(InputProgress::Started)
     }
-
-    /// Read the same revision-scoped authority that the owner revalidates before dispatch.
-    #[cfg(test)]
-    pub(super) fn task_input_is_current(
-        &self,
-        purpose: &crate::input::InputPurpose,
-    ) -> Result<bool> {
-        crate::input::input_purpose_is_current(
-            &self.task_controller,
-            &self.questions,
-            purpose,
-            &self.data_root,
-            self.observer.session_id(),
-        )
-        .map_err(Into::into)
-    }
 }
 
 enum AutomaticAcceptanceRecovery {

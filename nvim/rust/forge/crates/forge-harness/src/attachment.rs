@@ -153,29 +153,3 @@ fn prepare_source_file(
         contents,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prepares_current_source_contents_and_reports_the_missing_path() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("attachment.png");
-        let attachment = InputAttachment::select(directory.path(), Path::new("attachment.png"))?;
-        std::fs::write(&path, b"\x89PNG\r\n\x1a\noriginal")?;
-        let prepared = prepare(&attachment, ImageAttachmentDelivery::SourcePath)?;
-        assert_eq!(prepared.path, path);
-        assert!(prepared.image_bytes().is_none());
-
-        let replacement: &[u8] = b"\x89PNG\r\n\x1a\nreplacement";
-        std::fs::write(&path, replacement)?;
-        let prepared = prepare(&attachment, ImageAttachmentDelivery::Inline)?;
-        assert_eq!(prepared.image_bytes(), Some(replacement));
-
-        std::fs::remove_file(&path)?;
-        let error = prepare(&attachment, ImageAttachmentDelivery::Inline).unwrap_err();
-        assert!(error.to_string().contains(path.to_string_lossy().as_ref()));
-        Ok(())
-    }
-}

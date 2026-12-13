@@ -1,7 +1,9 @@
 use anyhow::{Result, bail};
 use forge_provider_api::{ProviderEvent, TurnAddress, TurnEvent};
 
-use super::{Exchange, ExchangeChange, MessageUpdate, NativeTurnStart, ToolEdit, ToolLifecycleUpdate};
+use super::{
+    Exchange, ExchangeChange, MessageUpdate, NativeTurnStart, ToolEdit, ToolLifecycleUpdate,
+};
 use crate::provider::EventScope;
 
 /// Capture the exact native admission for fixtures that exercise its writer separately.
@@ -10,7 +12,12 @@ pub(crate) fn start(
     scope: &EventScope,
     event: &ProviderEvent,
 ) -> Result<Option<NativeTurnStart>> {
-    let ProviderEvent::Turn { thread_id, turn_id, event: TurnEvent::Started(start) } = event else {
+    let ProviderEvent::Turn {
+        thread_id,
+        turn_id,
+        event: TurnEvent::Started(start),
+    } = event
+    else {
         bail!("expected a native turn start")
     };
     let invocation = scope.invocation().expect("fixture invocation");
@@ -20,10 +27,12 @@ pub(crate) fn start(
         turn_id: turn_id.clone(),
     };
     let mut admitted = None;
-    exchange.edit(invocation)?.apply_start(&address, start, None, |_, edit| {
-        admitted = Some(edit.clone());
-        Ok((true, false))
-    })?;
+    exchange
+        .edit(invocation)?
+        .apply_start(&address, start, None, |_, edit| {
+            admitted = Some(edit.clone());
+            Ok((true, false))
+        })?;
     Ok(admitted)
 }
 

@@ -14,7 +14,9 @@ pub(in crate::broker) fn apply_context_report(
     thread: &ThreadId,
     report: &forge_provider_api::context::ContextUsage,
 ) -> Result<(Option<SessionUpdate>, Option<ContextChange>)> {
-    if broker.provider.binding_source_status(binding, &scope.owner(), Some(thread))?
+    if broker
+        .provider
+        .binding_source_status(binding, &scope.owner(), Some(thread))?
         == NativeBindingStatus::RetiredKnown
     {
         return Ok((None, None));
@@ -29,12 +31,17 @@ pub(in crate::broker) fn apply_context_report(
             !report.estimated
                 && active.interaction.record().collection.is_none()
                 && active.scope.owner() == scope.owner()
-                && scope.invocation().is_none_or(|owner| owner == &active.scope)
+                && scope
+                    .invocation()
+                    .is_none_or(|owner| owner == &active.scope)
         })
         .and_then(|active| active.interaction.running_turn(&active.scope, thread))
-        .and_then(|turn| turn.observe_context(
-            &mut broker.context_growth, ContextObservation::Measured(usage.used),
-        ));
+        .and_then(|turn| {
+            turn.observe_context(
+                &mut broker.context_growth,
+                ContextObservation::Measured(usage.used),
+            )
+        });
     Ok((Some(SessionUpdate::ContextUsage { usage }), change))
 }
 
@@ -47,11 +54,14 @@ pub(in crate::broker) fn accepted_compaction(
 ) -> Option<ContextChange> {
     use crate::broker::compaction::CompactionTarget;
     match target {
-        CompactionTarget::Running(address) =>
-            RunningTurn::current(record, &address.scope, &address.thread_id)?
-                .observe_context(tracker, ContextObservation::Compacted {
+        CompactionTarget::Running(address) => {
+            RunningTurn::current(record, &address.scope, &address.thread_id)?.observe_context(
+                tracker,
+                ContextObservation::Compacted {
                     pre: compaction.result.pre_compaction_tokens,
-                }),
+                },
+            )
+        }
         CompactionTarget::BetweenTurns => {
             tracker.invalidate();
             None

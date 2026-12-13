@@ -514,8 +514,9 @@ impl ClaudeProvider {
         ))
     }
 
-    /// Create an owner from its process launcher.
-    pub(super) fn with_launcher(launcher: Arc<dyn ClaudeLauncher>, runtime_root: PathBuf) -> Self {
+    /// Create an owner that uses the supplied launcher for discovery and every conversation.
+    /// The runtime root holds private session profiles and pending recovery records.
+    pub fn with_launcher(launcher: Arc<dyn ClaudeLauncher>, runtime_root: PathBuf) -> Self {
         Self {
             launcher,
             cleanup: ResourceCleanup::default(),

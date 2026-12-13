@@ -620,33 +620,23 @@ mod tests {
     }
 
     /// Retire an already stalled response without waiting for the socket deadline.
-    #[tokio::test]
-    async fn retirement_releases_stalled_output() {
-        let stop = CancellationToken::new();
-        let response = HttpResponse::empty("200 OK");
-        let mut socket = StalledWriter;
-        let mut write = Box::pin(write_response(&mut socket, &response, &stop));
-        assert!(futures_util::poll!(&mut write).is_pending());
-        stop.cancel();
-        match futures_util::poll!(&mut write) {
-            Poll::Ready(Err(error)) => assert_eq!(error.to_string(), "control endpoint retired"),
-            other => panic!("socket output stayed live after retirement: {other:?}"),
-        }
-    }
-
-    /// Release a live binding's socket permit when a peer stops reading.
     #[tokio::test(start_paused = true)]
-    async fn live_socket_output_has_a_deadline() {
-        let stop = CancellationToken::new();
-        let response = HttpResponse::empty("200 OK");
-        let mut socket = StalledWriter;
-        let mut write = Box::pin(write_response(&mut socket, &response, &stop));
-        assert!(futures_util::poll!(&mut write).is_pending());
-        tokio::time::advance(SOCKET_IO_TIMEOUT).await;
-        assert_eq!(
-            write.await.unwrap_err().to_string(),
-            "control response output timed out"
-        );
+    async fn stalled_output_ends_at_retirement_or_the_deadline() {
+        for retire in [true, false] {
+            let stop = CancellationToken::new();
+            let response = HttpResponse::empty("200 OK");
+            let mut socket = StalledWriter;
+            let mut write = Box::pin(write_response(&mut socket, &response, &stop));
+            assert!(futures_util::poll!(&mut write).is_pending());
+            let expected = if retire {
+                stop.cancel();
+                "control endpoint retired"
+            } else {
+                tokio::time::advance(SOCKET_IO_TIMEOUT).await;
+                "control response output timed out"
+            };
+            assert_eq!(write.await.unwrap_err().to_string(), expected);
+        }
     }
 
     /// Confirm a batch replays an exact failed tool request and deletes its session's replay state.
@@ -666,8 +656,15 @@ mod tests {
         changed["params"]["arguments"] = json!({"change": true});
         let batch =
             json!([call, call, changed, {"jsonrpc": "2.0", "method": "notifications/initialized"}]);
+        let body = serde_json::to_string(&batch)?;
+        let (first, rest) = body.split_at(1);
+        let wire = format!(
+            "POST /fixture HTTP/1.1\r\nMcp-Session-Id: {identity}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{first}\r\n{:x}\r\n{rest}\r\n0\r\nMcp-Session-Id: trailer\r\n\r\n",
+            rest.len()
+        );
+        let mut reader = BufReader::new(wire.as_bytes());
         let result = respond(
-            request(HttpCommand::Post(batch)),
+            read_request(&mut reader, "/fixture").await?,
             &handler,
             &sessions,
             &stop,
@@ -689,20 +686,6 @@ mod tests {
         assert!(sessions.lock().unwrap().is_empty());
         let old = respond(request(HttpCommand::Post(call)), &handler, &sessions, &stop).await?;
         assert_eq!(old.status, "404 Not Found");
-        Ok(())
-    }
-
-    /// Decode split JSON bytes and ignore framing trailers as request headers.
-    #[tokio::test]
-    async fn chunked_requests_preserve_their_envelope() -> Result<()> {
-        let wire = b"POST /fixture HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"id\":\r\n2\r\n1}\r\n0\r\nMcp-Session-Id: trailer\r\n\r\n";
-        let mut reader = BufReader::new(wire.as_slice());
-        let request = read_request(&mut reader, "/fixture").await?;
-        assert!(request.session_id.is_none());
-        let HttpCommand::Post(payload) = request.command else {
-            panic!("expected POST");
-        };
-        assert_eq!(payload, json!({"id": 1}));
         Ok(())
     }
 }

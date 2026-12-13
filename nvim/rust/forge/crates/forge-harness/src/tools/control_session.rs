@@ -411,50 +411,6 @@ mod binding_tests {
         }
     }
 
-    /// A compact binding serves shortened definitions and answers a contract request for a
-    /// shortened tool with its full definition, with no invocation installed.
-    #[tokio::test]
-    async fn a_compact_binding_answers_a_contract_request() {
-        let definitions = crate::tools::ControlToolRegistry.definition_list();
-        let full = definitions
-            .iter()
-            .find(|definition| definition.name == "check_run")
-            .unwrap()
-            .clone();
-        let endpoint = BindingControl::new(definitions.clone(), true);
-        let served = endpoint.definitions().await;
-        let shortened = served
-            .iter()
-            .find(|definition| definition.name == "check_run")
-            .unwrap();
-        assert!(shortened.description.len() < full.description.len());
-        let reply = endpoint
-            .call(ToolCall {
-                item_id: None,
-                id: ToolCallId::new("fixture-call").unwrap(),
-                name: "check_run".into(),
-                arguments: serde_json::json!({"contract": true}).into(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(reply.outcome, ToolOutcome::Succeeded);
-        assert!(reply.message.contains(full.description));
-        // A binding that does not compact serves the catalog unchanged and runs the call.
-        let plain = BindingControl::new(definitions.clone(), false);
-        assert_eq!(plain.definitions().await, definitions);
-        assert!(
-            plain
-                .call(ToolCall {
-                    item_id: None,
-                    id: ToolCallId::new("fixture-call").unwrap(),
-                    name: "check_run".into(),
-                    arguments: serde_json::json!({"contract": true}).into(),
-                })
-                .await
-                .is_err()
-        );
-    }
-
     /// Keep one URL while the bound tool authority changes and retires.
     #[tokio::test]
     async fn binding_routes_only_to_the_installed_invocation() {

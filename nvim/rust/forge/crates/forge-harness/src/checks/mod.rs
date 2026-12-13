@@ -28,7 +28,7 @@ mod response;
 mod review;
 mod serial_group;
 mod supervisor;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 mod tools;
 pub(crate) use tools::model_check_operations;
@@ -38,6 +38,7 @@ pub(crate) use automatic::AutomaticChecks;
 pub(crate) use config::CHECK_CONFIG_PATH;
 #[cfg(test)]
 pub(crate) use effective::configure_fixture;
+pub use explicit::execute::{CheckCommandExecutor, LocalCheckCommands};
 pub(crate) use forge_checks::request::{ConfigureChecks, DetailRequest};
 pub use model::{CheckEvent, CheckEventKind, CheckRun, CheckSetupState, CommandCheck};
 pub(crate) use model::{PreparedCheckRun, ResidentCheckRuns};
@@ -49,7 +50,7 @@ pub(crate) use reservation::CheckReservation;
 pub(crate) use reservation::MutationReservation;
 pub(crate) use supervisor::CheckAdmission;
 #[cfg(test)]
-pub(crate) use supervisor::test_support::{hold_tool_check, hold_verification};
+pub(crate) use supervisor::test_support::hold_tool_check;
 pub use supervisor::{CheckSupervisor, CheckSupervisorContext};
 pub(crate) use tools::CheckAuthority;
 pub(crate) use tools::UserDefinitionChange;

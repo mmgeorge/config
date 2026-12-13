@@ -602,9 +602,13 @@ impl ExchangeDriver {
                                 }
                                 _ => crate::exchange::command::TaskSynchronizationFailure::DispatchLost,
                             };
-                            self.commands.finish(queued, Err(CommandFailure::TaskSynchronization {
-                                    committed, failure,
-                                }), trace, session_id, step);
+                            self.commands.finish(
+                                queued,
+                                Err(CommandFailure::TaskSynchronization { committed, failure }),
+                                trace,
+                                session_id,
+                                step,
+                            );
                         } else {
                             self.stopped_command_finish(env, step, queued, error);
                         }
@@ -653,7 +657,10 @@ impl ExchangeDriver {
                 }
                 let id = run.command.record.request.id.clone();
                 let preparing_steering_replacement = run.preparing_steering_replacement()
-                    && matches!(&event, crate::exchange::native_command::NativeCommandEvent::Ready);
+                    && matches!(
+                        &event,
+                        crate::exchange::native_command::NativeCommandEvent::Ready
+                    );
                 let stage = if preparing_steering_replacement {
                     "preparing_steering_replacement"
                 } else {
@@ -803,12 +810,14 @@ impl ExchangeDriver {
                                 .downcast_ref::<ConfigurationRejection>()
                                 .cloned()
                                 .or_else(|| {
-                                    error.downcast_ref::<crate::provider::ProviderError>().map(|error| {
-                                        ConfigurationRejection::provider(
+                                    error.downcast_ref::<crate::provider::ProviderError>().map(
+                                        |error| {
+                                            ConfigurationRejection::provider(
                                             forge_provider_api::ProviderOperation::ThreadConfigure,
                                             error,
                                         )
-                                    })
+                                        },
+                                    )
                                 })
                                 .unwrap_or(ConfigurationRejection::Unavailable);
                             trace.record(session_id, "exchange.configuration.rejected", serde_json::json!({
@@ -920,13 +929,15 @@ impl ExchangeDriver {
                                         step,
                                     )
                                 }
-                                OperationFailure::SteeringAcceptanceUnconfirmed => self.commands.finish(
-                                    queued,
-                                    Err(CommandFailure::SteeringAcceptanceUnconfirmed),
-                                    trace,
-                                    session_id,
-                                    step,
-                                ),
+                                OperationFailure::SteeringAcceptanceUnconfirmed => {
+                                    self.commands.finish(
+                                        queued,
+                                        Err(CommandFailure::SteeringAcceptanceUnconfirmed),
+                                        trace,
+                                        session_id,
+                                        step,
+                                    )
+                                }
                                 OperationFailure::DispatchLost
                                 | OperationFailure::DispatchRefused(_) => self.commands.finish(
                                     queued,
@@ -935,14 +946,20 @@ impl ExchangeDriver {
                                     session_id,
                                     step,
                                 ),
-                                OperationFailure::SteeringUnsent(error) | OperationFailure::Domain(error)
+                                OperationFailure::SteeringUnsent(error)
+                                | OperationFailure::Domain(error)
                                     if (steering_unsent || preparing_steering_replacement)
                                         && !crate::exchange::failure::storage_failure(&error) =>
                                 {
-                                    self.failed_steering_exchange = queued.stop_target.as_ref()
+                                    self.failed_steering_exchange = queued
+                                        .stop_target
+                                        .as_ref()
                                         .and_then(|target| target.invocation.as_ref())
                                         .map(|scope| scope.exchange_id.clone());
-                                    self.failed_parking_reason = Some("The original turn settled, but the steer was not sent.".into());
+                                    self.failed_parking_reason = Some(
+                                        "The original turn settled, but the steer was not sent."
+                                            .into(),
+                                    );
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::SteeringReplacementFailed(
@@ -953,7 +970,8 @@ impl ExchangeDriver {
                                         step,
                                     );
                                 }
-                                failure @ (OperationFailure::Domain(_) | OperationFailure::SteeringUnsent(_)
+                                failure @ (OperationFailure::Domain(_)
+                                | OperationFailure::SteeringUnsent(_)
                                 | OperationFailure::Transition(
                                     TransitionFailure::Domain(_),
                                 )

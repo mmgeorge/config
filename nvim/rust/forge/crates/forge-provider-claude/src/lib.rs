@@ -18,9 +18,6 @@ mod tool_targets;
 mod transport;
 mod wire;
 
-use provider::ClaudeProvider;
-
-#[cfg(test)]
-mod provider_test;
-#[cfg(test)]
-mod test_peer;
+pub use process::{ClaudeCommand, ClaudeLauncher};
+pub use provider::ClaudeProvider;
+pub use transport::ProcessIo;

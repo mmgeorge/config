@@ -46,8 +46,6 @@ pub(crate) enum SessionStart {
 /// Every launch-time choice of one CLI process.
 #[derive(Clone)]
 pub(crate) struct LaunchSpec {
-    pub process_owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
-    pub workspace: String,
     pub start: SessionStart,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -179,9 +177,19 @@ impl LaunchSpec {
     }
 }
 
+/// Describe one Claude invocation after the adapter has encoded the session options.
+pub struct ClaudeCommand<'a> {
+    /// Owner that must admit and spawn the process when supplied by the host.
+    pub process_owner: Option<&'a dyn forge_process::process::ProcessOwner>,
+    /// Working directory of the CLI.
+    pub workspace: &'a str,
+    /// Stream-json arguments following any fixed launcher arguments.
+    pub arguments: Vec<String>,
+}
+
 /// Start CLI processes and report the installed CLI version.
 #[async_trait]
-pub(crate) trait ClaudeLauncher: Send + Sync {
+pub trait ClaudeLauncher: Send + Sync {
     /// Report whether a CLI executable is installed.
     fn available(&self) -> bool;
     /// Name the executable for version diagnostics.
@@ -195,8 +203,9 @@ pub(crate) trait ClaudeLauncher: Send + Sync {
     fn transcript_projects(&self) -> Option<PathBuf> {
         None
     }
-    /// Start one CLI process.
-    fn launch(&self, spec: &LaunchSpec) -> Result<ProcessIo, ProviderError>;
+    /// Start one CLI through its supplied process owner and transfer its streams and
+    /// collection handle to the adapter. Report launch failures before handing off ownership.
+    fn launch(&self, invocation: ClaudeCommand<'_>) -> Result<ProcessIo, ProviderError>;
 }
 
 /// Launch the installed `claude` executable.
@@ -302,12 +311,12 @@ impl ClaudeLauncher for ProcessLauncher {
         parse_version(&output)
     }
 
-    fn launch(&self, spec: &LaunchSpec) -> Result<ProcessIo, ProviderError> {
+    fn launch(&self, invocation: ClaudeCommand<'_>) -> Result<ProcessIo, ProviderError> {
         let (program, fixed) = self
             .program()
             .ok_or_else(|| launch_failure(ProviderFailureKind::Runtime))?;
         let mut arguments = fixed.to_vec();
-        arguments.extend(spec.arguments());
+        arguments.extend(invocation.arguments);
         let mut command = forge_process::process::command(program, &arguments);
         // Mark the session as programmatic so interactive session pickers can exclude it.
         command.env("CLAUDE_CODE_ENTRYPOINT", "sdk-rust");
@@ -321,11 +330,11 @@ impl ClaudeLauncher for ProcessLauncher {
         );
         command.env_remove("NODE_OPTIONS");
         command
-            .current_dir(&spec.workspace)
+            .current_dir(invocation.workspace)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        let mut process = match &spec.process_owner {
+        let mut process = match invocation.process_owner {
             Some(owner) => owner.spawn(command),
             None => forge_process::process::spawn_owned(command),
         }

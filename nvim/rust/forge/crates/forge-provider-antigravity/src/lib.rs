@@ -24,11 +24,14 @@ mod session;
 mod conversation;
 
 mod provider;
+pub use connection::AcpStreams;
+pub use provider::AcpProvider;
 
 #[cfg(test)]
-mod in_memory_peer;
-#[cfg(test)]
 mod session_fixture_test;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 #[cfg(test)]
 mod wire_fixture_test;
 

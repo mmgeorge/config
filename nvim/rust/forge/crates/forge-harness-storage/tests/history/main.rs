@@ -1,10 +1,13 @@
 mod compaction;
+mod entities;
 mod fork;
+mod messages;
 mod notices;
 mod pending;
 mod preferences;
 mod prompts;
 mod schema;
+mod transcript;
 
 use anyhow::Result;
 use rusqlite::Connection;

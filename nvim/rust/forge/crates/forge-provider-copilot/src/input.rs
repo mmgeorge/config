@@ -232,7 +232,7 @@ mod tests {
             )),
             ProviderOperation::TurnStart,
         );
-        let (client, peer) = super::super::test_peer::client(|request| {
+        let (client, peer) = crate::test_client::client(|request| {
             let mut response = serde_json::json!({"jsonrpc":"2.0","id":request["id"]});
             match request["params"]["fixture"].as_str().unwrap() {
                 "rpc" => {

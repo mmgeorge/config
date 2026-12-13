@@ -229,7 +229,9 @@ impl ExchangeDriver {
                         if let Some(command) = command.as_mut() {
                             let refusal = match &outcome {
                                 _ if !unsent => None,
-                                Err(error) => Some(crate::provider::lifecycle_error::display(error)),
+                                Err(error) => {
+                                    Some(crate::provider::lifecycle_error::display(error))
+                                }
                                 Ok(result) => {
                                     result.response.error().map(|error| error.message.clone())
                                 }

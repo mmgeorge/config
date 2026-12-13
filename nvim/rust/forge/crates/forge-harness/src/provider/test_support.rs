@@ -1,16 +1,12 @@
-use crate::provider::ScopeOwner;
 mod collect;
-mod fixture;
-pub(crate) use super::bridge::tests::ready_binding;
 pub(crate) use collect::ProviderTestSession;
-pub(crate) use fixture::{EventFixtureProvider, call_tool};
+pub(crate) use forge_provider_fixtures::{
+    EventFixtureProvider, activity, address, message, native_result, wait_gate,
+};
 
 use std::{path::Path, sync::Arc};
 
-use super::{
-    HarnessEventSink, InvocationScope, MessageClassification, ProviderEvent, TestMessageContent,
-    TurnAddress,
-};
+use super::ProviderEvent;
 
 /// Attach a fixture adapter to the bridge backed by the host's own history and permissions.
 pub(crate) fn host_fixture_provider(
@@ -56,126 +52,12 @@ pub(crate) fn fixture_capability() -> super::ProviderCapability {
         .capability
 }
 
-/// Use the registry's launch defaults in tests that exercise host selection without native traffic.
-pub(crate) fn default_launch() -> super::ProviderLaunch {
-    let registration = forge_provider_fixtures::catalog()
-        .resolve(&forge_provider_fixtures::catalog().default_id())
-        .expect("registry default is registered");
-    super::ProviderLaunch {
-        kind: registration.id,
-        command: registration
-            .command
-            .iter()
-            .map(|part| (*part).to_owned())
-            .collect(),
-    }
-}
-
-/// Construct a normalized reply for tests whose assertion concerns host admission.
-pub(crate) fn question_reply(
-    question_id: &crate::question::QuestionId,
-    response: forge_provider_api::QuestionReplyResponse,
-) -> forge_provider_api::QuestionReply {
-    forge_provider_api::QuestionReply {
-        question_id: question_id.as_str().to_owned(),
-        revision: 1,
-        message_id: "fixture-reply".into(),
-        question: "Fixture question".into(),
-        response,
-    }
-}
-
 /// Classify a fixture's host filesystem failure without leaking its raw payload into events.
 pub(crate) fn io_failure(error: std::io::Error) -> super::ProviderError {
     super::lifecycle_error::classify_source(
         forge_provider_api::ProviderOperation::TurnStart,
         &error,
     )
-}
-
-/// Consume one deterministic fixture gate without adding native error semantics.
-pub(crate) async fn wait_gate(gate: &tokio::sync::Semaphore) -> Result<(), super::ProviderError> {
-    gate.acquire()
-        .await
-        .map_err(|_| {
-            super::ProviderError::failure(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Rejected,
-            )
-        })?
-        .forget();
-    Ok(())
-}
-
-/// Resolve only the host identities registered before native fixture dispatch.
-pub(crate) fn address(scope: &InvocationScope) -> TurnAddress {
-    TurnAddress {
-        scope: scope.clone(),
-        thread_id: scope.owner().thread_id(),
-        turn_id: scope
-            .turn_id()
-            .expect("fixture invocation identity is nonempty"),
-    }
-}
-
-pub(crate) fn message(
-    turn: &TurnAddress,
-    id: impl Into<String>,
-    role: Option<TestMessageContent>,
-    text: impl Into<String>,
-) -> Vec<ProviderEvent> {
-    let text = text.into();
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let text = Arc::new(text);
-    use forge_provider_api::message::{
-        AgentMessageRole, AgentMessageStart, ItemCompletion, ItemEvent, ItemStart,
-        MessageCompletion, MessageOutcome, ReasoningStart,
-    };
-    let item_id =
-        forge_provider_api::ItemId::new(id.into()).expect("fixture item identity is nonempty");
-    let start = match role {
-        Some(TestMessageContent::Reasoning(kind)) => ItemStart::Reasoning(ReasoningStart {
-            text: text.as_ref().clone(),
-            kind,
-        }),
-        Some(TestMessageContent::Commentary) => ItemStart::AgentMessage(AgentMessageStart {
-            text: Arc::clone(&text),
-            classification: MessageClassification::Known(AgentMessageRole::Commentary),
-        }),
-        Some(TestMessageContent::Response) => ItemStart::AgentMessage(AgentMessageStart {
-            text: Arc::clone(&text),
-            classification: MessageClassification::Known(AgentMessageRole::Response),
-        }),
-        None => ItemStart::AgentMessage(AgentMessageStart {
-            text: Arc::clone(&text),
-            classification: MessageClassification::Unclassified,
-        }),
-    };
-    let completion = MessageCompletion {
-        text,
-        outcome: MessageOutcome::Completed,
-    };
-    let completion = match &start {
-        ItemStart::Reasoning(_) => ItemCompletion::Reasoning(completion),
-        ItemStart::AgentMessage(_) => ItemCompletion::AgentMessage(completion),
-        ItemStart::UserMessage(_)
-        | ItemStart::CommandExecution(_)
-        | ItemStart::FileChange(_)
-        | ItemStart::ToolCall(_) => {
-            unreachable!("message fixture constructs assistant prose or reasoning only")
-        }
-    };
-    [ItemEvent::Started(start), ItemEvent::Completed(completion)]
-        .into_iter()
-        .map(|event| ProviderEvent::Item {
-            thread_id: turn.thread_id.clone(),
-            turn_id: turn.turn_id.clone(),
-            item_id: item_id.clone(),
-            event,
-        })
-        .collect()
 }
 
 pub(crate) enum FixtureBatch {
@@ -209,96 +91,7 @@ impl From<Vec<ProviderEvent>> for FixtureBatch {
     }
 }
 
-/// Supply an explicit observation drain for retry-policy tests that inspect only completion.
-pub(crate) async fn retry_prompt(
-    provider: &ProviderTestSession,
-    request: super::ProviderRequest,
-    sink: Option<HarnessEventSink>,
-    trace: &forge_trace::TraceStore,
-    store: &Arc<super::submission::SubmissionStore>,
-) -> anyhow::Result<super::ProviderCompletion> {
-    Ok(provider
-        .session_prompt_with_retry(request, sink, trace, store)
-        .await?
-        .completion)
-}
-
 pub(crate) use forge_provider_runtime::test_fixtures::completed_turn;
-
-/// Account for this fixture's exact accepted request in its native result.
-pub(crate) fn native_result(
-    request: &forge_provider_api::PromptRequest,
-    outcome: forge_provider_api::turn::TurnOutcome,
-) -> forge_provider_api::TurnResult {
-    forge_provider_api::TurnResult::new(
-        outcome,
-        super::retry::now_ms(),
-        None,
-        request.input_coverage(),
-        Vec::new(),
-        None,
-    )
-    .expect("one accepted fixture input has nonconflicting coverage")
-}
-
-/// Restrict fixture observations to the same activity vocabulary available to real adapters.
-pub(crate) fn activity(
-    event: ProviderEvent,
-) -> Result<forge_provider_api::AdapterActivity, super::ProviderError> {
-    use forge_provider_api::{
-        AdapterActivity, ProviderConnectionEvent, TurnEvent, TurnMetadataEvent,
-    };
-    match event {
-        ProviderEvent::Thread { thread_id, event } => {
-            Ok(AdapterActivity::Thread { thread_id, event })
-        }
-        ProviderEvent::Item {
-            thread_id,
-            turn_id,
-            item_id,
-            event,
-        } => Ok(AdapterActivity::Item {
-            thread_id,
-            turn_id,
-            item_id,
-            event,
-        }),
-        ProviderEvent::Agent { agent_id, event } => Ok(AdapterActivity::Agent { agent_id, event }),
-        ProviderEvent::Turn {
-            thread_id,
-            turn_id,
-            event,
-        } => {
-            let event = match event {
-                TurnEvent::Error { error, message } => TurnMetadataEvent::Error { error, message },
-                TurnEvent::ModelResolved(model) => TurnMetadataEvent::ModelResolved(model),
-                TurnEvent::Usage(usage) => TurnMetadataEvent::Usage(usage),
-                TurnEvent::InstructionRead(read) => TurnMetadataEvent::InstructionRead(read),
-                TurnEvent::TodosChanged => TurnMetadataEvent::TodosChanged,
-                TurnEvent::Started(_) | TurnEvent::Completed(_) => {
-                    return Err(super::ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::Protocol,
-                    ));
-                }
-            };
-            Ok(AdapterActivity::Turn {
-                thread_id,
-                turn_id,
-                event,
-            })
-        }
-        ProviderEvent::Provider {
-            event: ProviderConnectionEvent::Warning(warning),
-        } => Ok(AdapterActivity::Warning(warning)),
-        ProviderEvent::Provider {
-            event:
-                ProviderConnectionEvent::CapabilitiesChanged(_)
-                | ProviderConnectionEvent::Unavailable(_),
-        } => Err(super::ProviderError::Observation(
-            forge_provider_api::ObservationFailure::Protocol,
-        )),
-    }
-}
 
 /// Supply explicit deterministic provenance for reducer fixtures without claiming live native delivery.
 pub(crate) fn native_event(

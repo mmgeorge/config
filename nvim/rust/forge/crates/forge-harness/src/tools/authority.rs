@@ -116,15 +116,6 @@ impl TaskAuthority {
             .map(|permit| permit.or_else(|| self.permit.clone()))
     }
 
-    /// Capture the last owner-confirmed permit without following later parent advancement.
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> Result<Self> {
-        let mut snapshot = self.clone();
-        snapshot.permit = self.current_permit()?;
-        snapshot.progress = None;
-        Ok(snapshot)
-    }
-
     /// Adopt only the revision this invocation's own live owner commit produced.
     ///
     /// The session owner calls this in the same step as the commit, so no later owner step,
@@ -209,39 +200,5 @@ impl TaskAuthority {
     /// Validate under the shared task gate and perform only a short synchronous commit.
     pub(crate) fn commit<T>(&self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
         self.with_task_gate(commit)
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    /// Sealing rejects new mutations, including snapshots, without revoking settlement authority.
-    #[test]
-    fn terminal_seal_preserves_observation_and_rejects_new_mutation() -> Result<()> {
-        let (_root, _store, controller) = SessionTaskController::test_goal();
-        let mut context =
-            super::super::ControlTurnContext::inactive(crate::provider::PromptMode::Chat);
-        context.bind_test_task_controller(controller);
-        let authority = TaskAuthority::capture(&context).unwrap();
-        let snapshot = authority.snapshot()?;
-        assert!(
-            authority
-                .seal_mutations::<()>(|| anyhow::bail!("invalid request"))
-                .is_err()
-        );
-        authority.admit_mutation()?;
-        let mut recorded = false;
-        authority.seal_mutations(|| {
-            recorded = true;
-            Ok(())
-        })?;
-        assert!(recorded);
-        assert!(authority.admit_mutation().is_err());
-        assert!(snapshot.admit_mutation().is_err());
-        authority.validate_scope()?;
-        snapshot.validate_scope()?;
-        assert!(authority.seal_mutations(|| Ok(())).is_err());
-        Ok(())
     }
 }

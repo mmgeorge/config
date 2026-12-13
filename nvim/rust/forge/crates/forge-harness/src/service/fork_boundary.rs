@@ -330,54 +330,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopped_session_leaves_its_waiting_fork_for_resume() {
-        let (_committed, commits) = watch::channel(0);
-        let (_stop, shutdown) = watch::channel(false);
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
-        let result = wait_for_boundary(
-            "child",
-            "source",
-            "selected",
-            commits,
-            shutdown,
-            &cancellation,
-            Arc::new(|_, _, _| anyhow::bail!("cancelled fork probed history")),
-        )
-        .await;
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "session stopped while awaiting source turn selected"
-        );
-    }
-
-    #[tokio::test]
-    async fn reopened_fork_observes_a_finish_before_any_new_notification() -> Result<()> {
-        let (_committed, commits) = watch::channel(0);
-        let (_stop, shutdown) = watch::channel(false);
-        let state = wait_for_boundary(
-            "child",
-            "source",
-            "selected",
-            commits,
-            shutdown,
-            &CancellationToken::new(),
-            Arc::new(|_, _, _| {
-                Ok(ProviderForkState::BoundaryUnavailable {
-                    source_session_id: "source".into(),
-                    turn_id: "selected".into(),
-                    message: "missing checkpoint".into(),
-                })
-            }),
-        )
-        .await?;
-        assert!(
-            matches!(state, ProviderForkState::BoundaryUnavailable { turn_id, .. } if turn_id == "selected")
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_replaced_pin_never_enters_native_preparation() {
         let (_committed, commits) = watch::channel(0);
         let (_stop, shutdown) = watch::channel(false);

@@ -127,29 +127,41 @@ impl HarnessBroker {
         // when the assignment fails or the provider has already collected the turn.
         let identity = match &observation {
             HarnessEvent::Host {
-                event: HostEvent::CapabilitiesNegotiated { binding_id, history: Some(id), .. },
+                event:
+                    HostEvent::CapabilitiesNegotiated {
+                        binding_id,
+                        history: Some(id),
+                        ..
+                    },
                 ..
             } => Some((binding_id, forge_provider_api::EventSequence::default(), id)),
             HarnessEvent::Native { source, event, .. } => match event.as_ref() {
                 ProviderEvent::Thread {
-                    event: forge_provider_api::ThreadEvent::IdentityResolved(id), ..
+                    event: forge_provider_api::ThreadEvent::IdentityResolved(id),
+                    ..
                 } => Some((&source.binding_id, source.sequence, id)),
                 _ => None,
             },
             _ => None,
         };
         if let Some((binding, sequence, identity)) = identity {
-            let task = self.agent_coordinator.task(task_id)
+            let task = self
+                .agent_coordinator
+                .task(task_id)
                 .context("child identity has no admitted task")?;
             anyhow::ensure!(
                 task.agent_id == owner.agent_id().as_str()
-                    && scope.invocation().is_none_or(|turn| turn.exchange_id.as_str() == task_id),
+                    && scope
+                        .invocation()
+                        .is_none_or(|turn| turn.exchange_id.as_str() == task_id),
                 "child identity crosses original task"
             );
             if task.completed_at_ms.is_some() {
                 return Ok(AppliedProviderEvent::None);
             }
-            let runtime = self.child_exchange_runtime_by_agent.get_mut(&task.agent_id)
+            let runtime = self
+                .child_exchange_runtime_by_agent
+                .get_mut(&task.agent_id)
                 .filter(|runtime| runtime.exchange.id == task.id)
                 .context("child identity has no resident assignment")?;
             if let Some((original, latest)) = &runtime.identity_source
@@ -165,7 +177,8 @@ impl HarnessBroker {
             let mut agent = self.agent_coordinator.resolve(&task.agent_id)?;
             if agent.provider_thread_id.as_deref() != Some(identity.as_str()) {
                 agent.provider_thread_id = Some(identity.to_string());
-                self.store.save_owned_agent_identity(&agent, &self.client_id)?;
+                self.store
+                    .save_owned_agent_identity(&agent, &self.client_id)?;
                 self.agent_registry.insert(agent.clone());
                 self.agent_coordinator.retain(agent, task)?;
             }
@@ -239,7 +252,10 @@ impl HarnessBroker {
             .context("child observation has no resident exchange")?;
         // The owner must regain the record even when a write or coordinator update fails.
         let result = (|| -> Result<_> {
-            anyhow::ensure!(runtime.exchange.id == task_id, "late child event cannot update a newer task");
+            anyhow::ensure!(
+                runtime.exchange.id == task_id,
+                "late child event cannot update a newer task"
+            );
             let mut pending_message_ids = Vec::new();
             if let Some(offered) = offered {
                 pending_message_ids.extend(
@@ -253,31 +269,53 @@ impl HarnessBroker {
             let mut retry_update = None;
             let mut approval_update = None;
             let change = match &observation {
-                HarnessEvent::Host { event: HostEvent::RetryUpdated { .. }, .. } => {
-                    retry_update = self.observe_provider_retry(&mut runtime.exchange, &observation)?;
+                HarnessEvent::Host {
+                    event: HostEvent::RetryUpdated { .. },
+                    ..
+                } => {
+                    retry_update =
+                        self.observe_provider_retry(&mut runtime.exchange, &observation)?;
                     if retry_update.is_none() {
                         return Ok(None);
                     }
                     ExchangeChange::Unchanged
                 }
-                HarnessEvent::Host { scope, event: HostEvent::PermissionApproval { execution_kind, event } } => {
-                    if event.is_requested() && !self.permission_coordinator.has_pending_request(
-                        event.request_id().as_str(), scope, *execution_kind,
-                    )? {
+                HarnessEvent::Host {
+                    scope,
+                    event:
+                        HostEvent::PermissionApproval {
+                            execution_kind,
+                            event,
+                        },
+                } => {
+                    if event.is_requested()
+                        && !self.permission_coordinator.has_pending_request(
+                            event.request_id().as_str(),
+                            scope,
+                            *execution_kind,
+                        )?
+                    {
                         return Ok(None);
                     }
                     let Some(previous) = runtime.exchange.commit_approval_observation(
-                        scope, event, self.clock.now_ms(), |staged, previous| {
-                            self.store.save_approval_observation(staged, event, previous)
+                        scope,
+                        event,
+                        self.clock.now_ms(),
+                        |staged, previous| {
+                            self.store
+                                .save_approval_observation(staged, event, previous)
                         },
-                    )? else {
+                    )?
+                    else {
                         return Ok(None);
                     };
                     approval_update = Some((event, previous));
                     ExchangeChange::Unchanged
                 }
                 HarnessEvent::Native { .. } | HarnessEvent::Host { .. } => {
-                    let change = ingest(runtime.exchange.edit(invocation)?, IngestionContext {
+                    let change = ingest(
+                        runtime.exchange.edit(invocation)?,
+                        IngestionContext {
                             terminal_policy: self.terminal_policy(&observation),
                             writer: &self.history_writer,
                             store: &mut self.store,
@@ -287,7 +325,9 @@ impl HarnessBroker {
                             pending_checks: Vec::new(),
                             observed_at_ms: self.clock.now_ms(),
                             activity_at: std::time::Instant::now(),
-                        }, &observation)?;
+                        },
+                        &observation,
+                    )?;
                     if stopped_native || matches!(change, ExchangeChange::Unchanged) {
                         return Ok(None);
                     }
@@ -314,22 +354,30 @@ impl HarnessBroker {
                 self.agent_coordinator.resolve(owner.agent_id().as_str())?,
                 task,
             )?;
-            Ok(Some((task_was_running, change, retry_update, approval_update)))
+            Ok(Some((
+                task_was_running,
+                change,
+                retry_update,
+                approval_update,
+            )))
         })();
         self.child_exchange_runtime_by_agent
             .insert(owner.agent_id().to_string(), runtime);
         let Some((task_was_running, change, retry_update, approval_update)) = result? else {
             self.agent_coordinator.notify_activity();
             // A rejected or duplicate host transition has no notification to deliver.
-            return Ok(if stopped_native || matches!(&observation, HarnessEvent::Host { .. })
-                || matches!(&observation, HarnessEvent::Native { event, .. }
+            return Ok(
+                if stopped_native
+                    || matches!(&observation, HarnessEvent::Host { .. })
+                    || matches!(&observation, HarnessEvent::Native { event, .. }
                     if matches!(event.as_ref(), ProviderEvent::Turn { event: TurnEvent::Completed(_), .. }))
-            {
-                AppliedProviderEvent::None
-            } else {
-                SessionUpdate::from_observation(&observation)
-                    .map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update)
-            });
+                {
+                    AppliedProviderEvent::None
+                } else {
+                    SessionUpdate::from_observation(&observation)
+                        .map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update)
+                },
+            );
         };
         // A cancelled child's observations still arrive in order ahead of its completion: the
         // backlog it produced before the interrupt reached it shares the channel. Each is saved
@@ -374,7 +422,12 @@ impl HarnessBroker {
                             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                             .update_approval_observation(exchange, event, previous, None)?
                     } else {
-                        publication::project_change(self, exchange, change, publication::ProjectionTarget::Child)?
+                        publication::project_change(
+                            self,
+                            exchange,
+                            change,
+                            publication::ProjectionTarget::Child,
+                        )?
                     }
                 } else {
                     None

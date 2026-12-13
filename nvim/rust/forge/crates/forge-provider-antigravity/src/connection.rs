@@ -257,8 +257,31 @@ pub trait AcpHandler: Send + Sync {
     async fn request(&self, method: &str, parameter: Value) -> Result<Value, AcpConnectionError>;
 }
 
+/// Carry one ACP session over caller-owned I/O. Dropping the streams ends the connection.
+pub struct AcpStreams {
+    outgoing: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    incoming: Box<dyn AsyncRead + Send + Unpin>,
+}
+
+impl AcpStreams {
+    /// Pair the writer to the agent with the reader for its replies and callbacks.
+    pub fn new(
+        outgoing: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
+        incoming: impl AsyncRead + Send + Unpin + 'static,
+    ) -> Self {
+        Self {
+            outgoing: Box::new(outgoing),
+            incoming: Box::new(incoming),
+        }
+    }
+}
+
+/// Open a fresh pair of streams for each session or discovery operation.
+pub(super) type AcpConnector = dyn Fn() -> std::io::Result<AcpStreams> + Send + Sync;
+
 /// Supplies resolved launch settings without owning host configuration or permissions.
 pub struct AcpLaunch<'a> {
+    pub(super) connector: Option<&'a AcpConnector>,
     pub process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
     pub command: &'a [String],
     pub environment: &'a BTreeMap<String, String>,
@@ -310,6 +333,9 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for AcpUsageProces
 impl AcpLaunch<'_> {
     /// Prepare a quota launch only for the bundled CLI with recognized ACP arguments.
     pub(super) fn usage_spec(&self) -> Option<AcpUsageLaunch> {
+        if self.connector.is_some() {
+            return None;
+        }
         let [program, acp, options @ ..] = self.command else {
             return None;
         };
@@ -428,10 +454,9 @@ struct AcpTransportResources {
 }
 
 struct TransportState {
-    process: Box<dyn process_wrap::tokio::ChildWrapper>,
+    process: Option<Box<dyn process_wrap::tokio::ChildWrapper>>,
     driver: DriverState,
     stderr: Option<tokio::task::JoinHandle<()>>,
-    process_collected: bool,
 }
 
 #[async_trait]
@@ -451,14 +476,14 @@ impl AcpTransportResources {
     /// Collect independent native phases while retaining handles for cancellation and retry.
     async fn collect(&self) -> Result<(), AcpConnectionError> {
         let mut state = self.state.lock().await;
-        let process_failure = if state.process_collected {
-            None
-        } else {
-            let failure = Box::into_pin(state.process.kill()).await.err();
+        let process_failure = if let Some(process) = state.process.as_mut() {
+            let failure = Box::into_pin(process.kill()).await.err();
             if failure.is_none() {
-                state.process_collected = true;
+                state.process = None;
             }
             failure
+        } else {
+            None
         };
         let reader_failure = match &mut state.driver {
             DriverState::Running(task) => {
@@ -664,16 +689,6 @@ pub struct AcpConnection {
 }
 
 impl AcpConnection {
-    /// Launch a standalone deterministic wire fixture using the production retained lifecycle.
-    #[cfg(test)]
-    pub async fn launch(
-        launch: AcpLaunch<'_>,
-        handler: Arc<dyn AcpHandler>,
-    ) -> Result<Self, AcpConnectionError> {
-        let cleanup = forge_provider_runtime::resource_cleanup::ResourceCleanup::default();
-        Self::launch_retained(launch, handler, &cleanup).await
-    }
-
     /// Register native ownership before launching the reader or awaiting startup negotiation.
     pub(super) async fn launch_retained(
         launch: AcpLaunch<'_>,
@@ -691,66 +706,55 @@ impl AcpConnection {
             .ok_or(AcpConnectionError::Configuration(
                 "ACP provider command is empty",
             ))?;
-        #[cfg(test)]
-        let (process, peer_streams) = match super::in_memory_peer::attach(program) {
-            Some(attached) => (attached.process, Some(attached.streams)),
-            None => (spawn_provider_process(&launch, program)?, None),
+        let process = match launch.connector {
+            Some(_) => None,
+            None => Some(spawn_provider_process(&launch, program)?),
         };
-        #[cfg(not(test))]
-        let process = spawn_provider_process(&launch, program)?;
         let (diagnostics, startup_diagnostics) = watch::channel(None);
         let resources = Arc::new(AcpTransportResources {
             state: Mutex::new(TransportState {
                 process,
                 driver: DriverState::Starting,
                 stderr: None,
-                process_collected: false,
             }),
             first_failure: Mutex::new(None),
             collected: std::sync::atomic::AtomicBool::new(false),
         });
         cleanup.retain_native(resources.clone());
         let mut retained = resources.state.lock().await;
-        if retained.process_collected || !cleanup.is_admitting() {
+        if matches!(retained.driver, DriverState::Collected) || !cleanup.is_admitting() {
             drop(retained);
             let _ = resources.collect().await;
             return Err(AcpConnectionError::Configuration(
                 "ACP startup was collected",
             ));
         }
-        retained.stderr = retained
-            .process
-            .stderr()
-            .take()
-            .map(|stderr| tokio::spawn(read_startup_diagnostics(stderr, diagnostics)));
-        #[cfg(test)]
-        let attached_driver = peer_streams.map(|streams| {
+        let (driver, ready) = if let Some(process) = retained.process.as_mut() {
+            let stderr = process.stderr().take();
+            let outgoing = process
+                .stdin()
+                .take()
+                .ok_or(AcpConnectionError::Configuration("ACP stdin missing"))?;
+            let incoming = process
+                .stdout()
+                .take()
+                .ok_or(AcpConnectionError::Configuration("ACP stdout missing"))?;
+            retained.stderr =
+                stderr.map(|stderr| tokio::spawn(read_startup_diagnostics(stderr, diagnostics)));
+            start_driver(outgoing.compat_write(), incoming.compat(), handler)
+        } else {
+            let connect = launch
+                .connector
+                .expect("a connection without a process has a connector");
+            let streams = connect().map_err(|source| AcpConnectionError::Startup {
+                message: "connect ACP streams",
+                source: Box::new(source),
+            })?;
             start_driver(
                 streams.outgoing.compat_write(),
                 streams.incoming.compat(),
-                Arc::clone(&handler),
+                handler,
             )
-        });
-        #[cfg(not(test))]
-        let attached_driver: Option<(
-            DriverTask,
-            oneshot::Receiver<ConnectionTo<UntypedRole>>,
-        )> = None;
-        let (driver, ready) = match attached_driver {
-            Some(attached) => attached,
-            None => {
-                let outgoing = retained
-                    .process
-                    .stdin()
-                    .take()
-                    .ok_or(AcpConnectionError::Configuration("ACP stdin missing"))?;
-                let incoming = retained
-                    .process
-                    .stdout()
-                    .take()
-                    .ok_or(AcpConnectionError::Configuration("ACP stdout missing"))?;
-                start_driver(outgoing.compat_write(), incoming.compat(), handler)
-            }
         };
         retained.driver = DriverState::Running(driver);
         drop(retained);

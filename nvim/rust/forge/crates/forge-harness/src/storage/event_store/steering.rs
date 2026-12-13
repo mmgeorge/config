@@ -260,6 +260,3 @@ fn retain_row(
         display_at_ms,
     )
 }
-
-#[cfg(test)]
-mod tests;

@@ -505,7 +505,10 @@ impl NativeCommandRun {
                     // This acquisition task has already yielded. Retain its result on any
                     // fallible preparation so cleanup never tries to await that task twice.
                     let (pending, events) = match broker.pending_restart_steering(
-                        scope, exchange, &services.input, inputs,
+                        scope,
+                        exchange,
+                        &services.input,
+                        inputs,
                     ) {
                         Ok(prepared) => prepared,
                         Err(error) => {
@@ -679,8 +682,12 @@ impl NativeCommandRun {
                 match stage {
                     NativeCommandStage::PreparingReplacement { prompt } => {
                         let drafts = if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
-                            services.input.snapshot().map_err(OperationFailure::Domain)?
-                                .messages.into_iter()
+                            services
+                                .input
+                                .snapshot()
+                                .map_err(OperationFailure::Domain)?
+                                .messages
+                                .into_iter()
                                 .filter(crate::input::InputMessage::is_pending_steering)
                                 .collect::<Vec<_>>()
                         } else {
@@ -696,17 +703,20 @@ impl NativeCommandRun {
                         } else {
                             self.selected.as_ref()
                         };
-                        let eligible =
-                            match selected.map(|selected| broker.owner_resume_selected(selected)) {
-                                Some(Ok(eligible)) => eligible,
-                                Some(Err(error)) if matches!(self.work, NativeWork::SteeringInterrupt { .. }) => {
-                                    return self.steering_preparation_failed(services, &drafts, error);
-                                }
-                                Some(Err(error)) => {
-                                    return self.replacement_failed(broker, services, error);
-                                }
-                                None => false,
-                            };
+                        let eligible = match selected
+                            .map(|selected| broker.owner_resume_selected(selected))
+                        {
+                            Some(Ok(eligible)) => eligible,
+                            Some(Err(error))
+                                if matches!(self.work, NativeWork::SteeringInterrupt { .. }) =>
+                            {
+                                return self.steering_preparation_failed(services, &drafts, error);
+                            }
+                            Some(Err(error)) => {
+                                return self.replacement_failed(broker, services, error);
+                            }
+                            None => false,
+                        };
                         let Some(prompt) = prompt.filter(|_| eligible) else {
                             self.stage =
                                 NativeCommandStage::Ready(InvocationDisposition::COMMITTED);
@@ -728,9 +738,9 @@ impl NativeCommandRun {
                                     inputs.iter().map(|id| id.as_str().to_owned()).collect();
                                 for message in &drafts {
                                     if seen.insert(message.id.clone()) {
-                                        inputs.push(InputId::new(message.id.clone()).map_err(|error| {
-                                            OperationFailure::Domain(error.into())
-                                        })?);
+                                        inputs.push(InputId::new(message.id.clone()).map_err(
+                                            |error| OperationFailure::Domain(error.into()),
+                                        )?);
                                     }
                                 }
                                 events = match broker.adopt_restart_steering(
@@ -740,7 +750,10 @@ impl NativeCommandRun {
                                     inputs,
                                 ) {
                                     Ok(events) => events,
-                                    Err(error) => return self.steering_preparation_failed(services, &drafts, error),
+                                    Err(error) => {
+                                        return self
+                                            .steering_preparation_failed(services, &drafts, error);
+                                    }
                                 };
                                 Some(inputs.as_slice())
                             } else {
@@ -759,7 +772,9 @@ impl NativeCommandRun {
                                 return self.steering_preparation_failed(
                                     services,
                                     &drafts,
-                                    anyhow::anyhow!("the selected exchange could not start its replacement"),
+                                    anyhow::anyhow!(
+                                        "the selected exchange could not start its replacement"
+                                    ),
                                 );
                             }
                             Ok(None) => {

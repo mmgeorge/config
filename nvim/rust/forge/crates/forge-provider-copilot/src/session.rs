@@ -498,31 +498,6 @@ mod tests {
         (session, client, peer)
     }
 
-    /// Reject an SDK response without exposing its private payload in the diagnostic.
-    #[tokio::test]
-    async fn startup_diagnostic_copilot_sdk_rejection() {
-        let root = tempfile::tempdir().unwrap();
-        let message = "Unfamiliar refusal — δ\nline two";
-        let (session, client, peer) = start(options(root.path().to_owned()), move |request| {
-            vec![match request["method"].as_str().unwrap() {
-                "mcp.discover" => test_peer::response(request, json!({"servers":[]})),
-                "session.create" => json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message,"data":{"token":"private-rpc-data"}}}),
-                method => panic!("unexpected request: {method}"),
-            }]
-        }).await;
-        let error = session.err().expect("session creation was refused");
-        assert_eq!(error.message(), Some(message));
-        assert_eq!(error.to_string().matches(message).count(), 1);
-        assert!(!error.to_string().contains("private-rpc-data"));
-        assert!(
-            matches!(&error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::Initialization),
-            "{error}"
-        );
-        client.stop().await.unwrap();
-        peer.collected().await;
-    }
-
     /// Disable inherited servers before opening and apply only workspace-selected instructions.
     #[tokio::test]
     async fn create_and_resume_apply_resource_selection_before_use() {

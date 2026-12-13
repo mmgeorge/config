@@ -469,6 +469,7 @@ impl ActiveExecution {
 pub struct AcpProvider {
     kind: AcpKind,
     runtime: Arc<AcpRuntime>,
+    connector: Option<Arc<super::connection::AcpConnector>>,
     cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup,
     runtime_root: PathBuf,
     opening_cleanup: Arc<
@@ -519,11 +520,26 @@ impl AcpProvider {
         ))
     }
 
+    /// Connect each binding and discovery session to an independently managed ACP agent.
+    ///
+    /// The command identifies the installed runtime for validation. The connector supplies
+    /// its streams and owns any external process lifecycle, including termination on disconnect.
+    pub fn from_connector(
+        command: Vec<String>,
+        runtime_root: PathBuf,
+        connect: impl Fn() -> std::io::Result<super::AcpStreams> + Send + Sync + 'static,
+    ) -> Result<Self, ProviderError> {
+        let mut provider = Self::new(super::REGISTRATION.identity(), command, runtime_root)?;
+        provider.connector = Some(Arc::new(connect));
+        Ok(provider)
+    }
+
     /// Create an ACP owner from its selected adapter and native launch dependencies.
     pub(super) fn from_runtime(runtime: AcpRuntime, runtime_root: PathBuf) -> Self {
         Self {
             kind: runtime.kind(),
             runtime: Arc::new(runtime),
+            connector: None,
             cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup::default(),
             runtime_root,
             opening_cleanup: Default::default(),
@@ -934,6 +950,7 @@ impl AcpProvider {
         ));
         let conversation = match AcpConversation::open(
             super::AcpLaunch {
+                connector: self.connector.as_deref(),
                 process_owner,
                 command: &runtime.command,
                 environment: &runtime.environment,
@@ -1605,6 +1622,7 @@ impl AcpProvider {
         let requirement = super::conversation::runtime_requirement(self.kind, &runtime.command);
         let connection = super::AcpConnection::launch_retained(
             super::AcpLaunch {
+                connector: self.connector.as_deref(),
                 process_owner: None,
                 command: &runtime.command,
                 environment: &runtime.environment,
@@ -3512,8 +3530,7 @@ mod tests {
     /// Fence a published invocation's next send before close waits for queued preparation.
     #[tokio::test]
     async fn close_stops_active_prompt_publication_before_waiting_for_queued_preparation() {
-        let (_fixture, provider, opened) =
-            super::super::wire_fixture_test::provider_fixture("ok", "").await;
+        let (_fixture, provider, opened) = crate::support::provider_fixture("ok", "").await;
         let binding_id = &opened.binding.id;
         let binding = provider
             .binding(binding_id, ProviderOperation::ThreadClose)

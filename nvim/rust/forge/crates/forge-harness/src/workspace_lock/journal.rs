@@ -725,11 +725,15 @@ mod tests {
             RepositoryAccess::Read,
         )])?;
         journal.published_for(child)?;
+        journal.unresolved(parent, "write result: access denied".into())?;
         journal.finish()?;
-        let record = read_record(&journal.path, workspace.path())?;
+        let path = journal.path.clone();
+        drop(journal);
+        RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
+        let record = read_record(&path, workspace.path())?;
         assert!(matches!(
             record.outcomes.get(&parent),
-            Some(PublicationState::Unresolved { .. })
+            Some(PublicationState::Unresolved { reason }) if reason == "write result: access denied"
         ));
         assert!(matches!(
             record.outcomes.get(&child),
@@ -738,39 +742,36 @@ mod tests {
         Ok(())
     }
 
-    /// Terminal publication waits behind admission rather than exposing a partial transition.
+    /// Recovery retires abandoned preparation and confirmed publication, retaining started work.
     #[test]
-    fn terminal_publication_obeys_admission_gate() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);
-        journal.started(Vec::new())?;
-        let gate = journal.admission_gate()?;
-        let (started, waiting) = std::sync::mpsc::channel();
-        std::thread::scope(|threads| -> anyhow::Result<()> {
-            let worker = threads.spawn(|| {
-                started.send(()).unwrap();
-                journal.published()
-            });
-            waiting.recv()?;
-            let record = read_record(&journal.path, workspace.path())?;
-            assert!(
-                record
-                    .outcomes
-                    .values()
-                    .all(|outcome| matches!(outcome, PublicationState::Unpublished))
-            );
-            drop(gate);
-            worker.join().unwrap()?;
-            let record = read_record(&journal.path, workspace.path())?;
-            assert!(
-                record
-                    .outcomes
-                    .values()
-                    .all(|outcome| matches!(outcome, PublicationState::Published))
-            );
-            Ok(())
-        })?;
+    fn recovery_retires_only_safe_journals_after_owner_exit() -> anyhow::Result<()> {
+        for (started, published) in [(false, false), (true, false), (true, true)] {
+            let directory = tempfile::tempdir()?;
+            let workspace = tempfile::tempdir()?;
+            let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);
+            let path = journal.path.clone();
+            let lease = lease_path(&journal.directory, journal.record.lock().unwrap().owner.id);
+            if started {
+                journal.started(Vec::new())?;
+            }
+            if published {
+                journal.published()?;
+                journal.finish()?;
+            }
+            let before = std::fs::read(&path)?;
+            RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
+            assert_eq!(std::fs::read(&path)?, before);
+            drop(journal);
+            for _ in 0..2 {
+                RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
+                if started && !published {
+                    assert_eq!(std::fs::read(&path)?, before);
+                } else {
+                    assert!(!path.exists());
+                    assert!(!lease.exists());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -784,69 +785,6 @@ mod tests {
             access,
         )
         .unwrap()
-    }
-
-    /// Leave interrupted operation evidence alone without attempting process recovery.
-    #[test]
-    fn interrupted_operation_does_not_block_admission() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);
-        journal.started(Vec::new())?;
-        let path = journal.path.clone();
-        let before = std::fs::read(&path)?;
-        RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-        drop(journal);
-        RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-        assert_eq!(std::fs::read(&path)?, before);
-        Ok(())
-    }
-
-    /// Abandoned preparation can be retired only after obtaining exclusive source access.
-    #[test]
-    fn prepared_recovery_waits_for_readers_and_is_idempotent() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);
-        let path = journal.path.clone();
-        let lease = lease_path(&journal.directory, journal.record.lock().unwrap().owner.id);
-        drop(journal);
-        let source = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.path().join("repository.lock"))?;
-        source.try_lock_shared()?;
-        assert!(matches!(
-            RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
-            Err(JournalError::Busy(_))
-        ));
-        assert!(path.exists());
-        drop(source);
-        RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-        assert!(!path.exists());
-        assert!(!lease.exists());
-        RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-        Ok(())
-    }
-
-    /// A terminal record does not permit cleanup of a lease that is still held by its owner.
-    #[test]
-    fn collected_records_are_pruned_after_the_owner_releases_its_lease() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
-        journal.started(Vec::new())?;
-        journal.published()?;
-        journal.finish()?;
-        let path = journal.path.clone();
-        RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-        assert!(path.exists());
-        drop(journal);
-        RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-        assert!(!path.exists());
-        Ok(())
     }
 
     /// Unknown versions and incomplete current records fail before even a live lease is accepted.
@@ -881,6 +819,24 @@ mod tests {
             Err(JournalError::Json { .. })
         ));
         assert_eq!(std::fs::read(&journal.path)?, b"{broken");
+        std::fs::write(&journal.path, &original)?;
+        let lease = lease_path(&journal.directory, journal.record.lock().unwrap().owner.id);
+        let path = journal.path.clone();
+        drop(journal);
+        let original = std::fs::read(&lease)?;
+        let mut identity: OwnerIdentity = serde_json::from_slice(&original)?;
+        identity.id = uuid::Uuid::new_v4();
+        std::fs::write(&lease, serde_json::to_vec(&identity)?)?;
+        assert!(matches!(
+            RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
+            Err(JournalError::Invalid { .. })
+        ));
+        std::fs::remove_file(&lease)?;
+        assert!(matches!(
+            RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
+            Err(JournalError::Io { .. })
+        ));
+        assert!(path.exists());
         Ok(())
     }
 
@@ -920,53 +876,6 @@ mod tests {
         let record = read_record(&journal.path, workspace.path())?;
         assert_eq!(record.borrowers.len(), 1);
         assert_eq!(record.borrowers[0].operation, child);
-        Ok(())
-    }
-
-    /// A missing or changed lease cannot be interpreted as evidence that a record is safe to erase.
-    #[test]
-    fn missing_or_mismatched_owner_identity_blocks_recovery() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
-        let lease = lease_path(&journal.directory, journal.record.lock().unwrap().owner.id);
-        let path = journal.path.clone();
-        drop(journal);
-        let original = std::fs::read(&lease)?;
-        let mut identity: OwnerIdentity = serde_json::from_slice(&original)?;
-        identity.id = uuid::Uuid::new_v4();
-        std::fs::write(&lease, serde_json::to_vec(&identity)?)?;
-        assert!(matches!(
-            RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
-            Err(JournalError::Invalid { .. })
-        ));
-        std::fs::remove_file(&lease)?;
-        assert!(matches!(
-            RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
-            Err(JournalError::Io { .. })
-        ));
-        assert!(path.exists());
-        Ok(())
-    }
-
-    /// Preserve collection and publication as independent facts across repeated recovery.
-    #[test]
-    fn collected_storage_failure_remains_inspectable_after_owner_exit() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
-        journal.started(Vec::new())?;
-        let operation = journal.record.lock().unwrap().operation;
-        journal.unresolved(operation, "write result: access denied".into())?;
-        journal.finish()?;
-        let path = journal.path.clone();
-        drop(journal);
-        for _ in 0..2 {
-            RepositoryJournal::recover(directory.path(), "repository", workspace.path())?;
-            let retained = read_record(&path, workspace.path())?;
-            assert_eq!(retained.phase, OperationPhase::Collected);
-            assert!(retained.outcomes.values().any(|outcome| matches!(outcome, PublicationState::Unresolved { reason } if reason == "write result: access denied")));
-        }
         Ok(())
     }
 }

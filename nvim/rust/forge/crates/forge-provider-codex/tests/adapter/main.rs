@@ -1,0 +1,451 @@
+//! Exercise the Codex adapter against a local app-server peer.
+mod callbacks;
+mod configuration;
+mod history;
+mod turns;
+
+use async_trait::async_trait;
+use forge_provider_api::{
+    HostEffectFailure,
+    access::AccessPolicy,
+    approval::ApprovalMode,
+    control::{ProviderTools, ToolCall},
+    permissions::{PermissionRequest, PermissionResponse, ProviderPermissions},
+    session::InvocationConfiguration,
+    submission::InputReceipt,
+    turn_control::{HostTurnStatus, TurnControl},
+};
+use forge_provider_api::{
+    OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    events::ProviderEventStream,
+    input::PromptInput,
+    provider::Provider,
+    session::{
+        BindingId, ModelSelection, PromptRequest, SessionBinding, SessionRequest,
+        SteeringAcceptance, SteeringRequest,
+    },
+};
+use forge_provider_api::{ProviderEvent, turn::TurnOutcome};
+use forge_provider_runtime::error::failure;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+struct Session {
+    binding: SessionBinding,
+    workspace: String,
+    configuration: forge_provider_api::SessionConfiguration,
+    _directory: tempfile::TempDir,
+    listener: TcpListener,
+}
+
+/// Open a conversation through the adapter's ordinary handshake and resource setup.
+async fn open(
+    history: forge_provider_api::SessionHistory,
+) -> (impl Provider + Clone, Session, ProviderEventStream, Socket) {
+    let (provider, result, socket, directory, listener) =
+        open_version(history, Some("codex/0.167.0"), true).await;
+    let opened = result.unwrap();
+    let session = Session {
+        binding: opened.binding,
+        workspace: directory.path().to_string_lossy().into_owned(),
+        configuration: configuration(),
+        _directory: directory,
+        listener,
+    };
+    (provider, session, opened.events, socket)
+}
+
+/// Reply to startup through the first terminal snapshot, or stop at version rejection.
+async fn open_version(
+    history: forge_provider_api::SessionHistory,
+    version: Option<&str>,
+    accepted: bool,
+) -> (
+    impl Provider + Clone,
+    Result<forge_provider_api::OpenedSession, ProviderError>,
+    Socket,
+    tempfile::TempDir,
+    TcpListener,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().try_into().unwrap();
+    let provider = forge_provider_codex::local_app_server(port, directory.path().join("runtime"));
+    let request = SessionRequest {
+        thread_id: forge_provider_api::testing::root_thread("continuation-test"),
+        mode: forge_provider_api::SessionMode::Interactive,
+        workspace: directory.path().to_string_lossy().into_owned(),
+        history,
+        configuration: configuration(),
+        resource_lease: None,
+        tools: Vec::new(),
+        tool_endpoint: None,
+        system_instructions: String::new(),
+        trace: Arc::new(FixtureAuthority),
+    };
+    let peer = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        answer_native_request(
+            &mut socket,
+            "initialize",
+            json!({"result":{"userAgent":version}}),
+        )
+        .await;
+        if accepted {
+            assert_eq!(receive(&mut socket).await["method"], "initialized");
+            for method in ["config/read", "skills/extraRoots/set", "skills/list"] {
+                answer_native_request(&mut socket, method, json!({"result":{}})).await;
+            }
+            answer_native_request(&mut socket, "model/list", json!({"result":{"data":[{
+                "model":"native-model","isDefault":true,
+                "supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"
+            }]}})).await;
+            answer_native_request(
+                &mut socket,
+                "thread/start",
+                json!({"result":{"thread":{"id":"compaction-thread"}}}),
+            )
+            .await;
+            answer_native_request(
+                &mut socket,
+                "thread/backgroundTerminals/list",
+                json!({"result":{"data":[]}}),
+            )
+            .await;
+        }
+        socket
+    };
+    let (result, socket) = tokio::join!(provider.thread_open(context(), request), peer);
+    (provider, result, socket, directory, listener)
+}
+
+/// Choose the default model with interactive permission requests.
+fn configuration() -> forge_provider_api::SessionConfiguration {
+    forge_provider_api::SessionConfiguration {
+        model: ModelSelection::default(),
+        access: AccessPolicy::default(),
+        approval: ApprovalMode::Ask,
+        resources: Default::default(),
+    }
+}
+
+/// Validate each new connection using only the minimum CLI version, including newer releases.
+#[tokio::test]
+async fn initialization_accepts_newer_versions_and_reports_invalid_versions() {
+    for (reported, accepted) in [
+        (Some("codex/0.163.0"), false),
+        (Some("codex/0.164.0"), true),
+        (Some("codex/0.167.0"), true),
+        (Some("codex/99.0.0"), true),
+        (None, false),
+        (Some("codex/invalid"), false),
+    ] {
+        let (provider, result, _socket, _directory, _listener) = open_version(
+            forge_provider_api::SessionHistory::Temporary,
+            reported,
+            accepted,
+        )
+        .await;
+        if accepted {
+            assert!(
+                result
+                    .unwrap()
+                    .capabilities
+                    .supports(forge_provider_api::capability::CapabilityId::IsolatedGeneration)
+            );
+        } else {
+            assert!(matches!(result, Err(ProviderError::RuntimeVersion(_))));
+        }
+        provider.shutdown(context()).await.unwrap();
+        provider.shutdown(context()).await.unwrap();
+    }
+}
+
+/// Simulate a runtime that predates developer item injection.
+async fn reject_context(provider: &impl Provider, session: &Session, socket: &mut Socket) {
+    let peer = async {
+        answer_unsupported(socket).await;
+        answer_native_request(
+            socket,
+            "turn/start",
+            json!({"error":{"code":-32602,"message":"test reply"}}),
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(
+        provider.turn_start(context(), &session.binding.id, request(session)),
+        peer
+    );
+    assert!(matches!(result, Err(ProviderError::PreparationFailed(_))));
+}
+
+/// Reject the first injection with the app-server's unknown-method shape.
+async fn answer_unsupported(socket: &mut Socket) {
+    answer_native_request(
+        socket,
+        "thread/inject_items",
+        json!({"error":{"code":-32600,"message":"unknown variant `thread/inject_items`"}}),
+    )
+    .await;
+}
+
+/// Read one native JSON frame.
+async fn receive(socket: &mut Socket) -> Value {
+    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
+}
+
+/// Send one native notification or callback.
+async fn send(socket: &mut Socket, message: Value) {
+    socket
+        .send(Message::Text(message.to_string().into()))
+        .await
+        .unwrap();
+}
+
+/// Deliver the turn context and acknowledge this invocation.
+async fn start(
+    provider: &impl Provider,
+    session: &Session,
+    socket: &mut Socket,
+    input: PromptRequest,
+    turn: &str,
+) -> Value {
+    let peer = async {
+        answer_native_request(socket, "thread/inject_items", json!({"result":{}})).await;
+        answer_native_request(socket, "turn/start", json!({"result":{"turn":{"id":turn}}})).await
+    };
+    let (result, frame) = tokio::join!(
+        provider.turn_start(context(), &session.binding.id, input),
+        peer
+    );
+    result.unwrap();
+    frame
+}
+
+/// Send the terminal notification and collect the public completion for the current turn.
+async fn finish(
+    socket: &mut Socket,
+    events: &mut ProviderEventStream,
+    turn: &str,
+    status: &str,
+) -> forge_provider_api::TurnResult {
+    send(socket, json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":turn,"status":status}}})).await;
+    completion(events).await
+}
+
+/// Ignore metadata until the adapter reports the turn outcome.
+async fn completion(events: &mut ProviderEventStream) -> forge_provider_api::TurnResult {
+    loop {
+        match events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Turn {
+                event: forge_provider_api::TurnEvent::Completed(completed),
+                ..
+            } => return completed.result().clone(),
+            ProviderEvent::Agent { .. } => panic!("unexpected native delegation"),
+            _ => {}
+        }
+    }
+}
+
+/// Answer one native request on the rewind fixture's socket and return the request.
+async fn answer_native_request(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    method: &str,
+    reply: Value,
+) -> Value {
+    use futures_util::StreamExt;
+    let frame = socket.next().await.unwrap().unwrap();
+    reply_native_request(socket, frame, method, reply).await
+}
+
+/// Check that `frame` is a request for `method`, answer it with `reply`, and return it.
+async fn reply_native_request(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    frame: tokio_tungstenite::tungstenite::Message,
+    method: &str,
+    reply: Value,
+) -> Value {
+    use futures_util::SinkExt;
+    let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(frame["method"], method, "{frame}");
+    let mut envelope = reply;
+    envelope["id"] = frame["id"].clone();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            envelope.to_string().into(),
+        ))
+        .await
+        .unwrap();
+    frame
+}
+
+/// Allocate one immutable host operation identity; dropping its source never requests cancellation.
+fn context() -> OperationContext {
+    let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
+    OperationContext::new(
+        forge_provider_api::OperationId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        std::time::Duration::from_secs(10),
+        cancellation,
+    )
+    .unwrap()
+}
+
+struct FixtureAuthority;
+
+impl forge_provider_api::ProviderTrace for FixtureAuthority {
+    fn record(&self, _: forge_provider_api::ProviderTraceRecord) {}
+}
+
+#[async_trait]
+impl ProviderPermissions for FixtureAuthority {
+    async fn authorize(
+        &self,
+        _: &forge_provider_api::InvocationScope,
+        _: PermissionRequest,
+    ) -> PermissionResponse {
+        PermissionResponse::Deny { reason: None }
+    }
+
+    async fn before_tool(
+        &self,
+        _: &forge_provider_api::InvocationScope,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ProviderTools for FixtureAuthority {
+    async fn call(
+        &self,
+        _: &forge_provider_api::InvocationScope,
+        _: ToolCall,
+    ) -> Result<String, ProviderError> {
+        Err(failure(
+            ProviderOperation::TurnStart,
+            ProviderFailureKind::Rejected,
+        ))
+    }
+}
+
+#[async_trait]
+impl TurnControl for FixtureAuthority {
+    async fn before_send(
+        &self,
+        _: &forge_provider_api::InvocationScope,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    async fn close(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    async fn status(
+        &self,
+        _: &forge_provider_api::InvocationScope,
+    ) -> Result<HostTurnStatus, ProviderError> {
+        Ok(HostTurnStatus {
+            replay_safe: false,
+            cancelled: false,
+            error: None,
+        })
+    }
+}
+
+#[async_trait]
+impl forge_provider_api::ProviderHostEffects for FixtureAuthority {
+    async fn settle_foreground(
+        &self,
+        _: &BindingId,
+        _: &forge_provider_api::InvocationScope,
+    ) -> Result<(), HostEffectFailure> {
+        Ok(())
+    }
+}
+
+struct FixtureReceipt(forge_provider_api::SubmissionId);
+
+#[async_trait]
+impl InputReceipt for FixtureReceipt {
+    fn id(&self) -> &forge_provider_api::SubmissionId {
+        &self.0
+    }
+    fn attempt_id(&self) -> Result<forge_provider_api::DeliveryAttemptId, ProviderError> {
+        Ok(forge_provider_api::DeliveryAttemptId::new("attempt")?)
+    }
+    async fn record_sending(
+        self: Arc<Self>,
+        _: Option<forge_provider_api::RecoveryToken>,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    async fn record_accepted(
+        self: Arc<Self>,
+        _: Option<forge_provider_api::RecoveryToken>,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    async fn record_rejected(self: Arc<Self>, _: ProviderError) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    async fn record_failure(self: Arc<Self>, _: ProviderError) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+fn request(session: &Session) -> PromptRequest {
+    let authority = Arc::new(FixtureAuthority);
+    let scope = forge_provider_api::InvocationScope::new(
+        forge_provider_api::testing::root_thread("continuation-test"),
+        "invocation",
+    );
+    let (dispatch, _) = forge_provider_api::submission::DispatchReporter::channel(
+        session.binding.id.clone(),
+        scope.clone(),
+        forge_provider_api::SubmissionId::try_from("submission").unwrap(),
+        forge_provider_api::DeliveryAttemptId::new("attempt").unwrap(),
+    );
+    PromptRequest {
+        dispatch,
+        thread_id: scope.thread_id.clone(),
+        turn_id: scope.turn_id().unwrap(),
+        scope,
+        execution: forge_provider_api::ExecutionMode::Default,
+        configuration: InvocationConfiguration {
+            model: ModelSelection::default(),
+            access: AccessPolicy::default(),
+            approval: ApprovalMode::Ask,
+        },
+        tools: Vec::new(),
+        tool_endpoint: None,
+        resource_lease: None,
+        attempt_id: forge_provider_api::DeliveryAttemptId::new("attempt").unwrap(),
+        submission_id: forge_provider_api::SubmissionId::try_from("submission".to_owned())
+            .expect("fixture identity is valid"),
+        // A kind with instructions makes the turn inject one developer message first.
+        input: forge_provider_api::forge::TurnInput::new(
+            forge_provider_api::forge::TurnKind::PlanDiscussion {
+                input: PromptInput::Text("original request".into()),
+            },
+        ),
+        recovered_inputs: Vec::new(),
+        context: Default::default(),
+        attachments: Default::default(),
+        receipt: Arc::new(FixtureReceipt(
+            forge_provider_api::SubmissionId::try_from("submission".to_owned())
+                .expect("fixture identity is valid"),
+        )),
+        permissions: authority.clone(),
+        provider_tools: authority.clone(),
+        turn_control: authority.clone(),
+        host_effects: authority,
+    }
+}

@@ -8,8 +8,8 @@ use crate::storage::{self, SqliteStore};
 use anyhow::{Context, Result};
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_provider_api::{
-    AdapterActivity, AdapterActivityWriter, CoveredInput, NativeTurnStart, PromptRequest,
-    ProviderFailure, ProviderFailureKind, ProviderOperation, TurnResult,
+    CoveredInput, NativeTurnStart, PromptRequest, ProviderFailure, ProviderFailureKind,
+    ProviderOperation, TurnResult,
 };
 use std::sync::atomic::AtomicUsize;
 
@@ -22,7 +22,6 @@ const BACKGROUND_SESSION: &str = "background-session";
 /// Control actual native work independently of its already persisted acceptance receipt.
 struct NativeCall {
     request: PromptRequest,
-    writer: AdapterActivityWriter,
     start: NativeTurnStart,
     started: Arc<AtomicBool>,
     coverage: Coverage,
@@ -100,7 +99,7 @@ impl Fixture {
         descriptor.capability.native_steer = true;
         let native = EventFixtureProvider::new(
             descriptor,
-            move |request, writer, start, mut cancelled| {
+            move |request, _, start, mut cancelled| {
                 let sender = calls_tx.clone();
                 let scopes = coverage_for_prompt.clone();
                 let dispatches = dispatches.clone();
@@ -116,7 +115,6 @@ impl Fixture {
                     sender
                         .send(NativeCall {
                             request: request.clone(),
-                            writer,
                             start,
                             started: started.clone(),
                             coverage: coverage.clone(),
@@ -406,95 +404,6 @@ fn normal() -> TurnOutcome {
     TurnOutcome::Completed {
         stop_reason: TurnCompletionReason::Normal,
     }
-}
-
-/// Ordered native output survives traffic above queue capacity and an interrupting successor.
-#[tokio::test]
-async fn foreground_backpressure_preserves_burst_cancel_and_successor_order() -> Result<()> {
-    let mut fixture = Fixture::new()?;
-    for owner in owners() {
-        let (engine, scope, mut events, mut result) = fixture.run(&owner, "burst").await?;
-        let call = native_request(&mut fixture.calls, &mut result, "burst dispatch").await?;
-        call.started().await?;
-        let writer = call.writer.clone();
-        let thread_id = call.request.thread_id.clone();
-        let turn_id = call.request.turn_id.clone();
-        let count = forge_protocol::MAX_PENDING_FRAMES * 3;
-        let producer = tokio::spawn(async move {
-            writer
-                .send_wait(AdapterActivity::Item {
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    item_id: forge_provider_api::ItemId::new("message").unwrap(),
-                    event: forge_provider_api::message::ItemEvent::Started(
-                        forge_provider_api::message::ItemStart::AgentMessage(
-                            forge_provider_api::message::AgentMessageStart {
-                                text: String::new().into(),
-                                classification:
-                                    forge_provider_api::MessageClassification::Unclassified,
-                            },
-                        ),
-                    ),
-                })
-                .await?;
-            for index in 0..count {
-                writer
-                    .send_wait(AdapterActivity::Item {
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        item_id: forge_provider_api::ItemId::new("message").unwrap(),
-                        event: forge_provider_api::message::ItemEvent::Message {
-                            event: forge_provider_api::message::MessageItemEvent::Delta(format!(
-                                "{index}:α🦀\n"
-                            )),
-                        },
-                    })
-                    .await?;
-            }
-            Ok::<_, ProviderError>(())
-        });
-        let mut output = String::new();
-        let mut received_lines = 0;
-        while received_lines < count {
-            if let OwnerObservation::Event(HarnessEvent::Native {
-                event: boxed_native_event,
-                ..
-            }) = events
-                .recv()
-                .await?
-                .context("observation ended during burst")?
-                && let NativeEvent::Item {
-                    event:
-                        forge_provider_api::message::ItemEvent::Message {
-                            event: forge_provider_api::message::MessageItemEvent::Delta(text),
-                        },
-                    ..
-                } = boxed_native_event.as_ref()
-            {
-                received_lines += text.bytes().filter(|&byte| byte == b'\n').count();
-                output.push_str(text);
-            }
-        }
-        producer.await??;
-        assert_eq!(
-            output,
-            (0..count)
-                .map(|index| format!("{index}:α🦀\n"))
-                .collect::<String>()
-        );
-        engine.cancel(scope).await?;
-        let ready = result.await??;
-        assert!(matches!(ready.outcome, Err(ProviderError::Interrupted)));
-        ready.ticket.commit().await?;
-        let (_, _, _, mut successor) = fixture.run(&owner, "after-burst").await?;
-        let mut next =
-            native_request(&mut fixture.calls, &mut successor, "successor dispatch").await?;
-        next.started().await?;
-        next.finish(normal())?;
-        let ready = successor.await??;
-        ready.ticket.commit().await?;
-    }
-    fixture.close().await
 }
 
 /// Failed native collection cannot manufacture completion or a collected no-start certificate.

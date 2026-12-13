@@ -167,12 +167,14 @@ impl SettingsRun {
                             preparation,
                             task: tokio::spawn(async move {
                                 job.run().await.map_err(|error| {
-                                    let operation = forge_provider_api::ProviderOperation::ModelList;
+                                    let operation =
+                                        forge_provider_api::ProviderOperation::ModelList;
                                     let cause = crate::provider::lifecycle_error::classify_source(
                                         operation,
                                         error.as_ref(),
                                     );
-                                    let rejection = ConfigurationRejection::provider(operation, &cause);
+                                    let rejection =
+                                        ConfigurationRejection::provider(operation, &cause);
                                     OperationFailure::Validation(error.context(rejection))
                                 })
                             }),

@@ -126,9 +126,9 @@ mod tests {
     use super::*;
     use crate::session::SessionStore;
     use forge_provider_api::{
-        AgentMessageStart, InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart,
-        MessageClassification, MessageItemEvent, ProviderEvent, TextUpdate, ToolCompletion,
-        ToolDescriptor, ToolItemEvent, ToolOutcome, TurnEvent, turn::TurnStarted,
+        InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart, ProviderEvent,
+        TextUpdate, ToolCompletion, ToolDescriptor, ToolInputUpdate, ToolItemEvent, ToolOutcome,
+        TurnEvent, turn::TurnStarted,
     };
     use serde_json::Value;
 
@@ -407,76 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_completion_retains_final_input_without_raw_output() -> Result<()> {
-        use forge_provider_api::{ToolInputUpdate, ToolItemEvent};
-
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "."))?;
-        store.save_agent_run(&crate::agent::Agent::primary("session", 0))?;
-        let mut exchange = super::super::test::running_exchange("tool-metadata");
-        let address = open_fixture_turn(&mut store, &mut exchange)?;
-        let item = ItemId::new("active")?;
-        open_indexed_fixture_tool(&mut store, &mut exchange, &address, &item, "before", 40)?;
-        let call = crate::turn::ToolAddress {
-            turn: address.clone(),
-            item_id: item.clone(),
-        };
-        for event in [
-            ToolItemEvent::TitleChanged("after".into()),
-            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append("λ".into()))),
-            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(
-                " trailing".into(),
-            ))),
-            ToolItemEvent::Output(TextUpdate::Append("raw-tool-prefix".into())),
-        ] {
-            exchange.edit(&address.scope)?.apply_tool(
-                &call,
-                &ItemEvent::Tool { event },
-                50,
-                |source, edit| store.save_tool(source, edit),
-            )?;
-        }
-        let saved = store
-            .load_exchange(&exchange.id)?
-            .context("tool admission")?;
-        let (_, tool, execution) = saved.tool_history_record(&call).context("saved opening")?;
-        assert_eq!(tool.title, "before");
-        assert!(execution.input.is_empty());
-        assert!(tool.output.is_empty());
-
-        let completion = exchange.edit(&address.scope)?.apply_tool(
-            &call,
-            &ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
-                outcome: ToolOutcome::Succeeded,
-                descriptor: None,
-                output: Some("raw-tool-final".into()),
-                changes: Default::default(),
-            })),
-            60,
-            |source, edit| store.save_tool(source, edit),
-        )?;
-        assert!(matches!(
-            completion,
-            crate::exchange::ExchangeChange::Tool(ToolEdit::Lifecycle(_))
-        ));
-        let saved = store
-            .load_exchange(&exchange.id)?
-            .context("completed exchange")?;
-        let (_, tool, execution) = saved.tool_history_record(&call).context("completed tool")?;
-        assert_eq!(tool.title, "after");
-        assert_eq!(execution.input, "λ trailing");
-        assert!(tool.output.is_empty());
-        let json: String = store.connection().query_row(
-            "SELECT execution_json FROM tool_call WHERE item_id = 'active'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert!(!json.contains("raw-tool-"));
-        Ok(())
-    }
-
-    #[test]
     fn tool_lifecycle_preserves_owned_timing_without_writing_the_exchange_clock() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
@@ -485,77 +415,14 @@ mod tests {
         let mut exchange = super::super::test::running_exchange("active");
         let address = open_fixture_turn(&mut store, &mut exchange)?;
 
-        let scope = address.scope.clone().into();
         let first = ItemId::new("first")?;
         let second = ItemId::new("second")?;
-        let message = ItemId::new("message")?;
-        let apply = |exchange: &mut Exchange, item: &ItemId, event, now| {
-            exchange.observe_provider_evidence(
-                &scope,
-                &ProviderEvent::Item {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    item_id: item.clone(),
-                    event,
-                },
-                now,
-                Vec::new(),
-            )
+        open_indexed_fixture_tool(&mut store, &mut exchange, &address, &first, "before", 40)?;
+        open_indexed_fixture_tool(&mut store, &mut exchange, &address, &second, "second", 50)?;
+        let call = crate::turn::ToolAddress {
+            turn: address.clone(),
+            item_id: first,
         };
-        for item in [&first, &second] {
-            let opened = apply(
-                &mut exchange,
-                item,
-                ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
-                    name: "exec".into(),
-                    title: item.to_string(),
-                    semantics: Default::default(),
-                    arguments: InspectableArguments::new(Value::Null),
-                })),
-                31,
-            )?;
-            {
-                assert!(store.save_addressed_item_admission(
-                    &exchange,
-                    None,
-                    crate::exchange::fixture::lifecycle(opened).as_ref()
-                )?);
-            }
-        }
-        let opened = apply(
-            &mut exchange,
-            &message,
-            ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: "initial".to_owned().into(),
-                classification: MessageClassification::Unclassified,
-            })),
-            32,
-        )?;
-        {
-            use crate::provider::{
-                ApprovalRequestId, ApprovalScope, PermissionApprovalEvent,
-                PermissionApprovalRequest,
-            };
-
-            assert!(store.save_addressed_item_admission(
-                &exchange,
-                crate::exchange::fixture::message(opened).as_ref(),
-                None
-            )?);
-            let approval = PermissionApprovalEvent::Requested(PermissionApprovalRequest {
-                request_id: ApprovalRequestId::new("pending")?,
-                scope: ApprovalScope::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                },
-                reason: None,
-                targets: Vec::new(),
-                deadline: None,
-            });
-            exchange.commit_approval_observation(&scope, &approval, 33, |staged, previous| {
-                store.save_approval_observation(staged, &approval, previous)
-            })?;
-        }
         let exchange_id = exchange.id.clone();
         let saved_header = |store: &SqliteStore| -> Result<(i64, i64, u64)> {
             Ok(store.connection().query_row(
@@ -565,106 +432,74 @@ mod tests {
             )?)
         };
         let header = saved_header(&store)?;
-        for (item, time) in [(&first, 40), (&second, 50)] {
-            let update = apply(
-                &mut exchange,
-                item,
-                ItemEvent::Tool {
-                    event: ToolItemEvent::ExecutionStarted,
-                },
-                time,
-            )?;
-            store.save_tool_lifecycle(
-                &exchange,
-                &crate::exchange::fixture::lifecycle(update).context("tool start")?,
+        for event in [
+            ToolItemEvent::Output(TextUpdate::Append("raw-tool-prefix".into())),
+            ToolItemEvent::Backgrounded,
+        ] {
+            exchange.edit(&address.scope)?.apply_tool(
+                &call,
+                &ItemEvent::Tool { event },
+                52,
+                |source, edit| store.save_tool(source, edit),
             )?;
         }
-        apply(
-            &mut exchange,
-            &first,
-            ItemEvent::Tool {
-                event: ToolItemEvent::Output(TextUpdate::Append("prefix".into())),
-            },
-            51,
-        )?;
-        let background = apply(
-            &mut exchange,
-            &first,
-            ItemEvent::Tool {
-                event: ToolItemEvent::Backgrounded,
-            },
-            52,
-        )?;
-        let background = crate::exchange::fixture::lifecycle(background).context("background")?;
-        store.save_tool_lifecycle(&exchange, &background)?;
         let loaded = store
             .load_exchange_metadata(&exchange.id)?
             .context("owner")?;
-        let (_, tool, execution) = loaded
-            .tool_history_record(&background.call)
-            .context("first tool")?;
+        let (_, tool, execution) = loaded.tool_history_record(&call).context("first tool")?;
         assert!(execution.is_running_background(tool));
         assert!(tool.output.is_empty());
         assert_eq!(saved_header(&store)?, header);
 
-        let completed = apply(
-            &mut exchange,
-            &first,
-            ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
+        for event in [
+            ToolItemEvent::TitleChanged("after".into()),
+            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append("λ".into()))),
+            ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(
+                " trailing".into(),
+            ))),
+        ] {
+            exchange.edit(&address.scope)?.apply_tool(
+                &call,
+                &ItemEvent::Tool { event },
+                55,
+                |source, edit| store.save_tool(source, edit),
+            )?;
+        }
+        exchange.edit(&address.scope)?.apply_tool(
+            &call,
+            &ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
                 outcome: ToolOutcome::Succeeded,
                 descriptor: None,
-                output: Some("final".into()),
+                output: Some("raw-tool-final".into()),
                 changes: Default::default(),
             })),
             65,
+            |source, edit| store.save_tool(source, edit),
         )?;
-        store.save_tool_lifecycle(
-            &exchange,
-            &crate::exchange::fixture::lifecycle(completed).context("completion")?,
-        )?;
-        let message = apply(
-            &mut exchange,
-            &message,
-            ItemEvent::Message {
-                event: MessageItemEvent::Delta(" prose".into()),
-            },
-            70,
-        )?;
-        let Some(crate::exchange::MessageUpdate::Appended(append)) =
-            crate::exchange::fixture::message(message)
-        else {
-            anyhow::bail!("expected an accepted message append");
-        };
-        assert!(!append.text.is_empty());
         assert_eq!(saved_header(&store)?, header);
 
         let reader = SqliteStore::read_only(root.path())?;
-        let loaded = reader
-            .load_exchange_metadata(&exchange.id)?
-            .context("owner")?;
-        let turn = loaded.turn[0].id();
-        assert!(
+        let loaded = reader.load_exchange(&exchange.id)?.context("owner")?;
+        let (_, tool, execution) = loaded
+            .tool_history_record(&call)
+            .context("completed tool")?;
+        assert_eq!(tool.title, "after");
+        assert_eq!(execution.input, "λ trailing");
+        assert!(tool.output.is_empty());
+        assert_eq!(tool.state(), crate::turn::ToolState::Completed);
+        assert_eq!(
             loaded
-                .tool(turn, &first)
-                .context("first tool")?
-                .output
-                .is_empty()
-        );
-        assert_eq!(
-            loaded.tool(turn, &first).context("first tool")?.state(),
-            crate::turn::ToolState::Completed
-        );
-        assert_eq!(
-            loaded.tool(turn, &second).context("second tool")?.state(),
+                .tool(loaded.turn[0].id(), &second)
+                .context("second tool")?
+                .state(),
             crate::turn::ToolState::Running
         );
-
-        let remaining: i64 = reader.connection().query_row(
-            "SELECT count(*) FROM exchange WHERE id=1",
+        let json: String = reader.connection().query_row(
+            "SELECT execution_json FROM tool_call WHERE item_id = 'first'",
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(remaining, 1);
+        assert!(!json.contains("raw-tool-"));
         Ok(())
     }
 }

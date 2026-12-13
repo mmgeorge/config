@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::exchange::Exchange;
 use crate::exchange::{ConversationSection, ExchangeInput, ExchangeNode, InputIntent};
 use crate::plan::{
     PlanEventContent, PlanLifecycleKind, PlanQuestion, PlanQuestionResponse, PlanQuestionSet,
@@ -38,12 +36,6 @@ pub(super) struct Clarification<'exchange> {
 }
 
 impl<'exchange> QuestionHistory<'exchange> {
-    #[cfg(test)]
-    pub fn new(exchange: &'exchange Exchange) -> Self {
-        let section = ConversationSection::whole(exchange);
-        Self::scoped(section, &section.nodes().collect::<Vec<_>>())
-    }
-
     pub fn scoped(
         section: ConversationSection<'exchange>,
         nodes: &[&'exchange ExchangeNode],
@@ -385,99 +377,5 @@ pub(super) fn response_text(response: &PlanQuestionResponse) -> String {
         ),
         PlanQuestionResponse::Other { text } => text.clone(),
         PlanQuestionResponse::Skipped => "Skipped".into(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Merge adjacent answers while preserving pending boundaries and original question actions.
-    #[test]
-    fn answered_groups_preserve_order_boundaries_and_question_identity() {
-        for pending_middle in [false, true] {
-            let mut exchange: Exchange = serde_json::from_value(serde_json::json!({
-                "id":"exchange", "session_id":"session", "agent_id":"primary", "ordinal":1,
-                "prompt":"Choose preferences", "state":"running", "created_at_ms":0,
-                "attributed_matches_checkpoint":false, "node_list":[]
-            }))
-            .unwrap();
-            for (index, identity) in ["layout", "color", "scope"].into_iter().enumerate() {
-                exchange.node_list.push(ExchangeNode::QuestionPresented {
-                    id: identity.into(),
-                    question: serde_json::from_value(serde_json::json!({
-                        "id":identity, "questions":[{
-                            "id":identity, "header":identity, "question":identity,
-                            "options":[], "allow_freeform":true
-                        }]
-                    }))
-                    .unwrap(),
-                    answer: (!(pending_middle && index == 1)).then(|| "Selected".into()),
-                });
-            }
-            let history = QuestionHistory::new(&exchange);
-            if pending_middle {
-                assert_eq!(history.group.len(), 3);
-                assert!(history.nested.is_empty());
-            } else {
-                assert_eq!(history.group.len(), 1);
-                let group = &history.group["layout"];
-                assert_eq!(
-                    group
-                        .branch
-                        .iter()
-                        .map(|branch| branch.question_set_id.as_str())
-                        .collect::<Vec<_>>(),
-                    ["layout", "color", "scope"]
-                );
-                assert!(history.nested.contains("color"));
-                assert!(history.nested.contains("scope"));
-            }
-        }
-    }
-    #[test]
-    fn visible_user_input_ends_an_answer_group() {
-        let mut exchange: Exchange = serde_json::from_value(serde_json::json!({
-            "id":"exchange", "session_id":"session", "agent_id":"primary", "ordinal":1,
-            "prompt":"preferences", "state":"running", "created_at_ms":0,
-            "attributed_matches_checkpoint":false, "node_list":[]
-        }))
-        .unwrap();
-        for identity in ["layout", "color"] {
-            if identity == "color" {
-                exchange.node_list.push(ExchangeNode::ExchangeInput {
-                    prompt: ExchangeInput {
-                        saved_steer_id: None,
-                        access_label: None,
-                        adopted_attachments: None,
-                        steering_attachments: Vec::new(),
-                        id: "intervening-input".into(),
-                        question: None,
-                        intent: InputIntent::user_text("Keep researching".into()),
-                        text: "Keep researching".into(),
-                        created_at_ms: 1,
-                        submission_id: None,
-                        restarted_submission: None,
-                        consumption: crate::exchange::InputConsumption::Consumed,
-                    },
-                });
-            }
-            exchange.node_list.push(ExchangeNode::QuestionPresented {
-                id: identity.into(),
-                question: PlanQuestionSet {
-                    id: identity.into(),
-                    questions: vec![PlanQuestion {
-                        id: identity.into(),
-                        header: identity.into(),
-                        question: identity.into(),
-                        options: Vec::new(),
-                        allow_freeform: true,
-                    }],
-                }
-                .into(),
-                answer: Some("Selected".into()),
-            });
-        }
-        assert_eq!(QuestionHistory::new(&exchange).group.len(), 2);
     }
 }

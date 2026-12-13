@@ -589,11 +589,20 @@ pub(super) fn project_change(
 ) -> anyhow::Result<Option<crate::timeline::stream::TimelinePatch>> {
     use crate::exchange::{ExchangeChange, ToolEdit};
     let status = || -> anyhow::Result<_> {
-        Ok((broker.live_interaction_status(Some(source))?,
-            broker.observer.status_thoughts.load(std::sync::atomic::Ordering::Relaxed)))
+        Ok((
+            broker.live_interaction_status(Some(source))?,
+            broker
+                .observer
+                .status_thoughts
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ))
     };
-    let presentation = || broker.presentation.lock()
-        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"));
+    let presentation = || {
+        broker
+            .presentation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))
+    };
     match change {
         ExchangeChange::Unchanged => unreachable!("no-op handled by owner"),
         ExchangeChange::Started { resumed_steering } => {
@@ -605,30 +614,51 @@ pub(super) fn project_change(
         }
         ExchangeChange::Metadata(edit) => presentation()?.update_turn_metadata(&source.id, &edit),
         ExchangeChange::Usage(usage) => presentation()?.update_exchange_usage(
-            &source.id, source.turn.len(), source.metrics.observed_elapsed_ms, usage,
+            &source.id,
+            source.turn.len(),
+            source.metrics.observed_elapsed_ms,
+            usage,
         ),
         ExchangeChange::Context(change) => {
-            anyhow::ensure!(target == ProjectionTarget::Root, "child cannot update root context");
+            anyhow::ensure!(
+                target == ProjectionTarget::Root,
+                "child cannot update root context"
+            );
             presentation()?.update_exchange_context(&change)
         }
         ExchangeChange::Compaction { position, context } => {
-            anyhow::ensure!(target == ProjectionTarget::Root, "child cannot update root compaction");
+            anyhow::ensure!(
+                target == ProjectionTarget::Root,
+                "child cannot update root compaction"
+            );
             let (phase, thoughts) = status()?;
             presentation()?.update_exchange_compaction_with_context(
-                source, position, &phase, thoughts, context.as_ref(),
+                source,
+                position,
+                &phase,
+                thoughts,
+                context.as_ref(),
             )
         }
         ExchangeChange::Terminal(terminal) => {
-            let phase = (target == ProjectionTarget::Root).then(status).transpose()?;
+            let phase = (target == ProjectionTarget::Root)
+                .then(status)
+                .transpose()?;
             presentation()?.update_terminal_turn(
-                &source.id, &terminal, phase.as_ref().map(|(value, thoughts)| (value, *thoughts)),
+                &source.id,
+                &terminal,
+                phase.as_ref().map(|(value, thoughts)| (value, *thoughts)),
             )
         }
         ExchangeChange::Read { turn, source_start } => {
             anyhow::ensure!(source.has_turn(&turn), "read lost its original turn");
-            let phase = (target == ProjectionTarget::Root).then(status).transpose()?;
+            let phase = (target == ProjectionTarget::Root)
+                .then(status)
+                .transpose()?;
             presentation()?.append_read_rows(
-                source, source_start, phase.as_ref().map(|(value, thoughts)| (value, *thoughts)),
+                source,
+                source_start,
+                phase.as_ref().map(|(value, thoughts)| (value, *thoughts)),
             )
         }
         ExchangeChange::Message(message) => {
@@ -637,7 +667,13 @@ pub(super) fn project_change(
                     return Ok(None);
                 }
                 let (phase, thoughts) = status()?;
-                presentation()?.update_root_native_input(source, &message.update, &input.edit, &phase, thoughts)
+                presentation()?.update_root_native_input(
+                    source,
+                    &message.update,
+                    &input.edit,
+                    &phase,
+                    thoughts,
+                )
             } else {
                 presentation()?.update_message(source, &message.update)
             }
@@ -658,13 +694,16 @@ pub(super) fn publish_change(
     mut change: crate::exchange::ExchangeChange,
     notification: Option<SessionUpdate>,
 ) -> anyhow::Result<super::AppliedProviderEvent> {
-    use crate::exchange::ExchangeChange;
     use super::AppliedProviderEvent;
+    use crate::exchange::ExchangeChange;
     if matches!(change, ExchangeChange::Unchanged) {
         return Ok(notification.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update));
     }
     let consumed = if let ExchangeChange::Message(message) = &mut change {
-        message.input.as_mut().and_then(|input| input.consumed.take())
+        message
+            .input
+            .as_mut()
+            .and_then(|input| input.consumed.take())
     } else {
         None
     };
@@ -679,7 +718,9 @@ pub(super) fn publish_change(
     effects.push(AppliedProviderEvent::Timeline(patch));
     if let Some(prompt) = consumed {
         effects.push(AppliedProviderEvent::Update(SessionUpdate::Timeline {
-            update: TimelineUpdate::Node { prompt: Some(Box::new(prompt)) },
+            update: TimelineUpdate::Node {
+                prompt: Some(Box::new(prompt)),
+            },
         }));
     }
     Ok(AppliedProviderEvent::Effects(effects))

@@ -1091,7 +1091,6 @@ mod tests {
         request: &api::PromptRequest,
         sink: &api::AdapterActivityWriter,
         start: &api::NativeTurnStart,
-        cancelled: bool,
     ) -> Result<api::TurnResult, ProviderError> {
         start.observed(0).await?;
         let address = api::TurnAddress {
@@ -1149,12 +1148,8 @@ mod tests {
             }
         }
         api::TurnResult::new(
-            if cancelled {
-                api::turn::TurnOutcome::Interrupted
-            } else {
-                api::turn::TurnOutcome::Completed {
-                    stop_reason: api::turn::TurnCompletionReason::Normal,
-                }
+            api::turn::TurnOutcome::Completed {
+                stop_reason: api::turn::TurnCompletionReason::Normal,
             },
             1,
             None,
@@ -1195,7 +1190,7 @@ mod tests {
                         .await
                         .expect("test gate remains open")
                         .forget();
-                    finish(&request, &sink, &start, false).await
+                    finish(&request, &sink, &start).await
                 }
             })
             .with_models(models());
@@ -1205,7 +1200,17 @@ mod tests {
                 let closed = observed_close.clone();
                 async move {
                     closed.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
+                    if reject {
+                        Err(ProviderError::from_failure(
+                            ProviderFailure::new(
+                                ProviderOperation::ThreadClose,
+                                ProviderFailureKind::Runtime,
+                            ),
+                            Some("close failed".into()),
+                        ))
+                    } else {
+                        Ok(())
+                    }
                 }
             });
             let validated = Arc::new(AtomicUsize::new(0));
@@ -1232,7 +1237,22 @@ mod tests {
             }
             release.add_permits(1);
             if !drop_waiter {
-                assert!(waiter.await?.is_err());
+                let error = waiter.await?.expect_err("validation and cleanup both fail");
+                let ProviderError::Combined { primary, secondary } = error else {
+                    panic!("both independently attributed causes must survive: {error:?}");
+                };
+                assert_eq!(primary.message(), Some("validator rejected output"));
+                assert_eq!(secondary[0].message(), Some("close failed"));
+                assert!(
+                    matches!(*primary, ProviderError::Failure { failure: error, .. }
+            if error.operation() == ProviderOperation::TurnStart
+                && error.kind() == ProviderFailureKind::Rejected)
+                );
+                assert!(
+                    matches!(secondary.as_slice(), [ProviderError::Failure { failure: error, .. }]
+            if error.operation() == ProviderOperation::ThreadClose
+                && error.kind() == ProviderFailureKind::Runtime)
+                );
             }
             async {
                 while closed.load(Ordering::Acquire) == 0 {
@@ -1244,306 +1264,6 @@ mod tests {
             assert_eq!(validated.load(Ordering::Acquire), 1);
             assert_eq!(closed.load(Ordering::Acquire), 1);
         }
-        Ok(())
-    }
-
-    /// Deliver consecutive repository drafts while the first native close still owns its session.
-    #[tokio::test]
-    async fn isolated_generation_delivers_drafts_before_cleanup() -> anyhow::Result<()> {
-        let descriptor = forge_provider_fixtures::catalog().descriptor(
-            &forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .expect("fixture identity"),
-        )?;
-        let native = EventFixtureProvider::new(descriptor, |request, sink, start, _| async move {
-            finish(&request, &sink, &start, false).await
-        })
-        .with_models(models());
-        let closing = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let closed = Arc::new(AtomicUsize::new(0));
-        native.with_session_close({
-            let closing = closing.clone();
-            let release = release.clone();
-            let closed = closed.clone();
-            move |_| {
-                let closing = closing.clone();
-                let release = release.clone();
-                let closed = closed.clone();
-                async move {
-                    if closed.fetch_add(1, Ordering::AcqRel) == 0 {
-                        closing.notify_one();
-                        release.notified().await;
-                    }
-                    Ok(())
-                }
-            }
-        });
-        let jobs = TextGenerationJobs::default();
-        let access = api::access::AccessPolicy {
-            write_access: api::access::WriteScope::Off,
-            ..Default::default()
-        };
-        let validated = Arc::new(AtomicUsize::new(0));
-        let first = jobs
-            .generate(
-                native.clone(),
-                Arc::new(Trace),
-                access.clone(),
-                request(validated.clone(), false),
-                Some(tokio_util::sync::CancellationToken::new()),
-            )
-            .await?;
-        closing.notified().await;
-        let second = jobs
-            .generate(
-                native,
-                Arc::new(Trace),
-                access,
-                request(validated.clone(), false),
-                Some(tokio_util::sync::CancellationToken::new()),
-            )
-            .await?;
-        assert_eq!(first, second);
-        assert_eq!(validated.load(Ordering::Acquire), 2);
-        release.notify_one();
-        jobs.shutdown().await?;
-        assert_eq!(closed.load(Ordering::Acquire), 2);
-        Ok(())
-    }
-
-    /// Hold opened conversations without sending input and collect unused preparations.
-    #[tokio::test]
-    async fn isolated_generation_prepares_without_sending_input() -> anyhow::Result<()> {
-        let descriptor = forge_provider_fixtures::catalog().descriptor(
-            &forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .expect("fixture identity"),
-        )?;
-        let submitted = Arc::new(AtomicUsize::new(0));
-        let native = EventFixtureProvider::new(descriptor, {
-            let submitted = submitted.clone();
-            move |request, sink, start, _| {
-                let submitted = submitted.clone();
-                async move {
-                    submitted.fetch_add(1, Ordering::AcqRel);
-                    finish(&request, &sink, &start, false).await
-                }
-            }
-        })
-        .with_models(models());
-        let closed = Arc::new(AtomicUsize::new(0));
-        native.with_session_close({
-            let closed = closed.clone();
-            move |_| {
-                let closed = closed.clone();
-                async move {
-                    closed.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                }
-            }
-        });
-
-        let jobs = TextGenerationJobs::default();
-        let validated = Arc::new(AtomicUsize::new(0));
-        let open = || {
-            jobs.prepare(
-                native.clone(),
-                Arc::new(Trace),
-                api::access::AccessPolicy {
-                    write_access: api::access::WriteScope::Off,
-                    ..Default::default()
-                },
-                request(validated.clone(), false),
-                true,
-            )
-        };
-        let draft = open()?;
-        let spare = open()?;
-        draft.readiness().wait_for(|ready| *ready).await?;
-        spare.readiness().wait_for(|ready| *ready).await?;
-        assert_eq!(submitted.load(Ordering::Acquire), 0);
-        draft.submit("example diff".into(), None, None).await?;
-        assert_eq!(submitted.load(Ordering::Acquire), 1);
-        drop(spare);
-        jobs.shutdown().await?;
-        assert_eq!(closed.load(Ordering::Acquire), 2);
-        Ok(())
-    }
-
-    /// Report the failed turn before validating any response text.
-    #[tokio::test]
-    async fn provider_error_message_isolated_failed_turn() -> anyhow::Result<()> {
-        let descriptor = forge_provider_fixtures::catalog().descriptor(
-            &forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .expect("fixture identity"),
-        )?;
-        let native = EventFixtureProvider::new(descriptor, |request, _, start, _| async move {
-            start.observed(0).await?;
-            let outcome = api::turn::TurnOutcome::Failed {
-                error: ProviderFailure::new(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Unknown,
-                ),
-                retry: api::turn::RetryDecision::NotAllowed,
-            };
-            Ok(
-                crate::provider::test_support::native_result(&request, outcome)
-                    .with_failure_message(Some("isolated failure".into())),
-            )
-        })
-        .with_models(models());
-        let jobs = TextGenerationJobs::default();
-        let validated = Arc::new(AtomicUsize::new(0));
-        let error = jobs
-            .generate(
-                native,
-                Arc::new(Trace),
-                api::access::AccessPolicy {
-                    write_access: api::access::WriteScope::Off,
-                    ..Default::default()
-                },
-                request(validated.clone(), false),
-                None,
-            )
-            .await
-            .expect_err("native turn failed");
-        jobs.shutdown().await?;
-        assert_eq!(error.message(), Some("isolated failure"));
-        assert_eq!(validated.load(Ordering::Acquire), 0);
-        Ok(())
-    }
-
-    /// Preserve the validation cause alongside a separately attributed cleanup failure.
-    #[tokio::test]
-    async fn provider_error_message_validator_and_cleanup_failure() -> anyhow::Result<()> {
-        let descriptor = forge_provider_fixtures::catalog().descriptor(
-            &forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .expect("fixture identity"),
-        )?;
-        let native = EventFixtureProvider::new(descriptor, |request, sink, start, _| async move {
-            finish(&request, &sink, &start, false).await
-        })
-        .with_models(models());
-        let closed = Arc::new(AtomicUsize::new(0));
-        let observed_close = closed.clone();
-        native.with_session_close(move |_| {
-            let closed = observed_close.clone();
-            async move {
-                closed.fetch_add(1, Ordering::AcqRel);
-                Err(ProviderError::from_failure(
-                    ProviderFailure::new(
-                        ProviderOperation::ThreadClose,
-                        ProviderFailureKind::Runtime,
-                    ),
-                    Some("close failed".into()),
-                ))
-            }
-        });
-        let jobs = TextGenerationJobs::default();
-        let validated = Arc::new(AtomicUsize::new(0));
-        let error = jobs
-            .generate(
-                native,
-                Arc::new(Trace),
-                api::access::AccessPolicy {
-                    write_access: api::access::WriteScope::Off,
-                    ..Default::default()
-                },
-                request(validated.clone(), true),
-                None,
-            )
-            .await
-            .expect_err("validation and cleanup both fail");
-        let ProviderError::Combined { primary, secondary } = error else {
-            panic!("both independently attributed causes must survive: {error:?}");
-        };
-        assert_eq!(primary.message(), Some("validator rejected output"));
-        assert_eq!(secondary[0].message(), Some("close failed"));
-        assert!(
-            matches!(*primary, ProviderError::Failure { failure: error, .. }
-            if error.operation() == ProviderOperation::TurnStart
-                && error.kind() == ProviderFailureKind::Rejected)
-        );
-        assert!(
-            matches!(secondary.as_slice(), [ProviderError::Failure { failure: error, .. }]
-            if error.operation() == ProviderOperation::ThreadClose
-                && error.kind() == ProviderFailureKind::Runtime)
-        );
-        jobs.shutdown().await?;
-        jobs.shutdown().await?;
-        assert_eq!(validated.load(Ordering::Acquire), 1);
-        assert_eq!(closed.load(Ordering::Acquire), 1);
-        Ok(())
-    }
-
-    /// Cancel active generation and collect its session once across repeated shutdown calls.
-    #[tokio::test]
-    async fn shutdown_cancels_and_collects_temporary_session_once() -> anyhow::Result<()> {
-        let descriptor = forge_provider_fixtures::catalog().descriptor(
-            &forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .expect("fixture identity"),
-        )?;
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let entered_worker = entered.clone();
-        let native =
-            EventFixtureProvider::new(descriptor, move |request, _, start, mut cancelled| {
-                let entered = entered_worker.clone();
-                async move {
-                    start.observed(0).await?;
-                    entered.notify_one();
-                    cancelled
-                        .wait_for(|cancelled| *cancelled)
-                        .await
-                        .expect("the fixture retains its cancellation sender");
-                    Ok(crate::provider::test_support::native_result(
-                        &request,
-                        api::turn::TurnOutcome::Interrupted,
-                    ))
-                }
-            })
-            .with_models(models());
-        let closed = Arc::new(AtomicUsize::new(0));
-        let observed_close = closed.clone();
-        native.with_session_close(move |_| {
-            let closed = observed_close.clone();
-            async move {
-                closed.fetch_add(1, Ordering::AcqRel);
-                Ok(())
-            }
-        });
-        let jobs = Arc::new(TextGenerationJobs::default());
-        let running = jobs.clone();
-        let validated = Arc::new(AtomicUsize::new(0));
-        let input = request(validated.clone(), false);
-        let waiter = tokio::spawn(async move {
-            running
-                .generate(
-                    native,
-                    Arc::new(Trace),
-                    api::access::AccessPolicy {
-                        write_access: api::access::WriteScope::Off,
-                        ..Default::default()
-                    },
-                    input,
-                    None,
-                )
-                .await
-        });
-        entered.notified().await;
-        jobs.shutdown().await?;
-        let error = waiter
-            .await?
-            .expect_err("shutdown cancels active generation");
-        assert!(matches!(error, ProviderError::Failure { failure, .. }
-            if failure.operation() == ProviderOperation::TurnStart
-                && failure.kind() == ProviderFailureKind::Cancelled));
-        jobs.shutdown().await?;
-        assert_eq!(validated.load(Ordering::Acquire), 0);
-        assert_eq!(closed.load(Ordering::Acquire), 1);
         Ok(())
     }
 }

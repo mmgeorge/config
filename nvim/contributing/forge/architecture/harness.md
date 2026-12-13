@@ -1207,8 +1207,8 @@ The status never shows the interval an interrupt takes. The stop commit
 finishes the exchange as `Cancelled` before the interrupt is sent, so the
 session reads idle from the acknowledgement, and a prompt or task resume sent
 afterwards reads `Working` at once while it waits for the collection behind
-it. `a_stop_whose_interrupt_never_returns_reports_the_timeout` in
-`service/tests/stop_backstop.rs` holds the mock provider's interrupt for the
+it. `interrupt_timeout_warns_then_restarts_while_status_tracks_new_input` in
+`forge-harness-service/tests/service/owners/stop.rs` holds the mock provider's interrupt for the
 whole deadline and requires exactly that sequence of statuses, the warning,
 the timeout error, and the restart, in that order.
 

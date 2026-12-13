@@ -302,32 +302,6 @@ impl CheckSupervisor {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-
-    /// Construct check ownership with an independent worker whose collection the fixture controls.
-    pub(crate) fn held_worker(
-        runner: Arc<CheckSupervisor>,
-    ) -> (CheckOwnerRuns, tokio::sync::oneshot::Sender<()>) {
-        let scope = InvocationScope::new(
-            crate::provider::ThreadOwner::root(&runner.session_id),
-            "check-exchange",
-        );
-        let mut owner = CheckOwnerRuns::new(runner);
-        let (complete, held) = tokio::sync::oneshot::channel();
-        owner.workers.spawn(async move {
-            let _ = held.await;
-            CheckOwnerCompletion {
-                scope,
-                run_id: "independent-check".into(),
-                outcome: Ok(()),
-            }
-        });
-        (owner, complete)
-    }
-}
-
 impl CheckOwnerRuns {
     /// Count accepted checks still waiting for execution.
     pub(crate) fn queued_count(&self) -> usize {
@@ -768,45 +742,6 @@ mod tests {
                 .all(|command| command.started_at_ms.is_none())
         );
         assert_eq!(owner.queued_count(), 1);
-        Ok(())
-    }
-
-    /// Reopening a receipt replays admitted work, rejects conflicting intent, and never replays uncertainty.
-    #[test]
-    fn durable_tool_receipt_retains_admission_and_uncertain_start() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("receipt.json");
-        let scope = InvocationScope::new(
-            crate::provider::ThreadOwner::root("checks-test"),
-            "exchange",
-        );
-        let call_id = ToolCallId::new("call-1")?;
-        let request = RunRequest::default();
-        let mut receipt = CheckToolReceipt {
-            scope: scope.clone(),
-            call_id: call_id.clone(),
-            request: request.clone(),
-            run_id: "original-run".into(),
-            state: CheckToolReceiptState::Reserved,
-        };
-        write_receipt(&path, &receipt)?;
-        let reopened: CheckToolReceipt = crate::codec::from_slice(&std::fs::read(&path)?)?;
-        assert!(matches!(
-            reopened.replay(&scope, &call_id, &request),
-            Err(CheckOwnerFailure::Unavailable)
-        ));
-        receipt.state = CheckToolReceiptState::Admitted;
-        write_receipt(&path, &receipt)?;
-        let reopened: CheckToolReceipt = crate::codec::from_slice(&std::fs::read(&path)?)?;
-        assert_eq!(reopened.replay(&scope, &call_id, &request)?, "original-run");
-        let changed = RunRequest::Selected(super::super::SelectedChecks {
-            ids: vec!["different-check".into()],
-            ..Default::default()
-        });
-        assert!(matches!(
-            reopened.replay(&scope, &call_id, &changed),
-            Err(CheckOwnerFailure::ConflictingRequest)
-        ));
         Ok(())
     }
 }

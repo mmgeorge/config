@@ -570,6 +570,3 @@ fn child_delivery_error(error: crate::provider::events::EventDeliveryError) -> a
         error => error.into(),
     }
 }
-
-#[cfg(test)]
-mod test;

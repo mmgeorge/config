@@ -230,69 +230,12 @@ impl OperationFailure {
 mod tests {
     use super::*;
 
-    #[test]
-    fn provider_error_message_keeps_the_command_code() {
-        use forge_provider_api::{
-            ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
-        };
-
-        for (operation, code) in [
-            (
-                ProviderOperation::TurnStart,
-                "input_send_observation_failed",
-            ),
-            (
-                ProviderOperation::ThreadConfigure,
-                "configuration_reconciliation_failed",
-            ),
-        ] {
-            let error = ProviderError::from_failure(
-                ProviderFailure::new(operation, ProviderFailureKind::Unknown),
-                Some("α rejected\nrequest 42".into()),
-            );
-            let failure = if operation == ProviderOperation::TurnStart {
-                OperationFailure::InputObservation(error)
-            } else {
-                OperationFailure::Reconciliation(error)
-            };
-            let text = failure.diagnostic();
-            assert_eq!(text.matches("α rejected\nrequest 42").count(), 1);
-            assert!(text.ends_with(&format!("({code})")));
-        }
-    }
-
     fn busy() -> anyhow::Error {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
             Some("database is locked".into()),
         )
         .into()
-    }
-
-    /// A task commit error that names neither a typed task failure nor storage rejects only its
-    /// command, so the queue stays open; a storage error still leaves task state uncertified.
-    #[test]
-    fn task_commit_errors_reject_the_command_unless_storage_failed() {
-        use super::super::command::TaskCommandFailure;
-        let rejected = TaskCommandFailure::from_commit_error(anyhow::anyhow!(
-            "plan retry requires a failed plan"
-        ));
-        assert!(matches!(
-            rejected,
-            TaskCommandFailure::RejectedBecause { .. }
-        ));
-        assert!(matches!(
-            OperationFailure::Domain(rejected.into()).into_stopped_command("task"),
-            StoppedCommand::Failed(_)
-        ));
-        assert!(matches!(
-            TaskCommandFailure::from_commit_error(busy()),
-            TaskCommandFailure::StateUnavailable
-        ));
-        assert!(matches!(
-            TaskCommandFailure::from_commit_error(TaskCommandFailure::Changed.into()),
-            TaskCommandFailure::Changed
-        ));
     }
 
     /// Only a confirmed rollback makes a busy write safe to retry.

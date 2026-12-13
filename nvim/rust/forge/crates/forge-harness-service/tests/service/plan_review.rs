@@ -26,7 +26,7 @@ async fn open(root: &tempfile::TempDir, client: &Client<'_>) -> Result<(String, 
     Ok((session, store))
 }
 
-async fn submit_plan(
+pub(super) async fn submit_plan(
     root: &tempfile::TempDir,
     client: &mut Client<'_>,
 ) -> Result<(String, SqliteStore, PlanRecord)> {

@@ -23,15 +23,7 @@ pub(crate) fn automatic_session_name(session_title: &str) -> String {
     words.join(" ").chars().take(30).collect()
 }
 
-#[cfg(test)]
-mod agent_summary_test;
-#[cfg(test)]
-mod cancellation_test;
-#[cfg(test)]
-mod change_results_test;
 mod checkpoint_settlement;
-#[cfg(test)]
-mod model_label_test;
 pub(crate) use checkpoint_settlement::FinalCheckpointCommit;
 mod compaction;
 mod configuration;
@@ -137,8 +129,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-#[cfg(test)]
-use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -1904,6 +1894,7 @@ pub struct DispatchResult {
 
 /// Owns workspace services and retains one provider runtime per provider.
 pub struct BrokerRuntime {
+    check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     _state_lease: crate::storage::state::StateLease,
     pub(crate) lsp: Arc<crate::tools::lsp::LspService>,
@@ -2022,6 +2013,7 @@ impl BrokerRuntime {
         workspace_kind: WorkspaceKind,
         repositories: Arc<forge_git::store::RepositoryStore>,
         diff: Arc<forge_diff::engine::DiffEngine>,
+        check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
     ) -> Result<Arc<Self>> {
         let data_root = PathBuf::from(&request.data_root);
         let state_lease = crate::storage::database::HistoryConnection::runtime_lease(&data_root)?;
@@ -2048,6 +2040,7 @@ impl BrokerRuntime {
         Ok(Arc::new(Self {
             providers,
             _state_lease: state_lease,
+            check_commands,
             lsp: Arc::new(Default::default()),
             session_messages: Arc::default(),
             repositories,
@@ -2610,6 +2603,7 @@ impl HarnessBroker {
             workspace_kind,
             Arc::new(forge_git::store::RepositoryStore::default()),
             forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 4),
+            Arc::new(crate::checks::LocalCheckCommands),
         )?;
         Self::initialize_with_runtime_and_clock(
             request,
@@ -3085,6 +3079,7 @@ impl HarnessBroker {
         let heading_display = shared.desired.heading_display();
         let check_runner = crate::checks::CheckSupervisor::open(
             crate::checks::CheckSupervisorContext {
+                executor: runtime.check_commands.clone(),
                 session_id: session.id.clone(),
                 data_root: data_root.clone(),
                 workspace: PathBuf::from(&session.workspace),

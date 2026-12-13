@@ -1337,14 +1337,10 @@ pub(crate) struct ExchangeCollection {
     commands: mpsc::Sender<Command>,
 }
 
-/// Preserve the exact cancellation postcondition for invocation and configuration observers.
-enum CancellationReply {
-    #[cfg(test)]
-    Invocation(oneshot::Sender<Result<(), ProviderError>>),
-    Exchange {
-        collection: ExchangeCollection,
-        reply: oneshot::Sender<Result<ExchangeCollection, ProviderError>>,
-    },
+/// Return the owner-confirmed collection proof for a configuration change.
+struct CancellationReply {
+    collection: ExchangeCollection,
+    reply: oneshot::Sender<Result<ExchangeCollection, ProviderError>>,
 }
 
 impl CancellationReply {
@@ -1358,21 +1354,14 @@ impl CancellationReply {
         self,
         result: Result<Option<forge_provider_api::CoveredInput>, ProviderError>,
     ) {
-        match self {
-            #[cfg(test)]
-            Self::Invocation(reply) => {
-                let _ = reply.send(result.map(drop));
-            }
-            Self::Exchange {
-                mut collection,
-                reply,
-            } => {
-                let _ = reply.send(result.map(|withdrawn| {
-                    collection.withdrawn = withdrawn;
-                    collection
-                }));
-            }
-        }
+        let Self {
+            mut collection,
+            reply,
+        } = self;
+        let _ = reply.send(result.map(|withdrawn| {
+            collection.withdrawn = withdrawn;
+            collection
+        }));
     }
 }
 
@@ -1634,35 +1623,6 @@ impl SessionExecution {
     }
     /// Get the retained owner's currently admitted scope for an explicit host exchange cancellation.
     pub(crate) fn active_invocation_scope(&self) -> Result<Option<InvocationScope>, ProviderError> {
-        self.activity
-            .lock()
-            .map(|scope| scope.clone())
-            .map_err(|_| protocol("activity snapshot poisoned"))
-    }
-    /// Cancel exact host admission or await its native settlement without selecting a successor.
-    #[cfg(test)]
-    pub(crate) async fn cancel(&self, scope: InvocationScope) -> Result<(), ProviderError> {
-        if scope.owner() != self.owner {
-            return Err(protocol("cancellation belongs to another owner"));
-        }
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(Command::Cancel {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-                reply: CancellationReply::Invocation(reply),
-            })
-            .await
-            .map_err(|_| protocol("execution owner closed before cancellation"))?;
-        response
-            .await
-            .map_err(|_| protocol("execution owner lost cancellation result"))?
-    }
-    /// Inspect the owner's published admission in deterministic host lifecycle fixtures.
-    #[cfg(test)]
-    pub(crate) fn active_invocation_snapshot(
-        &self,
-    ) -> Result<Option<InvocationScope>, ProviderError> {
         self.activity
             .lock()
             .map(|scope| scope.clone())
@@ -2956,7 +2916,7 @@ impl Driver {
                 self.command(Command::Cancel {
                     scope: target,
                     input,
-                    reply: CancellationReply::Exchange { collection, reply },
+                    reply: CancellationReply { collection, reply },
                 });
             }
             Command::AbandonExchange {
@@ -5017,119 +4977,6 @@ mod tests {
 
     use crate::provider::{PromptMode, ProviderLaunch};
     use anyhow::Context;
-
-    #[test]
-    fn antigravity_denial_needs_normal_completion_without_an_answer() -> anyhow::Result<()> {
-        use forge_provider_api::message::{AgentMessageStart, MessageClassification};
-        use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-        use forge_provider_api::{
-            ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion, ToolOutcome,
-        };
-
-        let normal = TurnOutcome::Completed {
-            stop_reason: TurnCompletionReason::Normal,
-        };
-        let id = ItemId::new("refused")?;
-        let reason = forge_provider_api::diagnostic::SanitizedMessage::new("Denied")?;
-        let denial = ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
-            outcome: ToolOutcome::Denied {
-                reason: reason.clone(),
-            },
-            descriptor: None,
-            output: None,
-            changes: Default::default(),
-        }));
-        let mut tool = LastTool::Pending(id.clone());
-        tool.observe(&id, &denial);
-        assert_eq!(tool.unanswered_denial(normal), Some(reason));
-        assert_eq!(tool.unanswered_denial(TurnOutcome::Interrupted), None);
-        tool.observe(
-            &ItemId::new("answer")?,
-            &ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: Arc::new("I finished the other work.".into()),
-                classification: MessageClassification::Unclassified,
-            })),
-        );
-        assert_eq!(tool.unanswered_denial(normal), None);
-        tool.observe(&id, &denial);
-        assert_eq!(tool.unanswered_denial(normal), None);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn foreground_delivery_moves_original_observation() -> anyhow::Result<()> {
-        use crate::provider::events::NativeEventSource;
-        use forge_provider_api::{BindingId, EventScope, EventSequence, InstructionRead};
-
-        let owner = ThreadOwner::root("delivery-owner");
-        let scope = InvocationScope::new(owner.clone(), "exchange");
-        let binding_id = BindingId::new("original-binding")?;
-        let sequence = EventSequence::new(39);
-        for foreground_closed in [false, true] {
-            let (foreground, foreground_stream) = crate::provider::events::channel(scope.clone());
-            let (idle, mut idle_stream) = crate::provider::events::channel(EventScope::Binding {
-                thread_id: owner.thread_id(),
-            });
-            let foreground_stream = if foreground_closed {
-                drop(foreground_stream);
-                None
-            } else {
-                Some(foreground_stream)
-            };
-            let event = Box::new(NativeEvent::Turn {
-                thread_id: owner.thread_id(),
-                turn_id: scope.turn_id()?,
-                event: TurnEvent::InstructionRead(InstructionRead {
-                    path: "nested/AGENTS.md".into(),
-                    file_name: "AGENTS.md".into(),
-                }),
-            });
-            let original = std::ptr::from_ref(event.as_ref());
-            let (commands, deliveries) = mpsc::channel(1);
-            assert!(
-                commands
-                    .try_send(Delivery::Event {
-                        sink: foreground,
-                        event: Box::new(OwnerObservation::Event(HarnessEvent::Native {
-                            scope: scope.clone().into(),
-                            source: NativeEventSource {
-                                binding_id: binding_id.clone(),
-                                sequence,
-                            },
-                            event,
-                        })),
-                        fallback: Some(SessionObserver::Stream(Box::new(idle))),
-                    })
-                    .is_ok()
-            );
-            drop(commands);
-            deliver(deliveries).await?;
-
-            let observation = if let Some(mut foreground_stream) = foreground_stream {
-                assert!(idle_stream.try_next()?.is_none());
-                let observation = foreground_stream.try_recv()?;
-                assert!(foreground_stream.try_next()?.is_none());
-                observation
-            } else {
-                let observation = idle_stream.try_recv()?;
-                assert!(idle_stream.try_next()?.is_none());
-                observation
-            };
-            let OwnerObservation::Event(HarnessEvent::Native {
-                source,
-                scope: received_scope,
-                event,
-            }) = observation
-            else {
-                anyhow::bail!("expected the original native observation");
-            };
-            assert_eq!(received_scope.invocation(), Some(&scope));
-            assert_eq!(source.binding_id, binding_id);
-            assert_eq!(source.sequence, sequence);
-            assert_eq!(std::ptr::from_ref(event.as_ref()), original);
-        }
-        Ok(())
-    }
 
     /// Receipts prevent repeated edits, reject changed documents, and distinguish validation failure.
     #[test]

@@ -70,24 +70,3 @@ impl Drop for CheckpointTask {
         self.0.abort();
     }
 }
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[tokio::test]
-    async fn tools_wait_for_persistence_and_failure_remains_denied() {
-        let gate = ToolGate::new();
-        let mut waiting = Box::pin(gate.wait());
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        gate.complete(Err(CheckpointGateError::Persistence));
-        gate.complete(Ok(()));
-        assert_eq!(waiting.await, Err(CheckpointGateError::Persistence));
-        assert!(!gate.ready());
-        let released = ToolGate::new();
-        released.complete(Ok(()));
-        released.complete(Err(CheckpointGateError::OwnerEnded));
-        assert_eq!(released.wait().await, Ok(()));
-        assert!(released.ready());
-    }
-}

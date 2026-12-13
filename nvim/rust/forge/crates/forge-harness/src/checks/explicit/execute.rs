@@ -3,11 +3,37 @@ use std::sync::Arc;
 use super::{Definition, Invocation, ScopeBinding, Selector};
 use crate::checks::{
     adapter::{
-        AdapterContext, AdapterError, ProcessSpec, RunExit, RustNextestAdapter, VitestAdapter,
+        AdapterContext, AdapterError, AdapterProcesses, ProcessSpec, RunExit, RustNextestAdapter,
+        VitestAdapter,
         events::{TestEventSink, TestProgress, TestRunResult},
     },
     invocation::CheckInvocation,
 };
+
+/// Execute configured commands and setup steps within the supervisor's process lifetime.
+#[async_trait::async_trait]
+pub trait CheckCommandExecutor: Send + Sync {
+    /// Collect the command exit or report the reason execution stopped.
+    async fn execute(
+        &self,
+        processes: &AdapterProcesses,
+        command: ProcessSpec<'_>,
+    ) -> Result<RunExit, AdapterError>;
+}
+
+/// Run configured commands through the host's process owner.
+pub struct LocalCheckCommands;
+
+#[async_trait::async_trait]
+impl CheckCommandExecutor for LocalCheckCommands {
+    async fn execute(
+        &self,
+        processes: &AdapterProcesses,
+        command: ProcessSpec<'_>,
+    ) -> Result<RunExit, AdapterError> {
+        processes.spawn(command).await?.wait().await
+    }
+}
 
 /// Publish optional execution observations without changing the execution outcome.
 pub(in crate::checks) trait ProgressSink: Send + Sync {
@@ -22,6 +48,7 @@ impl ProgressSink for tokio::sync::watch::Sender<Option<Arc<TestProgress>>> {
 
 /// Bind check execution to Forge-owned processes and progress delivery.
 pub(in crate::checks) struct ExecutionContext<'a> {
+    pub executor: &'a dyn CheckCommandExecutor,
     pub adapter: AdapterContext<'a>,
     pub progress: &'a dyn ProgressSink,
     pub setup: &'a tokio::sync::watch::Sender<Option<String>>,
@@ -75,20 +102,20 @@ pub(in crate::checks) async fn execute_with_before(
             .map_err(|error| AdapterError::Selection(format!("{label}: {error:#}")))?;
         processes.log_append(&format!("{label}\n"));
         context.setup.send_replace(Some(label.clone()));
-        let result = match processes
-            .spawn(ProcessSpec {
-                program,
-                args,
-                directory: &directory,
-                env: &[],
-                stdin: None,
-                log_stdout: true,
-            })
-            .await
-        {
-            Ok(mut process) => process.wait().await,
-            Err(error) => Err(error),
-        };
+        let result = context
+            .executor
+            .execute(
+                processes,
+                ProcessSpec {
+                    program,
+                    args,
+                    directory: &directory,
+                    env: &[],
+                    stdin: None,
+                    log_stdout: true,
+                },
+            )
+            .await;
         if matches!(&result, Ok(exit) if exit.success) {
             continue;
         }
@@ -125,22 +152,20 @@ impl CheckAdapter for CommandAdapter<'_> {
         context: &ExecutionContext<'_>,
         _request: &Invocation,
     ) -> Result<ExecutionResult, AdapterError> {
-        let invoked = context
-            .adapter
-            .processes
-            .spawn(ProcessSpec {
-                program: &self.1.program,
-                args: &self.1.args,
-                directory: context.adapter.directory,
-                env: &[],
-                stdin: None,
-                log_stdout: true,
-            })
+        let result = context
+            .executor
+            .execute(
+                context.adapter.processes,
+                ProcessSpec {
+                    program: &self.1.program,
+                    args: &self.1.args,
+                    directory: context.adapter.directory,
+                    env: &[],
+                    stdin: None,
+                    log_stdout: true,
+                },
+            )
             .await;
-        let result = match invoked {
-            Ok(mut process) => process.wait().await,
-            Err(error) => Err(error),
-        };
         Ok(ExecutionResult {
             outcome: outcome(result)?,
             test_report: None,

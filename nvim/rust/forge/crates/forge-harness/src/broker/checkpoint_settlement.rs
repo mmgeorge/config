@@ -396,8 +396,9 @@ impl HarnessBroker {
     ) -> Result<()> {
         self.require_settled_resident_descendants(exchange.record())?;
         let approval = self.approval_prepare(exchange.record(), outcome)?;
-        let task_close =
-            phase.is_some() || approval.is_some() || self.task_owns_exchange_progress(exchange.record())?;
+        let task_close = phase.is_some()
+            || approval.is_some()
+            || self.task_owns_exchange_progress(exchange.record())?;
         let mut decision = None;
         exchange.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
             if task_close {

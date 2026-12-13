@@ -1,17 +1,6 @@
 use super::*;
 use crate::provider::ScopeOwner;
-use crate::provider::test_support::ready_binding;
 use crate::provider::{Compaction, CompactionResult, CompactionState, EventScope, ThreadOwner};
-use forge_provider_api::provider::Provider as _;
-
-/// Keep an accepted native prompt live until its observation boundary is lost.
-#[derive(Default)]
-struct ForegroundObservationLoss {
-    calls: std::sync::atomic::AtomicUsize,
-    active: AtomicBool,
-    fail: Notify,
-    submission_id: std::sync::Mutex<Option<String>>,
-}
 
 fn observation_descriptor() -> forge_provider_api::ProviderDescriptor {
     forge_provider_api::ProviderDescriptor {
@@ -32,39 +21,6 @@ fn session_test_diagnostic(message: impl Into<String>) -> forge_provider_api::Ad
         message: forge_provider_api::SanitizedMessage::new(message)
             .expect("fixture diagnostic is nonempty"),
     })
-}
-
-fn observation_provider(
-    foreground: Option<Arc<ForegroundObservationLoss>>,
-) -> Arc<crate::provider::test_support::EventFixtureProvider> {
-    crate::provider::test_support::EventFixtureProvider::new(
-        observation_descriptor(),
-        move |request, _sink, start, _cancelled| {
-            let foreground = foreground.clone();
-            async move {
-                let Some(foreground) = foreground else {
-                    // Acknowledge the native turn start so the owner can complete the turn.
-                    start.observed(1).await?;
-                    return Ok(crate::provider::test_support::native_result(
-                        &request,
-                        forge_provider_api::turn::TurnOutcome::Completed {
-                            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                        },
-                    ));
-                };
-                foreground.calls.fetch_add(1, Ordering::AcqRel);
-                foreground.active.store(true, Ordering::Release);
-                *foreground.submission_id.lock().unwrap() =
-                    Some(request.submission_id.as_str().to_owned());
-                start.observed(1).await?;
-                foreground.fail.notified().await;
-                foreground.active.store(false, Ordering::Release);
-                let failure =
-                    forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable;
-                Err(forge_provider_api::ProviderError::Observation(failure))
-            }
-        },
-    )
 }
 
 fn install_observation_provider(
@@ -156,246 +112,6 @@ async fn open_root_binding_through_prompt(
     .await
 }
 
-/// Bound each wait on the paused clock, which runs it out at once when the state never arrives.
-const OBSERVATION_LOSS_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
-/// Poll on the paused clock, so a stuck owner exhausts the bound instead of starving it.
-const OBSERVATION_LOSS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// Settle accepted input and its open documents before releasing a failed foreground owner.
-#[tokio::test(start_paused = true)]
-async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_delivery()
--> Result<()> {
-    use crate::input::{InputAction, InputIntent, InputMessage, InputOperation};
-    use crate::provider::submission::SendAttemptState;
-    use crate::session::state_machine::SessionPhase;
-    use forge_buffer::identity::{DocumentId, ViewId};
-    use forge_buffer::width::WidthProfile;
-
-    let fixture = tempfile::tempdir()?;
-    std::fs::write(fixture.path().join(".forge.json"), r#"{"checks":{}}"#)?;
-    let mut broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        serde_json::from_value(json!({
-            "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-            "client_id":"accepted-observation-loss", "provider":{"kind":"mock","command":[]},
-        }))?,
-    )?;
-    let session_id = broker.snapshot()?.session.id.clone();
-    let foreground = Arc::new(ForegroundObservationLoss::default());
-    let owner = ThreadOwner::root(&session_id);
-    let provider = observation_provider(Some(foreground.clone()));
-    install_observation_provider(&mut broker, &provider);
-    let presentation = broker.presentation();
-    let document = DocumentId("transcript:observation-loss".into());
-    let opened = presentation.lock().unwrap().open(
-        document.clone(),
-        ViewId("view:observation-loss".into()),
-        WidthProfile::default(),
-    )?;
-    let controller = SessionController::new(broker).await?;
-    let execution_registry = controller.broker.lock().await.execution_registry();
-    let engine = execution_registry.owner(owner.clone()).await?;
-    controller.trace.configure(forge_trace::LogLevel::Trace)?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let delivered = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-    let observed = delivered.clone();
-    let reader = tokio::spawn(async move {
-        while let Some(frame) = output.recv().await? {
-            observed
-                .lock()
-                .unwrap()
-                .push(serde_json::from_slice(frame.bytes())?);
-        }
-        Ok::<(), anyhow::Error>(())
-    });
-    controller.attach_session_events(&sink).await?;
-    controller.attach_input(&sink).await?;
-    controller.coordinator.submissions.apply(InputOperation {
-        id: "submit-observation-loss".into(),
-        control_revision: 0,
-        after_control: None,
-        action: InputAction::Submit {
-            message: Box::new(InputMessage::queued(crate::input::InputDraft {
-                id: "accepted-input".into(),
-                text: "Keep this accepted instruction exactly once".into(),
-                purpose: crate::input::InputPurpose::User,
-                intent: InputIntent::Auto,
-                attachments: vec![],
-                config: None,
-            })),
-        },
-    })?;
-    tokio::time::timeout(OBSERVATION_LOSS_BOUND, async {
-        loop {
-            // Working status can publish before deferred native open admits the invocation.
-            if !foreground.active.load(Ordering::Acquire)
-                || engine.active_invocation_snapshot()?.is_none()
-            {
-                tokio::time::sleep(OBSERVATION_LOSS_POLL).await;
-                continue;
-            }
-            let broker = controller.broker.lock().await;
-            if matches!(broker.snapshot()?.status, SessionPhase::Working { .. }) {
-                let status = presentation
-                    .lock()
-                    .unwrap()
-                    .snapshot(&opened.status.document)?;
-                if status
-                    .block
-                    .iter()
-                    .any(|block| block.text.rows().any(|row| row.contains("Working")))
-                {
-                    break Ok::<(), anyhow::Error>(());
-                }
-            }
-            drop(broker);
-            tokio::time::sleep(OBSERVATION_LOSS_POLL).await;
-        }
-    })
-    .await
-    .context("accepted turn never reached its published working state")??;
-    assert!(engine.active_invocation_snapshot()?.is_some());
-    assert_eq!(controller.coordinator.execution.available_permits(), 0);
-    let submission_id = foreground
-        .submission_id
-        .lock()
-        .unwrap()
-        .clone()
-        .context("input was not accepted")?;
-    let submission = controller.submission_store.submission(&submission_id)?;
-    assert!(matches!(
-        submission.record()?.delivery,
-        SendAttemptState::Accepted { .. }
-    ));
-    let before_loss = delivered.lock().unwrap().len();
-
-    foreground.fail.notify_one();
-    tokio::time::timeout(OBSERVATION_LOSS_BOUND, async {
-        loop {
-            // Observation loss closes the provider's event stream, so the owner fails the turn,
-            // drains the input queue, and restarts the provider on its own initiative.
-            // The restart reopens execution last, so an open permit marks it finished.
-            if controller.coordinator.execution.available_permits() == 1
-                && controller
-                    .coordinator
-                    .submissions
-                    .snapshot()?
-                    .messages
-                    .is_empty()
-                && delivered.lock().unwrap()[before_loss..]
-                    .iter()
-                    .any(|event| {
-                        event
-                            .to_string()
-                            .contains("native lifecycle observation is unavailable")
-                    })
-            {
-                break Ok::<(), anyhow::Error>(());
-            }
-            tokio::time::sleep(OBSERVATION_LOSS_POLL).await;
-        }
-    })
-    .await
-    .context("observation loss never completed recovery and publication")??;
-    assert_eq!(
-        controller.coordinator.execution.available_permits(),
-        1,
-        "the automatic restart did not reopen foreground execution"
-    );
-    let broker = controller.broker.lock().await;
-    assert!(
-        broker.input_submission.is_none(),
-        "failed input retained its submission owner"
-    );
-    let snapshot = broker.snapshot()?;
-    assert!(matches!(snapshot.status, SessionPhase::Idle));
-    let exchanges = SqliteStore::read_only(&controller.data_root)?.list_exchange(&session_id)?;
-    assert_eq!(
-        exchanges.len(),
-        1,
-        "accepted input must retain exactly one exchange"
-    );
-    assert_eq!(exchanges[0].state(), crate::exchange::ExchangeState::Failed);
-    drop(broker);
-    assert!(engine.active_invocation_snapshot()?.is_none());
-    assert_eq!(foreground.calls.load(Ordering::Acquire), 1);
-    assert!(
-        matches!(
-            submission.record()?.delivery,
-            SendAttemptState::Accepted { .. }
-        ),
-        "lifecycle loss must not make accepted input replayable"
-    );
-    {
-        let owner = presentation.lock().unwrap();
-        assert!(
-            owner.snapshot(&opened.status.document)?.block.is_empty(),
-            "failed exchange left the open status document working"
-        );
-        let transcript = owner.snapshot(&document)?;
-        assert!(
-            !transcript
-                .block
-                .iter()
-                .any(|block| block.text.rows().any(|row| row.contains("Thinking"))),
-            "failed exchange left an unsettled response placeholder"
-        );
-    }
-    controller.trace.flush()?;
-    let trace = std::fs::read_to_string(controller.trace.session_status(&session_id).path)?;
-    let records = trace
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for event in [
-        "exchange.turn.failure_settled",
-        "exchange.input.completed",
-        "exchange.restart.finished",
-    ] {
-        assert!(
-            records.iter().any(|record| record["event"] == event),
-            "missing delivery postlude: {event}"
-        );
-    }
-    assert!(
-        delivered.lock().unwrap()[before_loss..]
-            .iter()
-            .any(|event| event["event"] == "document_changed"),
-        "failed timeline was not delivered to the open documents"
-    );
-
-    controller.input_stopping.store(true, Ordering::Release);
-    controller.coordinator.submissions.changed.notify_one();
-    if let Some(task) = controller.input_task.lock().await.take() {
-        task.await?;
-    }
-    // The restart installed a live observation stream, which only owner shutdown retires, so
-    // close the owner before collecting the session's listener, as session close does.
-    controller.finish_exchange_owner().await?;
-    let native_shutdown = crate::provider::operation::OperationControl::fresh(
-        forge_provider_api::ProviderOperation::Shutdown,
-    )?;
-    provider.shutdown(native_shutdown.context()).await?;
-    if let Err(error) = controller.finish_session_events().await {
-        assert!(
-            // The collector wraps the native loss in its observation-commit error.
-            error.chain().any(|cause| matches!(
-                cause.downcast_ref::<crate::provider::ProviderError>(),
-                Some(crate::provider::ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable
-                ))
-            )),
-            "unexpected observation collector failure: {error:#}"
-        );
-    }
-    drop(controller);
-    drop(sink);
-    // The session owner keeps its own output handle until owner shutdown, so the reader
-    // cannot observe end-of-stream here; every assertion has already run.
-    reader.abort();
-    Ok(())
-}
-
 /// Drain bounded provider intake while execution owns the broker, then publish in source order.
 #[tokio::test]
 async fn session_observation_intake_does_not_block_on_foreground_broker() -> Result<()> {
@@ -414,7 +130,18 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
         operation_id: forge_provider_api::OperationId::new("observation-fixture")
             .expect("fixture operation identity is nonempty"),
     };
-    let provider = observation_provider(None);
+    let provider = crate::provider::test_support::EventFixtureProvider::new(
+        observation_descriptor(),
+        |request, _, start, _| async move {
+            start.observed(1).await?;
+            Ok(crate::provider::test_support::native_result(
+                &request,
+                forge_provider_api::turn::TurnOutcome::Completed {
+                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                },
+            ))
+        },
+    );
     install_observation_provider(&mut broker, &provider);
     let controller = SessionController::new(broker).await?;
     let (message_sink, mut output) = forge_protocol::outbound::channel();
@@ -575,122 +302,6 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
         );
     }
     drop(session_sink);
-    Ok(())
-}
-
-/// A Stop of an idle conversation leaves a background terminal and its provider alone.
-///
-/// A background terminal belongs to the provider that started it. A Stop interrupts a turn and
-/// never terminates the provider to end a terminal, so with no turn running it has no work.
-#[tokio::test]
-async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
-    use crate::exchange::command::{
-        CancelExchangeRequest, CancellationOutcome, Command, CommandOutcome,
-    };
-    use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
-
-    let fixture = tempfile::tempdir()?;
-    crate::checks::configure_fixture(fixture.path());
-    let mut broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        serde_json::from_value(json!({
-            "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-            "client_id":"stop-terminal", "provider":{"kind":"mock","command":[]},
-        }))?,
-    )?;
-    let session = broker.snapshot()?.session.id;
-    let owner = ThreadOwner::root(&session);
-    let native = observation_provider(None);
-    let provider = install_observation_provider(&mut broker, &native);
-    let controller = SessionController::new(broker).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let delivered = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-    let observed = delivered.clone();
-    let reader = tokio::spawn(async move {
-        while let Some(frame) = output.recv().await? {
-            let event: Value = serde_json::from_slice(frame.bytes())?;
-            if event["event"] == "provider_event" {
-                observed.lock().unwrap().push(event["payload"].clone());
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    });
-    controller.attach_session_events(&sink).await?;
-    open_root_binding_through_first_prompt(&controller, &native, &owner, &sink).await?;
-    let old_binding = ready_binding(&provider, &owner).context("root binding was not opened")?;
-    let native_events = native.event_sink(&owner).await?;
-    native_events
-        .send_wait(forge_provider_api::AdapterActivity::Thread {
-            thread_id: owner.thread_id(),
-            event: forge_provider_api::ThreadEvent::TerminalsUpdated(Ok(
-                TerminalInventory::observed(vec![BackgroundTerminal {
-                    id: TerminalId::new("held-terminal")?,
-                    command: "fixture background shell".into(),
-                }]),
-            )),
-        })
-        .await?;
-    let bound = std::time::Duration::from_secs(2);
-    let retains_terminal = |payload: &Value| {
-        payload["data"]["terminal"]
-            .as_array()
-            .is_some_and(|terminal| terminal.iter().any(|entry| entry["id"] == "held-terminal"))
-    };
-    let inventory = tokio::time::timeout(bound, async {
-        loop {
-            let observed = delivered.lock().unwrap().iter().position(|payload| {
-                payload["kind"] == "terminals_changed" && retains_terminal(payload)
-            });
-            if let Some(position) = observed {
-                break position;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("terminal inventory never reached the client")?;
-
-    let result = tokio::time::timeout(
-        bound,
-        controller
-            .exchange_owner
-            .execute_command(Command::CancelExchange(CancelExchangeRequest::default())),
-    )
-    .await
-    .context("Stop did not answer")??;
-    assert!(matches!(
-        result.outcome,
-        CommandOutcome::Cancelled(CancellationOutcome::NoWork)
-    ));
-    assert_eq!(
-        ready_binding(&provider, &owner).as_ref(),
-        Some(&old_binding)
-    );
-    let barrier = "Idle Stop kept the observation stream open";
-    native_events
-        .send_wait(session_test_diagnostic(barrier))
-        .await?;
-    tokio::time::timeout(bound, async {
-        while !delivered
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|payload| payload["text"] == barrier)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("the observation stream did not publish after idle Stop")?;
-    assert!(
-        delivered.lock().unwrap()[inventory..]
-            .iter()
-            .filter(|payload| payload["kind"] == "terminals_changed")
-            .all(retains_terminal),
-        "the Stop cleared the terminal inventory"
-    );
-    controller.finish_exchange_owner().await?;
-    reader.abort();
     Ok(())
 }
 

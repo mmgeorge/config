@@ -25,6 +25,8 @@ const CHECK_HISTORY_VERSION: u32 = crate::storage::state::VERSION;
 
 /// Binds check history to one session, workspace, and storage location.
 pub struct CheckSupervisorContext {
+    /// Execute workspace-defined commands under this session's cancellation scope.
+    pub executor: Arc<dyn super::CheckCommandExecutor>,
     pub session_id: String,
     pub data_root: PathBuf,
     pub workspace: PathBuf,
@@ -74,6 +76,7 @@ impl CheckDeadline {
 
 /// Owns project check admission, durable run history, and process cancellation for one session.
 pub struct CheckSupervisor {
+    executor: Arc<dyn super::CheckCommandExecutor>,
     pub(crate) session_id: String,
     pub(crate) data_root: PathBuf,
     pub(crate) workspace: PathBuf,
@@ -317,6 +320,7 @@ impl CheckSupervisor {
         trace: Arc<forge_trace::TraceStore>,
     ) -> Result<Arc<Self>> {
         let CheckSupervisorContext {
+            executor,
             session_id,
             data_root,
             workspace,
@@ -350,6 +354,7 @@ impl CheckSupervisor {
             state.record(Arc::new(run));
         }
         Ok(Arc::new(Self {
+            executor,
             session_id,
             data_root,
             workspace,
@@ -788,32 +793,6 @@ impl CheckSupervisor {
         admission: CheckAdmission,
     ) -> Result<PreparedCheckRun> {
         self.prepare_selection(snapshot, admission, false)
-    }
-
-    /// Build fixture invocations in authored order using production plan selection.
-    #[cfg(test)]
-    pub(crate) fn prepare_explicit_plan(
-        &self,
-        snapshot: ConfigSnapshot,
-        admission: CheckAdmission,
-        invocations: &[super::explicit::Invocation],
-    ) -> Result<PreparedCheckRun> {
-        let mut run = self.prepare_plan(snapshot.clone(), admission.clone())?;
-        run.commands.clear();
-        for invocation in invocations {
-            let mut invocation_admission = admission.clone();
-            invocation_admission.request = RunRequest::from(invocation.clone());
-            let mut step = self.prepare_plan(snapshot.clone(), invocation_admission)?;
-            let mut command = step
-                .commands
-                .drain(..)
-                .find(|command| command.selected)
-                .context("explicit plan invocation selected no check")?;
-            let position = run.commands.len();
-            command.id = format!("{}:{position}", run.id);
-            run.commands.push(command);
-        }
-        Ok(run)
     }
 
     fn prepare_selection(
@@ -2222,6 +2201,7 @@ impl CheckSupervisor {
         .owner_bind(Some(target.process_owner.clone()));
         let workspace = dunce::canonicalize(&self.workspace)?;
         let context = ExecutionContext {
+            executor: self.executor.as_ref(),
             adapter: AdapterContext {
                 workspace: &workspace,
                 directory,
@@ -3131,209 +3111,5 @@ pub(crate) mod test_support {
             )?;
             runner.update(&Arc::new(result), None)
         })
-    }
-
-    /// Admit a verification run and let the caller deliver its completion without running a command.
-    pub(crate) fn hold_verification(
-        runner: Arc<CheckSupervisor>,
-    ) -> Result<impl FnOnce() -> Result<()>> {
-        let snapshot = ConfigSnapshot {
-            digest: "held-check".into(),
-            config: super::super::CheckConfig {
-                version: 1,
-                definitions: Vec::new(),
-            },
-            helper_digest: BTreeMap::new(),
-            explicit: None,
-        };
-        let run = runner.prepare_plan(
-            snapshot,
-            CheckAdmission {
-                owner: runner.session_owner(),
-                request: RunRequest::default(),
-                overrides: BTreeMap::new(),
-                task_overrides: Default::default(),
-                inventory: super::super::ChangeInventory::Untracked,
-                shell: crate::session::CheckShell::System,
-                trigger: "Held verification".into(),
-                task_id: None,
-                revision: 0,
-            },
-        )?;
-        let admitted = runner.admit(run, None, None)?;
-        Ok(move || {
-            let mut result = admitted.initial.as_ref().clone();
-            result.state = CheckState::Passed;
-            result.completed_at_ms = Some(now_ms());
-            persist_record(
-                &runner.data_root,
-                &runner.root.join(&result.id).join("record.json"),
-                &result,
-            )?;
-            let update = runner.update(&Arc::new(result), None);
-            drop(admitted);
-            update
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Cancel one admitted verification without signalling a sibling or starting a command.
-    #[tokio::test]
-    async fn verification_runs_overlap_and_cancel_independently() -> Result<()> {
-        let workspace = tempfile::tempdir()?;
-        let data = tempfile::tempdir()?;
-        crate::storage::layout::prepare(data.path())?;
-        let runner = super::super::tests::make_runner(workspace.path(), data.path());
-        let finish_first = test_support::hold_verification(runner.clone())?;
-        let first = runner.active()?.context("first verification missing")?;
-        let finish_second = test_support::hold_verification(runner.clone())?;
-        let second = runner
-            .history()?
-            .into_iter()
-            .find(|run| run.id != first)
-            .context("second verification missing")?;
-        runner.cancel(&second.id)?;
-        {
-            let state = runner.state.lock().unwrap();
-            assert!(
-                !state.active[&first]
-                    .cancellation
-                    .requested
-                    .load(Ordering::Acquire)
-            );
-            assert!(
-                state.active[&second.id]
-                    .cancellation
-                    .requested
-                    .load(Ordering::Acquire)
-            );
-        }
-        finish_second()?;
-        assert_eq!(runner.active()?, Some(first));
-        finish_first()?;
-        assert!(runner.active()?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn check_status_promotes_a_queued_run_without_duplicating_its_row() -> Result<()> {
-        let mut state = CheckStateStore::default();
-        let start = |state: &mut CheckStateStore, id: &str, started_at_ms: i64| -> Result<()> {
-            let run: CheckRun = serde_json::from_value(serde_json::json!({
-                "id":id, "owner":{"kind":"session","session_id":"session"}, "revision":0,
-                "shell":"system", "workspace":".", "environment_digest":"test",
-                "started_at_ms":started_at_ms, "state":"running",
-                "progress":crate::plan::execution::SemanticProgress::default(),
-                "workspace_digest":{}, "commands":[]
-            }))?;
-            state.record(Arc::new(run));
-            state.active.insert(
-                id.into(),
-                ActiveCheck {
-                    cancellation: Arc::new(CheckCancellation {
-                        requested: Arc::new(AtomicBool::new(false)),
-                        retired: AtomicBool::new(false),
-                        changed: Default::default(),
-                    }),
-                    tool_admitted: false,
-                },
-            );
-            Ok(())
-        };
-        start(&mut state, "a-newer-run", 2)?;
-        start(&mut state, "z-older-run", 1)?;
-        state.queued.push(super::super::CheckActivity {
-            run_id: "fix".into(),
-            duration_ms: 0,
-            started_at_ms: None,
-            completed_count: 0,
-            total_count: 1,
-            command_list: Vec::new(),
-        });
-        let status = state.check_status().unwrap();
-        assert_eq!(
-            status
-                .running
-                .iter()
-                .map(|run| run.run_id.as_str())
-                .collect::<Vec<_>>(),
-            ["z-older-run", "a-newer-run"]
-        );
-        assert_eq!(status.queued[0].run_id, "fix");
-        start(&mut state, "fix", 3)?;
-        let status = state.check_status().unwrap();
-        assert!(status.queued.is_empty());
-        assert_eq!(status.running[2].run_id, "fix");
-        assert_eq!(status.running.len(), 3);
-        Ok(())
-    }
-
-    /// Read another live session's saved run in the same workspace, and report a run in another
-    /// workspace or a deleted session as unknown.
-    #[test]
-    fn detail_run_reads_saved_runs_from_sessions_in_the_same_workspace() -> Result<()> {
-        use crate::session::SessionStore;
-
-        let workspace = tempfile::tempdir()?;
-        let elsewhere = tempfile::tempdir()?;
-        let data = tempfile::tempdir()?;
-        let mut store = crate::storage::test::event_history(data.path())?;
-        for (session, run_id, path) in [
-            ("source", "source-run", workspace.path()),
-            ("foreign", "foreign-run", elsewhere.path()),
-            ("removed", "removed-run", workspace.path()),
-        ] {
-            let mut opened = crate::storage::test::running_exchange(&format!("{session}-exchange"));
-            opened.session_id = session.into();
-            opened.agent_id = forge_thread_identity::primary_agent_id(session);
-            store.save_session(&crate::storage::test::session(
-                session,
-                &path.display().to_string(),
-            ))?;
-            store.save_allocated_exchange_opening(&mut opened, None, None)?;
-            let run: CheckRun = serde_json::from_value(serde_json::json!({
-                "id": run_id, "owner": {"kind":"exchange", "session_id": session,
-                    "exchange_id": opened.id, "node_count": 0},
-                "revision":0, "shell":"system", "workspace":".", "environment_digest":"fixture",
-                "started_at_ms":30, "completed_at_ms":40, "state":"failed", "workspace_digest":{},
-                "commands":[], "progress":crate::plan::execution::SemanticProgress::default()
-            }))?;
-            ensure!(store.event_check_write(&run, None)?.is_some());
-        }
-        store.delete_session("removed")?;
-        drop(store);
-
-        let mut presentation = SessionPresentation::new("fork".into());
-        presentation.initialize(Vec::new())?;
-        let runner = CheckSupervisor::open(
-            CheckSupervisorContext {
-                session_id: "fork".into(),
-                data_root: data.path().into(),
-                workspace: workspace.path().into(),
-                root: data.path().join("fork-checks"),
-            },
-            Arc::new(Mutex::new(presentation)),
-            Arc::new(crate::trace::open(data.path())?),
-        )?;
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let run = runner.detail_run("source-run").await?;
-                assert_eq!(run.id, "source-run");
-                assert_eq!(run.state, CheckState::Failed);
-                for unknown in ["foreign-run", "removed-run", "missing-run"] {
-                    let error = runner.detail_run(unknown).await.expect_err(unknown);
-                    assert!(
-                        format!("{error:#}").contains("unknown check run"),
-                        "{error:#}"
-                    );
-                }
-                Ok(())
-            })
     }
 }

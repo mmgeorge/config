@@ -141,33 +141,3 @@ pub(crate) fn classify_source(
     }
     ProviderError::failure(operation, ProviderFailureKind::Unknown)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
-
-    #[test]
-    fn provider_error_message_preserves_context_and_stops_at_provider_display() {
-        let failure = ProviderFailure::new(
-            ProviderOperation::ThreadOpen,
-            ProviderFailureKind::ResourceConflict,
-        );
-        let error = ProviderError::from_failure(failure, Some("writer α\nthread 42".into()));
-        let expected = format!("opening: {error}");
-        for cause in [
-            anyhow::Error::new(error.clone()),
-            anyhow::Error::new(ProviderLifecycleFailure::Provider(error)),
-        ] {
-            let wrapped = cause.context("opening");
-            assert_eq!(display(&wrapped), expected);
-            assert_eq!(crate::storage::error_message(&wrapped), expected);
-        }
-        let external = anyhow::anyhow!("external detail").context("outer");
-        assert_eq!(display(&external), format!("{external:#}"));
-        assert_eq!(
-            classify_source(ProviderOperation::ThreadOpen, external.as_ref()).message(),
-            None
-        );
-    }
-}

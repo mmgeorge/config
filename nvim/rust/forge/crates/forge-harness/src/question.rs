@@ -2,8 +2,6 @@
 
 mod batch;
 mod delivery;
-#[cfg(test)]
-use crate::exchange::ExchangeObservation as _;
 pub(crate) use delivery::{ReplyContext, ReplyDisposition};
 mod journal;
 pub(crate) use batch::QuestionBatch;
@@ -2419,334 +2417,67 @@ mod tests {
         Ok(root)
     }
 
-    #[test]
-    fn answering_a_question_preserves_its_source_anchor_and_exchange() -> Result<()> {
-        use crate::exchange::ExchangeNode;
-        use crate::timeline::{TimelineEntry, stream::TimelineStream};
-        use forge_provider_api::{InspectableArguments, ItemStart, ToolDescriptor};
-
-        let mut exchange = crate::storage::test::running_exchange("1");
-        let root = question_fixture(&[exchange.id.as_str()])?;
-        let controller = QuestionController::open(root.path(), &exchange.session_id)?;
-        let question = controller
-            .ask(
-                "ask",
-                &exchange.id,
-                QuestionOrigin::Chat,
-                vec![draft(QuestionRequirement::Required)],
-            )?
-            .remove(0);
-        let turn = crate::turn::test_support::address(&exchange, "turn");
-        exchange.start_turn(turn.clone(), 0)?;
-        crate::turn::test_support::tool(
-            &mut exchange,
-            &turn,
-            "ask",
-            ItemStart::CommandExecution(ToolDescriptor {
-                title: "question_ask".into(),
-                name: "question_ask".into(),
-                semantics: Default::default(),
-                arguments: InspectableArguments::new(serde_json::json!({})),
-            }),
-            [],
-            0,
-        )?;
-        exchange.observe_event(
-            &crate::turn::test_support::message(
-                &turn,
-                "progress",
-                Some(forge_provider_api::AgentMessageRole::Commentary),
-                "The turn is still running",
-            ),
-            1,
-        )?;
-        let mut timeline = TimelineStream::new(exchange.session_id.clone());
-        let exchange_id = exchange.id.clone();
-        let questions = controller.exchange_questions(&exchange_id)?;
-        let rows = QuestionRows::for_exchange(&exchange, &questions)?;
-        timeline.update_live_with_questions(
-            Some(exchange),
-            crate::session::state_machine::SessionPhase::Idle,
-            false,
-            rows,
-        )?;
-        let presented = |timeline: &TimelineStream| -> Result<*const ExchangeNode> {
-            let Some(TimelineEntry::Exchange { exchange, .. }) = timeline.entry(&exchange_id)
-            else {
-                anyhow::bail!("expected the question's exchange");
-            };
-            assert!(matches!(&exchange.node_list[0], ExchangeNode::TurnContent {
-                item: crate::turn::TurnItem::Tool { id }, ..
-            } if id == "ask"));
-            assert!(exchange.node_list[1].is_projected_question());
-            assert!(matches!(
-                &exchange.node_list[2],
-                ExchangeNode::TurnContent {
-                    item: crate::turn::TurnItem::Message { .. },
-                    ..
-                }
-            ));
-            Ok(std::ptr::from_ref(&exchange.node_list[0]))
-        };
-        let source_nodes = presented(&timeline)?;
-        controller.apply(command(
-            &question,
-            "answer",
-            QuestionAction::Answer {
-                answer: QuestionAnswer::Other {
-                    text: "Tabs".into(),
-                },
-            },
-        ))?;
-        let questions = controller.exchange_questions(&exchange_id)?;
-        let rows = |timeline: &TimelineStream| -> Result<QuestionRows> {
-            let Some(TimelineEntry::Exchange { exchange, .. }) = timeline.entry(&exchange_id)
-            else {
-                anyhow::bail!("expected the question's exchange");
-            };
-            QuestionRows::for_exchange(exchange, &questions)?.context("question")
-        };
-        let patch = timeline.update_question_rows(&exchange_id, rows(&timeline)?)?;
-        assert_eq!(patch.revision, patch.base_revision + 1);
-        assert_eq!(patch.operation.len(), 1);
-        assert_eq!(presented(&timeline)?, source_nodes);
-        let Some(TimelineEntry::Exchange {
-            exchange: displayed,
-            ..
-        }) = timeline.entry(&exchange_id)
-        else {
-            anyhow::bail!("expected the updated exchange");
-        };
-        assert!(
-            matches!(&displayed.node_list[1], ExchangeNode::QuestionPresented {
-            answer: Some(answer), ..
-        } if answer.as_ref() == "Tabs")
-        );
-        let duplicate = timeline.update_question_rows(&exchange_id, rows(&timeline)?)?;
-        assert_eq!(duplicate.revision, patch.revision);
-        assert!(duplicate.operation.is_empty());
-        Ok(())
-    }
-
-    /// A partial answer given to a live wait survives the owner closing before the wait ends.
-    #[test]
-    fn closing_owner_moves_partial_wait_answers_to_the_outbox() -> Result<()> {
-        let root = question_fixture(&["1"])?;
-        let controller = std::sync::Arc::new(QuestionController::open(root.path(), "session")?);
-        let wait = controller.prepare_tool_wait(
-            "closing",
-            "1",
-            None,
-            vec![
-                draft(QuestionRequirement::Required),
-                draft(QuestionRequirement::Required),
-            ],
-            None,
-            None,
-        )?;
-        let ids = wait.question_ids().to_vec();
-        controller.apply(command(
-            &ids[0],
-            "partial-answer",
-            QuestionAction::Answer {
-                answer: QuestionAnswer::Other {
-                    text: "Tabs".into(),
-                },
-            },
-        ))?;
-        assert!(
-            controller.outbox()?.is_empty(),
-            "a live wait owns the answer"
-        );
-        controller.retire_wait(
-            &ids,
-            &QuestionWaitEnd::OwnerClosed,
-            QuestionWaitPolicy::Closing,
-        )?;
-        let outbox = controller.outbox()?;
-        assert_eq!(outbox.len(), 1, "the partial answer was dropped on close");
-        assert_eq!(outbox[0].id, "partial-answer");
-        drop(wait);
-        let restored = QuestionController::open(root.path(), "session")?;
-        assert_eq!(restored.outbox()?.len(), 1);
-        Ok(())
-    }
-
-    /// A batch resolves every answer in one revision and leaves one durable delivery.
-    #[test]
-    fn question_retry_returns_current_snapshot_without_enqueuing_again() -> Result<()> {
-        let root = question_fixture(&["1", "2"])?;
-        let controller = QuestionController::open(root.path(), "session")?;
-        let ids = controller.ask(
-            "create-batch",
-            "1",
-            QuestionOrigin::Chat,
-            vec![
-                draft(QuestionRequirement::Required),
-                draft(QuestionRequirement::Optional),
-            ],
-        )?;
-        let batch: QuestionBatch = serde_json::from_value(serde_json::json!({
-            "operation_id": "answer-batch", "answers": ids.iter().map(|id| serde_json::json!({
-                "question_id": id, "revision": 1,
-                "action": {"kind": "answer", "answer": {"kind": "other", "text": id.as_str()}}
-            })).collect::<Vec<_>>()
-        }))?;
-        let before = controller.snapshot()?.revision;
-        let committed = controller.apply_batch(batch.clone())?;
-        assert_eq!(committed.revision, before + 1);
-        assert!(
-            committed
-                .questions
-                .iter()
-                .all(|question| !question.pending())
-        );
-        let outbox = controller.outbox()?;
-        assert_eq!(outbox.len(), 1);
-        assert_eq!(outbox[0].additional_replies.len(), 1);
-        assert!(matches!(
-            outbox[0].reply.response,
-            forge_provider_api::QuestionReplyResponse::Answer {
-                required_questions_remain: false,
-                ..
-            }
-        ));
-        let replayed = controller.apply_batch(batch.clone())?;
-        assert_eq!(
-            serde_json::to_value(replayed)?,
-            serde_json::to_value(&committed)?
-        );
-        assert_eq!(controller.outbox()?.len(), 1);
-        controller.ask(
-            "create-later",
-            "2",
-            QuestionOrigin::Chat,
-            vec![draft(QuestionRequirement::Optional)],
-        )?;
-        controller.apply(command(
-            &ids[0],
-            "correct-first",
-            QuestionAction::Correct {
-                text: "Different answer".into(),
-            },
-        ))?;
-        let reopened = QuestionController::open(root.path(), "session")?;
-        let replayed = reopened
-            .replay_batch(&batch)?
-            .context("durable batch receipt")?;
-        let current = reopened.snapshot()?;
-        assert!(current.revision > committed.revision);
-        assert_eq!(
-            serde_json::to_value(&replayed)?,
-            serde_json::to_value(&current)?
-        );
-        assert_eq!(current.questions.len(), 3);
-        let original = current
-            .questions
-            .iter()
-            .find(|question| question.id == ids[0])
-            .context("answered question must remain in the snapshot")?;
-        assert_eq!(
-            original
-                .discussion
-                .iter()
-                .filter(|message| message.kind == QuestionMessageKind::Answer)
-                .count(),
-            1
-        );
-        let mut conflicting = serde_json::to_value(&batch)?;
-        conflicting["answers"][0]["action"]["answer"]["text"] = "different request".into();
-        let conflicting = serde_json::from_value::<QuestionBatch>(conflicting)?;
-        assert!(matches!(
-            reopened.replay_batch(&conflicting),
-            Err(QuestionCreationReplayError::IdentityConflict)
-        ));
-        let outbox = reopened.outbox()?;
-        assert_eq!(outbox.len(), 2);
-        assert_eq!(outbox[0].additional_replies.len(), 1);
-        Ok(())
-    }
-
-    /// Read a live exchange without decoding any other exchange or replay records.
-    #[test]
-    fn current_question_rows_are_addressed_by_exchange() -> Result<()> {
-        let root = question_fixture(&["1", "2"])?;
-        let controller = QuestionController::open(root.path(), "session")?;
-        controller.ask(
-            "first",
-            "1",
-            QuestionOrigin::Chat,
-            vec![draft(QuestionRequirement::Optional)],
-        )?;
-        let targeted = controller.ask(
-            "second",
-            "2",
-            QuestionOrigin::Chat,
-            vec![
-                draft(QuestionRequirement::Optional),
-                draft(QuestionRequirement::Required),
-            ],
-        )?;
-        let connection = crate::storage::test::raw_connection(root.path())?;
-        let corrupt_other_exchange =
-            { "UPDATE question SET previous_content_json = '{}' WHERE exchange_id = 1" };
-        assert_eq!(connection.execute(corrupt_other_exchange, [])?, 1);
-        let rows = controller.exchange_questions("2")?;
-        assert!(rows.iter().map(|question| &question.id).eq(&targeted));
-        assert!(controller.exchange_questions("9")?.is_empty());
-        assert_eq!(controller.snapshot()?.questions.len(), 3);
-        assert!(journal::snapshot(&connection, "session").is_err());
-        Ok(())
-    }
-
     /// A partial batch stays with its tool until the final decision and falls back on rollback.
     #[tokio::test]
-    async fn tool_wait_holds_batch_answers_until_rollback() -> Result<()> {
-        let root = question_fixture(&["1"])?;
-        let controller = std::sync::Arc::new(QuestionController::open(root.path(), "session")?);
-        let mut wait = controller.prepare_tool_wait(
-            "wait-batch",
-            "1",
-            None,
-            vec![
-                draft(QuestionRequirement::Required),
-                draft(QuestionRequirement::Required),
-                draft(QuestionRequirement::Required),
-            ],
-            None,
-            None,
-        )?;
-        let ids = wait.question_ids().to_vec();
-        let batch: QuestionBatch = serde_json::from_value(serde_json::json!({
-            "operation_id":"wait-answers", "answers": ids[..2].iter().map(|id| serde_json::json!({
-                "question_id":id, "revision":1,
-                "action":{"kind":"answer", "answer":{"kind":"other", "text":"Yes"}}
-            })).collect::<Vec<_>>()
-        }))?;
-        controller.apply_batch(batch)?;
-        assert!(controller.outbox()?.is_empty());
-        let mut pending = Box::pin(wait.observation.as_mut().unwrap().answers());
-        assert!(futures_util::poll!(pending.as_mut()).is_pending());
-        controller.apply(command(
-            &ids[2],
-            "withdraw",
-            QuestionAction::Withdraw {
-                reason: "The other answers settle this too".into(),
-            },
-        ))?;
-        let answers = pending.await?;
-        assert_eq!(answers.len(), 3);
-        assert!(answers.iter().all(|question| !question.pending()));
-        assert!(controller.outbox()?.is_empty());
-        drop(wait);
-        assert_eq!(controller.outbox()?.len(), 2);
+    async fn partial_wait_answers_survive_rollback_and_owner_close() -> Result<()> {
+        for owner_closed in [true, false] {
+            let root = question_fixture(&["1"])?;
+            let controller = std::sync::Arc::new(QuestionController::open(root.path(), "session")?);
+            let mut wait = controller.prepare_tool_wait(
+                "wait-batch",
+                "1",
+                None,
+                vec![
+                    draft(QuestionRequirement::Required),
+                    draft(QuestionRequirement::Required),
+                    draft(QuestionRequirement::Required),
+                ],
+                None,
+                None,
+            )?;
+            let ids = wait.question_ids().to_vec();
+            let batch: QuestionBatch = serde_json::from_value(serde_json::json!({
+                "operation_id":"wait-answers", "answers": ids[..2].iter().map(|id| serde_json::json!({
+                    "question_id":id, "revision":1,
+                    "action":{"kind":"answer", "answer":{"kind":"other", "text":"Yes"}}
+                })).collect::<Vec<_>>()
+            }))?;
+            controller.apply_batch(batch)?;
+            assert!(controller.outbox()?.is_empty());
+            let mut pending = Box::pin(wait.observation.as_mut().unwrap().answers());
+            assert!(futures_util::poll!(pending.as_mut()).is_pending());
+            if owner_closed {
+                drop(pending);
+                controller.retire_wait(
+                    &ids,
+                    &QuestionWaitEnd::OwnerClosed,
+                    QuestionWaitPolicy::Closing,
+                )?;
+            } else {
+                controller.apply(command(
+                    &ids[2],
+                    "withdraw",
+                    QuestionAction::Withdraw {
+                        reason: "The other answers settle this too".into(),
+                    },
+                ))?;
+                let answers = pending.await?;
+                assert_eq!(answers.len(), 3);
+                assert!(answers.iter().all(|question| !question.pending()));
+                assert!(controller.outbox()?.is_empty());
+            }
+            drop(wait);
+            assert_eq!(controller.outbox()?.len(), 2);
+            let restored = QuestionController::open(root.path(), "session")?;
+            assert_eq!(restored.outbox()?.len(), 2);
+        }
         Ok(())
     }
 
     /// A stale final entry must not commit the valid first answer or its outbox record.
     #[test]
     fn batch_rejection_preserves_all_questions_and_outbox() -> Result<()> {
-        let root = question_fixture(&["1"])?;
+        let root = question_fixture(&["1", "2"])?;
         let controller = QuestionController::open(root.path(), "session")?;
         let ids = controller.ask(
             "create-batch",
@@ -2818,6 +2549,22 @@ mod tests {
             1
         );
         assert_eq!(controller.outbox()?.len(), 1);
+        let other = controller.ask(
+            "second",
+            "2",
+            QuestionOrigin::Chat,
+            vec![draft(QuestionRequirement::Optional)],
+        )?;
+        assert_eq!(
+            connection.execute(
+                "UPDATE question SET previous_content_json = '{}' WHERE exchange_id = 2",
+                []
+            )?,
+            other.len()
+        );
+        let rows = controller.exchange_questions("1")?;
+        assert!(rows.iter().map(|question| &question.id).eq(&ids));
+        assert!(journal::snapshot(&connection, "session").is_err());
         Ok(())
     }
 
@@ -2842,200 +2589,6 @@ mod tests {
             revision: 1,
             action,
         }
-    }
-
-    #[test]
-    fn prompt_questions_include_only_open_decisions_at_current_revisions() -> Result<()> {
-        let root = question_fixture(&["1"])?;
-        let controller = QuestionController::open(root.path(), "session")?;
-        let ids = controller.ask(
-            "reminder",
-            "1",
-            QuestionOrigin::Chat,
-            vec![
-                draft(QuestionRequirement::Required),
-                draft(QuestionRequirement::Optional),
-            ],
-        )?;
-        controller.apply(command(
-            &ids[0],
-            "answered",
-            QuestionAction::Answer {
-                answer: QuestionAnswer::Other {
-                    text: "Tabs".into(),
-                },
-            },
-        ))?;
-        let mut snapshot = controller.snapshot()?;
-        snapshot.questions[1].content.revision = 3;
-        let prompt = snapshot.prompt_questions();
-        assert_eq!(prompt.questions.len(), 1);
-        assert_eq!(prompt.questions[0].id, ids[1].as_str());
-        assert_eq!(prompt.questions[0].revision, Some(3));
-        assert_eq!(prompt.questions[0].question, "Which layout?");
-        snapshot.questions[1].resolution = QuestionResolution::Withdrawn {
-            reason: "Already configured".into(),
-        };
-        assert!(snapshot.prompt_questions().questions.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn chat_continuation_waits_for_required_answers_and_is_admitted_once() -> Result<()> {
-        let root = question_fixture(&["1"])?;
-        let controller = QuestionController::open(root.path(), "session")?;
-        let ids = controller.ask(
-            "mixed",
-            "1",
-            QuestionOrigin::Chat,
-            vec![
-                draft(QuestionRequirement::Required),
-                draft(QuestionRequirement::Optional),
-            ],
-        )?;
-        assert!(controller.ready_chat_continuations()?.is_empty());
-        controller.apply(command(
-            &ids[0],
-            "required-answer",
-            QuestionAction::Answer {
-                answer: QuestionAnswer::Other {
-                    text: "Tabs".into(),
-                },
-            },
-        ))?;
-        assert!(
-            controller.ready_chat_continuations()?.is_empty(),
-            "answer must enter the delivery journal first"
-        );
-        controller.admitted("required-answer")?;
-        assert_eq!(controller.ready_chat_continuations()?, vec!["1"]);
-        controller.chat_continuation_admitted("1")?;
-        assert!(controller.ready_chat_continuations()?.is_empty());
-        controller.chat_continuation_completed("1")?;
-        controller.cancel_chat(None)?;
-        assert!(
-            controller.snapshot()?.questions[1].pending(),
-            "cancellation retired a completed request's optional question"
-        );
-        drop(controller);
-        let restored = QuestionController::open(root.path(), "session")?;
-        assert!(restored.ready_chat_continuations()?.is_empty());
-        restored.apply(command(
-            &ids[1],
-            "late-optional",
-            QuestionAction::Answer {
-                answer: QuestionAnswer::Other {
-                    text: "Compact".into(),
-                },
-            },
-        ))?;
-        restored.admitted("late-optional")?;
-        assert!(
-            restored.ready_chat_continuations()?.is_empty(),
-            "late optional answer must not resume completed work"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn input_snapshot_retains_answered_revision_choice_and_reply_identity() -> Result<()> {
-        let root = question_fixture(&["1"])?;
-        let controller = QuestionController::open(root.path(), "session")?;
-        let id = controller
-            .ask(
-                "ask",
-                "1",
-                QuestionOrigin::Chat,
-                vec![draft(QuestionRequirement::Optional)],
-            )?
-            .remove(0);
-        controller.apply(command(
-            &id,
-            "answer",
-            QuestionAction::Answer {
-                answer: QuestionAnswer::Selected {
-                    option_id: "1:0".into(),
-                    feedback: Some("Keep existing layout".into()),
-                },
-            },
-        ))?;
-        let reply = controller.outbox()?.remove(0).reply;
-        let mut snapshot = controller.snapshot()?;
-        let original = snapshot.questions[0].content.clone();
-        snapshot.questions[0].previous.push(original.clone());
-        snapshot.questions[0].content.revision += 1;
-        snapshot.questions[0].content.options[0].label = "Changed later".into();
-        let turn = forge_provider_api::forge::TurnInput::new(
-            forge_provider_api::forge::TurnKind::QuestionResponse {
-                response: reply.clone(),
-            },
-        );
-        let content = input_content(&turn, "ignored display label", &snapshot)?;
-        let crate::input::UserInputContent::QuestionResponse { responses } = &content else {
-            panic!("lost question category");
-        };
-        assert_eq!(responses[0].reply, reply);
-        assert_eq!(
-            responses[0].question.options[0].label,
-            original.options[0].label
-        );
-        assert_eq!(
-            responses[0].value,
-            crate::plan::PlanQuestionResponse::Selected {
-                option: original.options[0].label.clone(),
-                feedback: Some("Keep existing layout".into()),
-            }
-        );
-        let encoded = serde_json::to_value(&content)?;
-        assert_eq!(
-            serde_json::from_value::<crate::input::UserInputContent>(encoded)?,
-            content
-        );
-        let mut correction = reply.clone();
-        correction.message_id = "correction".into();
-        correction.response = forge_provider_api::QuestionReplyResponse::Correction {
-            answer: "Use a compact layout".into(),
-            required_questions_remain: false,
-        };
-        let correction = input_content(
-            &forge_provider_api::forge::TurnInput::new(
-                forge_provider_api::forge::TurnKind::QuestionResponse {
-                    response: correction,
-                },
-            ),
-            "ignored",
-            &snapshot,
-        )?;
-        let [response] = correction.question_replies() else {
-            panic!("expected just the delivered correction");
-        };
-        assert_eq!(response.reply.question_id, id.as_str());
-        assert_eq!(response.reply.message_id, "correction");
-        let mut exchanges = vec![serde_json::from_value::<crate::exchange::Exchange>(
-            serde_json::json!({
-                "id":"1", "session_id":"session", "agent_id":"primary", "ordinal":1,
-                "prompt":"question source", "state":"running", "created_at_ms":0,
-                "attributed_matches_checkpoint":false, "node_list":[],
-                "opening":{"kind":"user", "content":correction}
-            }),
-        )?];
-        project(&mut exchanges, &snapshot)?;
-        assert_eq!(
-            exchanges[0].node_list.len(),
-            1,
-            "a correction claimed the original answer"
-        );
-        exchanges[0].opening = crate::exchange::ExchangeOpening::User {
-            content: content.clone(),
-        };
-        project(&mut exchanges, &snapshot)?;
-        assert!(
-            exchanges[0].node_list.is_empty(),
-            "the admitted answer was projected twice"
-        );
-        snapshot.questions[0].previous.clear();
-        assert!(input_content(&turn, "ignored", &snapshot).is_err());
-        Ok(())
     }
 
     #[test]

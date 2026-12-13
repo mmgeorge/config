@@ -14,19 +14,6 @@ use std::{
     },
 };
 
-/// Inspect an already open binding without waiting for an opening or retiring owner.
-pub(crate) fn ready_binding(bridge: &ProviderBridge, owner: &ThreadOwner) -> Option<BindingId> {
-    let sessions = bridge.sessions.try_lock().ok()?;
-    let session = sessions.get(owner)?;
-    session.ensure_resource_admission().ok()?;
-    let bound = session.initialized.get()?;
-    (bridge
-        .binding_source_status(&bound.binding.id, owner, None)
-        .ok()?
-        == NativeBindingStatus::Active)
-        .then(|| bound.binding.id.clone())
-}
-
 #[tokio::test]
 async fn missing_attachment_refuses_before_native_handoff_and_can_be_reprepared()
 -> anyhow::Result<()> {
@@ -637,15 +624,7 @@ async fn bridge(
     root: &std::path::Path,
     native: Arc<BridgeFixtureProvider>,
 ) -> Result<ProviderBridge, anyhow::Error> {
-    bridge_with_descriptor(root, native.descriptor(), native)
-}
-
-/// Construct the fixture with the identity of the provider whose policy it exercises.
-fn bridge_with_descriptor(
-    root: &std::path::Path,
-    descriptor: forge_provider_api::ProviderDescriptor,
-    native: Arc<BridgeFixtureProvider>,
-) -> Result<ProviderBridge, anyhow::Error> {
+    let descriptor = native.descriptor();
     crate::storage::layout::prepare(root)?;
     Ok(ProviderBridge::new(
         forge_provider_fixtures::catalog(),
@@ -933,36 +912,26 @@ async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> 
 }
 
 #[tokio::test]
-async fn native_input_rejection_by_explicit_negative_acknowledgement() -> anyhow::Result<()> {
-    assert_native_rejection(ProviderError::NotConsumed, true).await
-}
-
-#[tokio::test]
-async fn unchanged_admission_releases_the_foreground_and_collects_the_input() -> anyhow::Result<()>
-{
+async fn rejection_releases_only_input_proven_unsent() -> anyhow::Result<()> {
     let failure = ProviderFailure::new(
         ProviderOperation::TurnStart,
         ProviderFailureKind::WrongInvocation,
     );
-    assert_native_rejection(
-        ProviderError::from_failure(failure, Some("native refusal".into())),
-        true,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn unchanged_observation_keeps_foreground_ownership_without_collecting_input()
--> anyhow::Result<()> {
-    let failure = ProviderFailure::new(
-        ProviderOperation::TurnStart,
-        ProviderFailureKind::WrongInvocation,
-    )
-    .at_phase(
+    let observed = failure.at_phase(
         forge_provider_api::ProviderPhase::Observation,
         forge_provider_api::FailureDisposition::Unchanged,
     );
-    assert_native_rejection(ProviderError::from_failure(failure, None), false).await
+    for (cause, released) in [
+        (ProviderError::NotConsumed, true),
+        (
+            ProviderError::from_failure(failure, Some("native refusal".into())),
+            true,
+        ),
+        (ProviderError::from_failure(observed, None), false),
+    ] {
+        assert_native_rejection(cause, released).await?;
+    }
+    Ok(())
 }
 
 /// Deliver each context section once per change, keep rejected sections pending, and deliver
@@ -1021,38 +990,6 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> anyhow
     bridge.session(owner.clone()).await.clear_context();
     start("after-compaction", allow).await?;
     assert_eq!(sections(3), (true, true));
-    bridge.shutdown().await?;
-    Ok(())
-}
-
-/// Redeliver unchanged context when Antigravity may compact without reporting a history change.
-#[tokio::test]
-async fn antigravity_primary_prompts_always_carry_standing_context() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = BridgeFixtureProvider::new(false);
-    native.accept_input.store(true, Ordering::Release);
-    let mut descriptor = native.descriptor();
-    descriptor.kind = forge_provider_api::ProviderId::new("antigravity")?;
-    let bridge = bridge_with_descriptor(root.path(), descriptor, native.clone())?;
-    let store = super::super::submission::SubmissionStore::open(
-        root.path(),
-        Arc::new(crate::trace::open(root.path())?),
-    )?;
-    for exchange in ["first", "unchanged"] {
-        let mut request = provider_request(root.path());
-        request.submission = Some(store.prepare(&request, bridge.descriptor().kind.clone())?);
-        let scope = admit_turn_start(root.path(), &request, &bridge.descriptor().kind, exchange)?;
-        bridge.turn_start(request, scope).await?;
-    }
-    {
-        let accepted_context = native.accepted_context.lock().unwrap();
-        assert_eq!(accepted_context.len(), 2);
-        assert!(
-            accepted_context
-                .iter()
-                .all(|context| { context.permissions.is_some() && context.task.is_some() })
-        );
-    }
     bridge.shutdown().await?;
     Ok(())
 }
@@ -1259,6 +1196,12 @@ async fn provider_error_message_active_writer_conflict_releases_resume() -> anyh
         assert!(!bridge.opening_pending(&owner).await);
         assert_eq!(native.open_attempts.lock().unwrap().len(), 1);
 
+        if message.is_none() {
+            bridge.shutdown().await?;
+            assert_eq!(native.open_attempts.lock().unwrap().len(), 1);
+            assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 1);
+            continue;
+        }
         bridge.thread_open(request).await?;
         bridge.shutdown().await?;
         let attempts = native.open_attempts.lock().unwrap();
@@ -1272,58 +1215,39 @@ async fn provider_error_message_active_writer_conflict_releases_resume() -> anyh
     Ok(())
 }
 
-/// A rejected resume must not be replayed as native cleanup during shutdown.
-#[tokio::test]
-async fn shutdown_does_not_reopen_a_rejected_writer() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = BridgeFixtureProvider::new(false);
-    *native.open_failure.lock().unwrap() = Some(
-        ProviderFailure::new(
-            ProviderOperation::ThreadOpen,
-            ProviderFailureKind::ResourceConflict,
-        )
-        .at_phase(
-            forge_provider_api::ProviderPhase::Preparation,
-            forge_provider_api::FailureDisposition::Unchanged,
-        )
-        .into(),
-    );
-    let bridge = bridge(root.path(), native.clone()).await?;
-    let error = bridge
-        .thread_open(provider_request(root.path()))
-        .await
-        .expect_err("the writer conflict must reach the caller");
-    assert!(matches!(error, ProviderError::Failure { failure, .. }
-        if failure.kind() == ProviderFailureKind::ResourceConflict));
-    bridge.shutdown().await?;
-    assert_eq!(native.open_attempts.lock().unwrap().len(), 1);
-    assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 1);
-    Ok(())
-}
-
 /// Shutdown interrupts a pending open before awaiting its shared admission guard.
 #[tokio::test]
 async fn shutdown_revokes_pending_open_before_waiting_for_admission() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = BridgeFixtureProvider::new(false);
-    native.open_blocked.store(true, Ordering::Release);
-    let bridge = Arc::new(bridge(root.path(), native.clone()).await?);
-    let request = provider_request(root.path());
-    let opening = bridge.clone();
-    let worker = tokio::spawn(async move { opening.thread_open(request).await });
-    native.open_started.notified().await;
-    bridge.shutdown().await?;
-    let error = worker
-        .await?
-        .expect_err("shutdown must interrupt the held open");
-    assert!(matches!(error, ProviderError::Failure { failure, .. }
+    for (provisional, uncertain) in [(true, false), (false, true)] {
+        let root = tempfile::tempdir()?;
+        let native = BridgeFixtureProvider::new(false);
+        native.open_blocked.store(true, Ordering::Release);
+        native
+            .open_provisional_until_shutdown
+            .store(provisional, Ordering::Release);
+        native
+            .open_uncertain_after_dispatch
+            .store(uncertain, Ordering::Release);
+        let bridge = Arc::new(bridge(root.path(), native.clone()).await?);
+        let request = provider_request(root.path());
+        let opening = bridge.clone();
+        let worker = tokio::spawn(async move { opening.thread_open(request).await });
+        native.open_started.notified().await;
+        bridge.shutdown().await?;
+        let error = worker
+            .await?
+            .expect_err("shutdown must interrupt the held open");
+        assert!(matches!(error, ProviderError::Failure { failure, .. }
             if failure.kind() == ProviderFailureKind::Cancelled));
-    let error = bridge
-        .thread_open(provider_request(root.path()))
-        .await
-        .expect_err("closed admission must reject reopening");
-    assert!(matches!(error, ProviderError::Failure { failure, .. }
+        let error = bridge
+            .thread_open(provider_request(root.path()))
+            .await
+            .expect_err("closed admission must reject reopening");
+        assert!(matches!(error, ProviderError::Failure { failure, .. }
             if failure.kind() == ProviderFailureKind::BindingClosed));
+        assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 1);
+        bridge.shutdown().await?;
+    }
     Ok(())
 }
 
@@ -1332,46 +1256,6 @@ fn session_request(root: &std::path::Path, session: &str) -> ProviderRequest {
     let mut request = provider_request(root);
     request.harness_session_id = session.into();
     request
-}
-
-/// A long native wait in one session never stalls configuration or turns in other sessions.
-///
-/// Before admission became per-owner, a configure queued for the bridge-wide exclusive lock
-/// behind that wait, and the fair lock then queued every later operation of every session.
-#[tokio::test(start_paused = true)]
-async fn one_session_long_native_wait_does_not_stall_other_sessions() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = BridgeFixtureProvider::new(false);
-    native.open_blocked.store(true, Ordering::Release);
-    let bridge = Arc::new(bridge(root.path(), native.clone()).await?);
-    let holding = bridge.clone();
-    let held_request = session_request(root.path(), "holding-session");
-    let held = tokio::spawn(async move { holding.thread_open(held_request).await });
-    native.open_started.notified().await;
-
-    let configured = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        bridge.thread_configure(
-            session_request(root.path(), "configuring-session"),
-            &crate::settings::PortableSettings::default(),
-            None,
-        ),
-    )
-    .await
-    .expect("a configure in another session must not wait for the held open")?;
-    assert!(matches!(configured, ConfigureReceipt::Deferred));
-    let owner = session_request(root.path(), "turn-session").owner()?;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        bridge.session_events(owner),
-    )
-    .await
-    .expect("another session's operation must not queue behind a configure")?;
-
-    assert!(!held.is_finished());
-    bridge.shutdown().await?;
-    let _ = held.await?;
-    Ok(())
 }
 
 /// A configure that cannot get its owner's admission gives up at its deadline and leaves the queue.
@@ -1389,6 +1273,18 @@ async fn configure_admission_wait_ends_at_its_deadline() -> anyhow::Result<()> {
     });
     native.open_started.notified().await;
 
+    let configured = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bridge.thread_configure(
+            session_request(root.path(), "configuring-session"),
+            &crate::settings::PortableSettings::default(),
+            None,
+        ),
+    )
+    .await
+    .expect("a configure in another session must not wait for the held open")?;
+    assert!(matches!(configured, ConfigureReceipt::Deferred));
+    assert!(!held.is_finished());
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
     let error = bridge
         .thread_configure(
@@ -1421,73 +1317,6 @@ async fn configure_admission_wait_ends_at_its_deadline() -> anyhow::Result<()> {
 /// Get the bridge's workspace root for requests built inside spawned tasks.
 fn root_path_owned(bridge: &ProviderBridge) -> std::path::PathBuf {
     bridge.root.clone()
-}
-
-/// Shutdown reports no cleanup failure for an interrupted open that native shutdown collects.
-///
-/// An adapter's retained operation store answers an interrupted open with a provisional
-/// observation until its worker joins, and only native shutdown joins it. The retirement pass
-/// before native shutdown therefore cannot settle the open; the pass after it can. A child agent
-/// interrupted while its provider was starting used to report that provisional observation as
-/// `shutdown: provider ThreadOpen failed: Cancelled`, which failed the parent's stop.
-#[tokio::test]
-async fn shutdown_supersedes_a_provisional_open_failure_after_native_collection()
--> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = BridgeFixtureProvider::new(false);
-    native.open_blocked.store(true, Ordering::Release);
-    native
-        .open_provisional_until_shutdown
-        .store(true, Ordering::Release);
-    let bridge = Arc::new(bridge(root.path(), native.clone()).await?);
-    let request = provider_request(root.path());
-    let opening = bridge.clone();
-    let worker = tokio::spawn(async move { opening.thread_open(request).await });
-    native.open_started.notified().await;
-    bridge.shutdown().await?;
-    let error = worker
-        .await?
-        .expect_err("shutdown must interrupt the held open");
-    assert!(matches!(error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::Cancelled));
-    assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 1);
-    Ok(())
-}
-
-/// Shutdown settles an interrupted open that may have reached the provider once native shutdown
-/// has collected every native resource.
-///
-/// The Codex adapter answers an open interrupted after its `thread/start` request was written
-/// with an uncertain observation, and its retained operation repeats that answer to every later
-/// collector, so the open could never settle: a child agent interrupted at that moment reported
-/// `shutdown: provider ThreadOpen failed: Cancelled`, every retried cleanup failed the same way,
-/// the child stayed `Closing`, and the parent's stop failed and restarted the provider. Native
-/// shutdown ends the process that could have created the thread, so nothing remains to collect.
-#[tokio::test]
-async fn shutdown_settles_an_uncertain_open_after_native_collection() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = BridgeFixtureProvider::new(false);
-    native.open_blocked.store(true, Ordering::Release);
-    native
-        .open_uncertain_after_dispatch
-        .store(true, Ordering::Release);
-    let bridge = Arc::new(bridge(root.path(), native.clone()).await?);
-    let request = provider_request(root.path());
-    let opening = bridge.clone();
-    let worker = tokio::spawn(async move { opening.thread_open(request).await });
-    native.open_started.notified().await;
-    if let Err(error) = bridge.shutdown().await {
-        panic!("shutdown reported the collected open as a cleanup failure: {error}");
-    }
-    let error = worker
-        .await?
-        .expect_err("shutdown must interrupt the held open");
-    assert!(matches!(error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::Cancelled));
-    if let Err(error) = bridge.shutdown().await {
-        panic!("a retried shutdown reported the collected open again: {error}");
-    }
-    Ok(())
 }
 
 /// A close waits only for positions its owner can still consume: a position the fenced owner
@@ -1617,44 +1446,20 @@ async fn restart_after_forced_stop_with_a_streamed_event(
 /// the stop failed with "provider event delivery closed; cleanup: provider ThreadClose failed",
 /// which left the session unavailable for its lifetime.
 #[tokio::test(start_paused = true)]
-async fn forced_stop_with_a_streamed_event_in_flight_leaves_the_owner_replaceable()
--> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    // The binding's first close fails, as a graceful close does on a process being killed.
-    let native = BridgeFixtureProvider::new(true);
-    let (terminated, restart_failure, closes) =
-        restart_after_forced_stop_with_a_streamed_event(root.path(), &native).await?;
-    terminated?;
-    assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
-    assert_eq!(
-        restart_failure, None,
-        "the restart after a successful forced termination failed"
-    );
-    assert_eq!(
-        closes, 0,
-        "the relay closed a binding that the stop was terminating"
-    );
-    Ok(())
-}
-
-/// A forced termination that fails still fails the restart when the binding cannot be closed.
-///
-/// The announced stop only keeps the relay from closing the binding. The binding stays unretired
-/// after a failed termination, so the restart closes it itself and reports that close's failure.
-#[tokio::test(start_paused = true)]
-async fn failed_forced_termination_still_fails_a_restart_that_cannot_close_the_binding()
--> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = BridgeFixtureProvider::new(true);
-    native.terminate_fails.store(true, Ordering::Release);
-    let (terminated, restart_failure, closes) =
-        restart_after_forced_stop_with_a_streamed_event(root.path(), &native).await?;
-    assert!(terminated.is_err(), "the fixture termination must fail");
-    assert_eq!(
-        restart_failure.as_deref(),
-        Some("provider ThreadClose failed: Runtime"),
-        "the restart must report the close that could not collect the binding"
-    );
-    assert_eq!(closes, 1, "only the restart closes the binding");
+async fn restart_after_streamed_event_respects_forced_termination_result() -> anyhow::Result<()> {
+    for fails in [false, true] {
+        let root = tempfile::tempdir()?;
+        let native = BridgeFixtureProvider::new(true);
+        native.terminate_fails.store(fails, Ordering::Release);
+        let (terminated, restart_failure, closes) =
+            restart_after_forced_stop_with_a_streamed_event(root.path(), &native).await?;
+        assert_eq!(terminated.is_err(), fails);
+        assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            restart_failure.as_deref(),
+            fails.then_some("provider ThreadClose failed: Runtime")
+        );
+        assert_eq!(closes, usize::from(fails));
+    }
     Ok(())
 }

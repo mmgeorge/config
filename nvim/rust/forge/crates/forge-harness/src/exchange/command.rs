@@ -30,9 +30,6 @@ pub(crate) use task::{
 };
 pub(crate) use task_requests::{PlanCancellation, PlanChangeRequest, TaskResumeRequest};
 
-#[cfg(test)]
-pub(crate) use task::PlanAcceptancePolicy;
-
 use serde::{Deserialize, Serialize};
 
 use crate::exchange::agent_command::{AgentCommand, AgentFailure, AgentOutcome};

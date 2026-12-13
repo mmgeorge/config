@@ -9,11 +9,11 @@ use tokio::sync::{mpsc, oneshot};
 use super::command::{Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError};
 use super::driver::*;
 use super::input_delivery::{InputDeliveryOffer, SteeringDeliveryOffer};
-use crate::input::{InputOfferError, InputReadiness};
 #[cfg(test)]
 use super::input_receipts::{InputReceiptError, InputReceiptFact};
 use super::journal::{CommandJournal, CommandJournalError, CommandRecord};
 use super::queue::{CommandQueue, CommandReply, QueueAvailability};
+use crate::input::{InputOfferError, InputReadiness};
 
 /// Submit caller intent and normalized facts to the session's persistent exchange owner.
 /// A dropped response waiter never owns or cancels admitted work.

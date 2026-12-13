@@ -1358,6 +1358,7 @@ dependencies = [
  "forge-session-view",
  "forge-shell",
  "forge-syntax",
+ "forge-test-support",
  "forge-thread-identity",
  "forge-tools",
  "forge-trace",
@@ -1389,6 +1390,7 @@ name = "forge-harness-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "forge-buffer",
  "forge-checks",
  "forge-diff",
@@ -1397,9 +1399,15 @@ dependencies = [
  "forge-harness-storage",
  "forge-plan",
  "forge-protocol",
+ "forge-protocol-fixtures",
  "forge-provider-api",
  "forge-provider-fixtures",
+ "forge-provider-mock",
+ "forge-shell",
  "forge-syntax",
+ "forge-test-support",
+ "forge-thread-identity",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1714,12 +1722,19 @@ dependencies = [
 name = "forge-provider-fixtures"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "forge-provider-antigravity-definition",
  "forge-provider-api",
  "forge-provider-claude-definition",
  "forge-provider-codex-definition",
  "forge-provider-copilot-definition",
  "forge-provider-mock",
+ "forge-provider-runtime",
+ "forge-thread-identity",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1894,6 +1909,7 @@ dependencies = [
 name = "forge-test-support"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

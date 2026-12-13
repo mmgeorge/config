@@ -23,8 +23,10 @@ use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// Readable and writable halves of one CLI process.
-pub(crate) struct ProcessIo {
+pub struct ProcessIo {
+    /// Stream of newline-delimited CLI responses and events.
     pub stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    /// Sink for prompts and control frames.
     pub stdin: Box<dyn AsyncWrite + Send + Unpin>,
     /// The owned process tree, absent for an in-memory peer.
     pub process: Option<Box<dyn process_wrap::tokio::ChildWrapper>>,

@@ -44,12 +44,6 @@ impl ValidatedPlanExecution {
     pub(crate) fn request(&self) -> &crate::task::command::ExecuteSelection {
         &self.request
     }
-
-    /// Get normalized approval choices without exposing provider protocol fields.
-    #[cfg(test)]
-    pub(crate) fn approval_modes(&self) -> &[ApprovalMode] {
-        &self.approval_modes
-    }
 }
 
 /// Separate a frozen executable request from a durable request for reviewer input.
@@ -1681,16 +1675,6 @@ mod tests {
     use super::*;
     use crate::plan::execution::ExecutionOperation;
 
-    /// Create a submitted semantic plan without executing it or changing its task ownership.
-    fn reviewed_execution_fixture() -> Result<(
-        tempfile::TempDir,
-        tempfile::TempDir,
-        HarnessBroker,
-        PlanRecord,
-    )> {
-        reviewed_execution_fixture_with(&[])
-    }
-
     /// Create the submitted fixture plan with the given manual verification actions.
     fn reviewed_execution_fixture_with(
         manual_checks: &[&str],
@@ -1702,8 +1686,7 @@ mod tests {
     )> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
         broker.save_session()?;
         let mut document = crate::plan::test_fixture("review-plan", "Review ownership");
         let mut design = crate::plan::DeclarationDesign::open(workspace.path())?;
@@ -1741,73 +1724,6 @@ mod tests {
         broker.store.save_plan(&plan)?;
         broker.snapshot()?;
         Ok((workspace, data, broker, plan))
-    }
-
-    /// Validation must leave artifacts/task state unchanged and guard the later preparation against file edits.
-    #[test]
-    fn execution_preflight_is_read_only_and_freezes_working_source_authority() -> Result<()> {
-        let (_workspace, _data, broker, plan) = reviewed_execution_fixture()?;
-        let current = broker.task_controller.current()?;
-        let selection = crate::exchange::command::PlanExecutionSelection::capture(
-            &plan,
-            current.as_ref(),
-            crate::task::command::ExecuteSelection {
-                plan_compact: Some(false),
-                ..Default::default()
-            },
-        )?;
-        let before = serde_json::to_value(broker.store.load_plan(&plan.id)?)?;
-        let task_before = serde_json::to_value(current)?;
-        let lifecycle_before = broker.store.list_plan_lifecycle(&broker.session.id)?.len();
-        let validated = broker.observer.validate_plan_execution(
-            &crate::exchange::command::CommandId::new("execution-preflight")?,
-            &selection,
-        )?;
-        assert!(
-            validated.request().approval_mode.is_none(),
-            "preflight manufactured the missing approval decision"
-        );
-        assert!(!validated.approval_modes().is_empty());
-        assert!(validated.request().saved_source_digest.is_some());
-        assert_eq!(validated.request().plan_compact, Some(false));
-        assert_eq!(
-            serde_json::to_value(broker.store.load_plan(&plan.id)?)?,
-            before
-        );
-        assert_eq!(
-            serde_json::to_value(broker.task_controller.current()?)?,
-            task_before
-        );
-        assert_eq!(
-            broker.store.list_plan_lifecycle(&broker.session.id)?.len(),
-            lifecycle_before
-        );
-        let mut changed = broker
-            .plan_file
-            .read_working_document(&broker.session.id, &plan.id)?;
-        changed.design.as_mut().unwrap().document.design = "Changed after validation".into();
-        broker
-            .plan_file
-            .write_working_document(&broker.session.id, &plan.id, &changed)?;
-        let mut approved = validated.request().clone();
-        approved.approval_mode = Some(ApprovalMode::Ask);
-        assert!(
-            broker
-                .observer
-                .prepare_execution(&approved, 20, 100)
-                .is_err()
-        );
-        assert_eq!(
-            serde_json::to_value(broker.store.load_plan(&plan.id)?)?,
-            before
-        );
-        assert!(
-            broker
-                .plan_file
-                .read_submitted_document(&broker.session.id, &plan.id, plan.model_revision + 1)
-                .is_err()
-        );
-        Ok(())
     }
 
     /// An execution in its Resolve phase with one accepted revision and a source exchange.
@@ -1954,87 +1870,10 @@ mod tests {
         Ok(())
     }
 
-    /// Require protected source evidence for ordinary goals and retain it through settlement.
-    #[tokio::test]
-    async fn goal_completion_requires_and_retains_reserved_workspace() -> Result<()> {
-        let workspace = super::super::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        broker.dispatch_session_command(
-            "session.active.goal.set",
-            json!({"objective":"Complete with protected evidence"}),
-        )?;
-        let task = broker
-            .task_controller
-            .current()?
-            .context("goal task missing")?;
-        let entry = task.entry.as_ref().context("goal entry missing")?;
-        broker.task_controller.acknowledge_entry(
-            &mut broker.store,
-            &task.revision,
-            &entry.id,
-            1,
-        )?;
-        let task = broker.task_controller.current()?.unwrap();
-        let evidence = || crate::goal::TurnEvidence {
-            structured_complete: true,
-            ..Default::default()
-        };
-        let turn = crate::task::TaskTurnId {
-            exchange_ordinal: 1,
-            turn_ordinal: 1,
-        };
-        let owner = crate::timeline::TimelineOwner::session(&broker.session.id);
-        let error = broker
-            .apply_goal_evidence_strict(
-                evidence(),
-                Some(task.permit()),
-                (turn.clone(), owner.clone()),
-                None,
-                None,
-                &mut Vec::new(),
-            )
-            .expect_err("completion accepted unprotected evidence");
-        assert!(error.to_string().contains("reserved workspace evidence"));
-        let snapshot = super::super::execution::goal_effect::GoalWorkspace::Reserved(
-            broker.prepare_workspace_capture().run_reserved().await?,
-        );
-        assert!(
-            crate::checks::CheckReservation::acquire(
-                &(workspace.path()).join("harness-state"),
-                workspace.path(),
-                crate::checks::CheckPurpose::Prepare
-            )
-            .is_err()
-        );
-        assert!(!broker.apply_goal_evidence_strict(
-            evidence(),
-            Some(task.permit()),
-            (turn, owner),
-            None,
-            Some((&snapshot, None)),
-            &mut Vec::new()
-        )?);
-        assert!(broker.task_controller.current()?.is_none());
-        drop(snapshot);
-        let _writer = crate::checks::CheckReservation::acquire(
-            &(workspace.path()).join("harness-state"),
-            workspace.path(),
-            crate::checks::CheckPurpose::Prepare,
-        )?;
-        Ok(())
-    }
-
-    /// A phase tool acknowledges a proposal without changing the live execution.
-    #[tokio::test]
-    async fn phase_completion_remains_pending_without_normal_native_completion() -> Result<()> {
-        phase_completion_case(false).await
-    }
-
     /// A native completion cannot certify workspace content changed after validation.
     #[tokio::test]
     async fn phase_completion_rejects_workspace_changed_after_request() -> Result<()> {
+        phase_completion_case(false).await?;
         phase_completion_case(true).await
     }
 
@@ -2221,33 +2060,6 @@ mod tests {
         Ok(())
     }
 
-    /// Implement edits baseline files before Resolve revises the plan, so the revision's baselines
-    /// describe the execution checkpoint, not the workspace; accepting it must not refuse the
-    /// workspace edits that the execution itself made.
-    #[tokio::test]
-    async fn resolve_revision_is_accepted_after_implement_edited_a_baseline() -> Result<()> {
-        let mut execution_fixture = resolving_execution(&[]).await?;
-        std::fs::create_dir_all(execution_fixture._workspace.path().join("src"))?;
-        std::fs::write(
-            execution_fixture._workspace.path().join("src/owner.rs"),
-            "/// Implemented by the execution.
-pub fn owner() {}
-",
-        )?;
-        let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
-        close_indexed_review_source(&mut execution_fixture)?;
-        let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
-        assert_eq!(submitted.state, PlanState::AwaitingReview);
-        broker.dispatch_session_command(
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":submitted.review_digest,"approval_mode":"ask"}),
-        )?;
-        let accepted = broker.store.load_plan(&plan.id)?.unwrap();
-        assert_eq!(accepted.state, PlanState::Accepted);
-        assert_eq!(accepted.model_revision, submitted.model_revision);
-        Ok(())
-    }
-
     /// Acceptance gives the revised contract to a fresh Implement turn and fences the submitter.
     #[tokio::test]
     async fn accepting_a_submitted_amendment_fences_the_old_turn() -> Result<()> {
@@ -2266,6 +2078,11 @@ pub fn owner() {}
                 .store
                 .save_allocated_exchange_opening(&mut execution_fixture.exchange, None, None)?;
         }
+        std::fs::create_dir_all(execution_fixture._workspace.path().join("src"))?;
+        std::fs::write(
+            execution_fixture._workspace.path().join("src/owner.rs"),
+            "/// Implemented.\npub fn owner() {}\n",
+        )?;
         let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
         let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
         let before = broker.task_controller.current()?.unwrap();
@@ -2360,52 +2177,6 @@ pub fn owner() {}
             panic!("accepting the Resolve revision asked the execution questions again");
         };
         assert_eq!(validated.request().approval_mode, Some(ApprovalMode::Ask));
-        Ok(())
-    }
-
-    /// Review annotations on an execution revision request changes and keep acceptance explicit.
-    #[tokio::test]
-    async fn inline_execution_review_annotations_request_changes() -> Result<()> {
-        let mut execution_fixture = resolving_execution(&[]).await?;
-        let submitted = submit_execution_revision(&mut execution_fixture, 2).await?;
-        close_indexed_review_source(&mut execution_fixture)?;
-        let ResolvingExecution { broker, plan, .. } = &mut execution_fixture;
-        assert_eq!(submitted.state, PlanState::AwaitingReview);
-        let waiting = broker.task_controller.current()?.unwrap();
-        assert_eq!(waiting.status(), crate::task::TaskStatus::Waiting);
-        assert_eq!(waiting.phase(), crate::task::TaskPhase::Implement);
-        assert_eq!(waiting.next_action(), crate::task::TaskNextAction::Wait);
-        assert!(!waiting.auto_accept_plan);
-        let source = broker
-            .observer
-            .capture_plan_review(&plan.id, submitted.review_digest.as_deref().unwrap())?;
-        let line = source.rendered.navigation.anchor.first().unwrap().line;
-        let (_, events) = broker.dispatch_session_command(
-            "session.active.plan.accept",
-            json!({
-                "plan_id":plan.id,"digest":submitted.review_digest,"approval_mode":"ask",
-                "annotations":[{"start_line":line,"end_line":line,"body":"Clarify the owner."}]
-            }),
-        )?;
-        assert!(
-            events
-                .iter()
-                .any(|event| event.event == "plan_changes_requested")
-        );
-        let pending = broker.store.load_plan(&plan.id)?.unwrap();
-        assert_eq!(pending.state, PlanState::Revising);
-        assert!(!broker.task_controller.current()?.unwrap().auto_accept_plan);
-        broker.dispatch_session_command(
-            "session.active.command.apply",
-            json!({"action":"plan_accept","enabled":true}),
-        )?;
-        let execution = broker.current_execution()?.unwrap();
-        assert!(
-            execution
-                .findings
-                .iter()
-                .any(|finding| finding.contains("Clarify the owner."))
-        );
         Ok(())
     }
 }

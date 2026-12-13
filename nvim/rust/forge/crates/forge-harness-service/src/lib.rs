@@ -22,9 +22,6 @@ use forge_syntax::syntax::SourceAnalysis;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 
-#[cfg(test)]
-mod tests;
-
 /// Carry the validated question payload through transport admission.
 pub struct PreparedQuestionRequest(SessionQuestion);
 

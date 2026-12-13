@@ -6,6 +6,17 @@ Each provider reports identities, phases, tools, and failures differently, and a
 
 [Harness](harness.md) covers the session lifecycle, [Permissions](permissions.md) covers approvals, and [Provider configuration](provider-configuration.md) covers settings, resources, and models. Input delivery is in [Provider submissions](../provider-submissions.md).
 
+## Transport ownership
+
+The registered factories launch the configured native command. An embedding caller can supply transport resources directly while the adapter still owns protocol negotiation, event translation and turn settlement.
+
+| Adapter | Caller-supplied transport |
+| --- | --- |
+| Claude | `ClaudeProvider::with_launcher` hands encoded CLI arguments, the working directory and the process owner to a `ClaudeLauncher`. The launcher returns the streams and any owned process. |
+| Copilot | `CopilotProvider::attach_streams` connects SDK streams to a thread or discovery client. The caller supplies the workspace and any directory for spilled tool output. |
+| Codex | `local_app_server` connects to a caller-owned app-server on IPv4 loopback. The caller keeps the server alive until shutdown. |
+| Antigravity | `AcpProvider::from_connector` obtains fresh ACP streams for each binding or model discovery connection. The caller owns the peer. |
+
 ## Account usage
 
 `Provider::usage_read` reads an exact native binding without entering its
@@ -85,7 +96,7 @@ per-server catalog.
 
 The executable gets its ordered adapter declarations from [`forge-providers`](../../../rust/forge/crates/forge-providers/src/registry.rs) and passes the same immutable [`ProviderCatalog`](../../../rust/forge/crates/forge-provider-api/src/registry.rs) into the session service and background generation. The catalog rejects empty sets and duplicate names or aliases before any selection. The executable links the native catalog. Harness tests use a separate catalog with the same declarations. Harness resolves identities and constructs owners through the supplied definitions. Each native adapter owns a `definition/` package that depends only on `forge-provider-api`. It supplies the canonical identity, launch arguments, feature settings, MCP restrictions and initial capabilities. The adapter binds its native factory in `src/registration.rs` and exports the resulting `REGISTRATION`. Reading the catalog starts no process. The capabilities negotiated when a thread opens apply only to its binding.
 
-[Harness fixtures](../../../rust/forge/crates/forge-provider-fixtures/src/lib.rs) bind the same declarations to the scripted backend. An edit inside a native runtime leaves the Harness test binary fresh. Editing the declaration also rebuilds the test catalog because Harness exercises its access rules, feature settings and resource restrictions. The [catalog tests](../../../rust/forge/crates/forge-providers/tests/catalog.rs) compare the ordered declarations and test native construction separately. Keep both lists in sync when adding a provider.
+[Harness fixtures](../../../rust/forge/crates/forge-provider-fixtures/src/lib.rs) bind the same declarations to the scripted backend. A test can install an event script for its temporary workspace or register a factory to supply a different provider for each launch. The guard removes the registration when the test drops it. An edit inside a native runtime leaves the Harness test binary fresh. Editing the declaration also rebuilds the test catalog because Harness exercises its access rules, feature settings and resource restrictions. The [catalog tests](../../../rust/forge/crates/forge-providers/tests/catalog.rs) compare the ordered declarations and test native construction separately. Keep both lists in sync when adding a provider.
 
 `forge-provider-api` defines the object-safe `Provider` interface and the normalized requests, events, errors, models and declarations. `forge-provider-runtime` shares input cancellation, retained turns, cleanup, profiles and diagnostics across adapters. Each adapter owns its native protocol, SDK handles, process startup and session state. `forge-thread-identity` derives a primary agent ID from the session ID and validates the session and agent encoded in a thread address. Both exchange records and live bindings use this definition. `forge-provider-bridge` manages bindings and execution through the API. Harness supplies host resources and connects callbacks to tools, permissions, task authority and live input delivery.
 

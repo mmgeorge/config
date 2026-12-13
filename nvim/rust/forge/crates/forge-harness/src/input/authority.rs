@@ -67,11 +67,16 @@ pub(crate) fn input_purpose_is_current(
                 return Ok(false);
             }
             let task = tasks.current().map_err(InputAuthorityError::Task)?;
-            let disposition = questions.reply_disposition(
-                task_id.as_deref(),
-                std::iter::once(reply).chain(additional_replies),
-                ReplyContext::Direct { task: task.as_ref(), active_exchange: None },
-            ).map_err(InputAuthorityError::Questions)?;
+            let disposition = questions
+                .reply_disposition(
+                    task_id.as_deref(),
+                    std::iter::once(reply).chain(additional_replies),
+                    ReplyContext::Direct {
+                        task: task.as_ref(),
+                        active_exchange: None,
+                    },
+                )
+                .map_err(InputAuthorityError::Questions)?;
             return Ok(disposition == ReplyDisposition::StartTurn);
         }
         InputPurpose::TaskNotice { revision } | InputPurpose::TaskEntry { revision, .. } => {

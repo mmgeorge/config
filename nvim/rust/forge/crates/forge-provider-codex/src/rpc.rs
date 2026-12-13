@@ -39,10 +39,6 @@ pub(super) struct RpcHandle {
 pub(super) struct RpcGuard(Arc<NativeRpc>);
 
 impl RpcHandle {
-    #[cfg(test)]
-    pub(super) fn new(rpc: NativeRpc) -> Self {
-        Self::from_shared(Arc::new(rpc))
-    }
     /// Retain an already shared native dispatcher through binding replacement.
     pub(super) fn from_shared(rpc: Arc<NativeRpc>) -> Self {
         Self {
@@ -801,10 +797,7 @@ fn observation_failure(operation: ProviderOperation, kind: ProviderFailureKind) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::{SinkExt, StreamExt};
     use serde_json::json;
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     /// Classify a refusal by both the request and native code, exposing only its message.
     #[test]
@@ -1035,51 +1028,5 @@ mod tests {
         assert_eq!(threads["first"]["a"].0, McpStatus::Connected);
         assert_eq!(threads["first"]["b"].0, McpStatus::Loading);
         assert_eq!(threads["other"]["a"].0, McpStatus::Failed);
-    }
-
-    #[tokio::test]
-    async fn response_dispatch_keeps_unrelated_notifications_in_order() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = accept_async(stream).await.unwrap();
-            let request: Value =
-                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                    .unwrap();
-            socket
-                .send(Message::Text(
-                    json!({
-                        "method":"turn/started","params":{"threadId":"thread","turnId":"turn"}
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await
-                .unwrap();
-            socket
-                .send(Message::Text(
-                    json!({
-                        "id":request["id"],"result":{"turnId":"turn"}
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await
-                .unwrap();
-        });
-        let connection = CodexConnection::connect(&format!("ws://{address}"))
-            .await
-            .unwrap();
-        let rpc = NativeRpc::new(connection);
-        let result = rpc
-            .request("turn/start", json!({}), ProviderOperation::TurnStart)
-            .await
-            .unwrap();
-        assert_eq!(result["turnId"], "turn");
-        let event = rpc.receive().await.unwrap();
-        assert_eq!(event["method"], "turn/started");
-        rpc.close().await.unwrap();
-        server.await.unwrap();
     }
 }

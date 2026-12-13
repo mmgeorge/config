@@ -3,6 +3,8 @@
 #![recursion_limit = "256"]
 
 mod registration;
+pub use file_change::SpillDirectory;
+pub use provider::CopilotProvider;
 pub use registration::REGISTRATION;
 
 mod catalog;
@@ -42,7 +44,30 @@ mod tool_semantics;
 mod workspace_config;
 
 #[cfg(test)]
+#[path = "../tests/adapter/test_peer.rs"]
+#[expect(
+    dead_code,
+    reason = "Only integration cases inject deferred notifications through the peer writer"
+)]
 mod test_peer;
 
 #[cfg(test)]
-mod test_turn;
+#[path = "../tests/adapter/support.rs"]
+mod support;
+
+#[cfg(test)]
+mod test_client {
+    use super::test_peer::{SdkPeer, streams};
+    use serde_json::Value;
+    /// Connect a real SDK client to a deterministic handler for native protocol requests.
+    pub(super) fn client(
+        handler: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
+    ) -> (github_copilot_sdk::Client, SdkPeer) {
+        let (reader, writer, peer) = streams(handler);
+        (
+            github_copilot_sdk::Client::from_streams(reader, writer, std::env::temp_dir())
+                .expect("fixture streams form a client"),
+            peer,
+        )
+    }
+}

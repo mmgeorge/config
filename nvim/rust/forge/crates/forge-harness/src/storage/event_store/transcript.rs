@@ -42,6 +42,3 @@ fn append_text(lines: &mut Vec<String>, role: Role, bytes: Option<Vec<u8>>) -> R
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

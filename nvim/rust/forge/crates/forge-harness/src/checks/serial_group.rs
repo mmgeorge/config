@@ -28,11 +28,14 @@ impl Ticket {
         wake: Arc<Notify>,
     ) -> Option<Self> {
         let definitions = run.context.snapshot.explicit.as_ref()?;
-        let names = run.commands.iter()
+        let names = run
+            .commands
+            .iter()
             .filter(|command| command.selected)
             .map(|command| command.context.definition_id.as_str())
             .collect::<BTreeSet<_>>();
-        let groups = definitions.iter()
+        let groups = definitions
+            .iter()
             .filter(|definition| names.contains(definition.name()))
             .filter_map(|definition| definition.serial_group())
             .collect::<BTreeSet<_>>();
@@ -48,13 +51,19 @@ impl Ticket {
         wake: Arc<Notify>,
     ) -> Self {
         let ticket = Self {
-            groups: groups.into_iter().map(|name| (workspace.to_owned(), name.to_owned())).collect(),
+            groups: groups
+                .into_iter()
+                .map(|name| (workspace.to_owned(), name.to_owned()))
+                .collect(),
             waiter: Arc::new(Waiter { wake }),
         };
         // Register a batch atomically so two batches cannot take opposite places in two groups.
         let mut queues = GROUPS.lock().expect("serial group registry poisoned");
         for group in &ticket.groups {
-            queues.entry(group.clone()).or_default().push_back(ticket.waiter.clone());
+            queues
+                .entry(group.clone())
+                .or_default()
+                .push_back(ticket.waiter.clone());
         }
         ticket
     }
@@ -62,7 +71,9 @@ impl Ticket {
     pub(super) fn ready(&self) -> bool {
         let queues = GROUPS.lock().expect("serial group registry poisoned");
         self.groups.iter().all(|group| {
-            queues[group].front().is_some_and(|head| Arc::ptr_eq(head, &self.waiter))
+            queues[group]
+                .front()
+                .is_some_and(|head| Arc::ptr_eq(head, &self.waiter))
         })
     }
 }
@@ -72,7 +83,9 @@ impl Drop for Ticket {
         let mut queues = GROUPS.lock().expect("serial group registry poisoned");
         for group in &self.groups {
             let queue = queues.get_mut(group).expect("registered serial group");
-            let first = queue.front().is_some_and(|head| Arc::ptr_eq(head, &self.waiter));
+            let first = queue
+                .front()
+                .is_some_and(|head| Arc::ptr_eq(head, &self.waiter));
             if first {
                 queue.pop_front();
             } else {
@@ -93,27 +106,14 @@ mod tests {
     use futures_util::FutureExt;
 
     #[test]
-    fn a_batch_waits_for_every_group_and_releases_each_on_failure() {
-        let root = Path::new("batch-workspace");
-        let first = Ticket::enqueue(root, ["cargo"], Arc::default());
-        let batch = Ticket::enqueue(root, ["cargo", "node"], Arc::default());
-        let next = Ticket::enqueue(root, ["node"], Arc::default());
-        assert!(!batch.ready());
-        assert!(!next.ready());
-        drop(first);
-        assert!(batch.ready());
-        assert!(!next.ready());
-        drop(batch);
-        assert!(next.ready());
-    }
-
-    #[test]
     fn fifo_survives_waiter_cancellation_and_wakes_the_next_session() {
         let root = Path::new("first-workspace");
         let first = Ticket::enqueue(root, ["cargo"], Arc::default());
         let cancelled = Ticket::enqueue(root, ["cargo"], Arc::default());
         let wake = Arc::new(Notify::new());
-        let last = Ticket::enqueue(root, ["cargo"], wake.clone());
+        let last = Ticket::enqueue(root, ["cargo", "node"], wake.clone());
+        let next = Ticket::enqueue(root, ["node"], Arc::default());
+        assert!(!next.ready());
         assert!(first.ready());
         assert!(!cancelled.ready());
         assert!(Ticket::enqueue(root, ["other"], Arc::default()).ready());
@@ -124,5 +124,8 @@ mod tests {
         drop(first);
         assert!(wake.notified().now_or_never().is_some());
         assert!(last.ready());
+        assert!(!next.ready());
+        drop(last);
+        assert!(next.ready());
     }
 }

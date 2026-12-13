@@ -63,9 +63,6 @@ mod tool_output;
 pub(crate) use tool_output::SettledToolUpdate;
 pub(crate) mod writer;
 
-#[cfg(test)]
-mod concurrency_tests;
-
 use crate::agent::Agent;
 use crate::checkpoint::CheckpointRecord;
 use crate::exchange::Exchange;
@@ -73,8 +70,6 @@ use crate::plan::{PlanExecutionRecord, PlanLifecycleRecord, PlanRecord};
 use crate::session::{HarnessPreference, HarnessSession, SessionStore};
 use crate::timeline::SessionEventRecord;
 use anyhow::{Context, Result};
-#[cfg(test)]
-use rusqlite::params;
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -874,8 +869,6 @@ impl SessionStore for SqliteStore {
 
 #[cfg(test)]
 pub(crate) mod test {
-    pub(crate) const SCHEMA: &str = include_str!("../../../forge-harness-storage/src/schema.sql");
-
     use super::*;
 
     /// Commit lifecycle evidence for an admitted item whose turn header stays intact.
@@ -1018,100 +1011,6 @@ pub(crate) mod test {
         Ok(())
     }
 
-    /// User session lists hide answer forks, sort by creation, and count available artifacts.
-    #[test]
-    fn user_session_list_hides_answer_sessions_and_orders_by_creation() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(directory.path())?;
-        let mut older = session("older", "D:/work");
-        older.created_at_ms = 10;
-        older.updated_at_ms = 90;
-        let mut newer = session("newer", "D:/work");
-        newer.created_at_ms = 20;
-        newer.updated_at_ms = 30;
-        let mut background = session("background", "D:/work");
-        background.background = true;
-        background.created_at_ms = 40;
-        background.updated_at_ms = 50;
-        for session in [&older, &newer, &background] {
-            store.save_session(session)?;
-        }
-
-        for (id, session_id, state) in [
-            ("accepted", "older", crate::plan::PlanState::Accepted),
-            ("review", "older", crate::plan::PlanState::AwaitingReview),
-            ("cancelled", "older", crate::plan::PlanState::Cancelled),
-            ("rejected", "older", crate::plan::PlanState::Rejected),
-            ("draft", "older", crate::plan::PlanState::Generating),
-            (
-                "hidden-plan",
-                "background",
-                crate::plan::PlanState::Accepted,
-            ),
-        ] {
-            store.connection.execute(
-                "INSERT INTO plan (id, session_id, title, state, draft_revision)
-                 VALUES (?1, ?2, ?1, ?3, 1)",
-                params![id, session_id, event_store::state_code::StateCode(state)],
-            )?;
-        }
-        let listed = store
-            .list_user_session(Some("D:/work"))?
-            .into_iter()
-            .map(|entry| (entry.session.id, entry.artifact_count))
-            .collect::<Vec<_>>();
-        assert_eq!(listed, [("newer".to_owned(), 0), ("older".to_owned(), 3),]);
-        Ok(())
-    }
-
-    #[test]
-    fn user_session_list_reports_conversation_and_last_activity() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        {
-            let mut store = SqliteStore::open(root.path())?;
-            for id in ["empty", "session", "queued", "drained", "inherited"] {
-                let mut session = session(id, "D:/work");
-                session.created_at_ms = 1;
-                session.updated_at_ms = 100;
-                store.save_session(&session)?;
-            }
-            {
-                store.connection.execute_batch(
-                    "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
-                        VALUES (1, 'session', 3, 10, 50, 0),
-                               (2, 'session', 1, 60, NULL, 0);
-                     INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
-                        VALUES (1, 2, 'mock', 4, 60, 70);
-                     UPDATE session SET session_type = 5, parent_id = 'session' WHERE id = 'inherited';
-                     INSERT INTO fork (session_id, state) VALUES ('inherited', 5);
-                     INSERT INTO prompt (id, session_id, recall_eligible) VALUES
-                        (1, 'queued', 1), (2, 'drained', 1);",
-                )?;
-            }
-            let listed: std::collections::BTreeMap<_, _> = store
-                .list_user_session(Some("D:/work"))?
-                .into_iter()
-                .map(|entry| {
-                    (
-                        entry.session.id,
-                        (entry.has_conversation, entry.last_activity_at_ms),
-                    )
-                })
-                .collect();
-            assert_eq!(
-                listed,
-                std::collections::BTreeMap::from([
-                    ("drained".to_owned(), (false, 1)),
-                    ("empty".to_owned(), (false, 1)),
-                    ("inherited".to_owned(), (true, 1)),
-                    ("queued".to_owned(), (false, 1)),
-                    ("session".to_owned(), (true, 50)),
-                ])
-            );
-        }
-        Ok(())
-    }
-
     /// Open a second, unmanaged connection to a root's history database.
     ///
     /// Tests use it to install a trigger that makes one statement fail, to seed rows a
@@ -1119,20 +1018,6 @@ pub(crate) mod test {
     /// It is the only raw history connection the test suites open.
     pub(crate) fn raw_connection(root: &Path) -> rusqlite::Result<rusqlite::Connection> {
         rusqlite::Connection::open(state::database(root))
-    }
-
-    /// Seed a native resume override with the history rewind writer.
-    pub(crate) fn retain_resume_checkpoint(root: &Path, id: &str, checkpoint: &str) -> Result<()> {
-        let mut connection = raw_connection(root)?;
-        let transaction = connection.transaction()?;
-        event_store::session::observation::set_checkpoint(
-            &transaction,
-            id,
-            Some(forge_provider_api::CheckpointId::new(checkpoint)?),
-            crate::provider::retry::now_ms(),
-        )?;
-        transaction.commit()?;
-        Ok(())
     }
 
     /// Commit a fixture notice through the task timeline writer in the caller's transaction.

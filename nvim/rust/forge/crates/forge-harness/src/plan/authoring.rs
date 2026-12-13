@@ -1295,281 +1295,10 @@ impl PlanFileStore {
     }
 }
 
-/// Capture real workspace evidence for an authoring fixture before admitting its task.
-#[cfg(test)]
-pub(crate) fn capture_fixture_source(
-    files: &PlanFileStore,
-    session_id: &str,
-    plan_id: &str,
-    path: &str,
-) -> Result<()> {
-    let design = files
-        .read_working_document(session_id, plan_id)?
-        .design
-        .unwrap();
-    files.prepare_capture(session_id, plan_id, path, None, design.line_width)?()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::WorkspaceDesign;
-
-    /// Preserve the uploaded Markdown in review and reject a whitespace-only draft.
-    #[tokio::test]
-    async fn overview_needs_only_non_whitespace_text() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        crate::checks::configure_fixture(root.path());
-        let files = PlanFileStore::new(root.path().join("storage"), root.path())?;
-        let plan = files
-            .prepare_entry("session", "Write a plan.".into(), None, 1)?
-            .record;
-        let overview = files
-            .authoring_directory("session", &plan.id)
-            .join("docs/overview.md");
-        let original = files.read_working_document("session", &plan.id)?;
-        for text in [
-            " \t\n",
-            "Free-form text.",
-            "# Authored title\n\n## Design\nDesign first.\n\n## Anything\nNotes.\n\n## Anything\nMore notes.\n\n```text\n## Objective\n```\n\n## Background\nBackground last.\n\n## Manual checks\n- Open the view.\n",
-        ] {
-            fs::write(&overview, text)?;
-            let document = files.authoring_import("session", &original)?;
-            let design = document.design.unwrap();
-            let result = design.validated(root.path(), &document.title).await;
-            if text.trim().is_empty() {
-                assert!(
-                    result
-                        .err()
-                        .context("blank overview passed")?
-                        .to_string()
-                        .contains("non-whitespace")
-                );
-            } else {
-                let mut submitted = original.clone();
-                submitted.title = document.title;
-                submitted.design = Some(result?.into_design());
-                submitted.validate_for_submission()?;
-                let rendered = files.render_review(&submitted)?;
-                assert!(rendered.markdown.starts_with(text));
-                assert!(!rendered.markdown.contains("None specified."));
-                assert_eq!(
-                    rendered.markdown.matches("## Manual checks").count(),
-                    usize::from(text.contains("## Manual checks"))
-                );
-                assert!(
-                    rendered
-                        .markdown
-                        .lines()
-                        .any(|line| line.trim() == "Checks")
-                );
-                let (blocks, targets) =
-                    forge_plan_review::project_fixture(&submitted, &Default::default())?;
-                for (index, _) in text.lines().enumerate() {
-                    let id = format!("plan:metadata:overview_markdown:{index}");
-                    let block = blocks
-                        .iter()
-                        .find(|block| block.id.0 == id)
-                        .with_context(|| format!("missing overview block {id}"))?;
-                    assert!(
-                        block
-                            .metadata
-                            .target
-                            .iter()
-                            .any(|target| { targets[&target.id].line as usize == index + 1 }),
-                        "overview block {id} has no authored line anchor"
-                    );
-                }
-                if text.starts_with("# Authored title") {
-                    assert_eq!(blocks[0].text.row(0), Some("Authored title"));
-                    assert!(
-                        blocks[0]
-                            .metadata
-                            .decoration
-                            .iter()
-                            .any(|span| span.capture == "RenderMarkdownH1")
-                    );
-                }
-                if let Some(fenced_heading) = blocks
-                    .iter()
-                    .find(|block| block.text.row(0) == Some("## Objective"))
-                {
-                    assert!(
-                        fenced_heading
-                            .metadata
-                            .decoration
-                            .iter()
-                            .any(|decoration| decoration.capture == "RenderMarkdownCode")
-                    );
-                }
-                let design = submitted
-                    .design
-                    .as_ref()
-                    .context("missing submitted design")?;
-                let (reverted, title) = design.patch(
-                    &crate::plan::PlanWorkspace(root.path()),
-                    &Default::default(),
-                    "*** Begin Patch\n*** Add File: plan:overview.md\n+Temporary text.\n*** Revert File: plan:overview.md\n*** End Patch",
-                    &submitted.title,
-                )?;
-                assert_eq!(
-                    super::super::design_artifact_text(PlanArtifact::Overview, &title, &reverted,)?,
-                    text
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Reassess source evidence for a new plan without discarding the seeded proposal.
-    #[test]
-    fn replanned_files_capture_current_sources_without_overwriting_proposals() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        crate::checks::configure_fixture(temporary.path());
-        fs::write(
-            temporary.path().join("source.rs"),
-            "pub fn source() { previous(); }\n",
-        )?;
-        let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
-        let first = files.prepare_entry("session", "Revise source.".into(), None, 1)?;
-        let overview = files
-            .authoring_directory("session", &first.record.id)
-            .join("docs/overview.md");
-        assert_eq!(fs::read(&overview)?, b"");
-        let authored = "# Source revision\n\n## Objective\nPreserve the caller contract.\n";
-        fs::write(overview, authored)?;
-        capture_fixture_source(&files, "session", &first.record.id, "source.rs")?;
-        let proposed = "pub fn source();\nChange\n  + record_source()\n";
-        fs::write(
-            files
-                .authoring_directory("session", &first.record.id)
-                .join("files/source.rs"),
-            proposed,
-        )?;
-        let mut seed = files.authoring_import(
-            "session",
-            &files.read_working_document("session", &first.record.id)?,
-        )?;
-        seed.plan_id = "replanned".into();
-        seed.version = 1;
-        let current = "pub fn source() { current(); }\n";
-        fs::write(temporary.path().join("source.rs"), current)?;
-        files.prepare_entry("session", "Reassess source.".into(), Some(seed), 2)?;
-        assert_eq!(
-            fs::read_to_string(
-                files
-                    .authoring_directory("session", "replanned")
-                    .join("docs/overview.md")
-            )?,
-            authored
-        );
-        let replanned = files.authoring_import(
-            "session",
-            &files.read_working_document("session", "replanned")?,
-        )?;
-        let design = replanned.design.unwrap();
-        assert_eq!(design.proposed_source["source.rs"], proposed);
-        assert_eq!(
-            design.baseline["source.rs"].source_digest,
-            super::super::digest(current.as_bytes())
-        );
-        design.check_workspace(temporary.path())?;
-        Ok(())
-    }
-
-    /// Measure comparable captures without a timing threshold. The assertion concerns
-    /// content identity, independent of the filesystem and build configuration.
-    #[test]
-    fn capture_scaling_and_shared_declaration_identity() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        crate::checks::configure_fixture(root.path());
-        let files = PlanFileStore::new(root.path().join("storage"), root.path())?;
-        let id = files
-            .prepare_entry("session", "Capture.".into(), None, 1)?
-            .record
-            .id;
-        let directory = files.plan_dir("session", &id).join("captures");
-        let mut identity = None;
-        let mut seed: Option<CaptureRecord> = None;
-        for index in 1..=100 {
-            let path = format!("source{index}.rs");
-            if matches!(index, 1 | 10 | 50 | 100) {
-                fs::write(
-                    root.path().join(&path),
-                    format!("pub fn same() -> u32 {{ {index} }}"),
-                )?;
-                let start = std::time::Instant::now();
-                files.prepare_capture("session", &id, &path, None, 80)?()?;
-                let elapsed = start.elapsed();
-                seed = files.captures("session", &id).get(&path)?;
-                let record: serde_json::Value = super::super::codec::from_slice(&fs::read(
-                    directory.join(format!("{path}.json")),
-                )?)?;
-                let object = record["declaration_object_id"]
-                    .as_str()
-                    .context("missing object")?;
-                assert_eq!(
-                    identity.get_or_insert_with(|| object.to_owned()).as_str(),
-                    object
-                );
-                let start = std::time::Instant::now();
-                let baseline = files.captures("session", &id).all()?;
-                let read = start.elapsed();
-                assert_eq!(baseline.len(), index);
-                let bytes = super::super::codec::to_vec_pretty(&baseline)?;
-                let comparison = root.path().join("comparison.json");
-                fs::write(&comparison, bytes)?;
-                let start = std::time::Instant::now();
-                let decoded: BTreeMap<String, DeclarationFile> =
-                    super::super::codec::from_slice(&fs::read(comparison)?)?;
-                eprintln!(
-                    "files={index} capture={elapsed:?} baseline={read:?} single_json={:?}",
-                    start.elapsed()
-                );
-                assert_eq!(decoded.len(), index);
-            } else {
-                // Seed intervening records directly so setup doesn't perform 96 full
-                // journaled publications just to measure the four selected positions.
-                let record = seed.as_mut().context("missing capture fixture")?;
-                record.path.clone_from(&path);
-                fs::write(
-                    directory.join(format!("{path}.json")),
-                    super::super::codec::to_vec_pretty(record)?,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// A single capture must not decode or rewrite another file's record or working design.
-    #[test]
-    fn capture_reads_only_the_requested_record() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        crate::checks::configure_fixture(root.path());
-        let files = PlanFileStore::new(root.path().join("storage"), root.path())?;
-        let id = files
-            .prepare_entry("session", "Capture.".into(), None, 1)?
-            .record
-            .id;
-        let directory = files.plan_dir("session", &id);
-        let first = directory.join("captures/first.rs.json");
-        for path in ["first.rs", "second.rs"] {
-            fs::write(root.path().join(path), "pub fn same() {}")?;
-        }
-        files.prepare_capture("session", &id, "first.rs", None, 80)?()?;
-        let original = fs::read(&first)?;
-        fs::write(&first, "unreadable record")?;
-        fs::write(directory.join("working.json"), "unreadable design")?;
-        files.prepare_capture("session", &id, "second.rs", None, 80)?()?;
-        assert_eq!(fs::read_to_string(&first)?, "unreadable record");
-        let captures = files.captures("session", &id);
-        assert!(captures.all().is_err());
-        fs::write(&first, original)?;
-        assert_eq!(captures.all()?.len(), 2);
-        assert!(!directory.join("capture-ledger.json").exists());
-        Ok(())
-    }
 
     /// Publication checks both inputs again after off-lock formatting.
     #[test]
@@ -1603,6 +1332,14 @@ mod tests {
                 .to_string()
                 .contains("uncaptured proposal")
         );
+        for path in ["source.rs", "../source.rs", "/source.rs", "C:\\source.rs"] {
+            assert!(
+                files
+                    .prepare_capture("session", &id, path, None, 80)
+                    .is_err(),
+                "{path}"
+            );
+        }
         assert_eq!(fs::read_to_string(proposal)?, "pub fn draft();");
         assert!(files.captures("session", &id).all()?.is_empty());
         Ok(())
@@ -1656,140 +1393,21 @@ mod tests {
                 .all()?
                 .contains_key("source.rs")
         );
-        Ok(())
-    }
-
-    /// Restore the committed baseline after a refresh is interrupted before publication.
-    #[test]
-    fn interrupted_refresh_restores_copies_without_recreating_deleted_proposals() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        crate::checks::configure_fixture(root.path());
-        fs::write(root.path().join("source.rs"), "pub fn existing() {}\n")?;
-        let files = PlanFileStore::new(root.path().join("storage"), root.path())?;
-        let plan = files
-            .prepare_entry("session", "Revise the callable.".into(), None, 1)?
-            .record;
-        capture_fixture_source(&files, "session", &plan.id, "source.rs")?;
-        let baseline = files
-            .plan_dir("session", &plan.id)
-            .join("baseline/source.rs");
+        // Interrupt a refresh after staging its new baseline, with a deleted proposal.
+        let baseline = directory.join("baseline/source.rs");
         let committed = fs::read(&baseline)?;
-        let proposal = files
-            .authoring_directory("session", &plan.id)
-            .join("files/source.rs");
+        let proposal = source_root.join("files/source.rs");
         fs::remove_file(&proposal)?;
-        let directory = files.plan_dir("session", &plan.id);
-        let captures = files.captures("session", &plan.id);
+        let captures = files.captures("session", &plan_id);
         let undo = BTreeMap::from([("source.rs", captures.get("source.rs")?)]);
         super::super::write_json_atomically(&directory.join("refresh-recovery.json"), &undo)?;
         fs::remove_file(directory.join("captures/source.rs.json"))?;
         assert!(captures.all().is_err());
         fs::write(&baseline, "pub fn newer();\n")?;
-        files.restore_baseline_copies("session", &plan.id)?;
+        files.restore_baseline_copies("session", &plan_id)?;
         assert!(captures.all()?.contains_key("source.rs"));
         assert_eq!(fs::read(&baseline)?, committed);
         assert!(!proposal.exists());
-        Ok(())
-    }
-
-    /// A planned-test deletion recomputes the check preview the tests feed and persists the full
-    /// render of the edited document, so the review captured from the draft opens again.
-    #[tokio::test]
-    async fn deleted_test_leaves_a_draft_review_that_opens() -> Result<()> {
-        use forge_buffer::width::WidthProfile;
-
-        let temporary = tempfile::tempdir()?;
-        fs::write(
-            temporary.path().join(".forge.json"),
-            r#"{"checks":[{"name":"test","builtin":"rust-nextest"},{"name":"vitest","builtin":"vitest"}]}"#,
-        )?;
-        let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
-        let prepared = files.prepare_entry("session", "Document a plan.".into(), None, 1)?;
-        let plan_id = prepared.record.id;
-        let directory = files.authoring_directory("session", &plan_id);
-        fs::write(
-            directory.join("docs/overview.md"),
-            "# Plan\n\n## Objective\nKeep state.\n\n## Background\nNo changes yet.\n\n## Design\nRetain the public contract.\n",
-        )?;
-        fs::write(
-            directory.join("docs/tests.md"),
-            "## tests.rs\n- new `checks_state`: State stays independent.\n- new `checks_order`: Order stays stable.\n",
-        )?;
-        fs::write(
-            directory.join("docs/checks.md"),
-            concat!(
-                r#"{"check":"test","operation":"run","select":{"type":"all"}}"#,
-                "\n",
-                r#"{"check":"vitest","operation":"run","select":{"type":"file","path":"packages/core-packages/core/tests/integration/src/layers/ParquetLayer.spec.ts"}}"#,
-            ),
-        )?;
-        let original = files.read_working_document("session", &plan_id)?;
-        let mut document = files.authoring_import("session", &original)?;
-        let validated = document
-            .design
-            .as_ref()
-            .unwrap()
-            .validated(temporary.path(), &document.title)
-            .await?;
-        document.design = Some(validated.into_design());
-        assert!(document.design.as_ref().unwrap().check_preview_current()?);
-        let project_checks = |columns| -> Result<Vec<String>> {
-            let (blocks, _) = forge_plan_review::project_fixture(
-                &document,
-                &WidthProfile {
-                    columns,
-                    ..WidthProfile::default()
-                },
-            )?;
-            Ok(blocks
-                .iter()
-                .filter(|block| block.id.0.starts_with("plan:configured-checks:"))
-                .flat_map(|block| block.text.wire_rows())
-                .map(str::to_owned)
-                .collect())
-        };
-        let narrow = project_checks(68)?;
-        assert_eq!(
-            narrow[0].split('│').map(str::trim).collect::<Vec<_>>(),
-            ["Stage", "Name", "Select"]
-        );
-        assert_eq!(narrow[2], "Test  │ test   │ All");
-        assert_eq!(narrow[3], "Test  │ vitest │ File");
-        assert_eq!(
-            narrow[4],
-            "      │        │   • …/integration/src/layers/ParquetLayer.spec.ts"
-        );
-        let wide = project_checks(120)?;
-        assert!(wide[4].ends_with(
-            "• packages/core-packages/core/tests/integration/src/layers/ParquetLayer.spec.ts"
-        ));
-        let (_, _, checksum) = files.submit_validated_document_revision_if_unchanged(
-            "session",
-            &plan_id,
-            1,
-            original.version,
-            &original,
-            document.clone(),
-        )?;
-        let (reviewed, _, checksum) = files
-            .remove_tests(
-                "session",
-                &plan_id,
-                document.version,
-                &checksum,
-                &[super::super::PlanTestSelection {
-                    file: "tests.rs".into(),
-                    name: "checks_state".into(),
-                }],
-                None,
-            )
-            .await?;
-        assert!(reviewed.design.as_ref().unwrap().check_preview_current()?);
-        assert_eq!(
-            fs::read_to_string(files.plan_dir("session", &plan_id).join("working.md"))?,
-            files.render_review(&reviewed)?.markdown
-        );
-        files.capture_review_source("session", &plan_id, None, &checksum)?;
         Ok(())
     }
 
@@ -1802,14 +1420,13 @@ mod tests {
         let prepared = files.prepare_entry("session", "Document a plan.".into(), None, 1)?;
         let plan_id = prepared.record.id;
         let directory = files.authoring_directory("session", &plan_id);
+        let overview = "# Plan\n\n## Objective\nKeep state.\n\n## Background\nNo changes yet.\n\n## Design\nRetain the public contract.\n";
+        let tests = "## tests.rs\n- new `checks_state`: State stays independent.\n";
         fs::write(
             directory.join("docs/overview.md"),
-            "# Plan\n\n## Objective\nKeep state.\n\n## Background\nNo changes yet.\n\n## Design\nRetain the public contract.\n",
+            overview.replace('\n', "\r\n"),
         )?;
-        fs::write(
-            directory.join("docs/tests.md"),
-            "## tests.rs\n- new `checks_state`: State stays independent.\n",
-        )?;
+        fs::write(directory.join("docs/tests.md"), tests.replace('\n', "\r\n"))?;
         let original = files.read_working_document("session", &plan_id)?;
         let mut document = files.authoring_import("session", &original)?;
         let validated = document
@@ -1831,6 +1448,9 @@ mod tests {
             files.authoring_progress("session", &document)?,
             (true, false)
         );
+        fs::write(directory.join("docs/overview.md"), overview)?;
+        fs::write(directory.join("docs/tests.md"), tests)?;
+        files.authoring_require_current("session", &document)?;
         assert_eq!(
             files.authoring_progress("session", &document)?,
             (false, false)
@@ -1883,245 +1503,6 @@ mod tests {
             files.read_submitted_document("session", &plan_id, 1)?,
             document
         );
-        Ok(())
-    }
-
-    /// Exercise ordinary edits, deletion, restart, and capture without a virtual patch tool.
-    #[test]
-    fn capture_preserves_edits_and_deletions_across_restart() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let workspace = temporary.path().join("repository");
-        fs::create_dir_all(workspace.join("src"))?;
-        crate::checks::configure_fixture(&workspace);
-        fs::write(
-            workspace.join("src/original.rs"),
-            "/// Original callable.\npub fn original() {}\n",
-        )?;
-        let files = PlanFileStore::new(temporary.path().join("state-owner"), &workspace)?;
-        let prepared = files.prepare_entry("session", "Revise the original.".into(), None, 1)?;
-        let plan_id = prepared.record.id;
-        capture_fixture_source(&files, "session", &plan_id, "src/original.rs")?;
-        let directory = files.authoring_directory("session", &plan_id);
-        let path = directory.join("files/src/original.rs");
-        fs::write(
-            &path,
-            "/// Original callable.\npub fn original();\nChange\n  + record_source_identity()\n",
-        )?;
-        capture_fixture_source(&files, "session", &plan_id, "src/original.rs")?;
-        assert!(fs::read_to_string(&path)?.contains("Change"));
-        let original = files.read_working_document("session", &plan_id)?;
-        let proposal = files.authoring_import("session", &original)?;
-        assert_eq!(
-            proposal.design.as_ref().unwrap().changed_paths(),
-            ["src/original.rs"]
-        );
-        fs::remove_file(&path)?;
-        drop(files);
-        let files = PlanFileStore::new(temporary.path().join("state-owner"), &workspace)?;
-        capture_fixture_source(&files, "session", &plan_id, "src/original.rs")?;
-        assert!(!path.exists());
-        let proposal = files.authoring_import("session", &original)?;
-        assert!(proposal.design.unwrap().proposed_source.is_empty());
-        assert!(!directory.join("capture-ledger.json").exists());
-        assert!(!directory.join("working.json").exists());
-        Ok(())
-    }
-
-    /// Bind snapshots to exact input bytes while leaving a failed submission's draft untouched.
-    #[tokio::test]
-    async fn snapshots_stay_outside_draft_and_reject_later_edits() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let workspace = temporary.path().join("repository");
-        fs::create_dir_all(&workspace)?;
-        crate::checks::configure_fixture(&workspace);
-        let files = PlanFileStore::new(temporary.path().join("state-owner"), &workspace)?;
-        let prepared = files.prepare_entry("session", "Create a callable.".into(), None, 1)?;
-        let plan_id = prepared.record.id;
-        let directory = files.authoring_directory("session", &plan_id);
-        fs::write(
-            directory.join("docs/overview.md"),
-            "# Callable\n\n## Objective\nCreate a callable.\n\n## Background\nNo existing callable.\n\n## Design\nAdd the declaration.\n",
-        )?;
-        fs::write(
-            directory.join("files/new.rs"),
-            "/// Create a callable.\npub fn created();\n",
-        )?;
-        let original = files.read_working_document("session", &plan_id)?;
-        let mut proposal = files.authoring_import("session", &original)?;
-        let validated = proposal
-            .design
-            .as_ref()
-            .unwrap()
-            .validated(&workspace, &proposal.title)
-            .await?;
-        proposal.design = Some(validated.into_design());
-        let snapshot = files.authoring_snapshot_save("session", &proposal)?;
-        assert_eq!(
-            files.authoring_snapshot_read("session", &plan_id, &snapshot)?,
-            proposal
-        );
-        assert_eq!(fs::read_dir(&directory)?.count(), 2);
-        fs::write(directory.join("files/new.rs"), "pub fn changed();\n")?;
-        assert!(
-            files
-                .authoring_require_current("session", &proposal)
-                .is_err()
-        );
-        assert!(
-            files
-                .authoring_snapshot_read("session", &plan_id, &snapshot)
-                .is_err()
-        );
-        assert_eq!(
-            fs::read_to_string(directory.join("files/new.rs"))?,
-            "pub fn changed();\n"
-        );
-        assert_eq!(files.read_working_document("session", &plan_id)?, original);
-        Ok(())
-    }
-
-    /// Reject traversal and capture collisions without overwriting authored content.
-    #[test]
-    fn capture_rejects_escape_and_uncaptured_proposal() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        crate::checks::configure_fixture(temporary.path());
-        fs::write(temporary.path().join("source.rs"), "pub fn source() {}\n")?;
-        let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
-        let prepared = files.prepare_entry("session", "Capture.".into(), None, 1)?;
-        let plan_id = prepared.record.id;
-        let directory = files.authoring_directory("session", &plan_id);
-        fs::write(directory.join("files/source.rs"), "pub fn proposed();\n")?;
-        for path in ["source.rs", "../source.rs", "/source.rs", "C:\\source.rs"] {
-            assert!(
-                capture_fixture_source(&files, "session", &plan_id, path).is_err(),
-                "{path}"
-            );
-        }
-        assert_eq!(
-            fs::read_to_string(directory.join("files/source.rs"))?,
-            "pub fn proposed();\n"
-        );
-        #[cfg(unix)]
-        {
-            fs::create_dir(directory.join("files/nested"))?;
-            fs::write(directory.join("files/nested/alias.rs"), "pub fn alias();\n")?;
-            fs::write(
-                directory.join("files/nested\\alias.rs"),
-                "pub fn distinct();\n",
-            )?;
-            let original = files.read_working_document("session", &plan_id)?;
-            assert!(files.authoring_import("session", &original).is_err());
-        }
-        Ok(())
-    }
-
-    /// A provider that writes CRLF plan files on Windows submits the same plan that Harness's
-    /// LF rewrite of the directory then holds, so settlement must not find the draft changed.
-    #[tokio::test]
-    async fn line_endings_alone_leave_a_submitted_draft_current() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        crate::checks::configure_fixture(temporary.path());
-        let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
-        let prepared = files.prepare_entry("session", "Document a plan.".into(), None, 1)?;
-        let plan_id = prepared.record.id;
-        let directory = files.authoring_directory("session", &plan_id);
-        let overview = "# Plan\n\n## Objective\nKeep state.\n\n## Background\nNo changes yet.\n\n## Design\nRetain the public contract.\n";
-        let tests = "## tests.rs\n- new `checks_state`: State stays independent.\n";
-        fs::write(
-            directory.join("docs/overview.md"),
-            overview.replace('\n', "\r\n"),
-        )?;
-        fs::write(directory.join("docs/tests.md"), tests.replace('\n', "\r\n"))?;
-        let original = files.read_working_document("session", &plan_id)?;
-        let mut document = files.authoring_import("session", &original)?;
-        let design = document.design.as_ref().unwrap();
-        assert_eq!(
-            design.artifact_text[PlanArtifact::Overview.path()],
-            overview
-        );
-        let validated = design.validated(temporary.path(), &document.title).await?;
-        document.design = Some(validated.into_design());
-        files.submit_validated_document_revision_if_unchanged(
-            "session",
-            &plan_id,
-            1,
-            original.version,
-            &original,
-            document.clone(),
-        )?;
-        fs::write(directory.join("docs/overview.md"), overview)?;
-        fs::write(directory.join("docs/tests.md"), tests)?;
-        let (_, dirty) = files.authoring_progress("session", &document)?;
-        assert!(
-            !dirty,
-            "rewriting the same plan with LF line endings marked the draft changed"
-        );
-        files.authoring_require_current("session", &document)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn walkthrough_authoring_keeps_the_draft_current_and_accepts_legacy_inventory()
-    -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        crate::checks::configure_fixture(temporary.path());
-        let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
-        let entry = files.prepare_entry("session", "Plan a worker.".into(), None, 1)?;
-        let plan_id = entry.record.id;
-        let directory = files.authoring_directory("session", &plan_id);
-        let walkthrough = directory.join("docs/walkthrough.json");
-        assert_eq!(fs::read_to_string(&walkthrough)?, "[]");
-        fs::remove_file(&walkthrough)?;
-        fs::write(
-            directory.join("docs/overview.md"),
-            "# Worker\n\nRegister the worker.",
-        )?;
-        fs::write(
-            directory.join("files/worker.rs"),
-            "\
-/// Owns queued work.
-pub struct Worker;
-
-impl Worker {
-    /// Start processing pending jobs.
-    pub fn start(&self);
-}
-",
-        )?;
-        let original = files.read_working_document("session", &plan_id)?;
-        let legacy = files.authoring_import("session", &original)?;
-        assert!(
-            legacy
-                .design
-                .as_ref()
-                .unwrap()
-                .document
-                .walkthrough
-                .is_empty()
-        );
-        files.authoring_snapshot_save("session", &legacy)?;
-        fs::write(
-            &walkthrough,
-            r#"[{"path":"worker.rs","symbol":"start","comment":"Acquire the lease first."}]"#,
-        )?;
-        let mut document = files.authoring_import("session", &original)?;
-        let validated = document
-            .design
-            .as_ref()
-            .unwrap()
-            .validated(temporary.path(), &document.title)
-            .await?;
-        document.design = Some(validated.into_design());
-        assert_eq!(
-            document.design.as_ref().unwrap().document.walkthrough[0].symbol,
-            "Worker::start"
-        );
-        let snapshot = files.authoring_snapshot_save("session", &document)?;
-        assert_eq!(
-            files.authoring_snapshot_read("session", &plan_id, &snapshot)?,
-            document
-        );
-        assert!(!files.authoring_progress("session", &document)?.1);
         Ok(())
     }
 }

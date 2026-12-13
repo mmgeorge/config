@@ -64,8 +64,6 @@ mod plan_question_event_test;
 mod prompt;
 mod provider_lifecycle;
 #[cfg(test)]
-mod provider_startup_test;
-#[cfg(test)]
 mod question_event_test;
 #[cfg(test)]
 mod question_wait_test;
@@ -190,6 +188,7 @@ type ReportResponse = fn(u64, SharedReport) -> Result<Response>;
 
 /// Owns lazy Harness initialization and independently serialized session controllers.
 pub struct SessionRuntime {
+    check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
     /// Adapter declarations supplied by the executable.
     pub providers: forge_provider_api::registry::ProviderCatalog,
     repositories: Arc<RepositoryStore>,
@@ -352,6 +351,7 @@ impl SessionRuntime {
     ) -> Self {
         Self {
             providers,
+            check_commands: Arc::new(crate::checks::LocalCheckCommands),
             background: crate::generation::BackgroundManager::new(
                 providers,
                 Arc::clone(&repositories),
@@ -367,6 +367,15 @@ impl SessionRuntime {
             accepting: AtomicBool::new(true),
             activity: RwLock::new(()),
         }
+    }
+
+    /// Select the executor for configured check commands before opening interactive sessions.
+    pub fn with_check_commands(
+        mut self,
+        executor: Arc<dyn crate::checks::CheckCommandExecutor>,
+    ) -> Self {
+        self.check_commands = executor;
+        self
     }
 
     /// Share the host's asynchronous formula converter with generated session documents.
@@ -1005,8 +1014,16 @@ impl SessionRuntime {
             let providers = self.providers;
             let repositories = Arc::clone(&self.repositories);
             let diff = Arc::clone(&self.diff);
+            let check_commands = self.check_commands.clone();
             tokio::task::spawn_blocking(move || {
-                BrokerRuntime::initialize(providers, &request, workspace_kind, repositories, diff)
+                BrokerRuntime::initialize(
+                    providers,
+                    &request,
+                    workspace_kind,
+                    repositories,
+                    diff,
+                    check_commands,
+                )
             })
             .await
             .context("Harness runtime initialization worker failed")??
@@ -1146,11 +1163,6 @@ struct SessionController {
     /// Name the automatic plan acceptance whose stop was last reported, so input admission
     /// reports a journaled acceptance it will not resubmit once rather than on every pass.
     stopped_plan_acceptance: std::sync::Mutex<Option<String>>,
-    /// Fail every later provider initialization, so tests reach a restart that cannot finish.
-    ///
-    /// No provider boundary fails restart initialization, because it opens no native session.
-    #[cfg(test)]
-    initialization_fails: AtomicBool,
     trace: Arc<forge_trace::TraceStore>,
     data_root: PathBuf,
     observer: Arc<crate::broker::BrokerObserver>,
@@ -1253,15 +1265,12 @@ impl SessionController {
 
     /// Build one independently serialized controller from a durable broker session.
     fn new(broker: HarnessBroker) -> impl std::future::Future<Output = Result<Arc<Self>>> {
-        let check_runs = crate::checks::owner::CheckOwnerRuns::new(broker.checks());
-        Box::pin(Self::with_check_runs(broker, check_runs))
+        Box::pin(Self::start(broker))
     }
 
     /// Start the exchange owner with its check collection state.
-    async fn with_check_runs(
-        mut broker: HarnessBroker,
-        check_runs: crate::checks::owner::CheckOwnerRuns,
-    ) -> Result<Arc<Self>> {
+    async fn start(mut broker: HarnessBroker) -> Result<Arc<Self>> {
+        let check_runs = crate::checks::owner::CheckOwnerRuns::new(broker.checks());
         let observer = broker.observer();
         let session_id = observer.session_id().to_owned();
         // The inherited model settings are checked against the catalog after the open, in
@@ -1325,8 +1334,6 @@ impl SessionController {
                 broker.provider_fork_state(),
                 ProviderForkState::Ready
             )),
-            #[cfg(test)]
-            initialization_fails: AtomicBool::new(false),
             trace: broker.trace.clone(),
             data_root: broker.data_root.clone(),
             observer,
@@ -2432,37 +2439,6 @@ async fn complete_fork_gate(
     {
         provider_fork_by_id.remove(child_session_id);
     }
-}
-
-#[cfg(test)]
-async fn generate_isolated_text(
-    provider: &crate::provider::Provider,
-    request: crate::provider::ProviderCatalogRequest,
-    purpose: crate::provider::TextGeneration,
-    selection: forge_provider_api::ModelSelection,
-    input: &str,
-    cancellation: crate::generation::CancellationToken,
-) -> Result<String> {
-    let provider_label = &provider.descriptor().label;
-    let result = provider
-        .generate_text_with_cancellation(request, purpose, selection, input, Some(cancellation))
-        .await;
-    let cleanup = match tokio::time::timeout(Duration::from_secs(8), provider.shutdown()).await {
-        Ok(result) => result,
-        Err(source) => Err(crate::provider::lifecycle_error::classify_source(
-            forge_provider_api::error::ProviderOperation::Shutdown,
-            &source,
-        )),
-    };
-    let result = match (result, cleanup) {
-        (Err(primary), Err(cleanup)) => Err(crate::provider::ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![cleanup],
-        }),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Ok(text), Ok(())) => Ok(text),
-    };
-    result.with_context(|| format!("{provider_label} {} generation failed", purpose.name()))
 }
 
 async fn analyze_plan_source(

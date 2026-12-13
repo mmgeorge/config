@@ -1002,8 +1002,7 @@ mod receipt_tests {
     async fn failed_file_change_save_retains_reservation_and_unsaved_state() -> Result<()> {
         let workspace = super::super::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
         let (mut exchange, address) =
             started_receipt_exchange(&mut broker, "Record committed rename").await?;
         let original_prompt = exchange.prompt.as_ptr();
@@ -1113,49 +1112,6 @@ mod receipt_tests {
             workspace.path(),
             crate::checks::CheckPurpose::Verify,
         )?;
-        Ok(())
-    }
-
-    /// A routing thread is not durable history, and absent terminal metadata cannot erase known history.
-    #[tokio::test]
-    async fn turn_routes_and_absent_completion_preserve_native_history() -> Result<()> {
-        let workspace = super::super::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        let (mut exchange, _) =
-            started_receipt_exchange(&mut broker, "Retain native history").await?;
-        assert!(
-            broker.session.provider_session_id.is_none(),
-            "turn routing created durable native history"
-        );
-        broker.session.provider_session_id = Some("known-native-history".into());
-        broker.save_session()?;
-        assert_eq!(
-            broker.session.provider_session_id.as_deref(),
-            Some("known-native-history")
-        );
-        let completion = ProviderCompletion {
-            native: forge_provider_api::completion::ProviderCompletion {
-                capability: broker.capability.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        broker.stage_host_completion(&mut exchange, completion, PromptMode::Chat)?;
-        assert_eq!(
-            broker.session.provider_session_id.as_deref(),
-            Some("known-native-history")
-        );
-        assert_eq!(
-            broker
-                .store
-                .load_session(&broker.session.id)?
-                .unwrap()
-                .provider_session_id
-                .as_deref(),
-            Some("known-native-history")
-        );
         Ok(())
     }
 

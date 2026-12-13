@@ -54,6 +54,7 @@ toml = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
+forge-test-support = { workspace = true }
 forge-provider-fixtures = { workspace = true }
 forge-exchange = { workspace = true, features = ["test-fixtures"] }
 forge-provider-runtime = { workspace = true, features = ["test-fixtures"] }

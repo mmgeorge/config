@@ -751,7 +751,7 @@ mod tests {
     async fn configuration_rejects_unconfirmed_model_response() {
         for response in [json!({}), configuration_options("neon", "high")] {
             let directory = tempfile::tempdir().unwrap();
-            let peer = super::super::in_memory_peer::InMemoryPeer::register(
+            let peer = crate::support::InMemoryPeer::register(
                 directory.path(),
                 Box::new(move || {
                     let response = response.clone();
@@ -797,7 +797,7 @@ mod tests {
     async fn configuration_checks_replacement_effort_response() {
         for (reported_effort, confirmed) in [("high", true), ("low", false)] {
             let directory = tempfile::tempdir().unwrap();
-            let peer = super::super::in_memory_peer::InMemoryPeer::register(
+            let peer = crate::support::InMemoryPeer::register(
                 directory.path(),
                 Box::new(move || {
                     Box::new(move |request| {
@@ -849,7 +849,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let model_published = Arc::new(tokio::sync::Notify::new());
         let published = Arc::clone(&model_published);
-        let peer = super::super::in_memory_peer::InMemoryPeer::register(
+        let peer = crate::support::InMemoryPeer::register(
             directory.path(),
             Box::new(move || {
                 let published = Arc::clone(&published);
@@ -921,7 +921,7 @@ mod tests {
 
     /// Open ordinary ACP conversation state through the deterministic native-wire fixture.
     async fn configuration_fixture(
-        peer: &super::super::in_memory_peer::InMemoryPeer,
+        peer: &crate::support::InMemoryPeer,
         directory: &std::path::Path,
     ) -> AcpConversation {
         let command = [peer.program()];
@@ -929,6 +929,7 @@ mod tests {
         let kind = ProviderKind::Antigravity;
         AcpConversation::open(
             AcpLaunch {
+                connector: Some(&peer.connector()),
                 process_owner: None,
                 command: &command,
                 environment: &Default::default(),

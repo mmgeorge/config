@@ -183,14 +183,19 @@ pub(super) fn save(
     for reply in &state.outbox {
         if !state.original_replies.contains(&reply.id) {
             if owners.is_empty() {
-                owners.extend(state.snapshot.questions.iter().map(|question| {
-                    (question.id.as_str(), question.exchange_id.as_str())
-                }));
+                owners.extend(
+                    state
+                        .snapshot
+                        .questions
+                        .iter()
+                        .map(|question| (question.id.as_str(), question.exchange_id.as_str())),
+                );
             }
             let mut exchange_ids = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for response in std::iter::once(&reply.reply).chain(&reply.additional_replies) {
-                let &exchange = owners.get(response.question_id.as_str())
+                let &exchange = owners
+                    .get(response.question_id.as_str())
                     .context("queued question reply has no owning exchange")?;
                 if seen.insert(exchange) {
                     exchange_ids.push(exchange.to_owned());

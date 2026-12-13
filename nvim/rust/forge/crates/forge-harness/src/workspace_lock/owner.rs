@@ -718,62 +718,6 @@ pub(crate) struct RepositoryCleanup {
 mod tests {
     use super::*;
 
-    /// A leftover process reference must not prevent admission or be interpreted.
-    #[test]
-    fn repository_admission_ignores_previous_process_reference() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let identity = canonical_workspace(workspace.path())?;
-        let key = crate::plan::digest(identity.to_str().unwrap().as_bytes());
-        let references = directory.path().join(format!("{key}.references"));
-        std::fs::create_dir(&references)?;
-        let old_reference = references.join("old.json");
-        std::fs::write(&old_reference, "not a process record")?;
-        let reservation = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Read,
-        )?;
-        assert_eq!(
-            std::fs::read_to_string(old_reference)?,
-            "not a process record"
-        );
-        assert_eq!(std::fs::read_dir(references)?.count(), 1);
-        drop(reservation);
-        Ok(())
-    }
-
-    /// Retired journals remain discoverable after every old session has been deleted.
-    #[test]
-    fn cleanup_resolves_retired_repository_identity() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let identity = canonical_workspace(workspace.path())?;
-        let key = crate::plan::digest(identity.to_str().unwrap().as_bytes());
-        let journal = directory.path().join(format!("{key}.operations"));
-        std::fs::create_dir_all(&journal)?;
-        std::fs::write(
-            journal.join("retired.json"),
-            r#"{"version":1,"phase":"collected"}"#,
-        )?;
-        let unrelated = directory.path().join("unrelated-cache");
-        std::fs::create_dir(&unrelated)?;
-        assert_eq!(reset_preflight_at(directory.path())?, vec![journal.clone()]);
-        clear_retired(&journal)?;
-        assert!(unrelated.is_dir());
-        assert!(directory.path().join(format!("{key}.lock")).is_file());
-        let reservation = RepositoryReservation::acquire_at(
-            root.path(),
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Read,
-            SourceLock::Shared,
-        )?;
-        reservation.published()?;
-        Ok(())
-    }
-
     /// State roots share source exclusion and retained workers protect their complete version.
     #[test]
     fn separate_roots_share_repository_identity_and_retain_workers() -> anyhow::Result<()> {
@@ -781,6 +725,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let first_root = tempfile::tempdir()?;
         let second_root = tempfile::tempdir()?;
+        let alias = workspace.path().join(".");
         let first = RepositoryReservation::acquire_at(
             first_root.path(),
             directory.path(),
@@ -792,7 +737,7 @@ mod tests {
             RepositoryReservation::acquire_at(
                 second_root.path(),
                 directory.path(),
-                workspace.path(),
+                &alias,
                 RepositoryAccess::Read,
                 SourceLock::Shared,
             ),
@@ -808,6 +753,20 @@ mod tests {
         drop(worker);
         let cleared = crate::storage::state::clear(first_root.path())?;
         assert!(cleared.current_cleared, "{cleared:?}");
+        let identity = canonical_workspace(workspace.path())?;
+        let key = crate::plan::digest(identity.to_str().unwrap().as_bytes());
+        let journal = directory.path().join(format!("{key}.operations"));
+        std::fs::create_dir_all(&journal)?;
+        std::fs::write(
+            journal.join("retired.json"),
+            r#"{"version":1,"phase":"collected"}"#,
+        )?;
+        let unrelated = directory.path().join("unrelated-cache");
+        std::fs::create_dir(&unrelated)?;
+        assert_eq!(reset_preflight_at(directory.path())?, vec![journal.clone()]);
+        clear_retired(&journal)?;
+        assert!(unrelated.is_dir());
+        assert!(directory.path().join(format!("{key}.lock")).is_file());
         let second = RepositoryReservation::acquire_at(
             second_root.path(),
             directory.path(),
@@ -824,82 +783,6 @@ mod tests {
         Ok(())
     }
 
-    /// A detached process worker owns the execution slot even after its requesting task disappears.
-    #[test]
-    fn detached_worker_retains_execution_until_collection() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let root = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Write,
-        )?;
-        let scope = root.scope();
-        let child = scope.borrow(workspace.path(), RepositoryAccess::Read)?;
-        let execution = child
-            .scope()
-            .enter(workspace.path(), RepositoryAccess::Read)?;
-        let worker = execution.process_owner();
-        drop(execution);
-        drop(child);
-        assert!(matches!(
-            scope.enter(workspace.path(), RepositoryAccess::Write),
-            Err(RepositoryAccessError::Expired(_) | RepositoryAccessError::Busy(_))
-        ));
-        drop(worker);
-        let resumed = scope.enter(workspace.path(), RepositoryAccess::Write)?;
-        resumed.published()?;
-        Ok(())
-    }
-
-    /// Admit independent readers and clones without conflating them with a writer or path alias.
-    #[test]
-    fn aliases_share_access_while_independent_repositories_do_not() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let alias = workspace.path().join(".");
-        let first = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Read,
-        )?;
-        let second =
-            RepositoryReservation::acquire_in(directory.path(), &alias, RepositoryAccess::Read)?;
-        assert!(matches!(
-            RepositoryReservation::acquire_in(directory.path(), &alias, RepositoryAccess::Write),
-            Err(RepositoryAccessError::Busy(_))
-        ));
-        drop(first);
-        assert!(
-            RepositoryReservation::acquire_in(directory.path(), &alias, RepositoryAccess::Write)
-                .is_err()
-        );
-        drop(second);
-        let writer =
-            RepositoryReservation::acquire_in(directory.path(), &alias, RepositoryAccess::Write)?;
-        assert!(
-            RepositoryReservation::acquire_in(
-                directory.path(),
-                workspace.path(),
-                RepositoryAccess::Read
-            )
-            .is_err()
-        );
-        let independent = tempfile::tempdir()?;
-        let _other = RepositoryReservation::acquire_in(
-            directory.path(),
-            independent.path(),
-            RepositoryAccess::Write,
-        )?;
-        drop(writer);
-        let _released = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Read,
-        )?;
-        Ok(())
-    }
-
     /// Serialize borrowers without upgrading a reader or releasing the parent's OS exclusion.
     #[test]
     fn borrowing_suspends_parent_and_limits_child_access() -> anyhow::Result<()> {
@@ -911,13 +794,19 @@ mod tests {
             RepositoryAccess::Write,
         )?;
         let scope = parent.scope();
+        let sibling = parent.scope();
+        let foreign = tempfile::tempdir()?;
+        assert!(matches!(
+            scope.borrow(foreign.path(), RepositoryAccess::Read),
+            Err(RepositoryAccessError::DifferentRepository { .. })
+        ));
         let child = scope.borrow(workspace.path(), RepositoryAccess::Read)?;
         assert!(matches!(
             scope.enter(workspace.path(), RepositoryAccess::Write),
             Err(RepositoryAccessError::Busy(_))
         ));
         assert!(
-            scope
+            sibling
                 .borrow(workspace.path(), RepositoryAccess::Read)
                 .is_err()
         );
@@ -931,8 +820,15 @@ mod tests {
             .scope()
             .enter(workspace.path(), RepositoryAccess::Read)?;
         reading.validate()?;
+        let worker = reading.process_owner();
         drop(reading);
         drop(child);
+        assert!(
+            scope
+                .enter(workspace.path(), RepositoryAccess::Write)
+                .is_err()
+        );
+        drop(worker);
         let writing = scope.enter(workspace.path(), RepositoryAccess::Write)?;
         assert!(
             scope
@@ -1035,124 +931,9 @@ mod tests {
         Ok(())
     }
 
-    /// Reject a foreign workspace and preserve an actual open failure instead of calling it busy.
-    #[test]
-    fn foreign_scopes_and_io_failures_keep_their_causes() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let foreign = tempfile::tempdir()?;
-        let root = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Write,
-        )?;
-        assert!(matches!(
-            root.scope().borrow(foreign.path(), RepositoryAccess::Read),
-            Err(RepositoryAccessError::DifferentRepository { .. })
-        ));
-        let file = directory.path().join("not-a-directory");
-        std::fs::write(&file, b"fixture")?;
-        assert!(matches!(
-            RepositoryReservation::acquire_in(&file, workspace.path(), RepositoryAccess::Read),
-            Err(RepositoryAccessError::Io { .. } | RepositoryAccessError::State(_))
-        ));
-        Ok(())
-    }
-
-    /// Race context clones against the same idle owner and grant exactly one child slot.
-    #[test]
-    fn cloned_scopes_do_not_duplicate_execution_authority() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let root = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Write,
-        )?;
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        std::thread::scope(|threads| {
-            let handles = (0..2)
-                .map(|_| {
-                    let scope = root.scope();
-                    let barrier = barrier.clone();
-                    let workspace = workspace.path();
-                    threads.spawn(move || {
-                        barrier.wait();
-                        let child = scope.borrow(workspace, RepositoryAccess::Write);
-                        barrier.wait();
-                        child
-                    })
-                })
-                .collect::<Vec<_>>();
-            let results = handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-            assert_eq!(
-                results
-                    .iter()
-                    .filter(|result| matches!(result, Err(RepositoryAccessError::Busy(_))))
-                    .count(),
-                1
-            );
-        });
-        Ok(())
-    }
-
     /// Keep both kernel locks after terminal publication fails, then retry without losing ownership.
     #[test]
     fn failed_terminal_record_retains_access_until_publication_recovers() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let root = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Write,
-        )?;
-        let canonical = canonical_workspace(workspace.path())?;
-        let key = crate::plan::digest(canonical.to_str().unwrap().as_bytes());
-        let record = directory
-            .path()
-            .join("harness")
-            .join("state")
-            .join(format!("v{}", crate::storage::state::VERSION))
-            .join("repository-operations")
-            .join(format!("{key}.operations"))
-            .join(format!("{}.json", root.id));
-        let backup = record.with_extension("saved");
-        std::fs::rename(&record, &backup)?;
-        std::fs::create_dir(&record)?;
-        drop(root);
-        let source = lock_file(&directory.path().join(format!("{key}.lock")))?;
-        assert!(matches!(
-            source.try_lock_shared(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        assert!(matches!(
-            RepositoryReservation::acquire_in(
-                directory.path(),
-                workspace.path(),
-                RepositoryAccess::Read
-            ),
-            Err(RepositoryAccessError::Journal(JournalError::Io { .. }))
-        ));
-        std::fs::remove_dir(&record)?;
-        std::fs::rename(&backup, &record)?;
-        let next = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Read,
-        )?;
-        assert!(!record.exists());
-        drop(next);
-        source.try_lock()?;
-        Ok(())
-    }
-
-    /// Failed journal publication cannot consume an idle owner's execution or borrowing slot.
-    #[test]
-    fn failed_admission_record_does_not_grant_or_consume_an_execution_slot() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let root = RepositoryReservation::acquire_in(
@@ -1184,13 +965,30 @@ mod tests {
                 .borrow(workspace.path(), RepositoryAccess::Read)
                 .is_err()
         );
+        drop(root);
+        let source = lock_file(&directory.path().join(format!("{key}.lock")))?;
+        assert!(matches!(
+            source.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(
+            RepositoryReservation::acquire_in(
+                directory.path(),
+                workspace.path(),
+                RepositoryAccess::Read
+            ),
+            Err(RepositoryAccessError::Journal(JournalError::Io { .. }))
+        ));
         std::fs::remove_dir(&record)?;
         std::fs::rename(&backup, &record)?;
-        let child = scope.borrow(workspace.path(), RepositoryAccess::Read)?;
-        let executing = child
-            .scope()
-            .enter(workspace.path(), RepositoryAccess::Read)?;
-        executing.validate()?;
+        let next = RepositoryReservation::acquire_in(
+            directory.path(),
+            workspace.path(),
+            RepositoryAccess::Read,
+        )?;
+        assert!(!record.exists());
+        drop(next);
+        source.try_lock()?;
         Ok(())
     }
 }

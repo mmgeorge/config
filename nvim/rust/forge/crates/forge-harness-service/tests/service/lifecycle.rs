@@ -1,4 +1,4 @@
-use super::{initialize, response_for, service};
+use super::{Client, initialize, response_for, service};
 use anyhow::{Context, Result};
 use forge_harness::{broker::prepare_new_session, session::SessionStore, storage::SqliteStore};
 use forge_protocol::message::Request;
@@ -56,70 +56,71 @@ async fn session_new_validates_session_local_model() -> Result<()> {
     let before = store.load_session(&source)?.context("source missing")?;
     let preferences = serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?;
     let count = store.list_session(None)?.len();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-
-    for (id, params, message) in [
-        (2, json!({"model": "missing"}), "does not offer model"),
+    let mut client = Client::new(&host);
+    for (params, message) in [
+        (json!({"model": "missing"}), "does not offer model"),
         (
-            3,
             json!({"model": "mock-alternate", "reasoning_effort": "HIGH"}),
             "does not offer reasoning effort",
         ),
         (
-            4,
             json!({"reasoning_effort": "high"}),
             "reasoning_effort requires a model",
         ),
     ] {
-        let error = host
-            .dispatch(
-                Some(source.clone()),
-                Request {
-                    id,
-                    method: "session.new".into(),
-                    params,
-                },
-                &sink,
-            )
+        let error = client
+            .request(Some(&source), "session.new", params)
             .await
             .expect_err("invalid selection should reject creation");
-        assert!(error.to_string().contains(message), "{error:#}");
+        assert!(format!("{error:#}").contains(message), "{error:#}");
     }
     assert_eq!(store.list_session(None)?.len(), count);
 
-    for (id, params, model, effort) in [
+    let mut created = Vec::new();
+    for (params, model, effort) in [
         (
-            5,
             json!({"model": "mock-alternate", "reasoning_effort": "high", "wait_for_provider": true}),
             "mock-alternate",
             "high",
         ),
         (
-            6,
             json!({"model": "mock-alternate"}),
             "mock-alternate",
             "default",
         ),
-        (7, json!({}), before.model.as_str(), before.effort.as_str()),
+        (
+            json!({"source_session_id": source}),
+            before.model.as_str(),
+            before.effort.as_str(),
+        ),
     ] {
-        host.dispatch(
-            Some(source.clone()),
-            Request {
-                id,
-                method: "session.new".into(),
-                params,
-            },
-            &sink,
-        )
-        .await?;
-        let response = response_for(&mut output, id).await?;
-        let session = &response["result"]["session"];
+        let response = client.call(Some(&source), "session.new", params).await?;
+        let session = &response["session"];
         assert_eq!(session["model"], model, "{response}");
         assert_eq!(session["effort"], effort, "{response}");
         let id = session["id"].as_str().context("new session ID missing")?;
         let saved = store.load_session(id)?.context("new session missing")?;
         assert_eq!(saved.model, model);
         assert_eq!(saved.effort, effort);
+        created.push(id.to_owned());
+    }
+    for scope in ["repo", "all"] {
+        let listed = client
+            .call(
+                None,
+                "session.list",
+                json!({"scope":scope,"workspace":fixture.path()}),
+            )
+            .await?;
+        let entries = listed.as_array().context("session list missing")?;
+        for id in &created {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry["id"] == *id && entry["active"] == true),
+                "missing active session {id} in {scope}"
+            );
+        }
     }
     assert_eq!(
         serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?,

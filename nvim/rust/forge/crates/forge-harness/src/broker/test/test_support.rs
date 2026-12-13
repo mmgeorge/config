@@ -1,20 +1,10 @@
 use super::super::{
     Exchange, HarnessBroker, InitializeRequest, ProviderEvent, ProviderLaunch, SessionEvent,
 };
-use super::{FixedClock, PlanFixtureBehavior, git, plan_fixture_provider};
+use super::FixedClock;
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use tokio::sync::Notify;
-
-/// Control native preparation and rejection barriers without timing-dependent assertions.
-pub(super) struct PreparationProbe {
-    pub(super) started: Notify,
-    pub(super) release: Notify,
-    pub(super) fail: bool,
-}
-
 /// Create normalized completed message observations for a supplied turn.
 pub(super) fn completed_message(
     turn: &crate::provider::TurnAddress,
@@ -28,154 +18,6 @@ pub(super) fn completed_message(
         Some(role),
         text,
     )
-}
-
-/// Create native input with independently controlled checkpoint, execution, and cleanup barriers.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The fixture accepts independent preparation, native start, tool, and cleanup probes."
-)]
-pub(super) fn checkpoint_fixture(
-    broker: &HarnessBroker,
-    workspace: PathBuf,
-    preparation: Option<Arc<PreparationProbe>>,
-    started: Arc<tokio::sync::Notify>,
-    tool_ran: Arc<std::sync::atomic::AtomicBool>,
-    active: Arc<std::sync::atomic::AtomicUsize>,
-    native_rejection: Option<Arc<PreparationProbe>>,
-    cleanup_error: bool,
-) -> Arc<crate::provider::Provider> {
-    struct ActiveProbe(Arc<std::sync::atomic::AtomicUsize>);
-    impl Drop for ActiveProbe {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    let descriptor = crate::provider::ProviderDescriptor {
-        kind: forge_provider_fixtures::catalog()
-            .nonselectable_id()
-            .expect("registry supplies a nonselectable fixture identity"),
-        label: "Normalized checkpoint fixture".into(),
-        capability: crate::provider::test_support::fixture_capability(),
-    };
-    let fixture = crate::provider::test_support::EventFixtureProvider::new(descriptor.clone(), {
-        let started = started.clone();
-        let tool_ran = tool_ran.clone();
-        let active = active.clone();
-        move |request, _writer, start, _cancelled| {
-            let started = started.clone();
-            let tool_ran = tool_ran.clone();
-            let active = active.clone();
-            let workspace = workspace.clone();
-            async move {
-                active.fetch_add(1, Ordering::SeqCst);
-                let _active = ActiveProbe(active);
-                start.observed(0).await?;
-                started.notify_one();
-                if let Err(error) = request.turn_control.before_send(&request.scope).await {
-                    if matches!(error, crate::provider::ProviderError::Cancelled) {
-                        return Ok(forge_provider_api::TurnResult::new(
-                            forge_provider_api::turn::TurnOutcome::Interrupted,
-                            1,
-                            None,
-                            vec![forge_provider_api::CoveredInput::new(
-                                request.submission_id,
-                                request.attempt_id,
-                            )],
-                            Vec::new(),
-                            Some(
-                                forge_provider_api::CheckpointId::new("fixture-native-boundary")
-                                    .unwrap(),
-                            ),
-                        )
-                        .expect("fixture has one admitted input and no conflicting accounting"));
-                    }
-                    return Err(error);
-                }
-                tool_ran.store(true, Ordering::SeqCst);
-                std::fs::write(workspace.join("seed.txt"), "tool changed workspace\n").map_err(
-                    |_| {
-                        crate::provider::ProviderError::failure(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderFailureKind::Unknown,
-                        )
-                    },
-                )?;
-                Ok(forge_provider_api::TurnResult::new(
-                    forge_provider_api::turn::TurnOutcome::Completed {
-                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                    },
-                    2,
-                    None,
-                    vec![forge_provider_api::CoveredInput::new(
-                        request.submission_id,
-                        request.attempt_id,
-                    )],
-                    Vec::new(),
-                    None,
-                )
-                .expect("fixture has one admitted input and no conflicting accounting"))
-            }
-        }
-    });
-    let fixture = fixture.with_pre_dispatch(move |_request| {
-        let preparation = preparation.clone();
-        let native_rejection = native_rejection.clone();
-        async move {
-            let (probe, kind) = match (preparation, native_rejection) {
-                (Some(probe), _) => (
-                    Some(probe),
-                    Some(forge_provider_api::ProviderFailureKind::Runtime),
-                ),
-                (_, Some(probe)) => (
-                    Some(probe),
-                    Some(forge_provider_api::ProviderFailureKind::Rejected),
-                ),
-                _ => (None, None),
-            };
-            if let (Some(probe), Some(kind)) = (probe, kind) {
-                probe.started.notify_one();
-                probe.release.notified().await;
-                if probe.fail || kind == forge_provider_api::ProviderFailureKind::Rejected {
-                    return Err(crate::provider::ProviderError::failure(
-                        forge_provider_api::ProviderOperation::TurnStart,
-                        kind,
-                    ));
-                }
-            }
-            Ok(())
-        }
-    });
-    let fixture = if cleanup_error {
-        fixture.with_cleanup(|_| async {
-            Err(crate::provider::ProviderError::failure(
-                forge_provider_api::ProviderOperation::TurnInterrupt,
-                forge_provider_api::ProviderFailureKind::Transport,
-            ))
-        })
-    } else {
-        fixture
-    };
-    super::workflow_fixture_bridge(broker, fixture)
-}
-
-/// Drain managed child commands through the coordinator completion notification.
-pub(super) async fn settle_managed_children(
-    broker: &mut HarnessBroker,
-) -> Result<Vec<SessionEvent>> {
-    let mut revision = broker.agent_coordinator.subscribe();
-    let mut event = Vec::new();
-    async {
-        loop {
-            while broker.drain_next_agent_command(None, &mut event).await {}
-            if broker.agent_coordinator.active_count() == 0 {
-                return Ok::<_, anyhow::Error>(());
-            }
-            revision.changed().await.context("child lane closed")?;
-        }
-    }
-    .await?;
-    Ok(event)
 }
 
 /// Create a plain workspace directory holding the seed file. The broker opens a non-Git workspace
@@ -192,106 +34,10 @@ pub(in crate::broker) fn repository() -> tempfile::TempDir {
     temporary
 }
 
-/// Create a committed Git repository with deterministic fixture identity and line endings, for
-/// tests that exercise checkpoints, rollback, or workspace changes. Under nextest the
-/// `fixture-root` setup script builds this repository once per run and exports its path, so each
-/// test copies it instead of launching Git. Other runners build it directly.
-pub(crate) fn git_repository() -> tempfile::TempDir {
-    let temporary = tempfile::tempdir().unwrap();
-    if let Some(template) = std::env::var_os("FORGE_TEST_GIT_TEMPLATE") {
-        copy_directory_tree(Path::new(&template), temporary.path());
-        return temporary;
-    }
-    git(temporary.path(), &["init", "-q"]);
-    // Appending the fixture identity directly avoids three `git config` process launches.
-    let config_path = temporary.path().join(".git").join("config");
-    let mut config = std::fs::read_to_string(&config_path).unwrap();
-    config.push_str(
-        "[core]
-	autocrlf = false
-	fsmonitor = false
-[user]
-	email = harness@example.invalid
-	name = Harness Test
-",
-    );
-    std::fs::write(&config_path, config).unwrap();
-    std::fs::write(
-        temporary.path().join("seed.txt"),
-        "seed
-",
-    )
-    .unwrap();
-    git(temporary.path(), &["add", "."]);
-    git(temporary.path(), &["commit", "-qm", "seed"]);
-    temporary
-}
+pub(crate) use forge_test_support::git_repository;
 
-/// Copy every file and directory below `source` into the existing `destination`.
-fn copy_directory_tree(source: &Path, destination: &Path) {
-    for entry in std::fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let target = destination.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            std::fs::create_dir(&target).unwrap();
-            copy_directory_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-}
-
-/// Submit through the session owner and wait for its exchange, including deliverables, to settle.
-pub(super) async fn settle_fixture_prompt(broker: HarnessBroker, text: &str) -> Result<()> {
-    use crate::input::{
-        InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
-    };
-
-    let session_id = broker.observer().session_id().to_owned();
-    let data_root = broker.data_root().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let owner = crate::service::tests::InputOwner::start(broker, &sink).await?;
-    let drain =
-        tokio::spawn(
-            async move { while output.recv().await.is_ok_and(|message| message.is_some()) {} },
-        );
-    owner.submit(InputOperation {
-        id: "fixture-submit".into(),
-        control_revision: 0,
-        after_control: None,
-        action: InputAction::Submit {
-            message: Box::new(InputMessage::queued(InputDraft {
-                id: "fixture-prompt".into(),
-                purpose: InputPurpose::User,
-                text: text.into(),
-                attachments: Vec::new(),
-                config: None,
-                intent: InputIntent::Auto,
-            })),
-        },
-    })?;
-    let history = crate::storage::SqliteStore::read_only(&data_root)?;
-    loop {
-        if history
-            .list_exchange(&session_id)?
-            .first()
-            .is_some_and(|exchange| exchange.is_finished())
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let result = owner.finish().await;
-    drain.abort();
-    result
-}
-
-/// Create a persisted broker with normalized planning and question behavior.
-pub(in crate::broker) fn planning_question_broker(
-    repository: &Path,
-    data_root: &Path,
-    structured: bool,
-) -> HarnessBroker {
+/// Open a mock-backed owner with a fixed clock, deterministic profiles and no check commands.
+pub(in crate::broker) fn fixture_broker(repository: &Path, data_root: &Path) -> HarnessBroker {
     crate::checks::configure_fixture(repository);
     let definitions = repository.join(".rulesync/subagents");
     std::fs::create_dir_all(&definitions).unwrap();
@@ -301,7 +47,7 @@ pub(in crate::broker) fn planning_question_broker(
             format!("---\nname: {name}\nforge:\n  write_access: {access}\n---\nComplete the fixture task.\n"),
         ).unwrap();
     }
-    let mut broker = HarnessBroker::initialize_with_clock(
+    HarnessBroker::initialize_with_clock(
         forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
@@ -325,70 +71,7 @@ pub(in crate::broker) fn planning_question_broker(
         },
         Box::new(FixedClock(100)),
     )
-    .unwrap();
-    broker.provider = plan_fixture_provider(&broker, PlanFixtureBehavior::Questions { structured });
-    broker
-}
-
-/// Save the record a stopped host leaves behind: a primary exchange over a freshly captured
-/// workspace baseline whose provider turn never finished.
-pub(crate) async fn save_host_interrupted_exchange(
-    broker: &mut HarnessBroker,
-    id: &str,
-) -> Exchange {
-    let mut baseline = broker
-        .checkpoint
-        .as_ref()
-        .expect("the fixture workspace is a Git repository")
-        .capture(
-            &broker.store.objects,
-            &broker.repositories,
-            &broker.session.id,
-            1,
-        )
-        .await
-        .unwrap();
-    let mut exchange = super::completed_interaction(id, &broker.session.id, Vec::new());
-    exchange.phase = crate::exchange::ExchangePhase::Running;
-    exchange.resume(50).unwrap();
-    {
-        use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
-
-        broker
-            .store
-            .save_allocated_exchange_opening(&mut exchange, None, None)
-            .unwrap();
-        let check_owner = format!("{id}:check");
-        baseline.id = broker.store.checkpoint_identity(&baseline).unwrap();
-        exchange.checkpoint_before = Some(
-            broker
-                .store
-                .save_initial_checkpoint(&baseline, &exchange, &check_owner)
-                .unwrap(),
-        );
-        broker.resident_workspace_baseline = Some(std::sync::Arc::new(baseline));
-        exchange.check_owner = Some(check_owner);
-        let address =
-            crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, 50).unwrap();
-        let start = crate::exchange::fixture::start(
-            &mut exchange,
-            &address.scope.clone().into(),
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id,
-                turn_id: address.turn_id,
-                event: TurnEvent::Started(TurnStarted::new(60)),
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert!(
-            broker
-                .store
-                .save_native_turn_start(&exchange, &start, &[])
-                .unwrap()
-        );
-    }
-    exchange
+    .unwrap()
 }
 
 /// Commit one child admission and its durable parent reference.

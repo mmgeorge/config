@@ -2932,8 +2932,7 @@ mod cancellation_tests {
     )> {
         let workspace = crate::broker::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker =
-            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut broker = crate::broker::test::fixture_broker(workspace.path(), data.path());
         broker.checkpoint = None;
         let (publication, _updates) = publication::channel();
         let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
@@ -2962,8 +2961,19 @@ mod cancellation_tests {
         Ok((broker, transaction, admission, workspace, data))
     }
 
-    /// An acknowledged start publication cannot launch compaction after cancellation.
+    /// Keep late publications and stale continuations from restarting a cancelled turn.
     #[tokio::test]
+    async fn cancelled_continuations_never_restart_native_work() -> Result<()> {
+        for phase in [
+            FinalizationPhase::ClarificationPublication,
+            FinalizationPhase::CheckRepairPublication,
+            FinalizationPhase::ResumeStale,
+        ] {
+            cancelled_continuation(phase).await?;
+        }
+        cancelled_compaction_publication_advances_without_starting_work().await
+    }
+
     async fn cancelled_compaction_publication_advances_without_starting_work() -> Result<()> {
         let (mut broker, mut transaction, mut admission, _workspace, _data) =
             finalizing_fixture().await?;
@@ -3016,19 +3026,6 @@ mod cancellation_tests {
             ),
             "cancelled compaction did not advance to response publication"
         );
-        Ok(())
-    }
-
-    /// Keep late publications and stale continuations from restarting a cancelled turn.
-    #[tokio::test]
-    async fn cancelled_continuations_never_restart_native_work() -> Result<()> {
-        for phase in [
-            FinalizationPhase::ClarificationPublication,
-            FinalizationPhase::CheckRepairPublication,
-            FinalizationPhase::ResumeStale,
-        ] {
-            cancelled_continuation(phase).await?;
-        }
         Ok(())
     }
 

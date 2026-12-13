@@ -474,22 +474,3 @@ impl ObservationRecovery {
         };
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A restart that waits for stopped work that never finishes reaches its deadline.
-    ///
-    /// The requested stage once had no timed exit, so a collection that never settled held the
-    /// restart and every prompt behind it for the life of the editor.
-    #[tokio::test(start_paused = true)]
-    async fn requested_restart_reaches_its_deadline() {
-        let mut recovery = ObservationRecovery::default();
-        assert!(recovery.request_after_failure(Arc::default()));
-        assert!(recovery.active() && !recovery.started());
-        let requested = tokio::time::Instant::now();
-        assert!(matches!(recovery.next().await, RecoveryEvent::Deadline));
-        assert_eq!(requested.elapsed(), REQUEST_DEADLINE);
-    }
-}

@@ -440,37 +440,3 @@ impl Drop for QuestionWaits {
         self.owner_closed.send_replace(true);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Build a retained observation whose reply belongs to the returned receiver.
-    fn observed_retirement() -> (
-        Retirement,
-        oneshot::Receiver<Result<Vec<crate::question::QuestionRecord>, QuestionWaitError>>,
-    ) {
-        let (reply, receiver) = oneshot::channel();
-        let retirement = Retirement {
-            id: WaitId(uuid::Uuid::new_v4()),
-            end: QuestionWaitEnd::Observed(QuestionWaitReport::observed(&[])),
-            reply: Some(reply),
-        };
-        (retirement, receiver)
-    }
-
-    /// Answers reported by a tool that was cancelled before receiving them are not observed.
-    #[test]
-    fn cancelled_observer_turns_its_report_into_abandonment() {
-        let (mut cancelled, receiver) = observed_retirement();
-        drop(receiver);
-        cancelled.abandon_unreceived_observation();
-        assert!(matches!(cancelled.end, QuestionWaitEnd::Abandoned));
-        assert!(cancelled.reply.is_none());
-
-        let (mut listening, _receiver) = observed_retirement();
-        listening.abandon_unreceived_observation();
-        assert!(matches!(listening.end, QuestionWaitEnd::Observed(_)));
-        assert!(listening.reply.is_some());
-    }
-}

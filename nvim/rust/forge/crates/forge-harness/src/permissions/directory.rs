@@ -300,61 +300,9 @@ mod test {
         SettingsStore::open(root)
     }
 
-    /// Restrict temporary planning writes even when saved user access is Full.
-    #[test]
-    fn invocation_roots_deny_workspace_and_host_writes_without_persisted_grants() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let root = dunce::canonicalize(root.path())?;
-        let workspace = root.join("repository");
-        let draft = root.join("draft");
-        let host = root.join("host");
-        for directory in [&workspace, &draft, &host] {
-            std::fs::create_dir(directory)?;
-        }
-        let policy = DirectoryPolicy {
-            amendment: None,
-            root_write_scope: None,
-            access: AccessPolicy {
-                write_access: WriteScope::Full,
-                effective_write_roots: Some(std::sync::Arc::new(vec![draft.display().to_string()])),
-                ..Default::default()
-            },
-            workspace: workspace.clone(),
-            session_id: "session".into(),
-            settings_root: None,
-        };
-        let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(
-                r#"{"permission":{"read":{"*":"allow"},"edit":{"*":"allow"}}}"#,
-            )?,
-            &workspace,
-        );
-        for (path, expected) in [
-            (draft.join("files/new.rs"), PermissionDecision::Allow),
-            (workspace.join("source.rs"), PermissionDecision::Deny),
-            (host.join("ledger.json"), PermissionDecision::Deny),
-        ] {
-            let mut request = permission(PermissionTarget::Write {
-                path: path.display().to_string(),
-            });
-            assert_eq!(policy.evaluate(&compiled, &mut request)?.decision, expected);
-        }
-        let persisted = serde_json::to_value(&policy.access)?;
-        assert!(persisted.get("effective_write_roots").is_none());
-        assert!(persisted.get("effective_read_roots").is_none());
-        assert!(
-            policy
-                .grant(&PermissionTarget::Write {
-                    path: draft.join("files/new.rs").display().to_string()
-                })?
-                .is_none()
-        );
-        Ok(())
-    }
-
     /// Preserve temporary planning read roots when saved session settings narrow reads to Workspace.
     #[test]
-    fn invocation_read_roots_survive_settings_reload_under_workspace_read_scope() -> Result<()> {
+    fn invocation_roots_survive_settings_reload_without_exposing_workspace_writes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let root = dunce::canonicalize(root.path())?;
         let workspace = root.join("repository");
@@ -397,9 +345,21 @@ mod test {
             settings_root: Some(settings_root),
         };
         let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(r#"{"permission":{"read":{"*":"allow"}}}"#)?,
+            parse_permission_document(
+                r#"{"permission":{"read":{"*":"allow"},"edit":{"*":"allow"}}}"#,
+            )?,
             &workspace,
         );
+        for (path, expected) in [
+            (draft.join("new.rs"), PermissionDecision::Allow),
+            (workspace.join("source.rs"), PermissionDecision::Deny),
+            (unrelated.join("secret.rs"), PermissionDecision::Deny),
+        ] {
+            let mut request = permission(PermissionTarget::Write {
+                path: path.display().to_string(),
+            });
+            assert_eq!(policy.evaluate(&compiled, &mut request)?.decision, expected);
+        }
         for (path, expected) in [
             (draft.join("docs/overview.md"), PermissionDecision::Allow),
             (baseline.join("source.rs"), PermissionDecision::Allow),
@@ -413,77 +373,6 @@ mod test {
                 expected,
                 "{}",
                 path.display()
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn write_off_rejects_known_and_unknown_writes_despite_grants() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let workspace = dunce::canonicalize(root.path())?;
-        let mut policy = DirectoryPolicy {
-            amendment: None,
-            root_write_scope: None,
-            access: AccessPolicy {
-                write_access: WriteScope::Off,
-                writable_directory: vec![workspace.display().to_string()],
-                ..Default::default()
-            },
-            workspace: workspace.clone(),
-            session_id: "fixture".into(),
-            settings_root: None,
-        };
-        let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(
-                r#"{"permission":{"read":{"*":"allow"},"edit":{"*":"allow",".":"allow"}}}"#,
-            )?,
-            &workspace,
-        );
-        for read_access in [DirectoryScope::Workspace, DirectoryScope::Full] {
-            policy.access.read_access = read_access;
-            for target in [
-                PermissionTarget::Write {
-                    path: "new/file".into(),
-                },
-                PermissionTarget::UnknownFile {
-                    operation: DirectoryOperation::Write,
-                },
-            ] {
-                let mut request = permission(target);
-                assert_eq!(
-                    policy.evaluate(&compiled, &mut request)?.decision,
-                    PermissionDecision::Deny
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn directory_rules_resolve_against_the_execution_workspace() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let workspace = dunce::canonicalize(root.path())?.join("workspace");
-        std::fs::create_dir(&workspace)?;
-        let policy = DirectoryPolicy {
-            amendment: None,
-            root_write_scope: None,
-            access: AccessPolicy::default(),
-            workspace,
-            session_id: "fixture".into(),
-            settings_root: None,
-        };
-        let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(r#"{"permission":{"read":{"*":"allow","blocked":"deny"}}}"#)?,
-            root.path(),
-        );
-        {
-            let mut request = permission(PermissionTarget::Read {
-                path: "blocked/new-file".into(),
-            });
-            assert_eq!(
-                policy.evaluate(&compiled, &mut request)?.decision,
-                PermissionDecision::Deny
             );
         }
         Ok(())
@@ -547,112 +436,6 @@ mod test {
             path: "dangling/file".into(),
         }];
         assert!(policy.evaluate(&compiled, &mut request).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn directory_global_grants_merge_atomically_and_observe_revocation() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let first = root.path().join("first");
-        let second = root.path().join("second");
-        std::fs::create_dir(&first)?;
-        std::fs::create_dir(&second)?;
-        let settings_root = root.path().join("settings");
-        let workspace = dunce::canonicalize(root.path())?.join("workspace");
-        std::fs::create_dir(&workspace)?;
-        let mut settings = fixture_settings(&settings_root, &workspace)?;
-        settings.update(
-            0,
-            SettingScope::Global,
-            "",
-            "",
-            &crate::settings::PortableSettings {
-                plan_compact: Some(true),
-                ..Default::default()
-            },
-        )?;
-        let mut other = SettingsStore::open(&settings_root)?;
-        settings.grant_directories(&[DirectoryGrant {
-            operation: DirectoryOperation::Read,
-            path: first.display().to_string(),
-        }])?;
-        other.grant_directories(&[DirectoryGrant {
-            operation: DirectoryOperation::Write,
-            path: second.display().to_string(),
-        }])?;
-        let global = settings.layer_settings(SettingScope::Global, "", "")?;
-        assert_eq!(global.plan_compact, Some(true));
-        let access = global.access.as_ref().unwrap();
-        assert_eq!(access.readable_directory.len(), 1);
-        assert_eq!(access.writable_directory.len(), 1);
-        let revision = settings.get("", "fixture", "")?.revision;
-        settings.update(
-            revision,
-            SettingScope::Session,
-            "",
-            "fixture",
-            &crate::settings::PortableSettings {
-                access: Some(AccessPolicy {
-                    read_access: DirectoryScope::Workspace,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )?;
-        let policy = DirectoryPolicy {
-            amendment: None,
-            root_write_scope: None,
-            access: AccessPolicy {
-                read_access: DirectoryScope::Workspace,
-                readable_directory: access.readable_directory.clone(),
-                ..AccessPolicy::default()
-            },
-            workspace,
-            session_id: "fixture".into(),
-            settings_root: Some(settings_root),
-        };
-        let compiled = CompiledPermissionDocument::compile(
-            parse_permission_document(r#"{"permission":{"read":{"*":"allow"}}}"#)?,
-            &policy.workspace,
-        );
-        let mut request = permission(PermissionTarget::Read {
-            path: first.join("file").display().to_string(),
-        });
-        assert_eq!(
-            policy.evaluate(&compiled, &mut request)?.decision,
-            PermissionDecision::Allow
-        );
-        let snapshot = settings.get("", "", "")?;
-        let mut global = global;
-        global.access.as_mut().unwrap().readable_directory.clear();
-        settings.update(snapshot.revision, SettingScope::Global, "", "", &global)?;
-        assert_eq!(
-            policy.evaluate(&compiled, &mut request)?.decision,
-            PermissionDecision::Ask
-        );
-        assert!(
-            settings
-                .update(snapshot.revision, SettingScope::Global, "", "", &global)
-                .is_err()
-        );
-        let before = settings.get("", "", "")?;
-        assert!(
-            settings
-                .grant_directories(&[DirectoryGrant {
-                    operation: DirectoryOperation::Read,
-                    path: root.path().join("missing").display().to_string()
-                }])
-                .is_err()
-        );
-        assert_eq!(settings.get("", "", "")?.revision, before.revision);
-        assert!(
-            settings
-                .layer_settings(SettingScope::Global, "", "")?
-                .access
-                .unwrap()
-                .readable_directory
-                .is_empty()
-        );
         Ok(())
     }
 }

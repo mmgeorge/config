@@ -10,11 +10,6 @@ use super::super::{
     artifact::record::ArtifactId, checkpoint::EditsSummary, exchange::host_effect,
     notice::NoticeKind, projection::display,
 };
-#[cfg(test)]
-use super::ToolOwner;
-
-#[cfg(test)]
-mod tests;
 
 /// Pin the reported patch of one displayed operation.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -1,8 +1,5 @@
 //! Bind broker observations to shared syntax. Reuse graph results only for verified source views.
 
-#[cfg(test)]
-mod tests;
-
 use crate::storage::objects::{FileStamp, source_stamp};
 use anyhow::Result;
 use forge_trace::TraceStore;

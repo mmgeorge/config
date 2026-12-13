@@ -23,7 +23,9 @@ impl HarnessBroker {
             }
             TurnTransaction::Running { transaction, .. }
             | TurnTransaction::Finalizing { transaction, .. } => transaction.todos = None,
-            TurnTransaction::Admitting(_) | TurnTransaction::Done(_) | TurnTransaction::Transitioning => {}
+            TurnTransaction::Admitting(_)
+            | TurnTransaction::Done(_)
+            | TurnTransaction::Transitioning => {}
         }
         let receipt = std::mem::replace(&mut self.input_submission, previous);
         match dispatch {
@@ -293,7 +295,9 @@ impl HarnessBroker {
                 }
                 // Status has its own document revision. Wake the editor without advancing
                 // the transcript or manufacturing a timeline operation.
-                let revision = self.presentation.lock()
+                let revision = self
+                    .presentation
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                     .revision();
                 let update = SessionUpdate::DocumentChanged {
@@ -304,9 +308,12 @@ impl HarnessBroker {
                         operation: Vec::new(),
                     },
                 };
-                let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Update(update))?;
+                let delivery =
+                    self.prepare_provider_delivery(AppliedProviderEvent::Update(update))?;
                 transaction.observation_publication_in_flight = true;
-                Ok(ForegroundAction::Effect(ForegroundJob::ObservationPublication(delivery)))
+                Ok(ForegroundAction::Effect(
+                    ForegroundJob::ObservationPublication(delivery),
+                ))
             }
             ForegroundSignal::Native(NativeForegroundSignal::ProviderEvent(observation)) => {
                 // Apply through the merged queue so queued session events with earlier native
@@ -459,7 +466,10 @@ impl HarnessBroker {
                 // turn has not committed yet, and an unlabelled exchange whose turn was
                 // interrupted reads as paused until it does. Resuming or closing the exchange,
                 // or the command's own release of a parked exchange, clears it.
-                transaction.state.interaction.collect(crate::exchange::ExchangeCollection::Settling);
+                transaction
+                    .state
+                    .interaction
+                    .collect(crate::exchange::ExchangeCollection::Settling);
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::CollectionFailed => {
@@ -652,8 +662,7 @@ impl HarnessBroker {
             })
             .map(|question| question.id.as_str().to_owned())
             .collect::<std::collections::BTreeSet<_>>();
-        let waits_changed =
-            exchange.update_question_waits(&awaited, self.clock.now_ms())?;
+        let waits_changed = exchange.update_question_waits(&awaited, self.clock.now_ms())?;
         if !required_input_stop {
             if !waits_changed {
                 return Ok(ForegroundAction::Wait);
@@ -701,19 +710,21 @@ impl HarnessBroker {
                 continue;
             }
             let root_thread_event = matches!(&observation,
-                OwnerObservation::Event(HarnessEvent::Native { event, scope, .. })
-                    if scope.owner() == transaction.state.scope.owner()
-                    && matches!(event.as_ref(), ProviderEvent::Thread {
-                        event: forge_provider_api::ThreadEvent::ContextUsage(_)
-                            | forge_provider_api::ThreadEvent::CompactionUpdated { turn_id: None, .. },
-                        ..
-                    }));
-            if root_thread_event || observation.scope().invocation().is_some_and(|scope| {
-                scope.exchange_id
-                    == forge_provider_api::ExchangeId::from(
-                        transaction.state.interaction.record().id.as_str(),
-                    )
-            }) {
+            OwnerObservation::Event(HarnessEvent::Native { event, scope, .. })
+                if scope.owner() == transaction.state.scope.owner()
+                && matches!(event.as_ref(), ProviderEvent::Thread {
+                    event: forge_provider_api::ThreadEvent::ContextUsage(_)
+                        | forge_provider_api::ThreadEvent::CompactionUpdated { turn_id: None, .. },
+                    ..
+                }));
+            if root_thread_event
+                || observation.scope().invocation().is_some_and(|scope| {
+                    scope.exchange_id
+                        == forge_provider_api::ExchangeId::from(
+                            transaction.state.interaction.record().id.as_str(),
+                        )
+                })
+            {
                 let delivery = self.apply_foreground_observation(transaction, observation)?;
                 transaction.observation_publication_in_flight = true;
                 return Ok(ForegroundAction::Effect(

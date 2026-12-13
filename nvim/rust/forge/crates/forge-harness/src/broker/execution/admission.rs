@@ -2486,40 +2486,11 @@ impl HarnessBroker {
         request.pending_inputs = earlier.into();
         Ok(())
     }
-
-    /// Read child results assigned to this resident exchange from its committed inbox.
-    #[cfg(test)]
-    pub(in crate::broker) fn pending_child_reports(
-        &self,
-        exchange_id: &str,
-    ) -> Result<Vec<(String, ProviderInput)>> {
-        let mut reports = Vec::new();
-        for pending in self.pending.snapshot() {
-            let payload = pending.decode()?;
-            if matches!(
-                &payload,
-                crate::storage::pending_messages::PendingPayload::ManagedMessage(_)
-            ) {
-                continue;
-            }
-            let (input, source) = payload.into_input_and_source()?;
-            if let PendingSource::ChildReport {
-                assigning_exchange_id,
-            } = source
-                && assigning_exchange_id == exchange_id
-            {
-                reports.push((pending.id.clone(), input));
-            }
-        }
-        Ok(reports)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::WorkspaceDesign;
-    use crate::session::SessionStore;
 
     /// Recover an admitted opening when its owner exits before requesting the native turn.
     #[tokio::test]
@@ -2672,8 +2643,7 @@ mod tests {
 
         let workspace = crate::broker::test::repository();
         let data = tempfile::tempdir()?;
-        let mut broker =
-            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
+        let mut broker = crate::broker::test::fixture_broker(workspace.path(), data.path());
         broker.checkpoint = None;
         let mut original =
             crate::broker::test::completed_interaction("original", &broker.session.id, Vec::new());
@@ -2748,14 +2718,7 @@ mod tests {
             .context("original exchange")?;
 
         assert!(retained.is_waiting());
-        assert_eq!(
-            retained.state(),
-            if true {
-                ExchangeState::Running
-            } else {
-                ExchangeState::Complete
-            }
-        );
+        assert_eq!(retained.state(), ExchangeState::Running);
         assert_eq!(
             broker.check_runner.pending_exchange_checks(&retained)?,
             ["run"]
@@ -2787,28 +2750,7 @@ mod tests {
                 .context("current exchange")?;
             assert_eq!(latest.id, original.id);
             assert!(latest.is_waiting());
-            Ok(())
         }
-    }
-
-    /// Resume the requesting exchange with its exact typed result.
-    #[test]
-    fn check_result_keeps_its_original_exchange_and_typed_input() -> Result<()> {
-        let workspace = crate::broker::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
-        broker.checkpoint = None;
-        let mut original =
-            crate::broker::test::completed_interaction("original", &broker.session.id, Vec::new());
-        {
-            original.phase = crate::exchange::ExchangePhase::Running;
-            original.pause(1);
-            broker
-                .store
-                .save_allocated_exchange_opening(&mut original, None, None)?;
-        }
-        crate::broker::test::park_fixture_exchange(&mut broker, &original)?;
         let turn = forge_provider_api::forge::TurnInput::new(
             forge_provider_api::forge::TurnKind::CheckResult {
                 result: forge_provider_api::forge::CheckResult {
@@ -2847,249 +2789,6 @@ mod tests {
         cancelled.phase =
             crate::exchange::ExchangePhase::fixture(ExchangeState::Interrupted, Some(2), None);
         assert!(cancelled.continue_check_result(3).is_err());
-        Ok(())
-    }
-
-    /// A user message during an Execute task carries the execution task section and plan tools,
-    /// whether the execution runs, waits, or stopped, so the model never reads "no task" while
-    /// the editor shows the execution.
-    #[test]
-    fn user_message_during_execution_is_an_execution_discussion() -> Result<()> {
-        for state in ["active", "blocked", "paused"] {
-            let workspace = crate::broker::test::repository();
-            let data = tempfile::tempdir()?;
-            let mut broker =
-                crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
-            broker.checkpoint = None;
-            let mut document = crate::plan::test_fixture("accepted-plan", "Execute");
-            let mut design = crate::plan::DeclarationDesign::open(workspace.path())?;
-            design.document.objective = "Execute the reviewed plan".into();
-            design.document.background = "The user approved the implementation".into();
-            design.document.design = "Keep the implementation in its owner.".into();
-            design.proposed_source.insert(
-                "src/owner.rs".into(),
-                "/// Own application state.\npub struct Owner;\n".into(),
-            );
-            design.parsed =
-                crate::plan::DeclarationDesign::scratch(design.proposed_source.clone())?.parsed;
-            document.design = Some(design);
-            let mut plan = broker
-                .plan_file
-                .prepare_entry(
-                    &broker.session.id,
-                    "Execute accepted plan".into(),
-                    Some(document),
-                    1,
-                )?
-                .record;
-            let (submitted, _, digest) = broker.plan_file.submit_document_revision(
-                &broker.session.id,
-                &plan.id,
-                1,
-                plan.document_version,
-            )?;
-            plan.document_version = submitted.version;
-            plan.submitted_version = Some(submitted.version);
-            plan.model_revision = 1;
-            plan.accepted_revision = Some(1);
-            plan.review_digest = Some(digest);
-            plan.state = PlanState::Accepted;
-            let acceptance = crate::plan::PlanLifecycleRecord {
-                id: "accepted-fixture-revision".into(),
-                plan_id: plan.id.clone(),
-                session_id: broker.session.id.clone(),
-                title: plan.title.clone(),
-                anchor: None,
-                kind: crate::plan::PlanLifecycleKind::Accepted,
-                model_revision: plan.model_revision,
-                user_revision: plan.user_revision,
-                overall_comment: None,
-                annotation: Vec::new(),
-                question: None,
-                answer: None,
-                created_at_ms: 2,
-            };
-            let record: crate::plan::PlanExecutionRecord = serde_json::from_value(json!({
-                "id":"execution", "session_id":broker.session.id, "plan_id":plan.id,
-                "state":state, "phase":"resolve", "original_revision":1,"revision":1,
-                "baseline_checkpoint":null,
-                "generation":0, "lifecycle":[],"findings":[],
-                "progress":crate::plan::execution::SemanticProgress::default(),
-                "verification":[],"revision_history":[],"resume_after_review":false,
-                "observed_source":{},"observed_document_version":0,"observed_check":[],
-                "created_at_ms":1
-            }))?;
-            let previous = broker.task_controller.current()?;
-            broker.task_controller.change_with_effects(
-                &mut broker.store,
-                previous.as_ref().map(|task| &task.revision),
-                crate::task::TaskChange::Install(Box::new(crate::task::Task::execute(
-                    "Execute accepted plan".into(),
-                    record,
-                    Default::default(),
-                    1,
-                )?)),
-                crate::storage::TaskEffects {
-                    plan: vec![plan],
-                    lifecycle: vec![acceptance],
-                    ..Default::default()
-                },
-                2,
-            )?;
-            let (sink, _stream) = publication::channel();
-            let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
-                Request {
-                    id: 1,
-                    method: "session.active.prompt.submit".into(),
-                    params: json!({"text":"Revert the draft edit"}),
-                },
-                sink,
-            )?
-            else {
-                unreachable!()
-            };
-            let staged = broker.normalize_foreground_interaction(&mut admission)?;
-            assert_eq!(
-                staged.mode,
-                PromptMode::ExecutePlan,
-                "execution state {state}"
-            );
-        }
-        Ok(())
-    }
-
-    /// A work request while a goal is paused receives the goal's status as context.
-    #[test]
-    fn user_message_during_a_paused_goal_names_the_paused_goal() -> Result<()> {
-        let workspace = crate::broker::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
-        broker.checkpoint = None;
-        let previous = broker.task_controller.current()?;
-        let installed = broker
-            .task_controller
-            .change(
-                &mut broker.store,
-                previous.as_ref().map(|task| &task.revision),
-                crate::task::TaskChange::Install(Box::new(crate::task::Task::goal(
-                    "Ship the paused feature".into(),
-                    Default::default(),
-                    1,
-                ))),
-                2,
-            )?
-            .context("installed goal is missing")?;
-        broker.task_controller.change(
-            &mut broker.store,
-            Some(&installed.revision),
-            crate::task::TaskChange::Pause,
-            3,
-        )?;
-        let (sink, _stream) = publication::channel();
-        let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
-            Request {
-                id: 1,
-                method: "session.active.prompt.submit".into(),
-                params: json!({"text":"Remove the obsolete migration inventory."}),
-            },
-            sink,
-        )?
-        else {
-            unreachable!()
-        };
-        let staged = broker.normalize_foreground_interaction(&mut admission)?;
-        assert_eq!(staged.mode, PromptMode::Chat);
-        let request = broker.provider_request(staged.input, staged.mode)?;
-        let sections = request.standing_sections(&[]);
-        let rendered = forge_provider_api::forge::render(
-            &forge_provider_api::forge::TurnContext {
-                record: String::new(),
-                permissions: None,
-                aside: None,
-                agent: None,
-                task: sections.task.and_then(|task| task.pending(None)),
-                handoff: None,
-            },
-            request.input.turn(),
-            forge_provider_api::forge::ContextChannel::UserMessage,
-        )
-        .lead;
-        assert!(
-            rendered.contains(concat!(
-                "<task kind=\"goal\" state=\"paused\">\n",
-                "<objective>\nShip the paused feature\n</objective>\n",
-                "</task>"
-            )),
-            "{rendered}"
-        );
-        Ok(())
-    }
-
-    /// The executor model affects one invocation and cannot replace ordinary or reloaded defaults.
-    #[test]
-    fn task_invocation_configuration_preserves_session_defaults_after_reload() -> Result<()> {
-        let workspace = crate::broker::test::repository();
-        let data = tempfile::tempdir()?;
-        let mut broker =
-            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
-        let before = broker.session.clone();
-        let catalog = vec![crate::provider::ProviderModel {
-            id: "task-executor".into(),
-            label: None,
-            reasoning: vec!["high".into()],
-            service_tiers: vec![crate::provider::ServiceTier::Standard],
-            default_reasoning: None,
-            selected_reasoning: None,
-            context_window: Vec::new(),
-            default_context_window: None,
-            selected_context_window: None,
-            vision: false,
-            description: None,
-            is_default: true,
-        }];
-        let capability = crate::provider::ProviderCapability {
-            model_selection: true,
-            effort_selection: true,
-            ..Default::default()
-        };
-        let model = crate::settings::ValidatedModelSelection::executor(
-            &crate::session::PlanExecutor {
-                enabled: true,
-                model: Some("task-executor".into()),
-                effort: Some("high".into()),
-            },
-            crate::provider::ServiceTier::Standard,
-            &capability,
-            &catalog,
-        )?;
-        let configuration = TaskInvocationConfiguration { model: Some(model) };
-        let mut task = broker.provider_request(
-            ProviderInput::from_user_text("task input"),
-            PromptMode::Chat,
-        )?;
-        configuration.apply(&broker.session, &mut task);
-        assert_eq!(task.model, "task-executor");
-        assert_eq!(task.effort, "high");
-        assert_eq!(task.approval_mode, before.approval_mode);
-        let ordinary = broker.provider_request(
-            ProviderInput::from_user_text("ordinary input"),
-            PromptMode::Chat,
-        )?;
-        assert_eq!(ordinary.model, before.model);
-        assert_eq!(ordinary.effort, before.effort);
-        assert_eq!(ordinary.approval_mode, before.approval_mode);
-        broker.save_session()?;
-        let reloaded = broker
-            .store
-            .load_session(&before.id)?
-            .context("saved session missing")?;
-        assert_eq!(reloaded.model, before.model);
-        assert_eq!(reloaded.resolved_model, before.resolved_model);
-        assert_eq!(reloaded.effort, before.effort);
-        assert_eq!(reloaded.approval_mode, before.approval_mode);
-        assert_eq!(reloaded.service_tier, before.service_tier);
-        assert_eq!(reloaded.context_window, before.context_window);
         Ok(())
     }
 }

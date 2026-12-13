@@ -83,82 +83,6 @@ async fn published_answers(
     }
 }
 
-/// Answers must commit headlessly while compatibility execution/control/broker lanes are occupied.
-#[tokio::test(start_paused = true)]
-async fn plan_answers_commit_under_owner_and_replay_original_publication() -> Result<()> {
-    let (_root, controller, request) = fixture().await?;
-    let (sink, output) = question_output(&controller).await?;
-    let execution = controller.coordinator.execution.acquire().await?;
-    let control = controller
-        .coordinator
-        .control
-        .clone()
-        .acquire_owned()
-        .await?;
-    let broker = controller.broker.lock().await;
-    let events = controller.exchange_owner.question_events();
-    let first = tokio::time::timeout(
-        OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            request.clone(),
-        )?),
-    )
-    .await
-    .context("the owner did not commit the first plan answer")??;
-    let first_update = first.notification_payload()?;
-    let first = serde_json::to_value(first)?;
-    let mut newer = request.clone();
-    newer["operation_id"] = json!("newer-plan-answer");
-    newer["answer_order"] = json!(["view", 2]);
-    newer["response"] = json!({"kind":"other","text":"Extend the public API"});
-    let second_update = tokio::time::timeout(
-        OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(newer)?),
-    )
-    .await
-    .context("the owner did not commit the newer plan answer")??
-    .notification_payload()?;
-    let replay = tokio::time::timeout(
-        OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            request.clone(),
-        )?),
-    )
-    .await
-    .context("the owner did not replay the original plan answer")??;
-    assert_eq!(serde_json::to_value(replay)?, first);
-    let plan = SqliteStore::read_only(&controller.data_root)?
-        .load_plan("owner-plan")?
-        .unwrap();
-    let answers = plan.elicitation.unwrap();
-    assert_eq!(answers.answer_revision, 2);
-    assert_eq!(
-        serde_json::to_value(&answers.answer[0].response)?,
-        json!({"kind":"other","text":"Extend the public API"})
-    );
-    let mut conflict = request;
-    conflict["response"] = json!({"kind":"other","text":"Different retry content"});
-    assert!(matches!(
-        events
-            .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(conflict)?)
-            .await,
-        Err(crate::exchange::QuestionEventError::PlanAnswer(
-            crate::plan::PlanQuestionAnswerError::IdentityConflict
-        ))
-    ));
-    drop(broker);
-    drop(control);
-    drop(execution);
-    assert_eq!(
-        published_answers(&controller, &sink, output).await?,
-        [first_update, second_update]
-    );
-    tokio::time::timeout(OWNER_TEST_BOUND, controller.finish_exchange_owner())
-        .await
-        .context("the plan question owner did not finish shutdown")??;
-    Ok(())
-}
-
 /// Failure at the retained publication or receipt boundary rolls back the answer and task update.
 #[tokio::test(start_paused = true)]
 async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Result<()> {
@@ -212,20 +136,58 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     );
     let receipt_count: i64 = database.query_row(receipts, [session], |row| row.get(0))?;
     assert_eq!(receipt_count, 0);
-    let update = tokio::time::timeout(
+    let first = tokio::time::timeout(
         OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(request)?),
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
+            request.clone(),
+        )?),
     )
     .await
-    .context("the owner did not retry the failed plan answer")??
+    .context("the owner did not commit the first plan answer")??;
+    let first_update = first.notification_payload()?;
+    let first = serde_json::to_value(first)?;
+    let mut newer = request.clone();
+    newer["operation_id"] = json!("newer-plan-answer");
+    newer["answer_order"] = json!(["view", 2]);
+    newer["response"] = json!({"kind":"other","text":"Extend the public API"});
+    let second_update = tokio::time::timeout(
+        OWNER_TEST_BOUND,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(newer)?),
+    )
+    .await
+    .context("the owner did not commit the newer plan answer")??
     .notification_payload()?;
+    let replay = tokio::time::timeout(
+        OWNER_TEST_BOUND,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
+            request.clone(),
+        )?),
+    )
+    .await
+    .context("the owner did not replay the original plan answer")??;
+    assert_eq!(serde_json::to_value(replay)?, first);
     let plan = SqliteStore::read_only(&controller.data_root)?
         .load_plan("owner-plan")?
         .unwrap();
-    assert_eq!(plan.elicitation.unwrap().answer_revision, 1);
+    let answers = plan.elicitation.unwrap();
+    assert_eq!(answers.answer_revision, 2);
+    assert_eq!(
+        serde_json::to_value(&answers.answer[0].response)?,
+        json!({"kind":"other","text":"Extend the public API"})
+    );
+    let mut conflict = request;
+    conflict["response"] = json!({"kind":"other","text":"Different retry content"});
+    assert!(matches!(
+        events
+            .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(conflict)?)
+            .await,
+        Err(crate::exchange::QuestionEventError::PlanAnswer(
+            crate::plan::PlanQuestionAnswerError::IdentityConflict
+        ))
+    ));
     assert_eq!(
         published_answers(&controller, &sink, output).await?,
-        [update]
+        [first_update, second_update]
     );
     tokio::time::timeout(OWNER_TEST_BOUND, controller.finish_exchange_owner())
         .await

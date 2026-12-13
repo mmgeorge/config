@@ -771,72 +771,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn queued_input_and_steering_are_acknowledged_without_recovering_live_drafts()
-    -> anyhow::Result<()> {
-        use super::super::command::ExecuteCommandError;
-        use super::super::owner::ExchangeOwner;
-        use forge_protocol::message::SessionEvent;
-
-        let root = tempfile::tempdir()?;
-        let input_queue_before = input_queue(root.path())?;
-        let (owner, unpolled_driver) = ExchangeOwner::channel(root.path(), "session")?;
-        let journal = CommandJournal::open(root.path(), "session")?;
-        let (output, mut frames) = forge_protocol::outbound::channel();
-        let mut queued = operation();
-        let file = root.path().join("note.txt");
-        std::fs::write(&file, "retained attachment")?;
-        let attachment = file.clone();
-        let InputAction::Submit { message } = &mut queued.action else {
-            unreachable!("fixture submits a queued input");
-        };
-        message.attachments.push(serde_json::to_value(&attachment)?);
-        let queued = CommandRequest::from_input(queued)?;
-        let steer = CommandRequest::from_steering(serde_json::json!({
-            "operation_id": "steer-command", "input_id": "steer", "text": "new detail"
-        }))?;
-
-        for (request, input, sequence) in [
-            (&queued, "input", 1_u64),
-            (&steer, "steer", 2),
-            (&queued, "input", 1),
-        ] {
-            let mut completion =
-                std::pin::pin!(owner.execute_identified(request.clone(), output.clone()));
-            assert!(futures_util::poll!(completion.as_mut()).is_pending());
-            let receipt: SessionEvent = serde_json::from_slice(frames.try_recv()?.bytes())?;
-            assert_eq!(receipt.session_id, "session");
-            assert_eq!(receipt.event, "input_received");
-            assert_eq!(
-                receipt.payload,
-                serde_json::json!({
-                    "operation_id": request.id.as_str(), "id": input, "sequence": sequence
-                })
-            );
-            let retained = journal.lookup(&request.id)?.unwrap();
-            assert_eq!(retained.sequence, sequence);
-            assert!(matches!(retained.state, CommandState::Queued { .. }));
-        }
-        let conflict = CommandRequest::from_steering(serde_json::json!({
-            "operation_id": "steer-command", "input_id": "steer", "text": "different text"
-        }))?;
-        assert!(matches!(
-            owner.execute_identified(conflict, output).await,
-            Err(ExecuteCommandError::IdentityConflict)
-        ));
-        assert!(frames.try_recv().is_err());
-        assert!(input_queue_before.snapshot()?.messages.is_empty());
-        {
-            drop(unpolled_driver);
-            drop(owner);
-            drop(journal);
-            drop(input_queue_before);
-            let reopened = input_queue(root.path())?.snapshot()?;
-            assert!(reopened.messages.is_empty());
-        }
-        Ok(())
-    }
-
     /// Commit acceptance and completion together; duplicate identity cannot change the request.
     #[test]
     fn input_acceptance_and_command_completion_share_one_commit() -> anyhow::Result<()> {
@@ -876,10 +810,19 @@ mod tests {
             CommandState::Active { revision: 2, .. }
         ));
         assert!(input.snapshot()?.messages.is_empty());
-        let recovered = input_queue(root.path())?.snapshot()?;
-        assert!(recovered.messages.is_empty());
         database.execute_batch("DROP TRIGGER refuse_input_commit")?;
-        let update = input.apply(operation)?;
+
+        // A late failure from the old owner must not resolve the new request.
+        let mut previous = journal;
+        let mut journal = CommandJournal::begin_owner(root.path(), "session")?;
+        previous.finish(&request.id, Err(CommandFailure::Interrupted))?;
+        assert!(journal.lookup(&request.id)?.is_none());
+        let input = input_queue(root.path())?;
+        assert!(input.snapshot()?.messages.is_empty());
+        let admitted = journal.admit(&request)?;
+        let mut queued = journal.lookup(&request.id)?.unwrap();
+        journal.start(&mut queued)?;
+        let update = input.apply(operation.clone())?;
         let submitted = update.upsert.first().unwrap();
         let record = journal.lookup(&request.id)?.unwrap();
         let completed = record.completion().unwrap().unwrap();
@@ -896,56 +839,14 @@ mod tests {
         let replay = journal.admit(&request)?;
         assert_eq!(replay.sequence, admitted.sequence);
         assert!(replay.completed);
-        Ok(())
-    }
 
-    /// A replacement owner never inherits a previous command's identity or result.
-    #[test]
-    fn restart_recovery_never_replays_an_active_command() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let _input = input_queue(root.path())?;
-        let request = CommandRequest::from_input(operation())?;
-        let mut previous = CommandJournal::begin_owner(root.path(), "session")?;
-        previous.admit(&request)?;
-        let mut queued = previous.lookup(&request.id)?.unwrap();
-        previous.start(&mut queued)?;
-        let mut journal = CommandJournal::begin_owner(root.path(), "session")?;
-        assert!(journal.lookup(&request.id)?.is_none());
-        previous.finish(&request.id, Err(CommandFailure::Interrupted))?;
-        assert!(journal.lookup(&request.id)?.is_none());
-        assert!(!journal.admit(&request)?.completed);
-        Ok(())
-    }
-
-    #[test]
-    fn replacement_keeps_committed_input_but_expires_its_command_result() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        // A new owner forgets the command result but preserves its accepted input.
+        let mut next = CommandJournal::begin_owner(root.path(), "session")?;
+        assert!(!next.admit(&request)?.completed);
+        let mut queued = next.lookup(&request.id)?.unwrap();
+        next.start(&mut queued)?;
         let input = input_queue(root.path())?;
-        let operation = operation();
-        let request = CommandRequest::from_input(operation.clone())?;
-        let mut previous = CommandJournal::begin_owner(root.path(), "session")?;
-        previous.admit(&request)?;
-        let mut admitted = previous.lookup(&request.id)?.unwrap();
-        previous.start(&mut admitted)?;
-        input.apply(operation.clone())?;
-        assert!(
-            previous
-                .lookup(&request.id)?
-                .unwrap()
-                .completion()
-                .is_some()
-        );
-        drop(input);
-        drop(previous);
-
-        let mut replacement = CommandJournal::begin_owner(root.path(), "session")?;
-        assert!(replacement.lookup(&request.id)?.is_none());
-        let input = input_queue(root.path())?;
-        assert!(!replacement.admit(&request)?.completed);
-        let mut admitted = replacement.lookup(&request.id)?.unwrap();
-        replacement.start(&mut admitted)?;
-        let replay = input.apply(operation)?;
-        assert!(replay.error.is_none());
+        assert!(input.apply(operation)?.error.is_none());
         assert_eq!(input.snapshot()?.messages.len(), 1);
         Ok(())
     }

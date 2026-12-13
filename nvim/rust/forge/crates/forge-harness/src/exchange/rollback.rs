@@ -545,132 +545,6 @@ fn digest(value: &impl Serialize) -> Result<String, RollbackFailure> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn edit_stats_distinguish_changed_empty_and_missing_comparisons() {
-        use forge_diff::patch::PatchStats;
-
-        let mut exchange = finished_exchange("edited", 1);
-        assert_eq!(captured_edit_stats(&exchange), None);
-
-        exchange.checkpoint_before = Some("before".into());
-        exchange.checkpoint_after = Some("after".into());
-        exchange.checkpoint_diff_text = Some(String::new());
-        assert_eq!(
-            captured_edit_stats(&exchange),
-            Some(PatchStats {
-                file_count: 0,
-                additions: 0,
-                deletions: 0,
-            })
-        );
-
-        exchange.checkpoint_diff_text = Some(
-            concat!(
-                "diff --git a/manifest.json b/manifest.json\n",
-                "--- a/manifest.json\n+++ b/manifest.json\n",
-                "@@ -1,2 +1,3 @@\n-old\n+new\n+extra\n context\n",
-                "diff --git a/main.js b/main.js\n",
-                "old mode 100644\nnew mode 100755\n",
-            )
-            .into(),
-        );
-        assert_eq!(
-            captured_edit_stats(&exchange),
-            Some(PatchStats {
-                file_count: 2,
-                additions: 2,
-                deletions: 1,
-            })
-        );
-    }
-
-    /// Reject replacement even when the persisted preview identity is unchanged.
-    #[test]
-    fn preview_token_rejects_changed_history() {
-        let mut preview = preview();
-        let token = PreparedRollbackToken::capture(&preview).unwrap();
-        token.validate(&preview).unwrap();
-        preview.exchange_ids.push("later".into());
-        assert!(matches!(
-            token.validate(&preview),
-            Err(RollbackFailure::StaleAuthority)
-        ));
-    }
-
-    /// A provider that rewinds only to a recorded checkpoint cannot roll back the first
-    /// interaction, and the exchange list names that refusal on the first exchange alone, before
-    /// any preparation or confirmation.
-    #[test]
-    fn checkpoint_only_rewind_refuses_the_first_interaction() {
-        let exchanges = vec![
-            finished_exchange("first", 1),
-            finished_exchange("second", 2),
-        ];
-        let capability = crate::provider::ProviderCapability {
-            native_conversation_rewind: true,
-            conversation_rewind_requires_checkpoint: true,
-            ..Default::default()
-        };
-        let provider = RewindProvider {
-            label: "Claude Code",
-            capability: &capability,
-            native_history: true,
-            newest_session_compaction_ms: None,
-        };
-        assert!(matches!(
-            rewind_target(&exchanges, 1, &provider),
-            Ok(Some(Some(checkpoint))) if checkpoint == "checkpoint-first"
-        ));
-        let refusal = rewind_target(&exchanges, 0, &provider).unwrap_err();
-        assert_eq!(refusal.code(), "rollback_unsupported");
-        let review = ExchangeRollbackReview::list(0, exchanges, &[], &provider);
-        assert_eq!(review[0].rollback_unavailable, Some(refusal.to_string()));
-        assert_eq!(review[1].rollback_unavailable, None);
-
-        let rewinds_to_start = crate::provider::ProviderCapability {
-            conversation_rewind_requires_checkpoint: false,
-            ..capability.clone()
-        };
-        let provider = RewindProvider {
-            capability: &rewinds_to_start,
-            ..provider
-        };
-        let exchanges = vec![finished_exchange("first", 1)];
-        assert!(matches!(
-            rewind_target(&exchanges, 0, &provider),
-            Ok(Some(None))
-        ));
-    }
-
-    #[test]
-    fn rewind_refuses_to_keep_a_stop_without_a_native_boundary() {
-        let mut stopped = finished_exchange("stopped", 2);
-        stopped.stop_unrecorded_provider_work = true;
-        let exchanges = vec![
-            finished_exchange("first", 1),
-            stopped,
-            finished_exchange("third", 3),
-        ];
-        let capability = crate::provider::ProviderCapability {
-            native_conversation_rewind: true,
-            ..Default::default()
-        };
-        let provider = RewindProvider {
-            label: "mock",
-            capability: &capability,
-            native_history: true,
-            newest_session_compaction_ms: None,
-        };
-
-        let refusal = rewind_target(&exchanges, 2, &provider).unwrap_err();
-        assert_eq!(refusal.code(), "rollback_unsupported");
-        assert!(refusal.to_string().contains("interaction 2"));
-        assert!(matches!(
-            rewind_target(&exchanges, 1, &provider),
-            Ok(Some(Some(checkpoint))) if checkpoint == "checkpoint-first"
-        ));
-    }
-
     /// A provider whose compaction replaces the native history before it cannot resume at an
     /// earlier checkpoint, so the exchange list marks every rollback that would keep only
     /// pre-compaction history unavailable before confirmation, and preparation refuses it.
@@ -767,78 +641,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             [true, false, false, false]
         );
-    }
 
-    /// Rolling back a task start names the command that started it, so the composer receives
-    /// `/goal <objective>` or `/plan <request>`; a plan's title is only the request's first line,
-    /// so the request comes from the plan the start opened.
-    #[test]
-    fn task_starts_name_the_command_a_rollback_returns() {
-        let task_start = |id: &str, ordinal: u64, kind: crate::task::TaskKind, title: &str| {
-            let mut exchange = finished_exchange(id, ordinal);
-            exchange.created_at_ms = ordinal as i64 * 10;
-            exchange.opening = crate::exchange::ExchangeOpening::TaskStarted {
-                start: crate::exchange::TaskStart {
-                    kind,
-                    title: title.into(),
-                },
-            };
-            exchange
-        };
-        let plan = |id: &str, request: &str, created_at_ms: i64| -> crate::plan::PlanRecord {
-            serde_json::from_value(serde_json::json!({
-                "id": id, "session_id": "session", "request": request, "state": "cancelled",
-                "working_path": "plan.json", "model_revision": 0, "user_revision": 0,
-                "created_at_ms": created_at_ms, "updated_at_ms": created_at_ms,
-            }))
-            .unwrap()
-        };
-        let exchanges = vec![
-            finished_exchange("prompt", 1),
-            task_start("goal", 2, crate::task::TaskKind::Goal, "Port the parser"),
-            task_start("plan", 3, crate::task::TaskKind::Plan, "Add moneyHalve"),
-            task_start(
-                "execution",
-                4,
-                crate::task::TaskKind::Implement,
-                "Add moneyHalve",
-            ),
-        ];
-        let plan_list = vec![
-            plan("earlier", "Add moneyAllocate", 5),
-            plan(
-                "current",
-                "Add moneyHalve
-Keep the rounding rule.",
-                29,
-            ),
-        ];
-        let capability = crate::provider::ProviderCapability {
-            native_conversation_rewind: true,
-            ..Default::default()
-        };
-        let provider = RewindProvider {
-            label: "Codex",
-            capability: &capability,
-            native_history: true,
-            newest_session_compaction_ms: None,
-        };
-        let review = ExchangeRollbackReview::list(0, exchanges, &plan_list, &provider);
-        assert_eq!(
-            review
-                .iter()
-                .map(|entry| entry.task_command.as_deref())
-                .collect::<Vec<_>>(),
-            [
-                None,
-                Some("/goal Port the parser"),
-                Some(
-                    "/plan Add moneyHalve
-Keep the rounding rule."
-                ),
-                None,
-            ]
-        );
+        let mut stopped = fixture();
+        stopped[1].stop_unrecorded_provider_work = true;
+        let refusal = rewind_target(&stopped, 2, &crosses).unwrap_err();
+        assert_eq!(refusal.code(), "rollback_unsupported");
+        assert!(refusal.to_string().contains("interaction 2"));
+        assert!(matches!(
+            rewind_target(&stopped, 1, &crosses),
+            Ok(Some(Some(checkpoint))) if checkpoint == "checkpoint-first"
+        ));
     }
 
     /// Build a finished primary exchange whose provider turn reported `checkpoint-<id>`.
@@ -860,19 +672,5 @@ Keep the rounding rule."
         );
         exchange.provider_checkpoint_id = Some(format!("checkpoint-{id}"));
         exchange
-    }
-
-    /// Create file-free authority for deterministic comparison.
-    fn preview() -> RestorePreview {
-        RestorePreview {
-            id: "preview".into(),
-            session_id: "session".into(),
-            workspace: "workspace".into(),
-            head: "head".into(),
-            path: Vec::new(),
-            warning: Vec::new(),
-            exchange_ids: vec!["exchange".into()],
-            recovery_of: None,
-        }
     }
 }

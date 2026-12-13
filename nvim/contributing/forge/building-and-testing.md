@@ -39,6 +39,23 @@ Explain what failure the check catches. Avoid exposing internals just to move
 a test. When replacing several cases with one scenario, preserve the distinct
 failure paths and check that the scenario would fail for each regression.
 
+Put native protocol scenarios in the adapter's own `tests/` directory. Drive
+the real adapter through its [transport boundary](architecture/providers.md#transport-ownership)
+and send native frames from a local peer. Check both the outgoing requests
+and the normalized events that reach Harness.
+
+For host behavior, use the service client in `forge-harness-service/tests/service/`.
+Use `send` and `response` to separate dispatch from reply collection. The client
+preserves interleaved frames for `frame` or `wait_for_frame`. Use
+`forge_provider_fixtures::held_provider` to obtain a started turn, issue
+callbacks through its request and send activity through its scoped writer.
+Wait for the relevant editor event or saved record before releasing the next
+operation. Sending an event alone does not establish that Harness applied it.
+
+To hold or cancel an explicit command check, supply a `CheckCommandExecutor`
+as in `tests/service/checks.rs`. Leave admission, cancellation, collection
+and delivery to the real supervisor. Never run a configured command in a test.
+
 Lua tests that launch Forge require a current executable. Run `lua-host-test`
 after the final build. Forge does not start the build implicitly. `lua-test`
 runs without a host build and can be used during implementation.

@@ -2479,53 +2479,6 @@ mod test {
         Ok(())
     }
 
-    /// A discovery process that cannot answer leaves the command to the user instead of denying
-    /// it, while a command that analysis rejects is still denied.
-    #[test]
-    fn unavailable_discovery_asks_while_rejected_commands_deny() {
-        use forge_shell::resolution::ResolutionFailure;
-        use forge_shell::shell::{CommandAnalysisFailure, CommandShell};
-        let notice = super::command_precheck(
-            CommandShell::PowerShell,
-            Err(ResolutionFailure::DiscoveryUnavailable(
-                "PowerShell discovery launch failed: Access is denied. (os error 5)".into(),
-            )),
-        )
-        .unwrap()
-        .expect("unchecked command carries a notice");
-        assert!(
-            notice.contains("could not pre-check") && notice.contains("os error 5"),
-            "{notice}"
-        );
-        assert_eq!(
-            super::command_precheck(CommandShell::PowerShell, Ok(())).unwrap(),
-            None
-        );
-        for failure in [
-            CommandAnalysisFailure::UnresolvedCommands(vec!["%ad".into()]),
-            CommandAnalysisFailure::Syntax,
-        ] {
-            let error =
-                super::command_precheck(CommandShell::PowerShell, Err(failure.clone().into()))
-                    .unwrap_err();
-            assert_eq!(error.failure, failure);
-        }
-    }
-
-    /// The approval shows the command that runs, including a launcher followed by more commands.
-    #[test]
-    fn command_approval_shows_the_whole_command_after_a_launcher() {
-        let command = r#"nu -c "sleep 45sec"; "exit code: $LASTEXITCODE""#;
-        let item = super::approval_item(
-            &PermissionTarget::Command {
-                command: command.into(),
-                shell: Some(forge_shell::shell::CommandShell::PowerShell),
-            },
-            0,
-        );
-        assert_eq!(item.detail, command);
-    }
-
     fn normalized_permission(id: &str, target_list: Vec<PermissionTarget>) -> PermissionRequest {
         PermissionRequest {
             id: id.into(),
@@ -2549,74 +2502,6 @@ mod test {
             panic!("expected requested approval");
         };
         request
-    }
-
-    #[tokio::test]
-    async fn retained_child_uses_the_committed_write_scope_for_each_request() -> Result<()> {
-        use crate::session::{AccessPolicy, WriteScope};
-
-        let root = tempfile::tempdir()?;
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace)?;
-        let coordinator =
-            PermissionCoordinator::load(root.path().join("permissions.json"), &workspace)?;
-        let owner = crate::provider::ThreadOwner::root("write-scope-session");
-        let child = owner
-            .thread_id()
-            .child(&forge_provider_api::AgentId::new("retained")?)?;
-        let scope = InvocationScope::new(child.clone(), "child-input");
-        let address = TurnAddress {
-            thread_id: child,
-            turn_id: scope.turn_id()?,
-            scope: scope.clone(),
-        };
-        coordinator.directory_by_scope.lock().unwrap().insert(
-            scope,
-            Arc::new(DirectoryPolicy {
-                amendment: None,
-                access: AccessPolicy {
-                    write_access: WriteScope::Full,
-                    ..Default::default()
-                },
-                root_write_scope: Some(coordinator.root_write_scope(owner.session_id().as_str())),
-                workspace,
-                session_id: owner.session_id().as_str().into(),
-                settings_root: None,
-            }),
-        );
-        let write = || {
-            normalized_permission(
-                "same-write",
-                vec![PermissionTarget::Write {
-                    path: root
-                        .path()
-                        .join("outside.txt")
-                        .to_string_lossy()
-                        .into_owned(),
-                }],
-            )
-        };
-        assert_eq!(
-            coordinator
-                .authorize(ApprovalMode::Deny, write(), Some(address.clone()), None)
-                .await?,
-            ApprovalResolution::AllowOnce
-        );
-        coordinator.apply_write_scope(owner.session_id().as_str(), WriteScope::Workspace);
-        assert_eq!(
-            coordinator
-                .authorize(ApprovalMode::Deny, write(), Some(address.clone()), None)
-                .await?,
-            ApprovalResolution::DenyMode
-        );
-        coordinator.apply_write_scope(owner.session_id().as_str(), WriteScope::Off);
-        assert_eq!(
-            coordinator
-                .authorize(ApprovalMode::Allow, write(), Some(address), None)
-                .await?,
-            ApprovalResolution::DenyPolicy
-        );
-        Ok(())
     }
 
     #[tokio::test]
@@ -2908,7 +2793,23 @@ mod test {
     }
 
     #[test]
-    fn command_choices_distinguish_exact_invocations_from_subcommand_rules() {
+    fn command_choices_require_unambiguous_invocations() {
+        let item = approval_item(
+            &PermissionTarget::Command {
+                command: "cargo --version; & $secret".into(),
+                shell: None,
+            },
+            0,
+        );
+        assert_eq!(item.detail, "cargo --version; & $secret");
+        assert_eq!(
+            item.choice_list
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["allow_once", "deny_once", "cancel"]
+        );
+
         for (command, shell, suffix, pattern) in [
             (
                 "copilot --version",
@@ -2940,25 +2841,6 @@ mod test {
                 assert_eq!(choice.rule_list, [(CATEGORY_BASH.into(), pattern.into())]);
             }
         }
-    }
-
-    #[test]
-    fn ambiguous_commands_never_offer_partial_persistent_rules() {
-        let item = approval_item(
-            &PermissionTarget::Command {
-                command: "cargo --version; & $secret".into(),
-                shell: None,
-            },
-            0,
-        );
-        assert_eq!(item.detail, "cargo --version; & $secret");
-        assert_eq!(
-            item.choice_list
-                .iter()
-                .map(|choice| choice.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["allow_once", "deny_once", "cancel"]
-        );
     }
 
     /// An Allow mode change leaves an expired request to its timeout owner.

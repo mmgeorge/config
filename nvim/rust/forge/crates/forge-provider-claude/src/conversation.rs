@@ -9,7 +9,7 @@
 //! records the fork targets that have run no turn, whose copied history ends in the note that
 //! materialized them, and `launch_conversation` resumes such a target before that note.
 
-use super::process::{ClaudeLauncher, LaunchSpec, McpConfig, SessionStart};
+use super::process::{ClaudeCommand, ClaudeLauncher, LaunchSpec, McpConfig, SessionStart};
 use super::session::ClaudeSessionState;
 use super::transport::{ClaudeTransport, FrameHandler, TransportFailure};
 use super::wire::content::InputBlock;
@@ -852,7 +852,11 @@ async fn launch(
         ));
     }
     let spec = launch_spec(options, start)?;
-    let io = launcher.launch(&spec)?;
+    let io = launcher.launch(ClaudeCommand {
+        process_owner: options.process_owner.as_deref(),
+        workspace: &options.workspace,
+        arguments: spec.arguments(),
+    })?;
     let session_id = match &spec.start {
         SessionStart::Fresh { session_id } | SessionStart::Resume { session_id, .. } => {
             Some(session_id.clone())
@@ -1251,8 +1255,6 @@ fn launch_spec(
         }
     };
     Ok(LaunchSpec {
-        process_owner: options.process_owner.clone(),
-        workspace: options.workspace.clone(),
         start,
         model: options.model.clone().filter(|model| model != "default"),
         effort: options.effort.clone(),
@@ -1436,55 +1438,6 @@ mod startup_diagnostic_tests {
         );
         assert_eq!(decode.message(), None);
         assert!(!decode.to_string().contains("payload-marker"));
-    }
-
-    /// Carry the initialize rejection through launch when no result frame arrives.
-    #[tokio::test]
-    async fn startup_diagnostic_claude_control_rejection() {
-        for message in ["Working directory does not exist", "unexpected Ω", "  "] {
-            let launcher = super::super::test_peer::PeerLauncher::new(move || {
-                Box::new(move |frame| {
-                    (frame["request"]["subtype"] == "initialize").then(|| {
-                        vec![json!({
-                            "type":"control_response",
-                            "response":{"subtype":"error","request_id":frame["request_id"],
-                                "error":message, "data":"payload-marker"},
-                        })]
-                    })
-                })
-            });
-            let root = tempfile::tempdir().unwrap();
-            let options = ConversationOptions {
-                process_owner: None,
-                workspace: root.path().to_string_lossy().into_owned(),
-                system_instructions: String::new(),
-                mcp_servers: Map::new(),
-                plugin_dir: None,
-                model: None,
-                effort: None,
-                planning: false,
-            };
-            let state = Arc::new(ClaudeSessionState::new(Arc::new(AtomicBool::new(true))));
-            let cleanup = forge_provider_runtime::resource_cleanup::ResourceCleanup::default();
-            let error = launch(
-                &*launcher,
-                &state,
-                &options,
-                SessionStart::Fresh {
-                    session_id: uuid::Uuid::new_v4().to_string(),
-                },
-                &cleanup,
-            )
-            .await
-            .err()
-            .expect("initialize was refused");
-            assert_eq!(
-                error.message(),
-                (!message.trim().is_empty()).then_some(message)
-            );
-            assert!(!error.to_string().contains("payload-marker"));
-            assert!(failed_initialization(&error), "{error}");
-        }
     }
 }
 

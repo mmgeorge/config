@@ -18,9 +18,16 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-forge-provider-fixtures = { workspace = true }
+async-trait = { workspace = true }
 forge-checks = { workspace = true }
 forge-harness-storage = { workspace = true }
-forge-plan = { workspace = true }
+forge-plan = { workspace = true, features = ["test-fixtures"] }
+forge-protocol-fixtures = { workspace = true }
+forge-provider-fixtures = { workspace = true }
+forge-provider-mock = { workspace = true }
+forge-shell = { workspace = true }
+forge-test-support = { workspace = true }
+forge-thread-identity = { workspace = true }
+rusqlite = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

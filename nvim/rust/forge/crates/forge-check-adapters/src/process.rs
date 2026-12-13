@@ -28,6 +28,11 @@ pub struct AdapterProcesses {
 }
 
 impl AdapterProcesses {
+    /// Wait for the supervisor to stop work, including cancellation before execution starts.
+    pub async fn cancelled(&self) {
+        let _ = self.cancelled.clone().wait_for(|cancelled| *cancelled).await;
+    }
+
     /// Create a launcher from the supervisor's execution resources.
     pub fn new(
         category: forge_checks::CheckCategory,

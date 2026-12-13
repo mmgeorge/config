@@ -217,21 +217,3 @@ impl ProcessOwner for ProcessScope {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Closing a scope stops new process admission without affecting a new scope.
-    #[test]
-    fn stopped_process_scope_does_not_block_new_scope() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let owner = ProcessScope::new(root.path());
-        owner.register_external()?;
-        owner.stop()?;
-        assert!(owner.register_external().is_err());
-        ProcessScope::new(root.path()).register_external()?;
-        owner.finish()?;
-        Ok(())
-    }
-}

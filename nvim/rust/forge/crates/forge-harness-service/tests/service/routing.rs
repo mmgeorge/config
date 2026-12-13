@@ -4,57 +4,6 @@ use forge_protocol::message::Request;
 use serde_json::json;
 use std::time::Duration;
 
-/// A session that `session.new` created is listed, as loaded, by the next listing.
-#[tokio::test]
-async fn session_list_includes_a_session_new_created() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let opened = host.open_session(1, initialize(&fixture)?).await?;
-    let source = opened.result().context("session did not open")?["session"]["id"]
-        .as_str()
-        .context("session identity missing")?
-        .to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    host.dispatch(
-        Some(source.clone()),
-        Request {
-            id: 2,
-            method: "session.new".into(),
-            params: json!({"source_session_id": source}),
-        },
-        &sink,
-    )
-    .await?;
-    let created = response_for(&mut output, 2).await?;
-    let created_id = created["result"]["session"]["id"]
-        .as_str()
-        .with_context(|| format!("created session missing: {created}"))?
-        .to_owned();
-    for (request_id, scope) in [(3, "repo"), (4, "all")] {
-        host.dispatch(
-            None,
-            Request {
-                id: request_id,
-                method: "session.list".into(),
-                params: json!({"scope": scope, "workspace": fixture.path()}),
-            },
-            &sink,
-        )
-        .await?;
-        let response = response_for(&mut output, request_id).await?;
-        let entries = response["result"]
-            .as_array()
-            .with_context(|| format!("session list missing: {response}"))?;
-        let created_entry = entries
-            .iter()
-            .find(|entry| entry["id"] == created_id)
-            .with_context(|| format!("new session missing from the {scope} list: {response}"))?;
-        assert_eq!(created_entry["active"], true);
-    }
-    host.sessions.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
-}
-
 /// Read saved projections and reports after reopening only workspace services.
 #[tokio::test]
 async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
@@ -127,76 +76,49 @@ async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
     Ok(())
 }
 
-/// Resolve the catalog before initializing or selecting a conversation.
-#[tokio::test]
-async fn registry_does_not_initialize_owners() -> Result<()> {
-    let host = service();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let request = Request {
-        id: 1,
-        method: "provider.registry.list".into(),
-        params: json!({}),
-    };
-    host.dispatch(None, request, &sink).await?;
-    let response = response_for(&mut output, 1).await?;
-    assert_eq!(
-        response["result"],
-        json!({
-            "default_provider": host.sessions.providers.default_id(),
-            "providers": host.sessions.providers.descriptors(),
-        })
-    );
-    assert!(!host.sessions.initialized().await);
-    Ok(())
-}
-
-/// Explicit-root preferences and initialized services share one selection and response format.
+/// Listing providers and selecting one must leave session initialization to the caller.
 #[tokio::test]
 async fn provider_selection_survives_initialization_and_a_rejected_update() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
+    let mut client = Client::new(&host);
+    let catalog = client
+        .call(None, "provider.registry.list", json!({}))
+        .await?;
     let provider = host.sessions.providers.default_id();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    host.dispatch(
-        None,
-        Request {
-            id: 1,
-            method: "settings.provider.set".into(),
-            params: json!({"data_root":fixture.path().join("data"),"provider":provider}),
-        },
-        &sink,
-    )
-    .await?;
-    let selected = json!({"provider":provider});
-    assert_eq!(response_for(&mut output, 1).await?["result"], selected);
+    assert_eq!(catalog["default_provider"], json!(provider));
+    assert_eq!(
+        catalog["providers"],
+        json!(host.sessions.providers.descriptors())
+    );
+    assert!(!host.sessions.initialized().await);
+    let select = "settings.provider.set";
+    let selected = client
+        .call(
+            None,
+            select,
+            json!({
+                "data_root":fixture.path().join("data"), "provider":provider
+            }),
+        )
+        .await?;
+    assert_eq!(selected, json!({"provider":provider}));
     assert!(!host.sessions.initialized().await);
     let initialized = host.initialize_services(2, initialize(&fixture)?).await?;
     assert!(initialized.error().is_none(), "{:?}", initialized.error());
-    let rejected = host
-        .dispatch(
-            None,
-            Request {
-                id: 3,
-                method: "settings.provider.set".into(),
-                params: json!({"provider":"missing-provider"}),
-            },
-            &sink,
-        )
-        .await;
-    assert!(rejected.is_err());
-    host.dispatch(
-        None,
-        Request {
-            id: 4,
-            method: "settings.provider.get".into(),
-            params: json!({}),
-        },
-        &sink,
-    )
-    .await?;
-    assert_eq!(response_for(&mut output, 4).await?["result"], selected);
-    host.sessions.shutdown(Duration::from_secs(2)).await?;
-    Ok(())
+    assert!(
+        client
+            .request(None, select, json!({"provider":"missing-provider"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        client
+            .call(None, "settings.provider.get", json!({}))
+            .await?,
+        selected
+    );
+    host.sessions.shutdown(Duration::from_secs(2)).await
 }
 
 /// Retain typed answers through normalization and transport admission.

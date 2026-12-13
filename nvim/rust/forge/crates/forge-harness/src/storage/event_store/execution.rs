@@ -336,6 +336,3 @@ pub(in crate::storage) fn commit_resident_retained_terminal(
     }
     Ok(true)
 }
-
-#[cfg(test)]
-mod tests;

@@ -54,9 +54,9 @@ pub(super) fn disposition<'a>(
                 Some(task)
             }
         };
-        if task.is_some_and(|task| {
-            !matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
-        }) {
+        if task
+            .is_some_and(|task| !matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting))
+        {
             return Ok(Hold);
         }
         if let ReplyContext::Opening { permit, .. } = context
@@ -67,11 +67,18 @@ pub(super) fn disposition<'a>(
     }
 
     // Wait settlement acquires the registry before the runtime lock.
-    let waiting = controller.waiting.lock()
+    let waiting = controller
+        .waiting
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let resident = controller.owner.committed.lock()
+    let resident = controller
+        .owner
+        .committed
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let runtime = controller.runtime.lock()
+    let runtime = controller
+        .runtime
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut stopped = false;
     for reply in replies {
@@ -91,7 +98,10 @@ pub(super) fn disposition<'a>(
         }
         if runtime.cancelled_exchanges.contains(&question.exchange_id) {
             stopped = true;
-            if let ReplyContext::Direct { active_exchange: Some(active), .. } = context
+            if let ReplyContext::Direct {
+                active_exchange: Some(active),
+                ..
+            } = context
                 && active == question.exchange_id
             {
                 return Ok(Hold);
@@ -100,9 +110,20 @@ pub(super) fn disposition<'a>(
     }
     Ok(match context {
         ReplyContext::Claimed { .. } | ReplyContext::Opening { .. } => IncludeWithTurn,
-        ReplyContext::Direct { active_exchange: Some(_), .. } => Steer,
-        ReplyContext::Readiness | ReplyContext::Direct { active_exchange: None, .. } => {
-            if stopped { Hold } else { StartTurn }
+        ReplyContext::Direct {
+            active_exchange: Some(_),
+            ..
+        } => Steer,
+        ReplyContext::Readiness
+        | ReplyContext::Direct {
+            active_exchange: None,
+            ..
+        } => {
+            if stopped {
+                Hold
+            } else {
+                StartTurn
+            }
         }
     })
 }

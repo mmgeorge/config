@@ -6,8 +6,6 @@ use forge_buffer::block::BufferBlock;
 use forge_buffer::width::WidthProfile;
 use forge_session_view::staging::{StagingRow, render};
 
-#[cfg(test)]
-use super::tests::{StagedContent, StagedInput};
 use crate::buffer::status::{STAGING_BLOCK, StatusDocument};
 use crate::exchange::command::AdmittedPrompt;
 use crate::exchange::{Exchange, ExchangeInput};
@@ -537,29 +535,6 @@ impl PendingInputRows {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn resolve(
-        queue: Vec<StagedInput>,
-        steering: Vec<StagedInput>,
-        queue_paused: Option<String>,
-        questions: &crate::question::QuestionSnapshot,
-    ) -> Result<Option<Self>> {
-        if queue.is_empty() && steering.is_empty() {
-            return Ok(None);
-        }
-        let resolve = |inputs: Vec<StagedInput>| {
-            inputs
-                .into_iter()
-                .map(|input| PresentedInput::resolve(input, questions))
-                .collect::<Result<Vec<_>>>()
-        };
-        Ok(Some(Self {
-            queue: resolve(queue)?,
-            steering: resolve(steering)?,
-            queue_paused,
-        }))
-    }
-
     fn input_ids(&self) -> impl Iterator<Item = &str> {
         self.queue
             .iter()
@@ -584,47 +559,6 @@ impl PresentedInput {
             failed: error.is_some(),
             failure_notice: error.map(str::to_owned),
             question_reply,
-        }
-    }
-
-    #[cfg(test)]
-    fn resolve(input: StagedInput, questions: &crate::question::QuestionSnapshot) -> Result<Self> {
-        match input {
-            StagedInput::Text(text) => Ok(Self {
-                id: None,
-                text,
-                failed: false,
-                failure_notice: None,
-                question_reply: false,
-            }),
-            StagedInput::Message {
-                id,
-                text,
-                failed,
-                failure_notice,
-                content,
-            } => {
-                let question_reply = match content {
-                    StagedContent::Message => false,
-                    StagedContent::QuestionResponse { responses } => {
-                        crate::question::input_content(
-                            &forge_provider_api::forge::TurnInput::new(
-                                forge_provider_api::forge::TurnKind::QuestionBatch { responses },
-                            ),
-                            &text,
-                            questions,
-                        )?
-                        .is_question_reply()
-                    }
-                };
-                Ok(Self {
-                    id: Some(id),
-                    text,
-                    failed,
-                    failure_notice,
-                    question_reply,
-                })
-            }
         }
     }
 }

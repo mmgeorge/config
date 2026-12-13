@@ -130,9 +130,8 @@ fn carry_projected_questions(current: &Exchange, replacement: &mut Exchange) {
 mod tests {
     use std::sync::Arc;
 
-    use super::{ExchangePlanEvent, PlanEventContent, insert_events, replacement_exchange};
+    use super::replacement_exchange;
     use crate::exchange::{Exchange, ExchangeNode};
-    use crate::plan::PlanExecutionLifecycleEvent;
     use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineEvent, TimelineOwner};
 
     fn source_node(id: &str) -> ExchangeNode {
@@ -153,55 +152,6 @@ mod tests {
                 .expect("fixture question is valid"),
             None,
         )
-    }
-
-    /// A snapshot projects an answered question after the call that asked it, and a live update
-    /// rebuilds the exchange from its in-memory record, which holds no projected question. Both
-    /// must place a plan event at the source position its anchor counted, and the live update
-    /// keeps the projected question, so the transcript keeps one order between the two paths.
-    #[test]
-    fn projected_questions_keep_plan_events_at_their_anchor() {
-        let fixture = || {
-            let mut source = crate::storage::test::running_exchange("exchange");
-            source.node_list = vec![
-                source_node("ask"),
-                source_node("artifact"),
-                source_node("response"),
-            ]
-            .into();
-            source
-        };
-        let event = ExchangePlanEvent {
-            id: "submitted".into(),
-            node_count: 2,
-            occurred_at_ms: None,
-            content: PlanEventContent::Execution {
-                event: PlanExecutionLifecycleEvent::Completed {
-                    title: "Plan".into(),
-                },
-            },
-        };
-        let mut snapshot = fixture();
-        snapshot.node_list.insert(1, projected_question("asked"));
-        insert_events(&mut snapshot, vec![Arc::new(event)]);
-        assert_eq!(
-            node_ids(&snapshot),
-            ["ask", "question:asked", "artifact", "submitted", "response"]
-        );
-        let mut live = fixture();
-        live.node_list.push(source_node("next"));
-        let replaced = replacement_exchange(&snapshot, live, None).expect("replacement succeeds");
-        assert_eq!(
-            node_ids(&replaced),
-            [
-                "ask",
-                "question:asked",
-                "artifact",
-                "submitted",
-                "response",
-                "next"
-            ]
-        );
     }
 
     #[test]
@@ -261,21 +211,5 @@ mod tests {
                 "question:unanchored"
             ]
         );
-        let ExchangeNode::TimelineEvent { event } = &replaced.node_list[2] else {
-            panic!("expected anchored session event");
-        };
-        assert!(Arc::ptr_eq(event, &earlier));
-        let (
-            ExchangeNode::QuestionPresented {
-                question: previous, ..
-            },
-            ExchangeNode::QuestionPresented {
-                question: carried, ..
-            },
-        ) = (&snapshot.node_list[0], &replaced.node_list[0])
-        else {
-            panic!("expected the carried leading question");
-        };
-        assert!(Arc::ptr_eq(previous, carried));
     }
 }

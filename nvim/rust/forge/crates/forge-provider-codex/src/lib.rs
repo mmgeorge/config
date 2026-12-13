@@ -9,6 +9,7 @@ mod connection;
 mod descendants;
 mod operations;
 mod provider;
+pub use provider::local_app_server;
 mod resources;
 mod rpc;
 mod tool_policy;

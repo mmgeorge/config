@@ -190,7 +190,10 @@ pub(super) fn pending_reply(
                 active_exchange: active.map(|scope| scope.exchange_id.as_str()),
             },
         )?;
-        if !matches!(disposition, ReplyDisposition::StartTurn | ReplyDisposition::Steer) {
+        if !matches!(
+            disposition,
+            ReplyDisposition::StartTurn | ReplyDisposition::Steer
+        ) {
             continue;
         }
         let question_id = reply.question_id.clone().try_into()?;
@@ -222,7 +225,10 @@ pub(super) fn delivery_is_current(
 ) -> anyhow::Result<bool> {
     if direct && services.pending.contains(&message.id) {
         if let InputPurpose::Question {
-            task_id, reply, additional_replies, ..
+            task_id,
+            reply,
+            additional_replies,
+            ..
         } = &message.purpose
         {
             use crate::question::{ReplyContext, ReplyDisposition};
@@ -231,7 +237,9 @@ pub(super) fn delivery_is_current(
                 && services.questions.reply_disposition(
                     task_id.as_deref(),
                     std::iter::once(reply).chain(additional_replies),
-                    ReplyContext::Claimed { task: task.as_ref() },
+                    ReplyContext::Claimed {
+                        task: task.as_ref(),
+                    },
                 )? == ReplyDisposition::IncludeWithTurn);
         }
         return Ok(true);
@@ -479,30 +487,5 @@ impl QuestionInputError {
             Self::Codec(_) => "question_notification_encoding_failed",
             Self::Publication(_) => "question_notification_retention_failed",
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::QuestionInputs;
-
-    /// A question change committed outside owner intake must still request outbox admission.
-    #[tokio::test]
-    async fn observed_question_change_requests_reconciliation() {
-        let mut inputs = QuestionInputs {
-            requested: false,
-            ..QuestionInputs::default()
-        };
-        let (revision, mut changes) = tokio::sync::watch::channel(0_u64);
-        let mut waiting = Box::pin(async {
-            inputs.next(&mut changes).await;
-            inputs.requested
-        });
-        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-        revision.send_replace(1);
-        assert!(
-            waiting.await,
-            "the observed change left reconciliation unrequested"
-        );
     }
 }

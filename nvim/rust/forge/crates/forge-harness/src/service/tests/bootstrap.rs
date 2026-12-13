@@ -41,27 +41,8 @@ impl SessionFixture {
         id: u64,
         initialize: InitializeRequest,
     ) -> Result<Response> {
-        self.initialize_fixture(id, initialize, InitializationMode::Session)
-            .await
-    }
-
-    pub(crate) async fn initialize_services(
-        &self,
-        id: u64,
-        initialize: InitializeRequest,
-    ) -> Result<Response> {
-        self.initialize_fixture(id, initialize, InitializationMode::Services)
-            .await
-    }
-
-    async fn initialize_fixture(
-        &self,
-        id: u64,
-        initialize: InitializeRequest,
-        mode: InitializationMode,
-    ) -> Result<Response> {
         self.0
-            .initialize_session(initialize, mode, |result| {
+            .initialize_session(initialize, InitializationMode::Session, |result| {
                 Ok(Response::success(id, result?)?)
             })
             .await

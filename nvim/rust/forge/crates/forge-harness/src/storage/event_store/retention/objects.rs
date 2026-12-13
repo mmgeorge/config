@@ -42,6 +42,3 @@ pub fn reclaim_idle_objects(
 ) -> Result<Option<u64>> {
     objects::reclaim_idle_objects::<Workflow>(root, check, on_complete)
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,0 +1,634 @@
+use super::*;
+use forge_provider_api::{
+    ProviderLaunch,
+    capability::{ProviderFeature, UnsupportedCapability},
+};
+use forge_provider_claude::REGISTRATION;
+
+/// Report unsupported sandbox authority before attempting to launch a missing CLI.
+#[tokio::test]
+async fn unsupported_options_reject_before_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let launch = ProviderLaunch {
+        kind: REGISTRATION.identity(),
+        command: vec![
+            directory
+                .path()
+                .join("missing-claude")
+                .to_str()
+                .unwrap()
+                .into(),
+        ],
+    };
+    let provider = (REGISTRATION.create)(launch, directory.path().join("runtime"), false)
+        .unwrap()
+        .adapter;
+    let mut request = session_request(directory.path());
+    request.configuration.access.sandbox = true;
+    assert!(matches!(
+        provider.thread_open(unbounded_context(), request).await,
+        Err(ProviderError::Unsupported(UnsupportedCapability(
+            ProviderFeature::OsSandbox
+        )))
+    ));
+    provider.shutdown(unbounded_context()).await.unwrap();
+}
+
+/// Send a host-selected title over the live control channel without submitting input.
+#[tokio::test]
+async fn thread_rename_uses_claude_control() {
+    let directory = tempfile::tempdir().unwrap();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let signal = received.clone();
+    let launcher = PeerLauncher::new(move || {
+        let signal = signal.clone();
+        Box::new(move |frame| {
+            if frame["request"]["subtype"] == "rename_session" {
+                signal.notify_one();
+            }
+            None
+        })
+    });
+    let (provider, opened) = open(launcher.clone(), directory.path()).await;
+    provider.thread_rename(&opened.binding.id, "Release notes");
+    received.notified().await;
+    let frames = launcher.frames("control_request");
+    assert_eq!(
+        frames.last().unwrap()["request"],
+        json!({"subtype":"rename_session","title":"Release notes","source":"host"})
+    );
+    assert!(launcher.frames("user").is_empty());
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Workspace model discovery runs a process that persists no transcript.
+#[tokio::test]
+async fn workspace_models_use_an_unpersisted_process() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| Box::new(|_| None));
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let models = provider
+        .model_list(
+            operation_context(),
+            forge_provider_api::QueryContext::Workspace(forge_provider_api::WorkspaceContext {
+                workspace: directory.path().to_string_lossy().into_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["default", "haiku"]);
+    let launches = launcher.record.lock().unwrap().launches.clone();
+    assert!(
+        launches[0]
+            .iter()
+            .any(|argument| argument == "--no-session-persistence")
+    );
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Read each status reply before the first prompt, without substituting a cached init frame.
+#[tokio::test]
+async fn mcp_status_reads_the_native_reply_on_each_refresh() {
+    use forge_provider_api::catalog::{McpQuery, McpStatus, QueryContext};
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| {
+        let mut pending = true;
+        Box::new(move |frame| {
+            if frame["request"]["subtype"] != "mcp_status" {
+                return None;
+            }
+            let status = if std::mem::take(&mut pending) {
+                "pending"
+            } else {
+                "connected"
+            };
+            Some(vec![success(
+                frame["request_id"].clone(),
+                json!({"mcpServers":[
+                    {"name":"sample","status":status,"tools":[{"name":"search"}]},
+                    {"name":"inherited","status":"connected"}
+                ]}),
+            )])
+        })
+    });
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut request = session_request(directory.path());
+    request
+        .configuration
+        .resources
+        .mcp
+        .push(forge_provider_api::McpLaunch {
+            name: "sample".into(),
+            transport: forge_provider_api::McpTransport::Http {
+                url: "https://example.invalid".into(),
+                headers: Default::default(),
+            },
+            timeout: None,
+            working_directory: None,
+            tools: None,
+        });
+    let opened = provider
+        .thread_open(operation_context(), request)
+        .await
+        .unwrap();
+    let context = QueryContext::Binding(opened.binding.id.clone());
+    for expected in [McpStatus::Loading, McpStatus::Connected] {
+        let rows = provider
+            .mcp_list(operation_context(), McpQuery::Observed(context.clone()))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, expected);
+        assert!(rows[0].tools.is_empty());
+    }
+    let rows = provider
+        .mcp_list(
+            operation_context(),
+            McpQuery::Details {
+                context,
+                name: "sample".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].tools[0].name, "search");
+    assert!(launcher.frames("user").is_empty());
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// MCP credentials reach the CLI through the session's private profile, never its command line.
+#[tokio::test]
+async fn mcp_credentials_stay_off_the_command_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| Box::new(|_| None));
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut request = session_request(directory.path());
+    request
+        .configuration
+        .resources
+        .mcp
+        .push(forge_provider_api::McpLaunch {
+            name: "remote".into(),
+            transport: forge_provider_api::McpTransport::Http {
+                url: "https://mcp.example.invalid".into(),
+                headers: [("Authorization".to_owned(), "Bearer secret-token".to_owned())]
+                    .into_iter()
+                    .collect(),
+            },
+            timeout: None,
+            working_directory: None,
+            tools: None,
+        });
+    provider
+        .thread_open(operation_context(), request)
+        .await
+        .unwrap();
+
+    let launch = launcher.record.lock().unwrap().launches[0].clone();
+    assert!(
+        launch
+            .iter()
+            .all(|argument| !argument.contains("secret-token"))
+    );
+    let config = launch[launch
+        .iter()
+        .position(|argument| argument == "--mcp-config")
+        .unwrap()
+        + 1]
+    .clone();
+    let written = std::fs::read_to_string(config).unwrap();
+    assert!(written.contains("secret-token"));
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Launch peers as a CLI that holds no transcript, so every resume exits before its handshake.
+///
+/// The real CLI writes a conversation when its first turn runs. Resuming a session id that has
+/// only ever launched prints "No conversation found" and exits.
+struct TranscriptlessLauncher {
+    peers: Arc<PeerLauncher>,
+}
+
+#[async_trait]
+impl ClaudeLauncher for TranscriptlessLauncher {
+    fn available(&self) -> bool {
+        self.peers.available()
+    }
+
+    fn executable(&self) -> std::path::PathBuf {
+        self.peers.executable()
+    }
+
+    async fn version(
+        &self,
+        context: &forge_provider_api::OperationContext,
+    ) -> Result<String, ProviderError> {
+        self.peers.version(context).await
+    }
+
+    fn launch(&self, invocation: ClaudeCommand<'_>) -> Result<ProcessIo, ProviderError> {
+        if !invocation
+            .arguments
+            .iter()
+            .any(|argument| argument.starts_with("--resume="))
+            || invocation
+                .arguments
+                .iter()
+                .any(|argument| argument == "--fork-session")
+        {
+            return self.peers.launch(invocation);
+        }
+        self.peers
+            .record
+            .lock()
+            .unwrap()
+            .launches
+            .push(invocation.arguments);
+        Ok(ProcessIo {
+            stdout: Box::new(tokio::io::empty()),
+            stdin: Box::new(tokio::io::sink()),
+            process: None,
+        })
+    }
+}
+
+/// Expose a fixture transcript directory through the same boundary as the installed CLI.
+struct RecoveryLauncher {
+    peer: Arc<PeerLauncher>,
+    projects: std::path::PathBuf,
+}
+
+#[async_trait]
+impl ClaudeLauncher for RecoveryLauncher {
+    fn available(&self) -> bool {
+        self.peer.available()
+    }
+
+    fn executable(&self) -> std::path::PathBuf {
+        self.peer.executable()
+    }
+
+    async fn version(
+        &self,
+        context: &forge_provider_api::OperationContext,
+    ) -> Result<String, ProviderError> {
+        self.peer.version(context).await
+    }
+
+    fn transcript_projects(&self) -> Option<std::path::PathBuf> {
+        Some(self.projects.clone())
+    }
+
+    fn launch(&self, invocation: ClaudeCommand<'_>) -> Result<ProcessIo, ProviderError> {
+        self.peer.launch(invocation)
+    }
+}
+
+/// Prove that the selected binding can copy an older entry on its persisted main branch.
+#[tokio::test]
+async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() -> anyhow::Result<()>
+{
+    use forge_provider_api::session::SessionForkRequest;
+    use forge_provider_api::{CheckpointId, ForkSource, ForkTarget, ProviderSessionId};
+    let root = tempfile::tempdir()?;
+    let projects = root.path().join("projects");
+    let project = projects.join("workspace");
+    std::fs::create_dir_all(&project)?;
+    let native_session = uuid::Uuid::new_v4();
+    let initial = uuid::Uuid::new_v4();
+    let inherited = uuid::Uuid::new_v4();
+    let latest = uuid::Uuid::new_v4();
+    let discarded = uuid::Uuid::new_v4();
+    let transcript = project.join(format!("{native_session}.jsonl"));
+    let entries = [
+        json!({"type":"assistant","uuid":initial}),
+        json!({"type":"assistant","uuid":inherited,"parentUuid":initial}),
+        json!({"type":"assistant","uuid":latest,"parentUuid":inherited}),
+        json!({"type":"assistant","uuid":discarded,"parentUuid":initial}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let publish_branch = |leaf| -> anyhow::Result<()> {
+        let marker = json!({"type":"last-prompt","leafUuid":leaf});
+        std::fs::write(&transcript, format!("{entries}\n{marker}\n"))?;
+        Ok(())
+    };
+    publish_branch(latest)?;
+    let peer = PeerLauncher::new(noting_peer);
+    let provider = ClaudeProvider::with_launcher(
+        Arc::new(RecoveryLauncher {
+            peer: peer.clone(),
+            projects,
+        }),
+        root.path().join("runtime"),
+    );
+    let mut request = session_request(root.path());
+    let history: ProviderSessionId = native_session.to_string().try_into()?;
+    request.history = forge_provider_api::SessionHistory::Durable {
+        resume: Some(history.clone()),
+    };
+    let opened = provider
+        .thread_open(operation_context(), request.clone())
+        .await?;
+    let binding = &opened.binding.id;
+    let checkpoint = CheckpointId::new(inherited.to_string())?;
+    let discarded_checkpoint = CheckpointId::new(discarded.to_string())?;
+    let foreign_history: ProviderSessionId = uuid::Uuid::new_v4().to_string().try_into()?;
+    assert!(
+        !provider
+            .thread_contains_checkpoint(operation_context(), binding, &foreign_history, &checkpoint)
+            .await?
+    );
+    assert!(
+        !provider
+            .thread_contains_checkpoint(
+                operation_context(),
+                binding,
+                &history,
+                &discarded_checkpoint
+            )
+            .await?
+    );
+    assert!(
+        provider
+            .thread_contains_checkpoint(operation_context(), binding, &history, &checkpoint)
+            .await?
+    );
+
+    let fork = SessionForkRequest {
+        source: ForkSource::BindingCheckpoint {
+            binding: binding.clone(),
+            provider_session_id: history,
+            checkpoint,
+        },
+        target: ForkTarget {
+            thread_id: forge_provider_api::testing::root_thread("claude-inherited-fork"),
+            workspace: request.workspace,
+            configuration: request.configuration,
+            system_instructions: request.system_instructions,
+        },
+    };
+    publish_branch(initial)?;
+    assert!(
+        provider
+            .thread_fork(operation_context(), fork.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(peer.record.lock().unwrap().launches.len(), 1);
+
+    publish_branch(latest)?;
+    provider.thread_fork(operation_context(), fork).await?;
+    {
+        let record = peer.record.lock().unwrap();
+        assert_eq!(record.launches.len(), 2);
+        assert!(record.launches[1].contains(&format!("--resume={native_session}")));
+        assert!(record.launches[1].contains(&format!("--resume-session-at={inherited}")));
+        assert!(
+            record.launches[1]
+                .iter()
+                .any(|argument| argument == "--fork-session")
+        );
+    }
+    provider.shutdown(operation_context()).await?;
+    Ok(())
+}
+
+/// Finish durable recovery before publishing the reopened binding or admitting a new prompt.
+#[tokio::test]
+async fn reopened_binding_repairs_a_pending_stop_before_admission() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let runtime = root.path().join("runtime");
+    let projects = root.path().join("projects");
+    let workspace = projects.join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let session = uuid::Uuid::new_v4();
+    let retained = uuid::Uuid::new_v4();
+    let stopped = uuid::Uuid::new_v4();
+    let transcript = workspace.join(format!("{session}.jsonl"));
+    let saved = [
+        json!({"type":"assistant","uuid":retained,"parentUuid":null}),
+        json!({"type":"user","uuid":stopped,"parentUuid":retained}),
+        json!({"type":"last-prompt","leafUuid":stopped}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&transcript, format!("{saved}\n"))?;
+    let mut request = session_request(root.path());
+    let directory = runtime.join("claude-repair");
+    std::fs::create_dir_all(&directory)?;
+    let journal = directory.join(format!("{session}.json"));
+    let intent = json!({
+        "scope": forge_provider_api::InvocationScope::new(request.thread_id.clone(), "cancelled"),
+        "inputs": [stopped],
+        "retained": retained,
+        "unanswered": true,
+    });
+    std::fs::write(&journal, serde_json::to_vec(&intent)?)?;
+    let native = PeerLauncher::new(move || {
+        let mut answer = answering_peer(&["ready"]);
+        let transcript = transcript.clone();
+        let saved = saved.clone();
+        Box::new(move |frame| {
+            if frame["request"]["subtype"] == "rewind_conversation" {
+                assert_eq!(frame["request"]["target_message_uuid"], stopped.to_string());
+                let marker = json!({"type":"last-prompt","leafUuid":retained,"rewound":true,"cutUuid":stopped});
+                std::fs::write(&transcript, format!("{saved}\n{marker}\n")).unwrap();
+                return Some(vec![success(
+                    frame["request_id"].clone(),
+                    json!({
+                        "rewound":true,"targetMessageUuid":stopped,
+                    }),
+                )]);
+            }
+            answer(frame)
+        })
+    });
+    let provider = ClaudeProvider::with_launcher(
+        Arc::new(RecoveryLauncher {
+            peer: native,
+            projects,
+        }),
+        runtime,
+    );
+    request.history = forge_provider_api::SessionHistory::Durable {
+        resume: Some(session.to_string().try_into()?),
+    };
+    let mut opened = provider.thread_open(operation_context(), request).await?;
+    assert!(!journal.try_exists()?);
+    let answer = run_turn(&provider, &mut opened, "next", false).await;
+    assert!(matches!(
+        answer.result().outcome(),
+        forge_provider_api::turn::TurnOutcome::Completed { .. }
+    ));
+    provider.shutdown(operation_context()).await?;
+    Ok(())
+}
+
+/// Name how each recorded launch opened its conversation.
+fn session_starts(launcher: &PeerLauncher) -> Vec<String> {
+    launcher
+        .record
+        .lock()
+        .unwrap()
+        .launches
+        .iter()
+        .flat_map(|launch| {
+            launch
+                .iter()
+                .filter(|argument| {
+                    argument.starts_with("--session-id=") || argument.starts_with("--resume=")
+                })
+                .cloned()
+        })
+        .collect()
+}
+
+/// Restart a missing conversation only until its first turn has produced durable history.
+#[tokio::test]
+async fn a_missing_conversation_can_restart_only_before_the_first_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let peers = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
+    let provider = ClaudeProvider::with_launcher(
+        Arc::new(TranscriptlessLauncher {
+            peers: peers.clone(),
+        }),
+        directory.path().join("runtime"),
+    );
+    let first = provider
+        .thread_open(operation_context(), session_request(directory.path()))
+        .await
+        .unwrap();
+    let session_id = first.binding.provider_session_id.clone().unwrap();
+
+    let mut request = session_request(directory.path());
+    request.history = forge_provider_api::SessionHistory::Durable {
+        resume: Some(session_id.clone()),
+    };
+    let mut reopened = provider
+        .thread_open(operation_context(), request.clone())
+        .await
+        .expect("the conversation the CLI never ran reopens");
+
+    assert_eq!(
+        reopened.binding.provider_session_id.as_ref(),
+        Some(&session_id)
+    );
+    start_prompt(&provider, &reopened.binding.id, "turn-1").await;
+    let (events, _) = until_completed(&mut reopened.events).await;
+    assert_eq!(streamed_text(&events), "hello");
+
+    let failed = provider.thread_open(operation_context(), request).await;
+    assert!(matches!(
+        failed,
+        Err(ProviderError::Failure { failure, .. })
+            if failure.kind() == forge_provider_api::ProviderFailureKind::Initialization
+    ));
+    let fresh = format!("--session-id={}", session_id.as_str());
+    let resume = format!("--resume={}", session_id.as_str());
+    assert_eq!(
+        session_starts(&peers),
+        [fresh.clone(), resume.clone(), fresh, resume]
+    );
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// A resource change restarts the process on the same session. Before the first turn the CLI
+/// holds no conversation to resume, and the restart must still keep the binding.
+#[tokio::test]
+async fn a_resource_change_before_the_first_turn_keeps_the_binding() {
+    let directory = tempfile::tempdir().unwrap();
+    let peers = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
+    let provider = ClaudeProvider::with_launcher(
+        Arc::new(TranscriptlessLauncher {
+            peers: peers.clone(),
+        }),
+        directory.path().join("runtime"),
+    );
+    let mut opened = provider
+        .thread_open(operation_context(), session_request(directory.path()))
+        .await
+        .unwrap();
+    let launches_before = peers.record.lock().unwrap().launches.len();
+    let mut configuration = session_request(directory.path()).configuration;
+    configuration.model.model = Some("default".into());
+    provider
+        .thread_configure(
+            operation_context(),
+            &opened.binding.id,
+            configuration.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(peers.record.lock().unwrap().launches.len(), launches_before);
+
+    configuration
+        .resources
+        .mcp
+        .push(forge_provider_api::McpLaunch {
+            name: "remote".into(),
+            transport: forge_provider_api::McpTransport::Http {
+                url: "https://mcp.example.invalid".into(),
+                headers: Default::default(),
+            },
+            timeout: None,
+            working_directory: None,
+            tools: None,
+        });
+
+    provider
+        .thread_configure(operation_context(), &opened.binding.id, configuration)
+        .await
+        .expect("the resource change restarts a conversation the CLI never ran");
+
+    assert!(peers.record.lock().unwrap().launches.len() > launches_before);
+    start_prompt(&provider, &opened.binding.id, "turn-1").await;
+    let (events, _) = until_completed(&mut opened.events).await;
+    assert_eq!(streamed_text(&events), "hello");
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Carry the initialize rejection through launch when no result frame arrives.
+#[tokio::test]
+async fn startup_diagnostic_claude_control_rejection() {
+    for message in ["Working directory does not exist", "unexpected Ω", "  "] {
+        let launcher = PeerLauncher::new(move || {
+            Box::new(move |frame| {
+                (frame["request"]["subtype"] == "initialize").then(|| {
+                    vec![json!({
+                        "type":"control_response",
+                        "response":{"subtype":"error","request_id":frame["request_id"],
+                            "error":message, "data":"payload-marker"},
+                    })]
+                })
+            })
+        });
+        let root = tempfile::tempdir().unwrap();
+        let provider = ClaudeProvider::with_launcher(launcher, root.path().join("runtime"));
+        let error = provider
+            .thread_open(operation_context(), session_request(root.path()))
+            .await
+            .err()
+            .expect("initialize was refused");
+        assert_eq!(
+            error.message(),
+            (!message.trim().is_empty()).then_some(message)
+        );
+        assert!(!error.to_string().contains("payload-marker"));
+        assert!(matches!(
+            error,
+            ProviderError::Failure { failure, .. }
+                if failure.kind() == forge_provider_api::ProviderFailureKind::Initialization
+        ));
+        provider.shutdown(operation_context()).await.unwrap();
+    }
+}

@@ -1,8 +1,7 @@
 use super::{Client, history::undo, initialize, service, settled};
 use anyhow::{Context, Result};
 use forge_harness::{exchange::HistoryDisposition, session::SessionStore};
-use forge_protocol::message::Request;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::time::Duration;
 
 /// Undo rewinds native history without replaying the retained exchange into the next prompt.
@@ -84,40 +83,27 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
     let hold = client.mock(&session, json!({"operation":"hold"})).await?;
 
     // Keep interleaved wakes on the same connection as the reconnect response.
-    let dispatch = |id, method: &str, params| {
-        service.dispatch(
-            Some(session.clone()),
-            Request {
-                id,
-                method: method.into(),
-                params,
-            },
-            &client.sink,
+    client.pending.clear();
+    client
+        .send(
+            Some(&session),
+            "session.active.prompt.submit",
+            json!({"operation_id":"running-input","text":"Stay running"}),
         )
-    };
-    dispatch(
-        10,
-        "session.active.prompt.submit",
-        json!({"operation_id":"running-input","text":"Stay running"}),
-    )
-    .await?;
-    dispatch(
-        11,
-        "session.active.provider.mock_response",
-        json!({"operation":"wait","id":hold["id"]}),
-    )
-    .await?;
+        .await?;
+    client
+        .send(
+            Some(&session),
+            "session.active.provider.mock_response",
+            json!({"operation":"wait","id":hold["id"]}),
+        )
+        .await?;
     let mut latest = None;
-    let mut requested = false;
+    let mut requested = None;
     let snapshot = loop {
-        let frame = client
-            .output
-            .recv()
-            .await?
-            .context("reconnect transport closed")?;
-        let message: Value = serde_json::from_slice(frame.bytes())?;
+        let message = client.frame().await?;
         assert!(message["error"].is_null(), "{message}");
-        if message["id"] == 12 {
+        if requested.is_some_and(|id: u64| message["id"] == id) {
             break message;
         }
         if message["event"] == "document_changed" {
@@ -131,9 +117,12 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
             if latest.as_ref().is_none_or(|(sent, _)| revision > *sent) {
                 latest = Some((revision, epoch.to_owned()));
             }
-            if !requested {
-                dispatch(12, "session.active.state.get", json!({})).await?;
-                requested = true;
+            if requested.is_none() {
+                requested = Some(
+                    client
+                        .send(Some(&session), "session.active.state.get", json!({}))
+                        .await?,
+                );
             }
         }
     };

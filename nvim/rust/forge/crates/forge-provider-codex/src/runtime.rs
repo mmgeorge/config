@@ -6,7 +6,7 @@ use process_wrap::tokio::ChildWrapper;
 use std::net::TcpListener;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
@@ -109,11 +109,20 @@ impl Drop for CodexAppServer {
     }
 }
 
-/// Owns one Codex app-server shared by connections using the same resource configuration.
+/// Select who owns the native process and the model catalog shared by its sockets.
+#[derive(Clone)]
+enum ServerSource {
+    Managed(Vec<String>),
+    Local {
+        port: std::num::NonZeroU16,
+        models: super::rpc::ModelCatalog,
+    },
+}
+
+/// Own one app-server or connect to a server whose lifetime the caller controls.
 pub struct CodexRuntime {
-    command: Vec<String>,
+    source: ServerSource,
     server: Mutex<Option<CodexAppServer>>,
-    start_count: AtomicU64,
     closed: AtomicBool,
     process_owner: Option<Arc<dyn process::ProcessOwner>>,
 }
@@ -121,10 +130,27 @@ pub struct CodexRuntime {
 impl CodexRuntime {
     /// Build a lazy provider runtime from the configured Codex command.
     pub fn new(command: Vec<String>) -> Self {
+        Self::from_source(ServerSource::Managed(command))
+    }
+
+    /// Connect to a caller-owned app-server without launching a child.
+    pub(super) fn local(port: std::num::NonZeroU16) -> Self {
+        Self::from_source(ServerSource::Local {
+            port,
+            models: Default::default(),
+        })
+    }
+
+    /// Keep conversation shutdown independent while preserving the server selection.
+    pub(super) fn conversation(&self) -> Self {
+        Self::from_source(self.source.clone())
+    }
+
+    /// Start with no live process or host reservation.
+    fn from_source(source: ServerSource) -> Self {
         Self {
-            command,
+            source,
             server: Mutex::new(None),
-            start_count: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             process_owner: None,
         }
@@ -138,6 +164,11 @@ impl CodexRuntime {
 
     /// Check whether the app-server that owns this socket can still hold native threads.
     pub(super) async fn owns_connection(&self, rpc: &super::rpc::NativeRpc) -> Result<bool> {
+        if let ServerSource::Local { models, .. } = &self.source {
+            return Ok(
+                !self.closed.load(Ordering::Acquire) && models.same_runtime(rpc.model_catalog())
+            );
+        }
         let mut server = self.server.lock().await;
         match server.as_mut() {
             Some(server) if server.models.same_runtime(rpc.model_catalog()) => {
@@ -152,6 +183,12 @@ impl CodexRuntime {
         &self,
         rpc: &super::rpc::NativeRpc,
     ) -> Result<Option<CodexConnection>> {
+        if matches!(self.source, ServerSource::Local { .. }) {
+            if !self.owns_connection(rpc).await? {
+                return Ok(None);
+            }
+            return self.connect().await.map(Some);
+        }
         let (endpoint, models) = {
             let mut server = self.server.lock().await;
             let Some(server) = server.as_mut() else {
@@ -179,6 +216,15 @@ impl CodexRuntime {
             !self.closed.load(Ordering::Acquire),
             "shared Codex runtime is shut down"
         );
+        let command = match &self.source {
+            ServerSource::Managed(command) => command,
+            ServerSource::Local { port, models } => {
+                let mut connection =
+                    CodexConnection::connect(&format!("ws://127.0.0.1:{port}")).await?;
+                connection.models = models.clone();
+                return Ok(connection);
+            }
+        };
         let running = match server.as_mut() {
             Some(server) => server.child.try_wait()?.is_none(),
             None => false,
@@ -190,7 +236,7 @@ impl CodexRuntime {
             let started = Instant::now();
             tracing::info!(target: "forge::provider", event_name = "provider.startup.started",
                 provider = "codex", phase = "process_spawn");
-            let result = self.start();
+            let result = self.start(command);
             tracing::info!(target: "forge::provider", event_name = "provider.startup.phase",
                 provider = "codex", phase = "process_spawn", success = result.is_ok(),
                 elapsed_ms = started.elapsed().as_secs_f64() * 1000.0);
@@ -250,16 +296,6 @@ impl CodexRuntime {
         }
     }
 
-    /// Return the operating-system process identifier for the shared app-server.
-    #[cfg(test)]
-    pub async fn process_id(&self) -> Option<u32> {
-        self.server
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|server| server.child.id())
-    }
-
     /// Terminate and collect the shared provider after session work has drained.
     pub async fn shutdown(&self) -> Result<()> {
         self.closed.store(true, Ordering::Release);
@@ -271,14 +307,13 @@ impl CodexRuntime {
         Ok(())
     }
 
-    fn start(&self) -> Result<CodexAppServer> {
+    fn start(&self, command: &[String]) -> Result<CodexAppServer> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .context("reserve a loopback port for the shared Codex app-server")?;
         let address = listener.local_addr()?;
         drop(listener);
         let endpoint = format!("ws://{address}");
-        let (program, argument_list) = self
-            .command
+        let (program, argument_list) = command
             .split_first()
             .context("Codex provider launch command is empty")?;
         let mut command = process::command(program, argument_list);
@@ -310,7 +345,6 @@ impl CodexRuntime {
             .stderr
             .take()
             .context("owned Codex app-server has no stderr pipe")?;
-        self.start_count.fetch_add(1, Ordering::Relaxed);
         Ok(CodexAppServer {
             models: Default::default(),
             child,

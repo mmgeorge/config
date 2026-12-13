@@ -91,24 +91,3 @@ impl TryFrom<BatchRequest> for QuestionBatch {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Reject ambiguous targets and nondecision actions before owner admission.
-    #[test]
-    fn rejects_invalid_batch_identity_and_entries() {
-        let answer = serde_json::json!({"question_id":"question", "revision":1,
-            "action":{"kind":"answer", "answer":{"kind":"other", "text":"Yes"}}});
-        for value in [
-            serde_json::json!({"operation_id":"", "answers":[answer]}),
-            serde_json::json!({"operation_id":"batch", "answers":[]}),
-            serde_json::json!({"operation_id":"batch", "answers":[answer, answer]}),
-            serde_json::json!({"operation_id":"batch", "answers":[{"question_id":"question", "revision":0, "action":{"kind":"dismiss"}}]}),
-            serde_json::json!({"operation_id":"batch", "answers":[{"question_id":"question", "revision":1, "action":{"kind":"clarify", "text":"Explain"}}]}),
-        ] {
-            assert!(serde_json::from_value::<QuestionBatch>(value).is_err());
-        }
-    }
-}

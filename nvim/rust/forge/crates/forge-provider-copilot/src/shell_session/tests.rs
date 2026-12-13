@@ -93,7 +93,7 @@ impl Fixture {
         let tasks = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let native_tasks = tasks.clone();
         let mut pending = None;
-        let (native, peer) = test_peer::client(move |request| {
+        let (native, peer) = crate::test_client::client(move |request| {
             let mut tasks = native_tasks.lock().unwrap();
             let method = request["method"].as_str().unwrap();
             let result = match method {

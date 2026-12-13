@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use {
     super::exchange::{ExchangeFixture as _, ExchangeOwner},
     anyhow::{Context, Result},
-    forge_checkpoint::CheckpointRecord,
     forge_exchange::Exchange,
     rusqlite::{OptionalExtension, params},
 };
@@ -63,7 +62,7 @@ impl EditsSummary {
 #[cfg(test)]
 mod tests {
     use crate::{
-        exchange::{ExchangeOutcome, ExchangeState},
+        exchange::ExchangeOutcome,
         session::SessionStore,
         storage::{
             SqliteStore,
@@ -203,106 +202,6 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(retained.context("retained successor")?.id, successor.id);
         assert_eq!(close_reference(&store, &first)?, Some((5, None)));
-        Ok(())
-    }
-
-    #[test]
-    fn ordinary_checkpoint_writes_reuse_the_manifest_and_commit_the_close_atomically() -> Result<()>
-    {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&session("prior", "/workspace"))?;
-        store.save_session(&session("session", "/workspace"))?;
-        let mut checkpoint = CheckpointRecord {
-            id: "original-capture".into(),
-            session_id: "prior".into(),
-            workspace: "/workspace".into(),
-            head: "UNBORN".into(),
-            tree: None,
-            retained: None,
-            file: Vec::new(),
-            deleted: Vec::new(),
-            checkout: Default::default(),
-            excluded: Default::default(),
-            created_at_ms: 31,
-        };
-        let original_id = store.save_checkpoint(&checkpoint)?;
-        let mut exchange = running_exchange("1");
-        store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-        checkpoint.id = "initial-capture".into();
-        checkpoint.session_id.clone_from(&exchange.session_id);
-        checkpoint.created_at_ms = 32;
-        let initial = store.save_initial_checkpoint(&checkpoint, &exchange, "check-scope")?;
-        assert_eq!(initial, original_id);
-        exchange.checkpoint_before = Some(initial.clone());
-        exchange.check_owner = Some("check-scope".into());
-
-        let loaded = store
-            .load_exchange_checkpoint(&exchange, Role::Initial)?
-            .context("missing initial checkpoint")?;
-        assert_eq!(loaded.id, original_id);
-        assert_eq!(loaded.session_id, exchange.session_id);
-        let check_owner: String = store.connection.query_row(
-            "SELECT check_owner FROM exchange WHERE session_id = ?1 AND id = ?2",
-            params![exchange.session_id, exchange.id],
-            |row| row.get(0),
-        )?;
-        assert_eq!(check_owner, "check-scope");
-
-        exchange.begin_finalization(ExchangeOutcome::Failed, 33)?;
-        store.save_event_finalization(&exchange, 33)?;
-        exchange.finish(ExchangeOutcome::Failed, 35)?;
-        let mut different = checkpoint.clone();
-        different.head = "intervening-edit".into();
-        let different_id = store.checkpoint_identity(&different)?;
-        exchange.checkpoint_after = Some(different_id.clone());
-        assert!(
-            store
-                .save_event_final_checkpoint(&different, &exchange, Some("stale-baseline"), None)
-                .is_err()
-        );
-        assert!(store.load_checkpoint(&different_id)?.is_none());
-        assert_eq!(close_reference(&store, &exchange)?, None);
-        let owner = ExchangeOwner {
-            session_id: &exchange.session_id,
-            exchange_id: &exchange.id,
-        };
-        assert_eq!(
-            owner.finalization_outcome(&store.connection)?,
-            Some(ExchangeOutcome::Failed)
-        );
-
-        exchange.checkpoint_after = Some(initial.clone());
-        exchange.checkpoint_diff_text = Some(String::new());
-        checkpoint.id = "closing-capture".into();
-        checkpoint.created_at_ms = 35;
-        store.save_event_final_checkpoint(&checkpoint, &exchange, Some(&initial), None)?;
-        assert_eq!(
-            store
-                .exchange_id_in_state("session", ExchangeState::Failed)?
-                .as_deref(),
-            Some(exchange.id.as_str())
-        );
-        assert_eq!(
-            close_reference(&store, &exchange)?,
-            Some((35, Some(initial.clone())))
-        );
-        assert_eq!(owner.finalization_outcome(&store.connection)?, None);
-        let source =
-            IndexedCheckpointDiff::new(&exchange.session_id, initial.clone(), initial.clone());
-        let (before, after, _) = source.load(root.path())?;
-        assert_eq!(before.id, after.id);
-        assert_eq!(before.session_id, exchange.session_id);
-        assert_eq!(after.session_id, exchange.session_id);
-        let reopened = store
-            .load_exchange(&exchange.id)?
-            .context("missing settled exchange")?;
-        assert!(reopened.checkpoint_diff_text.is_none());
-        store.save_event_final_checkpoint(&checkpoint, &reopened, Some(&initial), None)?;
-        assert_eq!(
-            close_reference(&store, &reopened)?,
-            Some((35, Some(initial)))
-        );
         Ok(())
     }
 

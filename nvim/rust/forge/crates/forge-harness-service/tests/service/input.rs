@@ -102,12 +102,7 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
         let mut warning = false;
         let mut acknowledged = false;
         while !warning || !acknowledged {
-            let frame = client
-                .output
-                .recv()
-                .await?
-                .context("missing attachment warning or receipt")?;
-            let message: Value = serde_json::from_slice(frame.bytes())?;
+            let message = client.frame().await?;
             if message["id"] == 2 {
                 assert!(
                     message["result"]["error"].is_null() && message["error"].is_null(),

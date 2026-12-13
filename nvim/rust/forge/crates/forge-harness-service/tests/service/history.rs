@@ -276,7 +276,7 @@ pub(super) async fn undo(
     selected: &str,
     latest: &str,
 ) -> Result<()> {
-    client
+    let response = client
         .call(
             Some(session),
             "session.active.command.apply",
@@ -287,5 +287,14 @@ pub(super) async fn undo(
             }),
         )
         .await?;
+    assert_eq!(response["id"], format!("undo-{selected}"));
+    assert_eq!(response["operation_id"], response["id"]);
+    assert_eq!(response["state"], "completed");
+    assert_eq!(response["action"], "undo");
+    assert_eq!(response["restored"], true);
+    let receipt = &response["command_result"];
+    assert_eq!(receipt["id"], response["id"]);
+    assert!(receipt["sequence"].is_u64());
+    assert_eq!(receipt["outcome"]["outcome"], "rollback");
     Ok(())
 }

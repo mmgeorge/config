@@ -230,6 +230,9 @@ mod tests {
             Some("digest")
         );
         let mut invalid = serde_json::to_value(&existing)?;
+        invalid["source"]["accepted_revision"] = json!(0);
+        assert!(serde_json::from_value::<PlanExecutionSelection>(invalid).is_err());
+        let mut invalid = serde_json::to_value(&existing)?;
         invalid["source"]["state"] = json!("generating");
         assert!(serde_json::from_value::<PlanExecutionSelection>(invalid).is_err());
         let mut invalid = serde_json::to_value(&existing)?;

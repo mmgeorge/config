@@ -780,20 +780,6 @@ impl SessionTaskController {
         }
     }
 
-    /// Commits one terminal turn's evidence and continuation intent under its admitted revision.
-    #[cfg(test)]
-    pub(crate) fn observe_goal(
-        &self,
-        store: &mut SqliteStore,
-        permit: &TaskPermit,
-        completed_turn: crate::task::TaskTurnId,
-        evidence: crate::goal::TurnEvidence,
-        now_ms: i64,
-    ) -> Result<(super::GoalSnapshot, crate::goal::ContinuationDecision)> {
-        let turn = (completed_turn, TimelineOwner::session(&self.session_id));
-        self.task_turn_record(store, permit, turn, evidence, now_ms, None, None)
-    }
-
     /// Commit the captured workspace and ordinary Goal accounting together.
     pub(crate) fn observe_goal_with_workspace(
         &self,
@@ -2385,77 +2371,6 @@ pub(super) fn goal_view(task: &super::active::TaskSnapshot) -> Result<super::Goa
 mod tests {
     use super::*;
 
-    use crate::session::{HarnessSession, SessionStore, continuation::ContinuationBudget};
-
-    #[test]
-    fn approval_timeout_continuation_retains_display_separately_after_reload() -> Result<()> {
-        let (_root, mut store, controller) = SessionTaskController::test_goal();
-        let task = controller.current()?.unwrap();
-        let source = super::super::TaskTurnId {
-            exchange_ordinal: 1,
-            turn_ordinal: 1,
-        };
-        let display = "Request\n  Inspect files\n\nAction\n  Read path\n    /workspace";
-        assert!(!controller.continuation_timeout_record(
-            &mut store,
-            &task.permit(),
-            &source,
-            "No successor exists yet".into(),
-            display.into(),
-            2,
-        )?);
-        let instruction = crate::plan::task_step(forge_provider_api::forge::TaskStep::GoalContinue);
-        assert!(controller.reserve_continuation(
-            &mut store,
-            &task.permit(),
-            source.clone(),
-            instruction.clone(),
-            super::super::TaskContinuationNotice {
-                reason: "Goal remains active".into(),
-                display: None,
-            },
-            3,
-        )?);
-        let task = controller.current()?.unwrap();
-        let original = task.turn.as_ref().unwrap().continuation.as_ref().unwrap();
-        assert!(!controller.continuation_timeout_record(
-            &mut store,
-            &task.permit(),
-            &super::super::TaskTurnId {
-                exchange_ordinal: 2,
-                turn_ordinal: 1,
-            },
-            "An unrelated exchange".into(),
-            display.into(),
-            4,
-        )?);
-        assert!(controller.continuation_timeout_record(
-            &mut store,
-            &task.permit(),
-            &source,
-            "Continue authorized work".into(),
-            display.into(),
-            5,
-        )?);
-        let reloaded = store.load_session("session")?.unwrap().active_task.unwrap();
-        let continuation = reloaded
-            .turn
-            .as_ref()
-            .unwrap()
-            .continuation
-            .as_ref()
-            .unwrap();
-        assert_eq!(continuation.display.as_deref(), Some(display));
-        assert_eq!(continuation.id, original.id);
-        assert_eq!(continuation.reason, original.reason);
-        let mut expected = instruction;
-        expected.push_notice(forge_provider_api::forge::Notice::PermissionTimeout {
-            feedback: "Continue authorized work".into(),
-        });
-        assert_eq!(continuation.work.instruction(), Some(&expected));
-        Ok(())
-    }
-
     /// Reject task and artifact publication when an equal-version working document changed.
     #[test]
     fn changed_document_cannot_commit_task_effects() -> Result<()> {
@@ -2541,94 +2456,6 @@ mod tests {
         Ok(())
     }
 
-    /// A resume sends a pending entry again under a fresh identity.
-    ///
-    /// A stop can leave the entry's earlier send unsent, in flight, or accepted with an
-    /// acknowledgement the pause fenced out. Reusing the identity let delivery complete the
-    /// input from its old receipt without running a turn, which stranded the task as running.
-    #[test]
-    fn resume_reissues_an_entry_the_pause_left_unsettled() -> Result<()> {
-        let mut draft = Task::goal("Finish".into(), ContinuationBudget::default(), 1).draft();
-        draft.request_entry(
-            crate::plan::task_step(forge_provider_api::forge::TaskStep::GoalResume),
-            1,
-        )?;
-        let mut active = Some(Task::try_from(draft)?);
-        SessionTaskController::apply_change(&mut active, TaskChange::Pause, 2)?;
-        let stopped = active
-            .as_ref()
-            .and_then(|task| task.entry.clone())
-            .context("the pause dropped the entry")?;
-        assert_eq!(stopped.delivery, crate::task::TaskInputDelivery::Pending);
-        SessionTaskController::apply_change(&mut active, TaskChange::Resume, 3)?;
-        let reissued = active
-            .as_ref()
-            .and_then(|task| task.entry.clone())
-            .context("the resume dropped the entry")?;
-        assert_ne!(stopped.id, reissued.id);
-        assert_eq!(stopped.instruction, reissued.instruction);
-        assert_eq!(reissued.delivery, crate::task::TaskInputDelivery::Pending);
-        Ok(())
-    }
-
-    #[test]
-    fn pause_resume_and_clear_invalidate_admitted_task_controls() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        let session: HarnessSession = serde_json::from_value(serde_json::json!({
-            "id":"session", "primary_agent_id":forge_thread_identity::primary_agent_id("session"),
-            "name":"Test", "workspace":"workspace", "provider":"mock", "model":"mock",
-            "effort":"", "approval_mode":"ask", "created_at_ms":0, "updated_at_ms":0,
-            "provider_fork_state":{"state":"ready"}
-        }))?;
-        store.save_session(&session)?;
-        let controller = SessionTaskController::new(store.session_admission(&session.id)?)?;
-        let task = controller
-            .change(
-                &mut store,
-                None,
-                TaskChange::Install(Box::new(Task::goal(
-                    "Finish".into(),
-                    ContinuationBudget::default(),
-                    1,
-                ))),
-                1,
-            )?
-            .unwrap();
-        let permit = controller.admit(TaskKind::Goal)?;
-        assert!(controller.admit(TaskKind::Plan).is_err());
-        let paused = controller
-            .change(&mut store, Some(&task.revision), TaskChange::Pause, 2)?
-            .unwrap();
-        assert_eq!(paused.status(), TaskStatus::Paused);
-        assert!(controller.admit(TaskKind::Goal).is_err());
-        assert!(permit.validate(controller.current()?.as_ref()).is_err());
-        assert!(
-            controller
-                .change(&mut store, Some(permit.revision()), TaskChange::Clear, 3)
-                .is_err()
-        );
-        let resumed = controller
-            .change(&mut store, Some(&paused.revision), TaskChange::Resume, 4)?
-            .unwrap();
-        assert_eq!(resumed.status(), TaskStatus::Running);
-        assert_ne!(paused.revision, resumed.revision);
-        controller.change(&mut store, Some(&resumed.revision), TaskChange::Clear, 5)?;
-        assert!(controller.current()?.is_none());
-        assert!(
-            store
-                .load_session(&session.id)?
-                .unwrap()
-                .active_task
-                .is_none()
-        );
-        assert_eq!(
-            store.load_session(&session.id)?.unwrap().approval_mode,
-            session.approval_mode
-        );
-        Ok(())
-    }
-
     /// A Stop that pauses the task before the owner observes the provider's acceptance still
     /// records that acceptance on the entry.
     ///
@@ -2640,9 +2467,17 @@ mod tests {
     fn entry_acceptance_observed_after_a_pause_is_recorded() -> Result<()> {
         let (_root, mut store, controller) = SessionTaskController::test_goal();
         let task = controller.current()?.unwrap();
+        let permit = controller.admit(TaskKind::Goal)?;
         let paused = controller
             .change(&mut store, Some(&task.revision), TaskChange::Pause, 2)?
             .unwrap();
+        assert!(controller.admit(TaskKind::Goal).is_err());
+        assert!(permit.validate(controller.current()?.as_ref()).is_err());
+        assert!(
+            controller
+                .change(&mut store, Some(permit.revision()), TaskChange::Clear, 3)
+                .is_err()
+        );
         let resumed = controller
             .change(
                 &mut store,
@@ -2653,15 +2488,25 @@ mod tests {
                 3,
             )?
             .unwrap();
+        let previous = resumed.entry.as_ref().unwrap();
+        let paused = controller
+            .change(&mut store, Some(&resumed.revision), TaskChange::Pause, 4)?
+            .unwrap();
+        let resumed = controller
+            .change(&mut store, Some(&paused.revision), TaskChange::Resume, 5)?
+            .unwrap();
+        let reissued = resumed.entry.as_ref().unwrap();
+        assert_ne!(reissued.id, previous.id);
+        assert_eq!(reissued.instruction, previous.instruction);
         let entry = resumed.entry.as_ref().unwrap().id.clone();
         let receipt = resumed.permit().receipt();
-        controller.change(&mut store, Some(&resumed.revision), TaskChange::Pause, 4)?;
+        controller.change(&mut store, Some(&resumed.revision), TaskChange::Pause, 6)?;
         assert!(controller.acknowledge_dispatched_input(
             &mut store,
             &receipt,
             &entry,
             crate::task::TaskReceiptInput::Entry,
-            5,
+            7,
         )?);
         let stopped = controller.current()?.unwrap();
         assert_eq!(stopped.status(), TaskStatus::Paused);
@@ -2675,7 +2520,7 @@ mod tests {
             &receipt,
             &crate::task::TaskInputId::fresh(),
             crate::task::TaskReceiptInput::Entry,
-            6,
+            8,
         )?);
         Ok(())
     }

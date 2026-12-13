@@ -12,3 +12,10 @@ forge-provider-claude-definition = { workspace = true }
 forge-provider-codex-definition = { workspace = true }
 forge-provider-copilot-definition = { workspace = true }
 forge-provider-mock = { workspace = true }
+async-trait = { workspace = true }
+forge-provider-runtime = { workspace = true }
+forge-thread-identity = { workspace = true }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
+uuid = { workspace = true, features = ["v4"] }

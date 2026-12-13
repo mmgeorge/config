@@ -25,11 +25,7 @@ pub(super) use exchange::host_effect::record as record_host_file_change;
 pub(super) use exchange::report::record as record_implementation_report;
 mod fork;
 use forge_harness_storage::fork_lineage;
-#[cfg(test)]
-mod lineage;
 use forge_harness_storage::message;
-#[cfg(test)]
-mod message_tests;
 pub(crate) mod pending_messages;
 mod plan;
 mod projection;

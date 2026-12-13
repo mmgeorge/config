@@ -172,16 +172,6 @@ impl SqliteStore {
         })
     }
 
-    /// Read all collapsed entries in the selected transcript in one snapshot.
-    #[cfg(test)]
-    pub(crate) fn indexed_transcript_summaries(
-        &self,
-        session_id: &str,
-        width: &WidthProfile,
-    ) -> Result<Option<DocumentPage>> {
-        self.indexed_transcript_summaries_with_usage(session_id, width, HeadingDisplay::default())
-    }
-
     /// Read collapsed rows with the session's token display preference.
     pub(crate) fn indexed_transcript_summaries_with_usage(
         &self,

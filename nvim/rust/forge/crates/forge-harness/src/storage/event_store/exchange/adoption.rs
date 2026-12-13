@@ -88,7 +88,9 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for message in &messages {
             pending_messages::admit_view_input(
-                &transaction, &message.recipient_session_id, &message.id,
+                &transaction,
+                &message.recipient_session_id,
+                &message.id,
             )?;
             pending_messages::ensure_pending(&transaction, message)?;
         }
