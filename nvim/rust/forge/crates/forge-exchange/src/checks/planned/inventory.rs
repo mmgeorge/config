@@ -146,18 +146,6 @@ impl PlannedInventory {
         }
         locations
     }
-
-    /// Get a supplementary diagnostic without interpreting it as a resolution failure.
-    #[cfg(test)]
-    pub(super) fn diagnostic(&self) -> Option<String> {
-        match &self.supplementary {
-            SupplementaryResult::Failed { reason } => Some(format!(
-                "check {} supplementary static discovery: {reason}",
-                self.check
-            )),
-            SupplementaryResult::NotRequested | SupplementaryResult::Available(_) => None,
-        }
-    }
 }
 
 /// Require every retained inventory to identify its check and preserve nonempty failure causes.
@@ -301,7 +289,9 @@ mod tests {
         inventory.supplement(Err(CheckOwnerFailure::Worker(
             anyhow::anyhow!("native static list unavailable").context("read source index"),
         )));
-        let diagnostic = inventory.diagnostic().unwrap();
+        let SupplementaryResult::Failed { reason: diagnostic } = &inventory.supplementary else {
+            panic!("expected a retained discovery failure")
+        };
         assert!(diagnostic.contains("read source index"));
         assert!(diagnostic.contains("native static list unavailable"));
         assert_eq!(inventory.locations().len(), 1);

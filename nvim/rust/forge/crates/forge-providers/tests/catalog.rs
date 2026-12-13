@@ -1,6 +1,7 @@
 //! Exercise catalog selection and construction without starting native CLIs.
 
-use forge_provider_api::registry::ProviderCatalog;
+use forge_provider_api::registration::ProviderDefinition;
+use forge_provider_api::registry::{CatalogError, ProviderCatalog};
 use forge_provider_api::{
     ProviderId, ProviderLaunch,
     session::{McpLaunch, McpTransport},
@@ -106,5 +107,40 @@ fn harness_fixtures_keep_the_host_catalog_and_use_scripted_owners() {
         assert_eq!(owner.descriptor().kind, entry.id);
         assert_eq!(owner.descriptor().capability, entry.capability);
         assert!(owner.test_control().is_some());
+    }
+}
+
+/// Reject primary names and aliases that resolve to multiple adapters.
+#[test]
+fn identities_and_aliases_must_be_unique() {
+    const fn alias(
+        mut entry: ProviderDefinition,
+        aliases: &'static [&'static str],
+    ) -> ProviderDefinition {
+        entry.aliases = aliases;
+        entry
+    }
+    const SHARED: &[ProviderDefinition] = &[
+        alias(forge_provider_copilot::REGISTRATION, &["shared"]),
+        alias(forge_provider_mock::REGISTRATION, &["shared"]),
+    ];
+    const CONFLICT: &[ProviderDefinition] = &[
+        alias(forge_provider_copilot::REGISTRATION, &["codex"]),
+        forge_provider_codex::REGISTRATION,
+    ];
+    const DUPLICATE: &[ProviderDefinition] = &[
+        forge_provider_codex::REGISTRATION,
+        forge_provider_codex::REGISTRATION,
+    ];
+    assert_eq!(ProviderCatalog::new(&[]).err(), Some(CatalogError::Empty));
+    for (entries, name) in [
+        (SHARED, "shared"),
+        (CONFLICT, "codex"),
+        (DUPLICATE, "codex"),
+    ] {
+        assert_eq!(
+            ProviderCatalog::new(entries).err(),
+            Some(CatalogError::Duplicate(name))
+        );
     }
 }

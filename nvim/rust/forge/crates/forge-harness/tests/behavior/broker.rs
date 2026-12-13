@@ -1,0 +1,421 @@
+use std::{fs, path::Path};
+
+use anyhow::{Context, Result};
+use forge_harness::{
+    broker::{Clock, HarnessBroker, InitializeRequest},
+    provider::ProviderLaunch,
+    session::{AccessPolicy, ApprovalMode, SessionStore},
+    storage::{SqliteStore, state},
+};
+use forge_protocol::message::Request;
+use serde_json::json;
+
+/// Keep the session ordering deterministic across opens.
+struct FixedClock(i64);
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> i64 {
+        self.0
+    }
+}
+
+/// Check persisted configuration independently of the active broker's snapshot.
+#[tokio::test]
+async fn access_configuration_is_atomic_persistent_and_independent_of_approvals() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let writable = tempfile::tempdir()?;
+    let mut broker = open(request(workspace.path(), data.path()), 100)?;
+    let policy = AccessPolicy {
+        sandbox: false,
+        writable_directory: vec![writable.path().to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let configure = |id, params| Request {
+        id,
+        method: "session.active.configure".into(),
+        params,
+    };
+    let applied = broker
+        .dispatch(configure(1, json!({"access":policy})))
+        .await;
+    assert!(applied.response.error().is_none());
+    let history = history(data.path())?;
+    let stored = history
+        .load_session(&broker.snapshot()?.session.id)?
+        .context("saved session")?;
+    assert!(!stored.access.sandbox);
+    assert_eq!(stored.access.writable_directory.len(), 1);
+    assert_eq!(stored.approval_mode, ApprovalMode::Ask);
+    let preference = history
+        .load_preference(&stored.workspace, &stored.provider)?
+        .context("saved preference")?;
+    assert_eq!(preference.access, stored.access);
+    let applied = broker
+        .dispatch(configure(2, json!({"approval_mode":"allow"})))
+        .await;
+    assert!(applied.response.error().is_none());
+    assert_eq!(broker.snapshot()?.session.access, stored.access);
+
+    for (id, invalid) in [
+        (3, json!({"approval_mode":"deny","effort":""})),
+        (
+            4,
+            json!({"access":{"sandbox":true,"write_access":"workspace","writable_directory":["relative"],"isolation_mode":"elevated"}}),
+        ),
+    ] {
+        let rejected = broker.dispatch(configure(id, invalid)).await;
+        assert!(rejected.response.error().is_some());
+        let session = broker.snapshot()?.session;
+        assert_eq!(session.approval_mode, ApprovalMode::Allow);
+        assert_eq!(session.access, stored.access);
+    }
+    Ok(())
+}
+
+/// Keep another owner's session and plan intact until its lease ends.
+#[tokio::test]
+async fn session_mutations_enforce_target_ownership() -> Result<()> {
+    let source_workspace = tempfile::tempdir()?;
+    let target_workspace = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut source = open(request(source_workspace.path(), data.path()), 100)?;
+    let target = open(request(target_workspace.path(), data.path()), 100)?;
+    let target_session = target.snapshot()?.session;
+    let target_id = target_session.id;
+    let history = history(data.path())?;
+    let plan_directory = state::directory(data.path()).join("plans").join(&target_id);
+    fs::create_dir_all(&plan_directory)?;
+    let plan = plan_directory.join("preserved.md");
+    fs::write(&plan, "preserve active plan")?;
+    for (id, method, params) in [
+        (
+            1,
+            "session.active.rename",
+            json!({"session_id":target_id,"name":"invalid"}),
+        ),
+        (2, "session.delete", json!({"session_id":target_id})),
+    ] {
+        let response = source
+            .dispatch(Request {
+                id,
+                method: method.into(),
+                params,
+            })
+            .await;
+        assert!(
+            response.response.error().is_some(),
+            "{method} accepted a foreign owner"
+        );
+        assert_eq!(
+            history.load_session(&target_id)?.unwrap().name,
+            target_session.name
+        );
+        assert_eq!(fs::read_to_string(&plan)?, "preserve active plan");
+    }
+    let source_id = source.snapshot()?.session.id;
+    let rename = source
+        .dispatch(Request {
+            id: 3,
+            method: "session.active.rename".into(),
+            params: json!({"session_id":source_id,"name":"owned rename"}),
+        })
+        .await;
+    assert!(rename.response.error().is_none());
+    assert_eq!(source.snapshot()?.session.name, "owned rename");
+    drop(target);
+    let deletion = source
+        .dispatch(Request {
+            id: 4,
+            method: "session.delete".into(),
+            params: json!({"session_id":target_id}),
+        })
+        .await;
+    assert!(deletion.response.error().is_none());
+    assert!(history.load_session(&target_id)?.is_none());
+    assert!(!plan_directory.exists());
+    Ok(())
+}
+
+/// Validate workspace ownership before leasing and resume the selected session over a newer one.
+#[test]
+fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let other_workspace = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut request = request(workspace.path(), data.path());
+    request.new_session_name = Some("source".into());
+    let source = open(request.clone(), 100)?.snapshot()?.session;
+    request.client_id = "destination-client".into();
+    request.new_session_name = Some(String::new());
+    let newest = open(request.clone(), 110)?;
+    assert_ne!(source.id, newest.snapshot()?.session.id);
+    request.new_session_name = None;
+    request.session_id = Some(source.id.clone());
+
+    let history = history(data.path())?;
+    let mut incompatible = request.clone();
+    incompatible.workspace = other_workspace.path().to_string_lossy().into_owned();
+    let failure = open(incompatible, 120)
+        .err()
+        .context("foreign workspace accepted")?;
+    assert!(failure.to_string().contains("different workspace"));
+    assert!(
+        history
+            .load_session(&source.id)?
+            .unwrap()
+            .lease_owner
+            .is_none()
+    );
+
+    let mut alternate = request.clone();
+    let catalog = forge_provider_fixtures::catalog();
+    let kind = catalog
+        .alternate_id(&request.provider.kind)
+        .context("alternate registered provider")?;
+    let registration = catalog.resolve(&kind)?;
+    alternate.provider = ProviderLaunch {
+        kind,
+        command: registration
+            .command
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+    };
+    let selected = open(alternate, 130)?.snapshot()?.session;
+    assert_eq!(selected.provider, source.provider);
+    assert_eq!(selected.id, source.id);
+    assert!(
+        history
+            .load_session(&source.id)?
+            .unwrap()
+            .lease_owner
+            .is_none()
+    );
+    request.workspace = format!("{}//./", request.workspace);
+    let resumed = open(request, 140)?.snapshot()?.session;
+    assert_eq!(resumed.id, source.id);
+    assert_eq!(resumed.name, "source");
+    assert_eq!(resumed.approval_mode, ApprovalMode::Ask);
+    assert_eq!(history.list_session(None)?.len(), 2);
+    Ok(())
+}
+
+/// Verify direct and preselected permission changes against every registered capability set.
+#[tokio::test]
+async fn yolo_restores_sandbox_only_where_supported() -> Result<()> {
+    for registration in forge_provider_fixtures::catalog().descriptors() {
+        let workspace = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let mut initialize = request(workspace.path(), data.path());
+        initialize.provider = ProviderLaunch {
+            kind: registration.id.clone(),
+            command: registration
+                .command
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect(),
+        };
+        let mut broker = open(initialize, 100)?;
+        let session_id = broker.snapshot()?.session.id;
+        let history = history(data.path())?;
+        let supported = registration.capability.supports_sandbox();
+        for (id, sandbox, approval) in [
+            (1, false, ApprovalMode::Allow),
+            (2, supported, ApprovalMode::Ask),
+            (3, false, ApprovalMode::Allow),
+            (4, supported, ApprovalMode::Ask),
+        ] {
+            let mut params = json!({"change":{"kind":"enable_yolo"}});
+            if id > 2 {
+                params["permission_selection"] = json!({
+                    "sandbox":sandbox,"read_access":"full","write_access":"full","approval_mode":approval
+                });
+            }
+            let result = broker
+                .dispatch(Request {
+                    id,
+                    method: "session.active.permission.set".into(),
+                    params,
+                })
+                .await;
+            assert!(
+                result.response.error().is_none(),
+                "{}: {:?}",
+                registration.id,
+                result.response.error()
+            );
+            let stored = history
+                .load_session(&session_id)?
+                .context("missing session")?;
+            assert_eq!(stored.access.sandbox, sandbox, "{}", registration.id);
+            assert_eq!(stored.access.abbreviation(), "rxwx");
+            assert_eq!(stored.approval_mode, approval);
+            assert!(stored.active_task.is_none());
+        }
+    }
+    Ok(())
+}
+
+/// Preserve the full saved transcript and its inline formatting in session previews.
+#[tokio::test]
+async fn session_preview_preserves_structured_history() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut broker = open(request(workspace.path(), data.path()), 100)?;
+    for (id, label) in [(1, "earlier"), (2, "latest")] {
+        let text = (1..=150)
+            .map(|row| {
+                if label == "latest" && row == 149 {
+                    "latest row 149 **highlighted reply**".to_owned()
+                } else if label == "latest" && row == 150 {
+                    format!("latest row 150 {}", "λ".repeat(1001))
+                } else {
+                    format!("{label} row {row}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = broker
+            .dispatch(Request {
+                id,
+                method: "session.active.prompt.submit".into(),
+                params: json!({ "text": text }),
+            })
+            .await;
+        assert!(prompt.response.error().is_none());
+    }
+    // Release the writer before another broker reads the saved preview.
+    let session_id = broker.snapshot()?.session.id;
+    drop(broker);
+    let mut reader = open(request(workspace.path(), data.path()), 200)?;
+    let preview = reader
+        .dispatch(Request {
+            id: 3,
+            method: "session.preview".into(),
+            params: json!({ "session_id": session_id }),
+        })
+        .await;
+    assert!(preview.response.error().is_none());
+    let snapshot: forge_buffer::patch::BufferSnapshot =
+        serde_json::from_value(preview.response.result().unwrap().clone()).unwrap();
+    snapshot.validate()?;
+    let blocks = &snapshot.block;
+    let lines = blocks
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>();
+    assert!(lines.iter().any(|line| line.ends_with("earlier row 1")));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Mock response: latest row 1"))
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some(format!("latest row 150 {}", "λ".repeat(1001)).as_str())
+    );
+    assert!(blocks.iter().any(|block| {
+        block.metadata.transcript_exchange.is_some()
+            && block
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref())
+                .is_some()
+    }));
+    assert!(blocks.iter().any(|block| {
+        block
+            .metadata
+            .decoration
+            .iter()
+            .chain(&block.metadata.visible_decoration)
+            .any(|span| {
+                let start = span.range.start;
+                let end = span.range.end;
+                span.capture == "@markup.strong.markdown_inline"
+                    && start.row == end.row
+                    && block
+                        .text
+                        .rows()
+                        .nth(start.row)
+                        .and_then(|line| line.get(start.column..end.column))
+                        == Some("highlighted reply")
+            })
+    }));
+    Ok(())
+}
+
+/// Refuse review edits outside the task command owner that records them.
+#[tokio::test]
+async fn broker_refuses_review_edits_outside_the_task_command_owner() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut broker = open(request(workspace.path(), data.path()), 100)?;
+    for (id, method) in [
+        (1, "session.active.plan.entity.rename"),
+        (2, "session.active.plan.test.delete"),
+        (3, "session.active.plan.check.update"),
+    ] {
+        let result = broker
+            .dispatch(Request {
+                id,
+                method: method.into(),
+                params: json!({"plan_id":"plan","digest":"digest","expected_version":1,
+                    "entity_name":"Old","name":"New","tests":[],"enabled":{}}),
+            })
+            .await;
+        let error = result
+            .response
+            .error()
+            .expect("the broker accepted a review edit");
+        assert!(
+            error.message.contains("task command owner"),
+            "{method}: {}",
+            error.message
+        );
+    }
+    Ok(())
+}
+
+/// Build an interactive broker request backed by the scripted provider.
+fn request(workspace: &Path, data: &Path) -> InitializeRequest {
+    InitializeRequest {
+        background: false,
+        provider_launch_by_provider: Default::default(),
+        config_dir: None,
+        data_root: data.to_string_lossy().into_owned(),
+        permission_file: None,
+        workspace: workspace.to_string_lossy().into_owned(),
+        client_id: "source-client".into(),
+        provider: ProviderLaunch {
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("mock provider"),
+            command: vec!["mock".into()],
+        },
+        model: "mock-model".into(),
+        effort: "low".into(),
+        session_id: None,
+        new_session_name: None,
+        goal_max_turns: 20,
+    }
+}
+
+/// Open the broker at the supplied session timestamp.
+fn open(request: InitializeRequest, now: i64) -> Result<HarnessBroker> {
+    HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
+        request,
+        Box::new(FixedClock(now)),
+    )
+}
+
+/// Inspect committed session records independently of the live owner's memory.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "verify durable state from an independent fixture reader"
+)]
+fn history(root: &Path) -> Result<SqliteStore> {
+    SqliteStore::read_only(root)
+}

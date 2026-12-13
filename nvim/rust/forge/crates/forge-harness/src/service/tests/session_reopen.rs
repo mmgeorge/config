@@ -227,64 +227,6 @@ fn queue(controller: &SessionController) -> Result<Vec<(String, InputDelivery)>>
         .collect())
 }
 
-/// A session whose restart failed accepts a prompt once `session.resume` reopens it.
-///
-/// The failed owner refuses every prompt and never executes again, so resuming the session
-/// must replace it with a controller resolved from storage.
-#[tokio::test(start_paused = true)]
-async fn reopening_a_failed_session_accepts_a_prompt() -> Result<()> {
-    let fixture = FailingSession::start(json!([]), FAILED_TURN.clone()).await?;
-    let scenario = async {
-        submit_input(
-            &fixture.service,
-            &fixture.controller,
-            &fixture.session,
-            2,
-            "failing-input",
-            "This turn fails",
-            &fixture.sink,
-        )
-        .await?;
-        let reason = fixture.unavailable().await?;
-        assert!(reason.contains("could not be restarted"), "{reason}");
-        // The listener of the replaced generation ends rather than waking the owner forever.
-        tokio::time::timeout(BOUND, async {
-            while !fixture
-                .controller
-                .session_event_task
-                .lock()
-                .await
-                .as_ref()
-                .is_none_or(|task| task.is_finished())
-            {
-                tokio::time::sleep(POLL).await;
-            }
-        })
-        .await
-        .context("the failed generation's observation listener never ended")?;
-        let reopened = fixture.resume(3).await?;
-        assert!(
-            !Arc::ptr_eq(&fixture.controller, &reopened),
-            "session.resume kept the failed owner"
-        );
-        reopened.start_provider(&fixture.sink).await;
-        reopened.attach_input(&fixture.sink).await?;
-        submit_input(
-            &fixture.service,
-            &reopened,
-            &fixture.session,
-            4,
-            "after-reopen",
-            "Answer after the reopen",
-            &fixture.sink,
-        )
-        .await?;
-        fixture.exchange_finished(&reopened, "after-reopen").await
-    }
-    .await;
-    fixture.finish(scenario).await
-}
-
 /// Read one transcript document request through the service, as the editor's presentation does.
 async fn document(
     fixture: &FailingSession,
@@ -332,7 +274,23 @@ async fn reopening_a_failed_session_requires_a_new_transcript_document() -> Resu
             &fixture.sink,
         )
         .await?;
-        fixture.unavailable().await?;
+        let reason = fixture.unavailable().await?;
+        assert!(reason.contains("could not be restarted"), "{reason}");
+        // The listener of the replaced generation ends rather than waking the owner forever.
+        tokio::time::timeout(BOUND, async {
+            while !fixture
+                .controller
+                .session_event_task
+                .lock()
+                .await
+                .as_ref()
+                .is_none_or(|task| task.is_finished())
+            {
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .context("the failed generation's observation listener never ended")?;
         let failed_epoch = fixture.controller.observer.runtime_epoch().to_owned();
 
         let reopened = fixture.resume(3).await?;
@@ -501,28 +459,8 @@ async fn reopening_a_failed_session_starts_with_an_empty_live_queue() -> Result<
         );
         let reopened = fixture.resume(3).await?;
         assert!(
-            !Arc::ptr_eq(&fixture.controller, &reopened),
-            "session.resume kept the failed owner"
-        );
-        assert!(
             queue(&reopened)?.is_empty(),
             "the replacement owner inherited the old live queue"
-        );
-        Ok(())
-    }
-    .await;
-    fixture.finish(scenario).await
-}
-
-/// Resuming a healthy loaded session keeps its owner.
-#[tokio::test(start_paused = true)]
-async fn resuming_a_healthy_session_keeps_its_owner() -> Result<()> {
-    let fixture = FailingSession::start(json!([]), FAILED_TURN.clone()).await?;
-    let scenario = async {
-        let resumed = fixture.resume(2).await?;
-        assert!(
-            Arc::ptr_eq(&fixture.controller, &resumed),
-            "session.resume replaced a healthy owner"
         );
         Ok(())
     }
@@ -590,58 +528,21 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     fixture.finish(scenario).await
 }
 
-/// Fail the session's failing turn and every close of its binding, then resume it.
-///
-/// The failed owner can then never retire its binding, so only forced termination lets the
-/// reopen release the session; before it existed the reopen waited out its bound and failed.
-async fn reopen_after_failed_close(fixture: &FailingSession) -> Result<Arc<SessionController>> {
-    fixture
-        .controller
-        .provider_handle()
-        .mock_response_control()
-        .context("mock controls missing")?
-        .dispatch(&fixture.session, MockResponseCommand::FailClose)
-        .await?;
-    submit_input(
-        &fixture.service,
-        &fixture.controller,
-        &fixture.session,
-        2,
-        "failing-input",
-        "This turn fails",
-        &fixture.sink,
-    )
-    .await?;
-    fixture.unavailable().await?;
-    fixture.resume(3).await
-}
-
-/// A failed owner whose binding close keeps failing still reopens into a healthy controller.
-#[tokio::test(start_paused = true)]
-async fn reopening_terminates_a_binding_whose_close_fails() -> Result<()> {
-    let fixture = FailingSession::start(json!([]), FAILED_TURN.clone()).await?;
-    let scenario = async {
-        let reopened = reopen_after_failed_close(&fixture).await?;
-        assert!(
-            !Arc::ptr_eq(&fixture.controller, &reopened),
-            "session.resume kept the failed owner"
-        );
-        assert!(
-            !reopened.execution_failed(),
-            "the reopened controller is not healthy"
-        );
-        Ok(())
-    }
-    .await;
-    fixture.finish(scenario).await
-}
-
-/// The controller reopened over a terminated binding accepts and finishes a prompt.
+/// Even when the failed provider refuses to close its binding, a replacement can run a turn.
 #[tokio::test(start_paused = true)]
 async fn session_reopened_over_a_terminated_binding_accepts_a_prompt() -> Result<()> {
     let fixture = FailingSession::start(json!([]), FAILED_TURN.clone()).await?;
     let scenario = async {
-        let reopened = reopen_after_failed_close(&fixture).await?;
+        fixture
+            .controller
+            .provider_handle()
+            .mock_response_control()
+            .context("mock controls missing")?
+            .dispatch(&fixture.session, MockResponseCommand::FailClose)
+            .await?;
+        fixture.submit(2, "failing-input", "auto").await?;
+        fixture.unavailable().await?;
+        let reopened = fixture.resume(3).await?;
         reopened.start_provider(&fixture.sink).await;
         reopened.attach_input(&fixture.sink).await?;
         submit_input(

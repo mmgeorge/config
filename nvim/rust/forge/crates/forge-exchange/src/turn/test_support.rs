@@ -59,22 +59,6 @@ pub fn address(exchange: &Exchange, turn_id: &str) -> TurnAddress {
     }
 }
 
-#[cfg(test)]
-/// Collect one real retained terminal fixture and preserve its original host scope.
-pub fn completed_event(
-    address: &TurnAddress,
-    outcome: TurnOutcome,
-    completed_at_ms: i64,
-) -> NativeEvent {
-    let result =
-        forge_provider_api::TurnResult::new(outcome, completed_at_ms, None, vec![], vec![], None)
-            .unwrap();
-    let completed =
-        forge_provider_runtime::test_fixtures::completed_turn(address.scope.clone(), result)
-            .unwrap();
-    turn_event(address, TurnEvent::Completed(completed))
-}
-
 /// Preserve original ownership for a native item fixture.
 pub fn item_event(address: &TurnAddress, id: impl Into<String>, event: ItemEvent) -> NativeEvent {
     item_observation(address, ItemId::new(id).unwrap(), event)

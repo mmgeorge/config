@@ -296,39 +296,29 @@ mod tests {
         )
     }
 
-    /// Reject a valid diff that did not come from this runtime's spill directory.
     #[tokio::test]
-    async fn rejects_external_spill_path() -> Result<()> {
+    async fn spill_must_belong_to_this_runtime_and_match_the_preview() -> Result<()> {
         let directory = SpillDirectory::new()?;
         let other_directory = SpillDirectory::new()?;
-        let path = other_directory.path().join(SPILL_FILENAME);
-        std::fs::write(&path, format!("{DIFF_PREVIEW}\n+outside\n"))?;
-        let error = from_result(&preview_with_spill(&path), "", Some(&directory))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Copilot spill is outside its runtime directory"
-        );
-        Ok(())
-    }
-
-    /// Reject a spill from a different diff even when the file is in the runtime directory.
-    #[tokio::test]
-    async fn rejects_mismatched_spill_preview() -> Result<()> {
-        let directory = SpillDirectory::new()?;
-        let path = directory.path().join(SPILL_FILENAME);
-        std::fs::write(
-            &path,
-            format!("{}\n+unrelated\n", DIFF_PREVIEW.replace("notes", "other")),
-        )?;
-        let error = from_result(&preview_with_spill(&path), "", Some(&directory))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Copilot spill does not match the truncated preview"
-        );
+        for (parent, diff, expected) in [
+            (
+                other_directory.path(),
+                DIFF_PREVIEW.to_owned(),
+                "Copilot spill is outside its runtime directory",
+            ),
+            (
+                directory.path(),
+                DIFF_PREVIEW.replace("notes", "other"),
+                "Copilot spill does not match the truncated preview",
+            ),
+        ] {
+            let path = parent.join(SPILL_FILENAME);
+            std::fs::write(&path, format!("{diff}\n+content\n"))?;
+            let error = from_result(&preview_with_spill(&path), "", Some(&directory))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
         Ok(())
     }
 
@@ -363,7 +353,7 @@ mod tests {
     /// Copilot splits created content on newlines, so content ending in a newline reports one
     /// empty row more than the file has lines.
     #[test]
-    fn created_file_omits_the_empty_row_after_its_final_newline() -> Result<()> {
+    fn only_multirow_creations_omit_the_final_empty_row() -> Result<()> {
         let workspace = "C:/work/project";
         let output = "\ndiff --git a/C:/work/project/notes/wave.txt b/C:/work/project/notes/wave.txt\ncreate file mode 100644\nindex 0000000..0000000\n--- a/dev/null\n+++ b/C:/work/project/notes/wave.txt\n@@ -1,0 +1,4 @@\n+wave\n+\n+crest\n+\n\n";
         let changes = from_output(output, workspace)?;
@@ -372,13 +362,7 @@ mod tests {
         assert_eq!(created.kind, ProviderChangeKind::Add);
         assert_eq!(created.path, "notes/wave.txt");
         assert_eq!(created.diff, "@@ -1,0 +1,3 @@\n+wave\n+\n+crest\n");
-        Ok(())
-    }
 
-    /// An existing file's final empty added row is a real blank line, and a created file's only
-    /// row is the whole hunk, so neither is removed.
-    #[test]
-    fn final_empty_rows_outside_multirow_creations_are_preserved() -> Result<()> {
         let updated = "diff --git a/notes/wave.txt b/notes/wave.txt\n--- a/notes/wave.txt\n+++ b/notes/wave.txt\n@@ -1,1 +1,3 @@\n wave\n+crest\n+\n";
         let changes = from_output(updated, "")?;
         assert_eq!(changes.files()[0].kind, ProviderChangeKind::Update);

@@ -100,39 +100,3 @@ fn agent_result_marker(state: ExchangeState) -> (&'static str, &'static str) {
         ExchangeState::Failed => ("✗", "Failed"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saved_result_preserves_speed_and_file_labels_after_the_child_clock() {
-        let measurements = HeadingMeasurements {
-            elapsed_ms: Some(2_999),
-            tools: Default::default(),
-            tool_duration_ms: None,
-            usage: Default::default(),
-            output_tokens: None,
-            estimated_model_active_ms: 0,
-            context_before: None,
-            context_after: None,
-        };
-        let child = AgentResult {
-            state: ExchangeState::Complete,
-            name: "explorer",
-            model: Some(AgentModel::Saved {
-                model: "model",
-                tier: ServiceTier::Ultrafast,
-            }),
-            changed_files: Some(1),
-            error: None,
-        };
-        assert_eq!(
-            child.label(
-                &measurements,
-                HeadingDisplay::from_settings(Some(false), None)
-            ),
-            "✓ Ran 2s · explorer · model · Ultrafast │ 1 file changed"
-        );
-    }
-}

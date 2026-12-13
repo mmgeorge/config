@@ -145,29 +145,3 @@ pub fn review_body(
         .split(identity, blocks)
         .map(|rows| (!rows.is_empty()).then_some(rows))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn review_grouping_preserves_order_across_sections() {
-        use forge_buffer::change::{ChangeScope, ChangeTarget};
-        let mut progress = ReviewProgress::from_files(["b".into()].into());
-        progress.apply(
-            &ChangeScope {
-                file: "a".into(),
-                target: ChangeTarget::File { total: None },
-            },
-            false,
-            true,
-        );
-        let grouping =
-            ReviewGrouping(|name: String| review_heading(&progress, name, |name| Some(name)));
-        let files = ["c", "b", "a"].map(String::from);
-        let sections = grouping.sections(files.clone());
-        assert_eq!(sections[0].1, ["c"]);
-        assert_eq!(sections[1].1, ["b", "a"]);
-        assert_eq!(Flat.sections(files.clone())[0].1, files);
-    }
-}

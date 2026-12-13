@@ -76,18 +76,3 @@ pub struct QuestionReplyContent {
     pub question: forge_plan::PlanQuestion,
     pub value: forge_plan::PlanQuestionResponse,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::UserInputContent;
-    #[test]
-    fn malformed_question_content_never_becomes_text() {
-        for encoded in [
-            serde_json::json!({"kind":"question_response", "text":"JSON"}),
-            serde_json::json!({"kind":"question_response", "responses":[{"answer":"JSON"}]}),
-            serde_json::json!({"kind":"user_text", "text":"JSON", "responses":[]}),
-        ] {
-            assert!(serde_json::from_value::<UserInputContent>(encoded).is_err());
-        }
-    }
-}

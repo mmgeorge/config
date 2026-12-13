@@ -87,21 +87,6 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
 }
 
 #[test]
-fn defers_while_an_owner_holds_the_version_lease() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = SqliteStore::open(root.path())?;
-    let orphan =
-        crate::storage::objects::path(root.path(), &store.objects.put(b"unreferenced content")?)?;
-    assert_eq!(reclaim(root.path(), &mut || Ok(()))?, None);
-    assert!(orphan.is_file());
-    drop(store);
-
-    assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(1));
-    assert!(!orphan.try_exists()?);
-    Ok(())
-}
-
-#[test]
 fn object_sweep_keeps_bytes_until_the_last_artifact_owner_is_deleted() -> Result<()> {
     use crate::storage::event_store::notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite};
 

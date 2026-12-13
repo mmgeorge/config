@@ -521,8 +521,8 @@ impl ReviewFixture {
             .count()
     }
 
-    /// Accept the plan in review and answer its execution questions.
-    async fn accept_and_answer(&self, first_id: u64) -> Result<()> {
+    /// Wait for the plan to record its execution questions.
+    async fn request_acceptance(&self, first_id: u64) -> Result<()> {
         let plan = self.plan()?.context("planning task disappeared")?;
         self.dispatch(
             first_id,
@@ -530,13 +530,18 @@ impl ReviewFixture {
             json!({"plan_id":plan.id,"digest":plan.review_digest}),
         )
         .await?;
-        self.response(first_id).await?;
+        let response = self.response(first_id).await?;
+        assert!(response.get("error").is_none(), "{response}");
         self.settled("acceptance questions", |fixture| {
             Ok(fixture
                 .plan()?
                 .is_some_and(|plan| plan.review_questions().is_some()))
         })
-        .await?;
+        .await
+    }
+
+    async fn accept_and_answer(&self, first_id: u64) -> Result<()> {
+        self.request_acceptance(first_id).await?;
         self.answer_acceptance(first_id + 1).await?;
         Ok(())
     }
@@ -763,35 +768,6 @@ impl ReviewFixture {
     }
 }
 
-/// A change request with no overall comment, no inline comment, and no review edit gives
-/// the model nothing to act on, so admission refuses it and the plan stays in review.
-#[tokio::test]
-async fn empty_change_request_is_refused_and_plan_stays_in_review() -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    let exchange_count = fixture.store()?.list_exchange(&fixture.session_id)?.len();
-    fixture
-        .dispatch(
-            20,
-            "session.active.command.apply",
-            json!({"action":"request_changes","operation_id":"empty-change","plan_id":plan.id,"comment":"  "}),
-        )
-        .await?;
-    let response = fixture.response(20).await?;
-    assert_eq!(
-        response["error"]["code"], "plan_revision_empty",
-        "{response}"
-    );
-    let current = fixture.plan()?.context("planning task disappeared")?;
-    assert_eq!(current.state, crate::plan::PlanState::AwaitingReview);
-    assert_eq!(current.user_revision, plan.user_revision);
-    assert_eq!(
-        fixture.store()?.list_exchange(&fixture.session_id)?.len(),
-        exchange_count
-    );
-    fixture.finish().await
-}
-
 /// Send ordinary review feedback and the occupied proposal path in the same revision input.
 #[tokio::test]
 async fn request_changes_sends_workspace_drift_with_review_feedback() -> Result<()> {
@@ -907,191 +883,6 @@ async fn review_prompt_draft_reaches_the_owning_provider() -> Result<()> {
         assert!(comment.contains(expected), "{comment}");
     }
     fixture.finish().await
-}
-
-/// A revision whose turns never resubmit returns the plan to review at its last submitted
-/// revision, records why the revision stopped, and keeps the review comments it was sent.
-#[tokio::test]
-async fn abandoned_revision_returns_to_review_and_keeps_comments() -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
-    let working_digest = crate::plan::digest(&std::fs::read(&working)?);
-    let comment_path = working.with_file_name(format!("annotations-{working_digest}.json"));
-    let comments = json!({"source_digest":working_digest,"annotation":[
-        {"id":"comment-1","source":{"start_line":1,"end_line":1,"body":"Rename the callable"}}
-    ]});
-    std::fs::write(&comment_path, serde_json::to_vec(&comments)?)?;
-    let budget = plan.generation.budget.max_consecutive_no_progress;
-    fixture.script_prose_responses(usize::from(budget)).await?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.command.apply",
-            json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"}),
-        )
-        .await?;
-    fixture.response(20).await?;
-    fixture
-        .settled("abandoned revision", |fixture| {
-            Ok(fixture.plan()?.is_some_and(|current| {
-                current.user_revision > plan.user_revision
-                    && !matches!(
-                        current.state,
-                        crate::plan::PlanState::Revising | crate::plan::PlanState::Generating
-                    )
-            }))
-        })
-        .await?;
-    let current = fixture.plan()?.context("planning task disappeared")?;
-    assert_eq!(current.state, crate::plan::PlanState::AwaitingReview);
-    assert_eq!(current.model_revision, plan.model_revision);
-    assert_eq!(current.review_digest, plan.review_digest);
-    let stopped = fixture
-        .store()?
-        .list_plan_lifecycle(&fixture.session_id)?
-        .into_iter()
-        .filter(|lifecycle| lifecycle.kind == crate::plan::PlanLifecycleKind::RevisionStopped)
-        .count();
-    assert_eq!(stopped, 1);
-    assert_eq!(
-        crate::plan::digest(&std::fs::read(&working)?),
-        working_digest
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&std::fs::read(&comment_path)?)?,
-        comments
-    );
-    fixture.finish().await
-}
-
-/// Requesting changes directly after submission leaves the submission exchange finished.
-#[tokio::test]
-async fn revision_after_submission_starts_its_own_exchange() -> Result<()> {
-    assert_revision_starts_its_own_exchange(None).await
-}
-
-/// A later discussion stays finished when the reviewer requests changes.
-#[tokio::test]
-async fn revision_after_discussion_starts_its_own_exchange() -> Result<()> {
-    assert_revision_starts_its_own_exchange(Some("Explain the proposed callable.")).await
-}
-
-async fn assert_revision_starts_its_own_exchange(discussion: Option<&str>) -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    if let Some(prompt) = discussion {
-        fixture.script_prose_responses(1).await?;
-        fixture.prompt(10, prompt).await?;
-        fixture
-            .settled("discussion", |fixture| {
-                Ok(fixture
-                    .store()?
-                    .latest_exchange(&fixture.session_id)?
-                    .is_some_and(|exchange| exchange.is_finished() && exchange.ordinal == 2))
-            })
-            .await?;
-    }
-    let previous = fixture
-        .store()?
-        .latest_exchange(&fixture.session_id)?
-        .context("previous exchange is missing")?;
-    fixture
-        .script_prose_responses(usize::from(
-            plan.generation.budget.max_consecutive_no_progress,
-        ))
-        .await?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.command.apply",
-            json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"}),
-        )
-        .await?;
-    fixture
-        .settled("revision", |fixture| {
-            Ok(fixture.plan()?.is_some_and(|current| {
-                current.user_revision > plan.user_revision
-                    && current.state != crate::plan::PlanState::Revising
-            }))
-        })
-        .await?;
-    let store = fixture.store()?;
-    let reloaded = store
-        .list_exchange(&fixture.session_id)?
-        .into_iter()
-        .find(|exchange| exchange.id == previous.id)
-        .context("previous exchange disappeared")?;
-    assert_eq!(
-        reloaded.turn.len(),
-        previous.turn.len(),
-        "revision reopened the previous exchange"
-    );
-    assert_eq!(reloaded.state(), previous.state());
-    assert_eq!(reloaded.completed_at_ms(), previous.completed_at_ms());
-    let revision = store
-        .list_exchange(&fixture.session_id)?
-        .into_iter()
-        .find(|exchange| exchange.ordinal == previous.ordinal + 1)
-        .context("the revision did not start its own exchange")?;
-    assert_eq!(
-        revision.opening,
-        crate::exchange::ExchangeOpening::task_continuation("Revision requested")
-    );
-    let request = store
-        .list_plan_lifecycle(&fixture.session_id)?
-        .into_iter()
-        .find(|record| record.kind == crate::plan::PlanLifecycleKind::ChangesRequested)
-        .context("revision request is missing")?;
-    let anchor = request.anchor.context("revision request has no exchange")?;
-    assert_eq!(anchor.exchange_id, revision.id);
-    assert_eq!(anchor.node_count, 0);
-    fixture.finish().await
-}
-
-/// Turning automatic acceptance off also clears execution questions left by an older session.
-#[tokio::test]
-async fn automatic_acceptance_off_withdraws_legacy_pending_questions() -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    fixture
-        .dispatch(
-            10,
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":plan.review_digest}),
-        )
-        .await?;
-    fixture
-        .settled("pending execution questions", |fixture| {
-            Ok(fixture.plan()?.is_some_and(|plan| {
-                plan.review_questions()
-                    .is_some_and(|questions| questions.has_pending_decisions())
-            }))
-        })
-        .await?;
-    fixture.set_plan_acceptance(11, false).await?;
-    fixture
-        .settled("manual acceptance", |fixture| {
-            Ok(fixture
-                .controller
-                .task_controller
-                .current()?
-                .is_some_and(|task| !task.auto_accept_plan))
-        })
-        .await?;
-    let plan = fixture.plan()?.context("planning task disappeared")?;
-    assert_eq!(plan.state, crate::plan::PlanState::AwaitingReview);
-    assert!(
-        plan.review_questions().is_none(),
-        "a question stayed pending"
-    );
-    fixture.finish().await
-}
-
-/// Automatic acceptance keeps Ask mode and goes straight to execution.
-#[tokio::test]
-async fn automatic_acceptance_keeps_ask() -> Result<()> {
-    automatic_acceptance_keeps_mode(crate::session::ApprovalMode::Ask).await
 }
 
 /// Automatic acceptance keeps Deny mode and goes straight to execution.
@@ -1242,10 +1033,17 @@ async fn automatic_acceptance_keeps_deny() -> Result<()> {
     fixture.finish().await
 }
 
-/// Automatic acceptance keeps Allow mode and goes straight to execution.
+/// Enabling automatic acceptance leaves the current review alone and preserves the
+/// user's approval policy when the planner submits a new revision.
 #[tokio::test]
-async fn automatic_acceptance_keeps_allow() -> Result<()> {
-    automatic_acceptance_keeps_mode(crate::session::ApprovalMode::Allow).await
+async fn automatic_acceptance_respects_the_policy_on_resubmission() -> Result<()> {
+    for mode in [
+        crate::session::ApprovalMode::Ask,
+        crate::session::ApprovalMode::Allow,
+    ] {
+        automatic_acceptance_keeps_mode(mode).await?;
+    }
+    Ok(())
 }
 
 async fn automatic_acceptance_keeps_mode(mode: crate::session::ApprovalMode) -> Result<()> {
@@ -1260,8 +1058,20 @@ async fn automatic_acceptance_keeps_mode(mode: crate::session::ApprovalMode) -> 
         .await?;
     let response = fixture.response(10).await?;
     assert!(response.get("error").is_none(), "{response}");
+    let exchanges = fixture.store()?.list_exchange(&fixture.session_id)?.len();
     fixture.set_plan_acceptance(11, true).await?;
-    fixture.response(11).await?;
+    let response = fixture.response(11).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    assert!(fixture.task()?.auto_accept_plan);
+    let retained = fixture
+        .plan()?
+        .context("the previous revision must remain in review")?;
+    assert_eq!(retained.state, crate::plan::PlanState::AwaitingReview);
+    assert_eq!(retained.review_digest, plan.review_digest);
+    assert_eq!(
+        fixture.store()?.list_exchange(&fixture.session_id)?.len(),
+        exchanges
+    );
     fixture
         .dispatch(
             12,
@@ -1294,66 +1104,6 @@ async fn automatic_acceptance_keeps_mode(mode: crate::session::ApprovalMode) -> 
     assert_eq!(session.approval_mode, mode);
     fixture.assert_execution_started_once()?;
     assert_eq!(fixture.stopped_acceptance_notices(), 0);
-    fixture.finish().await
-}
-
-/// List stale paths before approval and preserve them if acceptance detects later drift.
-#[tokio::test]
-async fn acceptance_reports_stale_review_paths() -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    let selection = json!({"plan_id":plan.id,"digest":plan.review_digest});
-    fixture
-        .dispatch(20, "session.active.plan.freshness", selection.clone())
-        .await?;
-    let fresh = fixture.response(20).await?;
-    assert_eq!(fresh["result"]["paths"], json!([]), "{fresh}");
-
-    std::fs::create_dir(fixture.root.path().join("src"))?;
-    std::fs::write(
-        fixture.root.path().join("src/change.rs"),
-        "pub fn existing() {}\n",
-    )?;
-    fixture
-        .dispatch(21, "session.active.plan.freshness", selection.clone())
-        .await?;
-    let stale = fixture.response(21).await?;
-    let paths = json!(["src/change.rs"]);
-    assert_eq!(stale["result"]["paths"], paths, "{stale}");
-
-    fixture
-        .dispatch(22, "session.active.plan.accept", selection)
-        .await?;
-    let refused = fixture.response(22).await?;
-    assert_eq!(refused["error"]["code"], "plan_stale", "{refused}");
-    assert_eq!(refused["error"]["data"]["paths"], paths, "{refused}");
-    let current = fixture.plan()?.context("planning task disappeared")?;
-    assert_eq!(current.state, crate::plan::PlanState::AwaitingReview);
-    assert_eq!(current.user_revision, plan.user_revision);
-    assert!(current.review_questions().is_none());
-    fixture.finish().await
-}
-
-/// Enable the policy without promoting a revision already waiting for review.
-#[tokio::test]
-async fn enabling_auto_accept_only_affects_later_submissions() -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    let exchanges = fixture.store()?.list_exchange(&fixture.session_id)?.len();
-    fixture.set_plan_acceptance(12, true).await?;
-    let response = fixture.response(12).await?;
-    assert!(response.get("error").is_none(), "{response}");
-    assert!(fixture.task()?.auto_accept_plan);
-    let retained = fixture
-        .plan()?
-        .context("the previous revision must remain in review")?;
-    assert_eq!(retained.state, crate::plan::PlanState::AwaitingReview);
-    assert_eq!(retained.review_digest, plan.review_digest);
-    assert_eq!(
-        fixture.store()?.list_exchange(&fixture.session_id)?.len(),
-        exchanges
-    );
-    fixture.accept_implementation(20).await?;
     fixture.finish().await
 }
 
@@ -1418,22 +1168,8 @@ async fn review_acceptance_keeps_an_explicit_pause() -> Result<()> {
 #[tokio::test]
 async fn resume_carries_out_an_acceptance_recorded_while_paused() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":plan.review_digest}),
-        )
-        .await?;
-    fixture.response(20).await?;
-    fixture
-        .settled("acceptance questions", |fixture| {
-            Ok(fixture
-                .plan()?
-                .is_some_and(|plan| plan.review_questions().is_some()))
-        })
-        .await?;
+    fixture.plan_in_review().await?;
+    fixture.request_acceptance(20).await?;
     fixture.pause()?;
     fixture.answer_acceptance(21).await?;
     fixture.settled("recorded acceptance", |_| Ok(true)).await?;
@@ -1453,12 +1189,9 @@ async fn resume_carries_out_an_acceptance_recorded_while_paused() -> Result<()> 
     fixture.finish().await
 }
 
-/// An interrupt with nothing running leaves a plan that waits for review waiting.
-///
-/// Cancellation paused every unfinished task, so a `Ctrl-C` after submission turned the plan
-/// into `plan · review · paused` beside a status that still said it waited for review.
+/// Neither an idle interrupt nor the ensuing shutdown should pause a plan under review.
 #[tokio::test]
-async fn idle_interrupt_keeps_a_plan_in_review_waiting() -> Result<()> {
+async fn idle_interrupt_and_shutdown_keep_a_plan_waiting_for_review() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     fixture.plan_in_review().await?;
     fixture
@@ -1476,15 +1209,6 @@ async fn idle_interrupt_keeps_a_plan_in_review_waiting() -> Result<()> {
         .current()?
         .context("planning task disappeared")?;
     assert_eq!(task.status(), crate::task::TaskStatus::Waiting);
-    fixture.finish().await
-}
-
-/// Shutting the owner down leaves a plan that waits for review waiting, so a restarted session
-/// opens it in review rather than as `plan · review · paused`.
-#[tokio::test]
-async fn shutdown_keeps_a_plan_in_review_waiting() -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    fixture.plan_in_review().await?;
     let store = fixture.store()?;
     let session_id = fixture.session_id.clone();
     fixture.service.shutdown(Duration::from_secs(2)).await?;
@@ -1494,39 +1218,6 @@ async fn shutdown_keeps_a_plan_in_review_waiting() -> Result<()> {
     assert_eq!(task.status(), crate::task::TaskStatus::Waiting);
     fixture.reader.abort();
     Ok(())
-}
-
-#[tokio::test]
-async fn submitted_plan_keeps_its_artifact_and_transcript_row() -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    let store = fixture.store()?;
-    let exchange = store
-        .latest_exchange(&fixture.session_id)?
-        .context("the submitting exchange is missing")?;
-    let connection = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
-    let retained: i64 = connection.query_row(
-        "SELECT count(*) FROM notice
-         WHERE session_id = ?1 AND exchange_id = ?2 AND plan_id = ?3
-           AND plan_revision = 1 AND artifact_id IS NOT NULL
-           AND heading LIKE 'Plan submitted:%'",
-        rusqlite::params![fixture.session_id, exchange.id, plan.id],
-        |row| row.get(0),
-    )?;
-    assert_eq!(
-        retained, 1,
-        "the submitting exchange lost its anchored review artifact"
-    );
-    let lines = fixture.preview_lines(20).await?;
-    assert_eq!(
-        lines
-            .iter()
-            .filter(|line| line.contains("Plan submitted") && line.contains("revision 1"))
-            .count(),
-        1,
-        "saved preview must show the submitted revision once: {lines:?}"
-    );
-    fixture.finish().await
 }
 
 /// A plan waiting for review after an abrupt close stays waiting once the next owner recovers
@@ -1580,22 +1271,7 @@ async fn manual_acceptance_revises_a_saved_comment_first() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
     fixture.save_comment(&plan, "Rename the callable to compute_total")?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":plan.review_digest}),
-        )
-        .await?;
-    let accepted = fixture.response(20).await?;
-    assert!(accepted.get("error").is_none(), "{accepted}");
-    fixture
-        .settled("acceptance questions", |fixture| {
-            Ok(fixture
-                .plan()?
-                .is_some_and(|plan| plan.review_questions().is_some()))
-        })
-        .await?;
+    fixture.request_acceptance(20).await?;
     fixture.answer_acceptance(21).await?;
     // Settle on either outcome, so a plan that skipped its revision fails the assertion below
     // instead of the wait.
@@ -1730,27 +1406,6 @@ async fn failed_draft_turn_is_retryable() -> Result<()> {
     fixture.finish().await
 }
 
-/// `/task resume` on a task that is not paused is refused with a reason the editor shows.
-#[tokio::test]
-async fn resume_of_a_running_task_says_why_it_was_refused() -> Result<()> {
-    let fixture = ReviewFixture::open(true).await?;
-    fixture.plan_in_review().await?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.goal.resume",
-            json!({"operation_id":"resume-20"}),
-        )
-        .await?;
-    let response = fixture.response(20).await?;
-    let message = response
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    assert!(message.contains("nothing to resume"), "{response}");
-    fixture.finish().await
-}
-
 /// Acceptance without an approval mode stops for review questions. The host publishes them as a
 /// `question` event, so an editor that holds no snapshot of them learns of the wait, and
 /// `/task resume` names the waiting question set instead of reporting nothing to resume.
@@ -1758,22 +1413,7 @@ async fn resume_of_a_running_task_says_why_it_was_refused() -> Result<()> {
 async fn acceptance_questions_are_published_and_resume_reports_the_wait() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
     let plan = fixture.plan_in_review().await?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":plan.review_digest}),
-        )
-        .await?;
-    let response = fixture.response(20).await?;
-    assert!(response.get("error").is_none(), "{response}");
-    fixture
-        .settled("acceptance questions", |fixture| {
-            Ok(fixture
-                .plan()?
-                .is_some_and(|plan| plan.review_questions().is_some()))
-        })
-        .await?;
+    fixture.request_acceptance(20).await?;
     let question_set = fixture
         .plan()?
         .and_then(|plan| plan.review_questions().map(|q| q.question_set.id.clone()))
@@ -1837,6 +1477,17 @@ async fn acceptance_questions_are_published_and_resume_reports_the_wait() -> Res
         Some(question_set.as_str()),
         "{response}"
     );
+
+    // Turning off automatic acceptance must withdraw the outstanding questions.
+    fixture.set_plan_acceptance(22, false).await?;
+    let response = fixture.response(22).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    let plan = fixture.plan()?.context("planning task disappeared")?;
+    assert_eq!(plan.state, crate::plan::PlanState::AwaitingReview);
+    assert!(
+        plan.review_questions().is_none(),
+        "a question stayed pending"
+    );
     fixture.finish().await
 }
 
@@ -1846,22 +1497,8 @@ async fn acceptance_questions_are_published_and_resume_reports_the_wait() -> Res
 #[tokio::test]
 async fn refused_acceptance_withdraws_its_decision_and_says_why() -> Result<()> {
     let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":plan.review_digest}),
-        )
-        .await?;
-    fixture.response(20).await?;
-    fixture
-        .settled("acceptance questions", |fixture| {
-            Ok(fixture
-                .plan()?
-                .is_some_and(|plan| plan.review_questions().is_some()))
-        })
-        .await?;
+    fixture.plan_in_review().await?;
+    fixture.request_acceptance(20).await?;
     let workspace = fixture.root.path().join("src");
     std::fs::create_dir_all(&workspace)?;
     std::fs::write(
@@ -2444,6 +2081,15 @@ async fn live_transcript_shows_a_submission_before_its_turn_settles() -> Result<
                 .is_some_and(|plan| plan.state == crate::plan::PlanState::AwaitingReview))
         })
         .await?;
+    let lines = fixture.preview_lines(90).await?;
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("Plan submitted") && line.contains("revision 2"))
+            .count(),
+        1,
+        "saved preview must show the submitted revision once: {lines:?}"
+    );
     fixture.finish().await
 }
 
@@ -4651,167 +4297,5 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
             "signature": app.metadata.gutter,
         }),
     );
-    fixture.finish().await
-}
-
-/// Read file review progress from the opening snapshot after replacing the session owner.
-#[tokio::test]
-async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() -> Result<()> {
-    use crate::buffer::session::PresentationRequest;
-    use forge_buffer::identity::{DocumentId, ViewId};
-    use forge_buffer::patch::BufferSnapshot;
-
-    let mut fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
-    let digest = crate::plan::digest(&std::fs::read(&working)?);
-    let legacy = working.with_file_name(format!("review-viewed-{digest}.json"));
-    let previous = serde_json::to_vec(&[format!(
-        "plan:design:file:{}",
-        crate::plan::digest(b"src/change.rs")
-    )])?;
-    std::fs::write(&legacy, &previous)?;
-    let open = |name: &str, revision| PresentationRequest::PlanOpen {
-        document: DocumentId(name.into()),
-        view: ViewId("plan".into()),
-        plan_id: plan.id.clone(),
-        digest: plan.review_digest.clone().unwrap(),
-        revision,
-        width: Default::default(),
-        expanded_files: if revision.is_some() {
-            [format!(
-                "plan:design:file:{}",
-                crate::plan::digest(b"src/change.rs")
-            )]
-            .into()
-        } else {
-            Default::default()
-        },
-        focused_annotation: None,
-        saved_source_digest: None,
-    };
-    for (index, (name, revision, expected, action)) in [
-        ("first", None, false, Some("viewed")),
-        ("history", Some(1), true, Some("unviewed")),
-        ("reopened", None, false, None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index == 1 {
-            fixture.service.shutdown(Duration::from_secs(2)).await?;
-            drop(fixture.controller);
-            fixture.service = service();
-            let mut options = initialize(&fixture.root, "mock");
-            options.session_id = Some(fixture.session_id.clone());
-            fixture
-                .service
-                .open_session(2, options)
-                .await?
-                .result()
-                .context("session restart failed")?;
-            fixture.controller = fixture
-                .service
-                .registry()
-                .await?
-                .resolve(&fixture.session_id)
-                .await?;
-        }
-        let opened = fixture
-            .service
-            .document(
-                Some(fixture.session_id.clone()),
-                open(name, revision),
-                &fixture.sink,
-            )
-            .await?;
-        let snapshot: BufferSnapshot = serde_json::from_value(opened["snapshot"].clone())?;
-        let file = snapshot
-            .block
-            .iter()
-            .position(|block| block.id.0.starts_with("plan:design:file:"))
-            .context("missing changed file")?;
-        let viewed = snapshot
-            .block
-            .iter()
-            .position(|block| block.id.0 == "plan:section:changes:viewed")
-            .context("missing Viewed Changes")?;
-        assert_eq!(file > viewed, expected, "{name}");
-        assert!(
-            snapshot.block[file].text.row(0).unwrap().ends_with(" +1"),
-            "{name}"
-        );
-        if revision.is_some() {
-            assert!(
-                snapshot
-                    .block
-                    .iter()
-                    .filter_map(|block| block.text.row(0))
-                    .any(|text| text.starts_with("@@ +") && text.split_whitespace().count() == 3)
-            );
-        }
-        if let Some(action) = action {
-            let heading = &snapshot.block[file];
-            let target = &heading.metadata.target[0];
-            let input = serde_json::from_value(
-                json!({"document":name,"view":"plan","revision":snapshot.revision,
-                "sequence":1,"action":action,"block":heading.id,"position":target.range.start,"target":target.id}),
-            )?;
-            fixture
-                .service
-                .document(
-                    Some(fixture.session_id.clone()),
-                    PresentationRequest::PlanAction {
-                        input,
-                        selected_blocks: None,
-                    },
-                    &fixture.sink,
-                )
-                .await?;
-        }
-        fixture
-            .service
-            .document(
-                Some(fixture.session_id.clone()),
-                PresentationRequest::PlanClose {
-                    document: DocumentId(name.into()),
-                },
-                &fixture.sink,
-            )
-            .await?;
-    }
-    assert_eq!(std::fs::read(legacy)?, previous);
-    fixture.finish().await
-}
-
-/// Open an editable review without creating a provider fork.
-#[tokio::test]
-async fn opening_plan_review_does_not_fork_the_conversation() -> Result<()> {
-    use crate::buffer::session::PresentationRequest;
-    use forge_buffer::identity::{DocumentId, ViewId};
-    let fixture = ReviewFixture::open(true).await?;
-    let plan = fixture.plan_in_review().await?;
-    let document = DocumentId("lazy-review".into());
-    let view = ViewId("review".into());
-    fixture
-        .service
-        .document(
-            Some(fixture.session_id.clone()),
-            PresentationRequest::PlanOpen {
-                document: document.clone(),
-                view: view.clone(),
-                plan_id: plan.id.clone(),
-                digest: plan.review_digest.clone().unwrap(),
-                revision: None,
-                width: Default::default(),
-                expanded_files: Default::default(),
-                focused_annotation: None,
-                saved_source_digest: None,
-            },
-            &fixture.sink,
-        )
-        .await?;
-    let registry = fixture.service.registry().await?;
-    assert_eq!(registry.controller_by_id.read().await.len(), 1);
     fixture.finish().await
 }

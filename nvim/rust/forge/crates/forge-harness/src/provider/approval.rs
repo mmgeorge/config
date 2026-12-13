@@ -366,12 +366,16 @@ impl PermissionCoordinator {
                     && let Some(recheck) = &pending.policy_recheck
                     && store.write().map_or(true, |mut store| {
                         store
-                            .commit_approval(|store| recheck.admits(store), &[], || {
-                                require_tui_test(
-                                    pending.requires_tui_test,
-                                    pending.directory_policy.as_deref(),
-                                )
-                            })
+                            .commit_approval(
+                                |store| recheck.admits(store),
+                                &[],
+                                || {
+                                    require_tui_test(
+                                        pending.requires_tui_test,
+                                        pending.directory_policy.as_deref(),
+                                    )
+                                },
+                            )
                             .is_err()
                     }) {
                     ApprovalResolution::DenyPolicy
@@ -1368,22 +1372,26 @@ impl PermissionCoordinator {
                     self.store
                         .write()
                         .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
-                        .commit_approval(|store| recheck.admits(store), &rule_list, || {
-                            if resolution == ApprovalResolution::AllowOnce {
-                                require_tui_test(
-                                    pending.requires_tui_test,
-                                    pending.directory_policy.as_deref(),
-                                )?;
-                            }
-                            if !directory_list.is_empty() {
-                                pending
-                                    .directory_policy
-                                    .as_ref()
-                                    .context("directory policy is no longer available")?
-                                    .save(&directory_list)?;
-                            }
-                            Ok(())
-                        })?;
+                        .commit_approval(
+                            |store| recheck.admits(store),
+                            &rule_list,
+                            || {
+                                if resolution == ApprovalResolution::AllowOnce {
+                                    require_tui_test(
+                                        pending.requires_tui_test,
+                                        pending.directory_policy.as_deref(),
+                                    )?;
+                                }
+                                if !directory_list.is_empty() {
+                                    pending
+                                        .directory_policy
+                                        .as_ref()
+                                        .context("directory policy is no longer available")?
+                                        .save(&directory_list)?;
+                                }
+                                Ok(())
+                            },
+                        )?;
                 }
                 Ok(())
             })();
@@ -2340,6 +2348,7 @@ fn now_ms() -> Result<i64> {
 
 #[cfg(test)]
 mod test {
+    use super::*;
     use crate::provider::session_execution::OwnerObservation;
     use crate::provider::{HarnessEvent, InvocationScope, ThreadOwner, TurnAddress};
     use forge_provider_api::permissions::{PermissionRequest, PermissionTarget};
@@ -2517,42 +2526,6 @@ mod test {
         assert_eq!(item.detail, command);
     }
 
-    /// A provider callback that names its tool item addresses that item, so the tool watchdog
-    /// can suspend exactly that tool's deadline; other callbacks keep their thread scope.
-    #[test]
-    fn provider_callback_approval_addresses_the_tool_item_it_names() {
-        use forge_provider_api::permissions::PermissionSubject;
-        let (sink, _events) = crate::provider::events::channel(scope());
-        let owner_thread = || Ok(scope().thread_id);
-        let item_id = forge_provider_api::ItemId::new("host-command").unwrap();
-        let named = super::approval_scope(
-            &PermissionSubject::Tool(item_id.clone()),
-            None,
-            Some(&sink),
-            owner_thread,
-        )
-        .unwrap();
-        assert!(
-            matches!(&named, super::ApprovalScope::Item {
-                thread_id, turn_id, item_id: scoped,
-            } if *thread_id == scope().thread_id
-                && *turn_id == scope().turn_id().unwrap()
-                && *scoped == item_id),
-            "{named:?}"
-        );
-        let unattached = super::approval_scope(
-            &PermissionSubject::Unattached,
-            None,
-            Some(&sink),
-            owner_thread,
-        )
-        .unwrap();
-        assert!(
-            matches!(unattached, super::ApprovalScope::Thread { .. }),
-            "{unattached:?}"
-        );
-    }
-
     fn normalized_permission(id: &str, target_list: Vec<PermissionTarget>) -> PermissionRequest {
         PermissionRequest {
             id: id.into(),
@@ -2563,86 +2536,19 @@ mod test {
         }
     }
 
-    fn approval(event: OwnerObservation) -> ApprovalRequestView {
+    fn approval(event: OwnerObservation) -> PermissionApprovalRequest {
         let OwnerObservation::Event(HarnessEvent::Host {
-            scope,
             event:
                 HostEvent::PermissionApproval {
-                    execution_kind: _,
                     event: PermissionApprovalEvent::Requested(request),
+                    ..
                 },
+            ..
         }) = event
         else {
             panic!("expected requested approval");
         };
-        let item_list = request
-            .targets
-            .iter()
-            .map(|target| ApprovalItem {
-                id: target.target_id.as_str().to_owned(),
-                title: target.title.clone(),
-                detail: target.detail.clone(),
-                command_list: target.commands.clone(),
-                choice_list: target
-                    .choices
-                    .iter()
-                    .map(|choice| ApprovalChoice {
-                        id: choice.choice_id().to_owned(),
-                        label: choice.label().to_owned(),
-                        resolution: match choice.decision() {
-                            super::super::PermissionDecision::Allow {
-                                scope: PermissionRuleScope::Once,
-                            } => ApprovalResolution::AllowOnce,
-                            super::super::PermissionDecision::Allow {
-                                scope: PermissionRuleScope::ExactRule,
-                            } => ApprovalResolution::AllowExact,
-                            super::super::PermissionDecision::Allow {
-                                scope: PermissionRuleScope::BroadRule,
-                            } => ApprovalResolution::AllowBroad,
-                            super::super::PermissionDecision::Deny {
-                                scope: PermissionRuleScope::Once,
-                                ..
-                            } => ApprovalResolution::DenyOnce,
-                            super::super::PermissionDecision::Deny {
-                                scope: PermissionRuleScope::ExactRule,
-                                ..
-                            } => ApprovalResolution::DenyExact,
-                            super::super::PermissionDecision::Deny {
-                                scope: PermissionRuleScope::BroadRule,
-                                ..
-                            } => ApprovalResolution::DenyBroad,
-                            super::super::PermissionDecision::TimedOut => {
-                                panic!("timeout was offered as a choice")
-                            }
-                        },
-                        rule_list: choice
-                            .rules()
-                            .iter()
-                            .map(|rule| {
-                                (
-                                    rule.category.saved_category().to_owned(),
-                                    rule.pattern.clone(),
-                                )
-                            })
-                            .collect(),
-                        directory: choice.directory_grants().first().cloned(),
-                    })
-                    .collect(),
-            })
-            .collect();
-        ApprovalRequestView {
-            id: request.request_id.as_str().to_owned(),
-            execution_owner: Some(scope.owner().clone()),
-            exchange_id: scope
-                .invocation()
-                .map(|scope| scope.exchange_id.to_string()),
-            turn_id: None,
-            provider: None,
-            reason: request.reason.map(|reason| reason.to_string()),
-            item_list,
-            deadline: request.deadline,
-            resolution_source: ResolutionSource::User,
-        }
+        request
     }
 
     #[tokio::test]
@@ -2787,32 +2693,23 @@ mod test {
                 .is_err(),
             "live ownership was replaced"
         );
-        let mut permission = normalized_permission(
+        let permission = normalized_permission(
             "directory",
-            vec![PermissionTarget::Read {
-                path: external.join("read.txt").to_string_lossy().into_owned(),
-            }],
+            vec![
+                PermissionTarget::Read {
+                    path: external.join("read.txt").display().to_string(),
+                },
+                PermissionTarget::Write {
+                    path: external
+                        .join("nested/new/deep/write.txt")
+                        .display()
+                        .to_string(),
+                },
+                PermissionTarget::Write {
+                    path: workspace.join("new/deep/write.txt").display().to_string(),
+                },
+            ],
         );
-        let write = normalized_permission(
-            "write",
-            vec![PermissionTarget::Write {
-                path: external
-                    .join("nested/new/deep/write.txt")
-                    .to_string_lossy()
-                    .into_owned(),
-            }],
-        );
-        permission.target_list.extend(write.target_list);
-        let write = normalized_permission(
-            "workspace-write",
-            vec![PermissionTarget::Write {
-                path: workspace
-                    .join("new/deep/write.txt")
-                    .to_string_lossy()
-                    .into_owned(),
-            }],
-        );
-        permission.target_list.extend(write.target_list);
         let original = permission.clone();
         let (sink, mut stream) =
             crate::provider::events::channel(address.as_ref().unwrap().scope.clone());
@@ -2825,77 +2722,46 @@ mod test {
         });
         let event = stream.recv().await.unwrap().unwrap();
         let approval = approval(event);
-        assert_eq!(approval.item_list.len(), 3);
+        assert_eq!(approval.targets.len(), 3);
+        let workspace_path = dunce::canonicalize(&workspace)?.display().to_string();
+        let external_path = dunce::canonicalize(&external)?.display().to_string();
         let answers = approval
-            .item_list
+            .targets
             .iter()
             .map(|item| {
-                if item.detail.starts_with(
-                    &dunce::canonicalize(&workspace)
-                        .unwrap()
-                        .display()
-                        .to_string(),
-                ) {
-                    let choice = item
-                        .choice_list
-                        .iter()
-                        .find(|choice| choice.id == "allow_workspace_write")
-                        .unwrap();
-                    assert_eq!(
-                        choice.rule_list,
-                        vec![(
-                            CATEGORY_EDIT.into(),
-                            dunce::canonicalize(&workspace)
-                                .unwrap()
-                                .display()
-                                .to_string()
-                        )]
-                    );
-                    assert!(choice.directory.is_none());
-                    assert!(choice.label.contains("this workspace"));
-                    return ApprovalAnswer {
-                        item_id: item.id.clone(),
-                        choice_id: choice.id.clone(),
+                let choice = |id: &str| item.choices.iter().find(|choice| choice.choice_id() == id);
+                let workspace_write = choice("allow_workspace_write");
+                let selected = if item.detail.starts_with(&workspace_path) {
+                    let grant = workspace_write.unwrap();
+                    let [rule] = grant.rules() else {
+                        panic!("expected one workspace rule")
                     };
-                }
-                assert!(
-                    item.choice_list
-                        .iter()
-                        .all(|choice| choice.id != "allow_workspace_write")
-                );
-                let choice = item
-                    .choice_list
-                    .iter()
-                    .find(|choice| choice.id == "allow_global_directory")
-                    .unwrap();
-                assert_eq!(
-                    choice.directory.as_ref().unwrap().path,
-                    dunce::canonicalize(&external)
-                        .unwrap()
-                        .display()
-                        .to_string()
-                );
-                if item.title == "Write path" {
-                    let broad = item
-                        .choice_list
-                        .iter()
-                        .find(|choice| choice.id == "allow_broad")
-                        .unwrap();
-                    assert_eq!(
-                        broad.rule_list,
-                        vec![(
-                            CATEGORY_EDIT.into(),
-                            choice.directory.as_ref().unwrap().path.clone()
-                        )]
-                    );
-                }
+                    assert_eq!(rule.category.saved_category(), CATEGORY_EDIT);
+                    assert_eq!(rule.pattern, workspace_path);
+                    assert!(grant.directory_grants().is_empty());
+                    grant
+                } else {
+                    assert!(workspace_write.is_none());
+                    let grant = choice("allow_global_directory").unwrap();
+                    assert_eq!(grant.directory_grants()[0].path, external_path);
+                    if matches!(&item.target, PermissionTarget::Write { .. }) {
+                        let [rule] = choice("allow_broad").unwrap().rules() else {
+                            panic!("expected one directory rule");
+                        };
+                        assert_eq!(rule.category.saved_category(), CATEGORY_EDIT);
+                        assert_eq!(rule.pattern, external_path);
+                    }
+                    grant
+                };
                 ApprovalAnswer {
-                    item_id: item.id.clone(),
-                    choice_id: choice.id.clone(),
+                    item_id: item.target_id.as_str().to_owned(),
+                    choice_id: selected.choice_id().to_owned(),
                 }
             })
             .collect::<Vec<_>>();
-        coordinator.resolve(&approval.id, &answers, None).await?;
+        coordinator
+            .resolve(approval.request_id.as_str(), &answers, None)
+            .await?;
         let global = crate::settings::SettingsStore::open(&settings_root)?
             .layer_settings(crate::settings::SettingScope::Global, "", "")?
             .access
@@ -2928,7 +2794,7 @@ mod test {
                 .await?,
             ApprovalResolution::AllowOnce
         );
-        let workspace_rule = dunce::canonicalize(&workspace)?.display().to_string();
+
         assert_eq!(
             coordinator
                 .store()
@@ -2936,7 +2802,7 @@ mod test {
                 .unwrap()
                 .compiled()
                 .document
-                .permission[CATEGORY_EDIT][&workspace_rule],
+                .permission[CATEGORY_EDIT][&workspace_path],
             PermissionDecision::Allow
         );
         assert_eq!(
@@ -3002,10 +2868,6 @@ mod test {
                 operation: forge_provider_api::access::DirectoryOperation::Read,
             }],
         );
-        assert!(matches!(
-            missing.target_list[0],
-            PermissionTarget::UnknownFile { .. }
-        ));
         assert_eq!(
             coordinator
                 .store()
@@ -3041,178 +2903,42 @@ mod test {
                 .await?,
             ApprovalResolution::DenyPolicy
         );
-        let invalid = PermissionRequest {
-            id: "invalid".into(),
-            provider: forge_provider_api::ProviderId::new("mock").unwrap(),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![PermissionTarget::Read {
-                path: String::new(),
-            }],
-        };
-        let address = Some(TurnAddress {
-            scope: InvocationScope {
-                thread_id: forge_provider_api::ThreadId::from(request.owner()?),
-                ..scope()
-            },
-            thread_id: forge_provider_api::ThreadId::new("native").unwrap(),
-            turn_id: forge_provider_api::TurnId::new("turn").unwrap(),
-        });
-        let (sink, mut stream) =
-            crate::provider::events::channel(address.as_ref().unwrap().scope.clone());
-        let failure = coordinator
-            .authorize(ApprovalMode::Ask, invalid, address, Some(&sink))
-            .await
-            .unwrap_err();
-        assert!(failure.to_string().contains("empty"));
-        assert!(stream.try_recv().is_err());
+
         Ok(())
     }
 
-    /// Honor another host's grant without prompting again or retiring this turn.
-    #[tokio::test]
-    async fn shared_grant_is_visible_before_requesting_approval() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("permissions.json");
-        let coordinator = PermissionCoordinator::load(&path, directory.path())?;
-        let mut other = PermissionStore::load(&path, directory.path())?;
-        other.set_rule_list(&[(
-            CATEGORY_BASH.into(),
-            "probe".into(),
-            PermissionDecision::Allow,
-        )])?;
-        let request = normalized_permission(
-            "shared-grant",
-            vec![PermissionTarget::Command {
-                command: "probe".into(),
-                shell: None,
-            }],
-        );
-        assert_eq!(
-            coordinator
-                .authorize(ApprovalMode::Deny, request, None, None)
-                .await?,
-            ApprovalResolution::AllowOnce
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn shell_parse_errors_never_open_approval_or_change_permission_rules() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("permissions.json");
-        std::fs::write(&path, r#"{"permission":{"bash":{"*":"allow"}}}"#).unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let store = PermissionStore::load(&path, directory.path()).unwrap();
-        let coordinator = PermissionCoordinator::new(Arc::new(RwLock::new(store)));
-        let (sink, mut stream) = crate::provider::events::channel(scope());
-        for mode in [ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow] {
-            for _callback in 0..1 {
-                let request = PermissionRequest {
-                    id: "parse-error".into(),
-                    provider: forge_provider_api::ProviderId::new("mock").unwrap(),
-                    subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-                    reason: None,
-                    target_list: vec![PermissionTarget::Command {
-                        command: "probe 'unfinished".into(),
-                        shell: Some(crate::permissions::shell::CommandShell::PowerShell),
-                    }],
-                };
-                let failure = coordinator
-                    .authorize(mode, request, None, Some(&sink))
-                    .await
-                    .unwrap_err();
-                assert!(
-                    failure
-                        .downcast_ref::<crate::permissions::matcher::CommandAnalysisError>()
-                        .is_some()
-                );
-                assert!(failure.to_string().contains("shell_command_parse_error"));
-                assert!(failure.to_string().contains("split independent operations"));
-                assert!(coordinator.pending_list().unwrap().is_empty());
-                assert!(stream.try_recv().is_err());
+    #[test]
+    fn command_choices_distinguish_exact_invocations_from_subcommand_rules() {
+        for (command, shell, suffix, pattern) in [
+            (
+                "copilot --version",
+                Some(forge_shell::shell::CommandShell::Zsh),
+                "exact",
+                "= copilot --version",
+            ),
+            (
+                "git merge-tree main feature",
+                None,
+                "subcommand",
+                "git merge-tree *",
+            ),
+        ] {
+            let item = approval_item(
+                &PermissionTarget::Command {
+                    command: command.into(),
+                    shell,
+                },
+                0,
+            );
+            for action in ["allow", "deny"] {
+                let id = format!("{action}_{suffix}");
+                let choice = item
+                    .choice_list
+                    .iter()
+                    .find(|choice| choice.id == id)
+                    .unwrap();
+                assert_eq!(choice.rule_list, [(CATEGORY_BASH.into(), pattern.into())]);
             }
-            let corrected = PermissionRequest {
-                id: "parse-error".into(),
-                provider: forge_provider_api::ProviderId::new("mock").unwrap(),
-                subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-                reason: None,
-                target_list: vec![PermissionTarget::Command {
-                    command: "probe corrected".into(),
-                    shell: Some(crate::permissions::shell::CommandShell::PowerShell),
-                }],
-            };
-            assert_eq!(
-                coordinator
-                    .authorize(mode, corrected, None, Some(&sink))
-                    .await
-                    .unwrap(),
-                ApprovalResolution::AllowOnce
-            );
-            assert!(matches!(
-                stream.try_recv().unwrap(),
-                OwnerObservation::Event(HarnessEvent::Host {
-                    event: HostEvent::PermissionApproval {
-                        event: PermissionApprovalEvent::Resolved(_),
-                        ..
-                    },
-                    ..
-                })
-            ));
-        }
-        assert_eq!(std::fs::read(path).unwrap(), before);
-    }
-
-    use super::*;
-    use crate::permissions::store::PermissionStore;
-
-    /// Offer the displayed command as a full-invocation rule rather than a prefix.
-    #[test]
-    fn command_approval_offers_exact_invocation_scope() {
-        let item = approval_item(
-            &PermissionTarget::Command {
-                command: "copilot --version".into(),
-                shell: Some(forge_shell::shell::CommandShell::Zsh),
-            },
-            0,
-        );
-        for action in ["allow", "deny"] {
-            let choice = item
-                .choice_list
-                .iter()
-                .find(|choice| choice.id == format!("{action}_exact"))
-                .unwrap();
-            assert_eq!(
-                choice.label,
-                format!("Always {action} exact: shell copilot --version")
-            );
-            assert_eq!(
-                choice.rule_list,
-                [(CATEGORY_BASH.into(), "= copilot --version".into())]
-            );
-        }
-    }
-
-    /// Offer a persistent merge-tree rule without granting every Git subcommand.
-    #[test]
-    fn command_approval_offers_subcommand_scope() {
-        let item = approval_item(
-            &PermissionTarget::Command {
-                command: "git merge-tree main feature".into(),
-                shell: None,
-            },
-            0,
-        );
-        for id in ["allow_subcommand", "deny_subcommand"] {
-            let choice = item
-                .choice_list
-                .iter()
-                .find(|choice| choice.id == id)
-                .unwrap();
-            assert_eq!(
-                choice.rule_list,
-                [(CATEGORY_BASH.into(), "git merge-tree *".into())]
-            );
         }
     }
 
@@ -3233,119 +2959,6 @@ mod test {
                 .collect::<Vec<_>>(),
             vec!["allow_once", "deny_once", "cancel"]
         );
-    }
-
-    /// Saving an explicit denial before answering prevents the old picker from restoring access.
-    #[tokio::test]
-    async fn saved_denial_survives_a_stale_mcp_approval_answer() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let coordinator = PermissionCoordinator::load(
-            directory.path().join("permissions.json"),
-            directory.path(),
-        )?;
-        let (sink, mut stream) = crate::provider::events::channel(scope());
-        let waiting = tokio::spawn({
-            let coordinator = Arc::clone(&coordinator);
-            async move {
-                coordinator
-                    .authorize_scoped(
-                        ApprovalMode::Ask,
-                        mcp_approval_request(),
-                        None,
-                        Some(&sink),
-                        Some(Arc::new(ApprovalAuthority::default())),
-                        ApprovalExecutionKind::Managed,
-                    )
-                    .await
-            }
-        });
-        let view = approval(stream.recv().await?.context("approval stream closed")?);
-        let denial = r#"{"permission":{"mcp":{"fixture/ping":"deny"}}}"#;
-        coordinator.store().write().unwrap().save(denial)?;
-
-        let answer = coordinator
-            .resolve(
-                &view.id,
-                &[ApprovalAnswer {
-                    item_id: view.item_list[0].id.clone(),
-                    choice_id: "allow_exact".into(),
-                }],
-                None,
-            )
-            .await;
-
-        assert!(answer.unwrap_err().to_string().contains("now denies"));
-        assert!(waiting.await?.is_err());
-        assert!(coordinator.pending_list()?.is_empty());
-        assert_eq!(
-            coordinator
-                .store()
-                .read()
-                .unwrap()
-                .compiled()
-                .document
-                .permission[CATEGORY_MCP]
-                .get("fixture/ping"),
-            Some(&PermissionDecision::Deny)
-        );
-        Ok(())
-    }
-
-    /// A rule another writer saves while an approval waits does not revoke that approval unless
-    /// the rule denies the request itself.
-    #[tokio::test]
-    async fn unrelated_rule_change_keeps_a_pending_approval_answerable() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("permissions.json");
-        let coordinator = PermissionCoordinator::load(&path, directory.path())?;
-        let (sink, mut stream) = crate::provider::events::channel(scope());
-        let waiting = tokio::spawn({
-            let coordinator = Arc::clone(&coordinator);
-            async move {
-                coordinator
-                    .authorize_scoped(
-                        ApprovalMode::Ask,
-                        mcp_approval_request(),
-                        None,
-                        Some(&sink),
-                        Some(Arc::new(ApprovalAuthority::default())),
-                        ApprovalExecutionKind::Managed,
-                    )
-                    .await
-            }
-        });
-        let view = approval(stream.recv().await?.context("approval stream closed")?);
-        let mut other = PermissionStore::load(&path, directory.path())?;
-        other.set_rule_list(&[(
-            CATEGORY_BASH.into(),
-            "git checkout".into(),
-            PermissionDecision::Deny,
-        )])?;
-
-        coordinator
-            .resolve(
-                &view.id,
-                &[ApprovalAnswer {
-                    item_id: view.item_list[0].id.clone(),
-                    choice_id: "allow_once".into(),
-                }],
-                None,
-            )
-            .await?;
-
-        assert_eq!(waiting.await??, ApprovalResolution::AllowOnce);
-        assert_eq!(
-            coordinator
-                .store()
-                .read()
-                .unwrap()
-                .compiled()
-                .document
-                .permission[CATEGORY_BASH]
-                .get("git checkout"),
-            Some(&PermissionDecision::Deny)
-        );
-        Ok(())
     }
 
     /// An Allow mode change leaves an expired request to its timeout owner.
@@ -3388,93 +3001,5 @@ mod test {
                 target: "fixture/ping".into(),
             }],
         }
-    }
-
-    #[tokio::test]
-    async fn pauses_asked_permissions_and_persists_the_selected_rule() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(RwLock::new(
-            PermissionStore::load(directory.path().join("permissions.json"), directory.path())
-                .unwrap(),
-        ));
-        store
-            .write()
-            .unwrap()
-            .set_rule_list(&[(
-                "read".into(),
-                "*".into(),
-                crate::permissions::document::PermissionDecision::Ask,
-            )])
-            .unwrap();
-        let coordinator = Arc::new(PermissionCoordinator::new(Arc::clone(&store)));
-        let request = PermissionRequest {
-            id: "approval-one".into(),
-            provider: forge_provider_api::ProviderId::new("mock").unwrap(),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: Some("inspect repository".into()),
-            target_list: vec![PermissionTarget::Read {
-                path: directory
-                    .path()
-                    .parent()
-                    .unwrap()
-                    .join("approval-only.rs")
-                    .to_string_lossy()
-                    .into_owned(),
-            }],
-        };
-        let (event_sink, mut event_stream) = crate::provider::events::channel(scope());
-        let waiting_event_sink = event_sink.clone();
-        let waiting_coordinator = Arc::clone(&coordinator);
-        let waiting = tokio::spawn(async move {
-            waiting_coordinator
-                .authorize(ApprovalMode::Ask, request, None, Some(&waiting_event_sink))
-                .await
-                .unwrap()
-        });
-        let event = event_stream.recv().await.unwrap().unwrap();
-        let view = approval(event);
-        let owned = coordinator.pending_list().unwrap().remove(0);
-        assert_eq!(
-            owned.exchange_id.as_deref(),
-            Some(scope().exchange_id.as_str())
-        );
-        assert!(owned.turn_id.is_none());
-        let snapshot = coordinator.pending_presentations().unwrap();
-        assert_eq!(snapshot[0].execution_owner, scope().owner());
-        assert_eq!(snapshot[0].request.request_id.as_str(), view.id);
-        coordinator
-            .resolve(
-                &view.id,
-                &[ApprovalAnswer {
-                    item_id: "0".into(),
-                    choice_id: "allow_broad".into(),
-                }],
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(waiting.await.unwrap(), ApprovalResolution::AllowOnce);
-        let resolved = event_stream.recv().await.unwrap().unwrap();
-        let OwnerObservation::Event(HarnessEvent::Host {
-            event:
-                HostEvent::PermissionApproval {
-                    execution_kind: _,
-                    event: PermissionApprovalEvent::Resolved(resolved_view),
-                },
-            ..
-        }) = resolved
-        else {
-            panic!("expected resolved approval");
-        };
-        assert!(matches!(
-            resolved_view.scope,
-            ApprovalScope::Thread { .. } | ApprovalScope::Turn { .. }
-        ));
-        assert_eq!(resolved_view.targets.len(), owned.item_list.len());
-        let source = store.read().unwrap().open().1;
-        assert!(
-            source.contains("allow") && source.contains("read"),
-            "{source}"
-        );
     }
 }

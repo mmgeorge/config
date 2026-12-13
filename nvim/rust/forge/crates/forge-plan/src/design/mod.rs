@@ -1449,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn unedited_capture_submits_the_baseline_unchanged() {
+    fn capture_preserves_the_baseline_and_accepts_only_authored_behaviors() {
         let workspace = workspace();
         let design = captured(&workspace);
         assert!(design.changed_paths().is_empty());
@@ -1461,18 +1461,6 @@ mod tests {
         assert!(diagnostic.is_empty());
         assert_eq!(parsed.proposed["Game.rs"], design.baseline["Game.rs"].text);
         assert!(!parsed.proposed_calls.contains_key("Game.rs"));
-        assert!(!design.baseline_calls.contains_key("Game.rs"));
-    }
-
-    #[test]
-    fn parsed_files_store_only_written_behaviors() {
-        let workspace = workspace();
-        let design = captured(&workspace);
-        assert!(
-            !design.proposed_source["Game.rs"].contains("Calls"),
-            "{}",
-            design.proposed_source["Game.rs"]
-        );
         assert!(!design.baseline_calls.contains_key("Game.rs"));
         let changed = patched(
             &design,
@@ -1489,12 +1477,6 @@ mod tests {
             run.behavior,
             Some(super::super::FunctionBehavior::Change(_))
         ));
-    }
-
-    #[test]
-    fn written_reference_sections_are_rejected() {
-        let workspace = workspace();
-        let design = captured(&workspace);
         let written = patched(
             &design,
             &workspace,

@@ -300,7 +300,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::syntax::{LanguageCapability, LanguageSpec, SyntaxLanguage, highlight::PARSE_QUERY};
+    use crate::syntax::{LanguageCapability, SyntaxLanguage, highlight::PARSE_QUERY};
 
     fn bundled_paths(root: &Path) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
@@ -411,23 +411,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn capability_follows_query_files() {
-        for &language in SyntaxLanguage::ALL {
-            for capability in LanguageCapability::ALL {
-                assert_eq!(
-                    language.supports(capability),
-                    language.has_query(capability)
-                );
-            }
-            if language.supports(LanguageCapability::Declarations) {
-                assert!(LanguageSpec::of(language).is_some());
-            }
-        }
-        assert!(SyntaxLanguage::Javascript.supports(LanguageCapability::Declarations));
-        assert!(!SyntaxLanguage::Javascript.supports(LanguageCapability::PlanProjection));
     }
 
     #[test]

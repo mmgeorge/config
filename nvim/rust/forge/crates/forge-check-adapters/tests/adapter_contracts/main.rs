@@ -1,3 +1,8 @@
+mod diagnostics;
+mod format;
+mod run;
+mod watchdog;
+
 use forge_check_adapters::{build, catalog};
 use forge_checks::{
     CheckCategory,

@@ -1,4 +1,4 @@
-use super::{initialize, response_for, service};
+use super::{Client, initialize, response_for, service};
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
 use serde_json::json;
@@ -236,4 +236,75 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
     assert_eq!(request.params, normalized);
     assert_eq!(request.params["_command"]["id"], "pause-task");
     Ok(())
+}
+
+/// Queries and edits to other sessions must still complete while the provider holds a turn.
+#[tokio::test]
+async fn session_queries_complete_during_a_running_turn() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let host = service();
+    let mut client = Client::new(&host);
+    let (id, _store) = client.open_session(&fixture).await?;
+    let options = initialize(&fixture)?;
+    let inactive = forge_harness::broker::prepare_new_session(
+        forge_provider_fixtures::catalog(),
+        std::path::Path::new(&options.data_root),
+        &options.client_id,
+        "mock",
+        false,
+        &id,
+        &json!({"name":"inactive deletion target"}),
+        0,
+    )?;
+    let hold = client.hold_turn(&id).await?;
+    let session = Some(id.as_str());
+    client
+        .call(
+            session,
+            "session.active.prompt.history.record",
+            json!({"text":"recorded during execution"}),
+        )
+        .await?;
+    let recall = client
+        .call(session, "session.prompt.history.recall", json!({}))
+        .await?;
+    assert_eq!(
+        recall["entry"]["draft"],
+        json!({"text":"recorded during execution","attachments":[]})
+    );
+    client
+        .call(
+            session,
+            "session.active.rename",
+            json!({"session_id":id,"name":"active rename"}),
+        )
+        .await?;
+    let state = client
+        .call(session, "session.active.state.get", json!({}))
+        .await?;
+    assert_eq!(state["session"]["name"], "active rename");
+    assert_eq!(state["prompt_recall"], true);
+    assert!(state.get("prompt_history").is_none());
+    for (method, params) in [
+        ("session.delete", json!({"session_id":inactive.id})),
+        ("session.plan.list", json!({})),
+        ("session.active.task.get", json!({})),
+        ("session.exchange.list", json!({})),
+        ("session.list", json!({"scope":"all"})),
+        ("session.preview", json!({"session_id":id})),
+        ("permissions.document.open", json!({})),
+    ] {
+        client.call(session, method, params).await?;
+    }
+    let other = client.call(session, "session.new", json!({})).await?;
+    assert_ne!(
+        other["session"]["id"]
+            .as_str()
+            .context("new session missing")?,
+        id
+    );
+    client
+        .mock(&id, json!({"operation":"release","id":hold["id"]}))
+        .await?;
+    host.sessions.shutdown(Duration::from_secs(5)).await
 }

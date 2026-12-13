@@ -81,15 +81,6 @@ impl CopilotClient {
         Ok(())
     }
 
-    /// Inject fixture transport loss into every session using this client.
-    #[cfg(test)]
-    pub(crate) fn fail_generation(
-        &self,
-        failure: forge_provider_api::lifecycle::ObservationFailure,
-    ) {
-        self.generation.fail(failure);
-    }
-
     /// Reject session reuse after any reader has lost this shared transport.
     pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
         self.generation.ensure_healthy()
@@ -1595,7 +1586,7 @@ mod tests {
 
     /// Publish each tier's context limit without adding the model's output budget.
     #[tokio::test]
-    async fn model_list_publishes_context_tier_sizes() {
+    async fn model_list_distinguishes_single_tier_and_incomplete_tier_limits() {
         let (client, peer) = super::super::test_peer::client(|request| {
             assert_eq!(request["method"], "models.list");
             let catalog = serde_json::json!({"models": [{
@@ -1609,33 +1600,7 @@ mod tests {
                     "maxPromptTokens": 272000,
                     "longContext": {"maxPromptTokens": 1068000}
                 }}
-            }]});
-            vec![super::super::test_peer::response(request, catalog)]
-        });
-        let client = CopilotClient::new(client, None);
-        let models = client.models().await.unwrap();
-        let [model] = models.as_slice() else {
-            panic!("expected one model, got {}", models.len());
-        };
-        assert_eq!(model.default_context_window.as_deref(), Some("default"));
-        let windows: Vec<_> = model
-            .context_window
-            .iter()
-            .map(|window| (window.id.as_str(), window.token_limit))
-            .collect();
-        let default = ("default", Some(272_000));
-        let long = ("long_context", Some(1_068_000));
-        assert_eq!(windows, [default, long]);
-        client.stop().await.unwrap();
-        peer.collected().await;
-    }
-
-    /// Keep a single model-wide size, and leave incomplete tier budgets unknown.
-    #[tokio::test]
-    async fn model_list_distinguishes_single_tier_and_incomplete_tier_limits() {
-        let (client, peer) = super::super::test_peer::client(|request| {
-            assert_eq!(request["method"], "models.list");
-            let catalog = serde_json::json!({"models": [{
+            }, {
                 "id": "single",
                 "name": "Single",
                 "capabilities": {"limits": {"max_context_window_tokens": 272000}}
@@ -1673,6 +1638,15 @@ mod tests {
                 .map(|window| (window.id.as_str(), window.token_limit))
                 .collect::<Vec<_>>()
         };
+        let tiered = models.iter().find(|model| model.id == "tiered").unwrap();
+        assert_eq!(tiered.default_context_window.as_deref(), Some("default"));
+        assert_eq!(
+            windows("tiered"),
+            [
+                ("default", Some(272_000)),
+                ("long_context", Some(1_068_000))
+            ]
+        );
         assert_eq!(windows("single"), [("default", Some(272_000))]);
         let partial = [("default", Some(168_000)), ("long_context", None)];
         assert_eq!(windows("partially-sized"), partial);

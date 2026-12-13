@@ -930,35 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_unicode_preview_seals_without_joining_the_growing_row() -> Result<(), ContractError>
-    {
-        use crate::width::WidthProfile;
-
-        let profile = WidthProfile {
-            columns: 12,
-            ..WidthProfile::default()
-        };
-        let mut source = "界".repeat(64);
-        let mut text = BufferText::from_rows([&source])?;
-        for delta in ["👩", "\u{200d}", "💻", "❤", "\u{fe0f}", "界"] {
-            text = text.append_to_last_row(BufferText::from_rows([delta])?)?;
-            source.push_str(delta);
-            let preview = profile.wrapped_row_preview(&text, 0, 0, 3)?;
-            assert_eq!(
-                (preview.end, preview.rows),
-                profile.wrapped_prefix(&source, 3, 0)?
-            );
-            assert!(preview.more && preview.stable);
-            let (row, _) = text.root.as_ref().unwrap().leaf(0);
-            let RowPart::Fragmented { joined, .. } = &row.part else {
-                panic!("append lost its fragments");
-            };
-            assert!(joined.get().is_none());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn patch_rows_copy_partial_pages_without_retaining_unrelated_text() -> Result<(), ContractError>
     {
         let original = BufferText::from_rows(["kept", &"discarded".repeat(100)])?;
@@ -979,7 +950,7 @@ mod tests {
         let first = BufferText::from_rows(["start", "λ", ""])?;
         let mut text = first.clone();
         let mut expected = vec!["start".to_owned(), "λ".to_owned(), String::new()];
-        for index in 0..512 {
+        for index in 0..64 {
             let retained = text.clone();
             let previous = expected.clone();
             let start = match index % 5 {

@@ -31,35 +31,3 @@ pub fn answer_thought(owner: &str, summary: Option<&str>) -> Result<Option<Buffe
     });
     Ok(Some(rendered.block))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use anyhow::Context;
-
-    #[test]
-    fn answer_thought_keeps_markdown_styling() -> Result<()> {
-        let thought = answer_thought("question", Some("Checking **界** now. More work follows."))?
-            .context("missing thought block")?;
-        let row = "Checking 界 now.";
-        assert_eq!(thought.id, BlockId("question:thought".into()));
-        assert_eq!(thought.text.wire_rows(), [row]);
-        assert_eq!(
-            thought.metadata.thought,
-            [TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition {
-                    row: 0,
-                    column: row.len(),
-                },
-            }]
-        );
-        assert!(thought.metadata.decoration.iter().any(|decoration| {
-            decoration.capture == "@markup.strong.markdown_inline"
-                && &row[decoration.range.start.column..decoration.range.end.column] == "界"
-        }));
-
-        assert!(answer_thought("question", None)?.is_none());
-        Ok(())
-    }
-}

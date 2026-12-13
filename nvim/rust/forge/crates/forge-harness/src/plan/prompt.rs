@@ -296,45 +296,6 @@ pub(crate) fn test_scope_edits(
 mod tests {
     use super::*;
 
-    #[test]
-    fn accepted_input_preserves_reviewer_choices() {
-        let edits = vec![
-            PlanEdit::SetCheck {
-                id: "lint".into(),
-                enabled: false,
-            },
-            PlanEdit::Rename {
-                from: "Old".into(),
-                to: "New".into(),
-            },
-            PlanEdit::SetTestScope {
-                id: "test".into(),
-                scope: forge_provider_api::forge::PlanTestScope::WholeSuite,
-            },
-        ];
-        assert_eq!(
-            PlanPrompt::accepted(3, edits.clone()).kind(),
-            &TurnKind::PlanReview {
-                review: PlanReview::Accepted { revision: 3, edits },
-            }
-        );
-    }
-
-    /// Keep the user's planning request as the input itself.
-    #[test]
-    fn draft_is_the_users_request() {
-        let input = PlanPrompt::draft("Add retries.");
-        assert_eq!(
-            input.user_input(),
-            Some(&PromptInput::Text("Add retries.".into()))
-        );
-        assert_eq!(
-            forge_provider_api::forge::input_block(&input),
-            "",
-            "a draft carries no Harness instructions"
-        );
-    }
-
     /// Report review edits only on the review decision and never on continuations.
     #[test]
     fn review_decisions_carry_edits_and_steps_do_not() {

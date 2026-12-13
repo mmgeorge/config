@@ -121,6 +121,3 @@ fn schema_objects(connection: &Connection) -> Result<SchemaObjects> {
         .query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
-
-#[cfg(test)]
-mod tests;

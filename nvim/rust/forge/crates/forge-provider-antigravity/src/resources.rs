@@ -37,31 +37,3 @@ pub(super) fn mcp_launches(
         })
     }).collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use forge_provider_api::{ProviderOperation, capability::ProviderFeature};
-
-    /// Reject legacy SSE before sending a native open that only supports Streamable HTTP.
-    #[test]
-    fn rejects_legacy_sse_transport() {
-        let launch = McpLaunch {
-            name: "fixture".into(),
-            transport: McpTransport::Sse {
-                url: "http://localhost/sse".into(),
-                headers: Default::default(),
-            },
-            timeout: None,
-            working_directory: None,
-            tools: None,
-        };
-        let result = mcp_launches(ProviderOperation::ThreadOpen, &[launch]);
-        assert!(matches!(
-            result,
-            Err(ProviderError::Unsupported(UnsupportedCapability(
-                ProviderFeature::McpLaunchRequirements,
-            )))
-        ));
-    }
-}

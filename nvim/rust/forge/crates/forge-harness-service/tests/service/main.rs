@@ -1,16 +1,26 @@
 #![recursion_limit = "256"]
 
+mod cancellation;
 mod checks;
 mod composer;
+mod history;
+mod input;
 mod lifecycle;
+mod plan_review;
 mod routing;
+mod settings;
+mod tasks;
 
 use anyhow::{Context, Result};
 use forge_diff::cache::CacheLimits;
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
-use forge_harness::broker::InitializeRequest;
+use forge_harness::{broker::InitializeRequest, exchange::Exchange, storage::SqliteStore};
 use forge_harness_service::HarnessService;
+use forge_protocol::{
+    message::Request,
+    outbound::{self, MessageReceiver, MessageSender},
+};
 use forge_syntax::syntax::SourceAnalysis;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -47,5 +57,131 @@ async fn response_for(
         if message["id"] == id {
             return Ok(message);
         }
+    }
+}
+
+/// Send requests over one client connection through the production service router.
+struct Client<'a> {
+    service: &'a HarnessService,
+    sink: MessageSender,
+    output: MessageReceiver,
+    next_id: u64,
+}
+
+impl<'a> Client<'a> {
+    fn new(service: &'a HarnessService) -> Self {
+        let (sink, output) = outbound::channel();
+        Self {
+            service,
+            sink,
+            output,
+            next_id: 100,
+        }
+    }
+
+    /// Read the full response when the test needs to inspect an error or receipt.
+    async fn request(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.service
+            .dispatch(
+                session.map(str::to_owned),
+                Request {
+                    id,
+                    method: method.into(),
+                    params,
+                },
+                &self.sink,
+            )
+            .await
+            .with_context(|| format!("dispatch {method}"))?;
+        response_for(&mut self.output, id).await
+    }
+
+    /// Require a successful response and preserve the diagnostic on failure.
+    async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        let mut response = self.request(session, method, params).await?;
+        response
+            .get_mut("result")
+            .map(Value::take)
+            .with_context(|| format!("{method} failed: {response}"))
+    }
+    /// Open a live mock session with a separate reader for persisted outcomes.
+    async fn open_session(&self, root: &tempfile::TempDir) -> Result<(String, SqliteStore)> {
+        std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+        let opened = self.service.open_session(1, initialize(root)?).await?;
+        let session = opened.result().context("session did not open")?["session"]["id"]
+            .as_str()
+            .context("session identity missing")?;
+        self.service
+            .sessions
+            .start_provider_session(session, &self.sink)
+            .await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "observe saved history from an independent reader"
+        )]
+        let store = SqliteStore::read_only(&root.path().join("data"))?;
+        Ok((session.to_owned(), store))
+    }
+
+    /// Keep a real turn active while the client exercises another request.
+    async fn hold_turn(&mut self, session: &str) -> Result<Value> {
+        let hold = self.mock(session, json!({"operation":"hold"})).await?;
+        self.submit(session, "running", "Hold the turn").await?;
+        self.mock(session, json!({"operation":"wait","id":hold["id"]}))
+            .await?;
+        Ok(hold)
+    }
+
+    async fn mock(&mut self, session: &str, command: Value) -> Result<Value> {
+        self.call(
+            Some(session),
+            "session.active.provider.mock_response",
+            command,
+        )
+        .await
+    }
+
+    /// Submit at the control revision the client sees after a stop or undo.
+    async fn submit(&mut self, session: &str, id: &str, text: &str) -> Result<()> {
+        let queue = self
+            .call(Some(session), "session.active.input.get", json!({}))
+            .await?;
+        let receipt = self
+            .call(
+                Some(session),
+                "session.active.input.apply",
+                json!({
+                    "id": id, "control_revision": queue["control_revision"],
+                    "action": {"kind":"submit", "message":{
+                        "id":id, "text":text, "intent":"auto", "attachments":[]
+                    }}
+                }),
+            )
+            .await?;
+        anyhow::ensure!(receipt["error"].is_null(), "submission failed: {receipt}");
+        Ok(())
+    }
+}
+
+/// Wait for the expected exchanges to settle in durable history.
+async fn settled(store: &SqliteStore, session: &str, count: usize) -> Result<Vec<Exchange>> {
+    loop {
+        let exchanges = store.list_exchange(session)?;
+        anyhow::ensure!(
+            exchanges.len() <= count,
+            "expected {count} exchanges, found {}",
+            exchanges.len()
+        );
+        if exchanges.len() == count && exchanges.iter().all(Exchange::is_finished) {
+            return Ok(exchanges);
+        }
+        tokio::task::yield_now().await;
     }
 }

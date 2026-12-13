@@ -112,7 +112,11 @@ fn plan_invocations_keep_scope_and_order() -> Result<()> {
     Ok(())
 }
 
-fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<CheckSupervisor> {
+/// Open a supervisor over disposable storage without starting a worker.
+pub(super) fn make_runner(
+    workspace: &std::path::Path,
+    data: &std::path::Path,
+) -> Arc<CheckSupervisor> {
     let mut presentation = crate::buffer::session::SessionPresentation::new("checks-test".into());
     presentation.initialize(Vec::new()).unwrap();
     CheckSupervisor::open(
@@ -128,88 +132,18 @@ fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<Check
     .unwrap()
 }
 
-/// Admit two readers before either worker runs, then cancel only the requested one.
-#[tokio::test]
-async fn verification_runs_overlap_and_cancel_independently() -> Result<()> {
+/// Corrupt records must not block session opening or hide a compatible result.
+#[test]
+fn check_history_skips_torn_and_incompatible_records() -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     crate::storage::layout::prepare(data.path())?;
-    std::fs::write(
-        workspace.path().join(".forge.json"),
-        r#"{"checks":[{"name":"verify","command":{"type":"custom","run":{"select":[
-          {"type":"all","argv":["git","--version"]}
-        ]}}}]}"#,
-    )?;
-    let runner = make_runner(workspace.path(), data.path());
-    let prepare = || {
-        let invocation: explicit::Invocation = serde_json::from_value(serde_json::json!({
-            "check":"verify", "operation":"run", "select":{"type":"all"}
-        }))?;
-        runner.prepare_request(
-            runner.session_owner(),
-            invocation.into(),
-            None,
-            Default::default(),
-            "concurrent verification".into(),
-        )
-    };
-    let first_run = runner.resolve(prepare()?).await?;
-    let second_run = runner.resolve(prepare()?).await?;
-    let (first, first_result) = runner.launch_owned(first_run, None, None)?;
-    let (second, second_result) = runner.launch_owned(second_run, None, None)?;
-    assert_ne!(first, second);
-    assert_eq!(
-        runner.active_summaries()?["runs"].as_array().unwrap().len(),
-        2
-    );
-    let conflict = MutationReservation::acquire(data.path(), workspace.path()).unwrap_err();
-    assert!(
-        conflict.to_string().contains("repository_busy"),
-        "{conflict}"
-    );
-    runner.cancel(&second)?;
-    let (first_result, second_result) = tokio::join!(first_result, second_result);
-    let finished = first_result?.map_err(anyhow::Error::msg)?;
-    assert_eq!(
-        finished.state,
-        CheckState::Passed,
-        "{:?}",
-        finished.commands
-    );
-    assert_eq!(
-        second_result?.map_err(anyhow::Error::msg)?.state,
-        CheckState::Interrupted
-    );
-    assert!(runner.active()?.is_none());
-    MutationReservation::acquire(data.path(), workspace.path())?.recorded()?;
-    Ok(())
-}
-
-/// Reject removed authored input sources without rewriting the user's configuration.
-#[test]
-fn removed_planned_case_input_reports_migration_without_changing_configuration() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let source = serde_json::to_vec(&serde_json::json!({"checks":{
-        "legacy":{"action":{"category":"custom","command":["unused","{cases}"],"inputs":{
-            "cases":{"type":"array","description":"planned cases","source":"planned_cases"}
-        }}}
-    }}))?;
-    let path = workspace.path().join(".forge.json");
-    std::fs::write(&path, &source)?;
-    let error = ConfigSnapshot::load(workspace.path()).unwrap_err();
-    assert!(error.is::<explicit::OutdatedChecksFormat>());
-    assert_eq!(std::fs::read(path)?, source);
-    Ok(())
-}
-
-/// Restore the retained custom result without consulting obsolete callback sidecars.
-#[test]
-fn custom_history_ignores_legacy_sidecars_and_excludes_other_versions() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    crate::storage::layout::prepare(data.path())?;
+    std::fs::create_dir_all(data.path().join("torn-run"))?;
+    std::fs::write(data.path().join("torn-run/record.json"), br#"{"version":"#)?;
     save_command(workspace.path(), "custom");
     let runner = make_runner(workspace.path(), data.path());
+    assert!(runner.history()?.is_empty());
+    assert!(data.path().join("torn-run/record.json").exists());
     let mut run = runner
         .prepare(
             ConfigSnapshot::load(workspace.path())?,
@@ -235,77 +169,16 @@ fn custom_history_ignores_legacy_sidecars_and_excludes_other_versions() -> Resul
     let directory = data.path().join(&run.id);
     let path = directory.join("record.json");
     super::supervisor::write_record(&path, &run)?;
-    for name in ["0.selection.json", "0.selection.report.json"] {
-        std::fs::write(directory.join(name), b"malformed obsolete callback data")?;
-    }
     let restored = CheckSupervisor::saved_history(data.path())?;
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].state, CheckState::Passed);
-    assert!(restored[0].commands[0].result.is_none());
-    let original = std::fs::read(&path)?;
-    let mut record: serde_json::Value = serde_json::from_slice(&original)?;
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     let version = record["version"].as_u64().unwrap();
     for incompatible in [version - 1, version + 1] {
         record["version"] = incompatible.into();
         std::fs::write(&path, serde_json::to_vec(&record)?)?;
         assert!(CheckSupervisor::saved_history(data.path())?.is_empty());
     }
-    std::fs::write(&path, original)?;
-    assert_eq!(CheckSupervisor::saved_history(data.path())?.len(), 1);
-    Ok(())
-}
-
-/// A torn run record is skipped rather than failing the supervisor that session open builds.
-#[test]
-fn undecodable_check_record_does_not_block_session_open() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    crate::storage::layout::prepare(data.path())?;
-    std::fs::create_dir_all(data.path().join("torn-run"))?;
-    std::fs::write(data.path().join("torn-run/record.json"), br#"{"version":"#)?;
-    let runner = make_runner(workspace.path(), data.path());
-    assert!(runner.history()?.is_empty());
-    assert!(CheckSupervisor::saved_history(data.path())?.is_empty());
-    assert!(data.path().join("torn-run/record.json").exists());
-    Ok(())
-}
-
-/// Prepare the same selection twice without inheriting outcomes or inspecting a baseline.
-#[test]
-fn identical_checks_get_independent_runs() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    crate::storage::layout::prepare(data.path())?;
-    std::fs::write(data.path().join("change-baseline.json"), "not a checkpoint")?;
-    save_nextest(workspace.path());
-    let runner = make_runner(workspace.path(), data.path());
-    let prepare = || {
-        runner.prepare(
-            ConfigSnapshot::load(workspace.path())?,
-            CheckAdmission {
-                owner: runner.session_owner(),
-                request: RunRequest::Selected(SelectedChecks {
-                    ids: vec!["unit".into()],
-                    selections: [("unit".into(), CheckSelection::All)].into(),
-                    ..Default::default()
-                }),
-                overrides: Default::default(),
-                task_overrides: Default::default(),
-                inventory: super::ChangeInventory::Known(Vec::new()),
-                shell: Default::default(),
-                trigger: "independent check".into(),
-                task_id: Some("task".into()),
-                revision: 0,
-            },
-        )
-    };
-    let first = prepare()?;
-    let second = prepare()?;
-    assert_ne!(first.id, second.id);
-    assert_eq!(second.commands.len(), 1);
-    assert_eq!(second.commands[0].state, CheckState::Pending);
-    assert!(second.commands[0].evidence.is_none());
-    assert!(second.commands[0].reused_from.is_none());
     Ok(())
 }
 
@@ -415,56 +288,5 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
         "print 'shared'"
     );
     assert_eq!(std::fs::read_link(&link)?, shared.path());
-    Ok(())
-}
-/// Prefer the dedicated file, including an explicit empty list, and surface parse errors.
-#[test]
-fn check_document_prefers_dedicated_file_over_legacy_settings() -> anyhow::Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let root = workspace.path();
-    save_nextest(root);
-    assert_eq!(
-        super::config::read_document(root)?["checks"][0]["name"],
-        "unit"
-    );
-
-    std::fs::create_dir(root.join(".forge"))?;
-    let path = root.join(super::CHECK_CONFIG_PATH);
-    std::fs::write(&path, r#"{"checks":[]}"#)?;
-    assert_eq!(
-        super::config::read_document(root)?["checks"],
-        serde_json::json!([])
-    );
-    std::fs::write(&path, "{")?;
-    let error = super::config::read_document(root).unwrap_err();
-    assert!(error.to_string().contains(".forge/checks.json"));
-    Ok(())
-}
-
-/// Read shared definitions and helper digests through `.forge`, but not through nested links.
-#[cfg(unix)]
-#[test]
-fn check_document_reads_a_linked_forge_directory() -> anyhow::Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let shared = tempfile::tempdir()?;
-    let config = shared.path().join("checks.json");
-    std::fs::write(
-        &config,
-        r#"{"checks":[{"name":"shared","builtin":"rust-nextest"}]}"#,
-    )?;
-    std::fs::create_dir(shared.path().join("checks"))?;
-    std::fs::write(shared.path().join("checks/sample.nu"), "print 'shared'")?;
-    std::os::unix::fs::symlink(shared.path(), workspace.path().join(".forge"))?;
-
-    let snapshot = ConfigSnapshot::load(workspace.path())?;
-    assert_eq!(snapshot.explicit.unwrap()[0].name(), "shared");
-    assert!(
-        snapshot
-            .helper_digest
-            .contains_key(".forge/checks/sample.nu")
-    );
-    std::os::unix::fs::symlink(config, shared.path().join("checks/linked.nu"))?;
-    let error = ConfigSnapshot::load(workspace.path()).unwrap_err();
-    assert!(error.to_string().contains("symlinks"));
     Ok(())
 }

@@ -33,17 +33,17 @@ pub use turn::{
     AgentMessage, AgentResult, AgentTask, AnswerValue, CheckFailure, CheckRepair, Notice,
     PendingPlanReview, PendingQuestion, PendingQuestions, PendingScope, PlanEdit, PlanFeedback,
     PlanReview, PlanTestScope, QuestionOption, RecordedAnswer, ResolvedQuestions, ReviewFeedback,
-    SessionMessage, StatusDiffAction, StatusDiffContext, StatusDiffExchange, StatusDiffSource, TaskStep, TurnInput,
-    TurnKind,
+    SessionMessage, StatusDiffAction, StatusDiffContext, StatusDiffExchange, StatusDiffSource,
+    TaskStep, TurnInput, TurnKind,
 };
 
-pub use handoff::{
-    Handoff, HandoffCheck, HandoffCheckState, HandoffEntry, HandoffExchange, HandoffRecipient, HandoffOpening,
-    HANDOFF_BYTE_BUDGET,
-};
 pub use check::{
     CheckDiagnostic, CheckOutcome, CheckResult, CheckResultState, CheckSeverity, CheckTestCounts,
     CheckTestReport,
+};
+pub use handoff::{
+    HANDOFF_BYTE_BUDGET, Handoff, HandoffCheck, HandoffCheckState, HandoffEntry, HandoffExchange,
+    HandoffOpening, HandoffRecipient,
 };
 use writer::Writer;
 
@@ -231,6 +231,3 @@ fn block(writer: Writer) -> String {
     }
     format!("<{BLOCK_TAG}>\n{}\n</{BLOCK_TAG}>", writer.finish())
 }
-
-#[cfg(test)]
-mod tests;

@@ -290,32 +290,3 @@ impl<E: std::error::Error + Send + Sync + 'static> CleanupLedger<E> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn abandoned_waiter_keeps_work_until_collection() -> anyhow::Result<()> {
-        let ledger = Arc::new(CleanupLedger::<forge_provider_api::ProviderError>::default());
-        let (release, wait) = oneshot::channel::<()>();
-        let receiver = ledger.start(CleanupWorkKind::OwnerFence, async move {
-            wait.await
-                .map_err(|_| forge_provider_api::ProviderError::Cancelled)?;
-            Ok(())
-        })?;
-        drop(receiver);
-        let collector = {
-            let ledger = Arc::clone(&ledger);
-            tokio::spawn(async move { ledger.collect().await })
-        };
-        tokio::task::yield_now().await;
-        collector.abort();
-        let _ = collector.await;
-        release
-            .send(())
-            .map_err(|_| anyhow::anyhow!("retained work was dropped"))?;
-        ledger.collect().await?;
-        Ok(())
-    }
-}

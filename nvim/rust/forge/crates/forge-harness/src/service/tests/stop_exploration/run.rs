@@ -244,29 +244,6 @@ impl World {
     }
 }
 
-/// What one sequence did and found.
-pub(super) struct Outcome {
-    /// Broken rules, each with the index of the action it followed or `None` for the probe.
-    pub(super) violations: Vec<(Option<usize>, Violation)>,
-    /// Actions enabled after the last action, in exploration order.
-    pub(super) enabled: Vec<Action>,
-    /// Whether the last action changed nothing observable.
-    pub(super) stuttered: bool,
-    /// The first action that was not enabled when its turn came.
-    pub(super) disabled_step: Option<usize>,
-    /// Wall-clock cost of setup, actions, probe, and teardown.
-    pub(super) timing: [Duration; 4],
-}
-
-impl Outcome {
-    /// Report whether extensions of this sequence add nothing to the exploration.
-    pub(super) fn blocks_extension(&self) -> bool {
-        self.stuttered
-            || self.disabled_step.is_some()
-            || self.violations.iter().any(|(step, _)| step.is_some())
-    }
-}
-
 /// One host generation: the owner, its provider bridge, and the editor's connection to it.
 struct Host {
     controller: Arc<SessionController>,
@@ -357,14 +334,10 @@ pub(super) struct Run {
 
 impl Run {
     /// Run one sequence from a fresh session, then the closing probe, and report what broke.
-    pub(super) async fn execute(sequence: &[Action]) -> Result<Outcome> {
-        let started = std::time::Instant::now();
+    pub(super) async fn execute(sequence: &[Action]) -> Result<()> {
         let mut run = Self::start().await?;
-        let setup = started.elapsed();
-        let started = std::time::Instant::now();
         let mut world = run.settle().await?;
         let mut violations = Vec::new();
-        let mut stuttered = false;
         let mut disabled_step = None;
         let mut last = None;
         for (step, action) in sequence.iter().enumerate() {
@@ -375,7 +348,6 @@ impl Run {
             let before = world;
             run.apply(*action, &before, None).await?;
             world = run.settle().await?;
-            stuttered = before.fingerprint() == world.fingerprint();
             violations.extend(
                 invariants::after_action(&run.editor, *action, &before, &world)
                     .into_iter()
@@ -383,10 +355,7 @@ impl Run {
             );
             last = Some(*action);
         }
-        let enabled = run.enabled(&world, last);
-        let actions = started.elapsed();
-        let started = std::time::Instant::now();
-        if disabled_step.is_none() && !violations.iter().any(|(step, _)| step.is_some()) {
+        if disabled_step.is_none() && violations.is_empty() {
             violations.extend(
                 run.probe(world)
                     .await?
@@ -394,18 +363,33 @@ impl Run {
                     .map(|violation| (None, violation)),
             );
         }
-        let probe = started.elapsed();
-        let started = std::time::Instant::now();
         if let Some(violation) = run.finish().await {
             violations.push((None, violation));
         }
-        Ok(Outcome {
-            violations,
-            enabled,
-            stuttered,
-            disabled_step,
-            timing: [setup, actions, probe, started.elapsed()],
-        })
+        if let Some(step) = disabled_step {
+            anyhow::bail!(
+                "action {step} ({:?}) disabled in {sequence:?}",
+                sequence[step]
+            );
+        }
+        if !violations.is_empty() {
+            let report = violations
+                .into_iter()
+                .map(|(step, violation)| {
+                    let at = step.map_or_else(
+                        || "closing probe or shutdown".to_owned(),
+                        |step| format!("action {step} ({:?})", sequence[step]),
+                    );
+                    format!(
+                        "[{} {}] {at} {}",
+                        violation.guarantee, violation.rule, violation.detail
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            anyhow::bail!("Stop guarantees violated for {sequence:?}\n{report}");
+        }
+        Ok(())
     }
 
     async fn start() -> Result<Self> {

@@ -1027,18 +1027,6 @@ mod tests {
         Ok(())
     }
 
-    /// An approval suspends only the tool it names.
-    #[tokio::test(start_paused = true)]
-    async fn approval_for_another_tool_leaves_running_deadlines_in_force() -> Result<()> {
-        let watchdog = watchdog()?;
-        let command = address("command");
-        start_command(&watchdog, &command)?;
-        watchdog.observe(&approval(&address("other"), "other", "requested"))?;
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(watchdog.expired().await?.unwrap().address, command);
-        Ok(())
-    }
-
     /// User waits and owner-timed discovery do not disable unrelated tool deadlines.
     #[tokio::test(start_paused = true)]
     async fn waiting_questions_do_not_expire_but_other_tools_do() -> Result<()> {
@@ -1060,11 +1048,8 @@ mod tests {
         let mut pending = Box::pin(watchdog.expired());
         assert!(futures_util::poll!(pending.as_mut()).is_pending());
         let command = address("command");
-        watchdog.observe(&requested(
-            &command,
-            TestTool::Command,
-            serde_json::json!({}),
-        ))?;
+        start_command(&watchdog, &command)?;
+        watchdog.observe(&approval(&address("other"), "other", "requested"))?;
         assert_eq!(pending.await?.unwrap().address, command);
         Ok(())
     }

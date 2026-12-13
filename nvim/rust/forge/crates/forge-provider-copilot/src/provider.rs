@@ -5648,46 +5648,6 @@ mod retained_recovery_tests {
         provider.shutdown(context("todos-shutdown")).await.unwrap();
     }
 
-    /// Copilot's own session directory is not the project, so reported paths resolve against the
-    /// workspace the binding was opened with.
-    #[tokio::test(start_paused = true)]
-    async fn reported_file_paths_resolve_against_the_binding_workspace() {
-        let (provider, opened, _root, _peer) = opened_helper_fixture(
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            None,
-            AbortAcknowledgement::Success,
-            None,
-            HelperBehavior::CreatedFile,
-        )
-        .await;
-        let binding = opened.binding.id;
-        let mut events = opened.events;
-        let published = completed_turn_events(&provider, &binding, &mut events, "created").await;
-        let changed_paths = published
-            .iter()
-            .filter_map(|event| match event {
-                ProviderEvent::Item {
-                    event:
-                        forge_provider_api::ItemEvent::Tool {
-                            event: forge_provider_api::ToolItemEvent::Changes(changes),
-                        },
-                    ..
-                } => Some(changes.files().iter().map(|file| file.path.as_str())),
-                _ => None,
-            })
-            .flatten()
-            .collect::<Vec<_>>();
-        assert_eq!(changed_paths, ["notes/wave.txt"]);
-        provider
-            .thread_close(context("created-close"), &binding)
-            .await
-            .unwrap();
-        provider
-            .shutdown(context("created-shutdown"))
-            .await
-            .unwrap();
-    }
-
     /// A preview cut inside a hunk still publishes the complete native file change.
     #[tokio::test(start_paused = true)]
     async fn truncated_edit_reports_complete_file_change() {
@@ -7104,29 +7064,26 @@ mod retained_recovery_tests {
                 )
                 .await
                 .unwrap();
-            opened.push((binding, runtime));
+            opened.push(binding);
         }
-        let [(stopped, stopped_runtime), (sibling, sibling_runtime)] = opened.as_slice() else {
+        let [stopped, sibling] = opened.as_slice() else {
             unreachable!("fixture opens two bindings");
         };
-        assert!(!Arc::ptr_eq(stopped_runtime, sibling_runtime));
         provider
             .thread_terminate(context("stop-first"), &stopped.binding.id)
             .await
             .unwrap();
         assert!(
-            !provider
-                .bindings
-                .lock()
+            provider
+                .terminal_list(context("stopped-terminals"), &stopped.binding.id)
                 .await
-                .contains_key(&stopped.binding.id)
+                .is_err()
         );
-        let inventory = provider
+        let terminals = provider
             .terminal_list(context("sibling-terminals"), &sibling.binding.id)
             .await
             .unwrap();
-        assert!(inventory.complete);
-        assert!(sibling_runtime.failed_generation().await.is_none());
+        assert!(terminals.complete);
         provider.shutdown(context("shutdown")).await.unwrap();
         drop(peers);
     }

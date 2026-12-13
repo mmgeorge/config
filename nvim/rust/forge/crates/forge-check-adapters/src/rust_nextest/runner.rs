@@ -689,25 +689,6 @@ mod tests {
         );
     }
 
-    /// Retain the operating-system launch cause and actionable Cargo installation guidance.
-    #[test]
-    fn missing_cargo_preserves_launch_cause() {
-        let error = launch_error(
-            "cargo",
-            AdapterError::Launch(std::io::Error::from(std::io::ErrorKind::NotFound)),
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("rustup toolchain install stable")
-        );
-        let AdapterError::ToolLaunch { tool, source, .. } = error else {
-            panic!("launch error lost its typed cause");
-        };
-        assert_eq!(tool, "cargo");
-        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
-    }
-
     /// Route version, list, and run through exactly the configured argument prefix.
     #[test]
     fn nextest_launcher_preserves_literal_arguments() {

@@ -1,3 +1,7 @@
+mod advertisement;
+mod compact;
+mod lsp;
+
 use forge_tools::{ArgumentError, Catalog, Eligibility, decode_arguments, validate_arguments};
 use serde_json::json;
 use std::collections::BTreeSet;

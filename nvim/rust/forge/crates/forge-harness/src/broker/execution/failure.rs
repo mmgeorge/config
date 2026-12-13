@@ -704,9 +704,10 @@ impl HarnessBroker {
                 admission,
             } => {
                 if let Some(failure) = &mut admission.failure {
-                    failure
-                        .secondary
-                        .push(format!("additional foreground failure: {}", display(&error)));
+                    failure.secondary.push(format!(
+                        "additional foreground failure: {}",
+                        display(&error)
+                    ));
                     Ok(ForegroundAction::Wait)
                 } else {
                     self.fail_foreground(transaction, error)
@@ -1114,7 +1115,10 @@ impl HarnessBroker {
                 .as_mut()
                 .expect("foreground cleanup installs its failure before draining observations")
                 .secondary
-                .push(format!("foreground observation drain failed: {}", display(&error)));
+                .push(format!(
+                    "foreground observation drain failed: {}",
+                    display(&error)
+                ));
         }
         self.advance_foreground_failure(dispatch)
     }
@@ -1146,7 +1150,10 @@ impl HarnessBroker {
                 .as_mut()
                 .expect("foreground failure was checked before refilling observations")
                 .secondary
-                .push(format!("foreground observation drain failed: {}", display(&error)));
+                .push(format!(
+                    "foreground observation drain failed: {}",
+                    display(&error)
+                ));
         }
         if !transaction.pending_session_observations.is_empty()
             || transaction.observation_publication_in_flight
@@ -1158,8 +1165,8 @@ impl HarnessBroker {
         }
         // Restoration deletes the exchange as if the provider never saw its prompt. A collection
         // that failed proves nothing about what the provider consumed, so the exchange stays.
-        let restores_prompt =
-            super::cancellation::restores_prompt(transaction) && !admission.owner_collection_failed();
+        let restores_prompt = super::cancellation::restores_prompt(transaction)
+            && !admission.owner_collection_failed();
         let native_retraction = if !restores_prompt {
             None
         } else if let Some(withdrawn) = &transaction.withdrawn_input
@@ -1288,7 +1295,8 @@ impl HarnessBroker {
                     )),
                     None => (!cancelled).then(|| display(&failure.original)),
                 });
-                interaction.finish_failed_exchange(self,
+                interaction.finish_failed_exchange(
+                    self,
                     if cancelled {
                         ExchangeOutcome::Cancelled
                     } else {
@@ -1356,7 +1364,8 @@ impl HarnessBroker {
                     // Native cleanup has joined; a terminal it dropped will not arrive later.
                     interaction.settle_running_turns(outcome, now_ms)?;
                     self.persist_failed_exchange(interaction.record(), now_ms)?;
-                    if let Some(scope) = interaction.record()
+                    if let Some(scope) = interaction
+                        .record()
                         .turn
                         .last()
                         .map(|turn| turn.provider().scope.clone())
@@ -1372,7 +1381,9 @@ impl HarnessBroker {
                         interaction.finish_failed_exchange(self, outcome)?;
                         return Ok(None);
                     }
-                    Ok(Some(self.prepare_final_checkpoint(interaction.record(), outcome)?))
+                    Ok(Some(
+                        self.prepare_final_checkpoint(interaction.record(), outcome)?,
+                    ))
                 })();
                 match prepared {
                     Ok(Some(job)) => {
@@ -1382,7 +1393,8 @@ impl HarnessBroker {
                         )));
                     }
                     Ok(None) => {
-                        if let Some(scope) = interaction.record()
+                        if let Some(scope) = interaction
+                            .record()
                             .turn
                             .last()
                             .map(|turn| turn.provider().scope.clone())
@@ -1392,14 +1404,15 @@ impl HarnessBroker {
                         failure.checkpoint_done = true;
                     }
                     Err(error) => {
-                        if let Some(scope) = interaction.record()
+                        if let Some(scope) = interaction
+                            .record()
                             .turn
                             .last()
                             .map(|turn| turn.provider().scope.clone())
                         {
                             self.host_settlement.end_settlement(&scope);
                         }
-                        interaction.append_checkpoint_diagnostic( format!("{error:#}"));
+                        interaction.append_checkpoint_diagnostic(format!("{error:#}"));
                         if let Some(outcome) = interaction.record().finalization_outcome()
                             && let Err(save) = interaction.finish_failed_exchange(self, outcome)
                         {
@@ -1549,7 +1562,10 @@ impl HarnessBroker {
         failure.baseline_cleanup = FailureBaselinePhase::Complete;
         match result.outcome {
             Ok(BaselineDisposition::Retracted) => {
-                transaction.state.interaction.retract(&mut self.store, self.clock.now_ms())?;
+                transaction
+                    .state
+                    .interaction
+                    .retract(&mut self.store, self.clock.now_ms())?;
                 self.release_retracted_prompt_name(transaction.state.interaction.record())?;
                 self.retracted_exchange_id = Some(result.exchange_id.clone());
                 transaction.state.runtime.take();
@@ -1563,7 +1579,8 @@ impl HarnessBroker {
             }
             Ok(BaselineDisposition::Retained) => {}
             Err(error) => failure.secondary.push(format!(
-                "collect failed baseline or roll back cancelled native turn: {}", display(&error)
+                "collect failed baseline or roll back cancelled native turn: {}",
+                display(&error)
             )),
         }
         self.advance_foreground_failure(dispatch)
@@ -1621,8 +1638,10 @@ impl HarnessBroker {
             .runtime
             .as_mut()
             .context("failure runtime is missing")?;
-        if let Err(error) =
-            transaction.state.interaction.finish_initial_checkpoint(self, runtime, result)
+        if let Err(error) = transaction
+            .state
+            .interaction
+            .finish_initial_checkpoint(self, runtime, result)
         {
             let message = format!("initial checkpoint failed during cleanup: {error:#}");
             if let Some(failure) = &mut transaction.failure {
@@ -2270,128 +2289,104 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Clone, Copy)]
-    enum UndispatchedBoundary {
-        Prepared,
-    }
-
     /// A prepared receipt restores the exact draft after cancellation.
     #[tokio::test]
     async fn undispatched_prepared_cancellation_restores_exact_draft() -> Result<()> {
-        assert_undispatched_cancellation_boundary(UndispatchedBoundary::Prepared).await
-    }
-
-    /// Only positive journal retirement may restore an undispatched draft without native history proof.
-    async fn assert_undispatched_cancellation_boundary(
-        boundary: UndispatchedBoundary,
-    ) -> Result<()> {
         use crate::provider::submission::SendAttemptState;
-        use UndispatchedBoundary as Boundary;
-        {
-            let workspace = crate::broker::test::repository();
-            let data = tempfile::tempdir()?;
-            let mut broker =
-                crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
-            broker.checkpoint = None;
-            broker.capability.native_turn_rollback = false;
-            broker.turn_cancellation.arm();
-            let original_model = broker.session.resolved_model.clone();
-            let prompt = "Keep this exact draft: Î±\nsecond line";
-            let (sink, _updates) = publication::channel();
-            let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
-                Request {
-                    id: 19,
-                    method: "session.active.prompt.submit".into(),
-                    params: json!({"text":prompt,"_prompt_admission":{"document":null,"token":97}}),
-                },
-                sink,
-            )?
-            else {
-                anyhow::bail!("fixture admission is missing");
-            };
-            let mut staged = broker.stage_foreground_interaction(
-                prompt,
-                PromptMode::Chat,
-                Some(&ExchangeAdmission::chat(prompt.into())),
-                ProviderInput::from_user_text(prompt),
-            )?;
-            broker.begin_exchange_runtime(&mut staged.exchange, broker.clock.now_ms())?;
-            let exchange_id = staged.exchange.id.clone();
-            let engine = broker
-                .execution_registry()
-                .owner(crate::provider::ThreadOwner::root(&broker.session.id))
-                .await?;
-            let mut transaction =
-                broker.construct_foreground_transaction(&mut Some(staged), engine.clone())?;
-            let submission = transaction
-                .request
-                .submission
-                .as_ref()
-                .context("prepared receipt is missing")?
-                .clone();
-            match boundary {
-                Boundary::Prepared => {}
-            }
-            assert!(transaction.retraction_boundary.is_none());
-            assert!(transaction.native.task.is_empty());
-            transaction.native.pending_submission.take();
-            transaction.native_open = false;
-            broker.session.resolved_model = Some("discard this temporary admission value".into());
-            broker.turn_cancellation.block_submissions();
-            broker.turn_cancellation.request();
-            transaction.collection = Some(ForegroundCollection::Cancel(
-                crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed,
-            ));
-            let mut dispatch = TurnTransaction::Running {
-                transaction: Box::new(transaction),
-                admission,
-            };
-            let action =
-                broker.complete_foreground_cleanup(&mut dispatch, TurnCancelled.into(), Ok(()))?;
-            match boundary {
-                Boundary::Prepared => {
-                    let ForegroundAction::Effect(ForegroundJob::FailureBaseline(job)) = action
-                    else {
-                        anyhow::bail!(
-                            "undispatched input did not retain its local collection proof"
-                        );
-                    };
-                    assert!(matches!(
-                        job.policy,
-                        FailureBaselinePolicy::NeverConsumed { .. }
-                    ));
-                    let result = job.run().await;
-                    assert!(matches!(
-                        &result.outcome,
-                        Ok(BaselineDisposition::Retracted)
-                    ));
-                    broker.complete_failure_baseline(&mut dispatch, result)?;
-                    assert!(broker.store.load_exchange(&exchange_id)?.is_none());
-                    assert!(matches!(
-                        broker.finish_foreground_failure(&mut dispatch)?,
-                        ForegroundAction::CancelJobsAndEffect(ForegroundJob::FailurePublication(_))
-                    ));
-                    assert_eq!(broker.session.resolved_model, original_model);
-                    let TurnTransaction::Running { admission, .. } = &dispatch else {
-                        anyhow::bail!("foreground owner disappeared");
-                    };
-                    let failure = admission
-                        .failure
-                        .as_ref()
-                        .context("retraction result missing")?;
-                    assert_eq!(
-                        failure
-                            .original
-                            .downcast_ref::<TurnRetracted>()
-                            .context("exact draft restoration missing")?
-                            .prompt,
-                        prompt
-                    );
-                    assert_eq!(submission.record()?.delivery, SendAttemptState::Cancelled);
-                }
-            }
-            engine.close().await?;
-        }
+
+        let workspace = crate::broker::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut broker =
+            crate::broker::test::planning_question_broker(workspace.path(), data.path(), false);
+        broker.checkpoint = None;
+        broker.capability.native_turn_rollback = false;
+        broker.turn_cancellation.arm();
+        let original_model = broker.session.resolved_model.clone();
+        let prompt = "Keep this exact draft: Î±\nsecond line";
+        let (sink, _updates) = publication::channel();
+        let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
+            Request {
+                id: 19,
+                method: "session.active.prompt.submit".into(),
+                params: json!({"text":prompt,"_prompt_admission":{"document":null,"token":97}}),
+            },
+            sink,
+        )?
+        else {
+            anyhow::bail!("fixture admission is missing");
+        };
+        let mut staged = broker.stage_foreground_interaction(
+            prompt,
+            PromptMode::Chat,
+            Some(&ExchangeAdmission::chat(prompt.into())),
+            ProviderInput::from_user_text(prompt),
+        )?;
+        broker.begin_exchange_runtime(&mut staged.exchange, broker.clock.now_ms())?;
+        let exchange_id = staged.exchange.id.clone();
+        let engine = broker
+            .execution_registry()
+            .owner(crate::provider::ThreadOwner::root(&broker.session.id))
+            .await?;
+        let mut transaction =
+            broker.construct_foreground_transaction(&mut Some(staged), engine.clone())?;
+        let submission = transaction
+            .request
+            .submission
+            .as_ref()
+            .context("prepared receipt is missing")?
+            .clone();
+        assert!(transaction.retraction_boundary.is_none());
+        assert!(transaction.native.task.is_empty());
+        transaction.native.pending_submission.take();
+        transaction.native_open = false;
+        broker.session.resolved_model = Some("discard this temporary admission value".into());
+        broker.turn_cancellation.block_submissions();
+        broker.turn_cancellation.request();
+        transaction.collection = Some(ForegroundCollection::Cancel(
+            crate::exchange::command::CancelledInputPolicy::RestoreIfUnconsumed,
+        ));
+        let mut dispatch = TurnTransaction::Running {
+            transaction: Box::new(transaction),
+            admission,
+        };
+        let action =
+            broker.complete_foreground_cleanup(&mut dispatch, TurnCancelled.into(), Ok(()))?;
+        let ForegroundAction::Effect(ForegroundJob::FailureBaseline(job)) = action else {
+            anyhow::bail!("undispatched input did not retain its local collection proof");
+        };
+        assert!(matches!(
+            job.policy,
+            FailureBaselinePolicy::NeverConsumed { .. }
+        ));
+        let result = job.run().await;
+        assert!(matches!(
+            &result.outcome,
+            Ok(BaselineDisposition::Retracted)
+        ));
+        broker.complete_failure_baseline(&mut dispatch, result)?;
+        assert!(broker.store.load_exchange(&exchange_id)?.is_none());
+        assert!(matches!(
+            broker.finish_foreground_failure(&mut dispatch)?,
+            ForegroundAction::CancelJobsAndEffect(ForegroundJob::FailurePublication(_))
+        ));
+        assert_eq!(broker.session.resolved_model, original_model);
+        let TurnTransaction::Running { admission, .. } = &dispatch else {
+            anyhow::bail!("foreground owner disappeared");
+        };
+        let failure = admission
+            .failure
+            .as_ref()
+            .context("retraction result missing")?;
+        assert_eq!(
+            failure
+                .original
+                .downcast_ref::<TurnRetracted>()
+                .context("exact draft restoration missing")?
+                .prompt,
+            prompt
+        );
+        assert_eq!(submission.record()?.delivery, SendAttemptState::Cancelled);
+        engine.close().await?;
         Ok(())
     }
 }

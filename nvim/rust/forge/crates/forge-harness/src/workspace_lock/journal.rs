@@ -864,14 +864,17 @@ mod tests {
             Err(JournalError::Version { .. })
         ));
         assert_eq!(std::fs::read(&journal.path)?, serde_json::to_vec(&value)?);
-        value = serde_json::from_slice(&original)?;
-        value.as_object_mut().unwrap().remove("owner");
-        std::fs::write(&journal.path, serde_json::to_vec(&value)?)?;
-        assert!(matches!(
-            RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
-            Err(JournalError::Json { .. })
-        ));
-        assert_eq!(std::fs::read(&journal.path)?, serde_json::to_vec(&value)?);
+        for required in ["owner", "containment"] {
+            value = serde_json::from_slice(&original)?;
+            value.as_object_mut().unwrap().remove(required);
+            let bytes = serde_json::to_vec(&value)?;
+            std::fs::write(&journal.path, &bytes)?;
+            assert!(matches!(
+                RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
+                Err(JournalError::Json { .. })
+            ));
+            assert_eq!(std::fs::read(&journal.path)?, bytes);
+        }
         std::fs::write(&journal.path, b"{broken")?;
         assert!(matches!(
             RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
@@ -964,24 +967,6 @@ mod tests {
             assert_eq!(retained.phase, OperationPhase::Collected);
             assert!(retained.outcomes.values().any(|outcome| matches!(outcome, PublicationState::Unresolved { reason } if reason == "write result: access denied")));
         }
-        Ok(())
-    }
-
-    /// Reject a matching version whose required process registration is missing.
-    #[test]
-    fn missing_containment_is_rejected_without_resetting_the_journal() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
-        let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&journal.path)?)?;
-        record.as_object_mut().unwrap().remove("containment");
-        let bytes = serde_json::to_vec(&record)?;
-        std::fs::write(&journal.path, &bytes)?;
-        assert!(matches!(
-            RepositoryJournal::recover(directory.path(), "repository", workspace.path()),
-            Err(JournalError::Json { .. })
-        ));
-        assert_eq!(std::fs::read(&journal.path)?, bytes);
         Ok(())
     }
 }

@@ -1,0 +1,198 @@
+use async_trait::async_trait;
+use forge_provider_api::turn::TurnOutcome;
+use forge_provider_api::{BindingId, InvocationScope, ProviderEvent, TurnEvent, events};
+use forge_provider_api::{
+    FailureDisposition, NativeTurnStart, ProviderError, ProviderFailure, ProviderFailureKind,
+    ProviderOperation, ProviderPhase, TurnAddress, TurnResult,
+};
+use forge_provider_runtime::turn_runner::{NativeTurnDriver, RetainedTurn, interrupt_outcome};
+use std::sync::Arc;
+
+struct Driver {
+    run_error: Option<ProviderError>,
+    cleanup_error: Option<ProviderError>,
+    cleanup_release: tokio::sync::Notify,
+}
+
+impl Driver {
+    /// Create a driver whose collection must be explicitly released by the test.
+    fn new(run_error: Option<ProviderError>, cleanup_error: Option<ProviderError>) -> Self {
+        Self {
+            run_error,
+            cleanup_error,
+            cleanup_release: Default::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl NativeTurnDriver for Driver {
+    /// Supply one positively observed native outcome independently of cleanup.
+    async fn run(&self, start: NativeTurnStart) -> Result<TurnResult, ProviderError> {
+        start.observed(1).await?;
+        if let Some(error) = &self.run_error {
+            return Err(error.clone());
+        }
+        Ok(TurnResult::new(TurnOutcome::Interrupted, 2, Some(1), vec![], vec![], None).unwrap())
+    }
+    /// Leave terminal interpretation to the native run result.
+    async fn interrupt(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    /// Hold cleanup open to expose dropped-waiter and publication races.
+    async fn collect(&self) -> Result<(), ProviderError> {
+        self.cleanup_release.notified().await;
+        self.cleanup_error.clone().map_or(Ok(()), Err)
+    }
+}
+
+/// Allocate an admitted host turn before any driver work starts.
+fn fixture(driver: Arc<Driver>) -> (RetainedTurn, forge_provider_api::ProviderEventStream) {
+    let scope = InvocationScope::new(
+        forge_provider_api::testing::root_thread("session"),
+        "exchange",
+    );
+    let address = TurnAddress {
+        thread_id: scope.thread_id.clone(),
+        turn_id: scope.turn_id().unwrap(),
+        scope: scope.clone(),
+    };
+    let (sink, stream) = events::channel(BindingId::new("binding").unwrap(), scope);
+    (RetainedTurn::spawn(driver, sink, address).unwrap(), stream)
+}
+
+/// Failed provider collection preserves the established result and never emits completion.
+#[tokio::test]
+async fn cleanup_failure_retains_native_result_and_fences_without_completion() {
+    let driver = Arc::new(Driver::new(
+        None,
+        Some(
+            ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+                .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated)
+                .into(),
+        ),
+    ));
+    let (turn, mut stream) = fixture(driver.clone());
+    driver.cleanup_release.notify_one();
+    assert!(turn.join().await.is_err());
+    assert_eq!(
+        turn.native_result().await.unwrap().unwrap().outcome(),
+        TurnOutcome::Interrupted
+    );
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap().event,
+        ProviderEvent::Turn {
+            event: TurnEvent::Started(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap().event,
+        ProviderEvent::Provider {
+            event: forge_provider_api::ProviderConnectionEvent::Unavailable(_),
+            ..
+        }
+    ));
+    assert!(stream.recv().await.is_err());
+}
+
+/// Keep the run failure first when collection independently fails.
+#[tokio::test]
+async fn provider_error_message_survives_collection_and_fencing() {
+    let failure = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown)
+        .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+    let cleanup =
+        ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime)
+            .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
+    let driver = Arc::new(Driver::new(
+        Some(ProviderError::from_failure(
+            failure,
+            Some("original Ω".into()),
+        )),
+        Some(ProviderError::from_failure(cleanup, Some("cleanup".into()))),
+    ));
+    let (turn, mut stream) = fixture(driver.clone());
+    driver.cleanup_release.notify_one();
+    let Err(ProviderError::Combined { primary, secondary }) = turn.join().await else {
+        panic!("expected run and collection failures");
+    };
+    assert_eq!(primary.primary_failure(), Some(&failure));
+    assert_eq!(primary.message(), Some("original Ω"));
+    assert_eq!(secondary.len(), 1);
+    assert_eq!(secondary[0].primary_failure(), Some(&cleanup));
+    assert_eq!(secondary[0].message(), Some("cleanup"));
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap().event,
+        ProviderEvent::Turn {
+            event: TurnEvent::Started(_),
+            ..
+        }
+    ));
+    let ProviderEvent::Provider {
+        event: forge_provider_api::ProviderConnectionEvent::Unavailable(notice),
+    } = stream.recv().await.unwrap().unwrap().event
+    else {
+        panic!("expected an unavailable notice");
+    };
+    assert_eq!(notice.failure, failure);
+    assert_eq!(notice.message.as_str(), "original Ω");
+    assert!(stream.recv().await.is_err());
+}
+
+/// An interrupt reports a turn collected when it stopped cleanly or never reached the provider.
+///
+/// A cancellation before dispatch settles as a preparation failure, and as a preparation
+/// cleanup failure once the host has retired the journal entry that the adapter then tries
+/// to reject. Neither left native work behind. A cleanup failure that invalidates the
+/// binding, a preparation that failed for another reason, and a native failure all remain
+/// interrupt failures.
+#[test]
+fn interrupt_outcome_accepts_only_turns_that_left_no_native_work() {
+    let journal_refusal: ProviderError = ProviderFailure::new(
+        ProviderOperation::TurnStart,
+        ProviderFailureKind::Persistence,
+    )
+    .at_phase(ProviderPhase::Persistence, FailureDisposition::Unchanged)
+    .into();
+    let invalidation: ProviderError =
+        ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+            .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated)
+            .into();
+    let cancelled_before_dispatch =
+        || ProviderError::PreparationFailed(Box::new(ProviderError::Cancelled));
+    let collected = [
+        ProviderError::Cancelled,
+        cancelled_before_dispatch(),
+        ProviderError::PreparationCleanup {
+            cause: Box::new(ProviderError::Cancelled),
+            cleanup: Box::new(journal_refusal.clone()),
+        },
+    ];
+    for settlement in collected {
+        assert!(
+            interrupt_outcome::<()>(Err(settlement.clone())).is_ok(),
+            "{settlement:?} left native work to stop"
+        );
+    }
+    assert!(interrupt_outcome(Ok(())).is_ok());
+
+    let uncollected = [
+        ProviderError::PreparationCleanup {
+            cause: Box::new(ProviderError::Cancelled),
+            cleanup: Box::new(invalidation.clone()),
+        },
+        ProviderError::PreparationFailed(Box::new(journal_refusal.clone())),
+        ProviderError::PreparationCleanup {
+            cause: Box::new(journal_refusal),
+            cleanup: Box::new(ProviderError::Cancelled),
+        },
+        ProviderError::NotConsumed,
+        invalidation,
+    ];
+    for settlement in uncollected {
+        assert!(
+            interrupt_outcome::<()>(Err(settlement.clone())).is_err(),
+            "{settlement:?} was reported collected"
+        );
+    }
+}

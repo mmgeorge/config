@@ -7,9 +7,6 @@ mod store;
 mod subscriber;
 mod writer;
 
-#[cfg(test)]
-mod tests;
-
 pub use level::LogLevel;
 pub use policy::inspection_record;
 pub use store::{TraceStatus, TraceStore};

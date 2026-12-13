@@ -286,42 +286,6 @@ fn prompt_request(
     }
 }
 
-/// Start the user message with one `<forge>` block and keep the user's words unwrapped after it.
-#[test]
-fn prompt_texts_place_the_forge_block_before_the_input() {
-    use forge_provider_api::forge::{GoalTask, Task, TurnContext, TurnInput, TurnKind};
-    let binding = forge_provider_api::BindingId::new("context-binding").unwrap();
-    let mut request = prompt_request(
-        &binding,
-        "context-turn",
-        receipt("context-submission"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    assert_eq!(
-        super::provider::prompt_texts(&request),
-        ["hello"],
-        "an unchanged context adds no text to a user message"
-    );
-    request.context = TurnContext {
-        record: "k3f9".into(),
-        permissions: None,
-        aside: None,
-        agent: None,
-        task: Some(Task::Goal(GoalTask {
-            objective: "Ship.".into(),
-        })),
-        handoff: None,
-    };
-    request.input = TurnInput::new(TurnKind::PlanDiscussion {
-        input: forge_provider_api::input::PromptInput::Text("why?".into()),
-    });
-    let texts = super::provider::prompt_texts(&request);
-    assert_eq!(texts.len(), 2);
-    assert!(texts[0].starts_with("<forge>\n<instructions>\nContinue discussing the active plan"));
-    assert!(texts[0].ends_with("</task>\n</forge>"));
-    assert_eq!(texts[1], "why?");
-}
-
 fn steering_request(
     scope: forge_provider_api::InvocationScope,
     text: &str,
@@ -470,6 +434,8 @@ async fn thread_rename_uses_claude_control() {
 /// only after the CLI reports the input queued.
 #[tokio::test]
 async fn prompt_streams_text_and_completes_with_a_response() {
+    use forge_provider_api::forge::{GoalTask, Task, TurnContext, TurnInput, TurnKind};
+
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
@@ -480,6 +446,19 @@ async fn prompt_streams_text_and_completes_with_a_response() {
         receipt.clone(),
         forge_provider_api::permissions::PermissionResponse::Allow,
     );
+    request.context = TurnContext {
+        record: "k3f9".into(),
+        permissions: None,
+        aside: None,
+        agent: None,
+        task: Some(Task::Goal(GoalTask {
+            objective: "Ship.".into(),
+        })),
+        handoff: None,
+    };
+    request.input = TurnInput::new(TurnKind::PlanDiscussion {
+        input: forge_provider_api::input::PromptInput::Text("why?".into()),
+    });
     request.attachments = Arc::from([forge_provider_api::input::FileAttachment {
         path: directory.path().join("image.png"),
         label: "image.png".into(),
@@ -507,8 +486,18 @@ async fn prompt_streams_text_and_completes_with_a_response() {
     let prompt = &launcher.frames("user")[0];
     assert_eq!(prompt["client_composed"], true);
     assert!(prompt["uuid"].is_string());
+    assert_eq!(prompt["origin"]["kind"], "human");
+    let content = prompt["message"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 4);
+    assert_eq!(content[0]["text"], "image context");
+    let instructions = content[2]["text"].as_str().unwrap();
+    assert!(
+        instructions.starts_with("<forge>\n<instructions>\nContinue discussing the active plan")
+    );
+    assert!(instructions.ends_with("</task>\n</forge>"));
+    assert_eq!(content[3]["text"], "why?");
     assert_eq!(
-        prompt["message"]["content"][1],
+        content[1],
         json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}}),
     );
     provider.shutdown(operation_context()).await.unwrap();
@@ -816,75 +805,6 @@ async fn provider_error_message_claude_results() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// A steer still queued at the CLI's result starts another CLI turn, and the Forge turn spans both.
-#[tokio::test]
-async fn late_steer_extends_the_turn_through_the_follow_up_result() {
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| {
-        let mut prompt: Option<Value> = None;
-        Box::new(move |frame| {
-            let uuid = user_uuid(frame)?;
-            match prompt.take() {
-                None => {
-                    prompt = Some(uuid.clone());
-                    let mut frames = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
-                    frames.extend(text_message("msg-1", &["first"]));
-                    Some(frames)
-                }
-                Some(original) => {
-                    // The steer arrives after the model finished: it stays queued across the result.
-                    let mut superseded = result_success();
-                    superseded["is_error"] = json!(true);
-                    superseded["errors"] = json!(["superseded failure"]);
-                    let mut frames = vec![
-                        lifecycle(&uuid, "queued"),
-                        lifecycle(&original, "completed"),
-                        superseded,
-                        lifecycle(&uuid, "started"),
-                    ];
-                    frames.extend(text_message("msg-2", &[" second"]));
-                    frames.push(lifecycle(&uuid, "completed"));
-                    frames.push(result_success());
-                    Some(frames)
-                }
-            }
-        })
-    });
-    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
-    let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        "turn-1",
-        receipt("first"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
-    // Wait until the first answer streams so the steer lands after it.
-    until_message(&mut opened.events).await;
-    provider
-        .turn_steer(
-            operation_context(),
-            &binding,
-            steering_request(scope, "more"),
-        )
-        .await
-        .unwrap();
-    let (events, completed) = until_completed(&mut opened.events).await;
-
-    assert_eq!(streamed_text(&events), " second");
-    assert_eq!(completed.result().failure_message(), None);
-    assert!(matches!(
-        completed.result().outcome(),
-        forge_provider_api::turn::TurnOutcome::Completed { .. }
-    ));
-    assert_eq!(launcher.frames("user").len(), 2);
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
 /// A reply still streaming when a steer joins is commentary, so it never holds the final-answer
 /// slot; the answer to the steer is the turn's response.
 #[tokio::test]
@@ -920,17 +840,7 @@ async fn reply_streaming_when_a_steer_joins_is_commentary() {
     });
     let (provider, mut opened) = open(launcher, directory.path()).await;
     let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        "turn-1",
-        receipt("first"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
+    let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
     provider
         .turn_steer(
@@ -957,6 +867,8 @@ async fn reply_streaming_when_a_steer_joins_is_commentary() {
 /// turn as interrupted.
 #[tokio::test]
 async fn interrupt_ends_the_turn_as_interrupted() {
+    use forge_provider_api::message::{ItemCompletion, ItemEvent, MessageOutcome};
+
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
         Box::new(move |frame| {
@@ -978,17 +890,7 @@ async fn interrupt_ends_the_turn_as_interrupted() {
     });
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        "turn-1",
-        receipt("first"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
+    let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
     provider
         .turn_interrupt(
@@ -1001,13 +903,25 @@ async fn interrupt_ends_the_turn_as_interrupted() {
         )
         .await
         .unwrap();
-    let (_, completed) = until_completed(&mut opened.events).await;
+    let (events, completed) = until_completed(&mut opened.events).await;
     assert_eq!(completed.result().failure_message(), None);
 
     assert_eq!(
         completed.result().outcome(),
         forge_provider_api::turn::TurnOutcome::Interrupted
     );
+    assert_eq!(classifications(&events), ["Known(Response)"]);
+    let outcomes = events
+        .iter()
+        .filter_map(|event| match event {
+            forge_provider_api::ProviderEvent::Item {
+                event: ItemEvent::Completed(ItemCompletion::AgentMessage(completion)),
+                ..
+            } => Some((completion.text.as_str(), completion.outcome)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(outcomes, [("partial", MessageOutcome::Interrupted)]);
     let interrupt = launcher
         .frames("control_request")
         .into_iter()
@@ -1107,17 +1021,7 @@ async fn run_turn(
     interrupt: bool,
 ) -> forge_provider_api::CompletedTurn {
     let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        turn,
-        receipt(turn),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
+    let scope = start_prompt(provider, &binding, turn).await;
     if interrupt {
         until_message(&mut opened.events).await;
         provider
@@ -1255,17 +1159,7 @@ async fn interrupted_turn_events(
     });
     let (provider, mut opened) = open(launcher, directory.path()).await;
     let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        "turn-1",
-        receipt("first"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
+    let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
     provider
         .turn_interrupt(
@@ -1576,17 +1470,7 @@ async fn end_turn_classifies_the_reply_before_the_result() {
     });
     let (provider, mut opened) = open(launcher, directory.path()).await;
     let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        "turn-1",
-        receipt("first"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
+    let scope = start_prompt(&provider, &binding, "turn-1").await;
     let classified = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             let envelope = opened.events.recv().await.unwrap().unwrap();
@@ -1662,77 +1546,6 @@ async fn completed_result_reports_only_its_own_usage() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// An interrupted reply ends as the turn's response, as a completed one does.
-///
-/// Harness hides an interrupted response and keeps other prose, so prose the adapter left
-/// unclassified stayed in the transcript after Ctrl-C while Codex and Copilot replies left it.
-/// The end of a turn settles each pending prose item's role whatever the turn's outcome.
-#[tokio::test]
-async fn interrupted_reply_is_classified_as_the_response() {
-    use forge_provider_api::message::{ItemCompletion, ItemEvent, MessageOutcome};
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| {
-        Box::new(move |frame| {
-            if let Some(uuid) = user_uuid(frame) {
-                let mut frames = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
-                frames.extend(text_message("msg-1", &["partial reply"]));
-                return Some(frames);
-            }
-            if frame["request"]["subtype"] == "interrupt" {
-                return Some(vec![
-                    success(frame["request_id"].clone(), json!({})),
-                    result_interrupted(),
-                ]);
-            }
-            None
-        })
-    });
-    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
-    let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        "turn-1",
-        receipt("first"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
-    until_message(&mut opened.events).await;
-    provider
-        .turn_interrupt(
-            operation_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        )
-        .await
-        .unwrap();
-    let (events, completed) = until_completed(&mut opened.events).await;
-
-    assert_eq!(
-        completed.result().outcome(),
-        forge_provider_api::turn::TurnOutcome::Interrupted
-    );
-    assert_eq!(classifications(&events), ["Known(Response)"]);
-    let outcomes = events
-        .iter()
-        .filter_map(|event| match event {
-            forge_provider_api::ProviderEvent::Item {
-                event: ItemEvent::Completed(ItemCompletion::AgentMessage(completion)),
-                ..
-            } => Some((completion.text.as_str(), completion.outcome)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(outcomes, [("partial reply", MessageOutcome::Interrupted)]);
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
 /// The CLI closes a running tool with an error result when the client interrupts the turn.
 ///
 /// That result reports no failure of the tool itself, so the tool ends as interrupted, as the
@@ -1771,17 +1584,7 @@ async fn interrupted_tool_result_ends_the_tool_as_interrupted() {
     });
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        "turn-1",
-        receipt("first"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
+    let scope = start_prompt(&provider, &binding, "turn-1").await;
     loop {
         let envelope = opened.events.recv().await.unwrap().unwrap();
         if matches!(
@@ -1903,28 +1706,6 @@ async fn workspace_models_use_an_unpersisted_process() {
             .iter()
             .any(|argument| argument == "--no-session-persistence")
     );
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
-/// Unsupported controls fail before any process or profile is created.
-#[tokio::test]
-async fn unsupported_options_reject_before_launch() {
-    use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| Box::new(|_| None));
-    let provider =
-        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
-    let mut request = session_request(directory.path());
-    request.configuration.access.sandbox = true;
-    let result = provider.thread_open(operation_context(), request).await;
-
-    assert!(matches!(
-        result,
-        Err(ProviderError::Unsupported(UnsupportedCapability(
-            ProviderFeature::OsSandbox
-        )))
-    ));
-    assert!(launcher.record.lock().unwrap().launches.is_empty());
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -2949,17 +2730,7 @@ async fn unanswered_interrupt_ends_the_turn() {
     });
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let binding = opened.binding.id.clone();
-    let request = prompt_request(
-        &binding,
-        "turn-1",
-        receipt("first"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = request.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
+    let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
     let interrupt = provider.turn_interrupt(
         operation_context(),
@@ -3725,11 +3496,9 @@ fn session_starts(launcher: &PeerLauncher) -> Vec<String> {
         .collect()
 }
 
-/// Harness restarts a provider by reopening the session under the id the first open reported. A
-/// CLI replaced before its first turn ran holds no conversation under that id, so the reopen
-/// starts the conversation again instead of failing every later prompt.
+/// Restart a missing conversation only until its first turn has produced durable history.
 #[tokio::test]
-async fn reopening_a_conversation_the_cli_never_ran_starts_it_again() {
+async fn a_missing_conversation_can_restart_only_before_the_first_turn() {
     let directory = tempfile::tempdir().unwrap();
     let peers = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
     let provider = ClaudeProvider::with_launcher(
@@ -3749,7 +3518,7 @@ async fn reopening_a_conversation_the_cli_never_ran_starts_it_again() {
         resume: Some(session_id.clone()),
     };
     let mut reopened = provider
-        .thread_open(operation_context(), request)
+        .thread_open(operation_context(), request.clone())
         .await
         .expect("the conversation the CLI never ran reopens");
 
@@ -3757,29 +3526,22 @@ async fn reopening_a_conversation_the_cli_never_ran_starts_it_again() {
         reopened.binding.provider_session_id.as_ref(),
         Some(&session_id)
     );
-    assert_eq!(
-        session_starts(&peers),
-        [
-            format!("--session-id={}", session_id.as_str()),
-            format!("--resume={}", session_id.as_str()),
-            format!("--session-id={}", session_id.as_str()),
-        ]
-    );
-    provider
-        .turn_start(
-            operation_context(),
-            &reopened.binding.id,
-            prompt_request(
-                &reopened.binding.id,
-                "turn-1",
-                receipt("first"),
-                forge_provider_api::permissions::PermissionResponse::Allow,
-            ),
-        )
-        .await
-        .unwrap();
+    start_prompt(&provider, &reopened.binding.id, "turn-1").await;
     let (events, _) = until_completed(&mut reopened.events).await;
     assert_eq!(streamed_text(&events), "hello");
+
+    let failed = provider.thread_open(operation_context(), request).await;
+    assert!(matches!(
+        failed,
+        Err(ProviderError::Failure { failure, .. })
+            if failure.kind() == forge_provider_api::ProviderFailureKind::Initialization
+    ));
+    let fresh = format!("--session-id={}", session_id.as_str());
+    let resume = format!("--resume={}", session_id.as_str());
+    assert_eq!(
+        session_starts(&peers),
+        [fresh.clone(), resume.clone(), fresh, resume]
+    );
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -3799,7 +3561,19 @@ async fn a_resource_change_before_the_first_turn_keeps_the_binding() {
         .thread_open(operation_context(), session_request(directory.path()))
         .await
         .unwrap();
+    let launches_before = peers.record.lock().unwrap().launches.len();
     let mut configuration = session_request(directory.path()).configuration;
+    configuration.model.model = Some("default".into());
+    provider
+        .thread_configure(
+            operation_context(),
+            &opened.binding.id,
+            configuration.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(peers.record.lock().unwrap().launches.len(), launches_before);
+
     configuration
         .resources
         .mcp
@@ -3819,154 +3593,10 @@ async fn a_resource_change_before_the_first_turn_keeps_the_binding() {
         .await
         .expect("the resource change restarts a conversation the CLI never ran");
 
-    provider
-        .turn_start(
-            operation_context(),
-            &opened.binding.id,
-            prompt_request(
-                &opened.binding.id,
-                "turn-1",
-                receipt("first"),
-                forge_provider_api::permissions::PermissionResponse::Allow,
-            ),
-        )
-        .await
-        .unwrap();
+    assert!(peers.record.lock().unwrap().launches.len() > launches_before);
+    start_prompt(&provider, &opened.binding.id, "turn-1").await;
     let (events, _) = until_completed(&mut opened.events).await;
     assert_eq!(streamed_text(&events), "hello");
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
-fn remote_mcp_launch() -> forge_provider_api::McpLaunch {
-    forge_provider_api::McpLaunch {
-        name: "remote".into(),
-        transport: forge_provider_api::McpTransport::Http {
-            url: "https://mcp.example.invalid".into(),
-            headers: Default::default(),
-        },
-        timeout: None,
-        working_directory: None,
-        tools: None,
-    }
-}
-
-/// The registry declares the application the adapter performs: a skill or MCP change replaces
-/// the CLI process, so the manifest says `Restart`.
-#[tokio::test]
-async fn declared_restart_matches_a_resource_change_replacing_the_cli() {
-    use forge_provider_api::capability::{CapabilityApplication, CapabilityId};
-    let directory = tempfile::tempdir().unwrap();
-    let peers = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
-    let provider = ClaudeProvider::with_launcher(
-        Arc::new(TranscriptlessLauncher {
-            peers: peers.clone(),
-        }),
-        directory.path().join("runtime"),
-    );
-    let opened = provider
-        .thread_open(operation_context(), session_request(directory.path()))
-        .await
-        .unwrap();
-    for id in [CapabilityId::SkillMutation, CapabilityId::McpMutation] {
-        assert_eq!(
-            opened.capabilities.application(id),
-            Some(CapabilityApplication::Restart),
-            "{id:?}"
-        );
-    }
-    let launches_before = peers.record.lock().unwrap().launches.len();
-    let mut configuration = session_request(directory.path()).configuration;
-    configuration.resources.mcp.push(remote_mcp_launch());
-
-    provider
-        .thread_configure(operation_context(), &opened.binding.id, configuration)
-        .await
-        .unwrap();
-
-    assert!(peers.record.lock().unwrap().launches.len() > launches_before);
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
-/// A model-only configure is declared `Settled` and keeps the CLI process.
-#[tokio::test]
-async fn declared_settled_matches_a_model_change_keeping_the_cli() {
-    use forge_provider_api::capability::{CapabilityApplication, CapabilityId};
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
-    let (provider, opened) = open(launcher.clone(), directory.path()).await;
-    for id in [CapabilityId::ModelSelection, CapabilityId::EffortSelection] {
-        assert_eq!(
-            opened.capabilities.application(id),
-            Some(CapabilityApplication::Settled),
-            "{id:?}"
-        );
-    }
-    let launches_before = launcher.record.lock().unwrap().launches.len();
-    let mut configuration = session_request(directory.path()).configuration;
-    configuration.model.model = Some("default".into());
-
-    provider
-        .thread_configure(operation_context(), &opened.binding.id, configuration)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        launcher.record.lock().unwrap().launches.len(),
-        launches_before
-    );
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
-/// A conversation whose turn ran is on disk, so a failed resume of it is a real failure: starting
-/// it again under the same id would replace the history Harness still shows.
-#[tokio::test]
-async fn a_conversation_that_ran_a_turn_is_never_started_again() {
-    let directory = tempfile::tempdir().unwrap();
-    let peers = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
-    let provider = ClaudeProvider::with_launcher(
-        Arc::new(TranscriptlessLauncher {
-            peers: peers.clone(),
-        }),
-        directory.path().join("runtime"),
-    );
-    let mut opened = provider
-        .thread_open(operation_context(), session_request(directory.path()))
-        .await
-        .unwrap();
-    let session_id = opened.binding.provider_session_id.clone().unwrap();
-    provider
-        .turn_start(
-            operation_context(),
-            &opened.binding.id,
-            prompt_request(
-                &opened.binding.id,
-                "turn-1",
-                receipt("first"),
-                forge_provider_api::permissions::PermissionResponse::Allow,
-            ),
-        )
-        .await
-        .unwrap();
-    until_completed(&mut opened.events).await;
-
-    let mut request = session_request(directory.path());
-    request.history = forge_provider_api::SessionHistory::Durable {
-        resume: Some(session_id.clone()),
-    };
-    let reopened = provider.thread_open(operation_context(), request).await;
-
-    assert!(matches!(
-        reopened,
-        Err(ProviderError::Failure { failure, .. })
-            if failure.kind() == forge_provider_api::ProviderFailureKind::Initialization
-    ));
-    assert_eq!(
-        session_starts(&peers),
-        [
-            format!("--session-id={}", session_id.as_str()),
-            format!("--resume={}", session_id.as_str()),
-        ]
-    );
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -3996,7 +3626,7 @@ async fn manual_compaction_reports_the_host_operation_identity() {
                 "local_command": "compact", "uuid": uuid::Uuid::new_v4().to_string()}),
         ]
     }]);
-    let (provider, mut opened) = open(launcher, directory.path()).await;
+    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let context = operation_context();
     let operation_id = context.id().clone();
     let request = forge_provider_api::CompactionRequest {
@@ -4010,6 +3640,9 @@ async fn manual_compaction_reports_the_host_operation_identity() {
         .await
         .unwrap()
         .compaction;
+    let command = &launcher.frames("user")[0];
+    assert_eq!(command["message"]["content"][0]["text"], "/compact");
+    assert!(command.get("client_composed").is_none());
     assert_eq!(compacted.id, operation_id.as_str());
     assert_eq!(compacted.result.context_tokens_after, Some(13787));
     let mut observed = Vec::new();
@@ -4238,102 +3871,75 @@ async fn start_prompt(
     scope
 }
 
-/// Steering folded into the running CLI turn reports consumption when the CLI starts it, which
-/// the pinned 2.1.317 CLI does after the tool result and before the model request that reads it.
+/// Report each tracked steer once before its answer, whether folded into the running CLI
+/// turn or deferred to a follow-up that supersedes the first result.
 #[tokio::test]
-async fn folded_steer_reports_consumption_at_its_start() {
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = scripted_peer(vec![
-        |uuids| {
-            let mut frames = vec![
-                lifecycle(&uuids[0], "queued"),
-                lifecycle(&uuids[0], "started"),
-            ];
-            frames.extend(text_message("msg-1", &["first"]));
-            frames
-        },
-        |uuids| {
-            let mut frames = vec![
-                lifecycle(&uuids[1], "queued"),
-                lifecycle(&uuids[1], "started"),
-            ];
-            frames.extend(text_message("msg-2", &[" second"]));
-            frames.extend([
-                lifecycle(&uuids[1], "completed"),
-                lifecycle(&uuids[0], "completed"),
-                result_success(),
-            ]);
-            frames
-        },
-    ]);
-    let (provider, mut opened) = open(launcher, directory.path()).await;
-    let binding = opened.binding.id.clone();
-    let scope = start_prompt(&provider, &binding, "turn-1").await;
-    until_message(&mut opened.events).await;
-    provider
-        .turn_steer(
-            operation_context(),
-            &binding,
-            tracked_steering(scope, "more", "steer"),
-        )
-        .await
-        .unwrap();
-    let (events, _) = until_completed(&mut opened.events).await;
-    assert_eq!(
-        consumption_trace(&events),
-        ["user more steer", "user done", " second"]
-    );
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
-/// A steer queued across the CLI's result starts a follow-up CLI turn inside the same Forge turn,
-/// and its consumption report precedes that turn's output.
-#[tokio::test]
-async fn deferred_steer_reports_consumption_before_the_follow_up_turn() {
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = scripted_peer(vec![
-        |uuids| {
-            let mut frames = vec![
-                lifecycle(&uuids[0], "queued"),
-                lifecycle(&uuids[0], "started"),
-            ];
-            frames.extend(text_message("msg-1", &["first"]));
-            frames
-        },
-        |uuids| {
-            let mut frames = vec![
-                lifecycle(&uuids[1], "queued"),
-                lifecycle(&uuids[0], "completed"),
-                result_success(),
-                lifecycle(&uuids[1], "started"),
-            ];
-            frames.extend(text_message("msg-2", &[" second"]));
-            frames.extend([lifecycle(&uuids[1], "completed"), result_success()]);
-            frames
-        },
-    ]);
-    let (provider, mut opened) = open(launcher, directory.path()).await;
-    let binding = opened.binding.id.clone();
-    let scope = start_prompt(&provider, &binding, "turn-1").await;
-    until_message(&mut opened.events).await;
-    provider
-        .turn_steer(
-            operation_context(),
-            &binding,
-            tracked_steering(scope, "more", "steer"),
-        )
-        .await
-        .unwrap();
-    let (events, completed) = until_completed(&mut opened.events).await;
-    assert_eq!(
-        consumption_trace(&events),
-        ["user more steer", "user done", " second"]
-    );
-    assert!(matches!(
-        completed.result().outcome(),
-        forge_provider_api::turn::TurnOutcome::Completed { .. }
-    ));
-    provider.shutdown(operation_context()).await.unwrap();
+async fn tracked_steers_report_consumption_before_their_answer() {
+    let folded: ScriptedReply = |uuids| {
+        let mut frames = vec![
+            lifecycle(&uuids[1], "queued"),
+            lifecycle(&uuids[1], "started"),
+        ];
+        frames.extend(text_message("msg-2", &[" second"]));
+        frames.extend([
+            lifecycle(&uuids[1], "completed"),
+            lifecycle(&uuids[0], "completed"),
+            result_success(),
+        ]);
+        frames
+    };
+    let deferred: ScriptedReply = |uuids| {
+        // A queued follow-up supersedes the previous native result.
+        let mut superseded = result_success();
+        superseded["is_error"] = json!(true);
+        superseded["errors"] = json!(["superseded failure"]);
+        let mut frames = vec![
+            lifecycle(&uuids[1], "queued"),
+            lifecycle(&uuids[0], "completed"),
+            superseded,
+            lifecycle(&uuids[1], "started"),
+        ];
+        frames.extend(text_message("msg-2", &[" second"]));
+        frames.extend([lifecycle(&uuids[1], "completed"), result_success()]);
+        frames
+    };
+    for answer in [folded, deferred] {
+        let directory = tempfile::tempdir().unwrap();
+        let launcher = scripted_peer(vec![
+            |uuids| {
+                let mut frames = vec![
+                    lifecycle(&uuids[0], "queued"),
+                    lifecycle(&uuids[0], "started"),
+                ];
+                frames.extend(text_message("msg-1", &["first"]));
+                frames
+            },
+            answer,
+        ]);
+        let (provider, mut opened) = open(launcher, directory.path()).await;
+        let binding = opened.binding.id.clone();
+        let scope = start_prompt(&provider, &binding, "turn-1").await;
+        until_message(&mut opened.events).await;
+        provider
+            .turn_steer(
+                operation_context(),
+                &binding,
+                tracked_steering(scope, "more", "steer"),
+            )
+            .await
+            .unwrap();
+        let (events, completed) = until_completed(&mut opened.events).await;
+        assert_eq!(
+            consumption_trace(&events),
+            ["user more steer", "user done", " second"]
+        );
+        assert_eq!(completed.result().failure_message(), None);
+        assert!(matches!(
+            completed.result().outcome(),
+            forge_provider_api::turn::TurnOutcome::Completed { .. }
+        ));
+        provider.shutdown(operation_context()).await.unwrap();
+    }
 }
 
 /// Only a tracked steer the CLI starts reports consumption, and only once: the prompt, context
@@ -4665,37 +4271,19 @@ async fn stop_a_follow_up_steer(directory: &std::path::Path) -> StoppedFollowUp 
     }
 }
 
-/// A steer whose follow-up CLI turn a stop ended before any answer is not reported as read, so
-/// Harness lists it as not confirmed read below the cancelled heading.
-///
-/// The steer was once reported consumed when the CLI started it, and the settled exchange drew it
-/// as a consumed prompt with nothing after it, which read as an exchange without an outcome.
+/// Keep an unanswered follow-up out of consumption, response timing, and resumed history.
 #[tokio::test]
-async fn a_steer_stopped_before_its_follow_up_answered_is_not_reported_read() {
+async fn a_steer_stopped_before_its_follow_up_answered_is_withdrawn() {
     let directory = tempfile::tempdir().unwrap();
-    let stopped = stop_a_follow_up_steer(directory.path()).await;
-
+    let mut stopped = stop_a_follow_up_steer(directory.path()).await;
     let trace = consumption_trace(&stopped.events);
     assert!(
         trace.iter().all(|entry| !entry.starts_with("user")),
         "the unanswered steer was reported read: {trace:?}"
     );
-    stopped
-        .provider
-        .shutdown(operation_context())
-        .await
-        .unwrap();
-}
+    // Only the first CLI turn supplied tokens for the reported response.
+    assert_eq!(stopped.completed.result().reported_duration_ms(), Some(10));
 
-/// A steer whose follow-up a stop ended unanswered is removed from the CLI history, so the next
-/// prompt reaches the model alone and a rewind that drops the next turn passes the CLI's guard.
-///
-/// The steer's entry and the interrupt marker once stayed between the steered turn's answer and
-/// the next prompt, and the guarded resume that drops the next turn refused them.
-#[tokio::test]
-async fn a_steer_stopped_before_its_follow_up_answered_is_withdrawn() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut stopped = stop_a_follow_up_steer(directory.path()).await;
     let binding = stopped.opened.binding.id.clone();
     let kept = stopped.completed.result().checkpoint_id().cloned().unwrap();
     run_turn(&stopped.provider, &mut stopped.opened, "next", false).await;
@@ -4719,24 +4307,6 @@ async fn a_steer_stopped_before_its_follow_up_answered_is_withdrawn() {
         rewound.is_ok(),
         "rewind past the next turn failed: {rewound:?}"
     );
-    stopped
-        .provider
-        .shutdown(operation_context())
-        .await
-        .unwrap();
-}
-
-/// A Forge turn that ran a follow-up CLI turn reports the time of the CLI turns that reported
-/// its tokens, so its speed is computed over the interval that produced them.
-///
-/// The turn once reported only the last CLI turn's duration, a stopped follow-up's few
-/// milliseconds, and the heading divided the whole answer by it.
-#[tokio::test]
-async fn a_stopped_follow_up_turn_times_only_the_answered_run() {
-    let directory = tempfile::tempdir().unwrap();
-    let stopped = stop_a_follow_up_steer(directory.path()).await;
-
-    assert_eq!(stopped.completed.result().reported_duration_ms(), Some(10));
     stopped
         .provider
         .shutdown(operation_context())

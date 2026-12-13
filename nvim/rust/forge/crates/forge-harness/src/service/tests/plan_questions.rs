@@ -528,38 +528,6 @@ async fn prompt_after_planning_stopped_reaches_the_model() -> Result<()> {
     session.close().await
 }
 
-/// Preserve slash spellings as ordinary prompt text on direct and queued submissions.
-#[tokio::test]
-async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let session = PlanSession::open(&root, None).await?;
-    let direct = "/plan Add a loyalty points field";
-    let queued = "/goal Inspect the loyalty points field";
-    session.prompt(2, direct).await?;
-    session
-        .dispatch(
-            3,
-            "session.active.input.apply",
-            json!({"id":"queued-slash-text","action":{"kind":"submit","message":{
-                "id":"queued-slash-text","text":queued,"intent":"queue","attachments":[]
-            }}}),
-        )
-        .await?;
-    session
-        .until("both slash-text prompts completed", |session| {
-            let exchanges = session.exchanges()?;
-            Ok([direct, queued].into_iter().all(|text| {
-                exchanges.iter().any(|exchange| {
-                    exchange.prompt == text
-                        && exchange.state() == crate::exchange::ExchangeState::Complete
-                })
-            }))
-        })
-        .await?;
-    assert!(session.controller.task_controller.current()?.is_none());
-    session.close().await
-}
-
 /// A question answered while the turn that asked it keeps running reads as answered in the live
 /// transcript at once, not only when the turn ends.
 ///

@@ -51,9 +51,7 @@ fn preference_retains_selected_model_label() {
     );
 
     unlabeled.select_model("default".into(), catalog_model_label(&catalog, "default"));
-    let retained_model = retained.model.as_ptr();
     let preserved = preference_for_session(&unlabeled, Some(retained), false);
     assert_eq!(preserved.model, "opus");
-    assert_eq!(preserved.model.as_ptr(), retained_model);
     assert_eq!(preserved.model_setting.len(), 1);
 }

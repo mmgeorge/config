@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn update_replaces_only_the_fields_the_closure_changes() {
+    fn updates_preserve_unrelated_fields_and_roll_back_on_failure() {
         let directory = tempfile::tempdir().unwrap();
         let store = store_in(directory.path());
         let before = seeded(&store);
@@ -240,13 +240,6 @@ mod tests {
         for key in ["native_comments", "walkthrough", "review_progress_v2"] {
             assert_eq!(after[key], before[key], "{key} changed");
         }
-    }
-
-    #[test]
-    fn failed_update_leaves_the_stored_draft_unchanged() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = store_in(directory.path());
-        let before = seeded(&store);
         let error = store
             .update(|fields| -> Result<()> {
                 fields.insert("batched".to_owned(), serde_json::json!("discarded"));
@@ -254,7 +247,7 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.to_string().contains("closure rejected the change"));
-        assert_eq!(store.read().unwrap().unwrap(), before);
+        assert_eq!(store.read().unwrap().unwrap(), after);
     }
 
     #[test]

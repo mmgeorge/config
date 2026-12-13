@@ -416,10 +416,10 @@ pub(super) async fn confirm_isolated_instructions(
 }
 
 #[cfg(test)]
-mod startup_diagnostic_tests {
+mod tests {
     use super::*;
+    use crate::{handle::CopilotClient, test_peer};
     use serde_json::{Value, json};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     struct Host;
 
@@ -456,85 +456,198 @@ mod startup_diagnostic_tests {
         fn record(&self, _: forge_provider_api::trace::ProviderTraceRecord) {}
     }
 
-    /// Refuse a prepared session on the SDK wire and verify the notification-facing error.
+    /// Start with no selected resources or inherited workspace settings.
+    fn options(workspace: PathBuf) -> SessionOptions {
+        SessionOptions {
+            isolated_text: false,
+            session_id: None,
+            model: None,
+            reasoning_effort: None,
+            context_tier: None,
+            workspace,
+            system_message: String::new(),
+            resources: SessionResources::default(),
+            tools: Vec::new(),
+            native_callbacks: None,
+        }
+    }
+
+    /// Keep the SDK framing and the production session handshake in the same fixture.
+    async fn start(
+        options: SessionOptions,
+        handler: impl FnMut(&Value) -> Vec<Value> + Send + 'static,
+    ) -> (
+        Result<crate::handle::CopilotSession, ProviderError>,
+        CopilotClient,
+        test_peer::SdkPeer,
+    ) {
+        let (reader, writer, peer) = test_peer::streams(handler);
+        let native =
+            github_copilot_sdk::Client::from_streams(reader, writer, options.workspace.clone())
+                .unwrap();
+        let client = CopilotClient::new(native, None);
+        let session = open(
+            &client,
+            options,
+            Arc::new(Host),
+            Arc::new(Host),
+            Arc::new(Host),
+            "startup-fixture",
+        )
+        .await;
+        (session, client, peer)
+    }
+
+    /// Reject an SDK response without exposing its private payload in the diagnostic.
     #[tokio::test]
     async fn startup_diagnostic_copilot_sdk_rejection() {
-        for message in [
-            "Working directory does not exist",
-            "Unfamiliar refusal — δ\nline two",
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let workspace = root.path().to_owned();
-            let (client_write, peer_read) = tokio::io::duplex(1 << 16);
-            let (mut peer_write, client_read) = tokio::io::duplex(1 << 16);
-            let client = super::super::handle::CopilotClient::new(
-                github_copilot_sdk::Client::from_streams(
-                    client_read,
-                    client_write,
-                    workspace.clone(),
-                )
-                .unwrap(),
-                None,
-            );
-            let peer = tokio::spawn(async move {
-                let mut input = BufReader::new(peer_read);
-                for method in ["mcp.discover", "session.create"] {
-                    let mut header = String::new();
-                    input.read_line(&mut header).await.unwrap();
-                    let length = header.trim().split_once(": ").unwrap().1.parse().unwrap();
-                    header.clear();
-                    input.read_line(&mut header).await.unwrap();
-                    assert!(header.trim().is_empty());
-                    let mut body = vec![0; length];
-                    input.read_exact(&mut body).await.unwrap();
-                    let request: Value = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(request["method"], method);
-                    let response = if method == "mcp.discover" {
-                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"servers":[]}})
-                    } else {
-                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message,"data":{"token":"private-rpc-data"}}})
-                    };
-                    let body = serde_json::to_vec(&response).unwrap();
-                    peer_write
-                        .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
-                        .await
-                        .unwrap();
-                    peer_write.write_all(&body).await.unwrap();
-                    peer_write.flush().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let message = "Unfamiliar refusal — δ\nline two";
+        let (session, client, peer) = start(options(root.path().to_owned()), move |request| {
+            vec![match request["method"].as_str().unwrap() {
+                "mcp.discover" => test_peer::response(request, json!({"servers":[]})),
+                "session.create" => json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message,"data":{"token":"private-rpc-data"}}}),
+                method => panic!("unexpected request: {method}"),
+            }]
+        }).await;
+        let error = session.err().expect("session creation was refused");
+        assert_eq!(error.message(), Some(message));
+        assert_eq!(error.to_string().matches(message).count(), 1);
+        assert!(!error.to_string().contains("private-rpc-data"));
+        assert!(
+            matches!(&error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::Initialization),
+            "{error}"
+        );
+        client.stop().await.unwrap();
+        peer.collected().await;
+    }
+
+    /// Disable inherited servers before opening and apply only workspace-selected instructions.
+    #[tokio::test]
+    async fn create_and_resume_apply_resource_selection_before_use() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("checkout");
+        let config = workspace.join(".forge");
+        let shared = fixture.path().join("shared/.github/instructions");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(
+            config.join("config.toml"),
+            r#"
+[providers.copilot.instructions]
+include = ["../../shared/.github/instructions"]
+"#,
+        )
+        .unwrap();
+        let shared = dunce::canonicalize(shared).unwrap();
+        let workspace = dunce::canonicalize(workspace).unwrap();
+        for resumed in [false, true] {
+            for (isolated, selected) in [(false, true), (false, false), (true, true)] {
+                let mut options = options(workspace.clone());
+                options.isolated_text = isolated;
+                options.session_id = resumed.then(|| "saved-session".to_owned());
+                if selected {
+                    options.resources.selected_mcp.push("selected".into());
                 }
-                peer_write
-            });
-            let error = open(
-                &client,
-                SessionOptions {
-                    isolated_text: false,
-                    session_id: None,
-                    model: None,
-                    reasoning_effort: None,
-                    context_tier: None,
-                    workspace,
-                    system_message: String::new(),
-                    resources: SessionResources::default(),
-                    tools: Vec::new(),
-                    native_callbacks: None,
-                },
-                Arc::new(Host),
-                Arc::new(Host),
-                Arc::new(Host),
-                "startup-fixture",
-            )
-            .await
-            .err()
-            .expect("session creation was refused");
-            let _transport = peer.await.unwrap();
-            assert_eq!(error.message(), Some(message));
-            assert_eq!(error.to_string().matches(message).count(), 1);
-            assert!(!error.to_string().contains("private-rpc-data"));
-            assert!(
-                matches!(&error, ProviderError::Failure { failure, .. }
-                    if failure.kind() == ProviderFailureKind::Initialization),
-                "{error}"
-            );
+                if !isolated {
+                    options.resources.excluded_instructions = [
+                        ".github/copilot-instructions.md",
+                        ".github/instructions/general.instructions.md",
+                    ]
+                    .into_iter()
+                    .map(|path| workspace.join(path).to_string_lossy().into_owned())
+                    .collect();
+                }
+                let shared_source = shared.join("general.instructions.md");
+                let (session, client, peer) = start(options, move |request| {
+                    let result = match request["method"].as_str().unwrap() {
+                        "mcp.discover" => json!({"servers":[
+                            {"name":"github","source":"builtin","enabled":true},
+                            {"name":"selected","source":"user","enabled":true},
+                            {"name":"workspace-extra","source":"workspace","enabled":true}
+                        ]}),
+                        "session.create" | "session.resume" => {
+                            json!({"sessionId":request["params"]["sessionId"]})
+                        }
+                        "session.skills.reload" => json!({}),
+                        "session.instructions.getSources" => {
+                            let sources = [
+                                (
+                                    "root",
+                                    ".github/copilot-instructions.md".into(),
+                                    json!(null),
+                                ),
+                                (
+                                    "scoped",
+                                    ".github/instructions/nested/code.instructions.md".into(),
+                                    json!(["**/*.ts"]),
+                                ),
+                                (
+                                    "top",
+                                    ".github/instructions/general.instructions.md".into(),
+                                    json!(null),
+                                ),
+                                (
+                                    "shared",
+                                    shared_source.to_string_lossy().into_owned(),
+                                    json!(null),
+                                ),
+                                ("agents", "AGENTS.md".into(), json!(null)),
+                            ]
+                            .map(|(id, path, apply_to)| {
+                                json!({
+                                    "id":id,"sourcePath":path,"label":id,"location":"repository",
+                                    "type":"path-specific","content":"","applyTo":apply_to
+                                })
+                            });
+                            json!({"sources":sources})
+                        }
+                        "session.options.update" | "session.detach" => json!({"success":true}),
+                        method => panic!("unexpected session setup request: {method}"),
+                    };
+                    vec![test_peer::response(request, result)]
+                })
+                .await;
+                let session = session.unwrap();
+                assert!(!session.disabled_instruction_sources.contains("scoped"));
+                session.disconnect().await.unwrap();
+                client.stop().await.unwrap();
+                let requests = peer.collected().await;
+                assert_eq!(requests[0]["method"], "mcp.discover");
+                let open = &requests[1];
+                assert_eq!(
+                    open["method"],
+                    if resumed {
+                        "session.resume"
+                    } else {
+                        "session.create"
+                    }
+                );
+                let params = &open["params"];
+                let expected = if isolated || !selected {
+                    json!(["github", "selected", "workspace-extra"])
+                } else {
+                    json!(["github", "workspace-extra"])
+                };
+                assert_eq!(params["disabledMcpServers"], expected);
+                assert_eq!(params["enableConfigDiscovery"], false);
+                if isolated {
+                    assert!(params.get("instructionDirectories").is_none());
+                } else {
+                    assert_eq!(params["instructionDirectories"], json!([shared]));
+                    assert_eq!(params["enableOnDemandInstructionDiscovery"], true);
+                    let update = requests
+                        .iter()
+                        .find(|request| request["method"] == "session.options.update")
+                        .unwrap();
+                    assert_eq!(
+                        update["params"]["disabledInstructionSources"],
+                        json!(["root", "top"])
+                    );
+                }
+                assert_eq!(requests.last().unwrap()["method"], "session.detach");
+            }
         }
     }
 }

@@ -493,25 +493,6 @@ mod tests {
         super::clear_legacy(root, crate::tests::JOURNALS)
     }
 
-    /// Fresh roots initialize once and preserve canonical preferences on repeated starts.
-    #[test]
-    fn fresh_layout_preserves_settings() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        prepare(root.path())?;
-        assert!(
-            !super::super::state::directory(root.path()).exists(),
-            "settings initialization must not open disposable history"
-        );
-        assert!(!root.path().join("reset-notice.txt").exists());
-        super::super::preferences::host_set(root.path(), "provider", &"mock")?;
-        prepare(root.path())?;
-        assert_eq!(
-            super::super::preferences::host_get::<String>(root.path(), "provider")?.as_deref(),
-            Some("mock")
-        );
-        Ok(())
-    }
-
     /// A live retired lease prevents every deletion, then a released lease permits the whole reset.
     #[test]
     fn old_owner_blocks_reset_without_partial_deletion() -> Result<()> {
@@ -560,28 +541,13 @@ mod tests {
             )?,
             "old choice"
         );
-        assert!(root.path().join("reset-notice.txt").exists());
-        Ok(())
-    }
-
-    /// A reset leaves one notice: the first taker receives it, and later takers find none.
-    #[test]
-    fn reset_notice_is_taken_once() -> Result<()> {
-        let fresh_root = tempfile::tempdir()?;
-        prepare(fresh_root.path())?;
-        assert_eq!(take_reset_notice(fresh_root.path())?, None);
-        let retired_root = tempfile::tempdir()?;
-        fs::write(retired_root.path().join("provider.json"), "old choice")?;
-        assert!(clear_legacy(retired_root.path())?);
         assert_eq!(
-            take_reset_notice(retired_root.path())?.as_deref(),
+            take_reset_notice(root.path())?.as_deref(),
             Some(RETAINED_RESET_NOTICE)
         );
-        assert!(!retired_root.path().join(RESET_NOTICE_FILE).exists());
-        assert_eq!(take_reset_notice(retired_root.path())?, None);
-        // Taking the notice leaves a canonical layout that needs no further reset.
-        prepare(retired_root.path())?;
-        assert!(!clear_legacy(retired_root.path())?);
+        assert_eq!(take_reset_notice(root.path())?, None);
+        prepare(root.path())?;
+        assert!(!clear_legacy(root.path())?);
         Ok(())
     }
 
@@ -643,7 +609,10 @@ mod tests {
     fn retired_layout_preserves_compatible_settings_in_place() -> Result<()> {
         let root = tempfile::tempdir()?;
         prepare(root.path())?;
+        assert!(!super::super::state::directory(root.path()).exists());
+        assert_eq!(take_reset_notice(root.path())?, None);
         super::super::preferences::host_set(root.path(), "provider", &"antigravity")?;
+        prepare(root.path())?;
         fs::remove_file(root.path().join("layout.json"))?;
         fs::create_dir(root.path().join("state-locks"))?;
 

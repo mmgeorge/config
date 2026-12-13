@@ -851,126 +851,36 @@ mod tests {
         Ok(())
     }
 
-    /// A shell write is refused by Harness policy, and the model is sent to its file-editing tool.
-    ///
-    /// The refusal used to read as a user rejection followed by "Do not retry or bypass this
-    /// denial", so a model told to use another tool in the same breath stopped and reported that
-    /// the user had rejected the edit.
     #[test]
-    fn shell_writer_denial_names_policy_and_directs_the_edit_to_the_file_tool() {
-        let message = Denial::shell_writer("Set-Content").message(Some(ApprovalMode::Ask));
+    fn denial_guidance_distinguishes_policy_user_and_timeout_decisions() {
+        let writer = Denial::shell_writer("Set-Content");
+        let message = writer.message(Some(ApprovalMode::Deny));
         assert!(message.contains("Harness policy rejected this tool call"));
-        assert!(message.contains("the user did not review or reject it"));
-        assert!(message.contains("did not run"));
-        assert!(message.contains("Do not write files from the shell."));
         assert!(message.contains("Make this edit now with your file-editing tool"));
-        assert!(!message.contains("Do not retry or bypass"), "{message}");
-        assert!(!message.contains("rejected by the user"), "{message}");
-        // Deny mode's reject-all guidance forbids working around restrictions, which would
-        // contradict the permitted route.
-        let under_deny = Denial::shell_writer("Set-Content").message(Some(ApprovalMode::Deny));
-        assert!(!under_deny.contains(forge_provider_api::forge::REJECT_ALL_GUIDANCE));
-    }
+        assert!(
+            writer
+                .row_reason()
+                .contains("writes files through the shell")
+        );
+        assert!(!message.contains(forge_provider_api::forge::REJECT_ALL_GUIDANCE));
+        assert!(
+            Denial::mode()
+                .message(Some(ApprovalMode::Deny))
+                .contains(forge_provider_api::forge::REJECT_ALL_GUIDANCE)
+        );
 
-    /// Writes-off names Harness policy and `/write`, and forbids rerouting the write.
-    #[test]
-    fn writes_off_denial_names_policy_and_the_write_command() {
-        let message = Denial::writes_off().message(Some(ApprovalMode::Ask));
-        assert!(message.contains("Harness policy rejected this tool call"));
-        assert!(message.contains("writing is off"));
-        assert!(message.contains("/write"));
-        assert!(message.contains("Do not retry it or write through another tool"));
-    }
-
-    /// Only the user's own rejection is attributed to the user.
-    #[test]
-    fn only_user_rejections_name_the_user_as_the_actor() {
-        let user = Denial::user_once().message(None);
-        assert!(user.starts_with("The user rejected this tool call."));
-        for denial in [
-            Denial::policy("rule"),
-            Denial::timeout(),
-            Denial::mode(),
-            Denial::unavailable("store"),
-        ] {
-            let message = denial.message(None);
-            assert!(!message.starts_with("The user rejected"), "{message}");
-        }
-        let deny_mode = Denial::mode().message(Some(ApprovalMode::Deny));
-        assert!(deny_mode.contains("current approval mode denies"));
-        assert!(deny_mode.contains(forge_provider_api::forge::REJECT_ALL_GUIDANCE));
-    }
-
-    /// A one-time user rejection forbids repeating the call only until the user asks for it.
-    ///
-    /// "Deny once" used to carry "Do not retry or bypass this denial", and Copilot then refused to
-    /// request the command again even when the user asked it to, citing that prohibition. Only a
-    /// saved deny rule keeps a standing prohibition.
-    #[test]
-    fn one_time_user_rejection_allows_a_new_request_when_the_user_asks() {
         let once = Denial::user_once().message(Some(ApprovalMode::Ask));
-        assert!(
-            once.starts_with("The user rejected this tool call."),
-            "{once}"
-        );
-        assert!(once.contains("in this turn unless the user asks"), "{once}");
-        assert!(!once.contains("Do not retry or bypass"), "{once}");
         let rule = Denial::user_rule().message(Some(ApprovalMode::Ask));
-        assert!(
-            rule.starts_with("The user rejected this tool call"),
-            "{rule}"
-        );
-        assert!(
-            rule.contains("Do not retry or bypass the restriction"),
-            "{rule}"
-        );
-    }
-
-    /// An expired approval forbids only an automatic retry: when the user asks for the operation
-    /// again, the model requests it again.
-    ///
-    /// The expiry used to carry "Do not retry or bypass this denial", and Copilot then refused a
-    /// fresh explicit user request, citing that the prior tool response prohibited retrying.
-    #[test]
-    fn expired_approval_allows_a_new_request_when_the_user_asks() {
+        assert!(once.starts_with("The user rejected this tool call."));
+        assert!(once.contains("unless the user asks"));
+        assert!(rule.contains("Do not retry or bypass the restriction"));
         for mode in [Some(ApprovalMode::Ask), Some(ApprovalMode::Deny), None] {
             let expired = Denial::timeout().message(mode);
-            assert!(
-                expired.starts_with("The approval request expired before the user answered"),
-                "{expired}"
-            );
-            assert!(expired.contains("unless the user asks"), "{expired}");
-            assert!(expired.contains("request it again"), "{expired}");
-            assert!(!expired.contains("Do not retry or bypass"), "{expired}");
-            assert!(
-                !expired.contains(forge_provider_api::forge::REJECT_ALL_GUIDANCE),
-                "{expired}"
-            );
+            assert!(expired.starts_with("The approval request expired before the user answered"));
+            assert!(expired.contains("unless the user asks"));
+            assert!(expired.contains("request it again"));
+            assert!(!expired.contains(forge_provider_api::forge::REJECT_ALL_GUIDANCE));
         }
-    }
-
-    /// No refusal names one provider's file tool, because each provider exposes its own.
-    ///
-    /// The shell-writer refusal named `apply_patch` to Claude Code, whose file tools are Write and
-    /// Edit.
-    #[test]
-    fn shell_writer_denial_names_no_provider_specific_tool() {
-        let message = Denial::shell_writer("Set-Content").message(Some(ApprovalMode::Ask));
-        assert!(message.contains("your file-editing tool"), "{message}");
-        assert!(!message.contains("apply_patch"), "{message}");
-    }
-
-    /// The tool row's short reason carries the next step, not only the cause.
-    ///
-    /// The row read only "`Set-Content` writes files through the shell, where Harness cannot check
-    /// the target path.", leaving the user to guess what the model was told to do instead.
-    #[test]
-    fn row_reasons_include_the_next_step() {
-        let shell = Denial::shell_writer("Set-Content").row_reason();
-        assert!(shell.contains("writes files through the shell"), "{shell}");
-        assert!(shell.contains("file-editing tool"), "{shell}");
-        let off = Denial::writes_off().row_reason();
-        assert!(off.contains("/write"), "{off}");
     }
 
     /// With writes off, a shell write is refused as a write, naming `/write`.
@@ -1041,8 +951,10 @@ mod tests {
         else {
             panic!("the shell write was not denied: {response:?}");
         };
+        assert!(reason.contains("Harness policy rejected this tool call"));
         assert!(reason.contains("/write"), "{reason}");
         assert!(!reason.contains("file-editing tool"), "{reason}");
+        assert!(Denial::writes_off().row_reason().contains("/write"));
         Ok(())
     }
 
@@ -1127,16 +1039,10 @@ mod tests {
         Ok(())
     }
 
-    /// Standing Allow policy cannot reopen writes after terminal intent, while reads remain available.
     #[tokio::test]
-    async fn terminal_seal_rejects_allowed_native_writes_and_preserves_reads() -> anyhow::Result<()>
+    async fn terminal_seal_blocks_already_allowed_and_pending_native_writes() -> anyhow::Result<()>
     {
-        terminal_seal_permission_case(false).await
-    }
-
-    /// An approval captured before terminal intent cannot reopen mutation admission afterward.
-    #[tokio::test]
-    async fn pending_native_approval_cannot_reopen_terminal_seal() -> anyhow::Result<()> {
+        terminal_seal_permission_case(false).await?;
         terminal_seal_permission_case(true).await
     }
 

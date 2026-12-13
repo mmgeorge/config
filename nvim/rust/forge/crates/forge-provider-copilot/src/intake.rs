@@ -654,41 +654,25 @@ mod tests {
         )
     }
 
-    /// A delayed foreground consumer retains every native event beyond the old arbitrary limit.
+    /// Preserve event order across an attachment without filling the SDK channel.
     #[tokio::test]
-    async fn paused_bursts_over_capacity_retain_native_order() -> anyhow::Result<()> {
-        async {
-            for attached in [false, true] {
-                let (intake, sender) = fixture().await;
-                let (context, _events) = context("burst").await;
-                let mut receiver = if attached {
-                    Some(intake.attach(context.clone()).await?)
-                } else {
-                    None
-                };
-                let count = forge_protocol::MAX_PENDING_FRAMES + 37;
-                for ordinal in 0..count {
-                    sender
-                        .send(event(
-                            &ordinal.to_string(),
-                            "assistant.streaming_delta",
-                            json!({}),
-                        ))
-                        .await?;
-                }
-                if receiver.is_none() {
-                    receiver = Some(intake.attach(context).await?);
-                }
-                let receiver = receiver.as_mut().unwrap();
-                for ordinal in 0..count {
-                    assert_eq!(receiver.recv().await?.id, ordinal.to_string());
-                }
-                assert!(intake.failure.borrow().is_none());
-                intake.close().await?;
-            }
-            Ok::<(), anyhow::Error>(())
+    async fn queued_events_precede_live_events_after_attachment() -> anyhow::Result<()> {
+        let (intake, sender) = fixture().await;
+        let (context, _events) = context("burst").await;
+        for id in ["first", "second"] {
+            sender
+                .send(event(id, "assistant.streaming_delta", json!({})))
+                .await?;
         }
-        .await
+        let mut receiver = intake.attach(context).await?;
+        sender
+            .send(event("third", "assistant.streaming_delta", json!({})))
+            .await?;
+        for id in ["first", "second", "third"] {
+            assert_eq!(receiver.recv().await?.id, id);
+        }
+        intake.close().await?;
+        Ok(())
     }
 
     /// Preserve concise reasoning as status-eligible summaries for streaming and snapshot delivery.

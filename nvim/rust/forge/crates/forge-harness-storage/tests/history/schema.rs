@@ -1,0 +1,255 @@
+use anyhow::{Context, Result};
+use forge_harness_storage::{database::HistoryConnection, schema::REVISION};
+use forge_harness_storage::{preferences, state};
+use rusqlite::Connection;
+use std::path::Path;
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test the public admission boundary on a disposable history database"
+)]
+fn open(root: &Path) -> Result<HistoryConnection> {
+    Ok(HistoryConnection::open(root)?)
+}
+
+fn markers(connection: &HistoryConnection) -> Result<(u32, u32)> {
+    Ok((
+        connection.pragma_query_value(None, "user_version", |row| row.get(0))?,
+        connection.pragma_query_value(None, "schema_version", |row| row.get(0))?,
+    ))
+}
+
+/// The schema validator compares whole definitions, so one changed column exercises every table.
+#[test]
+fn matching_revision_rejects_missing_and_incompatible_objects_without_repair() -> Result<()> {
+    for (statement, message) in [
+        ("DROP TABLE thread", "Required table thread"),
+        (
+            "ALTER TABLE turn DROP COLUMN provider_boundary_id",
+            "Required table turn",
+        ),
+        (
+            "DROP INDEX pending_messages_recipient",
+            "Required index pending_messages_recipient",
+        ),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let connection = open(root)?;
+        connection.execute_batch(statement)?;
+        let before = markers(&connection)?;
+        assert_eq!(before.0, REVISION);
+        assert_rejects_both_open_modes(root, message)?;
+        assert_eq!(markers(&connection)?, before, "{statement}");
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "verify schema admission for disposable read-only handles"
+)]
+fn assert_rejects_both_open_modes(root: &Path, message: &str) -> Result<()> {
+    for attempt in [
+        HistoryConnection::open(root),
+        HistoryConnection::read_only(root),
+    ] {
+        let error = attempt.err().context("incompatible history was admitted")?;
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_history_coexists_with_an_older_owner_and_preserves_settings() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let older_version = state::VERSION - 1;
+    let older = state::StateLease::open_version(root, older_version)?;
+    let older_directory = state::version_directory(root, older_version);
+    let older_database = older_directory.join("state.sqlite3");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "create a retired history fixture without the retired store implementation"
+    )]
+    let mut marker = Connection::open(&older_database)?;
+    forge_harness_storage::schema::initialize_current(&mut marker)?;
+    marker.pragma_update(None, "user_version", REVISION - 1)?;
+    marker.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+                            deleted, created_at_ms, updated_at_ms)
+         VALUES ('retired-session', '.', 'retired', 0, 'mock', '{}', 0, 0, 0);",
+    )?;
+    drop(marker);
+    let older_contents = std::fs::read(&older_database)?;
+    let older_plan = older_directory.join("plan-workspaces/retired-session/draft/docs");
+    std::fs::create_dir_all(&older_plan)?;
+    let older_plan = older_plan.join("overview.md");
+    std::fs::write(&older_plan, "Retained plan")?;
+    preferences::host_set(root, "shared-setting", &"retained")?;
+
+    let current = open(root)?;
+    let version: u32 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(version, REVISION);
+    let session_count: i64 =
+        current.query_row("SELECT count(*) FROM session", [], |row| row.get(0))?;
+    assert_eq!(session_count, 0);
+    let journals = state::RetiredJournals {
+        preflight: || Ok(Vec::new()),
+        remove: |_| unreachable!(),
+    };
+    let report = state::clear(root, journals, |_| Ok(()))?;
+    assert!(
+        report
+            .retained
+            .iter()
+            .any(|failure| failure.path == older_directory)
+    );
+    assert_eq!(std::fs::read(&older_database)?, older_contents);
+    assert_eq!(std::fs::read_to_string(&older_plan)?, "Retained plan");
+
+    drop(older);
+    let report = state::clear(root, journals, |_| Ok(()))?;
+    assert!(report.removed.contains(&older_directory));
+    assert!(!older_directory.exists());
+    assert!(state::database(root).is_file());
+    assert!(root.join("settings.db").is_file());
+    assert_eq!(
+        preferences::host_get::<String>(root, "shared-setting")?.as_deref(),
+        Some("retained")
+    );
+    Ok(())
+}
+
+#[test]
+fn entity_rows_enforce_ownership_and_accept_future_enum_codes() -> Result<()> {
+    let connection = super::database(&[])?;
+    connection.execute_batch(
+        "INSERT INTO session (
+            id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms
+         ) VALUES ('source', '/workspace', 'Source', 256, 'mock', '{}', 0, 0, 0),
+                  ('another', '/workspace', 'Another owner', 0, 'mock', '{}', 0, 0, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (1, 'source', 0, 0, 0), (2, 'another', 0, 1, 0), (3, 'source', 0, 1, 0);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+         VALUES (1, 1, 'mock', 0, 0);",
+    )?;
+    let stored_code: i64 = connection.query_row(
+        "SELECT session_type FROM session WHERE id = 'source'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(stored_code, 256);
+    for statement in [
+        "UPDATE session SET session_type = -1",
+        "UPDATE session SET session_type = 1.5",
+        "UPDATE session SET session_type = 4",
+        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
+         VALUES ('source', 0, 0, 3)",
+        "INSERT INTO notice (session_id, exchange_id, turn_id, display_at_ms, kind, heading)
+         VALUES ('source', 3, 1, 0, 1, 'wrong exchange for turn')",
+        "INSERT INTO notice (session_id, exchange_id, display_at_ms, kind, heading)
+         VALUES ('source', 2, 0, 1, 'wrong session for exchange')",
+        "INSERT INTO notice (session_id, turn_id, display_at_ms, kind, heading)
+         VALUES ('source', 1, 0, 1, 'missing exchange')",
+        "INSERT INTO pending_messages VALUES ('pending', 'missing', X'12')",
+    ] {
+        let error = connection.execute_batch(statement).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation),
+            "{statement}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn history_queries_seek_by_owner_and_display_order() -> Result<()> {
+    let connection = super::database(&[])?;
+    for (query, index) in [
+        (
+            "SELECT id FROM exchange WHERE session_id = 'source' AND state IN (0, 1)",
+            "exchange_session_state",
+        ),
+        (
+            "SELECT id FROM exchange WHERE assigning_exchange_id = 5 AND state = 1
+             ORDER BY opened_at_ms, id",
+            "exchange_assigning",
+        ),
+        (
+            "SELECT id FROM turn WHERE exchange_id = 1 AND state = 1 ORDER BY id",
+            "turn_exchange_state",
+        ),
+        (
+            "SELECT id FROM tool_call WHERE exchange_id = 1 AND outcome IS NULL ORDER BY id",
+            "tool_call_exchange_outcome",
+        ),
+        (
+            "SELECT id FROM tool_call WHERE session_id = 'source' AND background = 1 AND outcome IS NULL",
+            "tool_call_background_owner",
+        ),
+        (
+            "SELECT id FROM question WHERE exchange_id = 1 AND state = 0 ORDER BY id",
+            "question_exchange_state",
+        ),
+        (
+            "SELECT id, recipient_session_id, payload FROM pending_messages
+             WHERE recipient_session_id = 'source' ORDER BY rowid",
+            "pending_messages_recipient",
+        ),
+        (
+            "SELECT command_id FROM command_receipt
+             WHERE session_id = 'source' AND state = 'committed' AND acceptance_key = 'accepted'",
+            "command_receipt_committed_acceptance",
+        ),
+        (
+            "SELECT id FROM plan_execution WHERE plan_id = 'plan' ORDER BY created_at_ms, id",
+            "plan_execution_plan_created",
+        ),
+        (
+            "SELECT fork_session_id FROM thread
+             WHERE source_kind = 'status' AND source_scope = 'worktree-and-base'",
+            "thread_source",
+        ),
+        (
+            "SELECT id FROM exchange WHERE session_id = 'source' AND (opened_at_ms, id) < (50, 6)
+             ORDER BY opened_at_ms DESC, id DESC LIMIT 20",
+            "exchange_session_opening",
+        ),
+        (
+            "SELECT item_id, title FROM tool_call WHERE exchange_id = 1
+             ORDER BY display_at_ms, id",
+            "tool_call_exchange_position",
+        ),
+        (
+            "SELECT heading FROM notice WHERE session_id = 'source'
+             AND exchange_id IS NULL AND retired_at_ms IS NULL
+             ORDER BY display_at_ms, id",
+            "notice_session_position",
+        ),
+        (
+            "SELECT id FROM prompt WHERE recall_eligible = 1 AND id < 50 ORDER BY id DESC LIMIT 20",
+            "prompt_recall",
+        ),
+    ] {
+        assert_indexed(&connection, query, index)?;
+    }
+    Ok(())
+}
+
+fn assert_indexed(connection: &Connection, query: &str, index: &str) -> Result<()> {
+    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+    let steps = statement
+        .query_map([], |row| row.get::<_, String>(3))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(
+        steps.iter().any(|step| step.contains(index)),
+        "expected {index}, got {steps:?}"
+    );
+    assert!(
+        steps.iter().all(|step| !step.contains("USE TEMP B-TREE")),
+        "unexpected sort for {index}: {steps:?}",
+    );
+    Ok(())
+}

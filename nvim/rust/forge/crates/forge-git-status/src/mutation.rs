@@ -3141,7 +3141,6 @@ impl IndexPrediction<'_> {
 mod tests {
     use super::*;
     use crate::tests::{fixture, input};
-    use forge_diff::engine::DiffEngine;
 
     fn version(bytes: &[u8]) -> SourceVersion {
         SourceVersion::new(
@@ -3224,111 +3223,6 @@ mod tests {
             } else {
                 assert_eq!(current, before);
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn late_invalidation_fences_repository_sources_but_accepts_predictions() {
-        use forge_syntax::workers::{WorkBudget, WorkPriority};
-
-        for (use_prepared, prediction) in [(true, false), (false, false), (false, true)] {
-            let (directory, mut service, _, _) = fixture().await;
-            let root = directory.path();
-            let path = "sample.txt";
-            let id = DocumentId("late-invalidation".into());
-            let snapshot = if use_prepared {
-                service.open_local(id, root.join(path)).await.unwrap()
-            } else {
-                service.open(id, root.to_owned()).await.unwrap()
-            };
-            let owner = service.get(&snapshot.document).unwrap();
-            let (repository, record, section, prepared, projected) = {
-                let document = owner.lock().await;
-                let file = document
-                    .file
-                    .values()
-                    .find(|file| file.record.path.display_label() == path)
-                    .unwrap();
-                (
-                    Arc::clone(&document.repository),
-                    file.record.clone(),
-                    file.section,
-                    use_prepared.then(|| file.prepared.clone().expect("prepared body source")),
-                    prediction.then(|| {
-                        let old = version(b"predicted index\n");
-                        ProjectedIndex {
-                            original: ObservedPath {
-                                change: file.record.clone(),
-                                worktree: file.stamp.clone(),
-                                origin: file.origin_stamp.clone(),
-                                analysis: Default::default(),
-                                worktree_count: None,
-                            },
-                            index: IndexSource::Captured(old.clone()),
-                            mode: 0o100644,
-                            worktree: Some(version(b"predicted worktree\n")),
-                            head: Some(old),
-                        }
-                    }),
-                )
-            };
-            // The independent engine has at most four workers and room to admit the body.
-            // Pause those workers until the comparison has completed source acquisition.
-            service.diff = DiffEngine::new(Default::default(), 6);
-            let pool = service.diff.analysis_pool();
-            let mut release = Vec::new();
-            for _ in 0..4 {
-                let (sender, held) = std::sync::mpsc::channel::<()>();
-                pool.submit(
-                    WorkPriority::Foreground,
-                    WorkBudget::new(0, None),
-                    move |_| {
-                        let _ = held.recv();
-                    },
-                )
-                .unwrap();
-                release.push(sender);
-            }
-            let mut pending = tokio::spawn({
-                let repository = Arc::clone(&repository);
-                async move {
-                    service
-                        .load(
-                            &repository,
-                            &record,
-                            section,
-                            prepared.as_ref(),
-                            projected.as_ref(),
-                        )
-                        .await
-                }
-            });
-            tokio::select! {
-                _ = async {
-                    while pool.usage().admitted_jobs == release.len() {
-                        tokio::task::yield_now().await;
-                    }
-                } => {}
-                result = &mut pending => panic!("body finished before comparison admission: {:?}", result.is_ok()),
-            }
-            repository.invalidate().unwrap();
-            drop(release);
-            let result = pending.await.unwrap();
-            if prediction {
-                assert_eq!(
-                    result.unwrap().0.source().new.text(),
-                    "predicted worktree\n"
-                );
-            } else {
-                let error = result.err().expect("late body result must be rejected");
-                assert!(
-                    error
-                        .to_string()
-                        .contains("status body source generation changed"),
-                    "{error:#}"
-                );
-            }
-            assert_eq!(owner.lock().await.snapshot(), snapshot);
         }
     }
 }

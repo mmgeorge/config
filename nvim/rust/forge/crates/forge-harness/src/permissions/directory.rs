@@ -279,6 +279,17 @@ pub use forge_permissions::directory::DirectoryGrant;
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::permissions::document::parse_permission_document;
+
+    fn permission(target: PermissionTarget) -> PermissionRequest {
+        PermissionRequest {
+            id: "directory".into(),
+            provider: forge_provider_api::ProviderId::new("mock").unwrap(),
+            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+            reason: None,
+            target_list: vec![target],
+        }
+    }
 
     fn fixture_settings(root: &Path, workspace: &Path) -> Result<SettingsStore> {
         use crate::session::SessionStore;
@@ -323,15 +334,9 @@ mod test {
             (workspace.join("source.rs"), PermissionDecision::Deny),
             (host.join("ledger.json"), PermissionDecision::Deny),
         ] {
-            let mut request = PermissionRequest {
-                id: "write".into(),
-                provider: forge_provider_api::ProviderId::new("mock").unwrap(),
-                subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-                reason: None,
-                target_list: vec![PermissionTarget::Write {
-                    path: path.display().to_string(),
-                }],
-            };
+            let mut request = permission(PermissionTarget::Write {
+                path: path.display().to_string(),
+            });
             assert_eq!(policy.evaluate(&compiled, &mut request)?.decision, expected);
         }
         let persisted = serde_json::to_value(&policy.access)?;
@@ -400,15 +405,9 @@ mod test {
             (baseline.join("source.rs"), PermissionDecision::Allow),
             (unrelated.join("secret.rs"), PermissionDecision::Ask),
         ] {
-            let mut request = PermissionRequest {
-                id: "read".into(),
-                provider: forge_provider_api::ProviderId::new("mock").unwrap(),
-                subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-                reason: None,
-                target_list: vec![PermissionTarget::Read {
-                    path: path.display().to_string(),
-                }],
-            };
+            let mut request = permission(PermissionTarget::Read {
+                path: path.display().to_string(),
+            });
             assert_eq!(
                 policy.evaluate(&compiled, &mut request)?.decision,
                 expected,
@@ -418,7 +417,6 @@ mod test {
         }
         Ok(())
     }
-    use crate::permissions::document::parse_permission_document;
 
     #[test]
     fn write_off_rejects_known_and_unknown_writes_despite_grants() -> Result<()> {
@@ -452,14 +450,7 @@ mod test {
                     operation: DirectoryOperation::Write,
                 },
             ] {
-                let mut request = PermissionRequest {
-                    id: "write".into(),
-                    provider: forge_provider_api::ProviderId::new("test")
-                        .expect("static provider identity is valid"),
-                    subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-                    reason: None,
-                    target_list: vec![target],
-                };
+                let mut request = permission(target);
                 assert_eq!(
                     policy.evaluate(&compiled, &mut request)?.decision,
                     PermissionDecision::Deny
@@ -487,16 +478,9 @@ mod test {
             root.path(),
         );
         {
-            let mut request = PermissionRequest {
-                id: "file".into(),
-                provider: forge_provider_api::ProviderId::new("test")
-                    .expect("static provider identity is valid"),
-                subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-                reason: None,
-                target_list: vec![PermissionTarget::Read {
-                    path: "blocked/new-file".into(),
-                }],
-            };
+            let mut request = permission(PermissionTarget::Read {
+                path: "blocked/new-file".into(),
+            });
             assert_eq!(
                 policy.evaluate(&compiled, &mut request)?.decision,
                 PermissionDecision::Deny
@@ -530,16 +514,9 @@ mod test {
             parse_permission_document(r#"{"permission":{"read":{"*":"allow"}}}"#)?,
             &workspace,
         );
-        let mut request = PermissionRequest {
-            id: "file".into(),
-            provider: forge_provider_api::ProviderId::new("test")
-                .expect("static provider identity is valid"),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![PermissionTarget::Read {
-                path: "alias/../file".into(),
-            }],
-        };
+        let mut request = permission(PermissionTarget::Read {
+            path: "alias/../file".into(),
+        });
         assert_eq!(
             policy.evaluate(&compiled, &mut request)?.decision,
             PermissionDecision::Ask
@@ -594,23 +571,15 @@ mod test {
                 ..Default::default()
             },
         )?;
-        let mut worker_list = Vec::new();
-        for (operation, path) in [
-            (DirectoryOperation::Read, first.clone()),
-            (DirectoryOperation::Write, second.clone()),
-        ] {
-            let settings_root = settings_root.clone();
-            worker_list.push(std::thread::spawn(move || -> Result<()> {
-                SettingsStore::open(&settings_root)?.grant_directories(&[DirectoryGrant {
-                    operation,
-                    path: path.display().to_string(),
-                }])
-            }));
-        }
-        for worker in worker_list {
-            worker.join().expect("grant worker must not panic")?;
-        }
-        let mut settings = SettingsStore::open(&settings_root)?;
+        let mut other = SettingsStore::open(&settings_root)?;
+        settings.grant_directories(&[DirectoryGrant {
+            operation: DirectoryOperation::Read,
+            path: first.display().to_string(),
+        }])?;
+        other.grant_directories(&[DirectoryGrant {
+            operation: DirectoryOperation::Write,
+            path: second.display().to_string(),
+        }])?;
         let global = settings.layer_settings(SettingScope::Global, "", "")?;
         assert_eq!(global.plan_compact, Some(true));
         let access = global.access.as_ref().unwrap();
@@ -646,16 +615,9 @@ mod test {
             parse_permission_document(r#"{"permission":{"read":{"*":"allow"}}}"#)?,
             &policy.workspace,
         );
-        let mut request = PermissionRequest {
-            id: "file".into(),
-            provider: forge_provider_api::ProviderId::new("test")
-                .expect("static provider identity is valid"),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![PermissionTarget::Read {
-                path: first.join("file").display().to_string(),
-            }],
-        };
+        let mut request = permission(PermissionTarget::Read {
+            path: first.join("file").display().to_string(),
+        });
         assert_eq!(
             policy.evaluate(&compiled, &mut request)?.decision,
             PermissionDecision::Allow

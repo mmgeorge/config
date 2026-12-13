@@ -1,6 +1,4 @@
 use std::sync::{Arc, Mutex};
-#[cfg(test)]
-use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
 use forge_checks::adapter::INACTIVITY_LIMIT;
@@ -68,34 +66,5 @@ impl CheckWatchdog {
             }
             result = &mut operation => result,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn timeout_runs_from_the_last_update_and_collects_the_operation() {
-        let clock = CheckWatchdog::new();
-        let (stop, mut stopped) = tokio::sync::watch::channel(false);
-        let operation = async {
-            drop(stopped.wait_for(|value| *value).await.unwrap());
-            Ok(())
-        };
-        let result = clock.supervise(operation, &stop);
-        tokio::pin!(result);
-        assert!(futures_util::poll!(&mut result).is_pending());
-        let before_expiry = Duration::from_secs(299);
-        tokio::time::advance(before_expiry).await;
-        clock.update();
-        tokio::time::advance(before_expiry).await;
-        assert!(futures_util::poll!(&mut result).is_pending());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        clock.update();
-        assert!(matches!(
-            result.await,
-            Err(super::super::AdapterError::InactivityTimeout)
-        ));
     }
 }

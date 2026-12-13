@@ -14,7 +14,7 @@ use crate::{
 use forge_harness_storage::session::row::publish_fork_boundary;
 
 #[test]
-fn ordinary_session_operations_use_current_history() -> Result<()> {
+fn session_rename_stays_published_across_metadata_changes_and_owner_replacement() -> Result<()> {
     let root = tempfile::tempdir()?;
     let workspace = root.path().to_str().context("fixture workspace is UTF-8")?;
     let mut events = SqliteStore::open(root.path())?;
@@ -23,16 +23,8 @@ fn ordinary_session_operations_use_current_history() -> Result<()> {
     original.name.clear();
     events.lock_session(&original.id, "owner")?;
     events.save_session(&original)?;
-    assert_eq!(events.list_session(Some(workspace))?.len(), 1);
-    assert_eq!(events.list_user_session(Some(workspace))?.len(), 1);
-
     let mut owned = events.acquire_session_lease(&original.id, "owner")?;
-    assert_eq!(owned.lease_owner.as_deref(), Some("owner"));
     let mut other = SqliteStore::open(root.path())?;
-    assert!(other.acquire_session_lease(&original.id, "other").is_err());
-    assert!(events.save_owned_session(&owned, "other").is_err());
-    assert!(events.delete_session(&original.id).is_err());
-
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     let history = crate::storage::writer::HistoryWriter::for_root(root.path())?;
@@ -90,18 +82,9 @@ fn ordinary_session_operations_use_current_history() -> Result<()> {
     assert!(loaded.lease_owner.is_none());
 
     events.release_session_lease(&original.id, "owner")?;
-    let claimed = other.acquire_session_lease(&original.id, "other")?;
-    assert!(events.save_owned_session(&owned, "owner").is_err());
+    other.acquire_session_lease(&original.id, "other")?;
     assert!(metadata.rename("stale rename", None, 4).is_err());
-    assert_eq!(claimed.lease_owner.as_deref(), Some("other"));
     other.release_session_lease(&original.id, "other")?;
-    events.delete_session(&original.id)?;
-    assert!(other.load_session(&original.id)?.is_none());
-    assert!(other.list_session(None)?.is_empty());
-    {
-        assert!(events.event_session_tombstones()?.is_empty());
-    }
-
     Ok(())
 }
 

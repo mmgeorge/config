@@ -108,95 +108,13 @@ mod tests {
     use forge_exchange::CompactionPredecessor;
 
     #[test]
-    fn indexed_late_compaction_stays_with_its_original_settled_turn() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        store.save_session(&super::super::test::session("session", "D:/work"))?;
-        let (mut original, address) =
-            indexed_compaction_turn(&mut store, "session", "original", 1, 40)?;
-        close_indexed_compaction_turn(
-            &mut store,
-            &mut original,
-            &address,
-            TerminalCompactionPolicy::UnconfirmThread { observed_at_ms: 47 },
-        )?;
-        let (current, _) = indexed_compaction_turn(&mut store, "session", "current", 2, 50)?;
-
-        let progress = Compaction {
-            id: "late-compact".into(),
-            thread_id: address.thread_id.as_str().into(),
-            state: CompactionState::Running,
-            manual: false,
-            started_at_ms: Some(52),
-            completed_at_ms: None,
-            result: Default::default(),
-        };
-        let first = store
-            .admit_late_exchange_compaction(&original.session_id, &address, &progress, 52)?
-            .context("the admitted original invocation owns late compaction")?;
-        assert_eq!(first.exchange_id, original.id);
-        assert!(matches!(
-            first.predecessor,
-            CompactionPredecessor::DetachedOpening
-        ));
-        let replay = store
-            .admit_late_exchange_compaction(&original.session_id, &address, &progress, 53)?
-            .context("late replay lost its original operation")?;
-        assert_eq!(replay.node.id(), first.node.id());
-        assert!(matches!(
-            replay.predecessor,
-            CompactionPredecessor::Existing(_)
-        ));
-
-        let mut unknown = address.clone();
-        unknown.scope.turn_id = forge_provider_api::TurnId::new("99")?;
-        unknown.turn_id.clone_from(&unknown.scope.turn_id);
-        assert!(
-            store
-                .admit_late_exchange_compaction(&original.session_id, &unknown, &progress, 54)?
-                .is_none()
-        );
-        let reopened = store
-            .load_exchange(&original.id)?
-            .context("missing late compaction owner")?;
-        assert_eq!(reopened.state(), original.state());
-        assert_eq!(reopened.completed_at_ms(), original.completed_at_ms());
-        assert_eq!(reopened.turn.len(), 1);
-        assert!(reopened.turn_by_address(&address).is_some());
-        assert_eq!(reopened.compactions().count(), 1);
-        assert!(
-            store
-                .load_exchange(&current.id)?
-                .context("missing current exchange")?
-                .compactions()
-                .next()
-                .is_none()
-        );
-        let owner: String = store.connection().query_row(
-            "SELECT turn_id FROM compaction WHERE exchange_id = ?1",
-            [&original.id],
-            |row| crate::storage::event_store::admission::read_id(row, 0),
-        )?;
-        assert_eq!(owner, address.scope.turn_id.as_str());
-        Ok(())
-    }
-
-    #[test]
     fn indexed_existing_compaction_updates_without_reopening_its_exchange() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "D:/work"))?;
         let (mut original, address) =
             indexed_compaction_turn(&mut store, "session", "compaction-owner", 1, 40)?;
-        let progress = Compaction {
-            id: "native-compact".into(),
-            thread_id: address.thread_id.as_str().into(),
-            state: CompactionState::Running,
-            manual: false,
-            started_at_ms: Some(42),
-            completed_at_ms: None,
-            result: Default::default(),
-        };
+        let progress = running_compaction(&address, "native-compact", 42);
         let admitted = store.retain_active_exchange_compaction(
             &original.session_id,
             &original,
@@ -423,15 +341,7 @@ mod tests {
             "CREATE TEMP TRIGGER refuse_compaction_exchange_rewrite BEFORE UPDATE ON exchange
              BEGIN SELECT RAISE(ABORT,'compaction rewrote its exchange header'); END;",
         )?;
-        let running = Compaction {
-            id: "native-compact".into(),
-            thread_id: address.thread_id.as_str().into(),
-            state: CompactionState::Running,
-            manual: false,
-            started_at_ms: Some(42),
-            completed_at_ms: None,
-            result: Default::default(),
-        };
+        let running = running_compaction(&address, "native-compact", 42);
         let edit = store.retain_active_exchange_compaction(
             &session,
             &exchange,
@@ -530,85 +440,7 @@ mod tests {
     #[test]
     fn active_compaction_append_commits_only_the_addressed_source_tail() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        indexed_active_compaction_refuses_wrong_owner_and_failed_write(&mut store)
-    }
-
-    #[test]
-    fn late_compaction_appends_to_its_admitted_turn_atomically() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        indexed_late_compaction_rolls_back_failed_source_admission(&mut store)
-    }
-
-    #[test]
-    fn session_compaction_lookup_uses_provider_identity_and_admission_order() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        let session_id = "session";
-        store.save_session(&super::super::test::session(session_id, "D:/work"))?;
-        let compaction = Compaction {
-            id: "operation".into(),
-            thread_id: "thread".into(),
-            state: CompactionState::Running,
-            manual: false,
-            started_at_ms: Some(40),
-            completed_at_ms: None,
-            result: Default::default(),
-        };
-        for (id, thread) in [
-            ("different-thread", "other-thread"),
-            ("first", "thread"),
-            ("later", "thread"),
-        ] {
-            let mut compaction = compaction.clone();
-            compaction.thread_id = thread.into();
-            let saved = store.save_session_event(&SessionEventRecord {
-                id: id.into(),
-                session_id: session_id.into(),
-                owner: crate::timeline::TimelineOwner::session(session_id),
-                created_at_ms: 40,
-                detail: crate::timeline::SessionEventKind::Compaction {
-                    compaction: Box::new(compaction),
-                },
-            });
-            if id == "later" {
-                let error =
-                    saved.expect_err("a competing row cannot replace the first operation owner");
-                assert!(format!("{error:#}").contains("compaction changed its original owner"));
-            } else {
-                saved?;
-            }
-        }
-        let found = store
-            .load_session_compaction(session_id, "thread", &compaction.id)?
-            .context("first matching session compaction")?;
-        assert_eq!(found.id, "first");
-        assert!(
-            store
-                .load_session_compaction("other-session", "thread", &compaction.id)?
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn exchange_compaction_lifecycle_updates_only_its_admitted_row() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        indexed_compaction_lifecycle_updates_only_its_admitted_row(&mut store)
-    }
-
-    #[test]
-    fn recovery_unconfirms_exchange_owned_compaction() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
-        indexed_recovery_unconfirms_exchange_owned_compaction(&mut store)
-    }
-
-    fn indexed_active_compaction_refuses_wrong_owner_and_failed_write(
-        store: &mut SqliteStore,
-    ) -> Result<()> {
+        let store = &mut SqliteStore::open(root.path())?;
         let session = "session";
         store.save_session(&super::super::test::session(session, "D:/work"))?;
         let (mut exchange, address) = indexed_compaction_turn(store, session, "active", 1, 40)?;
@@ -715,9 +547,10 @@ mod tests {
         Ok(())
     }
 
-    fn indexed_late_compaction_rolls_back_failed_source_admission(
-        store: &mut SqliteStore,
-    ) -> Result<()> {
+    #[test]
+    fn late_compaction_appends_to_its_admitted_turn_atomically() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = &mut SqliteStore::open(root.path())?;
         let session = "session";
         store.save_session(&super::super::test::session(session, "D:/work"))?;
         let (mut original, address) = indexed_compaction_turn(store, session, "original", 1, 40)?;
@@ -745,6 +578,14 @@ mod tests {
             completed_at_ms: None,
             ..prior
         };
+        let mut unknown = address.clone();
+        unknown.scope.turn_id = forge_provider_api::TurnId::new("99")?;
+        unknown.turn_id.clone_from(&unknown.scope.turn_id);
+        assert!(
+            store
+                .admit_late_exchange_compaction(&original.session_id, &unknown, &late, 54)?
+                .is_none()
+        );
         let mut wrong_native_turn = address.clone();
         wrong_native_turn.turn_id = forge_provider_api::TurnId::new("unrecognized")?;
         assert!(
@@ -799,6 +640,8 @@ mod tests {
         let restored = store
             .load_exchange(&original.id)?
             .context("missing original exchange")?;
+        assert_eq!(restored.state(), original.state());
+        assert_eq!(restored.completed_at_ms(), original.completed_at_ms());
         assert_eq!(restored.source_node_count(), 2);
         assert_eq!(
             restored.source_node(0).context("missing prior row")?.id(),
@@ -823,9 +666,10 @@ mod tests {
         Ok(())
     }
 
-    fn indexed_compaction_lifecycle_updates_only_its_admitted_row(
-        store: &mut SqliteStore,
-    ) -> Result<()> {
+    #[test]
+    fn exchange_compaction_lifecycle_updates_only_its_admitted_row() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = &mut SqliteStore::open(root.path())?;
         let session = "session";
         let other_session = "other-session";
         for id in [session, other_session] {
@@ -935,9 +779,10 @@ mod tests {
         Ok(())
     }
 
-    fn indexed_recovery_unconfirms_exchange_owned_compaction(
-        store: &mut SqliteStore,
-    ) -> Result<()> {
+    #[test]
+    fn recovery_unconfirms_exchange_owned_compaction() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = &mut SqliteStore::open(root.path())?;
         let session = "session";
         store.save_session(&super::super::test::session(session, "D:/work"))?;
         store.acquire_session_lease(session, "replacement")?;

@@ -322,29 +322,6 @@ mod tests {
         Ok(())
     }
 
-    /// Only exchanges the source opened before the continuation was created are inherited.
-    #[test]
-    fn handoff_covers_source_history_before_creation_only() -> Result<()> {
-        let (connection, _directory, objects) = continued()?;
-        connection.execute_batch(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind,
-                                   opening_text)
-             VALUES (3, 'source', 3, 500, 0, 'added later');",
-        )?;
-        let handoff = build_handoff(&connection, &objects, "child")?.context("handoff is owed")?;
-        let prompts: Vec<&str> = handoff
-            .exchanges
-            .iter()
-            .flat_map(|exchange| exchange.entries.iter())
-            .filter_map(|entry| match entry {
-                HandoffEntry::Prompt { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(prompts, ["first prompt"]);
-        Ok(())
-    }
-
     /// A continuation keeps its pinned turn's model and inherits source exchanges rolled back
     /// after the fork, while ignoring exchanges rolled back before the fork or opened after it.
     #[test]

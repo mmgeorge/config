@@ -194,39 +194,3 @@ pub fn parse_user_input(text: &str) -> forge_provider_api::PromptInput {
         arguments: selector[name_length..].trim_start().to_owned(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::input::{
-        InputDraft, InputIntent, InputMessage, InputPurpose, PromptId, ProviderInput,
-    };
-
-    #[test]
-    fn prompt_identity_stays_out_of_queue_and_provider_bytes() -> anyhow::Result<()> {
-        let mut message = InputMessage::queued(InputDraft {
-            id: "input".into(),
-            text: "admitted text".into(),
-            purpose: InputPurpose::User,
-            attachments: Vec::new(),
-            config: None,
-            intent: InputIntent::Auto,
-        });
-        let queue_bytes = serde_json::to_vec(&message)?;
-        let provider_bytes = serde_json::to_vec(&ProviderInput::from_message(&message))?;
-        let prompt = PromptId::new(42)?;
-        message.bind_prompt(prompt);
-        let input = ProviderInput::from_message(&message);
-        assert_eq!(input.authored_prompt_id(), Some(prompt));
-        assert_eq!(serde_json::to_vec(&message)?, queue_bytes);
-        assert_eq!(serde_json::to_vec(&input)?, provider_bytes);
-        assert_eq!(
-            serde_json::from_slice::<InputMessage>(&queue_bytes)?.prompt_id(),
-            None
-        );
-        assert_eq!(
-            serde_json::from_slice::<ProviderInput>(&provider_bytes)?.authored_prompt_id(),
-            None
-        );
-        Ok(())
-    }
-}

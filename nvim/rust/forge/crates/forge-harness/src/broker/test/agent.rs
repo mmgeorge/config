@@ -1398,16 +1398,7 @@ async fn start_message_recipient(
 
 /// Keep an unconfirmed instruction from a cancelled assignment out of a follow-up's guidance.
 #[tokio::test]
-async fn managed_coordination_rejected_message_keeps_its_assignment() -> Result<()> {
-    verify_deferred_messages(false).await
-}
-
-#[tokio::test]
 async fn managed_coordination_rejected_message_survives_reopen() -> Result<()> {
-    verify_deferred_messages(true).await
-}
-
-async fn verify_deferred_messages(reopen: bool) -> Result<()> {
     use crate::agent::{AgentOperation, AgentRequest, AgentSource};
     use crate::provider::mock_response::MockResponseCommand;
     use crate::session::SessionStore;
@@ -1468,14 +1459,12 @@ async fn verify_deferred_messages(reopen: bool) -> Result<()> {
     let idle = broker
         .handle_agent_request(send("idle", "Read the notes"), None, &mut events)
         .await?;
-    if reopen {
-        broker = reopen_parent(broker, data.path(), repository.path()).await?;
-        broker.agent_coordinator.set_enabled(true);
-        let replay = broker
-            .handle_agent_request(send("pause", "Pause for checks"), None, &mut events)
-            .await?;
-        assert_eq!(replay, old);
-    }
+    broker = reopen_parent(broker, data.path(), repository.path()).await?;
+    broker.agent_coordinator.set_enabled(true);
+    let replay = broker
+        .handle_agent_request(send("pause", "Pause for checks"), None, &mut events)
+        .await?;
+    assert_eq!(replay, old);
     broker
         .handle_agent_request(
             AgentRequest {

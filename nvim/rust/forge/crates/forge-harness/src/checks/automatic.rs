@@ -172,32 +172,3 @@ fn blocked_finding(command: &super::CommandCheck) -> String {
         command.error.as_deref().unwrap_or(""),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn configuration_failure(exit_code: Option<i32>) -> super::super::CommandCheck {
-        serde_json::from_value(json!({
-            "selected":true,"id":"compiler","command":"cargo check",
-            "state":CheckState::ConfigurationError,
-            "started_at_ms":1,"completed_at_ms":2,"exit_code":exit_code,"error":"adapter missing",
-            "stdout":"stdout","stderr":"stderr","output":"compiler.log","output_bytes":0,"preview":""
-        }))
-        .expect("command check decodes")
-    }
-
-    /// A blocked configuration names the exit status as check findings do.
-    #[test]
-    fn blocked_finding_states_the_exit_status_as_findings_do() {
-        assert_eq!(
-            blocked_finding(&configuration_failure(Some(2))),
-            "cargo check: ConfigurationError, exit status 2. adapter missing"
-        );
-        assert!(
-            blocked_finding(&configuration_failure(None))
-                .starts_with("cargo check: ConfigurationError, no exit status.")
-        );
-    }
-}

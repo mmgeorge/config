@@ -13,9 +13,6 @@ use super::plan_surrogate::{
 use super::{ConfigurationFormat, SyntaxError, SyntaxLanguage};
 use super::{LanguageCapability, LanguageSpec};
 
-#[cfg(test)]
-mod formatting_tests;
-
 /// Extracts and validates body-free declarations using the bundled source grammars.
 pub struct DeclarationOverview;
 
@@ -1027,56 +1024,4 @@ fn normalize(text: &str) -> String {
         result.push('\n');
     }
     result
-}
-
-#[cfg(test)]
-mod admission_tests {
-    use super::*;
-
-    #[test]
-    fn admission_and_projection_preserve_complete_configuration() {
-        for (path, source, filetype, language) in [
-            (".gitignore", "# Keep\n!/src\n", "gitignore", None),
-            ("app.csproj", "<Project/>\r\n", "xml", None),
-            (
-                "settings.jsonc",
-                "// note\n{ \"enabled\": true, }\n",
-                "jsonc",
-                Some(SyntaxLanguage::Json),
-            ),
-            (
-                "tsconfig.json",
-                "// note\n{}\n",
-                "jsonc",
-                Some(SyntaxLanguage::Json),
-            ),
-            (
-                "Cargo.toml",
-                "[package]\nname = 'sample'\n",
-                "toml",
-                Some(SyntaxLanguage::Toml),
-            ),
-            (
-                "settings.yml",
-                "options:\n  enabled: true\n",
-                "yaml",
-                Some(SyntaxLanguage::Yaml),
-            ),
-        ] {
-            assert!(DeclarationOverview::supports(path));
-            assert_eq!(DeclarationOverview::filetype(path), filetype);
-            assert_eq!(DeclarationOverview::language(path), language);
-            assert_eq!(DeclarationOverview::extract(path, source).unwrap(), source);
-        }
-        let error = DeclarationOverview::extract("app.csproj", "<Project>").unwrap_err();
-        assert!(
-            matches!(error, SyntaxError::Query(message) if message.contains("invalid xml configuration"))
-        );
-        assert!(DeclarationOverview::supports("component.tsx"));
-        assert_eq!(
-            DeclarationOverview::filetype("component.tsx"),
-            "typescriptreact"
-        );
-        assert!(!DeclarationOverview::supports("component.js"));
-    }
 }

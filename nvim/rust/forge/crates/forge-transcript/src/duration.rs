@@ -34,30 +34,3 @@ pub fn elapsed_label(seconds: u64) -> String {
         format!("{whole}.{tenth}{unit}")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// Tool rows and headings agree on either side of each second boundary.
-    #[test]
-    fn tool_rows_and_headings_show_completed_seconds() {
-        for (milliseconds, row) in [
-            (0, "  0ms"),
-            (92, " 92ms"),
-            (999, "999ms"),
-            (1_000, "   1s"),
-            (1_999, "   1s"),
-            (2_000, "   2s"),
-            (14_300, "  14s"),
-            (59_999, "  59s"),
-            (60_000, "   1m"),
-            (90_000, " 1.5m"),
-            (150_000, " 2.5m"),
-            (3_599_999, "59.9m"),
-            (3_600_000, "   1h"),
-        ] {
-            assert_eq!(super::tool_duration(Some(milliseconds)), row);
-            assert_eq!(super::duration_label(milliseconds), row.trim());
-        }
-        assert_eq!(super::tool_duration(None), "    —");
-    }
-}

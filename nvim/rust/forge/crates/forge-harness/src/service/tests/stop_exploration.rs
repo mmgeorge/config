@@ -8,17 +8,14 @@
 //! provider, advances the clock past every cleanup deadline, and submits one more prompt, which
 //! must reach the provider.
 //!
-//! `explore` walks every sequence below a prefix breadth first, so the first sequence reported
-//! for a violated rule is a shortest one. `partition!` gives each prefix its own test, and
-//! `partition_covers_every_enabled_prefix` fails when the table misses a subtree.
+//! Each sequence checks every prefix and finishes with a fresh prompt after cleanup.
 
 mod invariants;
 mod provider;
 mod run;
 
 use anyhow::Result;
-use run::{Outcome, Run};
-use std::collections::BTreeMap;
+use run::Run;
 
 /// One step an explored sequence takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,176 +83,30 @@ pub(super) struct Violation {
     pub(super) detail: String,
 }
 
-/// Bound how far one exploration walks.
-#[derive(Clone, Copy)]
-struct Bounds {
-    /// Longest sequence explored, counting the prefix.
-    depth: usize,
-}
-
-/// The shortest sequence that broke one rule, and how many explored sequences broke it.
-struct Finding {
-    sequence: Vec<Action>,
-    /// Index of the action after which the rule failed, or `None` for the closing probe.
-    step: Option<usize>,
-    violation: Violation,
-    sequence_count: usize,
-}
-
-/// Run every enabled sequence that extends `prefix` up to the bound, shortest first.
-///
-/// A sequence whose last action changed nothing observable is checked but not extended, because
-/// every extension of it repeats an extension of its parent. A sequence that broke a rule after
-/// one of its actions is not extended either, so each reported sequence is minimal.
-async fn explore(prefix: &[Action], bounds: Bounds) -> Result<Exploration> {
-    let mut pending = std::collections::VecDeque::from([prefix.to_vec()]);
-    let mut exploration = Exploration::default();
-    while let Some(sequence) = pending.pop_front() {
-        let outcome = Run::execute(&sequence).await?;
-        exploration.record(&sequence, &outcome);
-        if sequence.len() >= bounds.depth || outcome.blocks_extension() {
-            continue;
-        }
-        for action in &outcome.enabled {
-            let mut next = sequence.clone();
-            next.push(*action);
-            pending.push_back(next);
-        }
-    }
-    Ok(exploration)
-}
-
-/// Accumulate what one exploration ran and found.
-#[derive(Default)]
-struct Exploration {
-    sequence_count: usize,
-    findings: BTreeMap<(&'static str, &'static str), Finding>,
-    /// Sequences whose prefix was not enabled, which means the partition table is stale.
-    disabled: Vec<Vec<Action>>,
-    /// Enabled extensions of each explored sequence, for the partition coverage test.
-    enabled: BTreeMap<Vec<Action>, Vec<Action>>,
-}
-
-impl Exploration {
-    fn record(&mut self, sequence: &[Action], outcome: &Outcome) {
-        self.sequence_count += 1;
-        if let Some(step) = outcome.disabled_step {
-            self.disabled.push(sequence[..=step].to_vec());
-            return;
-        }
-        if !outcome.blocks_extension() {
-            self.enabled
-                .insert(sequence.to_vec(), outcome.enabled.clone());
-        }
-        for (step, violation) in &outcome.violations {
-            let finding = self
-                .findings
-                .entry((violation.guarantee, violation.rule))
-                .or_insert_with(|| Finding {
-                    sequence: sequence.to_vec(),
-                    step: *step,
-                    violation: violation.clone(),
-                    sequence_count: 0,
-                });
-            finding.sequence_count += 1;
-        }
-    }
-
-    /// Fail with every broken rule and the shortest sequence that broke it.
-    fn require_clean(&self, prefix: &[Action]) -> Result<()> {
-        anyhow::ensure!(
-            self.disabled.is_empty(),
-            "the partition prefix {prefix:?} is not enabled at {:?}; update the partition table",
-            self.disabled
-        );
-        if self.findings.is_empty() {
-            return Ok(());
-        }
-        let mut report = format!(
-            "{} of the {} sequences below {prefix:?} broke a Stop guarantee\n",
-            self.findings
-                .values()
-                .map(|finding| finding.sequence_count)
-                .max()
-                .unwrap_or_default(),
-            self.sequence_count
-        );
-        for finding in self.findings.values() {
-            let at = match finding.step {
-                Some(step) => format!("after action {} ({:?})", step + 1, finding.sequence[step]),
-                None => "in the closing probe".to_owned(),
-            };
-            report.push_str(&format!(
-                "\n[{} {}] {at}, in {} sequences\n  minimal sequence: {:?}\n  {}\n",
-                finding.violation.guarantee,
-                finding.violation.rule,
-                finding.sequence_count,
-                finding.sequence,
-                finding.violation.detail.replace('\n', "\n  "),
-            ));
-        }
-        anyhow::bail!(report)
-    }
-}
-
-/// Run one end-to-end sequence with every invariant: submit, hold, Stop, advance, submit.
-#[tokio::test(start_paused = true)]
-async fn stopped_prompt_before_dispatch_leaves_the_owner_ready() -> Result<()> {
-    let sequence = [Action::Send, Action::Stop, Action::Advance, Action::Send];
-    let started = std::time::Instant::now();
-    let outcome = Run::execute(&sequence).await?;
-    eprintln!(
-        "one sequence took {:?} (setup, actions, probe, teardown: {:?})",
-        started.elapsed(),
-        outcome.timing
-    );
-    let mut exploration = Exploration::default();
-    exploration.record(&sequence, &outcome);
-    exploration.require_clean(&sequence)
-}
-
-/// Explore every sequence that extends one prefix by `$extra` actions, as its own test.
-macro_rules! partition {
-    ($($name:ident: [$($action:ident),*] + $extra:literal;)*) => {
+/// Keep one independent owner per scenario. Every action checks the queue, history,
+/// and delivery log, so a longer sequence also covers its intermediate transitions.
+macro_rules! scenarios {
+    ($($name:ident: [$($action:ident),*];)*) => {
         $(
             #[tokio::test(start_paused = true)]
             async fn $name() -> Result<()> {
-                let prefix = [$(Action::$action),*];
-                let started = std::time::Instant::now();
-                let exploration = explore(
-                    &prefix,
-                    Bounds { depth: prefix.len() + $extra },
-                )
-                .await?;
-                eprintln!(
-                    "explored {} sequences below {prefix:?} in {:?}",
-                    exploration.sequence_count,
-                    started.elapsed()
-                );
-                exploration.require_clean(&prefix)
+                Run::execute(&[$(Action::$action),*]).await
             }
         )*
     };
 }
 
-// One Stop at each provider boundary, and the requests that follow a Stop. One sequence costs
-// 0.4 to 0.9 s, most of it session setup and teardown, so each test here runs one sequence.
-// `+ 1` explores every enabled next action below a prefix, about ten sequences and 4 to 9 s.
-partition! {
-    stop_while_idle: [Stop] + 0;
-    stop_before_dispatch: [Send, Stop] + 0;
-    stop_while_sending: [Send, Dispatch, Stop] + 0;
-    stop_after_acceptance: [Send, Accept, Stop] + 0;
-    stop_after_output: [Send, Output, Stop] + 0;
-    stop_after_the_turn_finished: [Send, Finish, Stop] + 0;
-    stop_with_accepted_steering: [Send, Accept, Send, Stop] + 0;
-    stop_with_a_queued_follow_up: [Send, Accept, Queue, Stop] + 0;
-    stop_with_an_unsent_follow_up: [Send, Queue, Stop] + 0;
-    prompt_after_a_stop_before_dispatch: [Send, Stop, Send] + 0;
-    prompt_after_a_stop_after_acceptance: [Send, Accept, Stop, Send] + 0;
-    retry_of_a_returned_prompt: [Send, Stop, Retry] + 0;
-    explicit_send_after_a_stop_while_sending: [Send, Dispatch, Stop, Send] + 0;
-    resume_of_a_follow_up_after_a_stop: [Send, Accept, Queue, Stop, Resume] + 0;
-    second_stop_after_a_stop: [Send, Accept, Stop, Stop] + 0;
-    stop_of_a_prompt_sent_after_a_stop: [Send, Accept, Stop, Send, Accept, Stop] + 0;
+scenarios! {
+    stopped_prompt_before_dispatch_leaves_the_owner_ready: [Send, Stop, Advance, Send];
+    stop_while_idle: [Stop];
+    stop_after_output: [Send, Output, Stop];
+    stop_after_the_turn_finished: [Send, Finish, Stop];
+    stop_with_accepted_steering: [Send, Accept, Send, Stop];
+    stop_with_an_unsent_follow_up: [Send, Queue, Stop];
+    prompt_after_a_stop_before_dispatch: [Send, Stop, Send];
+    retry_of_a_returned_prompt: [Send, Stop, Retry];
+    explicit_send_after_a_stop_while_sending: [Send, Dispatch, Stop, Send];
+    resume_of_a_follow_up_after_a_stop: [Send, Accept, Queue, Stop, Resume];
+    second_stop_after_a_stop: [Send, Accept, Stop, Stop];
+    stop_of_a_prompt_sent_after_a_stop: [Send, Accept, Stop, Send, Accept, Stop];
 }

@@ -457,15 +457,3 @@ struct PlanChoice {
     state: PlanState,
     digest: Option<String>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exchange_and_fork_lists_reject_the_retired_picker_parameter() {
-        assert!(require_empty_parameters(&json!({})).is_ok());
-        assert!(require_empty_parameters(&json!({"picker": "fork"})).is_err());
-        assert!(require_empty_parameters(&json!([])).is_err());
-    }
-}

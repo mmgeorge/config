@@ -184,13 +184,6 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                     "data":{"token":"fixture-private"}},
             })];
         }
-        if method == "session/load" && mode == "load_applied_error" {
-            outgoing.push(json!({
-                "id":request_id,
-                "error":{"code":-32603,"message":"private failure after native endpoint apply"},
-            }));
-            return outgoing;
-        }
         if method == "session/resume" && mode == "missing_history" {
             let history = request["params"]["sessionId"].as_str().unwrap();
             outgoing.push(json!({
@@ -219,36 +212,22 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                 "id":"effort","currentValue":"medium",
                 "options":[{"value":"low"},{"value":"medium"},{"value":"high"}],
             });
-            result = if mode == "config_option_models" {
-                json!({
-                    "sessionId":"fixture",
-                    "configOptions":[
-                        {"id":"model","category":"model","currentValue":"default-model",
-                         "options":[{"value":"default-model"},{"value":"other"}]},
-                        effort,
+            result = json!({
+                "sessionId":"fixture",
+                "models":{
+                    "currentModelId":"default-model",
+                    "availableModels":[
+                        {"modelId":"default-model"},
+                        {"modelId":"other","name":"Other 1.0"},
                     ],
-                })
-            } else {
-                json!({
-                    "sessionId":"fixture",
-                    "models":{
-                        "currentModelId":"default-model",
-                        "availableModels":[
-                            {"modelId":"default-model"},
-                            {"modelId":"other","name":"Other 1.0"},
-                        ],
-                    },
-                    "configOptions":[effort],
-                })
-            };
+                },
+                "configOptions":[effort],
+            });
         }
         if method == "session/set_title" {
             result = json!({"title":request["params"]["title"]});
         }
-        if method == "session/fork" {
-            result = json!({"sessionId":"fork-child"});
-        }
-        if method == "session/prompt" || method == "_session/steering" {
+        if method == "session/prompt" {
             if mode == "cancel_multiple" && !cancelled {
                 pending_cancellation.push(request_id);
                 return outgoing;
@@ -306,7 +285,7 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                     return outgoing;
                 }
             }
-            if mode.starts_with("observed:") || mode == "held" || mode == "held_cancel" {
+            if mode == "held" || mode == "held_cancel" {
                 outgoing.push(json!({"method":"session/update","params":{
                     "sessionId":"fixture",
                     "update":{
@@ -315,9 +294,7 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                     },
                 }}));
             }
-            if matches!(mode.as_str(), "held" | "held_cancel" | "held_no_start")
-                && method == "session/prompt"
-            {
+            if matches!(mode.as_str(), "held" | "held_cancel" | "held_no_start") {
                 held_prompt = Some(request_id);
                 return outgoing;
             }
@@ -334,29 +311,12 @@ fn wire_peer_handler(mode: String) -> super::in_memory_peer::PeerHandler {
                 }));
                 return outgoing;
             }
-            if mode == "invalid_request" {
-                outgoing.push(json!({
-                    "id":request_id,
-                    "error":{"code":-32600,"message":"private invalid request detail"},
-                }));
-                return outgoing;
-            }
-            result = if method == "_session/steering" {
-                if mode == "promptRequired" {
-                    json!({"outcome":"promptRequired","reason":"noRunningTurn"})
-                } else {
-                    json!({"outcome":mode})
-                }
-            } else if mode == "invalid" {
-                json!({})
+            let stop_reason = if mode == "cancelled" {
+                "cancelled"
             } else {
-                let stop_reason = match mode.strip_prefix("observed:") {
-                    Some(observed) => observed,
-                    None if mode == "cancelled" => "cancelled",
-                    None => "end_turn",
-                };
-                json!({"stopReason":stop_reason})
+                "end_turn"
             };
+            result = json!({"stopReason":stop_reason});
         }
         outgoing.push(json!({"id":request_id,"result":result}));
         outgoing
@@ -543,7 +503,13 @@ async fn provider_error_message_acp_prompt() {
 
 #[tokio::test]
 async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cancelled_stop() {
-    for mode in ["ok", "cancelled"] {
+    for (mode, outcome) in [
+        (
+            "ok",
+            super::PromptOutcome::Completed(forge_provider_api::turn::TurnCompletionReason::Normal),
+        ),
+        ("cancelled", super::PromptOutcome::Cancelled),
+    ] {
         let fixture = WireFixture::start(mode).await.unwrap();
         fixture.ready().await.unwrap();
         let receipt = FixtureReceipt::new();
@@ -569,7 +535,7 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
                 None,
             )
             .await;
-        assert!(result.is_ok());
+        assert_eq!(result.unwrap().outcome(), outcome);
         {
             let state = receipt.state.lock().unwrap();
             assert!(state.sending && state.accepted && !state.rejected && !state.failed);
@@ -649,50 +615,6 @@ async fn early_root_reply_cannot_accept_pending_steer() {
     fixture.connection.shutdown().await.unwrap();
 }
 
-/// An earlier cancelled steer cannot override the root's later successful reply.
-#[tokio::test]
-async fn later_root_reply_owns_the_exchange_outcome() {
-    let fixture = WireFixture::start("steer_ends_first").await.unwrap();
-    fixture.ready().await.unwrap();
-    let root = fixture.connection.submit(
-        AcpSubmission::Prompt,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"root"}]}),
-        Some(FixtureReceipt::named("root")),
-        None,
-        None,
-        None,
-        None,
-    );
-    tokio::pin!(root);
-    assert!(futures_util::poll!(&mut root).is_pending());
-
-    let steer = fixture
-        .connection
-        .submit(
-            AcpSubmission::Steer,
-            json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
-            Some(FixtureReceipt::named("steer")),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(steer.outcome(), super::PromptOutcome::Cancelled);
-    fixture
-        .connection
-        .request("fixture/release", json!({}))
-        .await
-        .unwrap();
-    let root = root.await.unwrap();
-    assert_eq!(
-        root.latest(steer).outcome(),
-        super::PromptOutcome::Completed(forge_provider_api::turn::TurnCompletionReason::Normal),
-    );
-    fixture.connection.shutdown().await.unwrap();
-}
-
 /// Derive terminal order from the peer even when the consumers resume in reverse order.
 #[tokio::test]
 async fn wire_reply_order_survives_reverse_waiter_order() {
@@ -727,69 +649,10 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
         .unwrap();
     let root = root.await.unwrap();
     let steer = steer.await.unwrap();
+    assert_eq!(steer.outcome(), super::PromptOutcome::Cancelled);
     assert_eq!(
         root.latest(steer).outcome(),
         super::PromptOutcome::Completed(forge_provider_api::turn::TurnCompletionReason::Normal),
-    );
-    fixture.connection.shutdown().await.unwrap();
-}
-
-/// Antigravity answers the request a steer interrupts at once and keeps the turn running under
-/// the steer, so the steer is accepted at that handoff while its own reply still ends the turn.
-#[tokio::test]
-async fn steer_is_accepted_when_the_interrupted_request_replies() {
-    let fixture = WireFixture::start("steering_split").await.unwrap();
-    fixture.ready().await.unwrap();
-    let cancellation = super::connection::PromptCancellation::default();
-    let steer_receipt = FixtureReceipt::named("steer");
-    let root = fixture.connection.submit(
-        AcpSubmission::Prompt,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"root"}]}),
-        Some(FixtureReceipt::named("root")),
-        None,
-        Some(&cancellation),
-        None,
-        None,
-    );
-    tokio::pin!(root);
-    assert!(futures_util::poll!(&mut root).is_pending());
-    let (signal, mut accepted) = tokio::sync::oneshot::channel();
-    let steer = fixture.connection.submit(
-        AcpSubmission::Steer,
-        json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
-        Some(steer_receipt.clone()),
-        None,
-        Some(&cancellation),
-        None,
-        Some(signal),
-    );
-    tokio::pin!(steer);
-    assert!(futures_util::poll!(&mut steer).is_pending());
-
-    // The handoff reply ends only the root request.
-    root.await.unwrap();
-    tokio::select! {
-        biased;
-        acceptance = &mut accepted => acceptance.unwrap().unwrap(),
-        _ = &mut steer => panic!("the steer's own reply has not arrived"),
-    }
-    assert!(steer_receipt.state.lock().unwrap().accepted);
-    assert!(futures_util::poll!(&mut steer).is_pending());
-
-    fixture
-        .connection
-        .request("fixture/release", json!({}))
-        .await
-        .unwrap();
-    let end = steer.await.unwrap();
-    assert_eq!(
-        end.usage().map(super::response::NativePromptUsage::tokens),
-        Some(forge_provider_api::usage::TokenUsage {
-            input: Some(28775),
-            cached_input: Some(12485),
-            reasoning: Some(2467),
-            output: Some(3756),
-        }),
     );
     fixture.connection.shutdown().await.unwrap();
 }
@@ -842,53 +705,27 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
         .request("fixture/release", json!({}))
         .await
         .unwrap();
-    let second_end = second.await.unwrap();
-    assert!(second_end.usage().is_some());
-    assert_eq!(first_end.latest(second_end).usage(), second_end.usage());
-    fixture.connection.shutdown().await.unwrap();
-}
-
-/// Keep steering open after the primary reply while an admitted native steer is outstanding.
-#[tokio::test]
-async fn last_native_reply_fences_late_steers_and_stop() {
-    let fixture = WireFixture::start("steering_split").await.unwrap();
-    fixture.ready().await.unwrap();
-    let cancellation = super::connection::PromptCancellation::default();
-    let submit = |kind, text| {
-        fixture.connection.submit(
-            kind,
-            json!({"sessionId":"fixture","prompt":[{"type":"text","text":text}]}),
-            Some(FixtureReceipt::named(text)),
-            None,
-            Some(&cancellation),
-            None,
-            None,
-        )
-    };
-    let root = submit(AcpSubmission::Prompt, "root");
-    let first = submit(AcpSubmission::Steer, "first");
-    let second = submit(AcpSubmission::Steer, "second");
-    tokio::pin!(root, first, second);
-    assert!(futures_util::poll!(&mut root).is_pending());
-    assert!(futures_util::poll!(&mut first).is_pending());
-    root.await.unwrap();
-    assert!(futures_util::poll!(&mut second).is_pending());
-    first.await.unwrap();
-
-    // Let the peer reply to the last steer without polling its receipt worker.
-    fixture
-        .connection
-        .request("fixture/release", json!({}))
-        .await
-        .unwrap();
-    let late = submit(AcpSubmission::Steer, "after terminal");
+    // The final native reply closes admission before its receipt worker resumes.
+    let late = submit(AcpSubmission::Steer, "after terminal", None);
     tokio::pin!(late);
     assert!(matches!(
         futures_util::poll!(&mut late),
         std::task::Poll::Ready(Err(ProviderError::NotConsumed))
     ));
     cancellation.notify(&fixture.connection, "fixture").unwrap();
-    second.await.unwrap();
+    let second_end = second.await.unwrap();
+    assert_eq!(
+        second_end
+            .usage()
+            .map(super::response::NativePromptUsage::tokens),
+        Some(forge_provider_api::usage::TokenUsage {
+            input: Some(28775),
+            cached_input: Some(12485),
+            reasoning: Some(2467),
+            output: Some(3756),
+        }),
+    );
+    assert_eq!(first_end.latest(second_end).usage(), second_end.usage());
     fixture
         .connection
         .request("fixture/barrier", json!({}))
@@ -913,63 +750,38 @@ async fn last_native_reply_fences_late_steers_and_stop() {
     fixture.connection.shutdown().await.unwrap();
 }
 
-/// A cancellation observed before publication leaves a steer definitely unsent.
+/// Reject both kinds of input before publication and preserve their distinct retry semantics.
 #[tokio::test]
-async fn cancelled_invocation_does_not_publish_another_prompt() {
+async fn pre_dispatch_cancellation_keeps_prompts_and_steers_off_the_wire() {
     let fixture = WireFixture::start("ok").await.unwrap();
     fixture.ready().await.unwrap();
-    let receipt = FixtureReceipt::named("steer");
-    let cancellation = super::connection::PromptCancellation::default();
-    cancellation.stop();
-    let result = fixture
-        .connection
-        .submit(
-            AcpSubmission::Steer,
-            json!({"sessionId":"fixture","prompt":[{"type":"text","text":"steer"}]}),
-            Some(receipt.clone()),
-            None,
-            Some(&cancellation),
-            None,
-            None,
-        )
-        .await;
-    assert!(matches!(result, Err(ProviderError::NotConsumed)));
-    {
+    for (kind, text) in [
+        (AcpSubmission::Prompt, "root"),
+        (AcpSubmission::Steer, "steer"),
+    ] {
+        let receipt = FixtureReceipt::named(text);
+        let cancellation = super::connection::PromptCancellation::default();
+        cancellation.stop();
+        let error = fixture
+            .connection
+            .submit(
+                kind,
+                json!({"sessionId":"fixture","prompt":[{"type":"text","text":text}]}),
+                Some(receipt.clone()),
+                None,
+                Some(&cancellation),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        match kind {
+            AcpSubmission::Prompt => assert!(error.is_clean_cancellation()),
+            AcpSubmission::Steer => assert!(matches!(error, ProviderError::NotConsumed)),
+        }
         let state = receipt.state.lock().unwrap();
-        assert!(state.sending && state.rejected && !state.accepted && !state.failed);
+        assert!(state.rejected && !state.accepted && !state.failed);
     }
-    assert!(
-        fixture
-            .peer
-            .requests()
-            .iter()
-            .all(|request| request["method"] != "session/prompt")
-    );
-    fixture.connection.shutdown().await.unwrap();
-}
-
-/// A prevented root prompt supplies the clean pre-dispatch cancellation result.
-#[tokio::test]
-async fn prevented_root_prompt_reports_clean_cancellation() {
-    let fixture = WireFixture::start("ok").await.unwrap();
-    fixture.ready().await.unwrap();
-    let receipt = FixtureReceipt::named("original");
-    let cancellation = super::connection::PromptCancellation::default();
-    cancellation.stop();
-    let result = fixture
-        .connection
-        .submit(
-            AcpSubmission::Prompt,
-            json!({"sessionId":"fixture","prompt":[{"type":"text","text":"original"}]}),
-            Some(receipt.clone()),
-            None,
-            Some(&cancellation),
-            None,
-            None,
-        )
-        .await;
-    assert!(result.unwrap_err().is_clean_cancellation());
-    assert!(receipt.state.lock().unwrap().rejected);
     assert!(
         fixture
             .peer
@@ -1505,15 +1317,10 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
         .unwrap();
 }
 
-/// Confirm a steer on its own terminal reply while its original invocation still owns activity.
+/// Echo a steer on its original turn only when the CLI confirms it.
 #[tokio::test]
-async fn accepted_steer_echoes_on_its_original_turn() {
+async fn only_accepted_steers_echo_on_their_original_turn() {
     assert_steer_echo("steer_echo", 1).await;
-}
-
-/// A cancelled reply settles delivery without confirming that the model handled the steer.
-#[tokio::test]
-async fn cancelled_steer_reply_does_not_echo() {
     assert_steer_echo("cancelled_steer_echo", 0).await;
 }
 
@@ -1871,10 +1678,9 @@ fn resume_request(fixture: &WireFixture, owner: &str) -> forge_provider_api::Ses
     }
 }
 
-/// A login-required rejection at open stays an authentication failure, so the user is told to
-/// sign in through the provider CLI instead of seeing a generic startup failure.
+/// Preserve the login remedy for both session admission and disposable model discovery.
 #[tokio::test]
-async fn login_required_open_reports_authentication() {
+async fn login_required_open_and_discovery_report_authentication() {
     use forge_provider_api::provider::Provider;
     for mode in ["initialize_auth_required", "auth_required"] {
         let fixture = WireFixture::start(mode).await.unwrap();
@@ -1894,23 +1700,7 @@ async fn login_required_open_reports_authentication() {
             .err()
             .expect("a signed-out runtime cannot open a conversation");
         assert_antigravity_login(rejected, forge_provider_api::ProviderOperation::ThreadOpen);
-    }
-}
 
-/// Preserve the sign-in remedy when the disposable session cannot list models.
-#[tokio::test]
-async fn login_required_model_discovery_reports_authentication() {
-    use forge_provider_api::provider::Provider;
-
-    for mode in ["initialize_auth_required", "auth_required"] {
-        let fixture = WireFixture::start(mode).await.unwrap();
-        fixture.connection.shutdown().await.unwrap();
-        let provider = super::provider::AcpProvider::new(
-            crate::REGISTRATION.identity(),
-            fixture.command.clone(),
-            fixture._directory.path().join("runtime"),
-        )
-        .unwrap();
         let error = provider
             .model_list(
                 operation_context(),

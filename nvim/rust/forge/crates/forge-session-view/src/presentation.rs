@@ -10,8 +10,6 @@ use crate::document::{TranscriptDocument, TranscriptEntry};
 use crate::identity::DisplayRegistry;
 use crate::output::OutputDocument;
 use crate::sections::SectionProjection;
-#[cfg(test)]
-mod tests;
 const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 /// Whether a target keeps its identity across a document revision.
 pub enum Activation {

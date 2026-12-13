@@ -276,22 +276,3 @@ impl Endpoint {
         later
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cloned_coverage_shares_the_tree_until_update() {
-        let mut index = IntervalCoverage::default();
-        index.insert(0, 4);
-        let retained = index.clone();
-        assert!(Arc::ptr_eq(
-            index.root.as_ref().unwrap(),
-            retained.root.as_ref().unwrap()
-        ));
-        index.insert(2, 8);
-        assert_eq!(index.covered(), 8);
-        assert_eq!(retained.covered(), 4);
-    }
-}

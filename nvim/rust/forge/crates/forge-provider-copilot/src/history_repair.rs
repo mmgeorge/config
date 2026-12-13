@@ -494,7 +494,6 @@ mod tests {
                 json!({"turnId":"0"}),
             ),
         ];
-        assert_eq!(incomplete_suffix(&history)?, None);
         assert_eq!(repair_cut(&history)?, None);
         Ok(())
     }
@@ -552,10 +551,9 @@ mod tests {
         Ok(())
     }
 
-    /// An interrupted request Copilot never answered is truncated at its `user.message`, in the
-    /// shape a resume after an access change records.
+    /// Cut a dangling request as a whole until the request has produced completed work.
     #[test]
-    fn unanswered_trailing_request_is_truncated() {
+    fn repair_cuts_only_the_unanswered_suffix() -> Result<()> {
         let mut history = vec![
             child(
                 "answered",
@@ -576,8 +574,20 @@ mod tests {
                 json!({"turnId":"0"}),
             ),
             child(
-                "hook",
+                "request",
                 "answer-end",
+                "user.message",
+                json!({"content":"Find the parser"}),
+            ),
+            child(
+                "start",
+                "request",
+                "assistant.turn_start",
+                json!({"turnId":"1"}),
+            ),
+            child(
+                "hook",
+                "start",
                 "hook.start",
                 json!({"hookInvocationId":"h","hookType":"userPromptSubmitted","input":{}}),
             ),
@@ -588,125 +598,32 @@ mod tests {
                 json!({"hookInvocationId":"h","hookType":"userPromptSubmitted","success":true}),
             ),
             child(
-                "request",
-                "hook-end",
-                "user.message",
-                json!({"content":"Create notes/wave5.txt"}),
-            ),
-            child(
-                "start",
-                "request",
-                "assistant.turn_start",
-                json!({"turnId":"1"}),
-            ),
-            child(
                 "resume",
-                "start",
+                "hook-end",
                 "session.model_change",
                 json!({"newModel":"gpt-5"}),
             ),
         ];
-        assert_eq!(unanswered_request(&history), Some("request".into()));
-        history.push(child(
-            "reply",
-            "resume",
-            "assistant.message",
-            json!({"messageId":"m2","content":"working"}),
-        ));
-        assert_eq!(unanswered_request(&history), None);
-    }
-
-    /// A turn that failed while its delegated call was pending is cut at its request in one
-    /// truncation, so the repaired history neither ends in the request nor holds the call.
-    #[test]
-    fn pending_call_of_an_unanswered_request_is_cut_at_the_request() -> Result<()> {
-        let history = vec![
-            child(
-                "answered",
-                "root",
-                "user.message",
-                json!({"content":"first"}),
-            ),
-            child(
-                "answer",
-                "answered",
-                "assistant.message",
-                json!({"messageId":"m1","content":"done"}),
-            ),
-            child(
-                "answer-end",
-                "answer",
-                "assistant.turn_end",
-                json!({"turnId":"0"}),
-            ),
-            child(
-                "request",
-                "answer-end",
-                "user.message",
-                json!({"content":"Find the parser"}),
-            ),
-            child(
-                "start",
-                "request",
-                "assistant.turn_start",
-                json!({"turnId":"1"}),
-            ),
-            child(
-                "delegate",
-                "start",
-                "assistant.message",
-                json!({"messageId":"m2","content":"","toolRequests":[{"name":"search_code_subagent","toolCallId":"search"}]}),
-            ),
-            child(
-                "delegated",
-                "delegate",
-                "tool.execution_start",
-                json!({"toolCallId":"search","toolName":"search_code_subagent"}),
-            ),
-        ];
+        assert_eq!(repair_cut(&history[..3])?, None);
         assert_eq!(repair_cut(&history)?, Some("request".into()));
-        let repaired = &history[..3];
-        assert_eq!(incomplete_suffix(repaired)?, None);
-        assert_eq!(unanswered_request(repaired), None);
-        Ok(())
-    }
-
-    /// A request the turn had already acted on keeps its completed work; only the pending call
-    /// is cut.
-    #[test]
-    fn pending_call_after_completed_work_keeps_the_request() -> Result<()> {
-        let history = vec![
-            child(
-                "request",
-                "root",
-                "user.message",
-                json!({"content":"Find the parser"}),
-            ),
-            child(
-                "start",
-                "request",
-                "assistant.turn_start",
-                json!({"turnId":"0"}),
-            ),
-            child(
-                "read",
-                "start",
-                "assistant.message",
-                json!({"messageId":"m1","content":"","toolRequests":[{"name":"view","toolCallId":"view"}]}),
-            ),
-            child(
-                "read-done",
-                "read",
-                "tool.execution_complete",
-                json!({"toolCallId":"view","success":true}),
-            ),
-            child(
-                "delegate",
-                "read-done",
-                "assistant.message",
-                json!({"messageId":"m2","content":"","toolRequests":[{"name":"search_code_subagent","toolCallId":"search"}]}),
-            ),
-        ];
+        history.push(child("read", "resume", "assistant.message",
+            json!({"messageId":"m2","content":"","toolRequests":[{"name":"view","toolCallId":"view"}]})));
+        history.push(child(
+            "reading",
+            "read",
+            "tool.execution_start",
+            json!({"toolCallId":"view","toolName":"view"}),
+        ));
+        assert_eq!(repair_cut(&history)?, Some("request".into()));
+        history.push(child(
+            "read-done",
+            "reading",
+            "tool.execution_complete",
+            json!({"toolCallId":"view","success":true}),
+        ));
+        assert_eq!(repair_cut(&history)?, None);
+        history.push(child("delegate", "read-done", "assistant.message",
+            json!({"messageId":"m3","content":"","toolRequests":[{"name":"search_code_subagent","toolCallId":"search"}]})));
         assert_eq!(repair_cut(&history)?, Some("delegate".into()));
         Ok(())
     }

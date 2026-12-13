@@ -145,7 +145,14 @@ mod tests {
                         .into_owned(),
                 },
             ])));
+        let outside = temporary.path().join("outside");
+        std::fs::create_dir_all(&outside)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("linked"))?;
+        #[cfg(windows)]
+        junction::create(&outside, root.join("linked"))?;
         for outside in [
+            root.join("linked/plan.md"),
             root.join("../other/plan.md"),
             root.join("../../config.json"),
             workspace.join("session-state/current-sibling/plan.md"),
@@ -161,34 +168,6 @@ mod tests {
             }]))
         );
         assert!(!directory.approves(&request(Vec::new())));
-        Ok(())
-    }
-
-    #[test]
-    fn session_storage_rejects_symlink_escape() -> std::io::Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().join("current");
-        let outside = temporary.path().join("outside");
-        std::fs::create_dir_all(&root)?;
-        std::fs::create_dir_all(&outside)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, root.join("linked"))?;
-        #[cfg(windows)]
-        junction::create(&outside, root.join("linked"))?;
-        let directory = SessionDirectory {
-            root: dunce::canonicalize(&root)?,
-            workspace: dunce::canonicalize(temporary.path())?,
-        };
-        let request = PermissionRequest {
-            id: "permission".into(),
-            provider: crate::REGISTRATION.identity(),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![PermissionTarget::Write {
-                path: root.join("linked/plan.md").to_string_lossy().into_owned(),
-            }],
-        };
-        assert!(!directory.approves(&request));
         Ok(())
     }
 }

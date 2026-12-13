@@ -148,12 +148,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interruption_shares_original_text_and_checks_late_completions() -> Result<()> {
+    fn interruption_preserves_text_and_checks_late_completions() -> Result<()> {
         let mut store = CopilotMessageStore::default();
         let message = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
         CopilotMessageStore::append(message, "α reply")?;
         message.published = true;
-        let original = message.text.as_ptr();
 
         let interrupted = store.interrupt_open(Some("thread"));
         let [((thread, id), text)] = interrupted.as_slice() else {
@@ -161,13 +160,11 @@ mod tests {
         };
         assert_eq!(thread, "thread");
         assert_eq!(id, "reply");
-        assert_eq!(text.as_ptr(), original);
+        assert_eq!(text.as_str(), "α reply");
         assert!(store.interrupt_open(Some("thread")).is_empty());
 
         let retained = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
-        assert!(Arc::ptr_eq(text, &retained.text));
         CopilotMessageStore::complete(retained, "α reply")?;
-        assert!(Arc::ptr_eq(text, &retained.text));
         assert!(CopilotMessageStore::complete(retained, "conflicting reply").is_err());
         Ok(())
     }

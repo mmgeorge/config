@@ -806,189 +806,159 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-    /// Keep a displayable RPC rejection separate from its typed classification.
+    /// Classify a refusal by both the request and native code, exposing only its message.
     #[test]
-    fn startup_diagnostic_codex_rpc_rejection() {
-        let error = decode_result(
-            &json!({"error":{"code":-32602,"message":"Working directory does not exist","data":"secret-marker"}}),
-            ProviderOperation::ThreadOpen,
-            "thread/start",
-        )
-        .unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("Working directory does not exist"), "{text}");
-        assert!(!text.contains("secret-marker"), "{text}");
-        assert!(matches!(error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::Rejected));
-    }
-
-    #[test]
-    fn mcp_discovery_rejection_preserves_the_native_message() {
-        let error = decode_result(
-            &json!({"id": 17, "error": {
-                "code": -32602,
-                "message": "invalid MCP configuration",
-                "data": "private-native-payload"
-            }}),
-            ProviderOperation::McpList,
-            "mcpServerStatus/list",
-        )
-        .unwrap_err();
-        assert_eq!(error.message(), Some("invalid MCP configuration"));
-        assert!(!error.to_string().contains("private-native-payload"));
-        assert!(matches!(error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::Rejected));
-    }
-
-    /// Prove a native writer rejection settles preparation without leaving cleanup work.
-    #[test]
-    fn active_writer_conflict_has_unchanged_preparation_evidence() {
-        for (method, operation) in [
-            ("thread/resume", ProviderOperation::ThreadOpen),
-            ("thread/fork", ProviderOperation::ThreadFork),
-        ] {
-            let message = "thread private-native-id already has an active writer";
-            let error = decode_result(
-                &json!({"id":17,"error":{"code":-32600,"message":message,"data":"payload-marker"}}),
-                operation,
-                method,
-            )
-            .unwrap_err();
-            assert_eq!(error.message(), Some(message));
-            assert_eq!(error.to_string().matches(message).count(), 1);
-            assert!(!format!("{error:?} {error}").contains("payload-marker"));
-            let ProviderError::Failure { failure, .. } = error else {
-                panic!("writer rejection must retain its typed cause");
-            };
-            assert_eq!(failure.operation(), operation);
-            assert_eq!(failure.kind(), ProviderFailureKind::ResourceConflict);
-            assert_eq!(
-                failure.phase(),
-                forge_provider_api::ProviderPhase::Preparation
-            );
-            assert_eq!(
-                failure.disposition(),
-                forge_provider_api::FailureDisposition::Unchanged
-            );
-        }
-    }
-
-    /// A resume of a thread Codex never saved is the one failure that opens a new thread.
-    ///
-    /// A Stop that ended the app-server during a thread's first turn left an id with no
-    /// rollout, and every later open of that session failed with this response.
-    #[test]
-    fn only_a_missing_rollout_lets_a_resume_open_a_new_thread() {
-        let resume = |message: &str| {
-            decode_result(
-                &json!({"id":17,"error":{"code":-32600,"message":message}}),
-                ProviderOperation::ThreadOpen,
-                "thread/resume",
-            )
-            .unwrap_err()
+    fn rpc_errors_preserve_operation_and_bound_recovery() {
+        use ProviderFailureKind::{Protocol, Rejected, ResourceConflict, SessionMissing, Unknown};
+        use ProviderOperation::{McpList, ThreadFork, ThreadOpen, TurnStart, UsageRead};
+        use forge_provider_api::{
+            FailureDisposition::{Uncertain, Unchanged},
+            ProviderPhase::{Observation, Preparation},
         };
-        assert!(super::super::provider::lacks_saved_conversation(&resume(
-            "no rollout found for thread id 01a22c6c-0000-7000-8000-000000000000"
-        )));
-        assert!(!super::super::provider::lacks_saved_conversation(&resume(
-            "thread private-native-id already has an active writer"
-        )));
-        assert!(!super::super::provider::lacks_saved_conversation(&resume(
-            "private-native-error"
-        )));
-    }
 
-    /// Keep method-specific missing-session recognition inside the native response decoder.
-    #[test]
-    fn provider_error_message_preserves_rpc_classification_and_source() {
-        for (method, code, message, expected) in [
+        let conflict = "thread private-native-id already has an active writer";
+        let missing = "no rollout found for thread id fixture";
+        let absent = "thread not found: private-native-id";
+        for (operation, method, code, message, kind, phase, disposition) in [
             (
+                ThreadOpen,
+                "thread/start",
+                -32602,
+                "Working directory does not exist",
+                Rejected,
+                Observation,
+                Unchanged,
+            ),
+            (
+                McpList,
+                "mcpServerStatus/list",
+                -32602,
+                "invalid configuration",
+                Rejected,
+                Observation,
+                Unchanged,
+            ),
+            (
+                ThreadOpen,
+                "thread/resume",
+                -32600,
+                conflict,
+                ResourceConflict,
+                Preparation,
+                Unchanged,
+            ),
+            (
+                ThreadFork,
+                "thread/fork",
+                -32600,
+                conflict,
+                ResourceConflict,
+                Preparation,
+                Unchanged,
+            ),
+            (
+                ThreadOpen,
                 "thread/resume",
                 -32602,
-                "thread private-native-id already has an active writer",
-                ProviderFailureKind::Rejected,
+                conflict,
+                Rejected,
+                Observation,
+                Unchanged,
             ),
             (
+                ThreadOpen,
                 "thread/read",
                 -32600,
-                "thread private-native-id already has an active writer",
-                ProviderFailureKind::Rejected,
+                conflict,
+                Rejected,
+                Observation,
+                Unchanged,
             ),
             (
+                ThreadOpen,
                 "thread/resume",
                 -32600,
-                "no rollout found for thread id fixture",
-                ProviderFailureKind::SessionMissing,
+                missing,
+                SessionMissing,
+                Observation,
+                Uncertain,
             ),
             (
+                ThreadOpen,
+                "thread/resume",
+                -32600,
+                absent,
+                SessionMissing,
+                Observation,
+                Uncertain,
+            ),
+            (
+                ThreadOpen,
+                "thread/unsubscribe",
+                -32600,
+                absent,
+                Rejected,
+                Observation,
+                Unchanged,
+            ),
+            (
+                TurnStart,
                 "turn/start",
                 -32601,
                 "  unexpected reply Δ\nsecond line  ",
-                ProviderFailureKind::Rejected,
+                Rejected,
+                Observation,
+                Unchanged,
             ),
             (
-                "thread/resume",
-                -32600,
-                "thread not found: private-native-id",
-                ProviderFailureKind::SessionMissing,
-            ),
-            (
-                "thread/resume",
-                -32600,
-                "private-native-error",
-                ProviderFailureKind::Rejected,
-            ),
-            (
-                "thread/unsubscribe",
-                -32600,
-                "thread not found: private-native-id",
-                ProviderFailureKind::Rejected,
-            ),
-            (
-                "turn/start",
-                -32602,
-                "private-native-error",
-                ProviderFailureKind::Rejected,
-            ),
-            (
+                ThreadOpen,
                 "thread/read",
                 -32603,
-                "private-native-error",
-                ProviderFailureKind::Protocol,
+                "bad frame",
+                Protocol,
+                Observation,
+                Uncertain,
             ),
             (
+                ThreadOpen,
                 "thread/read",
                 -32099,
-                "private-native-error",
-                ProviderFailureKind::Unknown,
+                "unrecognized",
+                Unknown,
+                Observation,
+                Uncertain,
+            ),
+            (
+                UsageRead,
+                "account/rateLimits/read",
+                -32099,
+                "usage reply Δ",
+                Unknown,
+                Observation,
+                Unchanged,
             ),
         ] {
             let error = decode_result(
                 &json!({"id":17,"error":{"code":code,"message":message,"data":"private-native-payload"}}),
-                ProviderOperation::TurnStart,
-                method,
-            )
-            .unwrap_err();
+                operation, method,
+            ).unwrap_err();
             let failure = error.primary_failure().unwrap();
-            assert_eq!(failure.kind(), expected);
-            assert_eq!(failure.operation(), ProviderOperation::TurnStart);
+            assert_eq!(failure.operation(), operation, "{method}");
             assert_eq!(
-                failure.phase(),
-                forge_provider_api::ProviderPhase::Observation
+                (failure.kind(), failure.phase(), failure.disposition()),
+                (kind, phase, disposition),
+                "{method} {code}: {message}"
             );
-            let disposition = if expected == ProviderFailureKind::Rejected {
-                forge_provider_api::FailureDisposition::Unchanged
-            } else {
-                forge_provider_api::FailureDisposition::Uncertain
-            };
-            assert_eq!(failure.disposition(), disposition);
             assert_eq!(error.message(), Some(message));
             assert_eq!(error.to_string().matches(message).count(), 1);
             assert!(!format!("{error:?} {error}").contains("private-native-payload"));
-            let source =
-                std::error::Error::source(&error).expect("normalized classification is retained");
-            assert!(source.is::<ProviderFailure>());
-            assert!(source.source().is_none());
+            if method == "thread/resume" {
+                assert_eq!(
+                    crate::provider::lacks_saved_conversation(&error),
+                    kind == SessionMissing,
+                    "{message}"
+                );
+            }
         }
     }
 
@@ -1013,22 +983,6 @@ mod tests {
             assert_eq!(error.to_string(), failure.to_string());
             assert!(!format!("{error:?}").contains("payload-marker"));
         }
-    }
-
-    /// Keep native usage errors separate from the generic text used for tracing.
-    #[test]
-    fn provider_error_message_preserves_usage_reply() {
-        let error = decode_result(
-            &json!({"error":{"code":-32099,"message":"usage reply Δ"}}),
-            ProviderOperation::UsageRead,
-            "account/rateLimits/read",
-        )
-        .unwrap_err();
-        assert_eq!(error.message(), Some("usage reply Δ"));
-        assert_eq!(
-            error.primary_failure().unwrap().disposition(),
-            forge_provider_api::FailureDisposition::Unchanged
-        );
     }
 
     /// Reject ambiguous envelopes before selecting a provider message.

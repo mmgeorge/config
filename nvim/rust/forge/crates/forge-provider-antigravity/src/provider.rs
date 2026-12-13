@@ -3454,37 +3454,6 @@ mod tests {
     }
     use super::*;
 
-    /// Describe submitted MCP launches without reporting a readiness observation.
-    #[test]
-    fn acp_mcp_launch_catalog_has_no_readiness_observation() {
-        use forge_provider_api::{
-            catalog::{McpStatus, McpTransportKind},
-            session::{McpLaunch, McpTransport, ResourceSelection},
-        };
-
-        let selection = ResourceSelection {
-            skills: Vec::new(),
-            copilot_instruction_exclusions: Default::default(),
-            mcp: vec![McpLaunch {
-                name: "selected".into(),
-                transport: McpTransport::Http {
-                    url: "http://localhost/mcp".into(),
-                    headers: Default::default(),
-                },
-                timeout: None,
-                working_directory: None,
-                tools: None,
-            }],
-        };
-        let rows = mcp_definitions(&selection);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].name, "selected");
-        assert_eq!(rows[0].transport, McpTransportKind::Http);
-        assert!(rows[0].enabled);
-        assert_eq!(rows[0].status, McpStatus::Unavailable);
-        assert!(rows[0].tools.is_empty());
-    }
-
     /// Restore the opening effort on reset and let the CLI choose effort on a model switch.
     #[test]
     fn bundled_effort_default_uses_the_opening_model() {

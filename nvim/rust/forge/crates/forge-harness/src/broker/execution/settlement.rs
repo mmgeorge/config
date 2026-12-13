@@ -3019,22 +3019,17 @@ mod cancellation_tests {
         Ok(())
     }
 
-    /// A late clarification publication cannot restart collected work.
+    /// Keep late publications and stale continuations from restarting a cancelled turn.
     #[tokio::test]
-    async fn cancelled_clarification_publication_never_restarts_native_work() -> Result<()> {
-        cancelled_continuation(FinalizationPhase::ClarificationPublication).await
-    }
-
-    /// A late repair publication cannot restart collected work.
-    #[tokio::test]
-    async fn cancelled_repair_publication_never_restarts_native_work() -> Result<()> {
-        cancelled_continuation(FinalizationPhase::CheckRepairPublication).await
-    }
-
-    /// A late stale-context continuation cannot restart collected work.
-    #[tokio::test]
-    async fn cancelled_stale_continuation_never_restarts_native_work() -> Result<()> {
-        cancelled_continuation(FinalizationPhase::ResumeStale).await
+    async fn cancelled_continuations_never_restart_native_work() -> Result<()> {
+        for phase in [
+            FinalizationPhase::ClarificationPublication,
+            FinalizationPhase::CheckRepairPublication,
+            FinalizationPhase::ResumeStale,
+        ] {
+            cancelled_continuation(phase).await?;
+        }
+        Ok(())
     }
 
     /// Drive one publication race directly through its retained finalization state.

@@ -223,53 +223,41 @@ mod tests {
         assert_eq!(decode(json!([rows[0], {}])), None);
         assert_eq!(decode(json!([{"title":"Next","status":"invalid"}])), None);
     }
-    /// Record the completion payloads Copilot runtime 1.0.103 reports for rejected shell calls.
-    ///
-    /// A rejection with feedback arrives as code `denied` and one without feedback as
-    /// `rejected`; an ordinary failure, including the adapter's own shell failure, is not one.
-    #[test]
-    fn rejected_shell_completions_are_denials() {
-        let completion = |message: &str, code: &str| json!({"toolCallId":"call","success":false,"error":{"message":message,"code":code}});
-        assert!(super::denial_reason(&completion(
-            "The user rejected this tool call. User feedback: Tool call rejected. Reason: Rejected by the user.",
-            "denied",
-        ))
-        .is_some());
-        assert!(
-            super::denial_reason(&completion("The user rejected this tool call.", "rejected"))
-                .is_some()
-        );
-        assert!(super::denial_reason(&completion("Shell operation failed", "failure")).is_none());
-    }
 
-    /// A denial names the actor that refused the tool, as Copilot's completion message does.
-    ///
-    /// Every denial once read "Provider denied this operation", although the refusals of a
-    /// subagent's tools came from Harness's own pre-tool hook.
+    /// Distinguish Harness and Copilot denials from ordinary command failures.
     #[test]
     fn denial_reason_names_the_refusing_actor() {
-        let completion = |message: &str| json!({"toolCallId":"call","success":false,"error":{"message":message,"code":"denied"}});
         let harness = format!(
             "Denied by preToolUse hook: {}",
             super::super::permission::HOST_BARRIER_DENIAL
         );
-        assert_eq!(
-            super::denial_reason(&completion(&harness)),
-            Some("Harness refused this operation before it ran")
-        );
-        assert_eq!(
-            super::denial_reason(&completion("Denied by preToolUse hook: blocked by policy")),
-            Some("A Copilot pre-tool hook denied this operation")
-        );
-        assert_eq!(
-            super::denial_reason(&completion("The user rejected this tool call.")),
-            Some("Provider denied this operation")
-        );
-        assert_eq!(
-            super::denial_reason(
-                &json!({"toolCallId":"call","success":false,"error":{"message":"Shell operation failed","code":"failure"}})
+        for (code, message, reason) in [
+            (
+                "denied",
+                harness.as_str(),
+                Some("Harness refused this operation before it ran"),
             ),
-            None
-        );
+            (
+                "denied",
+                "Denied by preToolUse hook: blocked by policy",
+                Some("A Copilot pre-tool hook denied this operation"),
+            ),
+            (
+                "denied",
+                "The user rejected this tool call. User feedback: Tool call rejected. Reason: Rejected by the user.",
+                Some("Provider denied this operation"),
+            ),
+            (
+                "rejected",
+                "The user rejected this tool call.",
+                Some("Provider denied this operation"),
+            ),
+            ("failure", "Shell operation failed", None),
+        ] {
+            let completion = json!({
+                "toolCallId":"call", "success":false, "error":{"message":message,"code":code}
+            });
+            assert_eq!(super::denial_reason(&completion), reason, "{message}");
+        }
     }
 }

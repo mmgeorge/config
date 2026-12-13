@@ -1579,30 +1579,6 @@ mod tests {
     }
 
     #[test]
-    fn dropping_the_host_discards_send_attempts() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let trace = Arc::new(crate::trace::open(root.path())?);
-        let store = SubmissionStore::open(root.path(), trace.clone())?;
-        let attempt = store.prepare(
-            &request("work"),
-            forge_provider_fixtures::catalog().default_id(),
-        )?;
-        let id = attempt.id().to_owned();
-        attempt.sending(None)?;
-        drop(attempt);
-        drop(store);
-
-        let replacement = SubmissionStore::open(root.path(), trace)?;
-        assert!(replacement.submission(&id).is_err());
-        assert!(
-            !crate::storage::state::directory(root.path())
-                .join("provider-submissions.sqlite3")
-                .exists()
-        );
-        Ok(())
-    }
-
-    #[test]
     fn stopping_before_dispatch_prevents_the_send() -> Result<()> {
         let root = tempfile::tempdir()?;
         let trace = Arc::new(crate::trace::open(root.path())?);

@@ -1,3 +1,5 @@
+mod revision;
+
 use forge_plan::PlanReviewTarget;
 use forge_plan_review::render_plan;
 mod render {

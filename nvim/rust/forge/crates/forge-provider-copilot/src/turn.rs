@@ -1461,9 +1461,7 @@ mod tests {
             ),
         ];
         for (id, parent, kind, data) in events {
-            let event: SessionEvent = serde_json::from_value(serde_json::json!({
-                "id":id, "parentId":parent, "type":kind, "timestamp":"2026-11-01T00:00:00Z", "data":data
-            }))?;
+            let event = live_event(id, parent, kind, data)?;
             turn.observe(&event)?;
             if id == "idle" {
                 turn.observe_idle_at(&event, IdleOutcome::Completed)?;
@@ -1482,152 +1480,78 @@ mod tests {
         Ok(())
     }
 
-    /// Record a prompt whose steer Copilot still queues when the abort arrives.
-    async fn queued_steer_at_abort(
-        turn: &CopilotTurnEvent,
-        guard: &CopilotTurnEventGuard<'_>,
-    ) -> Result<(
-        forge_provider_api::SubmissionId,
-        forge_provider_api::SubmissionId,
-    )> {
-        let prompt = forge_provider_api::SubmissionId::try_from("prompt")?;
-        let steer = forge_provider_api::SubmissionId::try_from("steer")?;
-        guard
-            .send("cursor".into(), Some(prompt.clone()), async {
-                Ok("native-prompt".into())
-            })
-            .await?;
-        turn.steer(Some(steer.clone()), async { Ok("native-steer".into()) })
-            .await?;
-        turn.observe(&live_event(
-            "user",
-            None,
-            "user.message",
-            serde_json::json!({"messageId":"native-prompt", "turnId":"0"}),
-        )?)?;
-        turn.observe(&live_event(
-            "start",
-            Some("user"),
-            "assistant.turn_start",
-            serde_json::json!({"turnId":"0"}),
-        )?)?;
-        Ok((prompt, steer))
-    }
-
-    /// An abort discards the queued steer, so the aborted idle covers it as interrupted.
+    /// A discarded steer lets the last root finish settle an abort even if no idle follows.
     #[tokio::test(start_paused = true)]
-    async fn aborted_idle_covers_steer_discarded_by_abort() -> Result<()> {
-        let turn = CopilotTurnEvent::default();
-        let guard = turn.activate(None, None)?;
-        let (prompt, steer) = queued_steer_at_abort(&turn, &guard).await?;
-        turn.observe(&live_event(
-            "abort",
-            Some("start"),
-            "abort",
-            serde_json::json!({"reason":"user_initiated"}),
-        )?)?;
-        turn.observe(&live_event(
-            "end",
-            Some("abort"),
-            "assistant.turn_end",
-            serde_json::json!({"turnId":"0"}),
-        )?)?;
-        let idle = live_event(
-            "idle",
-            Some("end"),
-            "session.idle",
-            serde_json::json!({"aborted":true}),
-        )?;
-        turn.observe(&idle)?;
-        turn.observe_idle_at(&idle, IdleOutcome::Aborted)?;
-        tokio::time::timeout(std::time::Duration::from_secs(60), turn.idle_settled())
-            .await
-            .expect("an aborted idle left the discarded steer unsettled")?;
-        let covered = turn.covered_submissions()?;
-        assert_eq!(covered.len(), 2);
-        assert!(covered.contains(&prompt) && covered.contains(&steer));
-        Ok(())
-    }
+    async fn abort_covers_discarded_inputs_and_waits_for_the_running_root() -> Result<()> {
+        use forge_provider_api::SubmissionId;
+        use serde_json::json;
 
-    /// Without any idle, the root finish after the abort settles the discarded steer as interrupted.
-    #[tokio::test(start_paused = true)]
-    async fn abort_settles_discarded_steer_without_idle() -> Result<()> {
-        let turn = CopilotTurnEvent::default();
-        let guard = turn.activate(None, None)?;
-        let (prompt, steer) = queued_steer_at_abort(&turn, &guard).await?;
-        let abort = live_event(
-            "abort",
-            Some("start"),
-            "abort",
-            serde_json::json!({"reason":"user_initiated"}),
-        )?;
-        turn.observe(&abort)?;
-        assert!(
-            !turn.observe_abort_terminal(&abort, 1)?,
-            "the abort settled while its root turn was still running"
-        );
-        let end = live_event(
-            "end",
-            Some("abort"),
-            "assistant.turn_end",
-            serde_json::json!({"turnId":"0"}),
-        )?;
-        turn.observe(&end)?;
-        assert!(turn.observe_abort_terminal(&end, 2)?);
-        tokio::time::timeout(std::time::Duration::from_secs(60), turn.idle_settled())
-            .await
-            .expect("the abort terminal left the discarded steer unsettled")?;
-        assert_eq!(turn.terminal_outcome()?, IdleOutcome::Aborted);
-        assert_eq!(turn.completed_at_ms()?, 2);
-        let covered = turn.covered_submissions()?;
-        assert_eq!(covered.len(), 2);
-        assert!(covered.contains(&prompt) && covered.contains(&steer));
-        let roots = turn.terminal_native_roots()?;
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].1, vec![prompt]);
-        assert_eq!(
-            roots[0].2,
-            forge_provider_api::turn::TurnOutcome::Interrupted
-        );
-        Ok(())
-    }
-
-    /// An abort with every input already in a turn still settles through its aborted idle.
-    #[tokio::test]
-    async fn abort_without_discarded_input_waits_for_idle() -> Result<()> {
-        let turn = CopilotTurnEvent::default();
-        let guard = turn.activate(None, None)?;
-        guard
-            .send(
-                "cursor".into(),
-                Some(forge_provider_api::SubmissionId::try_from("prompt")?),
-                async { Ok("native-prompt".into()) },
-            )
-            .await?;
-        for (id, parent, kind, data) in [
-            (
+        for (queued, idle) in [(true, false), (true, true), (false, true)] {
+            let turn = CopilotTurnEvent::default();
+            let guard = turn.activate(None, None)?;
+            let prompt = SubmissionId::try_from("prompt")?;
+            let steer = SubmissionId::try_from("steer")?;
+            guard
+                .send("cursor".into(), Some(prompt.clone()), async {
+                    Ok("native-prompt".into())
+                })
+                .await?;
+            if queued {
+                turn.steer(Some(steer.clone()), async { Ok("native-steer".into()) })
+                    .await?;
+            }
+            turn.observe(&live_event(
                 "user",
                 None,
                 "user.message",
-                serde_json::json!({"messageId":"native-prompt", "turnId":"0"}),
-            ),
-            (
+                json!({"messageId":"native-prompt", "turnId":"0"}),
+            )?)?;
+            turn.observe(&live_event(
                 "start",
                 Some("user"),
                 "assistant.turn_start",
-                serde_json::json!({"turnId":"0"}),
-            ),
-            ("abort", Some("start"), "abort", serde_json::json!({})),
-            (
+                json!({"turnId":"0"}),
+            )?)?;
+            let abort = live_event(
+                "abort",
+                Some("start"),
+                "abort",
+                json!({"reason":"user_initiated"}),
+            )?;
+            turn.observe(&abort)?;
+            assert!(!turn.observe_abort_terminal(&abort, 1)?);
+            let end = live_event(
                 "end",
                 Some("abort"),
                 "assistant.turn_end",
-                serde_json::json!({"turnId":"0"}),
-            ),
-        ] {
-            let event = live_event(id, parent, kind, data)?;
-            turn.observe(&event)?;
-            assert!(!turn.observe_abort_terminal(&event, 1)?);
+                json!({"turnId":"0"}),
+            )?;
+            turn.observe(&end)?;
+            if idle {
+                if !queued {
+                    assert!(!turn.observe_abort_terminal(&end, 2)?);
+                }
+                let event =
+                    live_event("idle", Some("end"), "session.idle", json!({"aborted":true}))?;
+                turn.observe(&event)?;
+                turn.observe_idle_at(&event, IdleOutcome::Aborted)?;
+            } else {
+                assert!(turn.observe_abort_terminal(&end, 2)?);
+                assert_eq!(turn.completed_at_ms()?, 2);
+            }
+            turn.idle_settled().await?;
+            assert_eq!(turn.terminal_outcome()?, IdleOutcome::Aborted);
+            let covered = turn.covered_submissions()?;
+            assert_eq!(covered.len(), if queued { 2 } else { 1 });
+            assert!(covered.contains(&prompt));
+            assert_eq!(covered.contains(&steer), queued);
+            let roots = turn.terminal_native_roots()?;
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].1, vec![prompt]);
+            assert_eq!(
+                roots[0].2,
+                forge_provider_api::turn::TurnOutcome::Interrupted
+            );
         }
         Ok(())
     }

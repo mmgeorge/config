@@ -78,30 +78,3 @@ impl UserInput {
         input
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn composed_input_is_verbatim_and_attributed_to_the_human() {
-        let input = UserInput::composed(
-            "uuid-1".into(),
-            vec![InputBlock::Text {
-                text: "/goal x".into(),
-            }],
-        );
-        assert_eq!(
-            serde_json::to_value(input).unwrap(),
-            json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"/goal x"}]},
-                "parent_tool_use_id":null,"session_id":"","uuid":"uuid-1","client_composed":true,
-                "origin":{"kind":"human"}})
-        );
-        let note = serde_json::to_value(UserInput::note("uuid-2".into(), "rewound")).unwrap();
-        assert_eq!(note["shouldQuery"], json!(false));
-        let command =
-            serde_json::to_value(UserInput::command("uuid-3".into(), "/compact")).unwrap();
-        assert!(command.get("client_composed").is_none());
-    }
-}

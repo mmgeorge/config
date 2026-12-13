@@ -536,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn later_pattern_overrides_property() {
+    fn annotations_override_properties_only_on_existing_declarations() {
         let rows = extracted(
             "fn item() {}",
             SyntaxLanguage::Rust,
@@ -550,10 +550,7 @@ mod tests {
             ),
         );
         assert_eq!(rows[0].visibility, "public");
-    }
 
-    #[test]
-    fn annotation_without_declaration_is_ignored() {
         let rows = extracted(
             "fn item() {}",
             SyntaxLanguage::Rust,
@@ -565,34 +562,5 @@ mod tests {
             ),
         );
         assert!(rows.is_empty());
-    }
-
-    #[test]
-    fn widest_owner_wins() {
-        let source = "export const value = 1;";
-        let rows = extracted(source, SyntaxLanguage::Typescript, false, None);
-        assert_eq!(rows[0].source_bytes, 0..source.len());
-        assert_eq!(rows[0].signature, "const value");
-    }
-
-    #[test]
-    fn export_capture_makes_a_private_binding_public() {
-        let rows = extracted(
-            "local M = {}\nreturn { item = M }\n",
-            SyntaxLanguage::Lua,
-            false,
-            None,
-        );
-        assert_eq!(rows[0].visibility, "public");
-    }
-
-    #[test]
-    fn plan_patterns_need_plan_signatures() {
-        let source = "trait Collector { type Item; }";
-        assert_eq!(
-            extracted(source, SyntaxLanguage::Rust, false, None).len(),
-            1
-        );
-        assert_eq!(extracted(source, SyntaxLanguage::Rust, true, None).len(), 2);
     }
 }

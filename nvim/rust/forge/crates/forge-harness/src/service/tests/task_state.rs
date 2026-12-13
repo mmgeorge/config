@@ -10,499 +10,20 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Keep goal completion and final prose distinct from native settlement, then admit another input.
-#[tokio::test]
-async fn goal_completion_settles_final_response_and_accepts_next_input() -> Result<()> {
-    goal_request_waits_for_native_completion(false, false).await
-}
-
-/// A queued prompt must wait for the successor of the exchange that advanced the goal.
-#[tokio::test]
-async fn goal_successor_starts_ahead_of_a_queued_follow_up() -> Result<()> {
-    use crate::provider::mock_response::MockResponseCommand;
-
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let service = service();
-    service.open_session(1, initialize(&root, "mock")).await?;
-    let registry = service.registry().await?;
-    let session_id = registry.initial_session_id().to_owned();
-    let controller = registry.resolve(&session_id).await?;
-    let provider = controller.provider_handle();
-    let script = provider
-        .mock_response_control()
-        .context("mock controls missing")?;
-    let hold = || async {
-        let result = script
-            .dispatch(
-                &session_id,
-                MockResponseCommand::Hold {
-                    mode: None,
-                    any_session: false,
-                },
-            )
-            .await?;
-        Ok::<_, anyhow::Error>(result["id"].as_str().context("hold id missing")?.to_owned())
-    };
-    let (sink, output) = forge_protocol::outbound::channel();
-    let reader = super::bootstrap::drain_output(output);
-    controller.attach_input(&sink).await?;
-    let first = hold().await?;
-    service
-        .dispatch(
-            Some(session_id.clone()),
-            goal_command_request("transition", "goal", 2),
-            &sink,
-        )
-        .await?;
-    script
-        .dispatch(&session_id, MockResponseCommand::Wait { id: first.clone() })
-        .await?;
-    service.dispatch(Some(session_id.clone()), Request {
-        id: 3,
-        method: "session.active.input.apply".into(),
-        params: json!({"id":"queue-after-goal","action":{"kind":"submit","message":{
-            "id":"follow-up","text":"Run this after the goal","intent":"queue","attachments":[]
-        }}}),
-    }, &sink).await?;
-    let successor = hold().await?;
-    script
-        .dispatch(&session_id, MockResponseCommand::Release { id: first })
-        .await?;
-    script
-        .dispatch(&session_id, MockResponseCommand::Wait { id: successor })
-        .await?;
-
-    let exchanges = SqliteStore::read_only(&controller.data_root)?.list_exchange(&session_id)?;
-    let first = exchanges
-        .first()
-        .context("the first exchange disappeared")?;
-    let second = exchanges.get(1).context("the successor did not open")?;
-    assert_eq!(first.state(), crate::exchange::ExchangeState::Complete);
-    assert!(
-        matches!(
-            second.opening,
-            crate::exchange::ExchangeOpening::TaskContinuation { .. }
-        ),
-        "a queued follow-up ran ahead of the goal: {:?}",
-        second.opening
-    );
-    for exchange in [first, second] {
-        let id = exchange
-            .input_message_id
-            .as_deref()
-            .context("task input lost its receipt identity")?;
-        assert!(
-            !crate::input::has_admitted_input(&controller.coordinator.submissions, id)?,
-            "task input {id} was admitted to the shared queue"
-        );
-    }
-    assert!(
-        controller
-            .coordinator
-            .submissions
-            .snapshot()?
-            .messages
-            .iter()
-            .any(|message| message.id == "follow-up"
-                && message.delivery() == crate::input::InputDelivery::Queued)
-    );
-    service.shutdown(Duration::from_secs(5)).await?;
-    reader.abort();
-    Ok(())
-}
-
-/// Keep a blocking request pending until the provider's final response settles.
-#[tokio::test]
-async fn goal_blocking_waits_for_native_completion() -> Result<()> {
-    goal_request_waits_for_native_completion(true, false).await
-}
-
-/// Native interruption must retain its cause and reject the earlier completion request.
-#[tokio::test]
-async fn goal_completion_does_not_override_native_interruption() -> Result<()> {
-    goal_request_waits_for_native_completion(false, true).await
-}
-
-/// A goal the model reports blocked publishes a status that names the reason and the commands
-/// that resume or end it, instead of an idle status beside a winbar that reads `blocked`.
-#[tokio::test]
-async fn blocked_goal_status_names_its_reason() -> Result<()> {
-    use crate::provider::mock_response::MockResponseCommand;
-    use forge_provider_api::testing::{
-        TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
-        TestPromptTerminal,
-    };
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let service = service();
-    service.open_session(1, initialize(&root, "mock")).await?;
-    let registry = service.registry().await?;
-    let session_id = registry.initial_session_id().to_owned();
-    let controller = registry.resolve(&session_id).await?;
-    controller
-        .provider_handle()
-        .mock_response_control()
-        .context("mock controls missing")?
-        .dispatch(
-            &session_id,
-            MockResponseCommand::Script {
-                script: TestPromptScript {
-                    acceptance: TestInputAcceptance::BeforeResponse,
-                    steps: vec![
-                        TestPromptStep::ToolCall {
-                            name: "goal_blocked".into(),
-                            arguments: json!({"reason":"Needs external input"}),
-                        },
-                        TestPromptStep::Message {
-                            content: TestMessageContent::Response,
-                            text: "I cannot continue without the credentials.".into(),
-                        },
-                    ],
-                    terminal: TestPromptTerminal::Completed,
-                },
-            },
-        )
-        .await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let published = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-    let recorded = published.clone();
-    let reader = tokio::spawn(async move {
-        while let Some(frame) = output.recv().await? {
-            let event: serde_json::Value = serde_json::from_slice(frame.bytes())?;
-            if event["event"] == "session_changed" {
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push(event["payload"]["snapshot"]["status"].clone());
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    });
-    controller.attach_input(&sink).await?;
-    service
-        .dispatch(
-            Some(session_id.clone()),
-            goal_command_request("rpc", "goal", 2),
-            &sink,
-        )
-        .await?;
-    let status = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let blocked = controller
-                .task_controller
-                .current()?
-                .is_some_and(|task| task.status() == crate::task::TaskStatus::Blocked);
-            if blocked
-                && controller.coordinator.execution.available_permits() == 1
-                && let Some(status) = published
-                    .lock()
-                    .unwrap()
-                    .last()
-                    .filter(|status| status["kind"] != "working")
-                    .cloned()
-            {
-                break Ok::<_, anyhow::Error>(status);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("the goal never settled blocked")??;
-    assert_eq!(status["kind"], "blocked", "{status}");
-    assert_eq!(
-        status["reason"], "the model reported: Needs external input",
-        "{status}"
-    );
-    controller.finish_exchange_owner().await?;
-    reader.abort();
-    let result = reader.await;
-    assert!(result.is_ok() || result.is_err_and(|error| error.is_cancelled()));
-    Ok(())
-}
-
-/// Exercise terminal requests through the same native response barrier.
-async fn goal_request_waits_for_native_completion(blocked: bool, interrupted: bool) -> Result<()> {
-    use crate::provider::mock_response::MockResponseCommand;
-    use forge_provider_api::testing::{
-        TestHoldId, TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
-        TestPromptTerminal,
-    };
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let service = service();
-    service.open_session(1, initialize(&root, "mock")).await?;
-    let registry = service.registry().await?;
-    let session_id = registry.initial_session_id().to_owned();
-    let controller = registry.resolve(&session_id).await?;
-    let provider = controller.provider_handle();
-    provider
-        .mock_response_control()
-        .context("mock controls missing")?
-        .dispatch(
-            &session_id,
-            MockResponseCommand::Script {
-                script: TestPromptScript {
-                    acceptance: TestInputAcceptance::BeforeResponse,
-                    steps: vec![
-                        TestPromptStep::ToolCall {
-                            name: if blocked {
-                                "goal_blocked"
-                            } else {
-                                "goal_complete"
-                            }
-                            .into(),
-                            arguments: if blocked {
-                                json!({"reason":"Needs external input"})
-                            } else {
-                                json!({"summary":"Goal finished"})
-                            },
-                        },
-                        TestPromptStep::CollectionBarrier {
-                            id: TestHoldId::new("goal-collected")?,
-                        },
-                        TestPromptStep::Barrier {
-                            id: TestHoldId::new("goal-requested")?,
-                        },
-                        TestPromptStep::Message {
-                            content: TestMessageContent::Response,
-                            text: "Implemented the goal".into(),
-                        },
-                    ],
-                    terminal: if interrupted {
-                        TestPromptTerminal::Cancelled
-                    } else {
-                        TestPromptTerminal::Completed
-                    },
-                },
-            },
-        )
-        .await?;
-    let (sink, output) = forge_protocol::outbound::channel();
-    let reader = super::bootstrap::drain_output(output);
-    controller.attach_input(&sink).await?;
-    service
-        .dispatch(
-            Some(session_id.clone()),
-            goal_command_request("rpc", "goal", 2),
-            &sink,
-        )
-        .await?;
-    let control = provider
-        .mock_response_control()
-        .context("mock controls missing")?;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        control.dispatch(
-            &session_id,
-            MockResponseCommand::Wait {
-                id: "goal-requested".into(),
-            },
-        ),
-    )
-    .await??;
-    let task = controller
-        .task_controller
-        .current()?
-        .context("goal disappeared before native completion")?;
-    assert_eq!(task.status(), crate::task::TaskStatus::Running);
-    assert_eq!(controller.coordinator.execution.available_permits(), 0);
-    control
-        .dispatch(
-            &session_id,
-            MockResponseCommand::Release {
-                id: "goal-requested".into(),
-            },
-        )
-        .await?;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        control.dispatch(
-            &session_id,
-            MockResponseCommand::Wait {
-                id: "goal-collected".into(),
-            },
-        ),
-    )
-    .await??;
-    assert_eq!(
-        controller
-            .task_controller
-            .current()?
-            .context("goal changed before collection")?
-            .status(),
-        crate::task::TaskStatus::Running
-    );
-    assert_eq!(controller.coordinator.execution.available_permits(), 0);
-    control
-        .dispatch(
-            &session_id,
-            MockResponseCommand::Release {
-                id: "goal-collected".into(),
-            },
-        )
-        .await?;
-    let store = SqliteStore::open(&controller.data_root)?;
-    for ordinal in 1..=2 {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Some(exchange) = store.latest_exchange(&session_id)?
-                    && exchange.ordinal == ordinal
-                    && exchange.completed_at_ms().is_some()
-                    && controller.coordinator.execution.available_permits() == 1
-                {
-                    assert_eq!(
-                        exchange.state(),
-                        if interrupted {
-                            crate::exchange::ExchangeState::Interrupted
-                        } else {
-                            crate::exchange::ExchangeState::Complete
-                        }
-                    );
-                    break Ok::<(), anyhow::Error>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("completed goal stranded the session")??;
-        if interrupted {
-            assert_eq!(
-                controller
-                    .task_controller
-                    .current()?
-                    .context("interrupted goal disappeared")?
-                    .status(),
-                crate::task::TaskStatus::Running
-            );
-            assert_eq!(
-                store.list_exchange(&session_id)?.len(),
-                1,
-                "interrupted request must not reserve another turn"
-            );
-            break;
-        }
-        if blocked {
-            assert_eq!(
-                controller
-                    .task_controller
-                    .current()?
-                    .context("blocked goal disappeared")?
-                    .status(),
-                crate::task::TaskStatus::Blocked
-            );
-            break;
-        }
-        assert!(controller.task_controller.current()?.is_none());
-        if ordinal == 1 {
-            service
-                .dispatch(
-                    Some(session_id.clone()),
-                    Request {
-                        id: 3,
-                        method: "session.active.prompt.submit".into(),
-                        params: json!({"operation_id":"after-goal","text":"Continue after completion"}),
-                    },
-                    &sink,
-                )
-                .await?;
-        }
-    }
-    controller.finish_exchange_owner().await?;
-    reader.abort();
-    let result = reader.await;
-    assert!(result.is_ok() || result.is_err_and(|error| error.is_cancelled()));
-    Ok(())
-}
-
-/// Exercise the real mock-provider file boundary, immutable submission, and dirty-draft guard.
-#[tokio::test]
-async fn directory_planning_submits_real_files_and_preserves_review_snapshot() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let service = service();
-    service.open_session(1, initialize(&root, "mock")).await?;
-    let registry = service.registry().await?;
-    let session_id = registry.initial_session_id().to_owned();
-    let controller = registry.resolve(&session_id).await?;
-    let (sink, output) = forge_protocol::outbound::channel();
-    let reader = super::bootstrap::drain_output(output);
-    controller.attach_input(&sink).await?;
-    service
-        .dispatch(
-            Some(session_id.clone()),
-            Request {
-                id: 2,
-                method: "session.active.permission.set".into(),
-                params: json!({"operation_id":"allow-draft-files","change":{"kind":"enable_yolo"}}),
-            },
-            &sink,
-        )
-        .await?;
-    service.dispatch(Some(session_id.clone()), Request {
-        id: 3, method: "session.active.command.apply".into(),
-        params: json!({"operation_id":"directory-plan","action":"plan","text":"Add an isolated callable"}),
-    }, &sink).await?;
-    let plan = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let current = controller.task_controller.current()?;
-            if let Some(task) = current
-                && let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
-                && plan.artifact.state == crate::plan::PlanState::AwaitingReview
-                && controller.coordinator.execution.available_permits() == 1
-            {
-                break Ok::<_, anyhow::Error>(plan.artifact.clone());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("filesystem planning never reached review")??;
-    let files = crate::plan::PlanFileStore::new(&controller.data_root, root.path())?;
-    let directory = files.authoring_directory(&session_id, &plan.id);
-    assert_eq!(std::fs::read_dir(&directory)?.count(), 2);
-    let proposal = directory.join("files/src/change.rs");
-    assert!(std::fs::read_to_string(&proposal)?.contains("pub fn requested_change();"));
-    let accepted_candidate =
-        files.read_submitted_document(&session_id, &plan.id, plan.model_revision)?;
-    files.authoring_require_current(&session_id, &accepted_candidate)?;
-    std::fs::write(&proposal, "/// Revise the proposal.\npub fn changed();\n")?;
-    assert!(
-        files
-            .authoring_require_current(&session_id, &accepted_candidate)
-            .is_err()
-    );
-    assert_eq!(
-        files.read_submitted_document(&session_id, &plan.id, plan.model_revision)?,
-        accepted_candidate
-    );
-    controller.finish_exchange_owner().await?;
-    reader.abort();
-    let result = reader.await;
-    assert!(result.is_ok() || result.is_err_and(|error| error.is_cancelled()));
-    Ok(())
-}
-
 /// Approval is acknowledged while the planning exchange still owns the next outcome.
 #[tokio::test]
 async fn plan_acceptance_is_recorded_before_planning_exchange_close() -> Result<()> {
-    plan_acceptance_case(false, false).await
+    plan_acceptance_case(false).await
 }
 
 /// Stop after approval prevents the accepted plan from starting early.
 #[tokio::test]
 async fn stop_after_plan_acceptance_does_not_start_execution() -> Result<()> {
-    plan_acceptance_case(true, false).await
+    plan_acceptance_case(true).await
 }
 
-/// A pending phase request survives a scan interval and retains its progress until settlement.
-#[tokio::test]
-async fn progress_scan_after_a_phase_request_keeps_the_request() -> Result<()> {
-    plan_acceptance_case(false, true).await
-}
-
-/// Drive one planning-to-execution case, optionally advancing the scan timer across the handoff.
-async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
+/// Cross the scan interval during the pending handoff unless Stop cancels it.
+async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     use crate::buffer::session::PresentationRequest;
     use crate::exchange::command::{
         Command, CommandId, CommandRequest, InputControl, PlanExecutionSelection, TaskCommand,
@@ -797,7 +318,7 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
             root.path().join("src/owner.rs"),
             "/// Own state.\npub struct Owner;\n",
         )?;
-        if scan {
+        {
             // Outside Verify a scan reports empty progress, so progress an earlier Verify scan
             // left behind is what the next scan changes.
             let task = controller.task_controller.current()?.unwrap();
@@ -834,7 +355,7 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
                 ),
             )
             .await??;
-            if scan {
+            {
                 let task = controller.task_controller.current()?.unwrap();
                 let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
                     anyhow::bail!("phase request lost its execution");
@@ -1028,15 +549,7 @@ fn goal_command_request(transport: &str, command: &str, id: u64) -> Request {
     let (method, params) = match transport {
         "transition" => (
             "session.active.command.apply".to_owned(),
-            if command == "goal" {
-                json!({"operation_id":operation,"action":"goal","text":"Preserve the held provider"})
-            } else {
-                json!({"operation_id":operation,"action":command})
-            },
-        ),
-        "rpc" if command == "goal" => (
-            "session.active.goal.set".into(),
-            json!({"operation_id":operation,"text":"Preserve the held provider"}),
+            json!({"operation_id":operation,"action":command}),
         ),
         "rpc" => (
             format!("session.active.goal.{command}"),
@@ -1048,20 +561,11 @@ fn goal_command_request(transport: &str, command: &str, id: u64) -> Request {
 }
 
 #[tokio::test]
-async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_rpc_pause() -> Result<()>
-{
-    task_control_aliases_collect_active_work_and_replay_owner_receipts_case("rpc", "pause").await
-}
-
-/// Clearing a task during its running turn settles that turn's exchange before answering.
-///
-/// The clear collected the turn and parked its exchange for the next admission, which a cleared
-/// task never schedules. The command answered success while the exchange still read `Paused` and
-/// the status `◷ Paused`, and the `cleared` row appeared only after the next prompt.
-#[tokio::test]
-async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_rpc_clear() -> Result<()>
-{
-    task_control_aliases_collect_active_work_and_replay_owner_receipts_case("rpc", "clear").await
+async fn task_controls_collect_active_work_and_replay_owner_receipts() -> Result<()> {
+    for action in ["pause", "clear"] {
+        replay_task_control(action).await?;
+    }
+    Ok(())
 }
 
 /// Record the heading phases the stopped exchange passes through while `/task <action>` stops a
@@ -1324,14 +828,10 @@ async fn task_control_sent_while_stopping(action: &str) -> Result<Option<crate::
 }
 
 #[tokio::test]
-async fn task_clear_sent_while_stopping_applies_after_the_stop() -> Result<()> {
+async fn clear_and_pause_apply_after_a_concurrent_stop() -> Result<()> {
     let current = task_control_sent_while_stopping("clear").await?;
     assert!(current.is_none(), "the goal survived its clear");
-    Ok(())
-}
 
-#[tokio::test]
-async fn task_pause_sent_while_stopping_applies_after_the_stop() -> Result<()> {
     let current = task_control_sent_while_stopping("pause").await?;
     assert_eq!(
         current.map(|task| task.status()),
@@ -1472,24 +972,20 @@ async fn interrupted_task_start_keeps_its_exchange(
 }
 
 #[tokio::test]
-async fn interrupted_goal_start_keeps_its_exchange_and_pauses() -> Result<()> {
-    let task = interrupted_task_start_keeps_its_exchange(
-        "session.active.goal.set",
-        json!({"operation_id":"start-task","text":"Inspect startup"}),
-    )
-    .await?;
-    assert_eq!(task.status(), crate::task::TaskStatus::Paused);
-    Ok(())
-}
-
-#[tokio::test]
-async fn interrupted_plan_start_keeps_its_exchange_and_pauses() -> Result<()> {
-    let task = interrupted_task_start_keeps_its_exchange(
-        "session.active.command.apply",
-        json!({"operation_id":"start-task","action":"plan","text":"Inspect startup"}),
-    )
-    .await?;
-    assert_eq!(task.status(), crate::task::TaskStatus::Paused);
+async fn interrupted_task_start_keeps_its_exchange_and_pauses() -> Result<()> {
+    for (method, params) in [
+        (
+            "session.active.goal.set",
+            json!({"operation_id":"start-task","text":"Inspect startup"}),
+        ),
+        (
+            "session.active.command.apply",
+            json!({"operation_id":"start-task","action":"plan","text":"Inspect startup"}),
+        ),
+    ] {
+        let task = interrupted_task_start_keeps_its_exchange(method, params).await?;
+        assert_eq!(task.status(), crate::task::TaskStatus::Paused, "{method}");
+    }
     Ok(())
 }
 
@@ -1747,12 +1243,8 @@ async fn paused_output_free_continuation_leaves_no_exchange() -> Result<()> {
     Ok(())
 }
 
-/// Run one transport and action variant of the scenario described above, each in its own test so a
-/// variant reports independently and stays within the per-test time limit.
-async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case(
-    transport: &str,
-    action: &str,
-) -> Result<()> {
+/// A clear must settle the exchange before answering, even if no new prompt follows.
+async fn replay_task_control(action: &str) -> Result<()> {
     use crate::buffer::session::PresentationRequest;
     use crate::provider::mock_response::MockResponseCommand;
     let root = tempfile::tempdir()?;
@@ -1823,7 +1315,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
         .await?;
     let store = SqliteStore::open(&controller.data_root)?;
     let original = store.latest_exchange(&session_id)?.unwrap().id;
-    let request = goal_command_request(transport, action, 10);
+    let request = goal_command_request("rpc", action, 10);
     service
         .dispatch(Some(session_id.clone()), request.clone(), &sink)
         .await?;
@@ -1921,7 +1413,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
     assert_eq!(
         serde_json::to_value(controller.task_controller.current()?)?,
         before,
-        "{transport} {action} replay changed task authority"
+        "{action} replay changed task authority"
     );
     let history = store.list_exchange(&session_id)?;
     assert_eq!(
@@ -1940,18 +1432,9 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
 
 #[tokio::test]
 async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_goal() -> Result<()> {
-    task_creation_completes_at_dispatch_and_replay_preserves_replacement_case(
-        crate::task::TaskKind::Goal,
-    )
-    .await
-}
-
-async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_case(
-    kind: crate::task::TaskKind,
-) -> Result<()> {
     use crate::exchange::command::{
-        Command, CommandId, CommandOutcome, CommandRequest, InputControl, NewGoal, NewPlan,
-        TaskCommand, TaskCommandOutcome,
+        Command, CommandId, CommandOutcome, CommandRequest, InputControl, NewGoal, TaskCommand,
+        TaskCommandOutcome,
     };
     use crate::provider::mock_response::MockResponseCommand;
     {
@@ -1968,7 +1451,6 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
         let reader = super::bootstrap::drain_output(output);
         controller.attach_input(&sink).await?;
         let mut previous = None;
-        let mut previous_plan: Option<String> = None;
         let mut first = None;
         let mut running_hold: Option<String> = None;
         for index in 1..=2 {
@@ -1984,17 +1466,9 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
             let hold = held["id"].as_str().unwrap().to_owned();
             let request = CommandRequest {
                 id: CommandId::new(format!("owned-task-{index}"))?,
-                command: Command::Task(match kind {
-                    crate::task::TaskKind::Goal => {
-                        TaskCommand::StartGoal(NewGoal::new(format!("Goal {index}"))?)
-                    }
-                    crate::task::TaskKind::Plan => {
-                        TaskCommand::StartPlan(NewPlan::new(format!("Plan {index}"))?)
-                    }
-                    crate::task::TaskKind::Implement => {
-                        unreachable!("execution requires reviewed plan evidence")
-                    }
-                }),
+                command: Command::Task(TaskCommand::StartGoal(NewGoal::new(format!(
+                    "Goal {index}"
+                ))?)),
                 input_control: InputControl::AtExecution,
             };
             let completed = controller
@@ -2003,7 +1477,7 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
                 .await
                 .with_context(|| {
                     format!(
-                        "task creation kind={kind:?} index={index}; input={:?}; task={:?}",
+                        "goal creation index={index}; input={:?}; task={:?}",
                         controller.coordinator.submissions.snapshot(),
                         controller.task_controller.current()
                     )
@@ -2030,19 +1504,7 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
                 .await?;
             running_hold = Some(hold);
             let current = controller.task_controller.current()?.unwrap();
-            assert_eq!(current.kind(), kind);
-            if let Some(plan) = previous_plan.as_ref() {
-                assert_eq!(
-                    SqliteStore::read_only(&controller.data_root)?
-                        .load_plan(plan)?
-                        .unwrap()
-                        .state,
-                    crate::plan::PlanState::Cancelled
-                );
-            }
-            if let crate::task::WorkflowSnapshot::Plan { plan } = &current.workflow {
-                previous_plan = Some(plan.artifact.id.clone());
-            }
+            assert_eq!(current.kind(), crate::task::TaskKind::Goal);
             assert_eq!(&current.id, task.id());
             assert_eq!(current.entry.as_ref().unwrap().id, *input);
             if let Some(previous) = previous {

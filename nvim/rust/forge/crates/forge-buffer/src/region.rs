@@ -47,7 +47,8 @@ impl Boundary {
         match self {
             Self::DocumentStart => Ok(0),
             Self::DocumentEnd => Ok(document.block_count()),
-            Self::Before(id) | Self::After(id) => document.block_index(id)
+            Self::Before(id) | Self::After(id) => document
+                .block_index(id)
                 .map(|index| index + usize::from(matches!(self, Self::After(_))))
                 .ok_or(ContractError("region boundary retired")),
         }
@@ -76,7 +77,10 @@ impl BlockSpan {
             if range.start < region.start || range.end > region.end {
                 return Err(ContractError("edit escapes its region"));
             }
-            edits.push(SequenceEdit { range, block: change.insert });
+            edits.push(SequenceEdit {
+                range,
+                block: change.insert,
+            });
         }
         edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
         let mut result: Vec<SequenceEdit> = Vec::new();
@@ -124,14 +128,21 @@ impl EmbeddedRegion {
             translate(&mut span.range.end);
             span
         };
-        self.metadata.decoration.extend(block.metadata.decoration.into_iter().map(shift));
-        self.metadata.visible_decoration.extend(block.metadata.visible_decoration.into_iter().map(shift));
-        self.metadata.gutter.extend(block.metadata.gutter.into_iter().map(|mut gutter| {
-            gutter.position.row += start;
-            gutter.position.column += prefix.len();
-            gutter
-        }));
-        self.text.extend(block.text.rows().map(|line| format!("{prefix}{line}")));
+        self.metadata
+            .decoration
+            .extend(block.metadata.decoration.into_iter().map(shift));
+        self.metadata
+            .visible_decoration
+            .extend(block.metadata.visible_decoration.into_iter().map(shift));
+        self.metadata
+            .gutter
+            .extend(block.metadata.gutter.into_iter().map(|mut gutter| {
+                gutter.position.row += start;
+                gutter.position.column += prefix.len();
+                gutter
+            }));
+        self.text
+            .extend(block.text.rows().map(|line| format!("{prefix}{line}")));
     }
 
     /// Get the projected rows and their absolute metadata for one publication.
@@ -160,8 +171,10 @@ pub fn project_children(
             if hidden.is_empty() {
                 hidden.resize(count + 1, false);
             }
-            hidden.get_mut(fold.start.row + 1..fold.end.position.row)
-                .ok_or(crate::ContractError("invalid embedded fold"))?.fill(true);
+            hidden
+                .get_mut(fold.start.row + 1..fold.end.position.row)
+                .ok_or(crate::ContractError("invalid embedded fold"))?
+                .fill(true);
         }
     }
     if hidden.is_empty() {
@@ -194,62 +207,33 @@ pub fn project_children(
         if fold.end.block == block.id {
             position(&mut fold.end.position);
         }
-        if let Some(heading) = &mut fold.heading_start && heading.block == block.id {
+        if let Some(heading) = &mut fold.heading_start
+            && heading.block == block.id
+        {
             position(&mut heading.position);
         }
         position(&mut fold.start)
     });
-    metadata.gutter.retain_mut(|item| position(&mut item.position));
+    metadata
+        .gutter
+        .retain_mut(|item| position(&mut item.position));
     metadata.target.retain_mut(|item| range(&mut item.range));
-    metadata.markdown_segment.retain_mut(|item| range(&mut item.display));
+    metadata
+        .markdown_segment
+        .retain_mut(|item| range(&mut item.display));
     metadata.thought.retain_mut(range);
-    metadata.decoration.retain_mut(|item| range(&mut item.range));
-    metadata.visible_decoration.retain_mut(|item| range(&mut item.range));
-    metadata.source_highlight.retain_mut(|item| range(&mut item.range));
-    metadata.source_overlay.retain_mut(|item| range(&mut item.range));
+    metadata
+        .decoration
+        .retain_mut(|item| range(&mut item.range));
+    metadata
+        .visible_decoration
+        .retain_mut(|item| range(&mut item.range));
+    metadata
+        .source_highlight
+        .retain_mut(|item| range(&mut item.range));
+    metadata
+        .source_overlay
+        .retain_mut(|item| range(&mut item.range));
     metadata.conceal.retain_mut(|item| range(&mut item.range));
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Boundary::*, *};
-    use crate::{identity::DocumentId, text::BufferText};
-
-    fn block(name: &str) -> BufferBlock {
-        BufferBlock {
-            id: BlockId(name.into()),
-            text: BufferText::from_rows([name]).unwrap(),
-            metadata: BlockMetadata::default(),
-        }
-    }
-
-    #[test]
-    fn region_edits_resolve_one_base_and_preserve_insertion_order() {
-        let document = BufferDocument::new(
-            DocumentId("review".into()),
-            vec![block("heading"), block("body"), block("tail")],
-        ).unwrap();
-        let region = BlockSpan {
-            start: After(BlockId("heading".into())),
-            end: Before(BlockId("tail".into())),
-        };
-        let insert = |name| RegionEdit {
-            replace: BlockSpan { start: region.start.clone(), end: region.start.clone() },
-            insert: vec![block(name)],
-        };
-        let replace = RegionEdit { replace: region.clone(), insert: vec![block("new")] };
-        let edits = region.edits(&document, vec![replace.clone(), insert("a"), insert("b")]).unwrap();
-        assert_eq!(edits.len(), 1);
-        assert_eq!(edits[0].range, 1..2);
-        assert_eq!(edits[0].block.iter().map(|item| item.id.0.as_str()).collect::<Vec<_>>(), ["a", "b", "new"]);
-        assert!(region.edits(&document, vec![replace.clone(), replace]).is_err());
-        for start in [DocumentStart, DocumentEnd, Before(BlockId("retired".into()))] {
-            let change = RegionEdit {
-                replace: BlockSpan { start, end: region.end.clone() },
-                insert: vec![],
-            };
-            assert!(region.edits(&document, vec![change]).is_err());
-        }
-    }
 }

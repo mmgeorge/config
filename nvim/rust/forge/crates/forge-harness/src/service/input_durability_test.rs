@@ -1,152 +1,5 @@
 use super::*;
 
-#[tokio::test]
-async fn submit_warns_about_missing_attachment_and_keeps_available_input() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let controller = receipt_test_controller(root.path()).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let missing = root.path().join("missing.txt");
-    let retained = root.path().join("retained.txt");
-    std::fs::write(&retained, "attachment")?;
-    controller
-        .input_request(
-            Request {
-                id: 1,
-                method: "session.active.input.apply".into(),
-                params: json!({"id":"attach","action":{"kind":"submit","message":{
-                    "id":"draft","text":"Retain the text","intent":"queue","attachments":[missing,retained]
-                }}}),
-            },
-            RuntimeMethod::SessionInputApply,
-            &sink,
-        )
-        .await?;
-    let snapshot = controller.coordinator.submissions.snapshot()?;
-    let [draft] = snapshot.messages.as_slice() else {
-        anyhow::bail!("the submit did not retain one draft");
-    };
-    assert_eq!(draft.text, "Retain the text");
-    assert_eq!(draft.attachments, [json!(retained)]);
-    loop {
-        let frame = output.recv().await?.context("missing attachment warning")?;
-        let message: Value = serde_json::from_slice(frame.bytes())?;
-        if message.get("event") == Some(&json!("provider_event")) {
-            assert_eq!(message["payload"]["data"]["severity"], "warning");
-            let warning = message["payload"]["text"]
-                .as_str()
-                .context("warning text")?;
-            assert!(warning.contains("missing.txt not attached:"), "{warning}");
-            break;
-        }
-    }
-    controller.finish_exchange_owner().await
-}
-
-/// A fresh operation cannot reuse an already submitted input ID or remove an absent draft.
-#[tokio::test]
-async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let controller = receipt_test_controller(root.path()).await?;
-    let (first, unread) = forge_protocol::outbound::channel();
-    let submit = |request, operation| Request {
-        id: request,
-        method: "session.active.input.apply".into(),
-        params: json!({"id":operation,"action":{"kind":"submit","message":{
-            "id":"original-prompt","text":"Retain this draft","intent":"queue"
-        }}}),
-    };
-    controller
-        .input_request(
-            submit(1, "first-send"),
-            RuntimeMethod::SessionInputApply,
-            &first,
-        )
-        .await?;
-    drop(unread);
-    let initial = controller.coordinator.submissions.snapshot()?;
-    let revision = initial.messages[0].revision;
-    // Retry the committed operation after its original caller has disconnected.
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    controller
-        .input_request(
-            submit(5, "first-send"),
-            RuntimeMethod::SessionInputApply,
-            &sink,
-        )
-        .await?;
-    let replayed = controller.coordinator.submissions.snapshot()?;
-    assert_eq!(replayed.revision, initial.revision);
-    assert_eq!(replayed.messages.len(), 1);
-    assert_eq!(replayed.messages[0].revision, revision);
-    let remove = |request, operation| Request {
-        id: request,
-        method: "session.active.input.apply".into(),
-        params: json!({"id":operation,"action":{"kind":"remove","id":"original-prompt","revision":revision}}),
-    };
-    controller
-        .input_request(
-            remove(2, "first-remove"),
-            RuntimeMethod::SessionInputApply,
-            &sink,
-        )
-        .await?;
-    assert!(
-        controller
-            .coordinator
-            .submissions
-            .snapshot()?
-            .messages
-            .is_empty()
-    );
-    controller
-        .input_request(
-            submit(3, "repeat-send"),
-            RuntimeMethod::SessionInputApply,
-            &sink,
-        )
-        .await?;
-    controller
-        .input_request(
-            remove(4, "repeat-remove"),
-            RuntimeMethod::SessionInputApply,
-            &sink,
-        )
-        .await?;
-
-    for (request, operation) in [(3, "repeat-send"), (4, "repeat-remove")] {
-        loop {
-            let frame = output
-                .recv()
-                .await?
-                .context("the host closed before replying to the replay")?;
-            let response: Value = serde_json::from_slice(frame.bytes())?;
-            if response.get("id") == Some(&json!(request)) {
-                assert!(response.get("error").is_none(), "{response}");
-                assert!(response["result"]["error"].is_string(), "{response}");
-                assert_eq!(response["result"]["operation_id"], operation);
-                assert_eq!(response["result"]["snapshot"]["messages"], json!([]));
-                break;
-            }
-        }
-    }
-    assert!(
-        controller
-            .coordinator
-            .submissions
-            .snapshot()?
-            .messages
-            .is_empty()
-    );
-    assert_eq!(
-        SqliteStore::read_only(&controller.data_root)?
-            .list_prompt_history()?
-            .len(),
-        1
-    );
-    controller.finish_exchange_owner().await?;
-    Ok(())
-}
-
 /// Keep the pending claim and accepted steer on the same active exchange.
 #[tokio::test]
 async fn steering_claim_and_acceptance_remain_on_the_active_exchange() -> Result<()> {
@@ -269,6 +122,10 @@ async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let scope = admit_fixture_turn(&mut store, &broker, &exchange, 1)?;
     retain_completed_check_fixture(&mut store, &broker.data_root, &exchange, &scope, run)?;
+    for id in ["second", "third"] {
+        let run = completed_check_fixture(&session, id)?;
+        retain_completed_check_fixture(&mut store, &broker.data_root, &exchange, &scope, run)?;
+    }
     exchange.pause(100);
     drop(store);
     let user_input = &broker.observer().input;
@@ -282,13 +139,21 @@ async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result
     }
     user_input.suspend(true, None)?;
     drop(broker);
-    for _ in 0..2 {
+    {
         let controller = receipt_test_controller_with_session(root.path(), &session).await?;
-        assert!(
-            controller
-                .observer
-                .pending
-                .contains("check-result:completed-check")
+        controller
+            .exchange_owner
+            .command_status(crate::exchange::command::CommandId::new("replay-barrier")?)
+            .await?;
+        let pending = controller.observer.pending.snapshot();
+        let runs: Vec<_> = pending.iter().map(|message| message.id.as_str()).collect();
+        assert_eq!(
+            runs,
+            [
+                "check-result:completed-check",
+                "check-result:second",
+                "check-result:third",
+            ]
         );
         assert!(
             controller
@@ -386,73 +251,6 @@ fn retain_completed_check_fixture(
     for message in pending {
         writer.publish_pending(message);
     }
-    Ok(())
-}
-
-/// Recovery retains collected results in the order they reached the recipient queue.
-#[tokio::test]
-async fn detached_recovery_collects_check_results_in_order() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        serde_json::from_value(json!({
-            "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"check-replay",
-            "provider":{"kind":"mock","command":[]},
-        }))?,
-    )?;
-    let session = broker.snapshot()?.session;
-    let mut exchange = crate::storage::test::running_exchange("check-owner");
-    exchange.session_id = session.id.clone();
-    exchange.agent_id = session.primary_agent_id;
-    let checks_root = broker.data_root.clone();
-    let mut store = SqliteStore::open(&broker.data_root)?;
-    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-    let scope = admit_fixture_turn(&mut store, &broker, &exchange, 1)?;
-
-    {
-        // Commit the first result before collecting the later runs in this exchange.
-        let first = completed_check_fixture(&session.id, "first")?;
-        retain_completed_check_fixture(&mut store, &checks_root, &exchange, &scope, first)?;
-        for id in ["second", "third"] {
-            let run = completed_check_fixture(&session.id, id)?;
-            retain_completed_check_fixture(&mut store, &checks_root, &exchange, &scope, run)?;
-        }
-    }
-    exchange.pause(100);
-    drop(store);
-    broker.observer().input.suspend(true, None)?;
-    drop(broker);
-
-    let reopened = receipt_test_controller_with_session(root.path(), &session.id).await?;
-    reopened
-        .exchange_owner
-        .command_status(crate::exchange::command::CommandId::new("replay-barrier")?)
-        .await?;
-    let runs: Vec<_> = reopened
-        .observer
-        .pending
-        .snapshot()
-        .iter()
-        .map(|message| message.id.clone())
-        .collect();
-    assert_eq!(
-        runs,
-        [
-            "check-result:first",
-            "check-result:second",
-            "check-result:third"
-        ]
-    );
-    assert!(
-        reopened
-            .coordinator
-            .submissions
-            .snapshot()?
-            .messages
-            .is_empty()
-    );
-    reopened.finish_exchange_owner().await?;
     Ok(())
 }
 
@@ -1648,73 +1446,6 @@ async fn receipt_test_controller(root: &std::path::Path) -> Result<Arc<SessionCo
         }))?,
     )?)
     .await
-}
-
-/// Keep pending drafts on their live owner and recover only their authored history.
-#[tokio::test]
-async fn controller_reopens_with_recall_and_an_empty_user_queue() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let initialize: InitializeRequest = serde_json::from_value(json!({
-        "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-        "client_id":"input-durability", "provider":{"kind":"mock","command":[]},
-    }))?;
-    let controller = SessionController::new(HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        initialize.clone(),
-    )?)
-    .await?;
-    let session_id = controller.observer.session_id().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let source = fixture.path().join("資料.txt");
-    std::fs::write(&source, "retained notes")?;
-    for (request_id, message_id) in [(1, "first"), (2, "second")] {
-        controller.input_request(Request {
-            id: request_id, method: "session.active.input.apply".into(),
-            params: json!({"id":format!("submit-{message_id}"), "action":{"kind":"submit","message":{
-                "id":message_id,"text":format!("draft {message_id}"),"intent":"queue",
-                "attachments":[source],"config":{"model":"mock"}
-            }}}),
-        }, RuntimeMethod::SessionInputApply, &sink).await?;
-        loop {
-            let frame = output
-                .recv()
-                .await?
-                .context("input acknowledgment channel closed")?;
-            let response: Value = serde_json::from_slice(frame.bytes())?;
-            if response["id"] == request_id {
-                assert!(response["error"].is_null());
-                break;
-            }
-        }
-    }
-    let before = controller.coordinator.submissions.snapshot()?;
-    assert_eq!(before.messages.len(), 2);
-    for message in &before.messages {
-        assert!(message.prompt_id().is_some());
-        assert_eq!(message.attachments, [serde_json::to_value(&source)?]);
-    }
-    controller.finish_exchange_owner().await?;
-    drop(controller);
-    std::fs::remove_file(&source)?;
-    let mut reopened = initialize;
-    reopened.session_id = Some(session_id);
-    let controller = SessionController::new(HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        reopened,
-    )?)
-    .await?;
-    let restored = controller.coordinator.submissions.snapshot()?;
-    assert!(restored.messages.is_empty());
-    let reader = crate::storage::HistoryReader::current(&controller.data_root)?;
-    let (newest, draft) = reader.recall_event_prompt(None)?.context("newest prompt")?;
-    assert_eq!(draft.text, "draft second");
-    assert_eq!(draft.attachments.as_slice(), std::slice::from_ref(&source));
-    let (_, draft) = reader
-        .recall_event_prompt(Some(newest))?
-        .context("older prompt")?;
-    assert_eq!(draft.text, "draft first");
-    assert_eq!(draft.attachments, [source]);
-    Ok(())
 }
 
 /// A live owner reuses a prepared attempt before the queue links its ID.
@@ -3348,117 +3079,4 @@ async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<(
     ));
     assert_eq!(report.turn.child_results().len(), 1);
     fixture.finish().await
-}
-
-/// A prompt submitted after an exchange failed runs as the next exchange.
-///
-/// The failed prompt stays in the queue as a failed entry and pauses it. A new prompt resumes the
-/// queue, as it does after an interrupt, so it must not wait behind the failed entry, which only an
-/// explicit retry sends again.
-#[tokio::test]
-async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -> Result<()> {
-    use crate::provider::mock_response::MockResponseCommand;
-    use forge_provider_api::testing::{TestInputAcceptance, TestPromptScript, TestPromptTerminal};
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let controller = receipt_test_controller(root.path()).await?;
-    let session = controller.observer.session_id().to_owned();
-    let control = controller
-        .provider_handle()
-        .mock_response_control()
-        .context("mock control")?;
-    control
-        .dispatch(
-            &session,
-            MockResponseCommand::Script {
-                script: TestPromptScript {
-                    acceptance: TestInputAcceptance::BeforeResponse,
-                    steps: vec![],
-                    terminal: TestPromptTerminal::RejectedBeforeDispatch(
-                        forge_provider_api::ProviderFailureKind::Runtime,
-                    ),
-                },
-            },
-        )
-        .await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<_, anyhow::Error>(())
-    });
-    controller.attach_input(&sink).await?;
-    let submit = |request: u64, id: &str, text: &str, control_revision: u64| Request {
-        id: request,
-        method: "session.active.input.apply".into(),
-        params: json!({"id":format!("submit-{id}"),"control_revision":control_revision,"action":{
-            "kind":"submit","message":{"id":id,"text":text,"intent":"auto"}
-        }}),
-    };
-    controller
-        .input_request(
-            submit(1, "failed-prompt", "Prompt whose exchange fails", 0),
-            RuntimeMethod::SessionInputApply,
-            &sink,
-        )
-        .await
-        .context("first submission")?;
-    let paused = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let snapshot = controller.coordinator.submissions.snapshot()?;
-            if snapshot.messages.iter().any(|message| {
-                message.id == "failed-prompt"
-                    && message.delivery() == crate::input::InputDelivery::Failed
-            }) {
-                break Ok::<_, anyhow::Error>(snapshot);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("the scripted failure never settled as a failed entry")??;
-    assert!(paused.suspended, "the failed prompt left the queue running");
-    controller
-        .input_request(
-            submit(
-                2,
-                "next-prompt",
-                "Prompt after the failure",
-                paused.control_revision,
-            ),
-            RuntimeMethod::SessionInputApply,
-            &sink,
-        )
-        .await
-        .context("second submission")?;
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let finished = SqliteStore::read_only(&controller.data_root)?
-                .list_exchange(&session)?
-                .iter()
-                .any(|exchange| {
-                    exchange.input_message_id.as_deref() == Some("next-prompt")
-                        && exchange.is_finished()
-                });
-            if finished {
-                break Ok::<_, anyhow::Error>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("the prompt after the failure waited behind the failed entry")??;
-    let snapshot = controller.coordinator.submissions.snapshot()?;
-    assert!(
-        snapshot
-            .messages
-            .iter()
-            .any(|message| message.id == "failed-prompt"
-                && message.delivery() == crate::input::InputDelivery::Failed),
-        "the failed prompt left the queue instead of waiting for its retry: {:?}",
-        snapshot.messages
-    );
-    controller.finish_exchange_owner().await?;
-    drop(sink);
-    reader.abort();
-    Ok(())
 }

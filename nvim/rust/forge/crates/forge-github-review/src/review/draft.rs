@@ -670,7 +670,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn revision_ignores_unrelated_fields_and_changes_with_summary() {
+    fn revision_tracks_summary_but_ignores_progress_and_inactive_comments() {
         let mut stored = DraftFields::new();
         stored.insert(
             "batched".into(),
@@ -687,11 +687,6 @@ mod tests {
             serde_json::json!({"summary": {"text": "second"}}),
         );
         assert_ne!(draft_revision(&stored).unwrap(), first);
-    }
-
-    #[test]
-    fn published_and_deleted_comments_do_not_change_the_revision() {
-        let mut stored = DraftFields::new();
         let base = draft_revision(&stored).unwrap();
         stored.insert(
             "native_comments".into(),

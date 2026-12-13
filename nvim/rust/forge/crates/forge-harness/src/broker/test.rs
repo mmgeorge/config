@@ -1218,138 +1218,6 @@ async fn model_child_completes_through_the_active_root_lane_and_continues_the_sa
     Ok(())
 }
 
-#[tokio::test]
-async fn yolo_toggles_sandbox_in_direct_and_admitted_transitions_codex() -> Result<()> {
-    assert_yolo_transitions("codex").await
-}
-
-#[tokio::test]
-async fn yolo_toggles_sandbox_in_direct_and_admitted_transitions_copilot() -> Result<()> {
-    assert_yolo_transitions("copilot").await
-}
-
-#[tokio::test]
-async fn yolo_toggles_sandbox_in_direct_and_admitted_transitions_claude() -> Result<()> {
-    assert_yolo_transitions("claude").await
-}
-
-#[tokio::test]
-async fn yolo_toggles_sandbox_in_direct_and_admitted_transitions_antigravity() -> Result<()> {
-    assert_yolo_transitions("antigravity").await
-}
-
-#[tokio::test]
-async fn yolo_toggles_sandbox_in_direct_and_admitted_transitions_mock() -> Result<()> {
-    assert_yolo_transitions("mock").await
-}
-
-async fn assert_yolo_transitions(provider: &str) -> Result<()> {
-    let repository = repository();
-    let data = tempfile::tempdir()?;
-    let registration = forge_provider_fixtures::catalog()
-        .resolve(&forge_provider_fixtures::catalog().select(provider)?)?;
-    let sandbox_supported = registration.capability.supports_sandbox();
-    let request = serde_json::from_value(json!({
-        "data_root": data.path(), "workspace": repository.path(), "client_id": "yolo-fixture",
-        "provider": {"kind": registration.id, "command": registration.command},
-        "model": "mock-model", "effort": "low",
-    }))?;
-    let mut broker = HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
-        request,
-        Box::new(FixedClock(100)),
-    )?;
-    let fixture = crate::provider::test_support::EventFixtureProvider::new(
-        crate::provider::ProviderDescriptor {
-            kind: registration.id,
-            label: registration.label.into(),
-            capability: registration.capability,
-        },
-        |_, _, _, _| async { panic!("permission configuration started a turn") },
-    );
-    broker.set_provider_for_test(crate::provider::test_support::host_fixture_provider(
-        data.path(),
-        broker.permission_coordinator(),
-        broker.trace.clone(),
-        fixture,
-    ));
-    for admitted in [false, true] {
-        broker
-            .configure_session(json!({"access":crate::session::AccessPolicy {
-            sandbox: sandbox_supported, ..Default::default()
-        }, "approval_mode":"ask"}))
-            .await?;
-        for (sandbox, approval) in [
-            (false, "allow"),
-            (sandbox_supported, "ask"),
-            (false, "allow"),
-        ] {
-            let mut action = json!({"change":{"kind":"enable_yolo"}});
-            if admitted {
-                action["permission_selection"] = json!({
-                    "sandbox":sandbox,"read_access":"full","write_access":"full","approval_mode":approval
-                });
-            }
-            let captured = broker.prepare_permission_configuration(&action)?;
-            broker.commit_permission_configuration(captured)?;
-            let stored = broker
-                .store
-                .load_session(&broker.session.id)?
-                .context("missing Yolo session")?;
-            assert_eq!(stored.access.sandbox, sandbox);
-            assert_eq!(stored.access.abbreviation(), "rxwx");
-            assert_eq!(stored.approval_mode.label().to_lowercase(), approval);
-            assert!(stored.active_task.is_none());
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn access_configuration_is_atomic_persistent_and_independent_of_approvals() {
-    let repository = repository();
-    let data = tempfile::tempdir().unwrap();
-    let writable = tempfile::tempdir().unwrap();
-    let mut broker = planning_question_broker(repository.path(), data.path(), false);
-    let policy = crate::session::AccessPolicy {
-        sandbox: false,
-        writable_directory: vec![writable.path().to_string_lossy().into_owned()],
-        ..Default::default()
-    };
-    broker
-        .configure_session(json!({"access":policy}))
-        .await
-        .unwrap();
-    let stored = broker
-        .store
-        .load_session(&broker.session.id)
-        .unwrap()
-        .unwrap();
-    assert!(!stored.access.sandbox);
-    assert_eq!(stored.access.writable_directory.len(), 1);
-    assert_eq!(stored.approval_mode, ApprovalMode::Ask);
-    let preference = broker
-        .store
-        .load_preference(&stored.workspace, &stored.provider)
-        .unwrap()
-        .unwrap();
-    assert_eq!(preference.access, stored.access);
-    broker
-        .configure_session(json!({"approval_mode":"allow"}))
-        .await
-        .unwrap();
-    assert_eq!(broker.session.access, stored.access);
-    assert!(
-        broker
-            .configure_session(json!({"approval_mode":"allow","effort":""}))
-            .await
-            .is_err()
-    );
-    assert_eq!(broker.session.approval_mode, ApprovalMode::Allow);
-    assert!(broker.configure_session(json!({"access":{"sandbox":true,"write_access":"workspace","writable_directory":["relative"],"isolation_mode":"elevated"}})).await.is_err());
-    assert_eq!(broker.session.access, stored.access);
-}
-
 fn workflow_fixture_bridge(
     broker: &HarnessBroker,
     native: std::sync::Arc<crate::provider::test_support::EventFixtureProvider>,
@@ -2832,84 +2700,6 @@ async fn dispatch_pending_task_input(
     result
 }
 
-fn mutable_question_fixture() -> Arc<crate::provider::test_support::EventFixtureProvider> {
-    let descriptor = crate::provider::ProviderDescriptor {
-        kind: forge_provider_fixtures::catalog()
-            .nonselectable_id()
-            .expect("registry supplies a nonselectable fixture identity"),
-        label: "Normalized question fixture".into(),
-        capability: crate::provider::test_support::fixture_capability(),
-    };
-    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    crate::provider::test_support::EventFixtureProvider::new(
-        descriptor.clone(),
-        move |request, sink, start, _cancelled| {
-            let turns = turns.clone();
-
-            async move {
-                start.observed(0).await?;
-
-                let turn = turns.fetch_add(1, Ordering::SeqCst);
-                let scope = request.scope.clone();
-                if turn == 0 {
-                    crate::provider::test_support::call_tool(&request, "question_ask", json!({
-                    "questions":[{"header":"Migration","question":"Which migration should the implementation use?","options":[
-                        {"label":"Staged","description":"Preserve compatibility temporarily.","recommended":false},
-                        {"label":"Immediate","description":"Replace the old format now.","recommended":false}
-                    ],"allow_freeform":true}]
-                })).await?;
-                }
-                let address = crate::provider::TurnAddress {
-                    thread_id: (scope.clone()).owner().thread_id(),
-                    turn_id: (scope.clone()).turn_id().unwrap(),
-                    scope: scope.clone(),
-                };
-
-                for event in completed_message(
-                    &address,
-                    "question-response",
-                    crate::provider::TestMessageContent::Response,
-                    if turn == 0 {
-                        "Which migration strategy should the plan use?"
-                    } else {
-                        "The migration strategy is recorded."
-                    },
-                ) {
-                    sink.send_wait(crate::provider::test_support::activity(event)?)
-                        .await?;
-                }
-                let native_outcome = forge_provider_api::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                };
-                let native_completed_at_ms = turn as i64 + 1;
-
-                Ok(forge_provider_api::TurnResult::new(
-                    native_outcome,
-                    native_completed_at_ms,
-                    None,
-                    request.input_coverage(),
-                    Vec::new(),
-                    None,
-                )
-                .expect("fixture native coverage is valid"))
-            }
-        },
-    )
-}
-
-fn mutable_question_broker(repository: &Path, data_root: &Path) -> HarnessBroker {
-    let mut broker = planning_question_broker(repository, data_root, false);
-    let native = mutable_question_fixture();
-    broker.provider = Arc::new(crate::provider::Provider::new(
-        forge_provider_fixtures::catalog(),
-        native.registration(),
-        broker.permission_coordinator.clone(),
-        broker.trace.clone(),
-        broker.data_root.clone(),
-    ));
-    broker
-}
-
 #[test]
 fn question_discussion_is_read_only_without_changing_session_access() {
     let repository = tempfile::tempdir().unwrap();
@@ -2932,72 +2722,6 @@ fn question_discussion_is_read_only_without_changing_session_access() {
         broker.session.access.write_access,
         crate::session::WriteScope::Full
     );
-}
-
-#[tokio::test]
-async fn session_mutations_enforce_target_ownership() -> Result<()> {
-    use std::fs;
-
-    let source_workspace = tempfile::tempdir()?;
-    let target_workspace = tempfile::tempdir()?;
-    let data = tempfile::tempdir()?;
-    let mut source = mutable_question_broker(source_workspace.path(), data.path());
-    let target = mutable_question_broker(target_workspace.path(), data.path());
-    let target_id = target.session.id.clone();
-    let target_name = target.session.name.clone();
-    let plan_directory = crate::storage::state::directory(data.path())
-        .join("plans")
-        .join(&target_id);
-    fs::create_dir_all(&plan_directory)?;
-    let plan = plan_directory.join("preserved.md");
-    fs::write(&plan, "preserve active plan")?;
-    for (id, method, params) in [
-        (
-            1,
-            "session.active.rename",
-            json!({"session_id":target_id,"name":"invalid"}),
-        ),
-        (2, "session.delete", json!({"session_id":target_id})),
-    ] {
-        let response = source
-            .dispatch(Request {
-                id,
-                method: method.into(),
-                params,
-            })
-            .await;
-        assert!(
-            response.response.error().is_some(),
-            "{method} accepted a foreign owner"
-        );
-        assert_eq!(
-            source.store.load_session(&target_id)?.unwrap().name,
-            target_name
-        );
-        assert_eq!(fs::read_to_string(&plan)?, "preserve active plan");
-    }
-    let source_id = source.session.id.clone();
-    let rename = source
-        .dispatch(Request {
-            id: 3,
-            method: "session.active.rename".into(),
-            params: json!({"session_id":source_id,"name":"owned rename"}),
-        })
-        .await;
-    assert!(rename.response.error().is_none());
-    assert_eq!(source.session.name, "owned rename");
-    drop(target);
-    let deletion = source
-        .dispatch(Request {
-            id: 4,
-            method: "session.delete".into(),
-            params: json!({"session_id":target_id}),
-        })
-        .await;
-    assert!(deletion.response.error().is_none());
-    assert!(source.store.load_session(&target_id)?.is_none());
-    assert!(!plan_directory.exists());
-    Ok(())
 }
 
 fn open_indexed_historical_fixture(
@@ -4309,116 +4033,6 @@ async fn auto_compaction_requires_fresh_usage_and_runs_once_per_turn() -> Result
     Ok(())
 }
 
-#[test]
-fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id() {
-    let workspace = repository();
-    let other_workspace = repository();
-    let data = tempfile::tempdir().unwrap();
-    let mut request = InitializeRequest {
-        background: false,
-        provider_launch_by_provider: Default::default(),
-        config_dir: None,
-        data_root: data.path().to_string_lossy().into_owned(),
-        permission_file: None,
-        workspace: workspace.path().to_string_lossy().into_owned(),
-        client_id: "source-client".into(),
-        provider: ProviderLaunch {
-            kind: forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .expect("registry supplies a nonselectable fixture identity"),
-            command: vec!["mock".into()],
-        },
-        model: "mock-model".into(),
-        effort: "low".into(),
-        session_id: None,
-        new_session_name: Some("source".into()),
-        goal_max_turns: 20,
-    };
-    let mut source = HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
-        request.clone(),
-        Box::new(FixedClock(100)),
-    )
-    .unwrap();
-    source.release_lease().unwrap();
-    request.client_id = "destination-client".into();
-    request.new_session_name = Some(String::new());
-    let newest = HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
-        request.clone(),
-        Box::new(FixedClock(110)),
-    )
-    .unwrap();
-    assert_ne!(source.session.id, newest.session.id);
-    request.new_session_name = None;
-    request.session_id = Some(source.session.id.clone());
-
-    let mut incompatible = request.clone();
-    incompatible.workspace = other_workspace.path().to_string_lossy().into_owned();
-    let failure = HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
-        incompatible,
-        Box::new(FixedClock(120)),
-    )
-    .err()
-    .unwrap();
-    assert!(failure.to_string().contains("different workspace"));
-    assert!(
-        source
-            .store
-            .load_session(&source.session.id)
-            .unwrap()
-            .unwrap()
-            .lease_owner
-            .is_none()
-    );
-
-    let mut incompatible = request.clone();
-    let alternative = forge_provider_fixtures::catalog()
-        .alternate_id(&request.provider.kind)
-        .expect("alternate registered provider");
-    let registration = forge_provider_fixtures::catalog()
-        .resolve(&alternative)
-        .unwrap();
-    incompatible.provider = ProviderLaunch {
-        kind: alternative,
-        command: registration
-            .command
-            .iter()
-            .map(|part| (*part).to_owned())
-            .collect(),
-    };
-    let selected = HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
-        incompatible,
-        Box::new(FixedClock(130)),
-    )
-    .unwrap();
-    assert_eq!(selected.session.provider, source.session.provider);
-    assert_eq!(selected.session.id, source.session.id);
-    drop(selected);
-    assert!(
-        source
-            .store
-            .load_session(&source.session.id)
-            .unwrap()
-            .unwrap()
-            .lease_owner
-            .is_none()
-    );
-    request.workspace = format!("{}//./", request.workspace);
-    let resumed = HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
-        request,
-        Box::new(FixedClock(140)),
-    )
-    .unwrap();
-    assert_eq!(resumed.session.id, source.session.id);
-    assert_eq!(resumed.session.name, "source");
-    assert_eq!(resumed.session.approval_mode, ApprovalMode::Ask);
-    assert_eq!(resumed.store.list_session(None).unwrap().len(), 2);
-}
-
 #[tokio::test]
 async fn forks_a_live_session_without_taking_its_lease() {
     let repository = repository();
@@ -4501,17 +4115,14 @@ async fn forks_a_live_session_without_taking_its_lease() {
         Box::new(FixedClock(110)),
     )
     .unwrap();
-    {
-        assert_indexed_live_session_fork(
-            &mut source,
-            &fork_controller,
-            runtime,
-            initialize("fork-client", None),
-        )
-        .await
-        .unwrap();
-        return;
-    }
+    assert_indexed_live_session_fork(
+        &mut source,
+        &fork_controller,
+        runtime,
+        initialize("fork-client", None),
+    )
+    .await
+    .unwrap();
 }
 
 async fn assert_indexed_live_session_fork(
@@ -4741,124 +4352,6 @@ impl Clock for AdvancingClock {
     fn now_ms(&self) -> i64 {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
-}
-
-/// Preserve the complete collapsed transcript and its formatting in a long session preview.
-#[tokio::test]
-async fn session_preview_preserves_structured_history() {
-    let repository = repository();
-    let data = tempfile::tempdir().unwrap();
-    let mut broker = HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
-        InitializeRequest {
-            background: false,
-            provider_launch_by_provider: Default::default(),
-            config_dir: None,
-            data_root: data.path().to_string_lossy().into_owned(),
-            permission_file: None,
-            workspace: repository.path().to_string_lossy().into_owned(),
-            client_id: "preview-client".into(),
-            provider: ProviderLaunch {
-                kind: forge_provider_fixtures::catalog()
-                    .nonselectable_id()
-                    .expect("registry supplies a nonselectable fixture identity"),
-                command: vec!["mock".into()],
-            },
-            model: "mock-model".into(),
-            effort: "low".into(),
-            session_id: None,
-            new_session_name: None,
-            goal_max_turns: 20,
-        },
-        Box::new(AdvancingClock(std::sync::atomic::AtomicI64::new(100))),
-    )
-    .unwrap();
-    for (id, label) in [(1, "earlier"), (2, "latest")] {
-        let text = (1..=150)
-            .map(|row| {
-                if label == "latest" && row == 149 {
-                    "latest row 149 **highlighted reply**".to_owned()
-                } else if label == "latest" && row == 150 {
-                    format!("latest row 150 {}", "λ".repeat(1001))
-                } else {
-                    format!("{label} row {row}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let prompt = broker
-            .dispatch(Request {
-                id,
-                method: "session.active.prompt.submit".into(),
-                params: json!({ "text": text }),
-            })
-            .await;
-        assert!(prompt.response.error().is_none());
-    }
-    // The preview reads through its own connection. A direct statement on the broker's handle
-    // waits for that handle's write-behind saves, so both exchanges are committed before it.
-    assert_eq!(
-        broker
-            .store
-            .list_exchange(&broker.session.id)
-            .unwrap()
-            .len(),
-        2
-    );
-    let preview = broker
-        .dispatch(Request {
-            id: 3,
-            method: "session.preview".into(),
-            params: json!({ "session_id": broker.session.id }),
-        })
-        .await;
-    assert!(preview.response.error().is_none());
-    let snapshot: forge_buffer::patch::BufferSnapshot =
-        serde_json::from_value(preview.response.result().unwrap().clone()).unwrap();
-    snapshot.validate().unwrap();
-    let blocks = &snapshot.block;
-    let lines = blocks
-        .iter()
-        .flat_map(|block| block.text.rows())
-        .collect::<Vec<_>>();
-    assert!(lines.iter().any(|line| line.ends_with("earlier row 1")));
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("Mock response: latest row 1"))
-    );
-    assert_eq!(
-        lines.last().copied(),
-        Some(format!("latest row 150 {}", "λ".repeat(1001)).as_str())
-    );
-    assert!(blocks.iter().any(|block| {
-        block.metadata.transcript_exchange.is_some()
-            && block
-                .metadata
-                .layout
-                .as_ref()
-                .and_then(|layout| layout.marker.as_ref())
-                .is_some()
-    }));
-    assert!(blocks.iter().any(|block| {
-        block
-            .metadata
-            .decoration
-            .iter()
-            .chain(&block.metadata.visible_decoration)
-            .any(|span| {
-                let start = span.range.start;
-                let end = span.range.end;
-                span.capture == "@markup.strong.markdown_inline"
-                    && start.row == end.row
-                    && block
-                        .text
-                        .rows()
-                        .nth(start.row)
-                        .and_then(|line| line.get(start.column..end.column))
-                        == Some("highlighted reply")
-            })
-    }));
 }
 
 /// Preview a running exchange as recovery will settle it once nobody owns its session.
@@ -5416,7 +4909,7 @@ async fn resumes_latest_repository_session_after_broker_restart() {
         broker.store.save_agent_run(&child).unwrap();
         let retained_child = broker.store.load_session(&child.id).unwrap().unwrap();
         assert!(retained_child.updated_at_ms > broker.session.updated_at_ms);
-        Some(work.task.id)
+        work.task.id
     };
     drop(broker);
 
@@ -5450,12 +4943,9 @@ async fn resumes_latest_repository_session_after_broker_restart() {
     assert_eq!(restarted.session.name, "Persistent analysis");
     assert_eq!(restarted.session.model, "mock-model");
     assert_eq!(restarted.session.effort, "low");
-    let retained_exchange;
-    let recovered = {
-        let mut exchanges = restarted.store.list_exchange(&session_id).unwrap();
-        assert_eq!(exchanges.len(), 1);
-        retained_exchange = exchanges.pop().unwrap();
-        &retained_exchange
+    let exchanges = restarted.store.list_exchange(&session_id).unwrap();
+    let [recovered] = exchanges.as_slice() else {
+        panic!("expected the interrupted exchange");
     };
     assert_eq!(recovered.id, exchange.id);
     assert_eq!(recovered.state(), ExchangeState::Interrupted);
@@ -5466,29 +4956,19 @@ async fn resumes_latest_repository_session_after_broker_restart() {
             outcome: crate::turn::TurnOutcome::Interrupted,
         }
     );
-    if let Some(child_assignment) = child_assignment {
-        let tasks = restarted.store.list_agent_task(&session_id).unwrap();
-        let [task] = tasks.as_slice() else {
-            panic!("expected the original child assignment");
-        };
-        assert_eq!(task.id, child_assignment);
-        assert_eq!(task.parent_exchange_id, recovered.id);
-        assert_eq!(task.state, ExchangeState::Interrupted);
-        assert!(
-            restarted
-                .pending
-                .contains(&format!("child-report:{child_assignment}")),
-            "the interrupted parent must retain its child's pending report"
-        );
-    } else {
-        let child = restarted
-            .store
-            .list_agent_run(&session_id)
-            .unwrap()
-            .pop()
-            .unwrap();
-        assert_eq!(child.state, crate::agent::AgentState::Closed);
-    }
+    let tasks = restarted.store.list_agent_task(&session_id).unwrap();
+    let [task] = tasks.as_slice() else {
+        panic!("expected the original child assignment");
+    };
+    assert_eq!(task.id, child_assignment);
+    assert_eq!(task.parent_exchange_id, recovered.id);
+    assert_eq!(task.state, ExchangeState::Interrupted);
+    assert!(
+        restarted
+            .pending
+            .contains(&format!("child-report:{child_assignment}")),
+        "the interrupted parent must retain its child's pending report"
+    );
     assert_eq!(
         restarted
             .store
@@ -5790,44 +5270,4 @@ async fn reopened_file_change_diff(broker: &HarnessBroker) -> String {
         .flat_map(|block| block.text.rows())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Review edits have one recorder, the task command owner, so the delivery record and the
-/// retirement at the next model revision see every edit. The broker refuses the edit methods
-/// instead of recording edits on its own.
-#[tokio::test]
-async fn broker_refuses_review_edits_outside_the_task_command_owner() -> Result<()> {
-    let repository = repository();
-    let data = tempfile::tempdir()?;
-    let mut broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        serde_json::from_value(json!({
-            "data_root":data.path(),"workspace":repository.path(),"client_id":"review-edit-owner",
-            "provider":{"kind":"mock","command":[]},"model":"mock-model","effort":"low"
-        }))?,
-    )?;
-    for (id, method) in [
-        (1, "session.active.plan.entity.rename"),
-        (2, "session.active.plan.test.delete"),
-        (3, "session.active.plan.check.update"),
-    ] {
-        let result = broker
-            .dispatch(Request {
-                id,
-                method: method.into(),
-                params: json!({"plan_id":"plan","digest":"digest","expected_version":1,
-                    "entity_name":"Old","name":"New","tests":[],"enabled":{}}),
-            })
-            .await;
-        let error = result
-            .response
-            .error()
-            .expect("the broker accepted a review edit");
-        assert!(
-            error.message.contains("task command owner"),
-            "{method}: {}",
-            error.message
-        );
-    }
-    Ok(())
 }

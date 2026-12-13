@@ -1037,19 +1037,25 @@ fn steered_row(exchange: &crate::exchange::Exchange) -> (crate::exchange::InputC
     (prompt.consumption.clone(), row < response)
 }
 
-/// The echo publishes the consumed prompt once; acknowledgement alone publishes no prompt.
+/// Publish exactly one consumed prompt whichever arrives first, the echo or acknowledgement.
 #[tokio::test]
 async fn steering_consumption_publishes_its_prompt_once() -> Result<()> {
-    let (prompts, acknowledgements, exchange) =
-        steered_publications(ConsumptionReport::AfterAcknowledgement).await?;
-    assert_eq!(acknowledgements, 1);
-    assert_eq!(prompts.len(), 1, "{prompts:?}");
-    assert_eq!(prompts[0].id, "steer-message");
-    assert!(prompts[0].consumption.is_consumed());
-    assert_eq!(
-        steered_row(&exchange),
-        (crate::exchange::InputConsumption::Consumed, true)
-    );
+    for report in [
+        ConsumptionReport::BeforeAcknowledgement,
+        ConsumptionReport::AfterAcknowledgement,
+    ] {
+        let (prompts, acknowledgements, exchange) = steered_publications(report).await?;
+        if report == ConsumptionReport::AfterAcknowledgement {
+            assert_eq!(acknowledgements, 1);
+        }
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert_eq!(prompts[0].id, "steer-message");
+        assert!(prompts[0].consumption.is_consumed());
+        assert_eq!(
+            steered_row(&exchange),
+            (crate::exchange::InputConsumption::Consumed, true)
+        );
+    }
     Ok(())
 }
 
@@ -1095,20 +1101,6 @@ async fn steering_consumed_after_an_answer_keeps_its_exchange() -> Result<()> {
         prompt_owners
             .iter()
             .all(|owner| *owner == Some(exchange.id.as_str()))
-    );
-    Ok(())
-}
-
-/// A report that precedes acknowledgement publishes the prompt when acknowledgement adopts it.
-#[tokio::test]
-async fn early_consumption_publishes_its_prompt_at_acknowledgement() -> Result<()> {
-    let (prompts, _, exchange) =
-        steered_publications(ConsumptionReport::BeforeAcknowledgement).await?;
-    assert_eq!(prompts.len(), 1, "{prompts:?}");
-    assert!(prompts[0].consumption.is_consumed());
-    assert_eq!(
-        steered_row(&exchange),
-        (crate::exchange::InputConsumption::Consumed, true)
     );
     Ok(())
 }

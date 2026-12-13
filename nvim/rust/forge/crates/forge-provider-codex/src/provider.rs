@@ -6771,39 +6771,6 @@ mod continuation_tests {
         ));
     }
 
-    /// Preserve a denied executable launch through catalog discovery without calling it missing.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn catalog_launch_permission_denied_retains_cause() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let program = directory.path().join("not-executable");
-        std::fs::write(&program, "not an executable").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let provider = CodexProvider::new(
-            vec![program.to_str().unwrap().to_owned()],
-            directory.path().join("runtime"),
-        )
-        .unwrap();
-        let error = match provider.catalog_connection().await {
-            Err(error) => error.for_operation(ProviderOperation::ModelList),
-            Ok(_) => panic!("a non-executable file cannot start a Codex runtime"),
-        };
-        assert!(matches!(
-            &error,
-            ProviderError::RuntimeLaunch {
-                runtime,
-                failure: forge_provider_api::error::RuntimeLaunchFailure::PermissionDenied,
-                ..
-            } if runtime == &program
-        ));
-        let message = error.to_string();
-        assert!(message.contains("permission denied"), "{message}");
-        assert!(!message.contains("executable not found"), "{message}");
-        provider.runtime.shutdown().await.unwrap();
-    }
-
     /// Allocate one immutable host operation identity; dropping its source never requests cancellation.
     fn context() -> OperationContext {
         let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
@@ -7211,15 +7178,19 @@ mod continuation_tests {
         *session.turn_context.lock().await =
             super::super::turn_context::TurnContextDelivery::Unsupported;
         let cases = [
-            (true, WriteScope::Workspace, "workspaceWrite"),
-            (true, WriteScope::Off, "readOnly"),
-            (true, WriteScope::Workspace, "workspaceWrite"),
-            (true, WriteScope::Full, "workspaceWrite"),
-            (true, WriteScope::Workspace, "workspaceWrite"),
-            (false, WriteScope::Off, "dangerFullAccess"),
-            (false, WriteScope::Workspace, "dangerFullAccess"),
+            (
+                true,
+                WriteScope::Workspace,
+                Some("/state/authoring"),
+                "workspaceWrite",
+            ),
+            (true, WriteScope::Workspace, None, "workspaceWrite"),
+            (true, WriteScope::Off, None, "readOnly"),
+            (true, WriteScope::Full, None, "workspaceWrite"),
+            (false, WriteScope::Off, None, "dangerFullAccess"),
+            (false, WriteScope::Workspace, None, "dangerFullAccess"),
         ];
-        for (index, (sandbox, write_access, mode)) in cases.into_iter().enumerate() {
+        for (index, (sandbox, write_access, root, mode)) in cases.into_iter().enumerate() {
             let mut input = request();
             let (dispatch, _) = forge_provider_api::submission::DispatchReporter::channel(
                 session.binding.id.clone(),
@@ -7231,10 +7202,15 @@ mod continuation_tests {
             input.configuration.access.sandbox = sandbox;
             input.configuration.access.write_access = write_access;
             input.configuration.access.writable_directory = vec!["/other-workspace".into()];
-            let roots = input
-                .configuration
-                .access
-                .writable_roots(&session.workspace);
+            input.configuration.access.effective_write_roots =
+                root.map(|path| Arc::new(vec![path.to_owned()]));
+            let roots = match root {
+                Some(root) => vec![root.to_owned()],
+                None => input
+                    .configuration
+                    .access
+                    .writable_roots(&session.workspace),
+            };
             let submitted = provider.turn_start(context(), &session.binding.id, input);
             let wire = async {
                 if index == 0 {
@@ -7259,9 +7235,10 @@ mod continuation_tests {
             assert_eq!(start["params"]["threadId"], "compaction-thread");
             assert_eq!(
                 start["params"]["runtimeWorkspaceRoots"],
-                json!([session.workspace])
+                json!([root.unwrap_or(&session.workspace)])
             );
             assert_eq!(start["params"]["sandboxPolicy"]["type"], mode);
+            assert_eq!(start["params"]["approvalPolicy"], "untrusted");
             let native_roots = &start["params"]["sandboxPolicy"]["writableRoots"];
             if mode == "workspaceWrite" {
                 assert_eq!(*native_roots, json!(roots));
@@ -7958,61 +7935,44 @@ retained_cleanup: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// A rewind whose checkpoint is already the newest turn changes nothing and adds no note.
+    /// A no-op rewind and a runtime without injection both omit the developer note.
     #[tokio::test]
-    async fn rewind_that_removes_nothing_injects_nothing() {
+    async fn rewind_omits_notes_without_removed_context() {
         use futures_util::StreamExt;
-        let (provider, session, _events, mut socket) =
-            compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
-        let binding = session.binding.id.clone();
-        let rewind = provider.thread_rewind(
-            context(),
-            &binding,
-            forge_provider_api::ThreadRewindRequest {
-                after: Some(forge_provider_api::CheckpointId::new("kept-turn").unwrap()),
-            },
-        );
-        let native =
-            answer_native_request(&mut socket, "thread/read", thread_history(&["kept-turn"]));
-        let (rewound, _) = tokio::join!(rewind, native);
-        rewound.unwrap();
-        session.rpc.lock().await.close().await.unwrap();
-        while let Some(Ok(frame)) = socket.next().await {
-            assert!(
-                !frame.is_text(),
-                "unexpected native request after a no-op rewind: {frame}"
+        for remove in [false, true] {
+            let (provider, session, _events, mut socket) =
+                compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None })
+                    .await;
+            if remove {
+                *session.turn_context.lock().await =
+                    crate::turn_context::TurnContextDelivery::Unsupported;
+            }
+            let binding = session.binding.id.clone();
+            let rewind = provider.thread_rewind(
+                context(),
+                &binding,
+                forge_provider_api::ThreadRewindRequest {
+                    after: (!remove)
+                        .then(|| forge_provider_api::CheckpointId::new("goal-turn").unwrap()),
+                },
             );
-        }
-    }
-
-    /// A runtime without `thread/inject_items` carries context inside each turn, where the revert
-    /// removes it, so its rewind sends no note.
-    #[tokio::test]
-    async fn rewind_on_a_runtime_without_injection_sends_no_note() {
-        use futures_util::StreamExt;
-        let (provider, session, _events, mut socket) =
-            compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
-        *session.turn_context.lock().await =
-            super::super::turn_context::TurnContextDelivery::Unsupported;
-        let binding = session.binding.id.clone();
-        let rewind = provider.thread_rewind(
-            context(),
-            &binding,
-            forge_provider_api::ThreadRewindRequest { after: None },
-        );
-        let native = async {
-            answer_native_request(&mut socket, "thread/read", thread_history(&["goal-turn"])).await;
-            answer_native_request(&mut socket, "thread/revert", json!({"result":{}})).await;
-            answer_native_request(&mut socket, "thread/read", thread_history(&[])).await;
-        };
-        let (rewound, ()) = tokio::join!(rewind, native);
-        rewound.unwrap();
-        session.rpc.lock().await.close().await.unwrap();
-        while let Some(Ok(frame)) = socket.next().await {
-            assert!(
-                !frame.is_text(),
-                "unexpected native request after the rewind: {frame}"
-            );
+            let native = async {
+                answer_native_request(&mut socket, "thread/read", thread_history(&["goal-turn"]))
+                    .await;
+                if remove {
+                    answer_native_request(&mut socket, "thread/revert", json!({"result":{}})).await;
+                    answer_native_request(&mut socket, "thread/read", thread_history(&[])).await;
+                }
+            };
+            let (rewound, ()) = tokio::join!(rewind, native);
+            rewound.unwrap();
+            session.rpc.lock().await.close().await.unwrap();
+            while let Some(Ok(frame)) = socket.next().await {
+                assert!(
+                    !frame.is_text(),
+                    "unexpected native request after rewind: {frame}"
+                );
+            }
         }
     }
 

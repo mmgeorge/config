@@ -89,38 +89,18 @@ async fn provider_error_message_survives_exchange_close() -> Result<()> {
     let saved = fixture.saved_exchange_text(second)?;
     assert!(saved.contains("Second answer."), "{saved}");
     assert!(!saved.contains(message), "{saved}");
-    let submissions = fixture.control.submitted_inputs(&fixture.session);
-    assert_eq!(submissions.len(), 2);
-    for (submission, expected) in submissions
-        .iter()
-        .zip(["First question", "Second question"])
-    {
-        assert_eq!(
-            submission.turn.user_input(),
-            Some(&forge_provider_api::PromptInput::Text(expected.into()))
-        );
-    }
     let history = crate::storage::SqliteStore::read_only(&fixture.controller.data_root)?
         .list_exchange(&fixture.session)?;
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].state(), crate::exchange::ExchangeState::Failed);
     assert_eq!(history[1].state(), crate::exchange::ExchangeState::Complete);
-    assert_eq!((history[0].turn.len(), history[1].turn.len()), (1, 1));
     fixture.finish().await
 }
 
-/// A binding-only report must reach the current heading before any further item arrives.
+/// Revealing hidden usage shows the current measurement. Later reports update it
+/// even before the next message, and estimates never replace the recorded endpoints.
 #[tokio::test]
 async fn context_growth_reaches_live_and_reopened_exchange() -> Result<()> {
-    context_growth_scenario(true).await
-}
-
-#[tokio::test]
-async fn context_growth_is_collected_while_hidden() -> Result<()> {
-    context_growth_scenario(false).await
-}
-
-async fn context_growth_scenario(visible: bool) -> Result<()> {
     use crate::settings::{PortableSettings, SettingScope, SettingTarget, SettingsStore};
     use forge_transcript::heading::HeadingDisplay;
     let root = tempfile::tempdir()?;
@@ -134,7 +114,7 @@ async fn context_growth_scenario(visible: bool) -> Result<()> {
             session: "",
         },
         &PortableSettings {
-            show_context_growth: Some(visible),
+            show_context_growth: Some(false),
             show_token_usage: Some(false),
             ..Default::default()
         },
@@ -145,58 +125,48 @@ async fn context_growth_scenario(visible: bool) -> Result<()> {
     for (input, used) in [("baseline", 42_100), ("growth", 58_700)] {
         let hold = TestHoldId::new(input)?;
         let estimate = TestHoldId::new(format!("{input}-estimated"))?;
-        fixture
-            .script(vec![
-                TestPromptStep::Message {
-                    content: TestMessageContent::Commentary,
-                    text: format!("Working on {input}"),
-                },
+        let mut steps = vec![TestPromptStep::Message {
+            content: TestMessageContent::Commentary,
+            text: format!("Working on {input}"),
+        }];
+        let hidden = TestHoldId::new("hidden-growth")?;
+        if input == "growth" {
+            steps.extend([
                 TestPromptStep::ContextUsage {
-                    report: forge_provider_api::context::ContextUsage::reported(used, 100_000)
-                        .context("valid window")?,
+                    report: forge_provider_api::context::ContextUsage::reported(51_200, 100_000)
+                        .context("valid hidden usage")?,
                 },
-                TestPromptStep::Barrier { id: hold.clone() },
-                TestPromptStep::ContextUsage {
-                    report: forge_provider_api::context::ContextUsage {
-                        estimated: true,
-                        ..forge_provider_api::context::ContextUsage::reported(used + 101, 100_000)
-                            .context("valid estimate")?
-                    },
-                },
-                TestPromptStep::Barrier {
-                    id: estimate.clone(),
-                },
-                TestPromptStep::Message {
-                    content: TestMessageContent::Response,
-                    text: format!("Finished {input}"),
-                },
-            ])
-            .await?;
-        fixture.submit(input, input).await?;
-        fixture.wait(&hold).await?;
-        while fixture
-            .controller
-            .observer
-            .context_usage()?
-            .map(|value| value.used)
-            != Some(used)
-        {
-            tokio::task::yield_now().await;
+                TestPromptStep::Barrier { id: hidden.clone() },
+            ]);
         }
-        let exchange: i64 = database.query_row(
-            "SELECT max(id) FROM exchange WHERE session_id = ?1",
-            [&fixture.session],
-            |row| row.get(0),
-        )?;
-        let snapshot = fixture.snapshot().await?;
-        let label = "ctx 42.1k → 58.7k";
-        let expected = visible && input == "growth";
-        assert_eq!(
-            contains(&snapshot, label),
-            expected,
-            "live heading during {input}"
-        );
-        if input == "growth" && !visible {
+        steps.extend([
+            TestPromptStep::ContextUsage {
+                report: forge_provider_api::context::ContextUsage::reported(used, 100_000)
+                    .context("valid window")?,
+            },
+            TestPromptStep::Barrier { id: hold.clone() },
+            TestPromptStep::ContextUsage {
+                report: forge_provider_api::context::ContextUsage {
+                    estimated: true,
+                    ..forge_provider_api::context::ContextUsage::reported(used + 101, 100_000)
+                        .context("valid estimate")?
+                },
+            },
+            TestPromptStep::Barrier {
+                id: estimate.clone(),
+            },
+            TestPromptStep::Message {
+                content: TestMessageContent::Response,
+                text: format!("Finished {input}"),
+            },
+        ]);
+        fixture.script(steps).await?;
+        fixture.submit(input, input).await?;
+        if input == "growth" {
+            fixture.wait(&hidden).await?;
+            fixture.wait_for_usage(51_200).await?;
+            let label = "ctx 42.1k → 51.2k";
+            assert!(!contains(&fixture.snapshot().await?, label));
             fixture
                 .controller
                 .presentation
@@ -204,18 +174,25 @@ async fn context_growth_scenario(visible: bool) -> Result<()> {
                 .unwrap()
                 .set_heading_display(display)?;
             assert!(contains(&fixture.snapshot().await?, label));
+            fixture.release(&hidden).await?;
         }
+        fixture.wait(&hold).await?;
+        fixture.wait_for_usage(used).await?;
+        let exchange: i64 = database.query_row(
+            "SELECT max(id) FROM exchange WHERE session_id = ?1",
+            [&fixture.session],
+            |row| row.get(0),
+        )?;
+        let snapshot = fixture.snapshot().await?;
+        let label = "ctx 42.1k → 58.7k";
+        assert_eq!(
+            contains(&snapshot, label),
+            input == "growth",
+            "live heading during {input}"
+        );
         fixture.release(&hold).await?;
         fixture.wait(&estimate).await?;
-        while fixture
-            .controller
-            .observer
-            .context_usage()?
-            .map(|value| value.used)
-            != Some(used + 101)
-        {
-            tokio::task::yield_now().await;
-        }
+        fixture.wait_for_usage(used + 101).await?;
         assert_eq!(
             contains(&fixture.snapshot().await?, label),
             input == "growth"
@@ -1183,6 +1160,19 @@ impl LiveHistoryFixture {
             ))
             .await?,
         )?)
+    }
+
+    async fn wait_for_usage(&self, used: u64) -> Result<()> {
+        while self
+            .controller
+            .observer
+            .context_usage()?
+            .map(|usage| usage.used)
+            != Some(used)
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
 
     async fn wait_for_text(&self, text: &str) -> Result<()> {

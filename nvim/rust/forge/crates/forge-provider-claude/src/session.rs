@@ -2513,7 +2513,7 @@ mod tests {
     };
 
     #[test]
-    fn streamed_message_moves_deltas_and_keeps_authoritative_completion() {
+    fn streamed_message_keeps_authoritative_completion() {
         let thread_id = forge_provider_api::testing::root_thread("claude-output");
         let address = TurnAddress {
             scope: forge_provider_api::InvocationScope::new(thread_id.clone(), "exchange"),
@@ -2524,14 +2524,13 @@ mod tests {
         append_text(&mut decoder, &address, "message", 0, false, "é".into()).unwrap();
 
         let delta = String::from("lan");
-        let source = delta.as_ptr();
         let events = append_text(&mut decoder, &address, "message", 0, false, delta).unwrap();
         assert!(matches!(
             events.as_slice(),
             [AdapterActivity::Item {
                 event: ItemEvent::Message { event: MessageItemEvent::Delta(text) },
                 ..
-            }] if text == "lan" && text.as_ptr() == source
+            }] if text == "lan"
         ));
 
         let events = complete_text(

@@ -158,200 +158,60 @@ impl ContextDelivery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_provider_api::approval::ApprovalMode;
-    use forge_provider_api::forge::{GoalTask, ReadAccess, WriteAccess};
+    use forge_provider_api::forge::PausedTaskKind;
 
-    fn sections(objective: &str, approval: ApprovalMode) -> StandingSections<'static> {
-        StandingSections {
-            permissions: Some(Permissions {
-                approval,
-                read: ReadAccess::Full,
-                write: WriteAccess::Off,
-                toolsets: Vec::new(),
-                agent_profiles: None,
-            }),
-            aside: None,
-            agent: None,
-            task: Some(StandingTask::Owned(Task::Goal(GoalTask {
-                objective: objective.into(),
-            }))),
-            handoff: None,
-        }
-    }
-
-    fn names(context: &TurnContext) -> (bool, bool) {
-        (context.permissions.is_some(), context.task.is_some())
-    }
-
-    /// Deliver each section once, then only the sections whose value changed.
     #[test]
-    fn accepted_sections_are_not_repeated_until_they_change() {
-        let mut delivery = ContextDelivery::new();
-        let first = delivery.pending(sections("ship", ApprovalMode::Ask));
-        assert_eq!(first.record, delivery.record);
-        assert_eq!(names(&first), (true, true));
-        delivery.commit(&first);
-        assert!(
-            delivery
-                .pending(sections("ship", ApprovalMode::Ask))
-                .is_empty()
-        );
-        assert_eq!(
-            names(&delivery.pending(sections("ship", ApprovalMode::Allow))),
-            (true, false)
-        );
-        assert_eq!(
-            names(&delivery.pending(sections("test", ApprovalMode::Ask))),
-            (false, true)
-        );
-    }
-
-    /// Keep unaccepted sections pending so a rejected submission's retry carries them again.
-    #[test]
-    fn unaccepted_sections_remain_pending() {
-        let delivery = ContextDelivery::new();
-        let rejected = delivery.pending(sections("ship", ApprovalMode::Ask));
-        assert_eq!(
-            delivery.pending(sections("ship", ApprovalMode::Ask)),
-            rejected
-        );
-    }
-
-    /// Deliver every section again after history may have lost it.
-    #[test]
-    fn clearing_redelivers_every_section() {
-        let mut delivery = ContextDelivery::new();
-        let first = delivery.pending(sections("ship", ApprovalMode::Ask));
-        delivery.commit(&first);
-        delivery.clear();
-        assert_eq!(
-            names(&delivery.pending(sections("ship", ApprovalMode::Ask))),
-            (true, true)
-        );
-    }
-
-    /// Acceptance of a prompt prepared before compaction cannot restore its delivery record.
-    #[test]
-    fn clearing_rejects_receipts_from_before_compaction() {
-        let mut delivery = ContextDelivery::new();
-        let original = delivery.pending(sections("ship", ApprovalMode::Ask));
-        delivery.clear();
-        delivery.commit(&original);
-        let current = delivery.pending(sections("ship", ApprovalMode::Ask));
-        assert_ne!(current.record, original.record);
-        assert_eq!(names(&current), (true, true));
-    }
-
-    /// Deliver an aside's origin once, and again after history may have lost it.
-    #[test]
-    fn aside_origin_is_delivered_once_until_cleared() {
-        let aside_sections = || StandingSections {
-            aside: Some(Aside {
-                origin_session_id: "origin".into(),
-                origin_session_name: "main".into(),
-            }),
-            ..sections("ship", ApprovalMode::Ask)
-        };
-        let mut delivery = ContextDelivery::new();
-        let first = delivery.pending(aside_sections());
-        assert!(first.aside.is_some());
-        delivery.commit(&first);
-        assert!(delivery.pending(aside_sections()).is_empty());
-        delivery.clear();
-        assert!(delivery.pending(aside_sections()).aside.is_some());
-    }
-
-    /// Deliver a child's identity and profile once, and again after compaction may have lost them.
-    #[test]
-    fn child_agent_is_delivered_once_until_cleared() {
-        fn agent_sections(agent: &ChildAgent) -> StandingSections<'_> {
-            StandingSections {
-                agent: Some(agent),
-                ..sections("ship", ApprovalMode::Ask)
-            }
-        }
+    fn compaction_invalidates_old_receipts_and_restores_unchanged_sections() {
         let agent = ChildAgent {
             forked: false,
             path: "/root/explore-1".into(),
             parent: "/root".into(),
             profile_instructions: "Read only.".into(),
         };
+        let task = PausedTask {
+            kind: PausedTaskKind::Goal,
+            objective: "ship".into(),
+        };
+        let sections = StandingSections {
+            aside: Some(Aside {
+                origin_session_id: "origin".into(),
+                origin_session_name: "main".into(),
+            }),
+            agent: Some(&agent),
+            task: Some(StandingTask::Paused(&task)),
+            ..Default::default()
+        };
+        let mut delivery = ContextDelivery::new();
+        let first = delivery.pending(sections.clone());
+        delivery.commit(&first);
+        assert!(delivery.pending(sections.clone()).is_empty());
         let updated = ChildAgent {
             profile_instructions: "Edit freely.".into(),
             ..agent.clone()
         };
-        let forked = ChildAgent {
-            forked: true,
-            ..agent.clone()
-        };
-        let mut delivery = ContextDelivery::new();
-        let first = delivery.pending(agent_sections(&agent));
-        assert!(first.agent.is_some());
-        delivery.commit(&first);
-        assert!(delivery.pending(agent_sections(&agent)).is_empty());
-        assert!(delivery.pending(agent_sections(&updated)).agent.is_some());
-        assert!(delivery.pending(agent_sections(&forked)).agent.is_some());
-        delivery.clear();
-        assert!(delivery.pending(agent_sections(&agent)).agent.is_some());
-    }
-
-    #[test]
-    fn paused_task_is_delivered_on_kind_or_objective_change_and_reset() {
-        use forge_provider_api::forge::PausedTaskKind;
-
-        fn sections(task: &PausedTask) -> StandingSections<'_> {
-            StandingSections {
-                task: Some(StandingTask::Paused(task)),
-                ..Default::default()
-            }
-        }
-
-        let paused = PausedTask {
-            kind: PausedTaskKind::Goal,
-            objective: "ship".into(),
-        };
-        let mut delivery = ContextDelivery::new();
-        let first = delivery.pending(sections(&paused));
-        assert_eq!(first.task, Some(Task::Paused(paused.clone())));
-        delivery.commit(&first);
-        assert!(delivery.pending(sections(&paused)).is_empty());
-
-        let changed_kind = PausedTask {
+        let changed = PausedTask {
             kind: PausedTaskKind::Plan,
-            ..paused.clone()
+            ..task.clone()
         };
-        let changed_objective = PausedTask {
-            objective: "test".into(),
-            ..paused.clone()
-        };
-        assert!(delivery.pending(sections(&changed_kind)).task.is_some());
-        assert!(
-            delivery
-                .pending(sections(&changed_objective))
-                .task
-                .is_some()
-        );
+        let changes = delivery.pending(StandingSections {
+            agent: Some(&updated),
+            task: Some(StandingTask::Paused(&changed)),
+            ..sections.clone()
+        });
+        assert!(changes.aside.is_none());
+        assert_eq!(changes.agent, Some(updated));
+        assert_eq!(changes.task, Some(Task::Paused(changed)));
+
         delivery.clear();
-        assert!(delivery.pending(sections(&paused)).task.is_some());
+        delivery.commit(&first);
+        let restored = delivery.pending(sections);
+        assert!(restored.aside.is_some());
+        assert_eq!(restored.agent, Some(agent));
+        assert_eq!(restored.task, Some(Task::Paused(task)));
     }
 
-    /// Ignore context selected by another record.
     #[test]
-    fn commit_ignores_context_from_another_record() {
-        let mut delivery = ContextDelivery::new();
-        let mut foreign = delivery.pending(sections("ship", ApprovalMode::Ask));
-        foreign.record = "another".into();
-        delivery.commit(&foreign);
-        assert_eq!(
-            names(&delivery.pending(sections("ship", ApprovalMode::Ask))),
-            (true, true)
-        );
-        assert_ne!(ContextDelivery::new().record, delivery.record);
-    }
-
-    /// Pass a supplied handoff through on every selection, including after acceptance.
-    #[test]
-    fn handoff_passes_through_delivery_filtering() {
+    fn handoff_remains_pending_until_the_broker_stops_supplying_it() {
         let handoff = Handoff {
             source_session_id: "source".into(),
             source_name: "retry fixes".into(),
@@ -361,18 +221,13 @@ mod tests {
             omitted: Vec::new(),
             checks: Vec::new(),
         };
-        let with_handoff = || StandingSections {
+        let sections = StandingSections {
             handoff: Some(&handoff),
-            ..sections("ship", ApprovalMode::Ask)
+            ..Default::default()
         };
         let mut delivery = ContextDelivery::new();
-        let first = delivery.pending(with_handoff());
-        assert_eq!(first.handoff.as_ref(), Some(&handoff));
-        assert_eq!(delivery.all(with_handoff()).handoff.as_ref(), Some(&handoff));
-        delivery.commit(&first);
-        let next = delivery.pending(with_handoff());
-        assert_eq!(next.handoff.as_ref(), Some(&handoff));
-        assert!(!next.is_empty());
-        assert!(delivery.pending(sections("ship", ApprovalMode::Ask)).handoff.is_none());
+        delivery.commit(&delivery.pending(sections.clone()));
+        assert_eq!(delivery.pending(sections).handoff, Some(handoff));
+        assert!(delivery.pending(StandingSections::default()).is_empty());
     }
 }

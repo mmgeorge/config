@@ -1,0 +1,426 @@
+use forge_diff::cache::CacheLimits;
+use forge_diff::declaration_change::DeclarationPartition;
+use forge_diff::edit::{EditDirection, EditError, EditSelection, HunkLineSelection};
+use forge_diff::engine::{DiffEngine, DiffMatcher, DiffRequest};
+use forge_diff::patch::UnifiedPatch;
+use forge_diff::raw::RawDiff;
+use forge_diff::raw::compute_hunks;
+use forge_diff::raw::{LineAnchor, compute_partitioned_hunks};
+use forge_diff::semantic_view::SourceComparison;
+use forge_diff::visibility::DiffVisibility;
+use forge_syntax::source::{Representation, SourcePair};
+use forge_syntax::source::{SourceSide, SourceVersion};
+use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
+use forge_syntax::workers::WorkBudget;
+use forge_syntax::workers::WorkPriority;
+use std::collections::HashMap;
+
+const BEFORE: &str =
+    "fn a() {\n    setup();\n    x1();\n    x2();\n    x3();\n    x4();\n    finish();\n}\n";
+const AFTER: &str = "fn a() {\n    setup();\n    helper();\n    finish();\n}\n\nfn helper() {\n    x1();\n    x2();\n    x3();\n    x4();\n}\n";
+const LUA_BEFORE: &str = "function a() end\n\ndo\n  prepare()\nend\n\nfunction b() end\n";
+const LUA_AFTER: &str =
+    "function a() end\n\nlocal function helper()\n  prepare()\nend\n\nfunction b() end\n";
+
+fn sources(old: &str, new: &str) -> SourcePair {
+    let version = |source: &str| {
+        SourceVersion::new(source.as_bytes().to_owned(), Representation::Raw).unwrap()
+    };
+    SourcePair {
+        old: version(old),
+        new: version(new),
+    }
+}
+
+async fn syntax(
+    engine: &std::sync::Arc<SourceAnalysis>,
+    source: &SourcePair,
+    language: SyntaxLanguage,
+) -> (HighlightedSource, HighlightedSource) {
+    let request = |source| ParseRequest {
+        source,
+        language,
+        priority: WorkPriority::Visible,
+        deadline: None,
+    };
+    let (old, new) = tokio::join!(
+        engine.analyze(request(source.old.clone())),
+        engine.analyze(request(source.new.clone()))
+    );
+    (old.unwrap(), new.unwrap())
+}
+
+#[tokio::test]
+async fn partition_bounds_every_hunk_and_reproduces_the_new_source() {
+    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let budget = WorkBudget::new(0, None);
+    for (old, new, language) in [
+        (BEFORE, AFTER, SyntaxLanguage::Rust),
+        (LUA_BEFORE, LUA_AFTER, SyntaxLanguage::Lua),
+    ] {
+        let source = sources(old, new);
+        let (before, after) = syntax(&syntax_engine, &source, language).await;
+        let partition = DeclarationPartition::between(&before, &after, &budget)
+            .unwrap()
+            .unwrap();
+        let raw = compute_partitioned_hunks(source, &partition, &budget).unwrap();
+        for hunk in raw.hunks() {
+            for anchor in &partition.anchors {
+                assert!(!(hunk.old_lines.start < anchor.old && anchor.old < hunk.old_lines.end));
+                assert!(!(hunk.new_lines.start < anchor.new && anchor.new < hunk.new_lines.end));
+            }
+        }
+        let all = raw.hunks().iter().map(|hunk| hunk.id).collect::<Vec<_>>();
+        let edit = EditSelection::capture(&raw, &all, EditDirection::Forward).unwrap();
+        assert_eq!(edit.apply().unwrap().after().text(), new);
+    }
+}
+
+#[tokio::test]
+async fn extract_function_keeps_moved_lines_out_of_context() {
+    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let source = sources(BEFORE, AFTER);
+    let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
+    let raw = engine
+        .compare_with_syntax(
+            source.clone(),
+            Some(old.clone()),
+            Some(new.clone()),
+            WorkPriority::Visible,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.hunks()
+            .iter()
+            .map(|hunk| (hunk.old_lines.clone(), hunk.new_lines.clone()))
+            .collect::<Vec<_>>(),
+        [(2..6, 2..3), (8..8, 5..12)]
+    );
+    let lines = engine
+        .compare(DiffRequest {
+            source,
+            priority: WorkPriority::Visible,
+            matcher: DiffMatcher::Lines,
+        })
+        .await
+        .unwrap();
+    assert_ne!(raw.line_counts(), lines.line_counts());
+}
+
+#[tokio::test]
+async fn scoped_extraction_can_apply_only_the_new_helper() {
+    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let after = AFTER.replace("\n\nfn helper", "\nfn helper");
+    let source = sources(BEFORE, &after);
+    let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
+    let raw = engine
+        .compare_with_syntax(
+            source,
+            Some(old.clone()),
+            Some(new.clone()),
+            WorkPriority::Visible,
+        )
+        .await
+        .unwrap();
+    let comparison = SourceComparison::analyze(&raw, Some(&old), Some(&new)).unwrap();
+    let selected = [raw.hunks()[1].id];
+    let edit = EditSelection::capture_scoped(
+        &raw,
+        &selected,
+        EditDirection::Forward,
+        &comparison,
+        Some(&["/function_item:helper"]),
+        DiffVisibility::All,
+    )
+    .unwrap();
+    let helper = &after[after.find("fn helper").unwrap()..];
+    assert_eq!(
+        edit.apply().unwrap().after().text(),
+        format!("{BEFORE}{helper}")
+    );
+}
+
+#[tokio::test]
+async fn an_unpaired_lua_function_cannot_claim_a_block_opener() {
+    let engine = DiffEngine::new(CacheLimits::default(), 4);
+    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let source = sources(LUA_BEFORE, LUA_AFTER);
+    let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Lua).await;
+    let raw = engine
+        .compare_with_syntax(
+            source,
+            Some(old.clone()),
+            Some(new.clone()),
+            WorkPriority::Visible,
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw.hunks().len(), 1);
+    let hunk = &raw.hunks()[0];
+    assert_eq!(
+        (hunk.old_lines.clone(), hunk.new_lines.clone()),
+        (2..3, 2..3)
+    );
+    let comparison = SourceComparison::analyze(&raw, Some(&old), Some(&new)).unwrap();
+    let error = EditSelection::capture_scoped(
+        &raw,
+        &[hunk.id],
+        EditDirection::Forward,
+        &comparison,
+        Some(&["/function_declaration:helper"]),
+        DiffVisibility::All,
+    );
+    assert!(matches!(error, Err(EditError::AmbiguousScope)));
+    let edit = EditSelection::capture(&raw, &[hunk.id], EditDirection::Forward).unwrap();
+    assert_eq!(edit.apply().unwrap().after().text(), LUA_AFTER);
+}
+
+#[tokio::test]
+async fn repeated_and_reordered_siblings_are_only_paired_in_order() {
+    let old = "fn same() {}\nfn a() {}\nfn b() {}\nfn same() {}\n";
+    let new = "fn same() {}\nfn b() {}\nfn a() {}\nfn same() {}\n";
+    let engine = DiffEngine::new(Default::default(), 4);
+    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    let source = sources(old, new);
+    let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
+    let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(partition.anchors.len(), 2);
+    let left = partition.anchors[0];
+    assert!(matches!((left.old, left.new), (1, 2) | (2, 1)));
+}
+
+#[tokio::test]
+async fn anchors_follow_valid_declaration_boundaries_without_overlapping_siblings() {
+    let engine = DiffEngine::new(Default::default(), 4);
+    let syntax_engine = SourceAnalysis::new(engine.analysis_pool());
+    for (language, before, after, expected) in [
+        (
+            SyntaxLanguage::Rust,
+            "impl Owner {\n    fn a() {\n        before();\n    }\n    fn b() {}\n}\n",
+            "impl Owner {\n    fn a() {\n        after();\n    }\n    fn b() {}\n}\n",
+            &[0, 1, 4, 5, 6].map(|line| LineAnchor {
+                old: line,
+                new: line,
+            })[..],
+        ),
+        (
+            SyntaxLanguage::Rust,
+            "fn bad() { let = ; }\nfn stable() {}\n",
+            "fn bad() { let value = 1; }\nfn stable() {}\n",
+            &[1, 2].map(|line| LineAnchor {
+                old: line,
+                new: line,
+            })[..],
+        ),
+        (
+            SyntaxLanguage::Rust,
+            "fn a() {} fn b() {}\nfn stable() {}\n",
+            "fn a() {}\nfn b() {}\nfn stable() {}\n",
+            &[
+                LineAnchor { old: 0, new: 0 },
+                LineAnchor { old: 1, new: 1 },
+                LineAnchor { old: 1, new: 2 },
+                LineAnchor { old: 2, new: 3 },
+            ][..],
+        ),
+        (
+            SyntaxLanguage::Typescript,
+            "function run() {\n  const value = read();\n}\n",
+            "function run() {\n  const value = get();\n}\n",
+            &[0, 3].map(|line| LineAnchor {
+                old: line,
+                new: line,
+            })[..],
+        ),
+    ] {
+        let source = sources(before, after);
+        let (old, new) = syntax(&syntax_engine, &source, language).await;
+        let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(partition.anchors, expected, "{before:?} -> {after:?}");
+    }
+}
+
+fn comparison(before: &str, after: &str) -> RawDiff {
+    compute_hunks(SourcePair {
+        old: SourceVersion::new(before.as_bytes().to_vec(), Representation::GitCanonical).unwrap(),
+        new: SourceVersion::new(after.as_bytes().to_vec(), Representation::GitCanonical).unwrap(),
+    })
+}
+
+#[test]
+fn every_subset_preserves_unselected_bytes_and_inverts_exactly() {
+    for terminator in ["\n", "\r\n"] {
+        for final_newline in [false, true] {
+            let before = (0..12)
+                .map(|line| format!("line {line}"))
+                .collect::<Vec<_>>();
+            let mut after = before.clone();
+            after[1] = "replacement α".into();
+            after[5] = "two\ninserted".replace('\n', terminator);
+            after.remove(9);
+            let suffix = if final_newline { terminator } else { "" };
+            let before = before.join(terminator) + suffix;
+            let after = after.join(terminator) + suffix;
+            let analysis = comparison(&before, &after);
+            assert_eq!(analysis.hunks().len(), 3);
+            for mask in 0..8 {
+                let selected: Vec<_> = analysis
+                    .hunks()
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask & (1 << index) != 0)
+                    .map(|(_, hunk)| hunk.id)
+                    .collect();
+                let captured =
+                    EditSelection::capture(&analysis, &selected, EditDirection::Forward).unwrap();
+                let applied = captured.apply().unwrap();
+                assert_eq!(
+                    applied.inverse().apply().unwrap().after().bytes(),
+                    before.as_bytes()
+                );
+                let mut reference = before.as_bytes().to_vec();
+                for hunk in analysis
+                    .hunks()
+                    .iter()
+                    .rev()
+                    .filter(|hunk| selected.contains(&hunk.id))
+                {
+                    reference.splice(
+                        hunk.old_bytes.clone(),
+                        after.as_bytes()[hunk.new_bytes.clone()].iter().copied(),
+                    );
+                }
+                assert_eq!(applied.after().bytes(), reference);
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_lines_select_each_side_and_preserve_line_endings() {
+    let analysis = comparison(
+        "opening\r\nold one\r\nold two",
+        "opening\r\nnew one\r\nnew two",
+    );
+    let hunk = analysis.hunks()[0].id;
+    let mut selected = HunkLineSelection::default();
+    selected.include(SourceSide::Old, 1);
+    selected.include(SourceSide::New, 2);
+    let selected = HashMap::from([(hunk, selected)]);
+    for (direction, expected) in [
+        (EditDirection::Forward, "opening\r\nold two\r\nnew two"),
+        (EditDirection::Reverse, "opening\r\nold one\r\nnew one\r\n"),
+    ] {
+        let edit = EditSelection::capture_lines(&analysis, &selected, direction).unwrap();
+        let applied = edit.apply().unwrap();
+        assert_eq!(applied.after().text(), expected);
+        assert_eq!(
+            applied.inverse().apply().unwrap().after().text(),
+            edit.before().text()
+        );
+    }
+}
+
+#[test]
+fn partial_line_deletions_of_identical_rows_rebase_independently() {
+    let analysis = comparison("before\nduplicate\nduplicate\nafter\n", "before\nafter\n");
+    let hunk = analysis.hunks()[0].id;
+    let capture = |line| {
+        let mut selected = HunkLineSelection::default();
+        selected.include(SourceSide::Old, line);
+        EditSelection::capture_lines(
+            &analysis,
+            &HashMap::from([(hunk, selected)]),
+            EditDirection::Forward,
+        )
+        .unwrap()
+    };
+    let first = capture(1).apply().unwrap();
+    assert_eq!(first.after().text(), "before\nduplicate\nafter\n");
+    let second = capture(2).rebase_over(&first).unwrap();
+    assert_eq!(second.apply().unwrap().after().text(), "before\nafter\n");
+}
+
+#[test]
+fn pending_edits_survive_insertions_and_rollback_without_new_hunk_ids() {
+    let analysis = comparison("a\nb\nc\nd\ne\nf\n", "a\ninsert\nb\nc\nd\nchanged\nf\n");
+    assert_eq!(analysis.hunks().len(), 2);
+    let first =
+        EditSelection::capture(&analysis, &[analysis.hunks()[0].id], EditDirection::Forward)
+            .unwrap();
+    let second =
+        EditSelection::capture(&analysis, &[analysis.hunks()[1].id], EditDirection::Forward)
+            .unwrap();
+    let applied = first.apply().unwrap();
+    let rebased = second.rebase_over(&applied).unwrap();
+    assert_eq!(
+        rebased.apply().unwrap().after().bytes(),
+        analysis.source().new.bytes()
+    );
+    let reverted = applied.inverse().apply().unwrap();
+    assert_eq!(
+        rebased
+            .rebase_over(&reverted)
+            .unwrap()
+            .apply()
+            .unwrap()
+            .after()
+            .bytes(),
+        second.apply().unwrap().after().bytes()
+    );
+    assert!(first.rebase_over(&applied).unwrap().is_empty());
+}
+
+#[test]
+fn foreign_and_conflicting_edits_cannot_change_selection() {
+    let first = comparison("same\n", "first\n");
+    let second = comparison("same\n", "second\n");
+    assert!(matches!(
+        EditSelection::capture(&first, &[second.hunks()[0].id], EditDirection::Forward),
+        Err(EditError::UnknownHunk)
+    ));
+    let first =
+        EditSelection::capture(&first, &[first.hunks()[0].id], EditDirection::Forward).unwrap();
+    let second =
+        EditSelection::capture(&second, &[second.hunks()[0].id], EditDirection::Forward).unwrap();
+    assert!(matches!(
+        second.rebase_over(&first.apply().unwrap()),
+        Err(EditError::Overlap)
+    ));
+}
+
+#[test]
+fn saved_patch_source_coverage_checks_unchanged_gaps_and_exact_terminators() {
+    let patch =
+        UnifiedPatch::parse("--- a/source.rs\n+++ b/source.rs\n@@ -2 +2 @@\n-before\n+after\n")
+            .unwrap();
+    assert!(patch.file[0].matches_source(&sources(
+        "prefix\nbefore\nsuffix\n",
+        "prefix\nafter\nsuffix\n"
+    )));
+    for pair in [
+        sources("prefix\nbefore\nsuffix\n", "other\nafter\nsuffix\n"),
+        sources("prefix\nbefore\nsuffix\n", "prefix\nafter\nother\n"),
+        sources("prefix\nbefore\nsuffix\n", "prefix\nafter\nsuffix"),
+        sources("prefix\nwrong\nsuffix\n", "prefix\nafter\nsuffix\n"),
+        sources("prefix\nbefore\nsuffix\n", "prefix\nafter\n"),
+    ] {
+        assert!(!patch.file[0].matches_source(&pair));
+    }
+    let crlf =
+        UnifiedPatch::parse("--- a/source.rs\n+++ b/source.rs\n@@ -1 +1 @@\n-before\r\n+after\r\n")
+            .unwrap();
+    assert!(crlf.file[0].matches_source(&sources("before\r\n", "after\r\n")));
+    assert!(!crlf.file[0].matches_source(&sources("before\n", "after\n")));
+    let eof = UnifiedPatch::parse("--- a/source.rs\n+++ b/source.rs\n@@ -1 +1 @@\n-before\n\\ No newline at end of file\n+after\n\\ No newline at end of file\n").unwrap();
+    assert!(eof.file[0].matches_source(&sources("before", "after")));
+    assert!(!eof.file[0].matches_source(&sources("before\n", "after")));
+}

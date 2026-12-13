@@ -158,7 +158,6 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
         queue.apply(operation)?;
     }
     let original_exchange = crate::codec::to_value(&exchange)?;
-    let original_prompt = exchange.prompt.as_ptr();
     let selected = [
         crate::exchange::command::InputId::new("follow-up")?,
         crate::exchange::command::InputId::new("clarification")?,
@@ -194,7 +193,6 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
     ];
     let update = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
     assert!(update.error.is_none());
-    assert_eq!(exchange.prompt.as_ptr(), original_prompt);
     drop(queue);
     let recovered = open()?.snapshot()?;
     assert!(recovered.messages.is_empty());

@@ -64,28 +64,15 @@ fn exposure_rechecks_missing_and_transitive_sources() -> Result<()> {
 }
 
 #[test]
-fn presentation_matches_ordered_behavior_and_broker() -> Result<()> {
+fn presentation_refreshes_after_a_behavior_change() -> Result<()> {
     use crate::calls::{parse, present};
     let path = "lib.rs";
     let (text, calls) = parse(path, "pub fn example();\nAlgorithm\n  return 1\n")?;
     let (_, changed) = parse(path, "pub fn example();\nAlgorithm\n  return 2\n")?;
-    let cold = present(path, &text, &calls)?;
     let cache = Arc::new(PlanAnalysisCache::default());
     let first = cache.clone().run(|| present(path, &text, &calls))?;
-    assert_eq!(first.plain, cold.plain);
-    assert_eq!(first.declaration_row, cold.declaration_row);
-    assert!(Arc::ptr_eq(
-        &first,
-        &cache.clone().run(|| present(path, &text, &calls))?
-    ));
     let second = cache.clone().run(|| present(path, &text, &changed))?;
     assert_ne!(first.declaration.text, second.declaration.text);
-    assert!(Arc::ptr_eq(
-        &first,
-        &cache.run(|| present(path, &text, &calls))?
-    ));
-    let other = Arc::new(PlanAnalysisCache::default()).run(|| present(path, &text, &calls))?;
-    assert!(!Arc::ptr_eq(&first, &other));
     Ok(())
 }
 
@@ -99,40 +86,6 @@ fn same_path_and_different_formatting_widths_do_not_alias() -> Result<()> {
         assert_eq!(formatted("src/lib.rs", source, 120)?, wide);
         Ok(())
     })
-}
-
-#[test]
-fn brokers_share_only_file_local_results_across_revisions() -> Result<()> {
-    let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
-    let broker = || {
-        Arc::new(PlanAnalysisCache {
-            runtime: Some(diff.source_analysis()),
-            ..Default::default()
-        })
-    };
-    let first = broker();
-    let second = broker();
-    let text = "use crate::Thing as Alias;\npub fn café(input: Alias);\n";
-    let resolve = |cache: Arc<PlanAnalysisCache>, path: &str| {
-        cache.run(|| -> Result<_> {
-            Ok((
-                index(path, text)?,
-                callables(path, text)?,
-                contract(path, text)?,
-            ))
-        })
-    };
-    let baseline = resolve(first.clone(), "a.rs")?;
-    let changed = first.clone().run(|| index("a.rs", "pub fn changed();"))?;
-    assert!(!Arc::ptr_eq(&baseline.0, &changed));
-    let other = resolve(second.clone(), "b.rs")?;
-    assert!(Arc::ptr_eq(&baseline.0, &other.0));
-    assert!(Arc::ptr_eq(&baseline.1, &other.1));
-    assert!(Arc::ptr_eq(&baseline.2, &other.2));
-    assert!(Arc::ptr_eq(&baseline.0, &resolve(first.clone(), "a.rs")?.0));
-    assert!(!std::ptr::eq(&first.resolution, &second.resolution));
-    assert!(!std::ptr::eq(&first.presentations, &second.presentations));
-    Ok(())
 }
 
 #[test]

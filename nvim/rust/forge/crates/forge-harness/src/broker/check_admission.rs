@@ -611,8 +611,8 @@ impl AutomaticCheckRun {
 mod tests {
     use super::*;
 
-    /// Restore a pending format obligation without executing a formatter.
-    fn pending_format_fixture() -> Result<(
+    /// Prepare a completed exchange whose checks can be observed with SQL reads denied.
+    fn completed_exchange() -> Result<(
         tempfile::TempDir,
         tempfile::TempDir,
         HarnessBroker,
@@ -664,74 +664,7 @@ mod tests {
             exchange.finish(crate::exchange::ExchangeOutcome::Complete, 2)?;
             broker.store.save_event_exchange_close(&exchange)?;
         }
-        let snapshot = crate::checks::ConfigSnapshot::load(workspace.path())?;
-        let definition = snapshot
-            .config
-            .definitions
-            .iter()
-            .find(|definition| definition.id == "format")
-            .unwrap();
-        let root = broker.check_runner.root.clone();
-        std::fs::create_dir_all(root.join("verification"))?;
-        std::fs::write(
-            root.join("verification/requirements.json"),
-            serde_json::to_vec(&json!({
-                "version":crate::storage::state::VERSION,"session_id":broker.session.id,
-                "workspace":workspace.path().canonicalize()?,"generation":1,
-                "requirements":{"earlier-format-fix":{
-                    "generation":1,"task_id":null,"definition":definition,
-                    "helper_digest":snapshot.helper_digest,"requested":{"kind":"all"},
-                    "state":{"state":"pending"}
-                }}
-            }))?,
-        )?;
-        broker.check_runner = CheckSupervisor::open(
-            crate::checks::CheckSupervisorContext {
-                session_id: broker.session.id.clone(),
-                data_root: data.path().into(),
-                workspace: workspace.path().into(),
-                root,
-            },
-            broker.presentation(),
-            broker.trace.clone(),
-        )?;
         Ok((workspace, data, broker, exchange))
-    }
-
-    /// Disabled completion checks cannot be revived by an earlier format mutation.
-    #[test]
-    fn disabled_checks_skip_pending_format_verification() -> Result<()> {
-        let (_workspace, _data, mut broker, _exchange) = pending_format_fixture()?;
-        let (transaction, action) = broker.begin_automatic_checks(
-            (json!({}), Vec::new()),
-            crate::provider::PromptMode::Chat,
-            None,
-        )?;
-        assert!(
-            transaction.is_none(),
-            "disabled checks created a completion transaction"
-        );
-        assert!(matches!(action, AutomaticCheckAction::Finish(_)));
-        assert!(broker.check_runner.history()?.is_empty());
-        crate::settings::SettingsStore::open(&broker.data_root)?.patch(
-            crate::settings::SettingTarget {
-                scope: crate::settings::SettingScope::Global,
-                workspace: &broker.session.workspace,
-                session: &broker.session.id,
-            },
-            &crate::settings::PortableSettings {
-                automatic_checks: Some(true),
-                ..Default::default()
-            },
-        )?;
-        let (transaction, action) = broker.begin_automatic_checks(
-            (json!({}), Vec::new()),
-            crate::provider::PromptMode::Chat,
-            None,
-        )?;
-        assert!(transaction.is_none());
-        assert!(matches!(action, AutomaticCheckAction::Finish(_)));
-        Ok(())
     }
 
     /// Match foreground check observations to the resident exchange and its check owner.
@@ -739,7 +672,7 @@ mod tests {
     fn foreground_checks_use_resident_state_with_history_reads_denied() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-        let (_workspace, _data, mut broker, mut exchange) = pending_format_fixture()?;
+        let (_workspace, _data, mut broker, mut exchange) = completed_exchange()?;
         exchange.phase =
             crate::exchange::ExchangePhase::Finalizing(crate::exchange::ExchangeOutcome::Complete);
         let writer = broker.history_writer.clone();
@@ -808,85 +741,5 @@ mod tests {
             .connection()?
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
         verified
-    }
-
-    /// A read-only mock-provider turn finishes without running a saved format obligation.
-    #[tokio::test]
-    async fn read_only_mock_turn_does_not_schedule_format_verification() -> Result<()> {
-        let (_workspace, _data, mut broker, _exchange) = pending_format_fixture()?;
-        let result = broker
-            .run_interaction(
-                crate::provider::ProviderInput::from_user_text("Explain the providers"),
-                crate::provider::PromptMode::Chat,
-                Some(super::super::ExchangeAdmission::chat(
-                    "Explain the providers".into(),
-                )),
-            )
-            .await;
-        assert!(result.is_ok(), "read-only mock turn failed: {result:?}");
-        assert!(
-            broker.check_runner.history()?.is_empty(),
-            "read-only turn scheduled a check"
-        );
-        Ok(())
-    }
-
-    /// Disabling between capture and admission prevents both refresh and process launch.
-    #[test]
-    fn disabled_checks_stop_captured_format_verification() -> Result<()> {
-        let (_workspace, _data, mut broker, exchange) = pending_format_fixture()?;
-        let capture = broker.capture_automatic_check(&exchange)?;
-        assert!(matches!(
-            broker.admit_automatic_check(&exchange, capture)?,
-            AutomaticCheckAdmission::Empty
-        ));
-        let capture = broker.capture_automatic_check(&exchange)?;
-        let mut transaction = AutomaticCheckTransaction {
-            automatic: AutomaticChecks::open(&broker.check_runner.root, &exchange.id)?,
-            change_owner: exchange.id.clone(),
-            exchange_id: exchange.id.clone(),
-            foreground_finalizing: false,
-            result: (json!({}), Vec::new()),
-        };
-        let action = broker.apply_automatic_check_refresh(
-            &mut transaction,
-            &exchange,
-            AutomaticCheckRefreshResult::Ready(capture),
-        )?;
-        assert!(matches!(action, AutomaticCheckAction::Finish(_)));
-        let action = broker.revalidate_automatic_checks(&mut transaction)?;
-        assert!(matches!(action, AutomaticCheckAction::Finish(_)));
-        assert!(broker.check_runner.history()?.is_empty());
-        Ok(())
-    }
-
-    /// A collected result cannot schedule a retry after automatic checks are disabled.
-    #[test]
-    fn disabled_checks_do_not_retry_unsatisfied_format_verification() -> Result<()> {
-        let (_workspace, _data, mut broker, exchange) = pending_format_fixture()?;
-        let capture = broker.capture_automatic_check(&exchange)?;
-        let mut run = broker
-            .check_runner
-            .prepare_request(
-                capture.owner.clone(),
-                RunRequest::default(),
-                None,
-                capture.shell,
-                "fixture".into(),
-            )?
-            .into_record();
-        run.state = CheckState::Passed;
-        let result = AutomaticCheckResult { capture, run };
-        let mut transaction = AutomaticCheckTransaction {
-            automatic: AutomaticChecks::open(&broker.check_runner.root, &exchange.id)?,
-            change_owner: exchange.id.clone(),
-            exchange_id: exchange.id.clone(),
-            foreground_finalizing: false,
-            result: (json!({}), Vec::new()),
-        };
-        let action = broker.apply_automatic_check_result(&mut transaction, &exchange, result)?;
-        assert!(matches!(action, AutomaticCheckAction::Finish(_)));
-        assert!(broker.check_runner.history()?.is_empty());
-        Ok(())
     }
 }

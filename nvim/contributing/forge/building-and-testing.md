@@ -28,18 +28,29 @@ For an explicit release build, use `rust-build-release` or `:ForgeBuildRelease`.
 
 ## Tests
 
+Put Rust behavior tests under the owning crate's `tests/` directory. Exercise
+the public operation and check an outcome a caller depends on. Extend an
+existing suite when it already sets up that operation. Group related modules
+under `tests/<suite>/main.rs` so they share a test binary.
+
+Keep a test beside private code when it checks an important invariant that a
+caller cannot observe directly, such as parent links after a tree splice.
+Explain what failure the check catches. Avoid exposing internals just to move
+a test. When replacing several cases with one scenario, preserve the distinct
+failure paths and check that the scenario would fail for each regression.
+
 Lua tests that launch Forge require a current executable. Run `lua-host-test`
 after the final build. Forge does not start the build implicitly. `lua-test`
 runs without a host build and can be used during implementation.
 
 For a known Rust case, give `rust-test` its exact case ID. The package name
-identifies a library test, as in `forge-harness broker::test::yolo_toggles_sandbox_in_direct_and_admitted_transitions_mock`.
+identifies a library test, as in `forge-harness broker::test::provider_retry_remains_resident_and_publishes_only_its_status`.
 A name filter searches every package. Outside Harness, run the equivalent
 focused check from the Rust workspace.
 
 ```nu
 cd nvim/rust/forge
-cargo nextest run --cargo-profile dev --locked --config 'resolver.feature-unification="workspace"' -p forge-harness --lib yolo_toggles_sandbox_in_direct_and_admitted_transitions_mock
+cargo nextest run --cargo-profile dev --locked --config 'resolver.feature-unification="workspace"' -p forge-harness --lib provider_retry_remains_resident_and_publishes_only_its_status
 ```
 
 The pinned nightly enables [workspace feature unification](https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#feature-unification)

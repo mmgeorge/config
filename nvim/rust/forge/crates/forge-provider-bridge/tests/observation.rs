@@ -43,6 +43,42 @@ fn later_consumption_skips_rejected_and_unrelated_identity_changes() -> anyhow::
     Ok(())
 }
 
+/// Only unchanged admission or preparation of this input proves it can be sent again.
+#[test]
+fn input_rejection_preserves_the_cause_and_requires_matching_delivery_proof() {
+    use FailureDisposition::{Closed, Invalidated, Uncertain, Unchanged};
+    use ProviderOperation::{TurnStart, TurnSteer};
+    use ProviderPhase::{Admission, Collection, Observation, Preparation};
+    use forge_provider_api::{
+        FailureDisposition, ProviderFailure, ProviderFailureKind, ProviderOperation, ProviderPhase,
+    };
+    use forge_provider_bridge::delivery::input_rejection;
+
+    for (operation, phase, disposition, unconsumed) in [
+        (TurnStart, Admission, Unchanged, true),
+        (TurnStart, Preparation, Unchanged, true),
+        (TurnStart, Observation, Uncertain, false),
+        (TurnStart, Collection, Invalidated, false),
+        (TurnStart, Admission, Closed, false),
+        (TurnStart, Observation, Unchanged, false),
+        (TurnSteer, Admission, Unchanged, false),
+    ] {
+        let failure = ProviderFailure::new(operation, ProviderFailureKind::WrongInvocation)
+            .at_phase(phase, disposition);
+        for message in [None, Some("native input rejected")] {
+            let error = ProviderError::from_failure(failure, message.map(str::to_owned));
+            let result = input_rejection(TurnStart, error);
+            assert_eq!(
+                matches!(result, ProviderError::PreparationFailed(_)),
+                unconsumed,
+                "{failure:?}"
+            );
+            assert_eq!(result.primary_failure(), Some(&failure));
+            assert_eq!(result.message(), message);
+        }
+    }
+}
+
 #[test]
 fn discarded_child_ranges_wait_for_their_own_predecessors() -> anyhow::Result<()> {
     let mut state = ObservationState::default();

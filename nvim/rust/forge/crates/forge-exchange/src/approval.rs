@@ -392,30 +392,3 @@ impl PermissionApprovalEvent {
         matches!(self, Self::Requested(_))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restored_choice_must_disclose_rule_persistence() -> anyhow::Result<()> {
-        let mut saved = serde_json::json!({
-            "choice_id": "read",
-            "label": "Allow this file",
-            "decision": {"Allow": {"scope": "ExactRule"}},
-            "rules": [{"category": "Read", "pattern": "README.md"}],
-            "directory_grants": []
-        });
-        let choice: PermissionApprovalChoice = serde_json::from_value(saved.clone())?;
-        assert_eq!(choice.rules()[0].category.saved_category(), "read");
-        assert_eq!(serde_json::to_value(choice)?, saved);
-
-        saved["decision"]["Allow"]["scope"] = "Once".into();
-        let error = serde_json::from_value::<PermissionApprovalChoice>(saved).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            ApprovalChoiceError::UndisclosedPersistence.to_string()
-        );
-        Ok(())
-    }
-}

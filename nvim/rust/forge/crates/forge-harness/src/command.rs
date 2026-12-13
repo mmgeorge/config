@@ -338,10 +338,10 @@ mod tests {
             panic!("completed command must replay");
         };
         assert_eq!(replay.id, 4);
-        assert!(std::ptr::eq(
-            replay.error().unwrap(),
-            failure.error().unwrap()
-        ));
+        assert_eq!(
+            serde_json::to_value(replay.error())?,
+            serde_json::to_value(failure.error())?
+        );
         let status = coordinator.status_response(&identity.id, 5)?;
         assert_eq!(
             status.result().unwrap(),

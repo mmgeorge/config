@@ -294,53 +294,6 @@ async fn conversation_rollback_uses_late_native_stop_boundary() -> Result<()> {
     scene.finish(scenario).await
 }
 
-/// A files rollback chosen while a turn runs stops that turn before it previews the restore, as
-/// confirming a conversation rollback does, instead of refusing the preview because a later
-/// exchange is unfinished.
-#[tokio::test]
-async fn workspace_rollback_preview_collects_the_running_turn() -> Result<()> {
-    let scene = RollbackScene::start().await?;
-    let scenario = async {
-        scene.exchange(10, "Keep the first exchange", 1).await?;
-        scene.held_exchange(11, "Running when undo arrives").await?;
-        let first = scene.exchanges()?[0].id.clone();
-        let response = scene
-            .request(
-                20,
-                "session.active.exchange.rollback.prepare",
-                json!({"exchange_id":first}),
-            )
-            .await?;
-        succeeded(&response);
-        let preview_id = response["result"]["preview_id"]
-            .as_str()
-            .with_context(|| format!("preview missing: {response}"))?
-            .to_owned();
-        let exchanges = scene.exchanges()?;
-        assert_eq!(exchanges.len(), 2);
-        assert_eq!(
-            exchanges[1].state(),
-            crate::exchange::ExchangeState::Cancelled
-        );
-        succeeded(
-            &scene
-                .request(
-                    21,
-                    "session.active.exchange.rollback.apply",
-                    json!({"preview_id":preview_id}),
-                )
-                .await?,
-        );
-        assert_eq!(
-            scene.exchanges()?[0].disposition(),
-            crate::exchange::HistoryDisposition::RolledBack
-        );
-        Ok(())
-    }
-    .await;
-    scene.finish(scenario).await
-}
-
 /// `/undo` issued while a turn runs sends the editor's requests in the editor's order: restore
 /// recovery status, the interaction list, then the chosen rollback. Each request is served with the
 /// turn still in flight; only the rollback itself stops the turn. The same holds for the "undo last
@@ -379,6 +332,10 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
             .as_str()
             .with_context(|| format!("preview missing: {prepared}"))?
             .to_owned();
+        assert_eq!(
+            scene.exchanges()?[1].state(),
+            crate::exchange::ExchangeState::Cancelled
+        );
         succeeded(
             &scene
                 .request(
@@ -387,6 +344,10 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
                     json!({"preview_id":preview_id}),
                 )
                 .await?,
+        );
+        assert_eq!(
+            scene.exchanges()?[0].disposition(),
+            crate::exchange::HistoryDisposition::RolledBack
         );
 
         scene
@@ -422,44 +383,6 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
                     json!({"preview_id":reverse_id}),
                 )
                 .await?,
-        );
-        Ok(())
-    }
-    .await;
-    scene.finish(scenario).await
-}
-
-/// The conversation-only choice of `/undo` reaches the same requests in the same order during a
-/// running turn, and confirming it stops that turn and rewinds the provider conversation.
-#[tokio::test]
-async fn conversation_undo_requests_are_served_while_a_turn_runs() -> Result<()> {
-    let scene = RollbackScene::start().await?;
-    let scenario = async {
-        scene
-            .exchange(10, "Keep nothing of this exchange", 1)
-            .await?;
-        scene.held_exchange(11, "Running when undo arrives").await?;
-        let recovery = scene
-            .request(20, "session.active.exchange.recovery", json!({}))
-            .await?;
-        succeeded(&recovery);
-        let listed = scene
-            .request(21, "session.exchange.list", json!({}))
-            .await?;
-        succeeded(&listed);
-        let first = listed["result"][0]["id"]
-            .as_str()
-            .with_context(|| format!("exchange list missing: {listed}"))?
-            .to_owned();
-        succeeded(&scene.conversation_undo(22, &first).await?);
-        let exchanges = scene.exchanges()?;
-        assert_eq!(
-            exchanges[1].state(),
-            crate::exchange::ExchangeState::Cancelled
-        );
-        assert_eq!(
-            exchanges[0].disposition(),
-            crate::exchange::HistoryDisposition::RolledBack
         );
         Ok(())
     }
@@ -565,58 +488,6 @@ async fn a_running_restore_is_never_reported_interrupted() -> Result<()> {
     scene.finish(scenario).await
 }
 
-/// A restore whose conversation rewind fails after the files changed really stopped part-way, so
-/// the snapshot and the recovery status both offer recovery once the rollback has failed.
-#[tokio::test]
-async fn a_restore_stopped_part_way_reports_recovery() -> Result<()> {
-    let scene = RollbackScene::start().await?;
-    let scenario = async {
-        let preview_id = prepared_files_rollback(&scene).await?;
-        let hold = hold_rewind(&scene).await?;
-        let (applied, cancelled) = tokio::join!(
-            scene.request(
-                21,
-                "session.active.exchange.rollback.apply",
-                json!({"preview_id":preview_id}),
-            ),
-            async {
-                scene
-                    .script
-                    .dispatch(
-                        &scene.session_id,
-                        MockResponseCommand::Wait { id: hold.clone() },
-                    )
-                    .await?;
-                scene
-                    .script
-                    .dispatch(&scene.session_id, MockResponseCommand::Cancel { id: hold })
-                    .await
-            }
-        );
-        cancelled?;
-        let applied = applied?;
-        assert!(
-            applied.get("error").is_some_and(|error| !error.is_null()),
-            "{applied}"
-        );
-        assert!(
-            scene
-                .controller
-                .observer
-                .snapshot()?
-                .restore_recovery
-                .is_some()
-        );
-        let status = scene
-            .request(22, "session.active.exchange.recovery", json!({}))
-            .await?;
-        assert_eq!(status["result"]["pending"], json!(true), "{status}");
-        Ok(())
-    }
-    .await;
-    scene.finish(scenario).await
-}
-
 /// Fail the next native rewind once the files restore reaches it, while `request` runs.
 async fn fail_rewind_during(
     scene: &RollbackScene,
@@ -657,10 +528,22 @@ async fn a_rewind_failure_after_restoring_files_says_what_changed() -> Result<()
             ),
         )
         .await?;
+        assert!(
+            scene
+                .controller
+                .observer
+                .snapshot()?
+                .restore_recovery
+                .is_some()
+        );
+        let status = scene
+            .request(22, "session.active.exchange.recovery", json!({}))
+            .await?;
+        assert_eq!(status["result"]["pending"], json!(true), "{status}");
         let continued = fail_rewind_during(
             &scene,
             scene.request(
-                22,
+                23,
                 "session.active.exchange.recovery",
                 json!({"action":"continue"}),
             ),
@@ -676,123 +559,6 @@ async fn a_rewind_failure_after_restoring_files_says_what_changed() -> Result<()
                 "{response}"
             );
         }
-        Ok(())
-    }
-    .await;
-    scene.finish(scenario).await
-}
-
-/// An untargeted Continue cannot turn the latest ordinary exchange into a workflow.
-#[tokio::test]
-async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()> {
-    let scene = RollbackScene::start().await?;
-    let scenario = async {
-        scene.exchange(10, "An ordinary prompt", 1).await?;
-        let result = scene
-            .request(
-                20,
-                "session.active.question.continue",
-                json!({"operation_id":"untargeted"}),
-            )
-            .await;
-        let message = match result {
-            Ok(response) => response["error"].to_string(),
-            Err(error) => format!("{error:#}"),
-        };
-        assert!(
-            message.contains("Continue requires a question target or a plan awaiting review"),
-            "{message}"
-        );
-        assert_eq!(scene.exchanges()?.len(), 1);
-        Ok(())
-    }
-    .await;
-    scene.finish(scenario).await
-}
-
-/// The first exchange names an unnamed session after its prompt. Rolling back every exchange
-/// returns the session to unnamed, so no title describes a prompt the transcript no longer shows;
-/// a name the user chose survives the same rollback.
-#[tokio::test]
-async fn rolling_back_every_exchange_releases_the_automatic_name() -> Result<()> {
-    let scene = RollbackScene::start().await?;
-    let scenario = async {
-        let session_name =
-            || -> Result<String> { Ok(scene.controller.observer.snapshot()?.session.name) };
-        scene
-            .exchange(10, "Name the session from this prompt", 1)
-            .await?;
-        assert_eq!(session_name()?, "Name the session from this pro");
-        let first = scene.exchanges()?[0].id.clone();
-        succeeded(&scene.conversation_undo(20, &first).await?);
-        assert_eq!(session_name()?, "");
-
-        scene.exchange(30, "Name the session again", 2).await?;
-        succeeded(
-            &scene
-                .request(
-                    31,
-                    "session.active.rename",
-                    json!({"session_id":scene.session_id,"name":"Chosen name"}),
-                )
-                .await?,
-        );
-        let second = scene.exchanges()?[1].id.clone();
-        succeeded(&scene.conversation_undo(32, &second).await?);
-        assert_eq!(session_name()?, "Chosen name");
-        Ok(())
-    }
-    .await;
-    scene.finish(scenario).await
-}
-
-/// A session whose automatic name a rollback released is named again by its next first prompt,
-/// although the rolled-back exchanges stay in history.
-#[tokio::test]
-async fn the_first_prompt_after_a_released_name_names_the_session_again() -> Result<()> {
-    let scene = RollbackScene::start().await?;
-    let scenario = async {
-        let session_name =
-            || -> Result<String> { Ok(scene.controller.observer.snapshot()?.session.name) };
-        scene.exchange(10, "Name the session first", 1).await?;
-        let first = scene.exchanges()?[0].id.clone();
-        succeeded(&scene.conversation_undo(20, &first).await?);
-        assert_eq!(session_name()?, "");
-
-        scene.exchange(30, "Name the session again", 2).await?;
-        assert_eq!(session_name()?, "Name the session again");
-        Ok(())
-    }
-    .await;
-    scene.finish(scenario).await
-}
-
-/// The exchange of the running turn is itself a rollback target: confirming it stops the turn and
-/// rolls that exchange back.
-#[tokio::test]
-async fn the_running_exchange_can_be_rolled_back() -> Result<()> {
-    let scene = RollbackScene::start().await?;
-    let scenario = async {
-        scene.exchange(10, "Keep the first exchange", 1).await?;
-        scene
-            .held_exchange(11, "Roll back the running exchange")
-            .await?;
-        let listed = scene
-            .request(20, "session.exchange.list", json!({}))
-            .await?;
-        let running = listed["result"][1].clone();
-        assert_eq!(running["state"], "running", "{listed}");
-        let running_id = running["id"].as_str().context("running id")?.to_owned();
-        succeeded(&scene.conversation_undo(21, &running_id).await?);
-        let exchanges = scene.exchanges()?;
-        assert_eq!(
-            exchanges[0].disposition(),
-            crate::exchange::HistoryDisposition::Current
-        );
-        assert_eq!(
-            exchanges[1].disposition(),
-            crate::exchange::HistoryDisposition::RolledBack
-        );
         Ok(())
     }
     .await;

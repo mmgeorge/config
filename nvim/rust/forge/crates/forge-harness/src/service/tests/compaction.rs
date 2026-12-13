@@ -194,113 +194,6 @@ async fn declined_compaction_during_a_turn_runs_the_stopped_turn_again() -> Resu
     scenario
 }
 
-/// Run queued compaction after the preceding prompt settles and before the following prompt opens.
-#[tokio::test]
-async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
-    use super::bootstrap::{initialize, service};
-    use crate::provider::mock_response::MockResponseCommand;
-
-    let root = tempfile::tempdir()?;
-    let service = service();
-    service.open_session(1, initialize(&root, "mock")).await?;
-    let registry = service.registry().await?;
-    let session = registry.initial_session_id().to_owned();
-    let controller = registry.resolve(&session).await?;
-    let provider = controller.provider_handle();
-    let script = provider
-        .mock_response_control()
-        .context("fixture controls missing")?;
-    let (sink, output) = forge_protocol::outbound::channel();
-    let reader = super::bootstrap::drain_output(output);
-    controller.attach_input(&sink).await?;
-    let scenario = async {
-        let hold = || async {
-            let result = script
-                .dispatch(
-                    &session,
-                    MockResponseCommand::Hold {
-                        mode: None,
-                        any_session: false,
-                    },
-                )
-                .await?;
-            Ok::<_, anyhow::Error>(result["id"].as_str().context("missing hold id")?.to_owned())
-        };
-        let send = |id, name, action| {
-            service.dispatch(
-                Some(session.clone()),
-                Request {
-                    id,
-                    method: "session.active.input.apply".into(),
-                    params: json!({"id":name,"action":action}),
-                },
-                &sink,
-            )
-        };
-        let first = hold().await?;
-        send(
-            2,
-            "submit-first",
-            json!({"kind":"submit","message":{
-                "id":"first","text":"Start before compaction","intent":"queue"
-            }}),
-        )
-        .await?;
-        script
-            .dispatch(&session, MockResponseCommand::Wait { id: first.clone() })
-            .await?;
-
-        let last = hold().await?;
-        send(
-            3,
-            "submit-compact",
-            json!({"kind":"compact","id":"compact"}),
-        )
-        .await?;
-        send(
-            4,
-            "submit-last",
-            json!({"kind":"submit","message":{
-                "id":"last","text":"Start after compaction","intent":"queue"
-            }}),
-        )
-        .await?;
-
-        let connection = crate::storage::test::raw_connection(&controller.data_root)?;
-        let successful_compactions = || {
-            connection.query_row(
-                "SELECT count(*) FROM compaction WHERE session_id = ?1 AND state = 1",
-                [&session],
-                |row| row.get::<_, u32>(0),
-            )
-        };
-        assert_eq!(successful_compactions()?, 0);
-        let queue = controller.coordinator.submissions.snapshot()?;
-        let queued: Vec<_> = queue
-            .messages
-            .iter()
-            .filter(|message| message.delivery() == crate::input::InputDelivery::Queued)
-            .map(|message| message.id.as_str())
-            .collect();
-        assert_eq!(queued, ["compact", "last"]);
-        script
-            .dispatch(&session, MockResponseCommand::Release { id: first })
-            .await?;
-        script
-            .dispatch(&session, MockResponseCommand::Wait { id: last.clone() })
-            .await?;
-        assert_eq!(successful_compactions()?, 1);
-        script
-            .dispatch(&session, MockResponseCommand::Release { id: last })
-            .await?;
-        settle_exchanges(&controller, &session, 2).await
-    }
-    .await;
-    service.shutdown(Duration::from_secs(5)).await?;
-    reader.abort();
-    scenario
-}
-
 /// A `/compact` accepted while other owner work holds session control keeps the session working
 /// until its attempt starts.
 ///
@@ -458,7 +351,7 @@ async fn compaction_waiting_for_session_control_never_publishes_idle() -> Result
 /// progress, so the exchange heading reads `Compacting` as the status row does rather than
 /// `Paused` for the whole compaction.
 #[test]
-fn a_compaction_that_stopped_the_turn_heads_its_exchange() -> Result<()> {
+fn a_compaction_heads_the_stopped_turn_until_it_restarts() -> Result<()> {
     let mut exchange = crate::storage::test::running_exchange("compacting");
     let address = crate::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address, 0)?;
@@ -481,27 +374,6 @@ fn a_compaction_that_stopped_the_turn_heads_its_exchange() -> Result<()> {
             started_at_ms: 1_000,
             turn_waiting: true,
         }
-    );
-    Ok(())
-}
-
-/// While a compaction holds the turn it stopped, the heading counts the compaction as the
-/// status row does, and keeps reading `Compacting` until the stopped turn runs again.
-///
-/// The heading once showed the stopped turn's frozen clock (`Compacting 1s` while the status
-/// counted to 13 s), then read `Paused` between the compaction's end and the turn's restart.
-#[test]
-fn a_compaction_heading_counts_with_the_status_until_the_turn_runs_again() -> Result<()> {
-    let mut exchange = crate::storage::test::running_exchange("compacting");
-    let address = crate::turn::test_support::address(&exchange, "turn");
-    exchange.start_turn(address, 0)?;
-    exchange.pause_for_restart(1_000)?;
-    exchange.observe_compaction(
-        root_compaction(
-            crate::provider::CompactionState::Running,
-            Default::default(),
-        ),
-        1_000,
     );
     let heading = heading_at(&exchange, 14_000)?;
     assert!(heading.contains("Compacting 13s"), "{heading}");

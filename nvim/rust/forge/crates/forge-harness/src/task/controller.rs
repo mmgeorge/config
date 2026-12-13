@@ -2388,45 +2388,6 @@ mod tests {
     use crate::session::{HarnessSession, SessionStore, continuation::ContinuationBudget};
 
     #[test]
-    fn task_transition_moves_snapshots_only_after_validation() -> Result<()> {
-        let mut active = Some(Task::goal(
-            "First goal".into(),
-            ContinuationBudget::default(),
-            1,
-        ));
-        let prior_title = active.as_ref().unwrap().title().as_ptr();
-        assert!(
-            SessionTaskController::apply_change(&mut active, TaskChange::Preserve, 2)?.is_none()
-        );
-        assert_eq!(active.as_ref().unwrap().updated_at_ms, 1);
-        assert_eq!(active.as_ref().unwrap().title().as_ptr(), prior_title);
-
-        let different_goal =
-            || Task::goal("Replacement goal".into(), ContinuationBudget::default(), 2);
-        assert!(
-            SessionTaskController::apply_change(
-                &mut active,
-                TaskChange::Update(Box::new(different_goal())),
-                2,
-            )
-            .is_err()
-        );
-        assert_eq!(active.as_ref().unwrap().title().as_ptr(), prior_title);
-
-        let replacement = different_goal();
-        let replacement_title = replacement.title().as_ptr();
-        let displaced = SessionTaskController::apply_change(
-            &mut active,
-            TaskChange::Install(Box::new(replacement)),
-            3,
-        )?
-        .expect("the first goal was displaced");
-        assert_eq!(displaced.title().as_ptr(), prior_title);
-        assert_eq!(active.as_ref().unwrap().title().as_ptr(), replacement_title);
-        Ok(())
-    }
-
-    #[test]
     fn approval_timeout_continuation_retains_display_separately_after_reload() -> Result<()> {
         let (_root, mut store, controller) = SessionTaskController::test_goal();
         let task = controller.current()?.unwrap();
@@ -2524,6 +2485,17 @@ mod tests {
             &original,
             &intervening,
         )?;
+        let stale = files.write_working_document_if_unchanged(
+            "session",
+            "document-plan",
+            &original,
+            &original,
+        );
+        assert!(
+            stale
+                .unwrap_err()
+                .is::<crate::plan::WorkingDocumentChanged>()
+        );
         let mut observed = artifact.clone();
         observed.model_revision = 1;
         let mut exchange = crate::storage::test::running_exchange("document-exchange");

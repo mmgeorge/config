@@ -112,7 +112,7 @@ impl SessionPhase {
         }
     }
 
-/// Pause the task this phase belongs to, keeping a plan review that waits for the user.
+    /// Pause the task this phase belongs to, keeping a plan review that waits for the user.
     ///
     /// Only a phase in which nothing runs yields. A turn still stopping keeps that phase,
     /// because its pause has not taken effect and showing Paused first would flash before
@@ -625,15 +625,9 @@ mod paused_tests {
         Ok(())
     }
 
-    /// Pausing keeps what still waits: a stopping turn stays Stopping, a plan review stays
-    /// named, and other phases become a plain pause.
+    /// Keep running work visible while pausing the task and retain any waiting review.
     #[test]
-    fn paused_keeps_stopping_and_a_waiting_review() {
-        let stopping = SessionPhase::Stopping {
-            collection: crate::exchange::ExchangeCollection::Pending,
-            cancelled: true,
-        };
-        assert_eq!(stopping.clone().paused(), stopping);
+    fn pause_preserves_active_work_and_pending_review() {
         assert_eq!(
             SessionPhase::AwaitingPlanReview {
                 plan_id: "plan".into(),
@@ -651,13 +645,6 @@ mod paused_tests {
             SessionPhase::Idle.paused(),
             SessionPhase::Paused { waiting: None }
         );
-    }
-
-    /// A turn that runs while its task is paused, such as an ordinary prompt sent to a session
-    /// whose plan a restart paused, keeps its own phase: the pause describes the task, and the
-    /// status row describes what runs.
-    #[test]
-    fn paused_keeps_a_running_turn() {
         let working = SessionPhase::Working {
             duration_ms: 15_000,
             started_at_ms: Some(1),
@@ -672,6 +659,10 @@ mod paused_tests {
             exchange_id: Some("exchange".into()),
         };
         for running in [
+            SessionPhase::Stopping {
+                collection: crate::exchange::ExchangeCollection::Pending,
+                cancelled: true,
+            },
             working,
             answering,
             SessionPhase::AwaitingApproval {

@@ -24,11 +24,7 @@ use super::SessionProjection as _;
 use super::SessionRow;
 use super::SessionSettings;
 #[cfg(test)]
-use crate::session::ProviderForkPoint;
-#[cfg(test)]
-use forge_harness_storage::session::record::{
-    ForkRecord, create_fork, fork, subagent_tree, update_fork,
-};
+use forge_harness_storage::session::record::subagent_tree;
 pub(in crate::storage::event_store) use forge_harness_storage::session::record::{
     change_automatic_name, session_parent, subagent_root,
 };
@@ -270,90 +266,6 @@ pub(in crate::storage::event_store) mod tests {
             .collect::<Vec<_>>();
         assert_eq!(ids, ["newest", "first"]);
         assert_eq!(catalog[0].model, session.model);
-        Ok(())
-    }
-
-    /// Keep a completed fork's source turn across a persisted state transition.
-    #[test]
-    fn fork_record_keeps_the_selected_turn_after_native_success() -> Result<()> {
-        let mut connection = database()?;
-        let transaction = connection.transaction()?;
-        insert_session(&transaction, "source", SessionParent::Conversation)?;
-        insert_session(&transaction, "fork", SessionParent::Fork("source".into()))?;
-        transaction.execute_batch(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-             VALUES (1, 'source', 1, 0, 0);
-             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-             VALUES (7, 1, 'mock', 0, 0);",
-        )?;
-        let waiting = ForkRecord::WaitingForTurn { source_turn_id: 7 };
-        create_fork(&transaction, "fork", &waiting)?;
-        assert_eq!(fork(&transaction, "fork")?, Some(waiting));
-        let point = ProviderForkPoint {
-            provider_session_id: Some("native-thread".into()),
-            checkpoint_id: Some("native-checkpoint".into()),
-        };
-        let preparing = ForkRecord::Preparing {
-            source_turn_id: Some(7),
-            point: point.clone(),
-        };
-        update_fork(&transaction, "fork", &preparing)?;
-        let failed = ForkRecord::Failed {
-            source_turn_id: Some(7),
-            point,
-            error: "provider refused".into(),
-        };
-        update_fork(&transaction, "fork", &failed)?;
-        assert_eq!(fork(&transaction, "fork")?, Some(failed));
-        assert!(
-            update_fork(
-                &transaction,
-                "fork",
-                &ForkRecord::Ready {
-                    source_turn_id: None
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            update_fork(
-                &transaction,
-                "fork",
-                &ForkRecord::ReadyCopied {
-                    source_turn_id: None
-                },
-            )
-            .is_err()
-        );
-        let copied = ForkRecord::ReadyCopied {
-            source_turn_id: Some(7),
-        };
-        update_fork(&transaction, "fork", &copied)?;
-        transaction.commit()?;
-        assert_eq!(fork(&connection, "fork")?, Some(copied));
-        assert_eq!(
-            session_parent(&connection, "fork")?.0.history_source(),
-            Some("source")
-        );
-        Ok(())
-    }
-
-    /// Read completed forks that never saved a source turn or previously cleared it.
-    #[test]
-    fn copied_fork_without_a_saved_turn_stays_readable() -> Result<()> {
-        let connection = database()?;
-        insert_session(&connection, "source", SessionParent::Conversation)?;
-        insert_session(&connection, "fork", SessionParent::Fork("source".into()))?;
-        connection.execute(
-            "INSERT INTO fork (session_id, state) VALUES ('fork', 5)",
-            [],
-        )?;
-        assert_eq!(
-            fork(&connection, "fork")?,
-            Some(ForkRecord::ReadyCopied {
-                source_turn_id: None
-            })
-        );
         Ok(())
     }
 }

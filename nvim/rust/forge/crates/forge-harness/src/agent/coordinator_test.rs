@@ -462,24 +462,6 @@ fn stale_user_interrupt_target_signals_nothing() {
     assert!(!*cancellation.borrow());
 }
 
-/// The broker learns whether child commands still wait, so it can publish a backlog's latest
-/// state once instead of rebuilding the agent snapshot for every queued observation.
-#[tokio::test]
-async fn queued_commands_and_deferred_publication_are_reported() {
-    let coordinator = AgentCoordinator::new("root".into());
-    let work = admit(&coordinator, "operation", "review");
-    assert!(!coordinator.has_queued_commands());
-    let target = coordinator.capture_target(&work.agent.id).unwrap();
-    let _model = send_interrupt(&coordinator, &work, AgentSource::Model, target).await;
-    assert!(coordinator.has_queued_commands());
-    assert!(coordinator.try_receive().is_some());
-    assert!(!coordinator.has_queued_commands());
-    assert!(!coordinator.take_deferred_agent_publication());
-    coordinator.defer_agent_publication();
-    assert!(coordinator.take_deferred_agent_publication());
-    assert!(!coordinator.take_deferred_agent_publication());
-}
-
 fn commit(reservation: AgentAdmission) -> anyhow::Result<AgentCommit> {
     let task = reservation.task.clone();
     reservation.commit(task)

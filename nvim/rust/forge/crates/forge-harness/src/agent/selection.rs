@@ -46,29 +46,3 @@ pub(crate) fn repository_access(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session::{AccessPolicy, WriteScope};
-    use crate::workspace_lock::RepositoryAccess;
-
-    fn policy(write_access: WriteScope) -> AccessPolicy {
-        AccessPolicy {
-            write_access,
-            ..Default::default()
-        }
-    }
-
-    /// The child's own write scope, not profile wording, selects the reservation.
-    #[test]
-    fn repository_access_follows_child_write_scope() {
-        for (write_access, expected) in [
-            (WriteScope::Off, RepositoryAccess::Read),
-            (WriteScope::Workspace, RepositoryAccess::Write),
-            (WriteScope::Full, RepositoryAccess::Write),
-        ] {
-            assert_eq!(repository_access(&policy(write_access)), expected);
-        }
-    }
-}

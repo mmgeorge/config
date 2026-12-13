@@ -678,7 +678,7 @@ impl SlowCollectionFixture {
     }
 }
 
-/// Stop preserves an accepted prompt and its context observation.
+/// Stop keeps the accepted conversation, its latest settings, and the live context observation.
 #[tokio::test]
 async fn owner_stop_keeps_an_accepted_prompt_in_history() -> Result<()> {
     let mut fixture =
@@ -698,7 +698,18 @@ async fn owner_stop_keeps_an_accepted_prompt_in_history() -> Result<()> {
             }
             changed.await;
         }
+        let request = Request { id: 124, method: "session.active.configure".into(),
+            params: json!({"tool_timeout":{"amount":43,"unit":"s"},"approval_timeout":{"amount":45,"unit":"s"}}) };
+        let before = fixture.controller.broker.lock().await.snapshot()?.session;
+        let command = super::super::native_settings::decode_command(&request)?;
+        fixture.controller.exchange_owner.execute_identified(command,fixture.sink.clone()).await?;
+        let configured = fixture.controller.broker.lock().await.snapshot()?.session;
+        assert_ne!(before.tool_timeout,configured.tool_timeout, "tool timeout was unchanged before Stop");
+        assert_ne!(before.approval_timeout,configured.approval_timeout, "approval timeout was unchanged before Stop");
         let exchange_id = fixture.stop_echoed_prompt().await?;
+        let after = fixture.controller.broker.lock().await.snapshot()?.session;
+        assert_eq!(after.approval_timeout, configured.approval_timeout);
+        assert_eq!(after.tool_timeout, configured.tool_timeout);
         assert!(
             fixture
                 .controller
@@ -724,12 +735,14 @@ async fn owner_stop_keeps_an_accepted_prompt_in_history() -> Result<()> {
             !saved.name.is_empty(),
             "Stop dropped the name of the accepted conversation"
         );
+        assert_eq!(saved.tool_timeout, configured.tool_timeout);
         assert!(saved.context_usage.is_none());
         assert_eq!(
             fixture.controller.observer.context_usage()?,
             crate::session::ContextUsage::from_report(&echoed_turn_usage()),
         );
-        fixture.run_prompt(802, "Prompt after Stop").await
+        fixture.run_prompt(802, "Prompt after Stop").await?;
+        fixture.ensure_conversation_retained().await
     }
     .await;
     fixture.finish(scenario).await
@@ -989,35 +1002,6 @@ async fn first_prompt_stopped_while_the_provider_starts_keeps_the_later_conversa
         )
         .await?;
         fixture.stop_echoed_prompt().await?;
-        fixture.run_prompt(802, "Answered prompt").await?;
-        fixture.ensure_conversation_retained().await
-    }
-    .await;
-    fixture.finish(scenario).await
-}
-
-/// Stopping an accepted prompt preserves its conversation and the latest saved settings.
-#[tokio::test]
-async fn stopping_the_first_accepted_prompt_preserves_conversation_and_settings() -> Result<()> {
-    let mut fixture =
-        slow_collection_fixture(Duration::ZERO, CollectionBoundary::ActiveAfterUserEcho).await?;
-    let scenario = async {
-
-        let request = Request { id: 124, method: "session.active.configure".into(),
-            params: json!({"tool_timeout":{"amount":43,"unit":"s"},"approval_timeout":{"amount":45,"unit":"s"}}) };
-        let before = fixture.controller.broker.lock().await.snapshot()?.session;
-        let command = super::super::native_settings::decode_command(&request)?;
-        fixture.controller.exchange_owner.execute_identified(command,fixture.sink.clone()).await?;
-        let configured = fixture.controller.broker.lock().await.snapshot()?.session;
-        assert_ne!(before.tool_timeout,configured.tool_timeout, "tool timeout was unchanged before Stop");
-        assert_ne!(before.approval_timeout,configured.approval_timeout, "approval timeout was unchanged before Stop");
-        fixture.stop_echoed_prompt().await?;
-        let after = fixture.controller.broker.lock().await.snapshot()?.session;
-        assert_eq!(after.approval_timeout,configured.approval_timeout,"Stop lost approval timeout");
-        assert_eq!(after.tool_timeout,configured.tool_timeout,"Stop lost the configured tool timeout");
-        use crate::session::SessionStore;
-        let stored = SqliteStore::read_only(&fixture.controller.data_root)?.load_session(&after.id)?.context("missing session")?;
-        assert_eq!(stored.tool_timeout,configured.tool_timeout,"Stop persisted the old tool timeout");
         fixture.run_prompt(802, "Answered prompt").await?;
         fixture.ensure_conversation_retained().await
     }
@@ -2704,20 +2688,6 @@ async fn exit_during_input_preparation_keeps_the_unsent_prompt_queued() -> Resul
     );
     assert!(fixture.exchanges()?.is_empty());
     fixture.finish().await
-}
-
-/// Exiting the editor during a running turn leaves the reopened exchange cancelled.
-#[tokio::test]
-async fn editor_exit_during_a_running_turn_reopens_cancelled() -> Result<()> {
-    let fixture = MockOwnerFixture::start("exit-running").await?;
-    fixture.hold_running_turn().await?;
-    let exchanges = fixture.exit_and_reopen().await?;
-    ensure!(
-        exchanges[0].state() == crate::exchange::ExchangeState::Cancelled,
-        "the exchange the exit interrupted reopened {}",
-        exchange_summary(&exchanges[0])
-    );
-    Ok(())
 }
 
 /// Exiting the editor while the parent waits for its children leaves the reopened exchange

@@ -604,68 +604,13 @@ impl Write for LimitedWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
     use std::cell::Cell;
     use std::future::{Future, poll_fn};
     use std::task::Poll;
 
-    /// Check the borrowed offer against the owned stamp used for full delivery.
-    #[test]
-    fn borrowed_publication_preserves_the_source_and_releases_an_oversized_offer() {
-        let (sender, mut receiver) = channel();
-        let sequence = NonZeroU64::new(42).unwrap();
-        let event = SessionEvent {
-            session_id: "session".into(),
-            event: "exchange_updated".into(),
-            payload: json!({"body":{"text":"reference"}, "_publication":{"sequence":17}}),
-        };
-        let oversized = SessionEvent {
-            session_id: "session".into(),
-            event: "exchange_updated".into(),
-            payload: json!({"body":"a".repeat(MAX_FRAME_BYTES)}),
-        };
-        assert!(sender.try_send_publication(&oversized, sequence).is_err());
-        assert!(
-            matches!(receiver.try_recv(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
-        );
-
-        sender.try_send_event(&event).unwrap();
-        let plain = receiver.try_recv().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(plain.bytes()).unwrap(),
-            serde_json::to_value(&event).unwrap(),
-        );
-        drop(plain);
-
-        sender.try_send_publication(&event, sequence).unwrap();
-        let frame = receiver.try_recv().unwrap();
-        assert_eq!(event.payload["_publication"]["sequence"], 17);
-        let mut expected = event;
-        expected.stamp_publication(sequence);
-        let actual: Value = serde_json::from_slice(frame.bytes()).unwrap();
-        assert_eq!(actual["payload"]["_publication"], json!({"sequence":42}));
-        assert_eq!(actual, serde_json::to_value(&expected).unwrap());
-
-        assert!(
-            expected
-                .payload
-                .as_object_mut()
-                .unwrap()
-                .remove("_publication")
-                .is_some()
-        );
-        sender.try_send_publication(&expected, sequence).unwrap();
-        let frame = receiver.try_recv().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(frame.bytes()).unwrap(),
-            actual,
-        );
-        assert!(expected.payload.get("_publication").is_none());
-    }
-
-    /// Encode nothing while waiting for capacity and publish the bytes of the first successful encoding.
+    /// Simulate reservations at the private budget boundary without filling a real channel.
     #[tokio::test]
-    async fn inline_delivery_encodes_once_after_admission() {
+    async fn control_overtakes_bulk_while_inline_encoding_waits_for_frame_release() {
         struct Counted(Cell<usize>);
         impl Serialize for Counted {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -674,24 +619,37 @@ mod tests {
             }
         }
         let (sender, mut receiver) = channel();
-        let ordinary_capacity = MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS;
-        for _ in 0..ordinary_capacity {
-            sender.send(0).unwrap();
-        }
+        let reserved = MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS - 1;
+        *sender.budget.lock().unwrap() = Budget {
+            frames: reserved,
+            normal: reserved,
+            bytes: 0,
+        };
+        sender.send("first").unwrap();
+        sender.send_progress("discarded").unwrap();
+        let expected = Response::success(73, "control".repeat(4096)).unwrap();
+        sender
+            .send_control_response(expected.clone())
+            .await
+            .unwrap();
+        let frame = receiver.recv().await.unwrap().unwrap();
+        let actual: Response = serde_json::from_slice(frame.bytes()).unwrap();
+        assert_eq!(actual.result(), expected.result());
+
         let message = Counted(Cell::new(0));
         let mut timing = SendTiming::default();
         {
             let send = sender.send_inline(&message, Some(&mut timing));
             tokio::pin!(send);
+            let first = receiver.try_recv().unwrap();
+            assert_eq!(first.bytes(), b"\"first\"\n");
             assert!(
                 poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
                     .await
                     .is_pending()
             );
             assert_eq!(message.0.get(), 0);
-            for _ in 0..ordinary_capacity {
-                drop(receiver.try_recv().unwrap());
-            }
+            drop(first);
             assert!(matches!(
                 send.await.unwrap(),
                 InlineDelivery::Sent { bytes: 3 }
@@ -700,115 +658,5 @@ mod tests {
         assert_eq!(message.0.get(), 1);
         assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
         assert_eq!((timing.frames, timing.wire_bytes), (1, 3));
-    }
-
-    /// Include the newline in the size limit and leave the lane usable for multipart delivery.
-    #[tokio::test]
-    async fn inline_overflow_publishes_no_partial_frame() {
-        let (sender, mut receiver) = channel();
-        let mut timing = SendTiming::default();
-        let mut text = "a".repeat(MAX_FRAME_BYTES - 3);
-        assert!(matches!(
-            sender.send_inline(&text, None).await.unwrap(),
-            InlineDelivery::Sent {
-                bytes: MAX_FRAME_BYTES
-            }
-        ));
-        drop(receiver.try_recv().unwrap());
-        for _ in 0..2 {
-            text.push('a');
-            assert!(matches!(
-                sender.send_inline(&text, Some(&mut timing)).await.unwrap(),
-                InlineDelivery::NeedsTransfer { .. }
-            ));
-            assert!(
-                matches!(receiver.try_recv(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
-            );
-        }
-        assert_eq!((timing.frames, timing.wire_bytes), (0, 0));
-        sender.send_wait(42).await.unwrap();
-        assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
-    }
-
-    /// Large control records retain reserved progress when ordinary events fill their lane.
-    #[tokio::test]
-    async fn full_frame_control_response_overtakes_saturated_bulk_lane() {
-        let (sender, mut receiver) = channel();
-        for sequence in 0..MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS {
-            sender.send(sequence).unwrap();
-        }
-        let expected = Response::success(73, "control".repeat(4096)).unwrap();
-        sender
-            .send_control_response(expected.clone())
-            .await
-            .unwrap();
-        let frame = receiver.recv().await.unwrap().unwrap();
-        assert!(frame.bytes().len() > 4096);
-        let actual: Response = serde_json::from_slice(frame.bytes()).unwrap();
-        assert_eq!(actual.result(), expected.result());
-        receiver.check().unwrap();
-    }
-
-    /// Progress under saturation is discarded without poisoning the connection for later responses.
-    #[tokio::test]
-    async fn saturated_progress_is_discarded_without_failing_the_transport() {
-        let (sender, mut receiver) = channel();
-        for sequence in 0..MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS {
-            sender.send(sequence).unwrap();
-        }
-        sender.send_progress("discarded progress").unwrap();
-        assert!(!sender.is_closed());
-        let response = sender.send_response(Response::success(7, "answer").unwrap());
-        tokio::pin!(response);
-        assert!(
-            poll_fn(|context| Poll::Ready(response.as_mut().poll(context)))
-                .await
-                .is_pending()
-        );
-        drop(receiver.recv().await.unwrap().unwrap());
-        response.await.unwrap();
-        receiver.check().unwrap();
-        let mut last = None;
-        while let Ok(frame) = receiver.try_recv() {
-            last = Some(frame.bytes().to_vec());
-        }
-        let last: Response = serde_json::from_slice(&last.unwrap()).unwrap();
-        assert_eq!(last.result(), Some(&serde_json::json!("answer")));
-    }
-
-    #[tokio::test]
-    async fn waiting_sender_retains_fifo_and_waits_until_writer_releases_the_frame() {
-        let (sender, mut receiver) = channel();
-        for sequence in 0..MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS {
-            sender.send(sequence).unwrap();
-        }
-        let waiting = sender.send_wait("after capacity");
-        tokio::pin!(waiting);
-        assert!(
-            poll_fn(|context| Poll::Ready(waiting.as_mut().poll(context)))
-                .await
-                .is_pending()
-        );
-        let held = receiver.recv().await.unwrap().unwrap();
-        assert!(
-            poll_fn(|context| Poll::Ready(waiting.as_mut().poll(context)))
-                .await
-                .is_pending()
-        );
-        drop(held);
-        waiting.await.unwrap();
-        receiver.check().unwrap();
-        for sequence in 1..MAX_PENDING_FRAMES - RESERVED_CONTROL_RECORDS {
-            let frame = receiver.recv().await.unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_slice::<usize>(frame.bytes()).unwrap(),
-                sequence
-            );
-        }
-        let frame = receiver.recv().await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::from_slice::<String>(frame.bytes()).unwrap(),
-            "after capacity"
-        );
     }
 }

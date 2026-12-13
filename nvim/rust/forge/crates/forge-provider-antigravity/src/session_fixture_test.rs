@@ -40,17 +40,6 @@ async fn activate(
     Arc<FixturePermissions>,
     events::ProviderEventStream,
 ) {
-    activate_with_sink(kind, |sink| sink).await
-}
-
-async fn activate_with_sink(
-    kind: AcpKind,
-    configure: impl FnOnce(events::ProviderEventSink) -> events::ProviderEventSink,
-) -> (
-    Arc<AcpSessionState>,
-    Arc<FixturePermissions>,
-    events::ProviderEventStream,
-) {
     let state = Arc::new(AcpSessionState::new_native(kind, String::new()));
     let permission = Arc::new(FixturePermissions::default());
     let scope = InvocationScope::new(
@@ -60,41 +49,10 @@ async fn activate_with_sink(
     let binding = forge_provider_api::BindingId::new("fixture-binding").unwrap();
     let (sink, stream) = events::channel(binding, scope.clone());
     state
-        .begin_native("root", configure(sink), permission.clone())
+        .begin_native("root", sink, permission.clone())
         .await
         .unwrap();
     (state, permission, stream)
-}
-
-/// Retain the message allocations seen by the sink before transport encoding.
-#[derive(Default)]
-struct MessageObserver {
-    bodies: Mutex<Vec<(forge_provider_api::ItemId, Arc<String>)>>,
-}
-
-impl events::EventObserver for MessageObserver {
-    fn before_delivery(
-        &self,
-        event: &forge_provider_api::ProviderEvent,
-    ) -> Result<(), events::EventDeliveryError> {
-        use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, ProviderEvent};
-        if let ProviderEvent::Item { item_id, event, .. } = event {
-            let body = match event {
-                ItemEvent::Started(ItemStart::AgentMessage(start)) => Some(&start.text),
-                ItemEvent::Completed(ItemCompletion::AgentMessage(completion)) => {
-                    Some(&completion.text)
-                }
-                _ => None,
-            };
-            if let Some(body) = body {
-                self.bodies
-                    .lock()
-                    .unwrap()
-                    .push((item_id.clone(), Arc::clone(body)));
-            }
-        }
-        Ok(())
-    }
 }
 
 fn drain(stream: &mut events::ProviderEventStream) -> Vec<forge_provider_api::ProviderEvent> {
@@ -115,10 +73,13 @@ async fn tool_update(state: &AcpSessionState, update: serde_json::Value) {
         .unwrap();
 }
 
-/// A running tool with the default kind is visible before the agent reports completion.
+/// Preserve the pending item through kind refinement, live output, and completion.
 #[tokio::test]
-async fn tool_default_kind_admits_pending_and_reports_live_output() {
-    use forge_provider_api::{ItemEvent, ItemStart, ProviderEvent, TextUpdate, ToolItemEvent};
+async fn pending_tool_keeps_its_identity_through_execution() {
+    use forge_provider_api::{
+        ItemCompletion, ItemEvent, ItemStart, ProviderEvent, TextUpdate, ToolItemEvent,
+        tool::ToolSemantics,
+    };
 
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
     tool_update(
@@ -148,50 +109,23 @@ async fn tool_default_kind_admits_pending_and_reports_live_output() {
         }
     )));
 
-    tool_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"in_progress","rawOutput":"working"})).await;
+    tool_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","kind":"execute","rawInput":{"command":"Get-Location"},"status":"in_progress","rawOutput":"working"})).await;
     let events = drain(&mut stream);
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Item { item_id, event: ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }, .. } if item_id == item)));
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Item { item_id, event: ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Replace(output)) }, .. }
         if item_id == item && output == "working")));
-}
+    assert!(events.iter().any(|event| matches!(event,
+        ProviderEvent::Item { item_id, event: ItemEvent::Tool { event: ToolItemEvent::DescriptorUpdated(descriptor) }, .. }
+        if item_id == item && matches!(&descriptor.semantics, ToolSemantics::Command { text, .. } if text == "Get-Location"))));
 
-/// A kind refinement updates the same admitted item without invalidating the binding.
-#[tokio::test]
-async fn tool_kind_refinement_keeps_the_admitted_item() {
-    use forge_provider_api::{
-        ItemCompletion, ItemEvent, ItemStart, ProviderEvent, ToolItemEvent, tool::ToolSemantics,
-    };
-
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    tool_update(
-        &state,
-        json!({"sessionUpdate":"tool_call","toolCallId":"call","title":"Working","kind":"other"}),
-    )
-    .await;
-    tool_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","kind":"execute","rawInput":{"command":"Get-Location"},"status":"in_progress"})).await;
     tool_update(
         &state,
         json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed"}),
     )
     .await;
-    let events = drain(&mut stream);
-    let item = events
-        .iter()
-        .find_map(|event| match event {
-            ProviderEvent::Item {
-                item_id,
-                event: ItemEvent::Started(ItemStart::ToolCall(_)),
-                ..
-            } => Some(item_id),
-            _ => None,
-        })
-        .expect("original generic item exists");
-    assert!(events.iter().any(|event| matches!(event,
-        ProviderEvent::Item { item_id, event: ItemEvent::Tool { event: ToolItemEvent::DescriptorUpdated(descriptor) }, .. }
-        if item_id == item && matches!(&descriptor.semantics, ToolSemantics::Command { text, .. } if text == "Get-Location"))));
-    assert!(events.iter().any(|event| matches!(event,
+    assert!(drain(&mut stream).iter().any(|event| matches!(event,
         ProviderEvent::Item { item_id, event: ItemEvent::Completed(ItemCompletion::ToolCall(_)), .. }
         if item_id == item)));
 }
@@ -576,11 +510,7 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
             vec![("first\n\nstill first\nsecond", Interrupted)],
         ),
     ] {
-        let observed = Arc::new(MessageObserver::default());
-        let (state, _, mut stream) = activate_with_sink(AcpKind::Antigravity, |sink| {
-            sink.with_observer(observed.clone())
-        })
-        .await;
+        let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
         let directory = tempfile::tempdir().unwrap();
         let session_id = "35b67ea7-0c3f-4fcb-b3c0-8932fa0a064e";
         let logs = directory
@@ -677,7 +607,6 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
                 .collect::<Vec<_>>(),
             expected,
         );
-        let observed = observed.bodies.lock().unwrap();
         for &(index, completed_id, completion) in completed.iter().skip(1) {
             let start = events[..index]
                 .iter()
@@ -694,15 +623,6 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
                 })
                 .expect("recovered reply starts before it completes");
             assert_eq!(start.text, completion.text);
-            let original = observed
-                .iter()
-                .filter(|(item_id, _)| item_id == completed_id)
-                .map(|(_, text)| text)
-                .collect::<Vec<_>>();
-            let [started, completed] = original.as_slice() else {
-                panic!("recovered reply produces one start and one completion");
-            };
-            assert!(Arc::ptr_eq(started, completed));
         }
     }
 }
@@ -904,9 +824,9 @@ async fn native_permission_preserves_encoded_command_and_reported_shell() {
     );
 }
 
-/// Ignore traffic from a session the peer never registered without starting or revoking the root.
+/// Reject both unregistered and announced child traffic without revoking root authority.
 #[tokio::test]
-async fn unregistered_child_work_preserves_root_authority() {
+async fn native_child_work_preserves_root_authority() {
     let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
     send_child_update(
         &state,
@@ -922,17 +842,6 @@ async fn unregistered_child_work_preserves_root_authority() {
     assert!(drain(&mut stream).is_empty());
     assert!(permission.observed.lock().unwrap().is_empty());
 
-    assert_eq!(
-        child_fixture_permission(&state, "root").await["outcome"]["optionId"],
-        "allow"
-    );
-    assert_eq!(permission.observed.lock().unwrap().len(), 1);
-}
-
-/// An announced native child never acquires a turn or permission authority.
-#[tokio::test]
-async fn announced_native_child_work_preserves_root_authority() {
-    let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
     send_child_update(
         &state,
         "root",

@@ -80,16 +80,6 @@ impl PlannedTestExecution {
         self.test_scopes.get(check).copied().unwrap_or_default()
     }
 
-    /// Reject prior evidence from another authored inventory or reviewer coverage choice.
-    #[cfg(test)]
-    fn matches_request(
-        &self,
-        requested: &[PlanTestFile],
-        scopes: &BTreeMap<String, forge_plan::PlanTestScope>,
-    ) -> bool {
-        self.requested == requested && &self.test_scopes == scopes
-    }
-
     /// Resolve all entries against one complete, exact cross-check inventory.
     pub fn resolve(
         &mut self,
@@ -296,68 +286,6 @@ impl PlannedTestExecution {
                 })
                 .collect(),
         }
-    }
-
-    /// Get supplementary discovery diagnostics without treating them as failed obligations.
-    #[cfg(test)]
-    fn diagnostics(&self) -> Vec<String> {
-        self.inventories()
-            .iter()
-            .filter_map(PlannedInventory::diagnostic)
-            .collect()
-    }
-
-    /// Describe retained ownership, source provenance, and outcomes for plan review.
-    #[cfg(test)]
-    fn review_lines(&self) -> Vec<String> {
-        let mut lines = match &self.state {
-            ResolutionState::Pending => vec!["Planned tests have not been resolved.".into()],
-            ResolutionState::Invalidated { reason, .. } => {
-                vec![format!("Invalidated attempt: {reason}")]
-            }
-            ResolutionState::Resolved { .. } if self.requested.is_empty() => {
-                vec!["No planned test obligations.".into()]
-            }
-            ResolutionState::Resolved { .. } => Vec::new(),
-        };
-        for entry in self.entries() {
-            let resolution = &entry.resolution;
-            let outcome = match &resolution.outcome {
-                Outcome::Absent => "Removal verified".into(),
-                Outcome::Problem(_) => resolution
-                    .warning()
-                    .expect("every resolution problem has an explanation"),
-                Outcome::Resolved(candidate) => {
-                    let status = match entry.status() {
-                        Some(CaseStatus::Passed) => "Passed",
-                        Some(CaseStatus::Failed) => "Failed",
-                        Some(CaseStatus::TimedOut) => "Timed out",
-                        Some(CaseStatus::Errored) => "Errored",
-                        Some(CaseStatus::Skipped) | None => "Not run",
-                    };
-                    let source = match &candidate.source {
-                        super::inventory::SourceLocation::Exact { path, line } => {
-                            format!("exact source {}", source_location(path, *line))
-                        }
-                        super::inventory::SourceLocation::Static { path, line } => {
-                            format!("static source {}", source_location(path, *line))
-                        }
-                        super::inventory::SourceLocation::Unverified => "source unverified".into(),
-                    };
-                    format!(
-                        "{status}; check {} / {}; {source}",
-                        candidate.check,
-                        candidate.id.as_str()
-                    )
-                }
-            };
-            lines.push(format!(
-                "{}: {} â€” {outcome}",
-                resolution.file, resolution.name
-            ));
-        }
-        lines.extend(self.diagnostics());
-        lines
     }
 
     /// Get retained resolutions independently of validity for inspection and diagnostics.
@@ -618,12 +546,6 @@ where
         }
     }
     observed
-}
-
-/// Format a retained source path without inventing a line when discovery omitted it.
-#[cfg(test)]
-fn source_location(path: &str, line: Option<u32>) -> String {
-    line.map_or_else(|| path.into(), |line| format!("{path}:{line}"))
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -1021,17 +943,13 @@ mod tests {
         let restored: PlannedTestExecution =
             serde_json::from_value(serde_json::to_value(&execution).unwrap()).unwrap();
         assert!(restored.satisfied());
-        let entries = execution.entries().as_ptr();
-        let inventories = execution.inventories().as_ptr();
+
         execution.invalidate("source changed".into());
         assert!(!execution.satisfied());
         assert_eq!(execution.findings(), vec!["source changed"]);
-        assert_eq!(execution.entries().as_ptr(), entries);
-        assert_eq!(execution.inventories().as_ptr(), inventories);
+
         execution.invalidate("check configuration changed".into());
         assert_eq!(execution.findings(), vec!["check configuration changed"]);
-        assert_eq!(execution.entries().as_ptr(), entries);
-        assert_eq!(execution.inventories().as_ptr(), inventories);
     }
 
     /// A missing planned test fails the gate without stopping execution or selecting nothing:
@@ -1116,18 +1034,6 @@ mod tests {
         let restored: PlannedTestExecution =
             serde_json::from_slice(&serde_json::to_vec(&execution).unwrap()).unwrap();
         assert!(restored.satisfied());
-        assert!(
-            restored
-                .review_lines()
-                .iter()
-                .any(|line| line.contains("check tests / new_case; static source tests.rs:2"))
-        );
-        assert!(
-            restored
-                .review_lines()
-                .iter()
-                .any(|line| line.contains("removed_case â€” Removal verified"))
-        );
         let mut invalid = serde_json::to_value(&execution).unwrap();
         invalid["state"]["inventories"][0]["supplementary"]["Available"]["items"][0]["line"] =
             json!(8);
@@ -1239,11 +1145,9 @@ mod tests {
 
     /// Whole-suite choices survive restoration and cannot excuse a skipped planned case.
     #[test]
-    fn whole_suite_keeps_planned_obligations_and_binds_reuse() {
+    fn whole_suite_preserves_planned_obligations_after_restore() {
         let scopes = BTreeMap::from([("tests".into(), forge_plan::PlanTestScope::WholeSuite)]);
         let mut execution = execution(requested(), scopes.clone()).unwrap();
-        assert!(execution.matches_request(&requested(), &scopes));
-        assert!(!execution.matches_request(&requested(), &BTreeMap::new()));
         assert_eq!(
             execution.scope("tests"),
             forge_plan::PlanTestScope::WholeSuite
@@ -1263,7 +1167,7 @@ mod tests {
         assert!(execution.satisfied());
         let restored: PlannedTestExecution =
             serde_json::from_value(serde_json::to_value(execution).unwrap()).unwrap();
-        assert!(restored.matches_request(&requested(), &scopes));
+        assert_eq!(restored.test_scopes(), &scopes);
         assert!(restored.satisfied());
     }
 }

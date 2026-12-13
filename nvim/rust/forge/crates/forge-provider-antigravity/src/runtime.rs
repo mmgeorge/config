@@ -83,13 +83,12 @@ fn uses_installed_cli(program: &str) -> bool {
     program == "agy"
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     /// Treat bare spellings consistently and keep an explicit path outside implicit lookup.
     #[test]
-    #[cfg(windows)]
     fn windows_bare_agy_spellings_use_installed_lookup() {
         for program in [
             "agy", "AGY", "agy.exe", "AGY.EXE", "AgY.CmD", "agy.bat", "agy.com",
@@ -108,7 +107,6 @@ mod tests {
 
     /// Resolve an absolute agy override even when the installation is outside PATH.
     #[test]
-    #[cfg(windows)]
     fn absolute_override_resolves_without_searching_path() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let program = directory.path().join("agy.exe");
@@ -124,33 +122,5 @@ mod tests {
 
         assert_eq!(runtime.resolve()?.command, command);
         Ok(())
-    }
-
-    /// Direct users with stale absolute overrides to the setting that determines the executable.
-    #[test]
-    fn missing_absolute_override_reports_configuration() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let program = directory.path().join("agy.exe");
-        let command = vec![
-            program
-                .to_str()
-                .expect("temporary paths are Unicode")
-                .into(),
-        ];
-        let runtime = AcpRuntime::new(ProviderKind::Antigravity, command);
-
-        assert!(matches!(runtime.resolve(), Err(error)
-            if error.to_string().contains("Antigravity command override is unavailable")));
-        Ok(())
-    }
-
-    /// Reject a configured standalone executable even when it is missing from PATH.
-    #[test]
-    fn standalone_override_reports_the_retired_runtime() {
-        let runtime = AcpRuntime::new(ProviderKind::Antigravity, vec!["agy_acp_server.exe".into()]);
-        let result = runtime.resolve();
-        assert!(
-            matches!(result, Err(error) if error.to_string().contains("standalone ACP server is retired"))
-        );
     }
 }

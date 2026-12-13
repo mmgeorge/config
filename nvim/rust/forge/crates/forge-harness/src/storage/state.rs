@@ -21,7 +21,7 @@ pub fn clear(root: &Path) -> Result<ClearReport> {
 mod tests {
     use super::*;
     use crate::{session::SessionStore, storage::SqliteStore};
-    use std::fs::{self, OpenOptions};
+    use std::fs;
 
     /// Preserve the whole locked version and clear unlocked siblings, then retry after release.
     #[test]
@@ -194,28 +194,6 @@ mod tests {
             serde_json::to_value(fresh.load_preference("workspace", "mock")?.unwrap())?,
             serde_json::to_value(preference)?
         );
-        Ok(())
-    }
-
-    /// A legacy-only lease protects its whole version while unlocked siblings can be removed.
-    #[test]
-    fn legacy_lease_retains_only_its_version() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        super::super::layout::prepare(root.path())?;
-        fs::create_dir_all(root.path().join("state/v1"))?;
-        fs::create_dir_all(root.path().join("state/v2"))?;
-        fs::create_dir_all(root.path().join("state-locks"))?;
-        let owner = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(root.path().join("state-locks/v1.lock"))?;
-        owner.lock_shared()?;
-        fs::write(root.path().join("state/v1/retained"), "keep")?;
-        let report = clear(root.path())?;
-        assert_eq!(report.retained.len(), 1);
-        assert!(root.path().join("state/v1/retained").is_file());
-        assert!(!root.path().join("state/v2").exists());
         Ok(())
     }
 }

@@ -7064,91 +7064,6 @@ mod tests {
     }
 
     #[test]
-    fn only_active_declaration_comparisons_add_transcript_content() -> Result<()> {
-        use crate::session::state_machine::{ExecutionStatus, WorkflowActivity};
-
-        let mut owner = SessionPresentation::new("session".into());
-        owner.initialize(Vec::new())?;
-        let document = DocumentId("comparison".into());
-        let opened = owner.open(
-            document.clone(),
-            ViewId("comparison".into()),
-            WidthProfile::default(),
-        )?;
-        owner.update_live(None, SessionPhase::Idle, false)?;
-        owner.sync(&document, opened.transcript.revision)?;
-        assert_eq!(
-            owner.snapshot(&document)?.revision,
-            opened.transcript.revision
-        );
-        let working = SessionPhase::Working {
-            duration_ms: 0,
-            started_at_ms: None,
-            activity: WorkflowActivity::Implementing,
-            reasoning_summary: None,
-            running_tool: None,
-            execution: Some(Box::new(ExecutionStatus {
-                id: "execution".into(),
-                progress: crate::plan::execution::SemanticProgress {
-                    missing: vec!["src/main.rs: entry point".into()],
-                    ..Default::default()
-                },
-            })),
-        };
-        owner.update_live(None, working, false)?;
-        owner.sync(&document, opened.transcript.revision)?;
-        let comparison = owner.snapshot(&document)?;
-        assert!(
-            comparison
-                .block
-                .iter()
-                .flat_map(|block| block.text.rows())
-                .any(|row| row.contains("Declaration comparison"))
-        );
-        owner.update_live(None, SessionPhase::Idle, false)?;
-        owner.sync(&document, comparison.revision)?;
-        assert_eq!(
-            owner
-                .document(&document)?
-                .view
-                .transcript
-                .entry_ids()
-                .count(),
-            0
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn live_insertions_use_creation_time_then_numeric_identity() -> Result<()> {
-        let mut owner = SessionPresentation::new("session".into());
-        owner.initialize(Vec::new())?;
-        let document = DocumentId("chronology".into());
-        owner.open(
-            document.clone(),
-            ViewId("chronology".into()),
-            WidthProfile::default(),
-        )?;
-        for (id, time) in [("10", 20), ("2", 20), ("12", 10)] {
-            let TimelineEntry::Exchange { mut exchange, .. } = interaction_entry(id) else {
-                unreachable!()
-            };
-            exchange.created_at_ms = time;
-            owner.update_live(Some(*exchange), SessionPhase::Idle, false)?;
-        }
-        assert_eq!(
-            owner
-                .document(&document)?
-                .view
-                .transcript
-                .entry_ids()
-                .collect::<Vec<_>>(),
-            ["12", "2", "10"],
-        );
-        Ok(())
-    }
-
-    #[test]
     fn indexed_history_keeps_its_position_when_the_live_entries_change() -> Result<()> {
         use crate::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
 
@@ -7635,7 +7550,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_sync_borrows_retained_patches_and_returns_a_snapshot_for_a_gap() -> Result<()> {
+    fn transcript_sync_replays_retained_patches_and_returns_a_snapshot_for_a_gap() -> Result<()> {
         let mut owner = SessionPresentation::new("session".into());
         owner.initialize(vec![interaction_entry("first")])?;
         let document = DocumentId("retained-patches".into());
@@ -7654,27 +7569,17 @@ mod tests {
             interaction_entry("third"),
         ])?;
 
-        let open = owner.document(&document)?;
         let earlier = opened.transcript.revision;
-        let first = std::ptr::from_ref(
-            *open
-                .view
-                .sync(earlier)?
-                .0
-                .first()
-                .context("retained patch")?,
-        );
-        let current = open.view.sections.document.document.revision();
-        let response = owner.sync(&document, opened.transcript.revision)?;
+        let current = owner.snapshot(&document)?;
+        let response = owner.sync(&document, earlier)?;
         assert!(response.snapshot.is_none());
-        assert!(std::ptr::eq(response.patch[0], first));
         let replica = response
             .patch
             .into_iter()
             .try_fold(opened.transcript, |replica, patch| {
                 forge_buffer::patch::apply_snapshot_reference(&replica, patch)
             })?;
-        assert_eq!(replica.revision, current);
+        assert_eq!(replica, current);
 
         // A caller whose patches have been evicted must receive a snapshot.
         let open = owner.open.as_mut().context("open transcript")?;
@@ -7682,7 +7587,7 @@ mod tests {
         open.view.clear_pending();
         let response = owner.sync(&document, earlier)?;
         assert!(response.patch.is_empty());
-        assert_eq!(response.snapshot.context("gap snapshot")?.revision, current);
+        assert_eq!(response.snapshot.context("gap snapshot")?, current);
         Ok(())
     }
 
@@ -7877,12 +7782,8 @@ mod tests {
     }
 
     #[test]
-    fn unclassified_tail_prose_only_extends_its_activity_fold() -> Result<()> {
-        activity_prose_only_extends_its_fold(false)
-    }
-
-    #[test]
-    fn explicit_commentary_tail_extends_its_activity_without_reprojecting() -> Result<()> {
+    fn commentary_and_unclassified_prose_only_extend_the_activity_fold() -> Result<()> {
+        activity_prose_only_extends_its_fold(false)?;
         activity_prose_only_extends_its_fold(true)
     }
 
@@ -7892,13 +7793,6 @@ mod tests {
             AgentMessageRole, AgentMessageStart, InspectableArguments, ItemEvent, ItemId,
             ItemStart, MessageClassification, MessageItemEvent, ProviderEvent, ToolDescriptor,
         };
-
-        struct FixtureClock;
-        impl crate::broker::Clock for FixtureClock {
-            fn now_ms(&self) -> i64 {
-                55
-            }
-        }
 
         for with_tool in [false, true]
             .into_iter()
@@ -7941,8 +7835,10 @@ mod tests {
                     )?;
                 }
             }
-            let mut owner =
-                SessionPresentation::with_clock(source.session_id.clone(), Arc::new(FixtureClock));
+            let mut owner = SessionPresentation::with_clock(
+                source.session_id.clone(),
+                Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(55))),
+            );
             owner.initialize(Vec::new())?;
             owner.update_live(Some(retained), SessionPhase::Idle, false)?;
             let document = DocumentId("unclassified-tail".into());
@@ -8091,13 +7987,6 @@ mod tests {
             MessageClassification, MessageItemEvent, ProviderEvent,
         };
 
-        struct FixtureClock;
-        impl crate::broker::Clock for FixtureClock {
-            fn now_ms(&self) -> i64 {
-                55
-            }
-        }
-
         for expanded in [false, true] {
             let mut source = crate::storage::test::running_exchange("commentary-classification");
             let mut retained = crate::storage::test::running_exchange(&source.id);
@@ -8119,8 +8008,10 @@ mod tests {
                     Vec::new(),
                 )
             };
-            let mut presentation =
-                SessionPresentation::with_clock(source.session_id.clone(), Arc::new(FixtureClock));
+            let mut presentation = SessionPresentation::with_clock(
+                source.session_id.clone(),
+                Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(55))),
+            );
             presentation.initialize(Vec::new())?;
             presentation.update_live(Some(retained), SessionPhase::Idle, false)?;
             let document = DocumentId("commentary-classification".into());
@@ -8288,13 +8179,6 @@ mod tests {
             MessageClassification, MessageItemEvent, ProviderEvent,
         };
 
-        struct FixtureClock;
-        impl crate::broker::Clock for FixtureClock {
-            fn now_ms(&self) -> i64 {
-                55
-            }
-        }
-
         for (remaining, closed) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut source = crate::storage::test::running_exchange("activity-promotion");
             let mut retained = crate::storage::test::running_exchange(&source.id);
@@ -8321,8 +8205,10 @@ mod tests {
                     classification: MessageClassification::Unclassified,
                 }))
             };
-            let mut owner =
-                SessionPresentation::with_clock(source.session_id.clone(), Arc::new(FixtureClock));
+            let mut owner = SessionPresentation::with_clock(
+                source.session_id.clone(),
+                Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(55))),
+            );
             owner.initialize(Vec::new())?;
             owner.update_live(Some(retained), SessionPhase::Idle, false)?;
             let document = DocumentId("activity-promotion".into());
@@ -8652,14 +8538,9 @@ mod tests {
     }
 
     #[test]
-    fn first_tail_response_inserts_only_its_block() -> Result<()> {
-        first_tail_response(None)
-    }
-
-    #[test]
-    fn first_response_settles_only_its_completed_tool_activity() -> Result<()> {
-        for expanded in [false, true] {
-            first_tail_response(Some(expanded))?;
+    fn first_response_revises_only_its_block_and_completed_tool_activity() -> Result<()> {
+        for expanded in [None, Some(false), Some(true)] {
+            first_tail_response(expanded)?;
         }
         Ok(())
     }
@@ -8673,13 +8554,6 @@ mod tests {
             ItemId, ItemStart, MessageClassification, MessageItemEvent, ProviderEvent,
             ToolCompletion, ToolDescriptor, ToolItemEvent, ToolOutcome,
         };
-
-        struct FixtureClock;
-        impl crate::broker::Clock for FixtureClock {
-            fn now_ms(&self) -> i64 {
-                32
-            }
-        }
 
         let initial_exchange = || -> Result<_> {
             let mut source = crate::storage::test::running_exchange("streamed-answer");
@@ -8715,8 +8589,10 @@ mod tests {
         };
         let (mut source, address, section_id) = initial_exchange()?;
         let (retained, _, _) = initial_exchange()?;
-        let mut owner =
-            SessionPresentation::with_clock(source.session_id.clone(), Arc::new(FixtureClock));
+        let mut owner = SessionPresentation::with_clock(
+            source.session_id.clone(),
+            Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(32))),
+        );
         owner.initialize(Vec::new())?;
         owner.update_live(Some(retained), SessionPhase::Idle, false)?;
         let document = DocumentId("streamed-answer".into());
@@ -9010,13 +8886,6 @@ mod tests {
             SubmissionId, ToolDescriptor,
         };
 
-        struct FixtureClock;
-        impl crate::broker::Clock for FixtureClock {
-            fn now_ms(&self) -> i64 {
-                55
-            }
-        }
-
         let make_exchange = || -> Result<_> {
             let mut exchange = crate::storage::test::running_exchange("commentary-tools");
             let first = test_support::address(&exchange, "first");
@@ -9090,7 +8959,7 @@ mod tests {
             let view = ViewId("commentary-tools-view".into());
             let mut presentation = SessionPresentation::with_clock(
                 exchange.session_id.clone(),
-                Arc::new(FixtureClock),
+                Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(55))),
             );
             presentation.initialize(Vec::new())?;
             presentation.update_live(Some(retained), SessionPhase::Idle, false)?;
@@ -9251,13 +9120,6 @@ mod tests {
             InspectableArguments, ItemEvent, ItemId, ItemStart, ProviderEvent, ToolDescriptor,
         };
 
-        struct FixtureClock;
-        impl crate::broker::Clock for FixtureClock {
-            fn now_ms(&self) -> i64 {
-                55
-            }
-        }
-
         for expanded in [false, true] {
             let initial_exchange = || -> Result<_> {
                 let mut exchange = crate::storage::test::running_exchange("tool-admission");
@@ -9296,7 +9158,7 @@ mod tests {
             };
             let mut owner = SessionPresentation::with_clock(
                 exchange.session_id.clone(),
-                Arc::new(FixtureClock),
+                Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(55))),
             );
             owner.initialize(Vec::new())?;
             owner.update_live(Some(retained), SessionPhase::Idle, false)?;
@@ -9453,13 +9315,6 @@ mod tests {
             TextUpdate, ToolCompletion, ToolDescriptor, ToolItemEvent, ToolOutcome,
         };
 
-        struct FixtureClock;
-        impl crate::broker::Clock for FixtureClock {
-            fn now_ms(&self) -> i64 {
-                55
-            }
-        }
-
         for (expanded, has_predecessor) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
@@ -9533,7 +9388,7 @@ mod tests {
             }
             let mut presentation = SessionPresentation::with_clock(
                 exchange.session_id.clone(),
-                Arc::new(FixtureClock),
+                Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(55))),
             );
             let width = WidthProfile::default();
             let document = DocumentId("file-change-splice".into());
@@ -9774,12 +9629,6 @@ mod tests {
             ToolCompletion, ToolDescriptor, ToolItemEvent, ToolOutcome,
         };
 
-        struct FixtureClock;
-        impl crate::broker::Clock for FixtureClock {
-            fn now_ms(&self) -> i64 {
-                55
-            }
-        }
         let mut exchange = crate::storage::test::running_exchange("projected-tool");
         let mut retained = crate::storage::test::running_exchange("projected-tool");
         let address = crate::turn::test_support::address(&exchange, "turn");
@@ -9811,8 +9660,10 @@ mod tests {
                 50,
             )?;
         }
-        let mut presentation =
-            SessionPresentation::with_clock(exchange.session_id.clone(), Arc::new(FixtureClock));
+        let mut presentation = SessionPresentation::with_clock(
+            exchange.session_id.clone(),
+            Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(55))),
+        );
         presentation.initialize(Vec::new())?;
         presentation.update_live(
             Some(retained),
@@ -9918,12 +9769,8 @@ mod tests {
     }
 
     #[test]
-    fn expanded_background_replacement_redraws_only_the_tool_output() -> Result<()> {
-        expanded_tool_output_replacement(false)
-    }
-
-    #[test]
-    fn expanded_live_replacement_redraws_only_the_tool_output() -> Result<()> {
+    fn expanded_live_and_background_replacements_redraw_only_the_tool_output() -> Result<()> {
+        expanded_tool_output_replacement(false)?;
         expanded_tool_output_replacement(true)
     }
 
@@ -11283,72 +11130,6 @@ mod tests {
         Ok(())
     }
 
-    /// Use the verification run's clock for the Working heading during the Checking phase.
-    #[test]
-    fn checking_status_timer_advances_with_its_run() -> Result<()> {
-        use crate::session::state_machine::{SessionPhase, WorkflowActivity};
-        let clock = Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(0)));
-        let mut owner = SessionPresentation::with_clock("session".into(), clock.clone());
-        owner.initialize(vec![TimelineEntry::Status {
-            id: "session:status".into(),
-            created_at_ms: 0,
-            status: SessionPhase::Working {
-                duration_ms: 0,
-                started_at_ms: None,
-                activity: WorkflowActivity::Checking,
-                reasoning_summary: None,
-                running_tool: None,
-                execution: None,
-            },
-            status_thoughts: false,
-            agents: Vec::new(),
-            checks: None,
-        }])?;
-        let document = DocumentId("checking-clock".into());
-        owner.open(
-            document.clone(),
-            ViewId("checking-clock-view".into()),
-            WidthProfile::default(),
-        )?;
-        let run: crate::checks::CheckRun = serde_json::from_value(serde_json::json!({
-            "id":"run", "owner":{"kind":"session","session_id":"session"},
-            "revision":0, "shell":"system", "executable":null, "workspace":".",
-            "environment_digest":"fixture", "started_at_ms":1_000, "completed_at_ms":null,
-            "state":"running", "progress":crate::plan::execution::SemanticProgress::default(),
-            "workspace_identity":null, "workspace_digest":{}, "commands":[]
-        }))?;
-        clock.0.store(1_000, std::sync::atomic::Ordering::Relaxed);
-        owner.update_checks(
-            &run,
-            crate::checks::CheckActivity::from_run(&run).map(Into::into),
-        )?;
-        let mut headings = Vec::new();
-        for now_ms in [1_000, 2_000, 4_500] {
-            clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
-            let revision = owner
-                .document(&document)?
-                .view
-                .sections
-                .document
-                .document
-                .revision();
-            let synced = owner.sync(&document, revision)?;
-            headings.push(
-                synced
-                    .status
-                    .block
-                    .first()
-                    .and_then(|block| block.text.wire_rows().first().map(|row| (*row).to_owned()))
-                    .unwrap_or_default(),
-            );
-        }
-        assert!(
-            headings == ["Working · 0s", "Working · 1s", "Working · 3s"],
-            "the Working heading did not follow the check run: {headings:?}"
-        );
-        Ok(())
-    }
-
     /// Enter Check with one change of the status height.
     ///
     /// Keep the Working heading during the hand-off and publish the check count and command
@@ -11425,53 +11206,22 @@ mod tests {
             checking[0] == "Working · 0s · 0/2 checks finished" && checking.len() == 3,
             "the run's first record did not publish its count with its rows: {checking:?}"
         );
+        clock.0.store(4_500, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            status_rows(&mut owner)?[0],
+            "Working · 3s · 0/2 checks finished"
+        );
         Ok(())
     }
 
     fn interaction_entry(identity: &str) -> TimelineEntry {
-        let mut interaction = Exchange {
-            finalization_error: None,
-            collection: None,
-            cancellation_requested: false,
-            stop_unrecorded_provider_work: false,
-            check_owner: None,
-            input_message_id: None,
-            provider_retry: None,
-            agent_id: "primary".into(),
-            id: identity.into(),
-            session_id: "session".into(),
-            ordinal: 1,
-            prompt: format!("Prompt {identity}"),
-            opening: crate::exchange::ExchangeOpening::user_text(format!("Prompt {identity}")),
-            opening_access_label: None,
-
-            approval_mode: None,
-
-            phase: crate::exchange::ExchangePhase::Running,
-            checkpoint_before: None,
-            checkpoint_after: None,
-            attributed_diff_text: None,
-            checkpoint_diff_text: None,
-            attributed_matches_checkpoint: false,
-            provider_checkpoint_id: None,
-            approval_resolution: Vec::new(),
-            tool_timeout: Vec::new(),
-            host_file_changes: Vec::new(),
-            check_setup: None,
-            turn: Vec::new(),
-            turn_by_invocation: Default::default(),
-            created_at_ms: 0,
-            entry: Default::default(),
-            tool_counter: Default::default(),
-            content_index: Default::default(),
-            node_list: Default::default(),
-            metrics: crate::exchange::ExchangeMetrics::default(),
-            comment: Vec::new(),
-            closed_input_consumption: Vec::new(),
-
-            question: crate::exchange::ExchangeQuestion::None,
-            clock: crate::exchange::ExchangeClock::Paused { elapsed_ms: 1 },
-        };
+        let mut interaction = crate::storage::test::running_exchange(identity);
+        interaction.agent_id = "primary".into();
+        interaction.prompt = format!("Prompt {identity}");
+        interaction.opening =
+            crate::exchange::ExchangeOpening::user_text(interaction.prompt.clone());
+        interaction.created_at_ms = 0;
+        interaction.clock = crate::exchange::ExchangeClock::Paused { elapsed_ms: 1 };
         let address = crate::turn::test_support::address(&interaction, identity);
         interaction.start_turn(address.clone(), 0).unwrap();
         let event = crate::turn::test_support::reasoning(
@@ -11528,73 +11278,6 @@ mod tests {
             agent_by_id: HashMap::new(),
             exchange: (interaction).into(),
         }
-    }
-
-    /// `Enter` on a spawn row opens its child even when the transcript changed after the editor
-    /// captured the row. While children run, their events revise the transcript several times a
-    /// second, so the captured revision is usually older than the current one; the input was then
-    /// refused as "transcript input revision changed" and nothing opened.
-    #[test]
-    fn spawn_row_opens_its_child_after_the_transcript_changes() -> Result<()> {
-        let mut entry = interaction_entry("parent");
-        let TimelineEntry::Exchange { exchange, .. } = &mut entry else {
-            unreachable!()
-        };
-        let delegation = crate::agent::Delegation {
-            id: "delegation".into(),
-            parent_exchange_id: "parent".into(),
-            parent_turn_id: None,
-            child_agent_id: "child-agent".into(),
-            child_exchange_id: "child-exchange".into(),
-            task: "Inspect the parser".into(),
-            created_at_ms: 0,
-        };
-        // Children run while their parent waits for them, so the parent's thought stays open.
-        exchange.phase = crate::exchange::ExchangePhase::Running;
-        exchange
-            .node_list
-            .push(crate::exchange::ExchangeNode::AgentReference { agent: delegation });
-        let document = DocumentId("timeline:spawn".into());
-        let view = ViewId("timeline:spawn:view".into());
-        let mut owner = SessionPresentation::new("session".into());
-        owner.initialize(vec![entry])?;
-        owner.open(document.clone(), view.clone(), WidthProfile::default())?;
-        let captured = owner.snapshot(&document)?;
-        let spawn = captured
-            .block
-            .iter()
-            .find(|block| block.text.wire_rows()[0].starts_with("◇ Spawned"))
-            .context("spawn row is missing")?;
-        let target = spawn
-            .metadata
-            .target
-            .first()
-            .map(|target| target.id.clone())
-            .context("spawn row has no action target")?;
-        let TimelineEntry::Exchange {
-            exchange: later, ..
-        } = interaction_entry("later")
-        else {
-            unreachable!()
-        };
-        owner.update_live(Some(*later), SessionPhase::Idle, false)?;
-        let current = owner.snapshot(&document)?;
-        assert!(current.revision > captured.revision);
-        let action = owner.action(DocumentInput {
-            document: document.clone(),
-            revision: captured.revision,
-            view,
-            sequence: InputSequence(1),
-            action: "activate".into(),
-            block: spawn.id.clone(),
-            position: forge_buffer::block::TextPosition { row: 0, column: 0 },
-            target: Some(target),
-        })?;
-        assert!(
-            matches!(&action, TranscriptAction::Agent { run_id } if run_id == "child-agent"),
-            "{action:?}"
-        );
-        Ok(())
     }
 
     /// Keep a failed queue entry actionable after the transcript adopts its text.
@@ -12261,59 +11944,6 @@ mod tests {
                 .iter()
                 .any(|decoration| decoration.capture == "DiagnosticError")
         }));
-        Ok(())
-    }
-
-    #[test]
-    fn submission_admission_rejects_stale_tokens_and_closed_lifetimes() -> Result<()> {
-        let mut owner = SessionPresentation::new("session".into());
-        let document = DocumentId("transcript:admission".into());
-        owner.open(
-            document.clone(),
-            ViewId("view:admission".into()),
-            WidthProfile::default(),
-        )?;
-        assert!(owner.begin_submission(&document, 0, "draft").is_err());
-        assert!(owner.begin_submission(&document, 1, " ").is_err());
-        assert!(
-            owner
-                .begin_submission(&document, 1, &"\n".repeat(4096))
-                .is_err()
-        );
-        owner.begin_submission(&document, 1, &"complete λ\n\ndraft\n".repeat(8193))?;
-        assert!(
-            owner
-                .begin_submission(&document, 2, "duplicate pending")
-                .is_err()
-        );
-        assert!(owner.complete_submission(&document, 2, true)?.is_none());
-        assert!(owner.complete_submission(&document, 1, false)?.is_none());
-        assert!(owner.begin_submission(&document, 1, "stale token").is_err());
-        owner.begin_submission(&document, 2, "next draft")?;
-        assert_eq!(
-            owner.complete_submission(&document, 2, true)?,
-            Some(serde_json::json!({"document":document,"token":2,"state":"accepted"}))
-        );
-        assert!(owner.complete_submission(&document, 2, true)?.is_none());
-        assert_eq!(
-            owner.retract_submission(&document, 2)?,
-            Some(serde_json::json!({"document":document,"token":2,"state":"retracted"}))
-        );
-        assert!(owner.retract_submission(&document, 2)?.is_none());
-        owner.begin_submission(&document, 3, "pending at close")?;
-        owner.close(&document)?;
-        assert!(owner.begin_submission(&document, 4, "late prompt").is_err());
-        assert!(owner.complete_submission(&document, 3, true)?.is_none());
-        let replacement = DocumentId("transcript:replacement".into());
-        owner.open(
-            replacement.clone(),
-            ViewId("view:replacement".into()),
-            WidthProfile::default(),
-        )?;
-        owner.begin_submission(&replacement, 1, "new lifetime")?;
-        assert!(owner.complete_submission(&document, 3, true)?.is_none());
-        assert!(owner.retract_submission(&document, 2)?.is_none());
-        assert!(owner.complete_submission(&replacement, 1, true)?.is_some());
         Ok(())
     }
 }

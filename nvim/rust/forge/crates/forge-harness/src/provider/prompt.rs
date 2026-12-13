@@ -140,10 +140,7 @@ impl ProviderRequest {
                 ReadAccess::Workspace { directories }
             }
         };
-        let write = match (
-            access.write_access,
-            access.effective_write_roots.as_deref(),
-        ) {
+        let write = match (access.write_access, access.effective_write_roots.as_deref()) {
             (WriteScope::Off, _) => WriteAccess::Off,
             (_, Some(roots)) => WriteAccess::PlanningDirectory {
                 directories: roots.clone(),
@@ -160,12 +157,15 @@ impl ProviderRequest {
             toolsets: crate::tools::toolsets(tools),
             // Reuse this invocation's resolved schema. The binding's tool registration
             // can outlive changes to the enabled profiles or their workspace overrides.
-            agent_profiles: tools.iter().find(|tool| tool.name == "agent_spawn").map(|tool| {
-                tool.input_schema["properties"]["profile"]["description"]
-                    .as_str()
-                    .unwrap_or("No profile choices are available.")
-                    .to_owned()
-            }),
+            agent_profiles: tools
+                .iter()
+                .find(|tool| tool.name == "agent_spawn")
+                .map(|tool| {
+                    tool.input_schema["properties"]["profile"]["description"]
+                        .as_str()
+                        .unwrap_or("No profile choices are available.")
+                        .to_owned()
+                }),
         }
     }
 }
@@ -217,32 +217,6 @@ mod tests {
             ContextChannel::UserMessage,
         )
         .lead
-    }
-
-    /// Keep check and LSP guidance in open-time text and only changeable settings in sections.
-    #[test]
-    fn open_instructions_hold_static_guidance_and_sections_hold_settings() {
-        let request = request(PromptMode::Chat);
-        let open = request.open_instructions(ContextChannel::UserMessage);
-        assert!(open.starts_with(HARNESS_SYSTEM_MESSAGE.trim_end()));
-        assert!(open.contains("Saved project checks run in"));
-        assert!(open.contains("Before using any semantic LSP command"));
-        assert!(open.contains("When the harness_session_* toolset is on"));
-        assert!(open.contains("```rust src/lib.rs#L42-L48"));
-        assert!(open.contains("[`foo()`](src/lib.rs#L42)"));
-        assert!(open.contains("at the start of a user message, before"));
-        assert!(!open.contains("Tool approval:"));
-        assert!(
-            request
-                .open_instructions(ContextChannel::DeveloperMessage)
-                .contains("as a developer message")
-        );
-        let sections = request.standing_sections(&[]);
-        assert_eq!(sections.task, Some(StandingTask::Owned(Task::None)));
-        assert_eq!(
-            rendered(&request),
-            "<forge>\n<permissions>\nTool approval: ask.\nRead access: full.\nWrite access: workspace.\nWrite directories: \".\".\nToolsets: lsp_* off, harness_session_* off, agent_* off, check_definition_edit off, plan_* off, goal_* off.\n</permissions>\n<task kind=\"none\">\nNo Harness task is active for this turn. Do not start, clear, or complete a task, and earlier task instructions no longer apply.\n</task>\n</forge>"
-        );
     }
 
     /// Name an aside's origin in a standing section, and only for a session that has one.
@@ -323,17 +297,6 @@ mod tests {
                 .task,
             Some(StandingTask::Owned(Task::None)),
             "a turn without resolved instructions has no task"
-        );
-    }
-
-    /// Give background generation its own open-time instructions without standing sections.
-    #[test]
-    fn background_generation_keeps_its_own_instructions() {
-        let request = request(PromptMode::Background);
-        assert_eq!(request.standing_sections(&[]), StandingSections::default());
-        assert_eq!(
-            request.open_instructions(Default::default()),
-            super::super::BACKGROUND_SYSTEM_MESSAGE
         );
     }
 

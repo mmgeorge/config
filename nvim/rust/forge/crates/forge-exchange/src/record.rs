@@ -5,10 +5,6 @@ use forge_plan::PlanElicitation;
 use forge_thread_identity::ScopeOwner;
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-#[path = "record/tests.rs"]
-mod test;
-
 struct TurnSettlement {
     index: usize,
     streaming: Vec<String>,

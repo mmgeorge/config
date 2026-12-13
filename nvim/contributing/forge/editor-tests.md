@@ -148,9 +148,9 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 
 | Recording | Rust check | Lua reader |
 |---|---|---|
-| `status-semantic.json` | `forge-git-status` `tests::linked_status_diff_controls_publish_matching_bodies_and_protocol_fixture` | `integration/views/status/status.test.lua` |
+| `status-semantic.json` | `forge-git-status` `linked_status_diff_controls_publish_matching_bodies_and_protocol_fixture` | `integration/views/status/status.test.lua` |
 | `standalone-thread-link.json` | `forge-harness` `standalone_discussion_reuses_the_read_only_reservation` | `integration/views/status/status.test.lua` |
-| `saved-diff-controls.json` | `forge-source-view` `source_document::tests::saved_diff_controls_preserve_unclassified_patch_and_independent_options` | `unit/source_document.test.lua` |
+| `saved-diff-controls.json` | `forge-source-view` `saved_diff_controls_preserve_unclassified_patch_and_independent_options` | `unit/source_document.test.lua` |
 | `buffer-row-append.json` | `forge-harness` `row_append_patch_matches_editor_recording` | `unit/buffer.test.lua` |
 | `review-semantic.json` | `forge-github-review` `file_diff_controls_share_visibility_and_preserve_lazy_source_actions` | `unit/review_document.test.lua` |
 | `plan-review-behavior-signature.json` | `forge-harness` `behavior_only_edits_show_one_modified_signature` | `integration/views/plan_review/plan_review.test.lua` |
@@ -159,7 +159,7 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 | `status-layout.json` | `forge-harness` `selected_check_tree_matches_editor_recording` | `integration/views/harness/harness.test.lua` |
 | `session-token-spend.json` | `forge-harness` `session_token_spend_matches_editor_recording` | `integration/views/harness/harness.test.lua` |
 | `session-usage-breakdown.json` | `forge-harness` `usage_breakdown_matches_editor_recording` | `integration/views/harness/harness.test.lua` |
-| `lsp-lua-selection.json` | `forge-harness` `lua_selection_matches_editor_recording` | `integration/lsp/lsp.test.lua` |
+| `lsp-lua-selection.json` | `forge-tools` `lua_selection_matches_editor_recording` | `integration/lsp/lsp.test.lua` |
 
 `notification.json` has no Rust check, because its producing test was removed. When the notification document snapshot changes, record a new snapshot from the host by hand and update the recording in the same change, or add a Rust check that produces it.
 

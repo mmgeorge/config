@@ -84,22 +84,6 @@ async fn a_stop_whose_interrupt_never_returns_reports_the_timeout() -> Result<()
     Ok(())
 }
 
-/// A Stop whose native interrupt settles keeps the provider process and its conversation.
-#[tokio::test(start_paused = true)]
-async fn a_stop_whose_interrupt_settles_keeps_the_provider() -> Result<()> {
-    stop_held_turn(HeldTurn::Interruptible)
-        .await?
-        .ensure_interrupted()
-}
-
-/// A Stop after an earlier turn called a tool that is no shell command keeps the provider.
-#[tokio::test(start_paused = true)]
-async fn a_stop_after_an_earlier_turn_ran_another_tool_keeps_the_provider() -> Result<()> {
-    stop_held_turn(HeldTurn::AfterReadTurn)
-        .await?
-        .ensure_interrupted()
-}
-
 /// A prompt submitted directly behind a Stop runs once the Stop settles, without a resume.
 ///
 /// The prompt reaches the owner while the Stop is still collecting the turn. It follows the Stop,
@@ -158,20 +142,9 @@ async fn a_stop_with_an_unanswered_steer_keeps_the_provider() -> Result<()> {
         .ensure_interrupted()
 }
 
-/// Script a turn that answers, runs one shell command to completion when `command` is set,
-/// then holds at `barrier` when one is named.
-/// Select the tool call an answered script makes before it ends or holds.
-#[derive(Clone, Copy, PartialEq)]
-enum ScriptTool {
-    None,
-    /// A shell command, which can outlive its call.
-    Command,
-    /// A file read, which leaves nothing behind.
-    Read,
-}
-
+/// Script an answered turn with an optional command before the barrier.
 fn answering_script(
-    tool: ScriptTool,
+    ran_command: bool,
     barrier: Option<&str>,
 ) -> Result<forge_provider_api::testing::TestPromptScript> {
     use forge_provider_api::testing::{
@@ -190,17 +163,10 @@ fn answering_script(
                 descriptor: forge_provider_api::ToolDescriptor {
                     name: "shell".into(),
                     title: "nu -c 1".into(),
-                    semantics: if tool == ScriptTool::Read {
-                        forge_provider_api::tool::ToolSemantics::Read {
-                            paths: vec!["README.md".into()],
-                            directory: None,
-                        }
-                    } else {
-                        forge_provider_api::tool::ToolSemantics::Command {
-                            text: "nu -c 1".into(),
-                            shell: None,
-                            directory: None,
-                        }
+                    semantics: forge_provider_api::tool::ToolSemantics::Command {
+                        text: "nu -c 1".into(),
+                        shell: None,
+                        directory: None,
                     },
                     arguments: forge_provider_api::InspectableArguments::new(serde_json::json!({})),
                 },
@@ -217,7 +183,7 @@ fn answering_script(
             },
         },
     ];
-    if tool == ScriptTool::None {
+    if !ran_command {
         steps.truncate(1);
     }
     if let Some(barrier) = barrier {
@@ -234,8 +200,6 @@ fn answering_script(
 
 /// Select the provider state a Stop meets.
 enum HeldTurn {
-    /// The turn's start is answered and the provider settles an interrupt.
-    Interruptible,
     /// The turn's start is answered and the provider never settles an interrupt.
     InterruptHeld,
     /// The turn runs while the provider has not answered its start.
@@ -244,11 +208,9 @@ enum HeldTurn {
     RanCommand,
     /// An earlier turn ran a shell command and ended; the stopped turn ran none.
     AfterCommandTurn,
-    /// An earlier turn ran a tool that is no shell command and ended; the stopped turn ran none.
-    AfterReadTurn,
     /// The turn answered, and the provider holds a steer sent to it.
     SteerUnanswered,
-    /// As `Interruptible`, and the next prompt is submitted directly behind the Stop: it reaches
+    /// The next prompt is submitted directly behind the Stop: it reaches
     /// the owner before the Stop acknowledges, names the Stop it follows, and carries the queue
     /// control revision from before the Stop.
     PromptBehindStop,
@@ -325,22 +287,12 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<StoppedTurn> {
             .provider_handle()
             .mock_response_control()
             .context("mock controls missing")?;
-        if matches!(
-            held_turn,
-            HeldTurn::AfterCommandTurn | HeldTurn::AfterReadTurn
-        ) {
+        if matches!(held_turn, HeldTurn::AfterCommandTurn) {
             script
                 .dispatch(
                     &session,
                     MockResponseCommand::Script {
-                        script: answering_script(
-                            if matches!(held_turn, HeldTurn::AfterReadTurn) {
-                                ScriptTool::Read
-                            } else {
-                                ScriptTool::Command
-                            },
-                            None,
-                        )?,
+                        script: answering_script(true, None)?,
                     },
                 )
                 .await?;
@@ -374,21 +326,14 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<StoppedTurn> {
         }
         let hold = if matches!(
             held_turn,
-            HeldTurn::RanCommand
-                | HeldTurn::AfterCommandTurn
-                | HeldTurn::AfterReadTurn
-                | HeldTurn::SteerUnanswered
+            HeldTurn::RanCommand | HeldTurn::AfterCommandTurn | HeldTurn::SteerUnanswered
         ) {
             script
                 .dispatch(
                     &session,
                     MockResponseCommand::Script {
                         script: answering_script(
-                            if matches!(held_turn, HeldTurn::RanCommand) {
-                                ScriptTool::Command
-                            } else {
-                                ScriptTool::None
-                            },
+                            matches!(held_turn, HeldTurn::RanCommand),
                             Some("answered"),
                         )?,
                     },

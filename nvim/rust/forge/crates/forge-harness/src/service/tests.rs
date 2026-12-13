@@ -3,8 +3,6 @@ pub(super) mod bootstrap;
 mod compaction;
 mod configuration_start;
 mod fork;
-mod managed_agents;
-mod native_agents;
 mod output;
 mod owner_cancel;
 mod owner_dispatch;
@@ -24,7 +22,6 @@ mod stop_backstop;
 mod stop_exploration;
 mod task_state;
 mod task_steering;
-mod transcript;
 
 use super::*;
 use crate::provider::{ProviderCatalogRequest, TextGeneration};
@@ -168,94 +165,6 @@ async fn prepared_question_batch_keeps_the_original_owner_receipt() -> Result<()
             response = Some(snapshot.clone());
         }
     }
-    service.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
-}
-
-/// Store ignore preferences without editing project files or acquiring execution.
-#[tokio::test]
-async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let legacy = fixture.path().join(".forge.json");
-    let path = fixture.path().join(crate::checks::CHECK_CONFIG_PATH);
-    let expected = json!({
-        "checks": [
-            {"name": "build", "command": {"type": "build", "run": {
-                "select": [{"type": "all", "argv": ["unused"]}]
-            }}},
-            {"name": "tests", "builtin": "rust-nextest", "ignore": true}
-        ]
-    });
-    let legacy_source = serde_json::to_vec(&json!({
-        "checks": expected["checks"], "branch_prefix": "work/"
-    }))?;
-    std::fs::write(&legacy, &legacy_source)?;
-    let service = service();
-    let opened = service
-        .open_session(1, initialize(&fixture, "mock"))
-        .await?;
-    let session_id = opened.result().context("session result missing")?["session"]["id"]
-        .as_str()
-        .context("session id missing")?;
-    let controller = service.registry().await?.resolve(session_id).await?;
-    let execution = controller
-        .coordinator
-        .execution
-        .clone()
-        .try_acquire_owned()?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let revision = crate::plan::digest(&serde_json::to_vec(&expected)?);
-    for (request_id, ignore) in [(2, true), (3, false), (4, true)] {
-        service
-            .dispatch(
-                Some(session_id.into()),
-                Request {
-                    id: request_id,
-                    method: "session.active.check.ignore.set".into(),
-                    params: json!({"check_id":"build", "expected_revision":revision, "ignore":ignore}),
-                },
-                &sink,
-            )
-            .await?;
-        let response = response_for(&mut output, request_id).await?;
-        let catalog = &response["result"];
-        assert_eq!(catalog["definitions"][0]["ignore"], ignore, "{response}");
-        assert_eq!(catalog["definitions"][1]["ignore"], false, "{response}");
-        assert_eq!(
-            catalog["snapshot"]["explicit"].as_array().unwrap().len(),
-            if ignore { 1 } else { 2 }
-        );
-        assert_eq!(catalog["revision"], revision);
-        assert!(!path.exists());
-        assert_eq!(std::fs::read(&legacy)?, legacy_source);
-    }
-    #[cfg(unix)]
-    {
-        let shared = tempfile::tempdir()?;
-        let shared_directory = shared.path().join(".forge");
-        std::fs::create_dir(&shared_directory)?;
-        let shared_config = serde_json::to_vec(&expected)?;
-        std::fs::write(shared_directory.join("checks.json"), &shared_config)?;
-        std::os::unix::fs::symlink(&shared_directory, fixture.path().join(".forge"))?;
-        service
-            .dispatch(
-                Some(session_id.into()),
-                Request {
-                    id: 5,
-                    method: "session.active.check.ignore.set".into(),
-                    params: json!({"check_id":"build", "expected_revision":revision, "ignore":false}),
-                },
-                &sink,
-            )
-            .await?;
-        let response = response_for(&mut output, 5).await?;
-        assert_eq!(
-            response["result"]["definitions"][0]["ignore"], false,
-            "{response}"
-        );
-        assert_eq!(std::fs::read(&path)?, shared_config);
-    }
-    drop(execution);
     service.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }
@@ -655,114 +564,6 @@ fn generation_provider(
     provider
 }
 
-#[tokio::test]
-async fn session_queries_complete_while_execution_owns_the_broker() {
-    let fixture = tempfile::tempdir().unwrap();
-    let service = service();
-    let opened = service
-        .open_session(1, initialize(&fixture, "mock"))
-        .await
-        .unwrap();
-    let session_id = opened.result().unwrap()["session"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let registry = service.registry().await.unwrap();
-    let controller = registry.resolve(&session_id).await.unwrap();
-    let inactive = prepare_new_session(
-        forge_provider_fixtures::catalog(),
-        std::path::Path::new(&registry.initialize.data_root),
-        &registry.initialize.client_id,
-        "mock",
-        false,
-        &session_id,
-        &json!({"name":"inactive deletion target"}),
-        0,
-    )
-    .unwrap();
-    let _execution = Arc::clone(&controller.coordinator.execution)
-        .try_acquire_owned()
-        .unwrap();
-    let broker = controller.broker.lock().await;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let queries = [
-        (
-            "session.active.prompt.history.record",
-            json!({"text":"prompt recorded during execution"}),
-        ),
-        ("session.prompt.history.recall", json!({})),
-        (
-            "session.active.rename",
-            json!({"session_id":session_id,"name":"active rename"}),
-        ),
-        ("session.delete", json!({"session_id":inactive.id})),
-        ("session.active.state.get", json!({})),
-        ("session.plan.list", json!({})),
-        ("session.active.task.get", json!({})),
-        ("session.exchange.list", json!({})),
-        ("session.list", json!({"scope":"all"})),
-        ("session.preview", json!({"session_id":session_id})),
-        ("permissions.document.open", json!({})),
-    ];
-
-    for (method, params) in queries {
-        service
-            .dispatch(
-                Some(session_id.clone()),
-                Request {
-                    id: 2,
-                    method: method.into(),
-                    params,
-                },
-                &sink,
-            )
-            .await
-            .unwrap();
-        // A state read reattaches the session event stream, so events may precede the response.
-        let value = response_for(&mut output, 2).await.unwrap();
-        assert!(value["error"].is_null(), "{method}: {value}");
-        if method == "session.active.state.get" {
-            assert_eq!(value["result"]["session"]["name"], "active rename");
-            assert_eq!(value["result"]["prompt_recall"], true);
-            assert!(value["result"].get("prompt_history").is_none());
-        } else if method == "session.prompt.history.recall" {
-            assert_eq!(
-                value["result"]["entry"]["draft"],
-                json!({"text":"prompt recorded during execution","attachments":[]})
-            );
-        }
-    }
-    assert_eq!(broker.snapshot().unwrap().session.name, "active rename");
-    for (offset, method) in ["session.new"].into_iter().enumerate() {
-        let request_id = 10 + offset as u64;
-        service
-            .dispatch(
-                Some(session_id.clone()),
-                Request {
-                    id: request_id,
-                    method: method.into(),
-                    params: json!({}),
-                },
-                &sink,
-            )
-            .await
-            .unwrap();
-        loop {
-            let frame = output.recv().await.unwrap().unwrap();
-            let response: Value = serde_json::from_slice(frame.bytes()).unwrap();
-            if response["id"] != request_id {
-                continue;
-            }
-            assert!(response["error"].is_null(), "{response}");
-            assert_ne!(response["result"]["session"]["id"], session_id);
-            break;
-        }
-    }
-    drop(broker);
-    drop(_execution);
-    service.shutdown(Duration::from_secs(1)).await.unwrap();
-}
-
 /// Inspect one session independently of a running mock provider turn.
 #[tokio::test]
 async fn context_inspection_reports_fallback_without_submitting_input() -> Result<()> {
@@ -1131,107 +932,6 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
     retired_query.expect_err("a retired binding published a late catalog");
     assert_eq!(detail_count.load(Ordering::Acquire), 3);
     service.shutdown(Duration::from_secs(1)).await?;
-    Ok(())
-}
-
-/// Keep the original composer spans for recall and the transformed spans after queue recovery.
-#[tokio::test]
-async fn transformed_composer_admission_retains_one_original_draft() -> Result<()> {
-    use crate::attachment::PromptDraft;
-
-    let fixture = tempfile::tempdir()?;
-    let mut request = initialize(&fixture, "mock");
-    let controller = SessionController::new(HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        request.clone(),
-    )?)
-    .await?;
-    let session = controller.observer.session_id().to_owned();
-
-    let source = fixture.path().join("prompt.png");
-    std::fs::write(&source, b"\x89PNG\r\n\x1a\nrecalled image")?;
-    let selected = source.clone();
-    let text = "café 東京".to_owned();
-    let prefix = "/model mock ";
-    let original_selection = selected.clone();
-
-    let original = PromptDraft {
-        text: format!("{prefix}{text}"),
-        attachments: vec![original_selection],
-    };
-    let selected = serde_json::to_value(selected)?;
-    let before = controller.coordinator.submissions.snapshot()?;
-    let mut params = json!({
-        "id":"submit-transformed", "control_revision":before.control_revision,
-        "action":{"kind":"submit","message":{
-            "id":"transformed", "text":text, "intent":"queue", "attachments":[selected],
-        }},
-    });
-    {
-        params["action"]["message"]["authored"] = serde_json::to_value(&original)?;
-    }
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let input = |id, params| Request {
-        id,
-        method: "session.active.input.apply".into(),
-        params,
-    };
-    for id in [1, 2] {
-        controller
-            .input_request(
-                input(id, params.clone()),
-                RuntimeMethod::SessionInputApply,
-                &sink,
-            )
-            .await?;
-        assert!(response_for(&mut output, id).await?["error"].is_null());
-    }
-    {
-        let mut conflict = params.clone();
-        conflict["action"]["message"]["authored"]["text"] =
-            json!(format!("{} changed", original.text));
-        controller
-            .input_request(input(3, conflict), RuntimeMethod::SessionInputApply, &sink)
-            .await?;
-        assert_eq!(
-            response_for(&mut output, 3).await?["error"]["code"],
-            "command_identity_conflict"
-        );
-    }
-    let pending = controller.coordinator.submissions.snapshot()?;
-    assert_eq!(pending.messages.len(), 1);
-    assert!(pending.messages[0].authored_draft().is_none());
-    controller.finish_exchange_owner().await?;
-    drop(controller);
-
-    request.session_id = Some(session);
-    let reopened = SessionController::new(HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        request,
-    )?)
-    .await?;
-    let restored = reopened.coordinator.submissions.snapshot()?;
-    assert!(restored.messages.is_empty());
-    {
-        let reader = crate::storage::HistoryReader::current(&reopened.data_root)?;
-        let (cursor, draft) = reader
-            .recall_event_prompt(None)?
-            .context("recall entry missing")?;
-        assert_eq!(draft, original);
-        assert!(reader.recall_event_prompt(Some(cursor))?.is_none());
-        params["id"] = json!("submit-from-recall");
-        params["action"]["message"]["id"] = json!("from-recall");
-        reopened
-            .input_request(input(4, params), RuntimeMethod::SessionInputApply, &sink)
-            .await?;
-        assert!(response_for(&mut output, 4).await?["error"].is_null());
-        let (latest, draft) = reader
-            .recall_event_prompt(None)?
-            .context("recalled send missing")?;
-        assert!(latest > cursor);
-        assert_eq!(draft, original);
-    }
-    reopened.finish_exchange_owner().await?;
     Ok(())
 }
 

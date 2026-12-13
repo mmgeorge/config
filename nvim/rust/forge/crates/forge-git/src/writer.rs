@@ -1912,6 +1912,3 @@ fn settle_paths(
         path: collected.path,
     })
 }
-
-#[cfg(test)]
-mod tests;

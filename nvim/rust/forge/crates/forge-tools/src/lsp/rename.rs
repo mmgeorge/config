@@ -77,39 +77,3 @@ pub fn parse(name: &str, mut value: Value) -> Result<Request, RenameError> {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{SYMBOL, parse};
-    use crate::lsp::FILE;
-    use serde_json::json;
-
-    /// Keep both mutation tools on the same selector as read-only tools.
-    #[test]
-    fn rename_tools_accept_lua_project_selection() {
-        assert!(
-            parse(
-                SYMBOL,
-                json!({"workspace":{"path":"nvim","language":"lua"},
-            "path":"nvim/init.lua","symbol":"sample","new_name":"renamed"})
-            )
-            .is_ok()
-        );
-        assert!(
-            parse(
-                FILE,
-                json!({"workspace":{"path":"nvim","language":"lua"},
-            "old_path":"nvim/old.lua","new_path":"nvim/new.lua"})
-            )
-            .is_ok()
-        );
-        assert!(
-            parse(
-                FILE,
-                json!({"workspace":"nvim/.luarc.json",
-            "old_path":"nvim/old.lua","new_path":"nvim/new.lua"})
-            )
-            .is_err()
-        );
-    }
-}

@@ -1,0 +1,154 @@
+use forge_provider_api::error::*;
+use std::error::Error;
+
+/// Preserve the typed fallback for absent and blank explanations.
+#[test]
+fn provider_error_message_blank_uses_failure_display() {
+    for kind in [
+        ProviderFailureKind::Authentication,
+        ProviderFailureKind::HistoryConflict,
+        ProviderFailureKind::Unknown,
+    ] {
+        let failure = ProviderFailure::new(ProviderOperation::ThreadOpen, kind);
+        for message in [None, Some(String::new()), Some(" \n\t\u{2003}".into())] {
+            let error = ProviderError::from_failure(failure, message);
+            assert!(matches!(
+                error,
+                ProviderError::Failure { message: None, .. }
+            ));
+            assert_eq!(error.message(), None);
+            assert_eq!(error.to_string(), failure.to_string());
+            assert_eq!(error.primary_failure(), Some(&failure));
+        }
+    }
+}
+
+/// Keep the original text and typed source when only the requested operation changes.
+#[test]
+fn provider_error_message_reattribution_preserves_source_and_terminal_detail() {
+    let text = "  未知のエラー\nthread α-42!  ";
+    for failure in [
+        ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown),
+        ProviderFailure::terminal_inventory(
+            ProviderOperation::ThreadOpen,
+            forge_provider_api::terminal::TerminalInventoryError::MissingIdentity,
+        ),
+    ] {
+        let failure = failure.at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+        let original = ProviderError::from_failure(failure, Some(text.into()));
+        let error = original.clone().for_operation(ProviderOperation::TurnStart);
+        let expected = failure.for_operation(ProviderOperation::TurnStart);
+        assert_eq!(original.primary_failure(), Some(&failure));
+        assert_eq!(error.message(), Some(text));
+        assert_eq!(
+            error.to_string(),
+            format!("provider TurnStart failed: {text}")
+        );
+        assert_eq!(error.primary_failure(), Some(&expected));
+        assert_eq!(
+            error.source().unwrap().downcast_ref::<ProviderFailure>(),
+            Some(&expected)
+        );
+    }
+}
+
+/// Keep independent cleanup causes out of the requested operation's diagnostic.
+#[test]
+fn provider_error_message_follows_only_the_primary_cause() {
+    let failure = ProviderFailure::new(
+        ProviderOperation::TurnStart,
+        ProviderFailureKind::ResourceConflict,
+    )
+    .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged);
+    let cleanup = ProviderError::from_failure(
+        ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime),
+        Some("close refused".into()),
+    );
+    for message in [None, Some("writer busy")] {
+        let cause = ProviderError::from_failure(failure, message.map(String::from));
+        let error = ProviderError::Combined {
+            primary: Box::new(ProviderError::PreparationFailed(Box::new(cause))),
+            secondary: vec![cleanup.clone()],
+        }
+        .for_operation(ProviderOperation::ThreadOpen);
+        let expected = failure.for_operation(ProviderOperation::ThreadOpen);
+        assert_eq!(error.primary_failure(), Some(&expected));
+        assert_eq!(error.message(), message);
+        let primary = message.unwrap_or("ResourceConflict");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "provider preparation failed: provider ThreadOpen failed: {primary}; cleanup: provider ThreadClose failed: close refused"
+            )
+        );
+
+        let report = ObservationCleanup::new(
+            forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
+            None,
+            None,
+            None,
+        )
+        .with_origin(error);
+        let wrapped = ProviderError::PreparationCleanup {
+            cause: Box::new(ProviderError::Cleanup(report.into())),
+            cleanup: Box::new(cleanup.clone()),
+        }
+        .for_operation(ProviderOperation::TurnStart);
+        assert!(matches!(wrapped.primary_cause(), ProviderError::Cleanup(_)));
+        assert_eq!(wrapped.primary_failure(), Some(&expected));
+        assert_eq!(wrapped.message(), message);
+        assert!(!wrapped.is_clean_cancellation());
+    }
+}
+
+/// A thread whose saved history cannot be resumed names the remedy instead of a bare kind.
+#[test]
+fn unresumable_history_names_the_remedy() {
+    let message = ProviderFailure::new(
+        ProviderOperation::ThreadOpen,
+        ProviderFailureKind::HistoryConflict,
+    )
+    .to_string();
+    assert!(message.contains("cannot be resumed"), "{message}");
+    assert!(message.contains("/new"), "{message}");
+    assert_eq!(
+        ProviderFailure::new(
+            ProviderOperation::ThreadRewind,
+            ProviderFailureKind::HistoryConflict
+        )
+        .to_string(),
+        "provider ThreadRewind failed: HistoryConflict"
+    );
+}
+
+/// Preserve the original failure alongside independently failed collection in UI diagnostics.
+#[test]
+fn cleanup_display_preserves_origin_and_inventory_failure() {
+    let origin = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+        .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+    let collection = ProviderFailure::terminal_inventory(
+        ProviderOperation::ThreadClose,
+        forge_provider_api::terminal::TerminalInventoryError::MissingIdentity,
+    )
+    .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
+    let retained: ProviderFailure =
+        serde_json::from_value(serde_json::to_value(collection).unwrap()).unwrap();
+    let report = ObservationCleanup::new(
+        forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
+        None,
+        None,
+        Some(CleanupFailure::Failed(Box::new(retained.into()))),
+    )
+    .with_origin(origin.into());
+    let message = report.to_string();
+    assert!(
+        message.contains("origin: provider TurnStart failed: Runtime"),
+        "{message}"
+    );
+    assert!(
+        message.contains("collection: provider ThreadClose failed: Protocol: background terminal identity is missing"),
+        "{message}"
+    );
+    assert!(!report.collected());
+    assert_eq!(report.origin().unwrap().to_string(), origin.to_string());
+}

@@ -47,8 +47,6 @@ use forge_harness_storage::schema;
 pub use retention::reclaim_idle_objects;
 pub(super) mod session;
 #[cfg(test)]
-pub(super) use schema::REVISION;
-#[cfg(test)]
 pub(super) mod state_code;
 mod steering;
 pub(crate) use steering::prepare_pending_steering;

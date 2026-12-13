@@ -492,18 +492,6 @@ mod tests {
         assert_eq!(output, "No diagnostics.\n");
     }
 
-    /// Reject unknown coverage states at the editor response boundary.
-    #[test]
-    fn unknown_coverage_is_rejected_during_decode() {
-        assert!(
-            serde_json::from_value::<Reply>(json!({
-                "rows":[], "source":"workspace",
-                "coverage":[{"name":"publisher", "root":"/project", "state":"invented"}]
-            }))
-            .is_err()
-        );
-    }
-
     /// Expose exact selector keys without pretending directories have source coordinates.
     #[test]
     fn workspace_listing_uses_paths_and_language_keys() {

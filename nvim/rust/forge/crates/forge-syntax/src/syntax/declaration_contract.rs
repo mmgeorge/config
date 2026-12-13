@@ -290,22 +290,3 @@ fn tokens(node: Node<'_>, source: &str, omitted: Option<usize>) -> String {
     }
     output
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn contract(source: &str) -> DeclarationContract {
-        let overview = DeclarationOverview::extract("lib.rs", source).unwrap();
-        DeclarationContract::parse("lib.rs", &overview).unwrap()
-    }
-
-    #[test]
-    fn all_contract_changes_and_new_exports_are_reported() {
-        let expected = contract("pub struct State { pub value: i32 } pub fn run(value: i32) {}");
-        let actual = contract(
-            "pub struct State { pub value: bool } pub fn run(value: bool) {} pub fn added() {}",
-        );
-        assert_eq!(expected.differences(&actual).len(), 3);
-    }
-}

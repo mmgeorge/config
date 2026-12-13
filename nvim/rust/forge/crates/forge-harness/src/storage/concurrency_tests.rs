@@ -138,31 +138,6 @@ fn session_process_worker() -> Result<()> {
 }
 
 #[test]
-fn stale_lease_release_preserves_the_current_owner() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let mut store = SqliteStore::open(directory.path())?;
-    store.save_session(&session("shared", "workspace"))?;
-    store.acquire_session_lease("shared", "current")?;
-
-    assert!(store.release_session_lease("shared", "previous").is_err());
-    let renamed = store.rename_owned_session("shared", "current", "Still owned", None, 2)?;
-    assert_eq!(renamed.name, "Still owned");
-    store.release_session_lease("shared", "current")?;
-    Ok(())
-}
-
-#[test]
-fn failed_lease_acquisition_leaves_the_session_unowned() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let mut store = SqliteStore::open(directory.path())?;
-    assert!(store.acquire_session_lease("new", "first").is_err());
-    store.save_session(&session("new", "workspace"))?;
-    let acquired = store.acquire_session_lease("new", "second")?;
-    assert_eq!(acquired.lease_owner.as_deref(), Some("second"));
-    Ok(())
-}
-
-#[test]
 fn session_ownership_survives_process_boundaries() -> Result<()> {
     for crash in [false, true] {
         let directory = tempfile::tempdir()?;

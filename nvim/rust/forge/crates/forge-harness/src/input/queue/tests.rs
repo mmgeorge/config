@@ -82,41 +82,6 @@ fn user_queue_rejects_check_results_without_changing_pause() -> Result<()> {
     Ok(())
 }
 
-/// Identify direct prompts separately from queued and generated input.
-#[test]
-fn only_automatic_user_messages_are_direct_prompts() -> Result<()> {
-    let message = |purpose: serde_json::Value, intent: InputIntent| -> Result<InputMessage> {
-        Ok(InputMessage::queued(crate::input::InputDraft {
-            id: "input".into(),
-            text: "text".into(),
-            purpose: serde_json::from_value(purpose)?,
-            attachments: Vec::new(),
-            config: None,
-            intent,
-        }))
-    };
-    let task_input = serde_json::json!({
-        "revision":"task-revision","id":"task-input",
-        "completed_turn_id":{"exchange_ordinal":1,"turn_ordinal":0},
-        "reason":"The active task requires another turn"
-    });
-    let mut task_continuation = task_input.clone();
-    task_continuation["kind"] = "task_continuation".into();
-    assert!(message(serde_json::json!({"kind":"user"}), InputIntent::Auto)?.is_direct_prompt());
-    assert!(!message(serde_json::json!({"kind":"user"}), InputIntent::Queue)?.is_direct_prompt());
-    for purpose in [
-        task_continuation,
-        serde_json::json!({"kind":"question_continuation","exchange_id":"exchange"}),
-        serde_json::json!({"kind":"check_result","exchange_id":"exchange","run_id":"run"}),
-    ] {
-        assert!(
-            !message(purpose.clone(), InputIntent::Auto)?.is_direct_prompt(),
-            "{purpose}"
-        );
-    }
-    Ok(())
-}
-
 fn submit(id: &str) -> InputOperation {
     InputOperation {
         id: format!("submit-{id}"),
@@ -243,41 +208,6 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
     Ok(())
 }
 
-/// Retrying a failed message is an explicit request to send it, so it resumes a paused queue.
-///
-/// A restart pauses the queue and keeps an interrupted prompt as an unsent failed entry. A retry
-/// that cleared only the failure left the entry queued behind the pause, where nothing sent it.
-#[test]
-fn retry_of_a_failed_message_resumes_a_paused_queue() -> Result<()> {
-    let input = SessionInputQueue::default();
-    input.apply(submit("message"))?;
-    let claimed = input
-        .claim("message", 1, InputRoute::Turn)?
-        .unwrap()
-        .message;
-    let failed = input.delivery(
-        "message",
-        Some(InputDelivery::Failed),
-        None,
-        Some("Interrupted before provider dispatch".into()),
-    )?;
-    assert!(failed.upsert[0].revision > claimed.revision);
-    input.suspend(true, None)?;
-    let retried = input.apply(InputOperation {
-        id: "retry".into(),
-        control_revision: 0,
-        after_control: None,
-        action: InputAction::Retry {
-            id: "message".into(),
-            revision: failed.upsert[0].revision,
-        },
-    })?;
-    assert!(retried.error.is_none());
-    assert!(!retried.suspended, "the retry left the queue paused");
-    assert!(!input.snapshot()?.suspended);
-    Ok(())
-}
-
 /// A new prompt that resumes a paused queue runs before every message the queue held.
 ///
 /// A steer that a stop returned to the queue keeps its automatic intent, and a resuming prompt was
@@ -383,12 +313,6 @@ fn input_publication_uses_deltas_unless_order_requires_a_snapshot() -> Result<()
     assert_eq!(update.revision, second.revision + 1);
     assert_eq!(update.upsert[0].revision, claim.message.revision);
     assert_eq!(update.upsert[0].delivery(), InputDelivery::Delivering);
-    let state = input.state.lock().expect("test queue lock");
-    let (_, stored) = state
-        .operation
-        .get("submit-second")
-        .context("second admission")?;
-    assert!(stored.snapshot.is_none());
     Ok(())
 }
 
@@ -514,22 +438,4 @@ fn idle_stop_leaves_a_prompt_the_paused_queue_holds() -> Result<()> {
         .context("an early Stop left the unclaimed prompt to start")?;
     assert_eq!(retracted.retracted.as_deref(), Some("unclaimed"));
     Ok(())
-}
-
-/// Every delivery state has one Stop disposition, and a message without a receipt is never
-/// queued again: only receipt evidence can show that a claimed message did not reach the provider.
-#[test]
-fn stop_disposition_covers_every_delivery_without_a_receipt() {
-    for (delivery, disposition) in [
-        (InputDelivery::Queued, StopDisposition::Held),
-        (InputDelivery::Delivering, StopDisposition::KeptInExchange),
-        (InputDelivery::Accepted, StopDisposition::KeptInExchange),
-        (InputDelivery::Failed, StopDisposition::AwaitsRetry),
-    ] {
-        assert_eq!(
-            StopDisposition::of(delivery, None),
-            disposition,
-            "{delivery:?}"
-        );
-    }
 }

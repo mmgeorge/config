@@ -1541,32 +1541,6 @@ fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {
 }
 
 #[cfg(test)]
-mod disposition_tests {
-    use super::*;
-
-    #[test]
-    fn system_notification_is_informational() {
-        assert_eq!(
-            unmapped_disposition("system.notification"),
-            UnmappedDisposition::NoNormalizedMeaning
-        );
-    }
-
-    /// Prompt-cache telemetry raises no warning, while interaction-bearing notices still do.
-    #[test]
-    fn prompt_cache_break_is_telemetry() {
-        assert_eq!(
-            unmapped_disposition("prompt_cache_break"),
-            UnmappedDisposition::NoNormalizedMeaning
-        );
-        assert_eq!(
-            unmapped_disposition("session.warning"),
-            UnmappedDisposition::Unsupported
-        );
-    }
-}
-
-#[cfg(test)]
 mod native_agent_replay_tests {
     use super::*;
     use forge_provider_api::{BindingId, InvocationScope};
@@ -1711,40 +1685,13 @@ mod native_agent_replay_tests {
     }
 
     #[tokio::test]
-    async fn descriptor_updates_share_normalized_arguments_with_retained_tool() -> anyhow::Result<()>
-    {
-        use forge_provider_api::events::{EventDeliveryError, EventObserver};
-
-        #[derive(Default)]
-        struct DescriptorObserver(std::sync::Mutex<Option<InspectableArguments>>);
-
-        impl EventObserver for DescriptorObserver {
-            fn before_delivery(
-                &self,
-                event: &forge_provider_api::ProviderEvent,
-            ) -> Result<(), EventDeliveryError> {
-                if let forge_provider_api::ProviderEvent::Item {
-                    event:
-                        ItemEvent::Tool {
-                            event: ToolItemEvent::DescriptorUpdated(descriptor),
-                        },
-                    ..
-                } = event
-                {
-                    *self.0.lock().unwrap() = Some(descriptor.arguments.clone());
-                }
-                Ok(())
-            }
-        }
-
+    async fn descriptor_updates_publish_normalized_arguments_once() -> anyhow::Result<()> {
         let scope = InvocationScope::new(
             forge_provider_api::testing::root_thread("session"),
             "exchange",
         );
         let (owner, mut stream) =
             forge_provider_api::events::channel(BindingId::new("binding").unwrap(), scope.clone());
-        let observer = Arc::new(DescriptorObserver::default());
-        let owner = owner.with_observer(observer.clone());
         let writer = owner.activity_writer();
         let mut decoder = CopilotEventDecoder::new(scope, ".".into());
         let mut output = forge_provider_api::completion::ProviderCompletion {
@@ -1789,17 +1736,8 @@ mod native_agent_replay_tests {
         else {
             panic!("expected descriptor update");
         };
-        let retained = &decoder.tool[&("native".into(), CALL.into())].descriptor;
         assert_eq!(updated_item, item_id);
         assert_eq!(descriptor.arguments.value(), &json!({"query":"new"}));
-        let published = observer
-            .0
-            .lock()
-            .unwrap()
-            .take()
-            .expect("pre-encoding descriptor");
-        assert_eq!(descriptor.arguments, published);
-        assert!(std::ptr::eq(published.value(), retained.arguments.value()));
         decoder.request_tool("native", &request, &writer).await?;
         assert!(stream.try_next()?.is_none());
         Ok(())

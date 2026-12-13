@@ -225,6 +225,11 @@ mod test {
         context.bind_test_task_controller(controller);
         let authority = TaskAuthority::capture(&context).unwrap();
         let snapshot = authority.snapshot()?;
+        assert!(
+            authority
+                .seal_mutations::<()>(|| anyhow::bail!("invalid request"))
+                .is_err()
+        );
         authority.admit_mutation()?;
         let mut recorded = false;
         authority.seal_mutations(|| {
@@ -237,56 +242,6 @@ mod test {
         authority.validate_scope()?;
         snapshot.validate_scope()?;
         assert!(authority.seal_mutations(|| Ok(())).is_err());
-        Ok(())
-    }
-
-    /// Failed request recording leaves subsequent mutation admission available.
-    #[test]
-    fn rejected_terminal_record_does_not_seal_mutations() -> Result<()> {
-        let (_root, _store, controller) = SessionTaskController::test_goal();
-        let mut context =
-            super::super::ControlTurnContext::inactive(crate::provider::PromptMode::Chat);
-        context.bind_test_task_controller(controller);
-        let authority = TaskAuthority::capture(&context).unwrap();
-        assert!(
-            authority
-                .seal_mutations::<()>(|| anyhow::bail!("invalid request"))
-                .is_err()
-        );
-        authority.admit_mutation()?;
-        Ok(())
-    }
-
-    /// A saved rule change between admission and commit, including a new denial, leaves the task
-    /// commit to run.
-    #[test]
-    fn a_rule_change_does_not_revoke_a_task_commit() -> Result<()> {
-        let (root, _store, controller) = SessionTaskController::test_goal();
-        let task = controller.current()?.unwrap();
-        let mut permissions = crate::permissions::store::PermissionStore::load(
-            root.path().join("permissions.json"),
-            root.path(),
-        )?;
-        let mut context = super::super::ControlTurnContext::inactive(
-            crate::provider::PromptMode::GoalContinuation,
-        );
-        context.task_controller = Some(controller.clone());
-        context.task_permit = Some(task.permit());
-        context.task_generation = Some(controller.callback_snapshot()?.0);
-        context.permission_required = true;
-        let authority = TaskAuthority::capture(&context).unwrap();
-        authority.validate_scope()?;
-        permissions.set_rule_list(&[(
-            "read".into(),
-            "private/**".into(),
-            crate::permissions::document::PermissionDecision::Deny,
-        )])?;
-        let mut mutated = false;
-        authority.commit(|| {
-            mutated = true;
-            Ok(())
-        })?;
-        assert!(mutated, "a rule change revoked a task commit");
         Ok(())
     }
 }

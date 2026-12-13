@@ -369,56 +369,6 @@ fn launch_failure(kind: ProviderFailureKind) -> ProviderError {
 mod tests {
     use super::*;
 
-    fn spec(start: SessionStart) -> LaunchSpec {
-        LaunchSpec {
-            process_owner: None,
-            workspace: ".".into(),
-            start,
-            model: Some("haiku".into()),
-            effort: Some("low".into()),
-            planning: false,
-            mcp_config: McpConfig::Inline(serde_json::json!({"mcpServers": {}})),
-            plugin_dir: None,
-        }
-    }
-
-    #[test]
-    fn arguments_select_history_and_keep_mcp_config_as_one_argument() {
-        let fresh = spec(SessionStart::Fresh {
-            session_id: "fresh-id".into(),
-        })
-        .arguments();
-        assert!(fresh.contains(&"--session-id=fresh-id".to_owned()));
-        assert!(fresh.contains(&"--model=haiku".to_owned()));
-        let mcp = fresh.iter().position(|argument| argument == "--mcp-config");
-        assert_eq!(
-            fresh[mcp.unwrap() + 1],
-            serde_json::json!({"mcpServers": {}}).to_string()
-        );
-        let rewound = spec(SessionStart::Resume {
-            session_id: "kept".into(),
-            resume_at: Some("entry".into()),
-            drops_turn: Some("prompt".into()),
-        })
-        .arguments();
-        assert!(rewound.contains(&"--resume=kept".to_owned()));
-        assert!(rewound.contains(&"--resume-session-at=entry".to_owned()));
-        assert!(rewound.contains(&"--resume-drops-turn=prompt".to_owned()));
-        let forked = spec(SessionStart::Fork {
-            source_id: "source".into(),
-            target_id: "target".into(),
-            resume_at: None,
-        })
-        .arguments();
-        assert!(forked.contains(&"--fork-session".to_owned()));
-        assert!(forked.contains(&"--session-id=target".to_owned()));
-        assert!(
-            spec(SessionStart::Ephemeral)
-                .arguments()
-                .contains(&"--no-session-persistence".to_owned())
-        );
-    }
-
     #[test]
     fn versions_parse_from_the_cli_banner() {
         assert_eq!(

@@ -1185,64 +1185,6 @@ impl QuestionController {
         Ok(ids)
     }
 
-    /// Keep the calling tool pending until every question is answered or withdrawn.
-    /// Dropping the future releases its answer destinations so later answers use normal delivery.
-    #[cfg(test)]
-    #[cfg(test)]
-    pub(crate) async fn ask_wait(
-        &self,
-        operation_id: &str,
-        exchange_id: &str,
-        task: Option<&crate::task::Task>,
-        drafts: Vec<QuestionDraft>,
-    ) -> Result<Vec<QuestionRecord>> {
-        self.ask_wait_authorized(operation_id, exchange_id, task, drafts, None)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn ask_wait_authorized(
-        &self,
-        operation_id: &str,
-        exchange_id: &str,
-        task: Option<&crate::task::Task>,
-        drafts: Vec<QuestionDraft>,
-        authority: Option<&crate::tools::TaskAuthority>,
-    ) -> Result<Vec<QuestionRecord>> {
-        let ids = (0..drafts.len())
-            .map(|index| QuestionId::for_operation(operation_id, index))
-            .collect();
-        let mut changed = self.changed.subscribe();
-        let waiting = QuestionWait::new(self, ids)?;
-        let publish = || {
-            self.ask(
-                operation_id,
-                exchange_id,
-                QuestionOrigin::Tool(task),
-                drafts,
-            )
-        };
-        match authority {
-            Some(authority) => authority.commit(publish)?,
-            None => publish()?,
-        };
-        loop {
-            let questions = self
-                .snapshot()?
-                .questions
-                .into_iter()
-                .filter(|question| waiting.ids.contains(&question.id))
-                .collect::<Vec<_>>();
-            if questions.iter().all(|question| !question.pending()) {
-                return Ok(questions);
-            }
-            changed
-                .changed()
-                .await
-                .context("question controller closed while waiting for answers")?;
-        }
-    }
-
     /// Publish on the mutation owner and retain rollback custody until its wait resource is installed.
     pub(crate) fn prepare_tool_wait(
         self: &std::sync::Arc<Self>,
@@ -1776,12 +1718,6 @@ fn creation_matches(ids: &[QuestionId], operation_id: &str, expected_count: usiz
             .all(|(index, id)| id.as_str() == format!("{digest}:{index}"))
 }
 
-#[cfg(test)]
-struct QuestionWait<'controller> {
-    controller: &'controller QuestionController,
-    ids: Vec<QuestionId>,
-}
-
 /// Keep rollback custody on the owner until a published wait is installed as an owned resource.
 pub(crate) struct LocalQuestionWait {
     observation: Option<QuestionWaitObservation>,
@@ -2061,27 +1997,6 @@ impl QuestionWaitError {
             Self::Storage(_) => "question_wait_retirement_failed",
             Self::Codec(_) => "question_wait_encoding_failed",
         }
-    }
-}
-
-#[cfg(test)]
-impl<'controller> QuestionWait<'controller> {
-    /// Register all destinations before publishing questions so fast answers cannot bypass the tool.
-    fn new(controller: &'controller QuestionController, ids: Vec<QuestionId>) -> Result<Self> {
-        controller
-            .waiting
-            .lock()
-            .map_err(|_| anyhow::anyhow!("question wait registry poisoned"))?
-            .extend(ids.iter().cloned());
-        Ok(Self { controller, ids })
-    }
-}
-
-#[cfg(test)]
-impl Drop for QuestionWait<'_> {
-    /// Restore normal message delivery when no live tool owns these answers.
-    fn drop(&mut self) {
-        let _ = release_waiting(self.controller, &self.ids);
     }
 }
 
@@ -2613,68 +2528,6 @@ mod tests {
         Ok(())
     }
 
-    /// Keep partial answers inside a waiting call and fall back to messages after cancellation.
-    #[tokio::test]
-    async fn waiting_tools_collect_answers_and_release_cancelled_destinations() -> Result<()> {
-        let root = question_fixture(&["1"])?;
-        let controller = QuestionController::open(root.path(), "session")?;
-        let mut pending = Box::pin(controller.ask_wait(
-            "wait",
-            "1",
-            None,
-            vec![
-                draft(QuestionRequirement::Required),
-                draft(QuestionRequirement::Required),
-            ],
-        ));
-        assert!(futures_util::poll!(pending.as_mut()).is_pending());
-        let questions = controller.snapshot()?.questions;
-        controller.apply(command(
-            &questions[0].id,
-            "first-answer",
-            QuestionAction::Answer {
-                answer: QuestionAnswer::Other {
-                    text: "Tabs".into(),
-                },
-            },
-        ))?;
-        assert!(controller.outbox()?.is_empty());
-        assert!(futures_util::poll!(pending.as_mut()).is_pending());
-        controller.apply(command(
-            &questions[1].id,
-            "withdraw",
-            QuestionAction::Withdraw {
-                reason: "The first answer settles this too".into(),
-            },
-        ))?;
-        let answers = pending.await?;
-        assert_eq!(answers.len(), 2);
-        assert!(answers.iter().all(|question| !question.pending()));
-        assert!(controller.ready_chat_continuations()?.is_empty());
-        assert_eq!(controller.outbox()?[0].id, "first-answer");
-        controller.admitted("first-answer")?;
-        let mut cancelled = Box::pin(controller.ask_wait(
-            "cancelled",
-            "1",
-            None,
-            vec![draft(QuestionRequirement::Required)],
-        ));
-        assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
-        let id = controller.snapshot()?.questions[2].id.clone();
-        drop(cancelled);
-        controller.apply(command(
-            &id,
-            "late-answer",
-            QuestionAction::Answer {
-                answer: QuestionAnswer::Other {
-                    text: "Sidebar".into(),
-                },
-            },
-        ))?;
-        assert_eq!(controller.outbox()?.len(), 1);
-        Ok(())
-    }
-
     /// A partial answer given to a live wait survives the owner closing before the wait ends.
     #[test]
     fn closing_owner_moves_partial_wait_answers_to_the_outbox() -> Result<()> {
@@ -2846,34 +2699,46 @@ mod tests {
         Ok(())
     }
 
-    /// A live waiting tool holds its durable answers while it owns their destination.
+    /// A partial batch stays with its tool until the final decision and falls back on rollback.
     #[tokio::test]
-    async fn batch_answers_are_held_during_the_tool_wait() -> Result<()> {
+    async fn tool_wait_holds_batch_answers_until_rollback() -> Result<()> {
         let root = question_fixture(&["1"])?;
-        let controller = QuestionController::open(root.path(), "session")?;
-        let mut waiting = Box::pin(controller.ask_wait(
+        let controller = std::sync::Arc::new(QuestionController::open(root.path(), "session")?);
+        let mut wait = controller.prepare_tool_wait(
             "wait-batch",
             "1",
             None,
             vec![
                 draft(QuestionRequirement::Required),
                 draft(QuestionRequirement::Required),
+                draft(QuestionRequirement::Required),
             ],
-        ));
-        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-        let snapshot = controller.snapshot()?;
+            None,
+            None,
+        )?;
+        let ids = wait.question_ids().to_vec();
         let batch: QuestionBatch = serde_json::from_value(serde_json::json!({
-            "operation_id":"wait-answers", "answers": snapshot.questions.iter().map(|question| serde_json::json!({
-                "question_id":question.id, "revision":1,
+            "operation_id":"wait-answers", "answers": ids[..2].iter().map(|id| serde_json::json!({
+                "question_id":id, "revision":1,
                 "action":{"kind":"answer", "answer":{"kind":"other", "text":"Yes"}}
             })).collect::<Vec<_>>()
         }))?;
         controller.apply_batch(batch)?;
         assert!(controller.outbox()?.is_empty());
-        let answers = waiting.await?;
-        assert_eq!(answers.len(), 2);
+        let mut pending = Box::pin(wait.observation.as_mut().unwrap().answers());
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        controller.apply(command(
+            &ids[2],
+            "withdraw",
+            QuestionAction::Withdraw {
+                reason: "The other answers settle this too".into(),
+            },
+        ))?;
+        let answers = pending.await?;
+        assert_eq!(answers.len(), 3);
         assert!(answers.iter().all(|question| !question.pending()));
-        // This fixture has no native tool address or provider acceptance.
+        assert!(controller.outbox()?.is_empty());
+        drop(wait);
         assert_eq!(controller.outbox()?.len(), 2);
         Ok(())
     }

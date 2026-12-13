@@ -691,61 +691,50 @@ mod tests {
             Admission::evaluate(&idle()).task_delivery,
             TaskDeliveryGate::Open
         );
-        let busy = AdmissionFacts {
-            turn: turn(DispatchStage::Settled),
-            ..idle()
-        };
         assert_eq!(
-            Admission::evaluate(&busy).task_delivery,
-            TaskDeliveryGate::Waiting
-        );
-        let failed = AdmissionFacts {
-            execution: ExecutionState::Failed,
-            ..idle()
-        };
-        assert_eq!(
-            Admission::evaluate(&failed).task_delivery,
+            Admission::evaluate(&AdmissionFacts {
+                execution: ExecutionState::Failed,
+                ..idle()
+            })
+            .task_delivery,
             TaskDeliveryGate::Unavailable
         );
-    }
-
-    /// Hold task input, without failing it, while earlier work still owns the foreground slot: a
-    /// stop collecting what it retired, or a failed turn being collected. A queued prompt starts
-    /// during a stop's collection, so Stop reads as instant.
-    #[test]
-    fn task_delivery_waits_for_collection_to_free_the_foreground() {
-        let queued = AdmissionFacts {
-            turn_queued: true,
-            ..idle()
-        };
-        assert!(Admission::evaluate(&queued).start_turn);
-        assert!(
-            Admission::evaluate(&AdmissionFacts {
-                stop_collecting: true,
-                ..queued
-            })
-            .start_turn
-        );
-        assert!(
-            !Admission::evaluate(&AdmissionFacts {
-                failed_turn_collecting: true,
-                ..queued
-            })
-            .start_turn
-        );
-        for facts in [
-            AdmissionFacts {
-                stop_collecting: true,
-                ..idle()
-            },
-            AdmissionFacts {
-                failed_turn_collecting: true,
-                ..idle()
-            },
+        // Queued prompts can start while Stop collects work, but task input still waits.
+        for (facts, starts_prompt) in [
+            (
+                AdmissionFacts {
+                    turn: turn(DispatchStage::Settled),
+                    ..idle()
+                },
+                false,
+            ),
+            (
+                AdmissionFacts {
+                    stop_collecting: true,
+                    ..idle()
+                },
+                true,
+            ),
+            (
+                AdmissionFacts {
+                    failed_turn_collecting: true,
+                    ..idle()
+                },
+                false,
+            ),
         ] {
             assert_eq!(
                 Admission::evaluate(&facts).task_delivery,
                 TaskDeliveryGate::Waiting,
+                "{facts:?}"
+            );
+            assert_eq!(
+                Admission::evaluate(&AdmissionFacts {
+                    turn_queued: true,
+                    ..facts
+                })
+                .start_turn,
+                starts_prompt,
                 "{facts:?}"
             );
         }

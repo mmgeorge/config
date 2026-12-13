@@ -720,7 +720,4 @@ fn terminal_outcome(phase: &RecoveryPhase) -> Option<SaveOutcome> {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 mod view;

@@ -1,0 +1,325 @@
+use forge_provider_api::events::{
+    EventDeliveryError, ProviderEventSink, ProviderEventStream, channel,
+};
+use forge_provider_api::{AdapterActivity, TurnAddress, TurnEvent};
+use forge_provider_api::{BindingId, BoundProviderEvent, InvocationScope, ProviderEvent};
+use std::time::{Duration, Instant};
+
+/// Create one exact host registration before native dispatch.
+fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
+    let scope = InvocationScope::new(
+        forge_provider_api::testing::root_thread("owner"),
+        "exchange",
+    );
+    let address = TurnAddress {
+        thread_id: scope.thread_id.clone(),
+        turn_id: scope.turn_id().unwrap(),
+        scope: scope.clone(),
+    };
+    let binding = BindingId::new("binding").unwrap();
+    let (sink, stream) = channel(binding, scope);
+    (sink, stream, address)
+}
+
+/// Preserve each live explanation on its own event while keeping saved data facts-only.
+#[tokio::test]
+async fn provider_error_message_survives_only_live_delivery() -> anyhow::Result<()> {
+    use forge_provider_api::retry::{RetryCategory, RetryableFailure};
+    use forge_provider_api::turn::{RetryDecision, TurnOutcome};
+
+    let (sink, mut stream, address) = fixture();
+    let publisher = sink.turn_publisher(address.clone())?;
+    publisher.start_handle().observed(1).await?;
+    let _started = stream.recv().await?.unwrap();
+    let error = forge_provider_api::ProviderFailure::new(
+        forge_provider_api::ProviderOperation::TurnStart,
+        forge_provider_api::ProviderFailureKind::Unknown,
+    );
+    let writer = sink.activity_writer();
+    writer.send(AdapterActivity::Thread {
+        thread_id: address.thread_id.clone(),
+        event: forge_provider_api::ThreadEvent::Error {
+            error,
+            message: Some("thread marker".into()),
+        },
+    })?;
+    writer
+        .send_wait(AdapterActivity::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: forge_provider_api::TurnMetadataEvent::Error {
+                error,
+                message: Some("turn marker".into()),
+            },
+        })
+        .await?;
+    let thread = stream.recv().await?.unwrap();
+    let turn = stream.recv().await?.unwrap();
+    for event in [&thread, &turn] {
+        assert!(!serde_json::to_string(event)?.contains("marker"));
+    }
+    assert!(matches!(thread.event, ProviderEvent::Thread {
+        event: forge_provider_api::ThreadEvent::Error { message: Some(message), .. }, ..
+    } if message == "thread marker"));
+    assert!(matches!(turn.event, ProviderEvent::Turn {
+        event: TurnEvent::Error { message: Some(message), .. }, ..
+    } if message == "turn marker"));
+
+    let result = forge_provider_api::TurnResult::new(
+        TurnOutcome::Failed {
+            error,
+            retry: RetryDecision::Allowed { retry_after: None },
+        },
+        2,
+        None,
+        vec![],
+        vec![],
+        None,
+    )?;
+    let category = RetryCategory::TemporaryTransport;
+    let fallback = RetryableFailure::new(address.clone(), &result, category)?;
+    assert_eq!(
+        fallback.to_string(),
+        "provider failure is retryable (TemporaryTransport)"
+    );
+    let message = "  terminal Ω\nsecond line  ";
+    let live = result.clone().with_failure_message(Some(message.into()));
+    let retry = RetryableFailure::new(address, &live, category)?;
+    assert_eq!(retry.to_string(), message);
+    publisher.completed(live, 3).await?;
+    let ProviderEvent::Turn {
+        event: TurnEvent::Completed(completed),
+        ..
+    } = stream.recv().await?.unwrap().event
+    else {
+        anyhow::bail!("expected a failed completion");
+    };
+    let retained = completed.without_input_coverage();
+    let failure = retained.result().failure_error().unwrap();
+    assert_eq!(failure.message(), Some(message));
+    assert_eq!(failure.primary_failure(), Some(&error));
+    let bytes = serde_json::to_vec(&completed)?;
+    assert!(!String::from_utf8_lossy(&bytes).contains("terminal Ω"));
+    let saved: forge_provider_api::CompletedTurn = serde_json::from_slice(&bytes)?;
+    assert_eq!(saved.result().failure_message(), None);
+    assert_eq!(
+        saved.result().failure_error().unwrap().primary_failure(),
+        Some(&error)
+    );
+    Ok(())
+}
+
+/// Ignore explanations without a failed outcome or meaningful text.
+#[test]
+fn provider_error_message_requires_failed_outcome_and_nonblank_text() {
+    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+    for outcome in [
+        TurnOutcome::Completed {
+            stop_reason: TurnCompletionReason::Normal,
+        },
+        TurnOutcome::Interrupted,
+        TurnOutcome::uncertain_failure(),
+    ] {
+        let result =
+            forge_provider_api::TurnResult::new(outcome, 1, None, vec![], vec![], None).unwrap();
+        for message in [None, Some(""), Some(" \n "), Some("explanation")] {
+            let live = result
+                .clone()
+                .with_failure_message(message.map(str::to_owned));
+            let failed = matches!(outcome, TurnOutcome::Failed { .. });
+            assert_eq!(live.failure_error().is_some(), failed);
+            let expected = if failed && message == Some("explanation") {
+                Some("explanation")
+            } else {
+                None
+            };
+            assert_eq!(live.failure_message(), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_wait_intervals_survive_terminal_delivery() -> anyhow::Result<()> {
+    let (sink, mut stream, address) = fixture();
+    let publisher = sink.turn_publisher(address)?;
+    publisher.start_handle().observed(1).await?;
+    let finish = Instant::now();
+    let waits = vec![(finish - Duration::from_millis(250), finish)];
+    let result = forge_provider_api::TurnResult::new(
+        forge_provider_api::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        },
+        2,
+        None,
+        vec![],
+        vec![],
+        None,
+    )?
+    .with_native_tool_waits(Some(waits.clone()));
+    publisher.completed(result, 3).await?;
+    assert!(matches!(
+        stream.recv().await?.unwrap().event,
+        ProviderEvent::Turn {
+            event: TurnEvent::Started(_),
+            ..
+        }
+    ));
+    let ProviderEvent::Turn {
+        event: TurnEvent::Completed(completed),
+        ..
+    } = stream.recv().await?.unwrap().event
+    else {
+        anyhow::bail!("expected a collected terminal result");
+    };
+    assert_eq!(
+        completed.result().native_tool_waits(),
+        Some(waits.as_slice())
+    );
+    let stored: forge_provider_api::CompletedTurn =
+        serde_json::from_value(serde_json::to_value(&completed)?)?;
+    assert_eq!(stored, completed);
+    assert_eq!(stored.result().native_tool_waits(), None);
+    Ok(())
+}
+
+/// Identical start and completion replays are acknowledged once; changed replays still fail.
+#[tokio::test]
+async fn identical_item_replay_is_acknowledged_without_republication() {
+    let (sink, mut stream, address) = fixture();
+    let item = |event| AdapterActivity::Item {
+        thread_id: address.thread_id.clone(),
+        turn_id: address.turn_id.clone(),
+        item_id: forge_provider_api::ItemId::new("replayed").unwrap(),
+        event,
+    };
+    let start = || {
+        forge_provider_api::ItemEvent::Started(forge_provider_api::ItemStart::Reasoning(
+            forge_provider_api::ReasoningStart {
+                text: "partial".into(),
+                kind: forge_provider_api::ReasoningKind::Full,
+            },
+        ))
+    };
+    let completion = |text: &str| {
+        forge_provider_api::ItemEvent::Completed(forge_provider_api::ItemCompletion::Reasoning(
+            forge_provider_api::MessageCompletion {
+                text: text.to_owned().into(),
+                outcome: forge_provider_api::MessageOutcome::Completed,
+            },
+        ))
+    };
+    let writer = sink.activity_writer();
+    for event in [start(), start(), completion("final"), completion("final")] {
+        writer.send_wait(item(event)).await.unwrap();
+    }
+    assert_eq!(sink.identical_replay_count(), 2);
+    assert_eq!(sink.watermark().get(), 2);
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap().event,
+        ProviderEvent::Item {
+            event: forge_provider_api::ItemEvent::Started(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap().event,
+        ProviderEvent::Item {
+            event: forge_provider_api::ItemEvent::Completed(_),
+            ..
+        }
+    ));
+    assert!(writer.send_wait(item(completion("changed"))).await.is_err());
+}
+
+/// The first delta of a burst leaves at once; later deltas merge for the rest of the window.
+#[tokio::test(start_paused = true)]
+async fn output_deltas_emit_on_the_leading_edge_and_merge_within_a_window() {
+    let (sink, mut stream, address) = fixture();
+    let item = |event| AdapterActivity::Item {
+        thread_id: address.thread_id.clone(),
+        turn_id: address.turn_id.clone(),
+        item_id: forge_provider_api::ItemId::new("streamed").unwrap(),
+        event,
+    };
+    let delta = |text: &str| forge_provider_api::ItemEvent::Message {
+        event: forge_provider_api::MessageItemEvent::Delta(text.into()),
+    };
+    let delta_text = |event: BoundProviderEvent| match event.event {
+        ProviderEvent::Item {
+            event:
+                forge_provider_api::ItemEvent::Message {
+                    event: forge_provider_api::MessageItemEvent::Delta(text),
+                },
+            ..
+        } => text,
+        other => panic!("expected an output delta, received {other:?}"),
+    };
+    let writer = sink.activity_writer();
+    writer
+        .send_wait(item(forge_provider_api::ItemEvent::Started(
+            forge_provider_api::ItemStart::Reasoning(forge_provider_api::ReasoningStart {
+                text: String::new(),
+                kind: forge_provider_api::ReasoningKind::Full,
+            }),
+        )))
+        .await
+        .unwrap();
+    stream.recv().await.unwrap().unwrap();
+
+    let started = tokio::time::Instant::now();
+    writer.send_wait(item(delta("first"))).await.unwrap();
+    assert_eq!(delta_text(stream.recv().await.unwrap().unwrap()), "first");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // Deltas that follow inside the window wait for its end and leave as one event.
+    writer.send_wait(item(delta("second "))).await.unwrap();
+    writer.send_wait(item(delta("third"))).await.unwrap();
+    let merged = stream.recv().await.unwrap().unwrap();
+    assert_eq!(
+        merged.event.output_delta_bytes(),
+        Some("second third".len())
+    );
+    assert_eq!(delta_text(merged), "second third");
+    let window = started.elapsed();
+    assert!(!window.is_zero());
+
+    // After an idle window the next delta is a new leading edge.
+    tokio::time::advance(window).await;
+    let resumed = tokio::time::Instant::now();
+    writer.send_wait(item(delta("fourth"))).await.unwrap();
+    assert_eq!(delta_text(stream.recv().await.unwrap().unwrap()), "fourth");
+    assert_eq!(resumed.elapsed(), Duration::ZERO);
+}
+
+/// Drain accepted output before exposing the first retained stream failure.
+#[tokio::test]
+async fn unavailable_preserves_accepted_output_and_first_failure() {
+    let (sink, mut stream, address) = fixture();
+    let publisher = sink.turn_publisher(address).unwrap();
+    publisher.start_handle().observed(1).await.unwrap();
+    sink.fail(EventDeliveryError::Observation(
+        forge_provider_api::ObservationFailure::Disconnected,
+    ));
+    publisher
+        .unavailable(
+            forge_provider_api::ProviderFailure::new(
+                forge_provider_api::ProviderOperation::TurnStart,
+                forge_provider_api::ProviderFailureKind::Runtime,
+            ),
+            None,
+        )
+        .await;
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap().event,
+        ProviderEvent::Turn {
+            event: TurnEvent::Started(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        stream.recv().await,
+        Err(EventDeliveryError::Observation(
+            forge_provider_api::ObservationFailure::Disconnected
+        ))
+    ));
+}

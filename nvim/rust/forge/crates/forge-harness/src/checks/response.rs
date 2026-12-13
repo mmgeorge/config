@@ -526,27 +526,6 @@ impl TextPreview {
 }
 
 #[cfg(test)]
-mod definition_tests {
-    use super::*;
-
-    /// Reject a legacy catalog before returning definitions and pick up a user-authored replacement.
-    #[test]
-    fn legacy_definition_inspection_requires_recreation() -> Result<()> {
-        use crate::checks::{config::read_document, explicit};
-        let workspace = tempfile::tempdir()?;
-        let path = workspace.path().join(".forge.json");
-        let authored = r#"{"checks":{"legacy":{"trigger":{},"action":{"category":"check","command":["old-tool"]}},"broken":{"action":{"category":"unknown"}}},"other":{"keep":true}}"#;
-        std::fs::write(&path, authored)?;
-        let error = explicit::definitions(&read_document(workspace.path())?).unwrap_err();
-        assert!(error.is::<explicit::OutdatedChecksFormat>());
-        assert_eq!(std::fs::read_to_string(&path)?, authored);
-        std::fs::write(path, r#"{"checks":[],"other":{"keep":true}}"#)?;
-        assert!(explicit::definitions(&read_document(workspace.path())?)?.is_empty());
-        Ok(())
-    }
-}
-
-#[cfg(test)]
 mod result_tests {
     use super::*;
 

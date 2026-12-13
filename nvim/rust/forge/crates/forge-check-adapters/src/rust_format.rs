@@ -283,64 +283,7 @@ fn report(events: &mut FormatSink, path: String, status: FormatStatus) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::super::AdapterProcesses;
     use super::*;
-    use forge_checks::CheckState;
-    use tokio::{sync::watch, time::Instant};
-
-    /// Exercise the pinned rustfmt against a module root and an unselected child.
-    #[tokio::test]
-    async fn scoped_check_and_apply_do_not_walk_child_modules() -> anyhow::Result<()> {
-        let fixture = tempfile::tempdir()?;
-        let workspace = dunce::canonicalize(fixture.path())?;
-        fs::write(
-            workspace.join("rust-toolchain.toml"),
-            include_str!("../../../rust-toolchain.toml"),
-        )?;
-        let root = fixture.path().join("lib.rs");
-        let child = fixture.path().join("child.rs");
-        let original = "mod child;\nfn root( ){ }\n";
-        let child_source = "fn child( ){ }\n";
-        fs::write(&root, original)?;
-        fs::write(&child, child_source)?;
-        let selection = PathSelection {
-            paths: vec!["lib.rs".into()],
-        };
-        let (_cancel, receiver) = watch::channel(false);
-        let processes = AdapterProcesses::new(
-            forge_checks::CheckCategory::Format,
-            receiver,
-            Instant::now() + std::time::Duration::from_secs(10),
-            fixture.path().join("format.log"),
-        );
-        let context = AdapterContext {
-            workspace: &workspace,
-            directory: &workspace,
-            processes: &processes,
-            scratch: fixture.path(),
-        };
-        let adapter = RustFormatAdapter::new(RustFormatOptions::default());
-
-        let mut events = FormatSink::new(FormatOperation::Check, selection.clone())?;
-        let exit = adapter.check(&context, &selection, &mut events).await?;
-        let result = events.finish(Some(exit), false);
-        assert_eq!(result.state(), CheckState::Failed);
-        assert_eq!(result.files.len(), 1);
-        assert_eq!(result.files[0].status, Some(FormatStatus::Unformatted));
-        assert_eq!(fs::read_to_string(&root)?, original);
-        assert_eq!(fs::read_to_string(&child)?, child_source);
-
-        let mut events = FormatSink::new(FormatOperation::Apply, selection.clone())?;
-        let exit = adapter.apply(&context, &selection, &mut events).await?;
-        let result = events.finish(Some(exit), false);
-        assert_eq!(result.state(), CheckState::Passed);
-        assert_eq!(result.files.len(), 1);
-        assert_eq!(result.files[0].path, selection.paths[0]);
-        assert_eq!(result.files[0].status, Some(FormatStatus::Changed));
-        assert_eq!(fs::read_to_string(&root)?, "mod child;\nfn root() {}\n");
-        assert_eq!(fs::read_to_string(&child)?, child_source);
-        Ok(())
-    }
 
     /// Reject stale bytes instead of replacing a more recent edit.
     #[test]

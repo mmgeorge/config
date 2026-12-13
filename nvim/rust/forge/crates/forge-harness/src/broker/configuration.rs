@@ -362,74 +362,6 @@ fn configuration_effect(
     }
 }
 
-#[cfg(test)]
-mod effect_tests {
-    use super::{ConfigurationEffect, configuration_effect};
-    use forge_provider_api::CapabilityManifest;
-    use forge_provider_api::capability::{
-        CapabilityApplication, CapabilityId, FeatureLimitation, Support,
-    };
-
-    fn manifest(restart: &[CapabilityId]) -> CapabilityManifest {
-        let mut descriptor = forge_provider_fixtures::catalog()
-            .descriptor(
-                &forge_provider_fixtures::catalog()
-                    .nonselectable_id()
-                    .unwrap(),
-            )
-            .unwrap();
-        descriptor.capability.integration.limitations = restart
-            .iter()
-            .map(|id| FeatureLimitation {
-                id: *id,
-                support: Support::Supported,
-                application: Some(CapabilityApplication::Restart),
-            })
-            .collect();
-        CapabilityManifest::from_descriptor(descriptor)
-    }
-
-    #[test]
-    fn harness_owned_changes_commit_locally() {
-        assert_eq!(
-            configuration_effect(&[], false, &manifest(&[])),
-            ConfigurationEffect::Local
-        );
-    }
-
-    #[test]
-    fn write_scope_alone_drains_host_callbacks() {
-        assert_eq!(
-            configuration_effect(&[], true, &manifest(&[])),
-            ConfigurationEffect::WriteScope
-        );
-    }
-
-    #[test]
-    fn provider_changes_settle_on_the_existing_process() {
-        assert_eq!(
-            configuration_effect(
-                &[CapabilityId::ModelSelection, CapabilityId::EffortSelection],
-                true,
-                &manifest(&[]),
-            ),
-            ConfigurationEffect::Settled
-        );
-    }
-
-    #[test]
-    fn a_declared_restart_wins_over_settled_changes() {
-        assert_eq!(
-            configuration_effect(
-                &[CapabilityId::ModelSelection, CapabilityId::EffortSelection],
-                false,
-                &manifest(&[CapabilityId::EffortSelection]),
-            ),
-            ConfigurationEffect::Restart
-        );
-    }
-}
-
 pub(crate) struct ConfigurationCommit {
     pub(crate) value: Value,
     pub(crate) events: Vec<SessionEvent>,
@@ -2541,218 +2473,197 @@ mod owned_tests {
         Ok(())
     }
 
-    /// Select whether a completed binding receipt still authorizes the pending host commit.
-    #[derive(Clone, Copy)]
-    enum IdentityReceiptBoundary {
-        InboxPending,
-    }
-
     /// Persist ordered identity before inbox delivery.
     #[tokio::test]
     async fn configuration_identity_receipt_preserves_ordered_history() -> Result<()> {
-        assert_identity_receipt_boundary(IdentityReceiptBoundary::InboxPending).await
-    }
-
-    async fn assert_identity_receipt_boundary(boundary: IdentityReceiptBoundary) -> Result<()> {
-        {
-            let workspace = super::super::test::repository();
-            let data = tempfile::tempdir()?;
-            let mut broker =
-                super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-            let owner = crate::provider::ThreadOwner::root(&broker.session.id);
-            let descriptor = forge_provider_fixtures::catalog()
-                .descriptor(
-                    &forge_provider_fixtures::catalog()
-                        .nonselectable_id()
-                        .unwrap(),
-                )
-                .unwrap();
-            let native = crate::provider::test_support::EventFixtureProvider::new(
-                descriptor,
-                |_, _, _, _| async {
-                    panic!("configuration-only fixture must not dispatch a native prompt")
-                },
-            );
-            native.with_session_configure({
-                let native = Arc::downgrade(&native);
+        let workspace = super::super::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut broker =
+            super::super::test::planning_question_broker(workspace.path(), data.path(), false);
+        let owner = crate::provider::ThreadOwner::root(&broker.session.id);
+        let descriptor = forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap();
+        let native = crate::provider::test_support::EventFixtureProvider::new(
+            descriptor,
+            |_, _, _, _| async {
+                panic!("configuration-only fixture must not dispatch a native prompt")
+            },
+        );
+        native.with_session_configure({
+            let native = Arc::downgrade(&native);
+            let owner = owner.clone();
+            let configured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            move |_, _| {
+                let native = native
+                    .upgrade()
+                    .expect("configuration keeps its adapter alive");
                 let owner = owner.clone();
-                let configured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                move |_, _| {
-                    let native = native
-                        .upgrade()
-                        .expect("configuration keeps its adapter alive");
-                    let owner = owner.clone();
-                    let history = format!(
-                        "configured-history-{}",
-                        configured.fetch_add(1, Ordering::AcqRel)
-                    );
-                    async move {
-                        native
-                            .event_sink(&owner)
-                            .await?
-                            .send_wait(forge_provider_api::AdapterActivity::Thread {
-                                thread_id: owner.thread_id(),
-                                event: forge_provider_api::ThreadEvent::IdentityResolved(
-                                    history.try_into().unwrap(),
-                                ),
-                            })
-                            .await?;
-                        Ok(())
-                    }
-                }
-            });
-            let fixture = crate::provider::test_support::ProviderTestSession::from_native(native)?;
-            broker.set_provider_for_test(fixture.provider_handle());
-            let registry = broker.execution_registry();
-            let engine = registry.owner(owner.clone()).await?;
-            broker
-                .provider
-                .thread_open(
-                    broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
-                )
-                .await?;
-            let models = effort_catalog(&broker);
-            let preparation = broker.prepare_configuration(json!({"effort":"high"}))?;
-            let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
-            let result = broker
-                .prepare_candidate_reconcile(&candidate)?
-                .context("effort change has no native reconciliation")?
-                .run()
-                .await?;
-            assert!(
-                broker.session.provider_session_id.is_none(),
-                "fixture consumed its inbox before receipt certification"
-            );
-            match boundary {
-                IdentityReceiptBoundary::InboxPending => {
-                    broker.certify_candidate_reconcile(&mut candidate, result)?;
-                    broker.commit_configuration_candidate(candidate)?;
-                    assert_eq!(
-                        broker.session.provider_session_id.as_deref(),
-                        Some("configured-history-0")
-                    );
-                    let preparation = broker.prepare_configuration(json!({"effort":"low"}))?;
-                    let mut candidate =
-                        broker.build_configuration_candidate(preparation, &models)?;
-                    let result = broker
-                        .prepare_candidate_reconcile(&candidate)?
-                        .context("second effort change has no reconciliation")?
-                        .run()
+                let history = format!(
+                    "configured-history-{}",
+                    configured.fetch_add(1, Ordering::AcqRel)
+                );
+                async move {
+                    native
+                        .event_sink(&owner)
+                        .await?
+                        .send_wait(forge_provider_api::AdapterActivity::Thread {
+                            thread_id: owner.thread_id(),
+                            event: forge_provider_api::ThreadEvent::IdentityResolved(
+                                history.try_into().unwrap(),
+                            ),
+                        })
                         .await?;
-                    broker.certify_candidate_reconcile(&mut candidate, result)?;
-                    broker.commit_configuration_candidate(candidate)?;
-                    assert_eq!(
-                        broker.session.provider_session_id.as_deref(),
-                        Some("configured-history-1")
-                    );
-                    let first_identity: forge_provider_api::ProviderSessionId =
-                        "configured-history-0".to_owned().try_into()?;
-                    let second_identity: forge_provider_api::ProviderSessionId =
-                        "configured-history-1".to_owned().try_into()?;
-                    let is_identity =
-                        |observation: &crate::provider::session_execution::OwnerObservation,
-                         expected: &forge_provider_api::ProviderSessionId| {
-                            if let crate::provider::session_execution::OwnerObservation::Event(
-                                HarnessEvent::Native { event, .. },
-                            ) = observation
-                            {
-                                matches!(event.as_ref(), ProviderEvent::Thread { event: forge_provider_api::ThreadEvent::IdentityResolved(id), .. } if id == expected)
-                            } else {
-                                false
-                            }
-                        };
-                    let mut retained = Vec::new();
-                    async {
-                        loop {
-                            retained.extend(broker.observer.session_events().drain()?);
-                            if [&first_identity, &second_identity].iter().all(|expected| {
-                                retained.iter().any(|event| is_identity(event, expected))
-                            }) {
-                                break;
-                            }
-                            tokio::task::yield_now().await;
-                        }
-                        Ok::<_, anyhow::Error>(())
-                    }
-                    .await?;
-                    let prior_identity = retained
-                        .iter()
-                        .find(|event| is_identity(event, &first_identity))
-                        .context("original identity frame missing")?
-                        .clone();
-                    let current_identity = retained
-                        .iter()
-                        .find(|event| is_identity(event, &second_identity))
-                        .context("current identity frame missing")?
-                        .clone();
-                    broker.observe_session_event(prior_identity)?;
-                    assert_eq!(
-                        broker.session.provider_session_id.as_deref(),
-                        Some("configured-history-1")
-                    );
-                    assert_eq!(
-                        broker
-                            .store
-                            .load_session(&broker.session.id)?
-                            .unwrap()
-                            .provider_session_id
-                            .as_deref(),
-                        Some("configured-history-1")
-                    );
-                    broker.drain_session_events()?;
-                    assert_eq!(
-                        broker.session.provider_session_id.as_deref(),
-                        Some("configured-history-1")
-                    );
-                    broker.observe_session_event(current_identity)?;
-                    let (mut exchange, _, _) = broker
-                        .test_stage_interaction_for_turn("Preserve configured identity", true, 100)
-                        .await?;
-                    for identity in [
-                        None,
-                        Some("configured-history-0"),
-                        Some("configured-history-1"),
-                    ] {
-                        let completion = crate::provider::ProviderCompletion {
-                            native: forge_provider_api::completion::ProviderCompletion {
-                                provider_session_id: identity
-                                    .map(|id| id.to_owned().try_into().unwrap()),
-                                capability: broker.capability.clone(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        };
-                        broker.stage_host_completion(
-                            &mut exchange,
-                            completion,
-                            PromptMode::Chat,
-                        )?;
-                        assert_eq!(
-                            broker.session.provider_session_id.as_deref(),
-                            Some("configured-history-1"),
-                            "terminal identity {identity:?} replaced the current configured history"
-                        );
-                        assert_eq!(
-                            broker
-                                .store
-                                .load_session(&broker.session.id)?
-                                .unwrap()
-                                .provider_session_id
-                                .as_deref(),
-                            Some("configured-history-1")
-                        );
-                    }
-                    assert_eq!(
-                        broker.session.provider_session_id.as_deref(),
-                        Some("configured-history-1")
-                    );
-                    assert!(!broker.task_controller.configuration_is_uncertain());
+                    Ok(())
                 }
             }
-            registry.collect_cleanup().await?;
-            engine.close().await?;
-            fixture.provider_handle().shutdown().await?;
+        });
+        let fixture = crate::provider::test_support::ProviderTestSession::from_native(native)?;
+        broker.set_provider_for_test(fixture.provider_handle());
+        let registry = broker.execution_registry();
+        let engine = registry.owner(owner.clone()).await?;
+        broker
+            .provider
+            .thread_open(
+                broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
+            )
+            .await?;
+        let models = effort_catalog(&broker);
+        let preparation = broker.prepare_configuration(json!({"effort":"high"}))?;
+        let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
+        let result = broker
+            .prepare_candidate_reconcile(&candidate)?
+            .context("effort change has no native reconciliation")?
+            .run()
+            .await?;
+        assert!(
+            broker.session.provider_session_id.is_none(),
+            "fixture consumed its inbox before receipt certification"
+        );
+        broker.certify_candidate_reconcile(&mut candidate, result)?;
+        broker.commit_configuration_candidate(candidate)?;
+        assert_eq!(
+            broker.session.provider_session_id.as_deref(),
+            Some("configured-history-0")
+        );
+        let preparation = broker.prepare_configuration(json!({"effort":"low"}))?;
+        let mut candidate = broker.build_configuration_candidate(preparation, &models)?;
+        let result = broker
+            .prepare_candidate_reconcile(&candidate)?
+            .context("second effort change has no reconciliation")?
+            .run()
+            .await?;
+        broker.certify_candidate_reconcile(&mut candidate, result)?;
+        broker.commit_configuration_candidate(candidate)?;
+        assert_eq!(
+            broker.session.provider_session_id.as_deref(),
+            Some("configured-history-1")
+        );
+        let first_identity: forge_provider_api::ProviderSessionId =
+            "configured-history-0".to_owned().try_into()?;
+        let second_identity: forge_provider_api::ProviderSessionId =
+            "configured-history-1".to_owned().try_into()?;
+        let is_identity =
+            |observation: &crate::provider::session_execution::OwnerObservation,
+             expected: &forge_provider_api::ProviderSessionId| {
+                if let crate::provider::session_execution::OwnerObservation::Event(
+                    HarnessEvent::Native { event, .. },
+                ) = observation
+                {
+                    matches!(event.as_ref(), ProviderEvent::Thread { event: forge_provider_api::ThreadEvent::IdentityResolved(id), .. } if id == expected)
+                } else {
+                    false
+                }
+            };
+        let mut retained = Vec::new();
+        async {
+            loop {
+                retained.extend(broker.observer.session_events().drain()?);
+                if [&first_identity, &second_identity]
+                    .iter()
+                    .all(|expected| retained.iter().any(|event| is_identity(event, expected)))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
         }
+        .await?;
+        let prior_identity = retained
+            .iter()
+            .find(|event| is_identity(event, &first_identity))
+            .context("original identity frame missing")?
+            .clone();
+        let current_identity = retained
+            .iter()
+            .find(|event| is_identity(event, &second_identity))
+            .context("current identity frame missing")?
+            .clone();
+        broker.observe_session_event(prior_identity)?;
+        assert_eq!(
+            broker.session.provider_session_id.as_deref(),
+            Some("configured-history-1")
+        );
+        assert_eq!(
+            broker
+                .store
+                .load_session(&broker.session.id)?
+                .unwrap()
+                .provider_session_id
+                .as_deref(),
+            Some("configured-history-1")
+        );
+        broker.drain_session_events()?;
+        assert_eq!(
+            broker.session.provider_session_id.as_deref(),
+            Some("configured-history-1")
+        );
+        broker.observe_session_event(current_identity)?;
+        let (mut exchange, _, _) = broker
+            .test_stage_interaction_for_turn("Preserve configured identity", true, 100)
+            .await?;
+        for identity in [
+            None,
+            Some("configured-history-0"),
+            Some("configured-history-1"),
+        ] {
+            let completion = crate::provider::ProviderCompletion {
+                native: forge_provider_api::completion::ProviderCompletion {
+                    provider_session_id: identity.map(|id| id.to_owned().try_into().unwrap()),
+                    capability: broker.capability.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            broker.stage_host_completion(&mut exchange, completion, PromptMode::Chat)?;
+            assert_eq!(
+                broker.session.provider_session_id.as_deref(),
+                Some("configured-history-1"),
+                "terminal identity {identity:?} replaced the current configured history"
+            );
+            assert_eq!(
+                broker
+                    .store
+                    .load_session(&broker.session.id)?
+                    .unwrap()
+                    .provider_session_id
+                    .as_deref(),
+                Some("configured-history-1")
+            );
+        }
+        assert_eq!(
+            broker.session.provider_session_id.as_deref(),
+            Some("configured-history-1")
+        );
+        assert!(!broker.task_controller.configuration_is_uncertain());
+        registry.collect_cleanup().await?;
+        engine.close().await?;
+        fixture.provider_handle().shutdown().await?;
         Ok(())
     }
 

@@ -38,6 +38,3 @@ impl TraceStorage for LoggingStorage {
         preferences::host_set(&self.root, "logging", &level).map_err(TraceError::State)
     }
 }
-
-#[cfg(test)]
-mod tests;

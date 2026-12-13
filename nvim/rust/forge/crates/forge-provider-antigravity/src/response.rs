@@ -131,34 +131,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The cache can account for more tokens than all the new input combined.
-    #[test]
-    fn cached_reads_are_included_once_in_turn_input() {
-        let usage = super::NativePromptUsage::parse(&json!({"usage":{
-            "inputTokens":110731,"cachedReadTokens":265687,"outputTokens":4494,
-            "thoughtTokens":2587,"totalTokens":380912
-        }}))
-        .unwrap()
-        .tokens();
-        assert_eq!(usage.input, Some(376418));
-        assert_eq!(usage.cached_input, Some(265687));
-        assert_eq!(usage.output, Some(4494));
-    }
-
-    /// Map Antigravity's turn-ending counts and treat a handoff reply as reporting none.
+    /// Include cached reads once even when they exceed fresh input, and omit usage on handoff.
     #[test]
     fn prompt_reply_usage_maps_antigravity_counts() {
         let reply = json!({"stopReason":"end_turn","usage":{
-            "inputTokens":16290,"outputTokens":3756,"cachedReadTokens":12485,
-            "cachedWriteTokens":0,"thoughtTokens":2467,"totalTokens":32531}});
+            "inputTokens":110731,"cachedReadTokens":265687,"outputTokens":4494,
+            "cachedWriteTokens":0,"thoughtTokens":2587,"totalTokens":380912}});
         let end = NativePromptEnd::parse(&reply, 1, 0).unwrap();
         assert_eq!(
             end.usage().map(NativePromptUsage::tokens),
             Some(forge_provider_api::usage::TokenUsage {
-                input: Some(28775),
-                cached_input: Some(12485),
-                reasoning: Some(2467),
-                output: Some(3756),
+                input: Some(376418),
+                cached_input: Some(265687),
+                reasoning: Some(2587),
+                output: Some(4494),
             })
         );
         let partial = json!({"stopReason":"end_turn","usage":{"outputTokens":7}});

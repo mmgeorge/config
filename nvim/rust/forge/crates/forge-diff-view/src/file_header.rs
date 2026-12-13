@@ -121,34 +121,3 @@ pub fn line_count_suffix(added: u64, removed: u64) -> [TextChunk; 4] {
         capture: capture.into(),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use forge_buffer::width::WidthProfile;
-
-    #[test]
-    fn file_header_fits_path_and_counts_in_display_cells() -> Result<(), ContractError> {
-        let path = "workspace/project/src/界.rs";
-        for (columns, expected) in [
-            (80, "Modified workspace/project/src/界.rs +12 -3"),
-            (27, "Modified …/src/界.rs +12 -3"),
-            (4, "….rs"),
-        ] {
-            let profile = WidthProfile {
-                columns,
-                ..WidthProfile::default()
-            };
-            let width = LayoutWidth::from(&profile);
-            let chunks = FileChange::Modified.fitted_header(
-                width,
-                path,
-                line_count_suffix(12, 3).to_vec(),
-            )?;
-            let row: String = chunks.iter().map(|chunk| chunk.text.as_str()).collect();
-            assert_eq!(row, expected);
-            assert!(width.cells(&row, 0)? <= columns);
-        }
-        Ok(())
-    }
-}

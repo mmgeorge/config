@@ -265,6 +265,21 @@ mod tests {
         assert!(definition.contains("run_command"));
         assert!(!definition.contains("schedule"));
         assert!(!second.path().join("config/mcp_config.json").exists());
+
+        let temporary = antigravity(root.path(), &[], &SessionHistory::Temporary).unwrap();
+        let temporary_path = temporary.path().to_owned();
+        let temporary_history = temporary_path.join("antigravity-cli");
+        std::fs::create_dir_all(&temporary_history).unwrap();
+        assert!(!temporary.path().join(history).exists());
+        std::fs::write(temporary_history.join("generated-history"), "temporary").unwrap();
+        assert!(
+            !second
+                .path()
+                .join("antigravity-cli/generated-history")
+                .exists()
+        );
+        drop(temporary);
+        assert!(!temporary_path.exists());
     }
 
     /// Stage enabled entrypoints, suppress native namesakes, and preserve original bundle paths.
@@ -352,28 +367,6 @@ mod tests {
             std::fs::read_to_string(workspace_skill).unwrap(),
             "different workspace skill"
         );
-    }
-
-    /// Remove temporary native history with its profile and keep it out of durable history.
-    #[test]
-    fn temporary_antigravity_profile_history_is_collected() {
-        let root = tempfile::tempdir().unwrap();
-        let durable =
-            antigravity(root.path(), &[], &SessionHistory::Durable { resume: None }).unwrap();
-        let temporary = antigravity(root.path(), &[], &SessionHistory::Temporary).unwrap();
-        let temporary_path = temporary.path().to_owned();
-        let temporary_history = temporary_path.join("antigravity-cli");
-        std::fs::create_dir_all(&temporary_history).unwrap();
-        std::fs::write(temporary_history.join("generated-history"), "temporary").unwrap();
-
-        assert!(
-            !durable
-                .path()
-                .join("antigravity-cli/generated-history")
-                .exists()
-        );
-        drop(temporary);
-        assert!(!temporary_path.exists());
     }
 
     /// Keep native settings snapshots independent of user files and shared native history.

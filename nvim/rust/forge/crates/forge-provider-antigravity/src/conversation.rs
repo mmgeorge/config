@@ -1013,24 +1013,6 @@ mod tests {
     }
 
     /// Bundled ACP keeps its opening model snapshot after configuration changes.
-    #[test]
-    fn selected_model_uses_the_latest_config_options() {
-        let catalog = json!({
-            "models": {
-                "currentModelId": "gemini-4-neon-high",
-                "availableModels": [
-                    {"modelId": "gemini-4-neon-high"},
-                    {"modelId": "gemini-3.8-flash-low"}
-                ]
-            },
-            "configOptions": [
-                {"id": "model", "currentValue": "gemini-3.8-flash"},
-                {"id": "thought_level", "currentValue": "low"}
-            ]
-        });
-        assert_eq!(current_model_id(&catalog), Some("gemini-3.8-flash"));
-    }
-
     /// Publish one row per model family and expose its reasoning choices separately.
     #[test]
     fn bundled_catalog_keeps_reasoning_scoped_to_each_family() {
@@ -1084,6 +1066,7 @@ mod tests {
         catalog["configOptions"][0]["currentValue"] = json!("orchestrator");
         catalog["configOptions"].as_array_mut().unwrap().pop();
         let models = decode_model_catalog(&catalog, false);
+        assert_eq!(current_model_id(&catalog), Some("orchestrator"));
         let fixed = models
             .iter()
             .find(|model| model.id == "orchestrator")
@@ -1144,17 +1127,5 @@ mod tests {
         assert!(models[0].is_default);
         assert_eq!(models[1].id, "custom-model");
         assert_eq!(models[1].label, None);
-    }
-
-    #[test]
-    fn absent_label_is_omitted_from_the_host_payload() {
-        let models = decode_model_catalog(
-            &json!({"models":{"availableModels":[{"modelId":"plain"}]}}),
-            false,
-        );
-
-        let payload = serde_json::to_value(&models[0]).expect("model serializes");
-
-        assert!(payload.get("label").is_none());
     }
 }

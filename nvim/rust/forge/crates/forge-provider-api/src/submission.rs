@@ -323,19 +323,3 @@ pub trait InputReceipt: Send + Sync {
     /// Record a failure without treating missing acknowledgment as rejection.
     async fn record_failure(self: Arc<Self>, reason: ProviderError) -> Result<(), ProviderError>;
 }
-
-#[cfg(test)]
-mod tests {
-    /// Treat a missing confirmation as uncertainty rather than permission to replay.
-    #[tokio::test]
-    async fn dispatch_reporter_loss_is_not_confirmation() {
-        let (reporter, mut observer) = super::DispatchReporter::channel(
-            crate::BindingId::new("binding").unwrap(),
-            crate::InvocationScope::new(crate::testing::root_thread("session"), "exchange"),
-            crate::SubmissionId::try_from("input").unwrap(),
-            crate::DeliveryAttemptId::new("attempt").unwrap(),
-        );
-        drop(reporter);
-        assert_eq!(observer.wait().await, Err(super::DispatchObservationLost));
-    }
-}

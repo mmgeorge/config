@@ -441,23 +441,11 @@ mod tests {
             .collect())
     }
 
-    /// An acceptance that installs the Execute task says execution started.
+    /// Only the first approval starts execution. Revision approval must not repeat the start.
     #[test]
-    fn an_acceptance_that_starts_execution_says_so() -> Result<()> {
-        let rows = acceptance_rows(false)?;
-        assert_eq!(rows, ["Approved plan entered execution"]);
-        Ok(())
-    }
-
-    /// A revision accepted while its execution runs leaves no "entered execution" row.
-    ///
-    /// The execution was already running, so the row repeated the start and, recorded at the
-    /// session level, was drawn after the whole Resolve exchange; the revision's own lifecycle
-    /// row records the acceptance where it happened.
-    #[test]
-    fn a_revision_accepted_during_execution_adds_no_entered_execution_row() -> Result<()> {
-        let rows = acceptance_rows(true)?;
-        assert!(rows.is_empty(), "{rows:?}");
+    fn approval_announces_execution_only_when_installing_the_task() -> Result<()> {
+        assert_eq!(acceptance_rows(false)?, ["Approved plan entered execution"]);
+        assert!(acceptance_rows(true)?.is_empty());
         Ok(())
     }
 }

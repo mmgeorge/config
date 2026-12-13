@@ -232,11 +232,19 @@ mod tests {
 
     #[test]
     fn provider_error_message_keeps_the_command_code() {
-        use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+        use forge_provider_api::{
+            ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+        };
 
         for (operation, code) in [
-            (ProviderOperation::TurnStart, "input_send_observation_failed"),
-            (ProviderOperation::ThreadConfigure, "configuration_reconciliation_failed"),
+            (
+                ProviderOperation::TurnStart,
+                "input_send_observation_failed",
+            ),
+            (
+                ProviderOperation::ThreadConfigure,
+                "configuration_reconciliation_failed",
+            ),
         ] {
             let error = ProviderError::from_failure(
                 ProviderFailure::new(operation, ProviderFailureKind::Unknown),
@@ -287,10 +295,9 @@ mod tests {
         ));
     }
 
-    /// Contention that rolled the outcome back is a retryable failure, not unknown state that
-    /// would close the command queue for the session's lifetime.
+    /// Only a confirmed rollback makes a busy write safe to retry.
     #[test]
-    fn rolled_back_contention_finishes_the_command_as_busy() {
+    fn storage_failures_distinguish_retryable_contention_from_uncertain_delivery() {
         assert!(matches!(
             OperationFailure::Domain(busy()).into_stopped_command("task"),
             StoppedCommand::Failed(super::super::command::CommandFailure::StorageBusy)
@@ -299,11 +306,6 @@ mod tests {
             OperationFailure::Domain(busy()).storage_cause(),
             Some("sqlite_busy")
         );
-    }
-
-    /// A busy write after the host half committed leaves the outcome uncommitted for recovery.
-    #[test]
-    fn contention_with_uncertain_delivery_stays_uncommitted() {
         let error = busy().context(crate::provider::ProviderError::MutationUnconfirmed);
         assert!(matches!(
             OperationFailure::Domain(error).into_stopped_command("task"),

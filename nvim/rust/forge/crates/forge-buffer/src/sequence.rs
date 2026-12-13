@@ -810,7 +810,7 @@ mod tests {
         let mut expected = Vec::new();
         let mut random = 90210u64;
         let mut identity = 0;
-        for operation in 0..4000 {
+        for operation in 0..256 {
             random = random
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);

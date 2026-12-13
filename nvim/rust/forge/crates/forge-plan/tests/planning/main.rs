@@ -1,3 +1,7 @@
+mod deadline;
+mod references;
+mod transitions;
+
 use anyhow::Result;
 use forge_plan::PlanFlowEdge;
 mod flow_edge_tests {

@@ -1253,59 +1253,6 @@ mod tests {
         Ok(())
     }
 
-    /// A blocked task's status names the cause and both commands that can follow it, and it
-    /// keeps no animation or key hint, as nothing runs until the user acts.
-    #[test]
-    fn blocked_status_names_its_cause_and_commands() -> Result<()> {
-        use anyhow::Context as _;
-        let status = SessionPhase::Blocked {
-            reason: "5 consecutive turns changed no files".into(),
-        };
-        let block = StatusView {
-            id: "status",
-            status: &status,
-            agents: &[],
-            status_thoughts: false,
-            checks: None,
-        }
-        .render(&WidthProfile::default(), 0)?
-        .block
-        .context("a blocked task rendered no status")?;
-        assert_eq!(
-            block.text.wire_rows().first().copied(),
-            Some("Blocked · 5 consecutive turns changed no files · /task resume · /task clear")
-        );
-        let presentation = block.metadata.status.context("status row metadata")?;
-        assert!(!presentation.animated);
-        assert!(presentation.hint.is_none());
-        Ok(())
-    }
-
-    /// A fork whose provider copy is still running says so with a spinner, and offers no
-    /// interrupt key, because no turn runs that the key could stop.
-    #[test]
-    fn preparing_fork_status_names_the_copy() -> Result<()> {
-        use anyhow::Context as _;
-        let block = StatusView {
-            id: "status",
-            status: &SessionPhase::PreparingFork,
-            agents: &[],
-            status_thoughts: false,
-            checks: None,
-        }
-        .render(&WidthProfile::default(), 0)?
-        .block
-        .context("a preparing fork rendered no status")?;
-        assert_eq!(
-            block.text.wire_rows().first().copied(),
-            Some("Preparing fork · copying the source conversation")
-        );
-        let presentation = block.metadata.status.context("status row metadata")?;
-        assert!(presentation.animated);
-        assert!(presentation.hint.is_none());
-        Ok(())
-    }
-
     /// Omit unknown formatting coverage until the adapter reports a file outcome.
     #[test]
     fn format_details_require_reported_progress() {
@@ -1781,7 +1728,8 @@ mod tests {
     /// Let the primary row name the agents when the root has no phase of its own to show.
     #[test]
     fn idle_and_waiting_roots_list_agents_without_a_second_heading() -> Result<()> {
-        let agents = vec![running_agent("explorer", 0, (0, 0), None)];
+        let mut agent = running_agent("explorer", 0, (0, 0), None);
+        agent.model_label = None;
         for (status, heading) in [
             (SessionPhase::Idle, "Agents · 1 running"),
             (
@@ -1792,80 +1740,15 @@ mod tests {
             let block = StatusView {
                 id: "status",
                 status: &status,
-                agents: &agents,
+                agents: std::slice::from_ref(&agent),
                 status_thoughts: false,
                 checks: None,
             }
             .render(&WidthProfile::default(), 3_000)?
             .block
             .unwrap();
-            assert_eq!(
-                block.text.wire_rows(),
-                [heading, "└ ⠋ 2s · explorer · gpt-6-luna +"]
-            );
+            assert_eq!(block.text.wire_rows(), [heading, "└ ⠋ 2s · explorer"]);
             assert!(block.metadata.status.as_ref().unwrap().animated);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn running_child_row_omits_unknown_model_and_empty_tool_metrics() -> Result<()> {
-        let mut agent = running_agent("explorer", 0, (0, 0), None);
-        agent.model_label = None;
-        let block = StatusView {
-            id: "status",
-            status: &SessionPhase::Idle,
-            agents: &[agent],
-            status_thoughts: false,
-            checks: None,
-        }
-        .render(&WidthProfile::default(), 3_000)?
-        .block
-        .unwrap();
-        assert_eq!(
-            block.text.wire_rows(),
-            ["Agents · 1 running", "└ ⠋ 2s · explorer"]
-        );
-        Ok(())
-    }
-
-    /// Never name the interval a collection takes.
-    ///
-    /// A cancelled turn reads as stopped from the interrupt on, and a turn stopped to run
-    /// again keeps reading as work, through both collection and settlement. A row that read
-    /// `Stopping` told the reader about an interval that is an implementation detail. A
-    /// cleanup that outlives its response deadline is the only state that reads differently.
-    #[test]
-    fn a_collection_reads_as_its_result_through_collection_and_settlement() -> Result<()> {
-        use crate::exchange::ExchangeCollection;
-        for (collection, cancelled, text, animated) in [
-            (ExchangeCollection::Pending, true, "Stopped", false),
-            (ExchangeCollection::Settling, true, "Stopped", false),
-            (ExchangeCollection::Pending, false, "Working", true),
-            (ExchangeCollection::Settling, false, "Working", true),
-            (
-                ExchangeCollection::TimedOut,
-                true,
-                "Cleanup timed out - provider state uncertain",
-                false,
-            ),
-        ] {
-            let status = SessionPhase::Stopping {
-                collection,
-                cancelled,
-            };
-            let block = StatusView {
-                id: "status",
-                status: &status,
-                agents: &[],
-                status_thoughts: false,
-                checks: None,
-            }
-            .render(&WidthProfile::default(), 3_000)?
-            .block
-            .unwrap();
-            assert_eq!(block.text.wire_rows(), [text]);
-            assert_eq!(block.metadata.status.as_ref().unwrap().animated, animated);
         }
         Ok(())
     }

@@ -7,8 +7,6 @@ pub mod model;
 pub mod planned;
 mod verification;
 
-#[cfg(test)]
-use forge_checks::CheckScope;
 use forge_checks::{
     CheckCategory, CheckConfig, CheckDefinition, CheckOperation, CheckOverrides, CheckPurpose,
     CheckSelection, CheckState, ConfigSnapshot, LiveCheckOutput, explicit, invocation,

@@ -1,3 +1,7 @@
+mod configuration;
+mod discovery;
+mod selection;
+
 use anyhow::Result;
 use forge_checks::explicit::{
     CaseAddress, Definition, Invocation, Operation, OutdatedChecksFormat, Selector, definitions,

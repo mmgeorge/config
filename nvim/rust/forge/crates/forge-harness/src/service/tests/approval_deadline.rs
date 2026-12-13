@@ -834,24 +834,15 @@ async fn steer_reaches_the_turn_while_a_tool_awaits_approval() -> Result<()> {
     teardown
 }
 
-/// Switching to Allow while an approval waits approves that request without stopping the turn.
-///
-/// The approval mode is Harness policy; no adapter configures it natively. Changing it used to
-/// stop the provider and reconfigure it: the pending request was rejected, the streamed turn was
-/// discarded, and the provider ran the turn again.
+/// Changing the approval mode must resolve the waiting request without restarting the turn.
 #[tokio::test(start_paused = true)]
-async fn allowing_a_pending_approval_approves_it_without_stopping_the_turn() -> Result<()> {
+async fn pending_approval_follows_the_new_mode_without_restarting() -> Result<()> {
     let (response, _) = decide_pending_approval_by_mode("allow").await?;
     ensure!(
         matches!(response, PermissionResponse::Allow),
         "switching to Allow did not approve the pending request: {response:?}"
     );
-    Ok(())
-}
 
-/// Switching to Deny rejects a pending request with the reason a new request gets under Deny.
-#[tokio::test(start_paused = true)]
-async fn denying_a_pending_approval_rejects_it_with_the_mode_reason() -> Result<()> {
     let (response, resolution) = decide_pending_approval_by_mode("deny").await?;
     let PermissionResponse::Deny {
         reason: Some(reason),

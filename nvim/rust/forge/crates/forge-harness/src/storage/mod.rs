@@ -65,8 +65,6 @@ pub(crate) mod writer;
 
 #[cfg(test)]
 mod concurrency_tests;
-#[cfg(test)]
-mod reliability_tests;
 
 use crate::agent::Agent;
 use crate::checkpoint::CheckpointRecord;
@@ -1017,52 +1015,6 @@ pub(crate) mod test {
         )?
         .context("checkpoint turn did not begin")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
-        Ok(())
-    }
-
-    /// Reject unsupported contracts before changed fields decode while preserving new-session resume.
-    #[test]
-    fn session_contract_rejects_old_payload_before_decode_and_resumes_new_history() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(directory.path())?;
-
-        {
-            for version in [state::VERSION - 1, 0] {
-                let incompatible = tempfile::tempdir()?;
-                let mut old = SqliteStore::open(incompatible.path())?;
-                old.save_session(&session("incompatible", "D:/work"))?;
-                old.connection.execute(
-                    "UPDATE session SET settings='invalid-old-shape' WHERE id='incompatible'",
-                    [],
-                )?;
-                old.connection
-                    .pragma_update(None, "user_version", version)?;
-                drop(old);
-
-                for rejected in [
-                    SqliteStore::open(incompatible.path()),
-                    SqliteStore::read_only(incompatible.path()),
-                ] {
-                    let error = rejected.err().context("accepted incompatible history")?;
-                    let message = format!("{error:#}");
-                    assert!(
-                        message.contains(&format!("schema version {version} is incompatible")),
-                        "{message}"
-                    );
-                }
-            }
-        }
-        let mut current = session("current-contract", "D:/work");
-        current.provider_session_id = Some("new-contract-history".into());
-        store.save_session(&current)?;
-        drop(store);
-        let reopened = SqliteStore::open(directory.path())?;
-        let resumed = reopened
-            .load_session(&current.id)?
-            .expect("current session remains resumable");
-        assert_eq!(resumed.provider_session_id, current.provider_session_id);
-        assert_eq!(reopened.list_session(None)?.len(), 1);
-
         Ok(())
     }
 

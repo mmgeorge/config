@@ -515,16 +515,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    #[ignore]
-    fn cross_process_lock_child() {
-        let directory = std::env::var_os("FORGE_TEST_RECOVERY_ROOT").unwrap();
-        let expected_busy = std::env::var_os("FORGE_TEST_RECOVERY_BUSY").is_some();
-        let store = RecoveryStore::new(directory.into()).unwrap();
-        let outcome = store.resume(&resource(1), "operation-1");
-        assert_eq!(outcome.is_err(), expected_busy);
-    }
-
     fn store(directory: &tempfile::TempDir) -> RecoveryStore {
         RecoveryStore::new(directory.path().join("forge/recovery/github/v1")).unwrap()
     }
@@ -576,33 +566,6 @@ mod tests {
                 .acknowledge("operation-1")
                 .is_err()
         );
-    }
-
-    #[test]
-    fn cache_deletion_cannot_remove_uncertain_captured_text() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = store(&directory);
-        let cache = directory
-            .path()
-            .join("forge/github/github.com/repos/owner/repo");
-        fs::create_dir_all(&cache).unwrap();
-        fs::write(cache.join("review.json"), "draft").unwrap();
-        let mut lease = store.prepare(resource(1), capture("operation-1")).unwrap();
-        lease.dispatch_possible().unwrap();
-        lease
-            .settle(RecoveryPhase::OutcomeUnknown {
-                diagnostic: "connection ended after dispatch".into(),
-            })
-            .unwrap();
-        drop(lease);
-        fs::remove_file(cache.join("review.json")).unwrap();
-        fs::remove_dir(cache).unwrap();
-        let restored = store.inspect(&resource(1)).unwrap().unwrap();
-        assert_eq!(restored.capture.submitted["body"], "captured raw text\r\n");
-        assert!(matches!(
-            restored.state,
-            RecoveryPhase::OutcomeUnknown { .. }
-        ));
     }
 
     #[test]

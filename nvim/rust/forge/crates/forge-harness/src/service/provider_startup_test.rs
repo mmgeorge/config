@@ -1,33 +1,24 @@
 use super::*;
-use crate::provider::ScopeOwner;
 use crate::provider::test_support::ProviderTestSession;
 use crate::storage::test::retain_resume_checkpoint;
 use forge_provider_api::{
     ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
-    events::{self, ProviderEventSink},
     provider::Provider,
-    session::{BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest},
-    terminal::TerminalInventory,
+    session::{BindingId, InputAcceptance, PromptRequest, SessionRequest},
 };
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex as StandardMutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex as StandardMutex,
+    atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::Mutex;
 
 const MISSING_THREAD_MESSAGE: &str = "Thread missing-provider-thread is unavailable\nOwner α";
 
+/// Refuse missing history or keep an opening provisional until shutdown collects it.
+#[derive(Default)]
 struct StartupProvider {
     entered: Notify,
-    release: tokio::sync::Semaphore,
     calls: AtomicUsize,
     request: StandardMutex<Vec<SessionRequest>>,
-    fail: bool,
-    starting: AtomicBool,
-    sinks: Mutex<HashMap<BindingId, ProviderEventSink>>,
     provisional: bool,
     pending_open: StandardMutex<
         Option<(
@@ -83,70 +74,23 @@ impl Provider for StartupProvider {
         context.check_admission(ProviderOperation::ThreadOpen)?;
         self.calls.fetch_add(1, Ordering::AcqRel);
         self.request.lock().unwrap().push(request.clone());
-        self.starting.store(true, Ordering::Release);
-        self.entered.notify_one();
-        tokio::select! {
-            permit = self.release.acquire() => permit.map_err(|_| ProviderError::Cancelled)?.forget(),
-            interruption = context.interrupted() => {
-                if self.provisional {
-                    return Err(provisional_open_cancellation());
-                }
-                self.starting.store(false, Ordering::Release);
-                return Err(interruption.failure(ProviderOperation::ThreadOpen, forge_provider_api::ProviderPhase::Preparation, forge_provider_api::FailureDisposition::Unchanged));
-            }
+        if self.provisional {
+            self.entered.notify_one();
+            let _ = context.interrupted().await;
+            return Err(provisional_open_cancellation());
         }
-        if let Err(error) = context.check_admission(ProviderOperation::ThreadOpen) {
-            self.starting.store(false, Ordering::Release);
-            return Err(error);
-        }
-        if request
-            .history
-            .resume_id()
-            .is_some_and(|id| id.as_str() == "missing-provider-thread")
-        {
-            self.starting.store(false, Ordering::Release);
-            return Err(ProviderError::from_failure(
-                ProviderFailure::new(
-                    ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::SessionMissing,
-                ),
-                Some(MISSING_THREAD_MESSAGE.into()),
-            ));
-        }
-        if self.fail {
-            self.starting.store(false, Ordering::Release);
-            return Err(startup_failure(
+        assert_eq!(
+            request.history.resume_id().map(|id| id.as_str()),
+            Some("missing-provider-thread"),
+            "startup unexpectedly tried to open fresh history"
+        );
+        Err(ProviderError::from_failure(
+            ProviderFailure::new(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Initialization,
-            ));
-        }
-        let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
-            startup_failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown)
-        })?;
-        let scope = forge_provider_api::EventScope::Binding {
-            thread_id: forge_provider_api::ThreadId::from(request.owner().clone()),
-        };
-        let (sink, stream) = events::channel(binding_id.clone(), scope);
-        self.sinks.lock().await.insert(binding_id.clone(), sink);
-        self.starting.store(false, Ordering::Release);
-        Ok(forge_provider_api::OpenedSession {
-            capabilities: forge_provider_api::capability::CapabilityManifest::from_descriptor(
-                self.descriptor(),
+                ProviderFailureKind::SessionMissing,
             ),
-            events: stream,
-            binding: SessionBinding {
-                thread_id: request.thread_id.clone(),
-                id: binding_id,
-                provider_session_id: Some(request.history.resume_id().cloned().unwrap_or_else(
-                    || {
-                        "prepared-provider-thread"
-                            .to_owned()
-                            .try_into()
-                            .expect("fixture provider ID is valid")
-                    },
-                )),
-            },
-        })
+            Some(MISSING_THREAD_MESSAGE.into()),
+        ))
     }
 
     async fn turn_start(
@@ -176,11 +120,9 @@ impl Provider for StartupProvider {
     async fn thread_close(
         &self,
         context: forge_provider_api::OperationContext,
-        binding: &BindingId,
+        _: &BindingId,
     ) -> std::result::Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::ThreadClose)?;
-        self.sinks.lock().await.remove(binding);
-        Ok(())
+        context.check_admission(ProviderOperation::ThreadClose)
     }
     async fn thread_terminate_opening(
         &self,
@@ -194,7 +136,6 @@ impl Provider for StartupProvider {
         };
         assert_eq!(&owner, thread);
         assert_eq!(&original, opening);
-        self.starting.store(false, Ordering::Release);
         self.collected_open.fetch_add(1, Ordering::AcqRel);
         Ok(true)
     }
@@ -214,20 +155,7 @@ impl Provider for StartupProvider {
         &self,
         context: forge_provider_api::OperationContext,
     ) -> std::result::Result<(), ProviderError> {
-        context.check_admission(ProviderOperation::Shutdown)?;
-        self.sinks.lock().await.clear();
-        Ok(())
-    }
-    async fn terminal_list(
-        &self,
-        context: forge_provider_api::OperationContext,
-        _: &BindingId,
-    ) -> std::result::Result<TerminalInventory, ProviderError> {
-        context.check_admission(ProviderOperation::TerminalList)?;
-        Ok(TerminalInventory {
-            terminal: Vec::new(),
-            complete: !(self.starting.load(Ordering::Acquire)),
-        })
+        context.check_admission(ProviderOperation::Shutdown)
     }
 }
 
@@ -240,21 +168,6 @@ impl StartupProvider {
                     .expect("registry fixture identity"),
             )
             .expect("registry fixture descriptor")
-    }
-
-    fn new(fail: bool, permits: usize) -> Self {
-        Self {
-            entered: Notify::new(),
-            release: tokio::sync::Semaphore::new(permits),
-            calls: AtomicUsize::new(0),
-            request: StandardMutex::new(Vec::new()),
-            fail,
-            starting: AtomicBool::new(false),
-            sinks: Mutex::new(HashMap::new()),
-            provisional: false,
-            pending_open: StandardMutex::new(None),
-            collected_open: AtomicUsize::new(0),
-        }
     }
 }
 
@@ -333,11 +246,6 @@ async fn assert_startup_failure(controller: &Arc<SessionController>) -> Result<(
     Ok(())
 }
 
-#[tokio::test]
-async fn provider_error_message_startup_diagnostic_retains_missing_saved_history() -> Result<()> {
-    provider_startup_retains_saved_history_case(None, true).await
-}
-
 /// Report both selected MCP sources before starting a provider for an empty session.
 #[tokio::test]
 async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
@@ -377,7 +285,7 @@ async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
         .and_then(serde_json::Value::as_str)
         .expect("fixture opened a session");
     let controller = service.registry().await?.resolve(id).await?;
-    let native = Arc::new(StartupProvider::new(false, 1));
+    let native = Arc::new(StartupProvider::default());
     let mut descriptor = native.descriptor();
     descriptor.capability.integration.resource_target = Some("copilotcli".into());
     let permission_store = Arc::new(std::sync::RwLock::new(
@@ -444,14 +352,14 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
     assert!(opened.error().is_none(), "{:?}", opened.error());
     let registry = service.registry().await?;
     let controller = registry.resolve(&session).await?;
-    let mut provider = StartupProvider::new(false, 0);
-    provider.provisional = true;
-    let provider = Arc::new(provider);
+    let provider = Arc::new(StartupProvider {
+        provisional: true,
+        ..StartupProvider::default()
+    });
     let _provider_fixture = install_startup_provider(&controller, &provider).await?;
     let (sink, _output) = forge_protocol::outbound::channel();
     service.start_provider_session(&session, &sink).await?;
     provider.entered.notified().await;
-    assert!(provider.starting.load(Ordering::Acquire));
     assert_eq!(
         provider.request.lock().unwrap()[0]
             .history
@@ -478,98 +386,78 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
     Ok(())
 }
 
-/// Run one saved-identity variant, each in its own test so it reports independently and stays
-/// within the per-test time limit.
-async fn provider_startup_retains_saved_history_case(
-    checkpoint: Option<&str>,
-    has_exchange: bool,
-) -> Result<()> {
+/// A failed resume must preserve the original thread and its saved failed exchange.
+#[tokio::test]
+async fn provider_error_message_startup_diagnostic_retains_missing_saved_history() -> Result<()> {
     use crate::exchange::{Exchange, ExchangeOutcome, ExchangeState};
 
-    {
-        let fixture = tempfile::tempdir()?;
-        let parameters = json!({
-            "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-            "client_id":"resume-fixture", "provider":{"kind":"mock","command":[]},
-        });
-        let broker = HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
-            serde_json::from_value(parameters.clone())?,
-        )?;
-        let session_id = broker.snapshot()?.session.id;
-        drop(broker);
-        let data_root = fixture.path().join("data");
-        let mut store = SqliteStore::open(&data_root)?;
-        let mut session = store.acquire_session_lease(&session_id, "resume-fixture")?;
-        session.provider_session_id = Some("missing-provider-thread".into());
-        store.save_owned_session(&session, "resume-fixture")?;
-        if let Some(checkpoint) = checkpoint {
-            retain_resume_checkpoint(&data_root, &session.id, checkpoint)?;
-        }
-        store.rename_owned_session(
-            &session.id,
-            "resume-fixture",
-            "Renamed before the first exchange",
-            None,
-            session.updated_at_ms + 1,
-        )?;
-        let exchange_id = if has_exchange {
-            let mut exchange: Exchange = serde_json::from_value(json!({
-                "id":"failed-exchange","session_id":session.id,"agent_id":session.primary_agent_id,
-                "ordinal":1,"prompt":"Keep this request","kind":"chat","state":"running",
-                "disposition":"current","turn":[],"node_list":[],"created_at_ms":1,
-                "awaiting_input":false,"duration_ms":0,"metrics":{},"comment":[],
-                "attributed_matches_checkpoint":false
-            }))?;
-            {
-                store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-            }
-            exchange.finish(ExchangeOutcome::Failed, 2)?;
-            {
-                store.save_event_exchange_close(&exchange)?;
-            }
-            Some(exchange.id)
-        } else {
-            None
-        };
-        drop(store);
-        let broker = HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
-            serde_json::from_value(parameters)?,
-        )?;
-        let controller = SessionController::new(broker).await?;
-        let provider = Arc::new(StartupProvider::new(false, 2));
-        let _provider_fixture = install_startup_provider(&controller, &provider).await?;
-        assert_startup_failure(&controller).await?;
-        assert!(!controller.provider_ready().await);
-        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
-        let reader = SqliteStore::read_only(&controller.data_root)?;
-        let persisted = reader
-            .load_session(&session.id)?
-            .context("missing session")?;
-        let expected = (checkpoint.is_some() || has_exchange).then_some("missing-provider-thread");
-        assert_eq!(persisted.provider_session_id.as_deref(), expected);
-        assert_eq!(
-            controller
-                .catalog_request
-                .read()
-                .await
-                .provider_session_id
-                .as_ref()
-                .map(|id| id.as_str()),
-            expected
-        );
-        assert_eq!(persisted.name, "Renamed before the first exchange");
-        if let Some(exchange_id) = exchange_id {
-            let original = reader
-                .load_exchange(&exchange_id)?
-                .context("missing saved exchange")?;
-            assert_eq!(original.state(), ExchangeState::Failed);
-            assert_eq!(original.prompt, "Keep this request");
-        }
-        controller.finish_exchange_owner().await?;
-    }
-    Ok(())
+    let fixture = tempfile::tempdir()?;
+    let parameters = json!({
+        "workspace":fixture.path(), "data_root":fixture.path().join("data"),
+        "client_id":"resume-fixture", "provider":{"kind":"mock","command":[]},
+    });
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(parameters.clone())?,
+    )?;
+    let session_id = broker.snapshot()?.session.id;
+    drop(broker);
+    let data_root = fixture.path().join("data");
+    let mut store = SqliteStore::open(&data_root)?;
+    let mut session = store.acquire_session_lease(&session_id, "resume-fixture")?;
+    session.provider_session_id = Some("missing-provider-thread".into());
+    store.save_owned_session(&session, "resume-fixture")?;
+    store.rename_owned_session(
+        &session.id,
+        "resume-fixture",
+        "Renamed before the first exchange",
+        None,
+        session.updated_at_ms + 1,
+    )?;
+    let mut exchange: Exchange = serde_json::from_value(json!({
+        "id":"failed-exchange","session_id":session.id,"agent_id":session.primary_agent_id,
+        "ordinal":1,"prompt":"Keep this request","kind":"chat","state":"running",
+        "disposition":"current","turn":[],"node_list":[],"created_at_ms":1,
+        "awaiting_input":false,"duration_ms":0,"metrics":{},"comment":[],
+        "attributed_matches_checkpoint":false
+    }))?;
+    store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+    exchange.finish(ExchangeOutcome::Failed, 2)?;
+    store.save_event_exchange_close(&exchange)?;
+    drop(store);
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(parameters)?,
+    )?;
+    let controller = SessionController::new(broker).await?;
+    let provider = Arc::new(StartupProvider::default());
+    let _provider_fixture = install_startup_provider(&controller, &provider).await?;
+    assert_startup_failure(&controller).await?;
+    assert!(!controller.provider_ready().await);
+    assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+    let reader = SqliteStore::read_only(&controller.data_root)?;
+    let persisted = reader
+        .load_session(&session.id)?
+        .context("missing session")?;
+    let expected = Some("missing-provider-thread");
+    assert_eq!(persisted.provider_session_id.as_deref(), expected);
+    assert_eq!(
+        controller
+            .catalog_request
+            .read()
+            .await
+            .provider_session_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        expected
+    );
+    assert_eq!(persisted.name, "Renamed before the first exchange");
+    let original = reader
+        .load_exchange(&exchange.id)?
+        .context("missing saved exchange")?;
+    assert_eq!(original.state(), ExchangeState::Failed);
+    assert_eq!(original.prompt, "Keep this request");
+    controller.finish_exchange_owner().await
 }
 
 /// Open the conversation before input and retain that same binding for the first prompt.

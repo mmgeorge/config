@@ -43,30 +43,7 @@ async fn await_outbox(controller: &SessionController, message: &str) -> Result<(
     }
 }
 
-/// An abandoned wait recovers its answer into the outbox without another request.
-#[tokio::test]
-async fn late_abandonment_recovers_its_answer_without_an_unrelated_request() -> Result<()> {
-    let (_root, controller, exchange) = fixture().await?;
-    let wait = controller
-        .exchange_owner
-        .question_events()
-        .begin_wait(creation(
-            &context(&controller, &exchange),
-            &exchange,
-            "late-abandoned-wait",
-        )?)
-        .await?;
-    let question = wait.question_ids()[0].clone();
-    answer(&controller, &question, "answer-before-late-abandonment").await?;
-    controller.exchange_owner.reconcile_questions(None).await?;
-    assert!(controller.questions.outbox()?.is_empty());
-    drop(wait);
-    await_outbox(&controller, "answer-before-late-abandonment").await?;
-    controller.finish_exchange_owner().await?;
-    Ok(())
-}
-
-/// A fast answer cannot disappear when its tool observer abandons the wait before reading it.
+/// Recover a suppressed answer once when its observer disappears after reconciliation.
 #[tokio::test]
 async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result<()> {
     let (_root, controller, exchange) = fixture().await?;
@@ -81,6 +58,7 @@ async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result
         .await?;
     let question = wait.question_ids()[0].clone();
     answer(&controller, &question, "answer-before-abandonment").await?;
+    controller.exchange_owner.reconcile_questions(None).await?;
     assert!(controller.questions.outbox()?.is_empty());
     assert!(
         controller

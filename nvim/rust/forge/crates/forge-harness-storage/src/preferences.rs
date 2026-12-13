@@ -393,35 +393,3 @@ pub fn apply_configuration(
     transaction.commit()?;
     Ok(())
 }
-
-#[cfg(test)]
-mod workspace_exclusion_tests {
-    use super::*;
-
-    /// Keep persisted choices isolated by worktree and resource kind.
-    #[test]
-    fn workspace_exclusions_are_persistent_and_scoped() -> Result<()> {
-        let data = tempfile::tempdir()?;
-        let first = tempfile::tempdir()?;
-        let second = tempfile::tempdir()?;
-        let instructions = WorkspaceExclusion::CopilotInstruction;
-        let checks = WorkspaceExclusion::Check;
-        let path = "/shared/rules.instructions.md";
-        assert!(instructions.load(data.path(), first.path())?.is_empty());
-        instructions.set(data.path(), first.path(), path, true)?;
-        checks.set(data.path(), first.path(), "tests", true)?;
-        assert_eq!(
-            instructions.load(data.path(), first.path())?,
-            BTreeSet::from([path.to_owned()])
-        );
-        assert!(instructions.load(data.path(), second.path())?.is_empty());
-        assert!(checks.load(data.path(), second.path())?.is_empty());
-        instructions.set(data.path(), first.path(), path, false)?;
-        assert!(instructions.load(data.path(), first.path())?.is_empty());
-        assert_eq!(
-            checks.load(data.path(), first.path())?,
-            BTreeSet::from(["tests".into()])
-        );
-        Ok(())
-    }
-}

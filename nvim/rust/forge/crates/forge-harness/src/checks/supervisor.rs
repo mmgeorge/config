@@ -2864,20 +2864,6 @@ impl CheckSupervisor {
             .context("check owner is unavailable")
     }
 
-    /// Launch already resolved work only from an authenticated owner update step.
-    #[cfg(test)]
-    pub(crate) fn launch_owned(
-        self: &Arc<Self>,
-        run: PreparedCheckRun,
-        sink: Option<SessionUpdateSink>,
-        external_cancelled: Option<tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<(
-        String,
-        tokio::sync::oneshot::Receiver<std::result::Result<CheckRun, String>>,
-    )> {
-        self.admit_and_launch(run, sink, external_cancelled, None, None, None)
-    }
-
     /// Launch a queued tool check once its repository access is available.
     pub(super) fn launch_tool(
         self: &Arc<Self>,
@@ -3194,6 +3180,44 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cancel one admitted verification without signalling a sibling or starting a command.
+    #[tokio::test]
+    async fn verification_runs_overlap_and_cancel_independently() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        crate::storage::layout::prepare(data.path())?;
+        let runner = super::super::tests::make_runner(workspace.path(), data.path());
+        let finish_first = test_support::hold_verification(runner.clone())?;
+        let first = runner.active()?.context("first verification missing")?;
+        let finish_second = test_support::hold_verification(runner.clone())?;
+        let second = runner
+            .history()?
+            .into_iter()
+            .find(|run| run.id != first)
+            .context("second verification missing")?;
+        runner.cancel(&second.id)?;
+        {
+            let state = runner.state.lock().unwrap();
+            assert!(
+                !state.active[&first]
+                    .cancellation
+                    .requested
+                    .load(Ordering::Acquire)
+            );
+            assert!(
+                state.active[&second.id]
+                    .cancellation
+                    .requested
+                    .load(Ordering::Acquire)
+            );
+        }
+        finish_second()?;
+        assert_eq!(runner.active()?, Some(first));
+        finish_first()?;
+        assert!(runner.active()?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn check_status_promotes_a_queued_run_without_duplicating_its_row() -> Result<()> {

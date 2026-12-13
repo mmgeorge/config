@@ -877,6 +877,3 @@ fn bounded_diagnostic(mut diagnostic: String) -> String {
     diagnostic.truncate(end);
     diagnostic
 }
-
-#[cfg(test)]
-mod tests;

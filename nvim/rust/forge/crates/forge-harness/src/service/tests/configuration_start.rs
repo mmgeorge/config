@@ -159,6 +159,26 @@ async fn provider_error_message_configuration_start() -> Result<()> {
         } else {
             assert_eq!(reply["result"]["state"], "failed", "{reply}");
             assert_eq!(reply["result"]["error_code"], code);
+            let id = reply["result"]["id"]
+                .as_str()
+                .context("missing failed command ID")?;
+            let record = controller
+                .exchange_owner
+                .command_status(crate::exchange::command::CommandId::new(id)?)
+                .await?
+                .context("missing reconciliation failure")?;
+            let failure = record
+                .completion()
+                .context("unsettled reconciliation")?
+                .unwrap_err();
+            let replay: CommandFailure = serde_json::from_value(serde_json::to_value(failure)?)?;
+            assert_eq!(replay.code(), code);
+            assert!(!replay.to_string().contains(message));
+            assert!(
+                replay
+                    .to_string()
+                    .contains("execution remains blocked for recovery")
+            );
             &reply["result"]["error"]
         };
         let text = text.as_str().context("missing settings failure")?;
@@ -176,32 +196,6 @@ async fn provider_error_message_configuration_start() -> Result<()> {
     provider.provider_handle().shutdown().await?;
     controller.finish_session_events().await?;
     reader.abort();
-    Ok(())
-}
-
-/// Keep the recovery warning on replay without storing native text in the typed record.
-#[test]
-fn provider_error_message_configuration_reconciliation_record() -> Result<()> {
-    use crate::exchange::command::CommandFailure;
-    let failure = CommandFailure::ConfigurationReconcileFailed {
-        kind: forge_provider_api::ProviderFailureKind::ResourceConflict,
-        message: Some("binding revoked".into()),
-    };
-    let record = serde_json::to_value(&failure)?;
-    assert_eq!(
-        record,
-        json!({
-            "failure":"configuration_reconcile_failed","reason":{"kind":"resource_conflict"}
-        })
-    );
-    let replay: CommandFailure = serde_json::from_value(record)?;
-    assert_eq!(replay.code(), failure.code());
-    assert!(replay.to_string().contains("ResourceConflict"));
-    assert!(
-        replay
-            .to_string()
-            .contains("execution remains blocked for recovery")
-    );
     Ok(())
 }
 
@@ -321,27 +315,9 @@ async fn second_configuration_waits_for_the_replayed_turn_to_start() -> Result<(
             },
         )
     };
-    native.with_models(vec![serde_json::from_value(json!({
-        "id":"fixture-model", "reasoning":["low","medium","high"],
-        "context_window":[], "vision":false, "is_default":true,
-    }))?]);
-    let mut broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        initialize(&root, "mock"),
-    )?;
-    let provider = crate::provider::test_support::host_fixture_provider(
-        &broker.data_root,
-        broker.permission_coordinator(),
-        Arc::new(crate::trace::open(&broker.data_root)?),
-        native,
-    );
-    broker.set_provider_for_test(provider.clone());
-    let controller = SessionController::new(broker).await?;
+    let (controller, provider, sink, reader) =
+        super::approval_deadline::start_controller(&root, native).await?;
     let session = controller.observer.session_id().to_owned();
-    let (sink, output) = forge_protocol::outbound::channel();
-    let reader = super::bootstrap::drain_output(output);
-    controller.start_provider(&sink).await;
-    controller.attach_input(&sink).await?;
     let configure = |id: u64, effort: &'static str| {
         let controller = controller.clone();
         let sink = sink.clone();
@@ -411,18 +387,7 @@ async fn second_configuration_waits_for_the_replayed_turn_to_start() -> Result<(
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let teardown = async {
-        controller.input_stopping.store(true, Ordering::Release);
-        controller.coordinator.submissions.changed.notify_one();
-        controller.finish_exchange_owner().await?;
-        provider.shutdown().await?;
-        controller.finish_session_events().await
-    };
-    let teardown = tokio::time::timeout(Duration::from_secs(120), teardown)
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("the owner never stopped")));
-    reader.abort();
-    drop(root);
+    let teardown = super::approval_deadline::stop_controller(controller, provider, reader).await;
     scenario.and(teardown)
 }
 
@@ -478,47 +443,16 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
                             stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
                         }
                     };
-                    forge_provider_api::TurnResult::new(
-                        outcome,
-                        2,
-                        None,
-                        vec![forge_provider_api::CoveredInput::new(
-                            request.submission_id.clone(),
-                            request.attempt_id.clone(),
-                        )],
-                        Vec::new(),
-                        None,
-                    )
-                    .map_err(|_| {
-                        crate::provider::ProviderError::Observation(
-                            forge_provider_api::ObservationFailure::Protocol,
-                        )
-                    })
+                    Ok(crate::provider::test_support::native_result(
+                        &request, outcome,
+                    ))
                 }
             },
         )
     };
-    native.with_models(vec![serde_json::from_value(json!({
-        "id":"fixture-model", "reasoning":["low","medium","high"],
-        "context_window":[], "vision":false, "is_default":true,
-    }))?]);
-    let mut broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        initialize(&root, "mock"),
-    )?;
-    let provider = crate::provider::test_support::host_fixture_provider(
-        &broker.data_root,
-        broker.permission_coordinator(),
-        Arc::new(crate::trace::open(&broker.data_root)?),
-        native,
-    );
-    broker.set_provider_for_test(provider.clone());
-    let controller = SessionController::new(broker).await?;
+    let (controller, provider, sink, reader) =
+        super::approval_deadline::start_controller(&root, native).await?;
     let session = controller.observer.session_id().to_owned();
-    let (sink, output) = forge_protocol::outbound::channel();
-    let reader = super::bootstrap::drain_output(output);
-    controller.start_provider(&sink).await;
-    controller.attach_input(&sink).await?;
     let scenario = async {
         prompt::apply(
             &controller,
@@ -604,17 +538,6 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let teardown = async {
-        controller.input_stopping.store(true, Ordering::Release);
-        controller.coordinator.submissions.changed.notify_one();
-        controller.finish_exchange_owner().await?;
-        provider.shutdown().await?;
-        controller.finish_session_events().await
-    };
-    let teardown = tokio::time::timeout(Duration::from_secs(120), teardown)
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("the owner never stopped")));
-    reader.abort();
-    drop(root);
+    let teardown = super::approval_deadline::stop_controller(controller, provider, reader).await;
     scenario.and(teardown)
 }

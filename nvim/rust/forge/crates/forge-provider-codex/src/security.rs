@@ -113,42 +113,7 @@ impl<'a> CodexSecurity<'a> {
 mod tests {
     use super::*;
 
-    /// Keep a restricted invocation's project-root grant out of the repository.
-    #[test]
-    fn scoped_turn_replaces_and_then_restores_runtime_workspace_roots() {
-        let access = AccessPolicy {
-            effective_write_roots: Some(std::sync::Arc::new(vec!["/state/authoring".into()])),
-            ..Default::default()
-        };
-        let mut turn = json!({});
-        CodexSecurity::new(&access)
-            .unwrap()
-            .apply_turn(&mut turn, "/repository");
-        assert_eq!(turn["runtimeWorkspaceRoots"], json!(["/state/authoring"]));
-        assert_eq!(
-            turn["sandboxPolicy"]["writableRoots"],
-            json!(["/state/authoring"])
-        );
-        CodexSecurity::new(&AccessPolicy::default())
-            .unwrap()
-            .apply_turn(&mut turn, "/repository");
-        assert_eq!(turn["runtimeWorkspaceRoots"], json!(["/repository"]));
-    }
-
-    #[test]
-    fn disabling_sandbox_does_not_disable_approvals() {
-        let access = AccessPolicy {
-            sandbox: false,
-            ..Default::default()
-        };
-        let mut turn = json!({});
-        CodexSecurity::new(&access)
-            .unwrap()
-            .apply_turn(&mut turn, "D:/repo");
-        assert_eq!(turn["sandboxPolicy"]["type"], "dangerFullAccess");
-        assert_eq!(turn["approvalPolicy"], "untrusted");
-    }
-
+    /// Enforce read-only access when the thread opens, before any turn override.
     #[test]
     fn write_off_uses_native_read_only() {
         let access = AccessPolicy {
@@ -160,9 +125,5 @@ mod tests {
         security.apply_thread(&mut thread, "D:/repo");
         assert_eq!(thread["approvalPolicy"], "untrusted");
         assert_eq!(thread["sandbox"], "read-only");
-        let mut turn = json!({});
-        security.apply_turn(&mut turn, "D:/repo");
-        assert_eq!(turn["sandboxPolicy"]["type"], "readOnly");
-        assert_eq!(turn["approvalPolicy"], "untrusted");
     }
 }

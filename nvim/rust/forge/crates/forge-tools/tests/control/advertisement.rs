@@ -1,0 +1,81 @@
+use forge_tools::{
+    Catalog,
+    toolsets::{list, unavailable_reason, with_requirement},
+};
+
+/// Advertise availability once, using the same instruction as the rejection.
+#[test]
+fn toolsets_follow_the_visible_catalog() {
+    let catalog = Catalog.definition_list();
+    for name in [
+        "lsp_definition",
+        "harness_session_list",
+        "agent_spawn",
+        "check_definition_edit",
+        "plan_capture_file",
+        "plan_submit",
+        "plan_status",
+        "plan_complete",
+        "goal_status",
+        "goal_complete",
+        "goal_blocked",
+        "origin_message",
+    ] {
+        let definition = catalog
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap()
+            .clone();
+        let advertised = with_requirement(with_requirement(definition));
+        let reason = unavailable_reason(name);
+        let (_, requirement) = reason
+            .split_once("in this turn. ")
+            .unwrap_or_else(|| panic!("missing requirement for {name}"));
+        assert!(advertised.description.ends_with(requirement), "{name}");
+        assert_eq!(advertised.description.matches(requirement).count(), 1);
+    }
+    assert!(list(&[]).iter().all(|toolset| !toolset.enabled));
+    for (name, expected) in [
+        ("lsp_definition", "lsp_*"),
+        ("harness_session_list", "harness_session_*"),
+        ("agent_spawn", "agent_*"),
+        ("check_definition_edit", "check_definition_edit"),
+        ("plan_submit", "plan_submit"),
+        ("goal_status", "goal_status"),
+    ] {
+        let definition = catalog.iter().find(|tool| tool.name == name).unwrap();
+        let sets = list(std::slice::from_ref(definition));
+        let enabled: Vec<_> = sets
+            .iter()
+            .filter(|set| set.enabled)
+            .map(|set| set.name.as_str())
+            .collect();
+        assert_eq!(enabled, [expected]);
+    }
+}
+
+/// Hide submission fields supplied by Harness on every provider registration.
+#[test]
+fn plan_submission_advertises_only_agent_authored_fields() {
+    let entries = Catalog.registration_definitions(true);
+    assert!(
+        !entries
+            .iter()
+            .any(|tool| matches!(tool.name, "plan_read" | "plan_edit"))
+    );
+    let submit = entries
+        .iter()
+        .find(|tool| tool.name == "plan_submit")
+        .unwrap();
+    for field in [
+        "authoring_snapshot",
+        "resolution_remaining",
+        "expected_version",
+    ] {
+        assert!(
+            submit.input_schema["properties"].get(field).is_none(),
+            "{field}"
+        );
+    }
+    assert!(!submit.description.contains("expected_version"));
+}

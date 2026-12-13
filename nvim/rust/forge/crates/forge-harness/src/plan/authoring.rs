@@ -2015,31 +2015,6 @@ mod tests {
         Ok(())
     }
 
-    /// Import authored docs written with CRLF as LF text, while the fingerprint still binds the
-    /// raw directory bytes.
-    #[test]
-    fn import_stores_authored_docs_with_lf_line_endings() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        crate::checks::configure_fixture(temporary.path());
-        let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
-        let prepared = files.prepare_entry("session", "Document a flow.".into(), None, 1)?;
-        let plan_id = prepared.record.id;
-        let directory = files.authoring_directory("session", &plan_id);
-        fs::write(
-            directory.join("docs/flows.md"),
-            "## Flow\r\nRuns once.\r\n\r\n```mermaid\r\nflowchart TD\r\n  a --> b\r\n```\r\n",
-        )?;
-        let original = files.read_working_document("session", &plan_id)?;
-        let document = files.authoring_import("session", &original)?;
-        let design = document.design.as_ref().unwrap();
-        assert_eq!(
-            design.artifact_text[PlanArtifact::Flows.path()],
-            "## Flow\nRuns once.\n\n```mermaid\nflowchart TD\n  a --> b\n```\n"
-        );
-        files.authoring_require_current("session", &document)?;
-        Ok(())
-    }
-
     /// A provider that writes CRLF plan files on Windows submits the same plan that Harness's
     /// LF rewrite of the directory then holds, so settlement must not find the draft changed.
     #[tokio::test]
@@ -2059,12 +2034,12 @@ mod tests {
         fs::write(directory.join("docs/tests.md"), tests.replace('\n', "\r\n"))?;
         let original = files.read_working_document("session", &plan_id)?;
         let mut document = files.authoring_import("session", &original)?;
-        let validated = document
-            .design
-            .as_ref()
-            .unwrap()
-            .validated(temporary.path(), &document.title)
-            .await?;
+        let design = document.design.as_ref().unwrap();
+        assert_eq!(
+            design.artifact_text[PlanArtifact::Overview.path()],
+            overview
+        );
+        let validated = design.validated(temporary.path(), &document.title).await?;
         document.design = Some(validated.into_design());
         files.submit_validated_document_revision_if_unchanged(
             "session",

@@ -39,7 +39,7 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # Git writer suite: the writer's contract is how real Git applies its config, index and worktree
 # writes, so these tests launch `git` for both the write and the check.
 [[profile.default.overrides]]
-filter = "package(forge-git) & test(/^writer::/)"
+filter = "package(=forge-git) & binary(=writer)"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Unified diff suite: these tests check that emitted patches apply and reverse byte-for-byte by
@@ -52,26 +52,20 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # Status writer suite: status actions stage, unstage and discard through Git, and these tests
 # check the result against real `git diff --cached` and `git show`.
 [[profile.default.overrides]]
-filter = "package(forge-git-status) & test(/^tests::/)"
-slow-timeout = { period = "10s", terminate-after = 1 }
-
-# Status source documents: bounded delivery is the contract, so the large-source test builds a
-# source of about 18 MB, which is larger than one transfer, and streams it in bounded chunks.
-[[profile.default.overrides]]
-filter = "package(forge-source-view) & test(/^source_document::tests::/)"
+filter = "package(=forge-git-status) & (test(/^tests::/) | binary(=status))"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Spelling model suites: these tests decide corrections with the bundled model, built from the
 # 82,765-word unigram and 243,342-pair bigram dictionaries. Nextest runs every test in its own
 # process, so the shared `OnceLock` cannot reuse the model, and every test builds it again.
 [[profile.default.overrides]]
-filter = "package(forge-spelling) & (test(/^model::tests::/) | test(/^service::tests::/))"
+filter = "package(=forge-spelling) & (binary(=correction) | test(/^service::tests::/))"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Checkpoint suite: capture runs `git status` and `git ls-files` each time, about 170 ms per
 # capture on Windows, and these tests verify that real Git view of the worktree.
 [[profile.default.overrides]]
-filter = "(package(=forge-checkpoint) & test(/^capture::test::/)) | (package(=forge-harness) & test(/^checkpoint::gate::test::/))"
+filter = "(package(=forge-checkpoint) & (test(/^capture::test::/) | binary(=checkpoint))) | (package(=forge-harness) & test(/^checkpoint::gate::test::/))"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Broker suite: these tests drive turns, child agents, plans and checks through the real broker

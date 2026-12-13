@@ -44,35 +44,3 @@ pub fn read_bytes(
         total,
     })
 }
-
-/// Read a Unicode scalar page, including embedded NUL characters.
-#[cfg(test)]
-pub fn read_characters(
-    connection: &Connection,
-    body_id: &str,
-    offset: usize,
-    limit: usize,
-) -> Result<ContentPage<String>> {
-    ensure!(
-        limit > 0,
-        "content page must contain at least one character"
-    );
-    let body = connection
-        .prepare_cached("SELECT body FROM saved_body WHERE body_id = ?1")?
-        .query_row([body_id], |row| row.get::<_, String>(0))
-        .optional()?
-        .unwrap_or_default();
-    let total = body.chars().count();
-    ensure!(offset <= total, "content offset exceeds saved body");
-    let count = limit.min(total - offset);
-    let content = body.chars().skip(offset).take(count).collect();
-    let next_offset = offset + count;
-    Ok(ContentPage {
-        content,
-        next_offset: (next_offset < total).then_some(next_offset),
-        total,
-    })
-}
-
-#[cfg(test)]
-mod tests;

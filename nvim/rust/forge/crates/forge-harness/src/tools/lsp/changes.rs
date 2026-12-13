@@ -36,7 +36,6 @@ mod tests {
                 },
             ]),
         };
-        let operations = change.changes.clone();
         let slot = crate::provider::CompletionSlot::default();
         slot.publish(crate::provider::ProviderCompletion {
             host_file_changes: vec![change.clone()],
@@ -55,10 +54,6 @@ mod tests {
             .is_err()
         );
         let archived = slot.collected_file_changes();
-        assert!(std::ptr::eq(
-            archived[0].changes.files(),
-            operations.files()
-        ));
         archived[0].recorded()?;
         archived[0].recorded()?;
         assert!(

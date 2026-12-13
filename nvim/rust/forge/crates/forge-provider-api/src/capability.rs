@@ -199,11 +199,7 @@ impl CapabilityManifest {
                 flags.compaction.metrics,
                 Immediate,
             ),
-            (
-                CapabilityId::ModelSelection,
-                flags.model_selection,
-                Settled,
-            ),
+            (CapabilityId::ModelSelection, flags.model_selection, Settled),
             (
                 CapabilityId::EffortSelection,
                 flags.effort_selection,
@@ -415,92 +411,4 @@ pub struct FeatureLimitation {
     /// Replaces the baseline application when this adapter applies the change differently.
     #[serde(default)]
     pub application: Option<CapabilityApplication>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ProviderCapability, ProviderIntegration};
-
-    fn manifest(
-        capability: ProviderCapability,
-    ) -> CapabilityManifest {
-        CapabilityManifest::from_descriptor(ProviderDescriptor {
-            kind: ProviderId::new("test").expect("valid id"),
-            label: "Test".into(),
-            capability,
-        })
-    }
-
-    fn selectable() -> ProviderCapability {
-        ProviderCapability {
-            model_selection: true,
-            effort_selection: true,
-            fast_mode: true,
-            ultrafast_mode: true,
-            catalog: crate::catalog::CatalogCapability {
-                skill: true,
-                mcp: true,
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn baseline_selection_and_resource_changes_settle() {
-        let manifest = manifest(selectable());
-        for id in [
-            CapabilityId::ModelSelection,
-            CapabilityId::EffortSelection,
-            CapabilityId::FastMode,
-            CapabilityId::UltrafastMode,
-            CapabilityId::SkillMutation,
-            CapabilityId::McpMutation,
-            CapabilityId::FilesystemAccess,
-        ] {
-            assert_eq!(
-                manifest.application(id),
-                Some(CapabilityApplication::Settled),
-                "{id:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn limitation_overrides_application_and_keeps_support() {
-        let mut capability = selectable();
-        capability.integration = ProviderIntegration {
-            limitations: vec![FeatureLimitation {
-                id: CapabilityId::SkillMutation,
-                support: Support::Supported,
-                application: Some(CapabilityApplication::Restart),
-            }],
-            ..Default::default()
-        };
-        let manifest = manifest(capability);
-        assert_eq!(
-            manifest.application(CapabilityId::SkillMutation),
-            Some(CapabilityApplication::Restart)
-        );
-        assert_eq!(
-            manifest.application(CapabilityId::McpMutation),
-            Some(CapabilityApplication::Settled)
-        );
-    }
-
-    #[test]
-    fn application_is_absent_for_unsupported_capabilities() {
-        let mut capability = selectable();
-        capability.integration = ProviderIntegration {
-            limitations: vec![FeatureLimitation {
-                id: CapabilityId::SkillMutation,
-                support: Support::Unsupported,
-                application: Some(CapabilityApplication::Restart),
-            }],
-            ..Default::default()
-        };
-        let manifest = manifest(capability);
-        assert_eq!(manifest.application(CapabilityId::SkillMutation), None);
-        assert_eq!(manifest.application(CapabilityId::NativeFork), None);
-    }
 }

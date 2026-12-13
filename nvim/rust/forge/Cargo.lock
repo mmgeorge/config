@@ -1204,6 +1204,7 @@ dependencies = [
  "forge-checkpoint",
  "forge-checks",
  "forge-diff",
+ "forge-exchange",
  "forge-permissions",
  "forge-plan",
  "forge-protocol",
@@ -1461,6 +1462,7 @@ dependencies = [
  "anyhow",
  "forge-checks",
  "forge-diff",
+ "forge-plan",
  "forge-protocol",
  "forge-syntax",
  "hex",
@@ -1975,6 +1977,7 @@ dependencies = [
  "forge-syntax",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

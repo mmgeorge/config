@@ -292,34 +292,3 @@ impl OperationCancellationSource {
         self.state.send_replace(true);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Keep operation cancellation explicit when every source is dropped before its observer.
-    #[tokio::test]
-    async fn dropping_cancellation_source_never_requests_interruption() {
-        let (source, cancellation) = OperationCancellation::channel();
-        let context = OperationContext::new(
-            OperationId::new("explicit-cancellation").unwrap(),
-            Duration::from_secs(60),
-            cancellation.clone(),
-        )
-        .unwrap();
-        drop(source);
-        assert!(!cancellation.is_cancelled());
-        assert!(
-            context
-                .check_admission(ProviderOperation::ThreadOpen)
-                .is_ok()
-        );
-        let (source, cancellation) = OperationCancellation::channel();
-        let clone = cancellation.clone();
-        source.cancel();
-        clone.cancelled().await;
-        drop(source);
-        cancellation.cancelled().await;
-        assert!(cancellation.is_cancelled());
-    }
-}

@@ -517,67 +517,6 @@ async fn model_change_before_send_waits_and_applies() -> Result<()> {
     scenario
 }
 
-/// A restart whose provider initialization fails leaves the session failed, and cancel reports it.
-#[tokio::test(start_paused = true)]
-async fn failed_restart_fails_the_session_and_reports_it() -> Result<()> {
-    let mut fixture = HeldDispatch::start(HoldPoint::DuringSend).await?;
-    let scenario = async {
-        fixture
-            .controller
-            .initialization_fails
-            .store(true, Ordering::Release);
-        fixture.release(HeldSendEnd::Fail);
-        // Cancel only once the owner has recorded the failed restart; a fixed number of yields
-        // raced the restart under load and sent cancel while it was still running. The paused
-        // clock runs this bound out at once when the restart never fails.
-        tokio::time::timeout(std::time::Duration::from_secs(3600), async {
-            while !fixture
-                .trace_events()
-                .any(|event| event == "exchange.restart.failed")
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("the session trace never recorded the failed restart")?;
-        let cancelled = fixture.spawn_command(cancel()).await?;
-        assert!(
-            matches!(
-                cancelled,
-                Err(crate::exchange::command::ExecuteCommandError::Failed(
-                    crate::exchange::command::CommandFailure::ProviderFailed
-                ))
-            ),
-            "cancel after a failed restart did not report the failed provider: {cancelled:?}"
-        );
-        assert!(
-            fixture
-                .trace_events()
-                .any(|event| event == "exchange.restart.failed"),
-            "the session trace never recorded the failed restart"
-        );
-        assert!(
-            fixture.dispatches.try_recv().is_err(),
-            "the uncertain first prompt reached the provider handler"
-        );
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    // A failed session must still shut down, and its listener reports the stream no restart replaced.
-    let observation = tokio::time::timeout(
-        std::time::Duration::from_secs(3600),
-        fixture.finish_reporting_observation(),
-    )
-    .await
-    .context("the failed session never shut down")??;
-    scenario?;
-    assert!(
-        observation.is_err(),
-        "the failed observation stream ended cleanly although no restart replaced it"
-    );
-    Ok(())
-}
-
 /// A failed restart answers the commands queued behind it and later input at once.
 ///
 /// Commands wait while the provider restarts. A restart that fails never reopens execution, so
@@ -630,6 +569,20 @@ async fn failed_restart_answers_queued_and_later_commands_at_once() -> Result<()
         assert!(
             unavailable(&later),
             "a later command did not fail with the restart failure: {later:?}"
+        );
+        let cancelled = fixture.spawn_command(cancel()).await?;
+        assert!(
+            matches!(
+                cancelled,
+                Err(crate::exchange::command::ExecuteCommandError::Failed(
+                    crate::exchange::command::CommandFailure::ProviderFailed
+                ))
+            ),
+            "cancel after a failed restart did not report the failed provider: {cancelled:?}"
+        );
+        assert!(
+            fixture.dispatches.try_recv().is_err(),
+            "the uncertain first prompt reached the provider handler"
         );
         // A new prompt recovers observation before it reaches the owner.
         let recovered = tokio::time::timeout(

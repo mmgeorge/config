@@ -3,7 +3,6 @@
 use super::super::SessionController;
 use super::bootstrap::initialize;
 use super::output::Output;
-use super::owner_fixture::owner_transition_fixture;
 use super::owner_transition::{finish_first_exchange, settle_exchanges, submit_input};
 use crate::session::SessionStore;
 use anyhow::{Context, Result};
@@ -40,7 +39,7 @@ async fn assert_child_connected(child: &SessionController) -> Result<()> {
 ///
 /// Resolving the child records the fork as interrupted, which leaves a `Failed` child holding the
 /// fork point its source's state produced.
-pub(super) async fn interrupted_fork(
+async fn interrupted_fork(
     registry: &Arc<super::super::SessionControllerRegistry>,
     source_session_id: &str,
     source_is_executing: bool,
@@ -85,35 +84,12 @@ pub(super) async fn interrupted_fork(
         .0
     };
     let child = registry.resolve(&preparation.child.id).await?;
-    assert!(matches!(
-        child.broker.lock().await.provider_fork_state(),
-        crate::session::ProviderForkState::Failed { .. }
-    ));
+    let state = child.broker.lock().await.provider_fork_state();
+    let crate::session::ProviderForkState::Failed { message, .. } = state else {
+        panic!("interrupted fork must fail, found {state:?}");
+    };
+    assert!(message.contains("interrupted"), "{message}");
     Ok((child, preparation.child.id))
-}
-
-/// A fork during the source's first turn has no completed turn to inherit, so it opens at once
-/// on a fresh provider conversation instead of waiting for that turn.
-#[tokio::test]
-async fn fork_during_a_first_turn_opens_without_waiting() -> Result<()> {
-    let fixture = owner_transition_fixture().await?;
-    let registry = fixture.service.registry().await?;
-    let (child, gate) = super::super::start_session_fork(
-        registry.clone(),
-        fixture.session.clone(),
-        json!({"session_id": fixture.session}),
-        None,
-        crate::broker::ForkTarget::Conversation,
-        &fixture.sink,
-    )
-    .await?;
-
-    assert_eq!(
-        child.broker.lock().await.provider_fork_state(),
-        crate::session::ProviderForkState::Ready
-    );
-    gate.wait().await?;
-    Ok(())
 }
 
 /// Spawn through the provider tool while the parent turn is still open.
@@ -447,6 +423,10 @@ async fn fork_at_uses_the_selected_exchange_not_the_last_settled_exchange() -> R
         ))
         .await?;
         settle_exchanges(&retry, &retry_id, 1).await?;
+        assert_eq!(
+            retry.broker.lock().await.provider_fork_state(),
+            crate::session::ProviderForkState::Ready
+        );
         let retry_checkpoints = fixture.native_checkpoints(&retry_id).await?;
         assert_eq!(retry_checkpoints.len(), 2);
         assert_eq!(retry_checkpoints[0], checkpoints[0]);
@@ -1456,73 +1436,6 @@ async fn fork_at_keeps_the_native_copy_after_deleting_a_grandparent() -> Result<
     fixture.finish(scenario).await
 }
 
-/// A child whose fork failed starts a new native attempt on its next input. The attempt reads the
-/// recorded checkpoint, so it succeeds while the source is still executing.
-#[tokio::test]
-async fn failed_fork_retries_on_the_next_input() -> Result<()> {
-    let fixture = RunningSourceFixture::start().await?;
-    let scenario = async {
-        let registry = fixture.service.registry().await?;
-        let (child, child_id) =
-            interrupted_fork(&registry, &fixture.session_id, true, json!({})).await?;
-
-        submit_input(
-            &fixture.service,
-            &child,
-            &child_id,
-            30,
-            "forked-input",
-            "What word did I ask you to remember?",
-            &fixture.sink,
-        )
-        .await?;
-        settle_exchanges(&child, &child_id, 1).await?;
-
-        assert_eq!(
-            child.broker.lock().await.provider_fork_state(),
-            crate::session::ProviderForkState::Ready
-        );
-        let source_checkpoints = fixture.native_checkpoints(&fixture.session_id).await?;
-        let child_checkpoints = fixture.native_checkpoints(&child_id).await?;
-        assert_eq!(child_checkpoints.len(), 2);
-        assert_eq!(child_checkpoints[0], source_checkpoints[0]);
-        Ok(())
-    }
-    .await;
-    fixture.finish(scenario).await
-}
-
-/// A source that starts a turn after the fork selected its live conversation rejects that copy.
-/// The fork task then reads the recorded checkpoint instead of failing the child.
-#[tokio::test]
-async fn fork_reads_the_checkpoint_when_the_live_conversation_is_executing() -> Result<()> {
-    let fixture = RunningSourceFixture::start().await?;
-    let scenario = async {
-        let registry = fixture.service.registry().await?;
-        let (child, child_id) =
-            interrupted_fork(&registry, &fixture.session_id, true, json!({})).await?;
-
-        fixture
-            .fork_from_live_conversation(&child, &child_id)
-            .await?;
-
-        assert_eq!(
-            fixture.native_checkpoints(&child_id).await?,
-            fixture.native_checkpoints(&fixture.session_id).await?
-        );
-        assert!(
-            !registry
-                .provider_fork_by_id
-                .read()
-                .await
-                .contains_key(&child_id)
-        );
-        Ok(())
-    }
-    .await;
-    fixture.finish(scenario).await
-}
-
 /// Cancelling a source after a fork was taken from its running turn stops that turn cleanly.
 ///
 /// The fork first asks for the live conversation, which the provider refuses because the source
@@ -1530,7 +1443,7 @@ async fn fork_reads_the_checkpoint_when_the_live_conversation_is_executing() -> 
 /// provider conversation in a state the stop cannot collect: the cancel succeeds, and the
 /// source's next input runs on the same conversation.
 #[tokio::test]
-async fn cancelling_a_forked_source_stops_its_turn_cleanly() -> Result<()> {
+async fn checkpoint_fallback_leaves_the_running_source_cancellable() -> Result<()> {
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let registry = fixture.service.registry().await?;
@@ -1539,6 +1452,10 @@ async fn cancelling_a_forked_source_stops_its_turn_cleanly() -> Result<()> {
         fixture
             .fork_from_live_conversation(&child, &child_id)
             .await?;
+        assert_eq!(
+            fixture.native_checkpoints(&child_id).await?,
+            fixture.native_checkpoints(&source_id).await?
+        );
         let provider_session_id = fixture
             .controller
             .broker
@@ -1886,73 +1803,6 @@ async fn fork_of_an_unused_aside_keeps_its_origin_and_closes_cleanly() -> Result
     .await;
     fixture.finish(scenario).await
 }
-
-/// A provider writes a conversation when its first turn runs, so a session that ran no turn has
-/// none to copy: the Claude CLI and the Codex app-server both reject a native fork of one. The
-/// fork of such a session, and the fork of that fork, therefore open fresh provider history
-/// without asking the provider for a copy, and run input.
-#[tokio::test]
-async fn fork_of_a_session_that_ran_no_turn_opens_fresh_provider_history() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let service = super::bootstrap::service();
-    service.open_session(1, initialize(&root, "mock")).await?;
-    let registry = service.registry().await?;
-    let session_id = registry.initial_session_id().to_owned();
-    let controller = registry.resolve(&session_id).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move { while let Ok(Some(_)) = output.recv().await {} });
-    controller.start_provider(&sink).await;
-    controller.attach_input(&sink).await?;
-    let scenario = async {
-        let mut source_id = session_id.clone();
-        let mut forks = Vec::new();
-        for _ in 0..2 {
-            let (fork, gate) = super::super::start_session_fork(
-                registry.clone(),
-                source_id.clone(),
-                json!({"session_id": source_id}),
-                None,
-                crate::broker::ForkTarget::Conversation,
-                &sink,
-            )
-            .await?;
-            gate.wait().await?;
-            let session = fork.broker.lock().await.snapshot()?.session;
-            assert_eq!(
-                session.provider_fork_state,
-                crate::session::ProviderForkState::Ready
-            );
-            assert_child_connected(&fork).await?;
-            assert!(
-                crate::storage::SqliteStore::read_only(&fork.data_root)?
-                    .list_exchange(&session.id)?
-                    .is_empty()
-            );
-            source_id = session.id;
-            forks.push(fork);
-        }
-        let nested = forks.last().context("the nested fork exists")?;
-        submit_input(
-            &service,
-            nested,
-            &source_id,
-            30,
-            "forked-input",
-            "Start the forked work",
-            &sink,
-        )
-        .await?;
-        settle_exchanges(nested, &source_id, 1).await?;
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    let shutdown = service.shutdown(Duration::from_secs(5)).await;
-    reader.abort();
-    scenario?;
-    shutdown
-}
-
 /// Read the phase of a session's status entry.
 async fn status_phase(
     controller: &SessionController,

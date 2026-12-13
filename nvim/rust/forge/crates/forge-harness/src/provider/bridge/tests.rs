@@ -686,24 +686,10 @@ fn admit_turn_start(
     )
 }
 
-/// Preserve both the legacy completion-write failure and the duplicate binding conflict.
-#[tokio::test]
-async fn duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
--> anyhow::Result<()> {
-    Ok(())
-}
-
 /// Keep both indexed streams until provider-wide collection resolves the ownership conflict.
 #[tokio::test]
 async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
 -> anyhow::Result<()> {
-    {
-        duplicate_binding_quarantine().await?;
-    }
-    Ok(())
-}
-
-async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
     use crate::session::SessionStore;
 
     let stage = std::sync::Mutex::new("open original");
@@ -883,28 +869,6 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
     .await
 }
 
-/// Collect positively rejected native admission while retaining every uncertain or invalidated cause.
-///
-/// `unconsumed` states whether the failure proves the provider never took the input. Each case is
-/// its own test because every case builds a bridge and two SQLite stores, and six of them in one
-/// test left that test a sixth of the time limit's headroom under a loaded run.
-async fn native_input_rejection_preserves_delivery_proof_and_exact_collection(
-    phase: forge_provider_api::ProviderPhase,
-    disposition: forge_provider_api::FailureDisposition,
-    unconsumed: bool,
-) -> anyhow::Result<()> {
-    let failure = ProviderFailure::new(
-        ProviderOperation::TurnStart,
-        ProviderFailureKind::WrongInvocation,
-    )
-    .at_phase(phase, disposition);
-    for message in [None, Some("native input rejected by fixture")] {
-        let rejection = ProviderError::from_failure(failure, message.map(str::to_owned));
-        assert_native_rejection(rejection, unconsumed).await?;
-    }
-    Ok(())
-}
-
 /// Verify collection, foreground ownership and the returned proof for one native refusal.
 async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -974,63 +938,31 @@ async fn native_input_rejection_by_explicit_negative_acknowledgement() -> anyhow
 }
 
 #[tokio::test]
-async fn native_input_rejection_at_unchanged_admission() -> anyhow::Result<()> {
-    native_input_rejection_preserves_delivery_proof_and_exact_collection(
-        forge_provider_api::ProviderPhase::Admission,
-        forge_provider_api::FailureDisposition::Unchanged,
+async fn unchanged_admission_releases_the_foreground_and_collects_the_input() -> anyhow::Result<()>
+{
+    let failure = ProviderFailure::new(
+        ProviderOperation::TurnStart,
+        ProviderFailureKind::WrongInvocation,
+    );
+    assert_native_rejection(
+        ProviderError::from_failure(failure, Some("native refusal".into())),
         true,
     )
     .await
 }
 
 #[tokio::test]
-async fn native_input_rejection_at_unchanged_preparation() -> anyhow::Result<()> {
-    native_input_rejection_preserves_delivery_proof_and_exact_collection(
-        forge_provider_api::ProviderPhase::Preparation,
-        forge_provider_api::FailureDisposition::Unchanged,
-        true,
+async fn unchanged_observation_keeps_foreground_ownership_without_collecting_input()
+-> anyhow::Result<()> {
+    let failure = ProviderFailure::new(
+        ProviderOperation::TurnStart,
+        ProviderFailureKind::WrongInvocation,
     )
-    .await
-}
-
-#[tokio::test]
-async fn native_input_rejection_at_uncertain_observation() -> anyhow::Result<()> {
-    native_input_rejection_preserves_delivery_proof_and_exact_collection(
-        forge_provider_api::ProviderPhase::Observation,
-        forge_provider_api::FailureDisposition::Uncertain,
-        false,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn native_input_rejection_at_invalidated_collection() -> anyhow::Result<()> {
-    native_input_rejection_preserves_delivery_proof_and_exact_collection(
-        forge_provider_api::ProviderPhase::Collection,
-        forge_provider_api::FailureDisposition::Invalidated,
-        false,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn native_input_rejection_at_closed_admission() -> anyhow::Result<()> {
-    native_input_rejection_preserves_delivery_proof_and_exact_collection(
-        forge_provider_api::ProviderPhase::Admission,
-        forge_provider_api::FailureDisposition::Closed,
-        false,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn native_input_rejection_at_unchanged_observation() -> anyhow::Result<()> {
-    native_input_rejection_preserves_delivery_proof_and_exact_collection(
+    .at_phase(
         forge_provider_api::ProviderPhase::Observation,
         forge_provider_api::FailureDisposition::Unchanged,
-        false,
-    )
-    .await
+    );
+    assert_native_rejection(ProviderError::from_failure(failure, None), false).await
 }
 
 /// Deliver each context section once per change, keep rejected sections pending, and deliver

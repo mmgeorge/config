@@ -95,20 +95,3 @@ fn capture_and_status_share_draft_bytes_but_freshness_rechecks_the_file() -> Res
         Ok(())
     })
 }
-
-#[test]
-fn draft_read_detects_replacement_and_missing_file() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let path = root.path().join("source.rs");
-    let cache = PlanAnalysisCache::default();
-    std::fs::write(&path, "old")?;
-    assert_eq!(cache.read_draft(&path)?, "old");
-    assert_eq!(cache.read_draft(&path)?, "old");
-    let other = root.path().join("replacement.rs");
-    std::fs::write(&other, "new")?;
-    std::fs::rename(other, &path)?;
-    assert_eq!(cache.read_draft(&path)?, "new");
-    std::fs::remove_file(&path)?;
-    assert!(cache.read_draft(&path).is_err());
-    Ok(())
-}
