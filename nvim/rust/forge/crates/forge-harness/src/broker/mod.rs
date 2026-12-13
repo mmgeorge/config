@@ -1059,14 +1059,43 @@ pub(crate) enum ForegroundJob {
     },
 }
 
+/// Capture history once for a new child. Follow-ups retain the admitted conversation.
+enum AgentPreparation {
+    Spawn(
+        crate::agent::SpawnSelection,
+        crate::agent::AgentHistory<crate::agent::AgentForkPoint>,
+    ),
+    Followup(crate::agent::AgentSelection),
+}
+
+impl AgentPreparation {
+    /// Apply manual model controls before copying a provider checkpoint.
+    async fn prepare(
+        self,
+        factory: &crate::agent::AgentProviderFactory,
+        root: ProviderRequest,
+        provider: &Provider,
+        prompt: Option<&crate::agent::AgentPromptSelection>,
+    ) -> Result<crate::agent::PreparedAgentSpawn> {
+        match self {
+            Self::Spawn(selected, history) => {
+                let label = format!("prepare child {} on {}", selected.selection.profile, selected.selection.provider);
+                Box::pin(factory.prepare_spawn(root, selected, provider, history, prompt)).await.context(label)
+            }
+            Self::Followup(selection) => factory
+                .resolve_prompt_selection(root, selection, prompt)
+                .await
+                .map(crate::agent::PreparedAgentSpawn::fresh),
+        }
+    }
+}
+
 /// Prepare a spawn or follow-up through the selected provider outside the owner.
 pub(crate) struct AgentSpawnJob {
     factory: crate::agent::AgentProviderFactory,
     root: ProviderRequest,
-    root_provider: crate::provider::ProviderId,
     provider: Arc<Provider>,
-    fork_point: Option<crate::agent::AgentForkPoint>,
-    followup: Option<crate::agent::AgentSelection>,
+    preparation: AgentPreparation,
     builtin_assignment: Option<crate::agent::BuiltinAssignment>,
     request: OwnedAgentRequest,
 }
@@ -1491,38 +1520,14 @@ impl ForegroundJob {
                 let AgentSpawnJob {
                     factory,
                     root,
-                    root_provider,
                     provider,
-                    fork_point,
-                    followup,
+                    preparation,
                     builtin_assignment,
                     request,
                 } = *job;
-                let prepared = match followup {
-                    Some(selection) => factory
-                        .resolve_prompt_selection(
-                            root,
-                            selection,
-                            request.request.selection.as_ref(),
-                        )
-                        .await
-                        .map(crate::agent::PreparedAgentSpawn::fresh),
-                    None => {
-                        let crate::agent::AgentOperation::Spawn(spawn) = &request.request.operation
-                        else {
-                            unreachable!("child preparation jobs own an assignment request");
-                        };
-                        Box::pin(factory.prepare_spawn(
-                            root,
-                            root_provider,
-                            spawn,
-                            &provider,
-                            fork_point,
-                            request.request.selection.as_ref(),
-                        ))
-                        .await
-                    }
-                };
+                let prepared = Box::pin(preparation.prepare(
+                    &factory, root, &provider, request.request.selection.as_ref(),
+                )).await;
                 Ok(ForegroundSignal::AgentSpawnPrepared {
                     request,
                     prepared: Box::new(prepared),
@@ -4423,42 +4428,20 @@ impl HarnessBroker {
         };
         let admission = match work {
             ChildWork::Spawn(spawn) => {
-                anyhow::ensure!(
-                    !spawn.fork,
-                    "fork is available only to the agent_spawn tool"
-                );
-                let mut root = self.provider_request(
-                    ProviderInput::from_user_text(String::new()),
-                    self.child_access_mode()?,
-                )?;
-                if root.model == "default"
-                    && let Some(model) = &self.session.resolved_model
-                {
-                    root.model = model.clone();
-                }
-                let selection = self
-                    .agent_provider_factory
-                    .resolve(
-                        &root,
-                        forge_providers::registry::select(&self.session.provider)?,
-                        spawn,
-                    )
-                    .await?;
-                let selection = self
-                    .agent_provider_factory
-                    .resolve_prompt_selection(root, selection, request.selection.as_ref())
-                    .await?;
+                let root = self.spawn_request()?;
+                let preparation = self.capture_agent_start(&root, spawn, &admitted_parent.id)?;
+                let prepared = Box::pin(preparation.prepare(
+                    &self.agent_provider_factory, root, &self.provider, request.selection.as_ref(),
+                )).await?;
                 anyhow::ensure!(
                     request.source != AgentSource::Model || self.agent_coordinator.enabled(),
                     "model-facing subagent tools are disabled"
                 );
-                self.agent_provider_factory
-                    .profiles
-                    .require_enabled(&selection.profile)?;
+                self.validate_spawn_access(spawn, &prepared.selection)?;
                 self.agent_coordinator.reserve_spawn(
                     &request,
                     spawn,
-                    crate::agent::PreparedAgentSpawn::fresh(selection),
+                    prepared,
                     &admitted_parent.id,
                     self.clock.now_ms(),
                 )?
@@ -4505,7 +4488,7 @@ impl HarnessBroker {
         let admit = if owns_admission {
             SqliteStore::admit_manual_agent_task
         } else {
-            SqliteStore::admit_agent_task
+            SqliteStore::admit_agent_with_history
         };
         let (admission, launch) =
             match self.commit_agent_reservation(admitted_parent, admission, admit)? {
@@ -4541,12 +4524,15 @@ impl HarnessBroker {
             &Agent,
             &crate::agent::AgentTask,
             &Exchange,
+            Option<&crate::agent::ManagedSpawnHistory>,
         ) -> Result<crate::agent::AgentTask>,
     ) -> Result<crate::agent::AgentCommit> {
         let mut reserved = Some(admission);
         let result = (|| {
             let admission = reserved.as_ref().expect("child reservation");
-            let task = admit(&mut self.store, &admission.agent, &admission.task, parent)?;
+            let task = admit(
+                &mut self.store, &admission.agent, &admission.task, parent, admission.history.as_deref(),
+            )?;
             parent.id.clone_from(&task.parent_exchange_id);
             parent.commit_agent_task(&task, |_| {
                 reserved
@@ -5032,6 +5018,11 @@ impl HarnessBroker {
                 );
                 request.execution_owner = Some(self.managed_execution_owner(&owner));
                 request.harness_session_id = child.id;
+                if let Some(handoff) = self.store.pending_managed_handoff(&request.harness_session_id)? {
+                    let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
+                    context.handoff = Some(Arc::new(handoff));
+                    request.control_context = Some(context);
+                }
                 request.workspace = child.workspace;
                 if let Some(selection) = self
                     .store
@@ -5088,10 +5079,11 @@ impl HarnessBroker {
                     policy,
                     cancellation.clone(),
                 );
-                let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
+                let context = request.control_context.get_or_insert_with(|| {
+                    crate::tools::ControlTurnContext::inactive(PromptMode::Chat)
+                });
                 context.lsp = Some(scope);
                 context.workspace_root = Some(PathBuf::from(&self.session.workspace));
-                request.control_context = Some(context);
                 Some(lease)
             } else {
                 None
@@ -7831,35 +7823,15 @@ impl HarnessBroker {
                         return Ok(ForegroundAction::Wait);
                     }
                 };
-                let mut root = match self.provider_request(
-                    ProviderInput::from_user_text(String::new()),
-                    PromptMode::Chat,
-                ) {
+                let root = match self.spawn_request() {
                     Ok(root) => root,
                     Err(error) => {
                         let _ = owned.response.send(Err(error));
                         return Ok(ForegroundAction::Wait);
                     }
                 };
-                if root.model == "default"
-                    && let Some(model) = &self.session.resolved_model
-                {
-                    root.model = model.clone();
-                }
-                let root_provider = match forge_providers::registry::select(&self.session.provider)
-                {
-                    Ok(provider) => provider,
-                    Err(error) => {
-                        let _ = owned.response.send(Err(error.into()));
-                        return Ok(ForegroundAction::Wait);
-                    }
-                };
-                let fork_point = match spawn
-                    .fork
-                    .then(|| self.settled_agent_fork_point())
-                    .transpose()
-                {
-                    Ok(point) => point.flatten(),
+                let preparation = match self.capture_agent_start(&root, spawn, &owned.parent_id) {
+                    Ok(preparation) => preparation,
                     Err(error) => {
                         let _ = owned.response.send(Err(error));
                         return Ok(ForegroundAction::Wait);
@@ -7869,10 +7841,8 @@ impl HarnessBroker {
                     Box::new(AgentSpawnJob {
                         factory: self.agent_provider_factory.clone(),
                         root,
-                        root_provider,
                         provider: Arc::clone(&self.provider),
-                        fork_point,
-                        followup: None,
+                        preparation,
                         builtin_assignment,
                         request: owned,
                     }),
@@ -7896,10 +7866,8 @@ impl HarnessBroker {
                         ForegroundJob::AgentSpawnPrepare(Box::new(AgentSpawnJob {
                             factory: self.agent_provider_factory.clone(),
                             root,
-                            root_provider: selected.provider.clone(),
                             provider: Arc::clone(&self.provider),
-                            fork_point: None,
-                            followup: Some(selected),
+                            preparation: AgentPreparation::Followup(selected),
                             builtin_assignment: None,
                             request: owned,
                         })),
@@ -8134,7 +8102,13 @@ impl HarnessBroker {
             .authority
             .as_ref()
             .and_then(|authority| authority.task.clone());
+        // Reading the current workflow roots takes the same gate as authority.commit.
+        // Capture them just before that gate revalidates the workflow generation.
         let builtin_assignment = (|| {
+            if let AgentOperation::Spawn(spawn) = &owned.request.operation {
+                let prepared = prepared.as_ref().context("child spawn preparation is missing")?;
+                self.validate_spawn_access(spawn, &prepared.selection)?;
+            }
             if let AgentOperation::Followup { target, .. } = &owned.request.operation {
                 let agent = self.agent_coordinator.resolve(target)?;
                 return self.prepare_builtin_assignment(
@@ -8156,9 +8130,6 @@ impl HarnessBroker {
             let admission = match &owned.request.operation {
                 AgentOperation::Spawn(spawn) => {
                     let prepared = prepared.context("child spawn preparation is missing")?;
-                    self.agent_provider_factory
-                        .profiles
-                        .require_enabled(&prepared.selection.profile)?;
                     self.agent_coordinator.reserve_spawn(
                         &owned.request,
                         spawn,

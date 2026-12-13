@@ -300,9 +300,18 @@ mod tests {
             path: None,
             ..enabled.clone()
         };
+        let body = include_str!("../../../../../../../rulesync-global/.rulesync/skills/multi-agent/SKILL.md");
+        let file = root.path().join("multi-agent/SKILL.md");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, body).unwrap();
+        let delegation = SkillDefinition {
+            name: "multi-agent".into(),
+            path: Some(file.to_str().unwrap().into()),
+            ..enabled.clone()
+        };
         let profile = antigravity(
             root.path(),
-            &[enabled, disabled],
+            &[enabled, disabled, delegation],
             &SessionHistory::Temporary,
         )
         .unwrap();
@@ -311,6 +320,9 @@ mod tests {
             std::fs::read_to_string(profile.path().join(format!("config/agents/{agent}.md")))
                 .unwrap();
         assert!(definition.contains("\ninheritCustomizations: false\n"));
+        assert!(definition.contains("- `multi-agent` in "));
+        let entrypoint = profile.path().join("skills/multi-agent/SKILL.md");
+        assert_eq!(std::fs::read_to_string(entrypoint).unwrap(), body);
         assert!(definition.contains(&format!(
             "- `selected-skill` in {:?}",
             selected_directory.to_str().unwrap()
@@ -328,7 +340,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             exclusions,
-            serde_json::json!({"exclude": ["disabled-skill", "selected-skill"]})
+            serde_json::json!({"exclude": ["disabled-skill", "multi-agent", "selected-skill"]})
         );
         drop(profile);
         assert_eq!(std::fs::read_to_string(selected).unwrap(), "selected skill");

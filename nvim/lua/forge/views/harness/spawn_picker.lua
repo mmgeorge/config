@@ -20,7 +20,7 @@ local notifications = require("forge.infra.notifications")
 ---@field on_spawn fun(request: ForgeSpawnRequest, complete?: fun(error?: string)): boolean? Return true while awaiting host acknowledgement.
 ---@field on_close? fun()
 
---- Select a profile and access mode before composing a fresh child's assignment.
+--- Select a profile and access mode before composing a new child's assignment.
 ---@param options ForgeSpawnPickerOptions
 ---@return boolean
 function SpawnPicker.open(options)

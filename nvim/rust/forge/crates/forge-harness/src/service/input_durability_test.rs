@@ -3116,7 +3116,6 @@ fn hold_child_assignment(
 ) -> Result<impl Drop + use<>> {
     let coordinator = &fixture.controller.agent_coordinator;
     let spawn = crate::agent::SpawnAgentRequest {
-        fork: false,
         profile: Some("worker".into()),
         access: None,
         text: "Inspect the sources".into(),

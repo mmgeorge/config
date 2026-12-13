@@ -23,7 +23,7 @@ M.completions = {
   { label = "/agents on", detail = "Enable subagent tools" },
   { label = "/agents off", detail = "Disable subagent tools" },
   { label = "/agents edit", detail = "Edit global or provider-specific subagent profiles" },
-  { label = "/agents spawn", detail = "Create a fresh child from a profile" },
+  { label = "/agents spawn", detail = "Start a child with the selected profile’s history setting" },
   { label = "/artifacts", detail = "Browse artifacts in the current session" },
   { label = "/detach", detail = "Remove a file from the composer" },
   { label = "/plan", detail = "Browse saved plans and choose what to do with them" },

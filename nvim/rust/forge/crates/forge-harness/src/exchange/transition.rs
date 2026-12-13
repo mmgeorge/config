@@ -1606,7 +1606,6 @@ mod tests {
     /// Admit and launch one child task in a coordinator with no other work.
     fn launched_child(coordinator: &AgentCoordinator) -> AgentWork {
         let spawn = SpawnAgentRequest {
-            fork: false,
             profile: Some("review".into()),
             access: None,
             text: "bounded task".into(),
@@ -1689,7 +1688,6 @@ mod tests {
     async fn cancel_collects_pending_children_without_execution_slots() {
         let coordinator = AgentCoordinator::new("root".into());
         let spawn = SpawnAgentRequest {
-            fork: false,
             profile: Some("review".into()),
             access: None,
             text: "bounded task".into(),

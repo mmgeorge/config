@@ -14,11 +14,19 @@ pub const HANDOFF_BYTE_BUDGET: usize = 120_000;
 /// Number of diagnostics kept for the latest failed run of one check. The value is 5.
 const DIAGNOSTIC_LIMIT: usize = 5;
 
-/// A source chat's conversation, rendered once into the continued chat.
+/// Select the framing used to fit and deliver a handoff.
+#[derive(Clone, Copy)]
+pub enum HandoffRecipient {
+    /// Continue the source chat on another provider.
+    Chat,
+    /// Supply context for a separate child assignment.
+    Child,
+}
+
+/// A source conversation rendered once for a new provider.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Handoff {
-    /// Session whose conversation this is; the receiving agent inspects it with the
-    /// `harness_session_*` tools.
+    /// Session that supplied the record.
     pub source_session_id: String,
     /// Display name of the source chat.
     pub source_name: String,
@@ -158,26 +166,31 @@ impl Handoff {
     /// older texts are clipped. The first exchange's prompt and the last exchange always survive,
     /// so a handoff whose required parts alone exceed `budget` stays over it.
     pub fn fit(&mut self, budget: usize) {
+        self.fit_for(budget, HandoffRecipient::Chat);
+    }
+
+    /// Fit the record using the same framing that the recipient will see.
+    pub fn fit_for(&mut self, budget: usize, recipient: HandoffRecipient) {
         let last = self.exchanges.len().saturating_sub(1);
         for index in 0..last {
-            if self.rendered_len() <= budget {
+            if self.rendered_len(recipient) <= budget {
                 return;
             }
             self.exchanges[index]
                 .entries
                 .retain(|entry| !matches!(entry, HandoffEntry::Commentary { .. }));
         }
-        while self.rendered_len() > budget && self.exchanges.len() > 2 {
+        while self.rendered_len(recipient) > budget && self.exchanges.len() > 2 {
             let removed = self.exchanges.remove(1);
             self.omitted.push(removed.number);
         }
-        while self.rendered_len() > budget && self.clip_longest() {}
+        while self.rendered_len(recipient) > budget && self.clip_longest() {}
     }
 
     /// Measure the rendered element text in bytes.
-    fn rendered_len(&self) -> usize {
+    fn rendered_len(&self, recipient: HandoffRecipient) -> usize {
         let mut writer = Writer::default();
-        self.write(&mut writer);
+        self.write(&mut writer, recipient);
         writer.finish().len()
     }
 
@@ -209,7 +222,7 @@ impl Handoff {
     }
 
     /// Write the `<handoff>` element with its framing, exchanges, omissions, and check summary.
-    pub(super) fn write(&self, writer: &mut Writer) {
+    pub(super) fn write(&self, writer: &mut Writer, recipient: HandoffRecipient) {
         writer.open(
             "handoff",
             &[
@@ -218,11 +231,16 @@ impl Handoff {
                 ("source_session_id", self.source_session_id.clone()),
             ],
         );
-        writer.text(&handoff_framing(
-            &self.source_name,
-            &self.from_provider,
-            &self.source_session_id,
-        ));
+        match recipient {
+            HandoffRecipient::Chat => writer.text(&handoff_framing(
+                &self.source_name,
+                &self.from_provider,
+                &self.source_session_id,
+            )),
+            HandoffRecipient::Child => writer.text(
+                "This is the parent’s earlier conversation. Use it as background for your assignment.",
+            ),
+        }
         for exchange in &self.exchanges {
             write_exchange(writer, exchange);
         }

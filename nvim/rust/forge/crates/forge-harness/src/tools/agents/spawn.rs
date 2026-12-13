@@ -12,9 +12,8 @@ pub(super) fn definition() -> ControlToolDefinition {
         description: "Start a child using a profile and an assignment. The profile owns provider, \
                 model, thinking, speed, and instructions. Name a built-in profile explicitly. Set access \
                 to read for inspection or write for edits. Write requires permission from both the parent and \
-                the profile. Omit access to use the profile's setting. Set fork to true to copy the parent's \
-                conversation through its last finished exchange. Forking requires the same provider and a \
-                saved provider checkpoint. Omit fork to start with fresh history. Returns its \
+                the profile. Omit access to use the profile's setting. The profile controls history. Include current-turn decisions. \
+                Checks cannot start while delegated agents are active. Active checks hold new launches. Returns its \
                 unique identity without waiting for completion. Child results arrive as separate messages. When \
                 only delegated work remains, end your turn. Harness waits for the children and resumes you with \
                 their results. New user input can resume you sooner.",
@@ -25,7 +24,6 @@ pub(super) fn definition() -> ControlToolDefinition {
                     "access",
                     serde_json::json!({"type": "string", "enum": ["read", "write"]}),
                 ),
-                ("fork", serde_json::json!({"type": "boolean"})),
                 ("text", string_schema()),
             ],
             &["text"],

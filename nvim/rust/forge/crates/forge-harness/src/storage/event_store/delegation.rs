@@ -46,7 +46,7 @@ impl Assignment<'_> {
         occurred_at_ms: i64,
         ordinal: u64,
         parent_turn_id: Option<&str>,
-        selection: Option<&crate::agent::AgentSelection>,
+        selection_json: Option<&str>,
     ) -> Result<Admission> {
         ensure!(
             !connection.is_autocommit(),
@@ -112,7 +112,7 @@ impl Assignment<'_> {
                 self.operation_id,
                 entity::source_code(self.source),
                 i64::try_from(ordinal)?,
-                selection.map(serde_json::to_string).transpose()?,
+                selection_json,
                 row_id(self.parent.exchange_id)?,
             ],
         )?;

@@ -4,13 +4,15 @@ local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 local function focused_text(buffer)
+  local fragments = {}
   local namespace = vim.api.nvim_get_namespaces().ForgePicker
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, { details = true })) do
     local details = mark[4]
     if details.hl_group == "ForgePickerSelected" and details.end_row == mark[2] then
-      return vim.api.nvim_buf_get_text(buffer, mark[2], mark[3], mark[2], details.end_col, {})[1]
+      fragments[#fragments + 1] = vim.api.nvim_buf_get_text(buffer, mark[2], mark[3], mark[2], details.end_col, {})[1]
     end
   end
+  return table.concat(fragments, " ")
 end
 
 T["shows scoped Markdown sources and toggles through settings"] = function()
@@ -59,6 +61,7 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   local path = temp.file("example-agent.md", contents)
   local source = {
     id = "source-id", name = "example", scope = "workspace", path = path, enabled = true,
+    history = "fork", effective_provider = "codex",
     provider = "default", default_provider = "codex", provider_choices = { "default", "inherit", "copilot" },
   }
   local saved
@@ -76,7 +79,7 @@ T["tabs between highlighted fields and applies the focused option"] = function()
     end,
     ["agent.profile.save"] = function(request, callback)
       saved = request.params
-      if saved.provider then source.provider = saved.provider
+      if saved.provider then source.provider, source.effective_provider = saved.provider, "copilot"
       else source.model_override = saved.model_override end
       callback(snapshot)
     end,
@@ -96,7 +99,8 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   eq(footer:find("? help  . open file", 1, true) ~= nil, true)
   local row = spec().page_list[1].option_list[2]
   eq(row.section, "Workspace")
-  eq(row.columns, { "● example", "Default · codex", "—" })
+  eq(row.columns, { "● example", "Default · codex", "—", "Fork (emulated)" })
+  eq(row.column_segments[4][2], { " (emulated)", "Comment" })
   eq(selected_field(), "Default · codex")
   keymap.invoke("<CR>")
   eq(spec().page_list[1].title, "Provider · example")
@@ -104,12 +108,11 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   keymap.invoke("<Down>")
   keymap.invoke("<CR>")
   eq(saved, { id = "source-id", mode = "global", provider = "inherit" })
-  eq(spec().page_list[1].option_list[2].columns, { "● example", "Inherit", "—" })
+  eq(spec().page_list[1].option_list[2].columns, { "● example", "Inherit", "—", "Fork" })
   eq(selected_field(), "Inherit")
-  -- Inherit supplies the model, so the Model field stays closed and Enter edits the provider.
-  local before_tab = vim.api.nvim_buf_get_lines(0, 0, -1, false)
   keymap.invoke("<Tab>")
-  eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), before_tab)
+  eq(selected_field(), "Fork")
+  keymap.invoke("<Tab>")
   eq(selected_field(), "Inherit")
   keymap.invoke("<CR>")
   eq(spec().page_list[1].title, "Provider · example")
@@ -117,6 +120,8 @@ T["tabs between highlighted fields and applies the focused option"] = function()
   keymap.invoke("<Down>")
   keymap.invoke("<CR>")
   eq(saved, { id = "source-id", mode = "global", provider = "copilot" })
+  eq(selected_field(), "copilot")
+  keymap.invoke("<Tab>")
   eq(selected_field(), "Default")
   keymap.invoke("<CR>")
   eq(spec().page_list[1].title, "Select Model")
@@ -131,6 +136,8 @@ T["tabs between highlighted fields and applies the focused option"] = function()
     model = "fixture-model", effort = "high", context_window = "long_context", service_tier = "fast",
   } })
   eq(selected_field(), "fixture-model · high · long_context · fast")
+  keymap.invoke("<Tab>")
+  eq(selected_field(), "Fork")
   keymap.invoke("<Tab>")
   eq(selected_field(), "copilot")
   keymap.invoke("<Tab>")
@@ -254,6 +261,89 @@ T["switches profile scope and saves edits in the displayed scope"] = function()
   keymap.invoke("<Space>")
   eq(saved, { set_mode = "global" })
   eq(rows()[2].columns[2], "Inherit")
+end
+
+T["history uses the displayed scope and resets independently of model settings"] = function()
+  local picker = require("forge.views.picker")
+  local keymap = require("forge.tests.support.keymap")
+  MiniTest.finally(function() pcall(picker.close) end)
+  local source = { id = "a", name = "a", scope = "builtin", enabled = true,
+    provider = "inherit", history = "fork", effective_provider = "codex" }
+  local snapshot = { mode = "provider", sources = { source } }
+  local saved
+  require("forge.tests.support.mock_client").respond({
+    ["agent.profile.get"] = snapshot,
+    ["agent.profile.save"] = function(request, callback)
+      saved = request.params
+      source.history = saved.history or "fork"
+      source.history_overridden = not saved.reset_history
+      callback(snapshot)
+    end,
+  })
+  local state = require("forge.session").new_harness_state()
+  state.session = { id = "history", provider = "codex" }
+  local window = vim.api.nvim_get_current_win()
+  require("forge.views.harness.subagent_profiles").open(state, { window_list = { window }, control_win = window })
+  keymap.invoke("<Tab>")
+  keymap.invoke("<CR>")
+  local page = assert(picker._state_for_test()).spec.page_list[1]
+  eq(page.selected_index, 1)
+  eq(page.option_list[1].detail:find("text handoff", 1, true) ~= nil, true)
+  keymap.invoke("<Down>")
+  keymap.invoke("<CR>")
+  eq(saved, { id = "a", mode = "provider", history = "fresh" })
+  eq(focused_text(assert(picker._state_for_test()).buf), "Fresh")
+  keymap.invoke("<BS>")
+  eq(saved, { id = "a", mode = "provider", reset_history = true })
+  eq(focused_text(assert(picker._state_for_test()).buf), "Fork")
+end
+
+T["history discards stale choices and keeps the last confirmed value after a failed save"] = function()
+  local picker = require("forge.views.picker")
+  local keymap = require("forge.tests.support.keymap")
+  local errors = dofile("nvim/lua/forge/tests/support/notify.lua").capture({ notifications = true })
+  MiniTest.finally(function() pcall(picker.close) end)
+  local state = require("forge.session").new_harness_state()
+  state.session = { id = "history", provider = "codex" }
+  local reads, saves, reply = 0, 0, nil
+  require("forge.tests.support.mock_client").respond({
+    ["agent.profile.get"] = function(_, callback)
+      reads = reads + 1
+      callback({ mode = "provider", sources = { {
+        id = "worker", name = "worker", scope = "builtin", enabled = true, provider = "inherit",
+        history = "fork", effective_provider = state.session.provider,
+      } } })
+    end,
+    ["agent.profile.save"] = function(_, callback)
+      saves, reply = saves + 1, callback
+    end,
+  })
+  local window = vim.api.nvim_get_current_win()
+  require("forge.views.harness.subagent_profiles").open(state, { window_list = { window }, control_win = window })
+  keymap.invoke("<Tab>")
+  keymap.invoke("<CR>")
+  state.session.provider = "copilot"
+  keymap.invoke("<CR>")
+  eq(reads, 2)
+  eq(saves, 0)
+  eq(focused_text(assert(picker._state_for_test()).buf), "Fork")
+  keymap.invoke("<CR>")
+  keymap.invoke("<Down>")
+  keymap.invoke("<CR>")
+  keymap.invoke("<CR>")
+  eq(saves, 1)
+  reply(nil, "Save failed")
+  eq(errors:messages(), { "Save failed" })
+  eq(focused_text(assert(picker._state_for_test()).buf), "Fork")
+  keymap.invoke("<CR>")
+  keymap.invoke("<CR>")
+  eq(saves, 2)
+  picker.close(false)
+  state.session.provider = "codex"
+  reply(nil, "Stale failure")
+  eq(picker.is_open(), false)
+  eq(reads, 2)
+  eq(errors:messages(), { "Save failed" })
 end
 
 return T

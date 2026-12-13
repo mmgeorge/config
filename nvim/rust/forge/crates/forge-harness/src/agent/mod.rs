@@ -38,7 +38,8 @@ pub use observed::{
     ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
 };
 pub use provider::AgentProviderFactory;
-pub(crate) use provider::{AgentForkPoint, PreparedAgentSpawn};
+pub(crate) use profile::ProfileHistory;
+pub(crate) use provider::{AgentForkPoint, AgentHistory, ManagedSpawnHistory, PreparedAgentSpawn, SpawnSelection};
 pub use registry::AgentRegistry;
 pub use runtime::AgentRuntime;
 pub use tool_scope::{AgentToolLease, AgentToolScope};

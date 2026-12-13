@@ -139,8 +139,7 @@ impl AgentCommand {
     pub(crate) fn matches_operation(&self, operation: &AgentOperation) -> bool {
         match (self, operation) {
             (Self::Start(start), AgentOperation::Spawn(request)) => {
-                !request.fork
-                    && start.profile == request.profile
+                start.profile == request.profile
                     && start.authored.as_ref().unwrap_or(&start.text) == &request.text
                     && start.access == request.access
             }
@@ -209,12 +208,8 @@ impl TryFrom<crate::agent::SpawnAgentRequest> for AgentStartRequest {
         let crate::agent::SpawnAgentRequest {
             profile,
             access,
-            fork,
             text,
         } = stored;
-        if fork {
-            return Err(AgentFailure::ForkRequiresTool);
-        }
         if text.trim().is_empty() {
             return Err(AgentFailure::EmptyMessage);
         }
@@ -247,7 +242,6 @@ impl From<AgentStartRequest> for crate::agent::SpawnAgentRequest {
         Self {
             profile,
             access,
-            fork: false,
             text,
         }
     }
@@ -378,9 +372,6 @@ pub(crate) enum AgentFailure {
     /// A supplied profile must identify a configured child profile.
     #[error("child profile must not be empty")]
     InvalidProfile,
-    /// A conversation fork is available through the model tool.
-    #[error("fork is available only to the agent_spawn tool")]
-    ForkRequiresTool,
     /// Read-only child queries do not enter the command queue.
     #[error("child inspection is not a mutating command")]
     InspectionOnly,
@@ -408,7 +399,6 @@ impl AgentFailure {
             Self::StaleTarget => "agent_target_changed",
             Self::EmptyMessage => "agent_empty_message",
             Self::InvalidProfile => "agent_invalid_profile",
-            Self::ForkRequiresTool => "agent_fork_requires_tool",
             Self::InspectionOnly => "agent_inspection_only",
             Self::Rejected => "agent_rejected",
             Self::CleanupFailed => "agent_cleanup_failed",

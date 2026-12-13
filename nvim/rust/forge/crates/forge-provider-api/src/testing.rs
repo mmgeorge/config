@@ -289,6 +289,9 @@ pub struct TestSubmittedInput {
     pub turn_id: crate::TurnId,
     /// Preserve the turn input received by the mock.
     pub turn: crate::forge::TurnInput,
+    /// Capture rendered context at the mock adapter without changing editor fixtures.
+    #[serde(skip)]
+    pub message_block: String,
     /// Preserve the source paths the host prepared for this send.
     pub attachments: Vec<std::path::PathBuf>,
 }

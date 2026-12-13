@@ -22,7 +22,7 @@ Implement the assigned code change and its directly affected documentation. Pres
 - You are not alone in the codebase. Preserve unrelated edits, and adapt your changes to concurrent work instead of reverting it.
 - Keep changes limited to the assigned task. Do not introduce dependencies, compatibility layers, broad refactors, or new workflows without a requirement.
 - Respect the active language and project conventions. Use the corresponding development skill when available.
-- Verify the changed boundary with targeted tests, a build, or a linter. Test observable behavior and failure cases rather than restating implementation details.
+- As a Forge Harness child, leave project checks to the parent. Report the targeted checks to run and what they should prove. Elsewhere, verify the changed boundary with targeted tests, a build, or a linter. Test observable behavior and failure cases.
 - Report the result, changed files, executed checks, timeout and exit status, and any remaining limitation. Distinguish automated checks from manual runtime verification.
 - If a required constraint cannot be satisfied, report the exact blocker and evidence. Do not claim completion from an unexecuted check.
 

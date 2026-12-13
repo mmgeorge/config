@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result};
 use forge_provider_api::forge::{
     HANDOFF_BYTE_BUDGET, Handoff, HandoffCheck, HandoffCheckState, HandoffEntry, HandoffExchange,
-    HandoffOpening,
+    HandoffOpening, HandoffRecipient,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -30,6 +30,7 @@ use super::{
     state_code::{OpeningKind, StateCode},
 };
 use crate::{
+    agent::ManagedSpawnHistory,
     checks::{CheckRun, CheckState, completion},
     storage::{SqliteStore, objects::ObjectStore},
 };
@@ -64,11 +65,70 @@ impl SqliteStore {
         self.read_snapshot(|| build_handoff(&self.connection, &self.objects, session_id))
     }
 
-    /// Report whether a session is a chat forked to another provider, the only kind that can
-    /// owe a handoff. A session's lineage never changes, so callers decide this once.
+    /// Freeze the visible parent conversation before the child provider starts.
+    pub(crate) fn managed_spawn_history(
+        &self,
+        session_id: &str,
+        assigning_exchange: &str,
+    ) -> Result<Option<ManagedSpawnHistory>> {
+        self.read_snapshot(|| {
+            capture_history(&self.connection, &self.objects, session_id, assigning_exchange)
+        })
+    }
+
+    /// Report whether the interactive chat continues on a different provider.
     pub(crate) fn event_is_continuation(&self, session_id: &str) -> Result<bool> {
         Ok(continuation_source(&self.connection, session_id)?.is_some())
     }
+}
+
+/// Append only the immediate parent's closed exchanges to its pinned lineage.
+fn capture_history(
+    connection: &Connection,
+    objects: &ObjectStore,
+    session_id: &str,
+    assigning_exchange: &str,
+) -> Result<Option<ManagedSpawnHistory>> {
+    let mut source = connection.query_row(
+        "SELECT name, provider FROM session WHERE id = ?1 AND deleted = 0",
+        [session_id],
+        |row| Ok(ContinuationSource {
+            source_session_id: session_id.to_owned(),
+            source_name: row.get(0)?,
+            from_provider: row.get(1)?,
+            from_model: String::new(),
+        }),
+    )?;
+    let mut history = fork_lineage::inherited_exchanges(connection, session_id)?;
+    let mut local = connection.prepare_cached(
+        "SELECT id FROM exchange WHERE session_id = ?1 AND id <> ?2
+         AND assigning_exchange_id IS NULL AND closed_at_ms IS NOT NULL
+         AND history_disposition = 0 AND retracted_at_ms IS NULL ORDER BY opened_at_ms, id",
+    )?;
+    for id in local.query_map(params![session_id, assigning_exchange], |row| row.get(0))? {
+        history.push((session_id.to_owned(), id?));
+    }
+    let Some((through_session_id, through_exchange_id)) = history.last().cloned() else {
+        return Ok(None);
+    };
+    let mut model = connection.prepare_cached(
+        "SELECT model_id FROM turn WHERE exchange_id = ?1 AND provider = ?2
+         AND model_id IS NOT NULL ORDER BY requested_at_ms DESC, id DESC LIMIT 1",
+    )?;
+    for (_, exchange_id) in history.iter().rev() {
+        if let Some(name) = model
+            .query_row(params![exchange_id, source.from_provider], |row| row.get(0))
+            .optional()?
+        {
+            source.from_model = name;
+            break;
+        }
+    }
+    Ok(Some(ManagedSpawnHistory {
+        through_session_id,
+        through_exchange_id,
+        handoff: assemble(connection, objects, source, history, HandoffRecipient::Child)?,
+    }))
 }
 
 /// Build the handoff on one read snapshot.
@@ -83,7 +143,19 @@ fn build_handoff(
     if has_started_turn(connection, session_id)? {
         return Ok(None);
     }
-    let mut exchanges = fork_lineage::inherited_exchanges(connection, session_id)?
+    let history = fork_lineage::inherited_exchanges(connection, session_id)?;
+    assemble(connection, objects, source, history, HandoffRecipient::Chat).map(Some)
+}
+
+/// Read the selected entity records and fit them using the recipient's framing.
+fn assemble(
+    connection: &Connection,
+    objects: &ObjectStore,
+    source: ContinuationSource,
+    history: Vec<(String, i64)>,
+    recipient: HandoffRecipient,
+) -> Result<Handoff> {
+    let mut exchanges = history
         .into_iter()
         .map(|(owner, exchange_id)| read_exchange(connection, objects, &owner, exchange_id))
         .collect::<Result<Vec<_>>>()?;
@@ -100,8 +172,8 @@ fn build_handoff(
         omitted: Vec::new(),
         checks,
     };
-    handoff.fit(HANDOFF_BYTE_BUDGET);
-    Ok(Some(handoff))
+    handoff.fit_for(HANDOFF_BYTE_BUDGET, recipient);
+    Ok(handoff)
 }
 
 /// Read the source of a fork whose provider differs from its parent's.
@@ -724,6 +796,30 @@ mod tests {
         Ok((connection, directory, objects))
     }
 
+    #[test]
+    fn managed_history_respects_lineage_closed_rows_and_equal_clocks() -> Result<()> {
+        let (connection, _directory, objects) = continued()?;
+        assert!(capture_history(&connection, &objects, "source", "1")?.is_none());
+        let inherited = capture_history(&connection, &objects, "child", "")?.unwrap();
+        assert_eq!(inherited.through_session_id, "source");
+        connection.execute_batch(
+            "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, opening_text)
+             VALUES (2, 'child', 3, 101, 101, 0, 'second'),
+                    (3, 'child', 3, 101, 101, 0, 'third'),
+                    (4, 'child', 3, 101, 101, 0, 'removed'),
+                    (5, 'child', 3, 101, 101, 0, 'rolled back'),
+                    (6, 'child', 1, 101, NULL, 0, 'active');
+             UPDATE exchange SET retracted_at_ms = 102 WHERE id = 4;
+             UPDATE exchange SET history_disposition = 1 WHERE id = 5;",
+        )?;
+        let history = capture_history(&connection, &objects, "child", "")?.unwrap();
+        assert_eq!(history.through_session_id, "child");
+        assert_eq!(history.through_exchange_id, 3);
+        assert_eq!(history.handoff.exchanges.len(), 3);
+        assert_eq!(history.handoff.exchanges[0], inherited.handoff.exchanges[0]);
+        Ok(())
+    }
+
     /// The handoff is owed before any turn starts, stops once a visible turn starts, and is owed
     /// again after that exchange is rolled back.
     #[test]
@@ -954,6 +1050,8 @@ mod tests {
             _ => Authorization::Allow,
         }))?;
         let handoff = build_handoff(&connection, &objects, "child")?.context("handoff is owed")?;
+        let managed = capture_history(&connection, &objects, "child", "")?.unwrap();
+        assert_eq!(managed.handoff.exchanges, handoff.exchanges);
         connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
         let exchange = &handoff.exchanges[0];

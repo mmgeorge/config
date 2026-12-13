@@ -473,6 +473,9 @@ fn replace_input(request: &mut ProviderRequest, input: super::ProviderInput) {
     request.pending_message_ids.clear();
     if let Some(context) = request.control_context.as_mut() {
         context.task_start = None;
+        if request.child_agent.is_some() {
+            context.handoff = None;
+        }
     }
 }
 
@@ -675,6 +678,35 @@ mod tests {
             control_context: None,
             child_agent: None,
         }
+    }
+
+    #[test]
+    fn managed_history_retry_clears_only_the_child_handoff() {
+        use forge_provider_api::forge::{ChildAgent, Handoff};
+
+        let mut request = request();
+        let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
+        context.handoff = Some(Arc::new(Handoff {
+            source_session_id: "parent".into(),
+            source_name: "discovery".into(),
+            from_provider: "codex".into(),
+            from_model: "source-model".into(),
+            exchanges: Vec::new(),
+            omitted: Vec::new(),
+            checks: Vec::new(),
+        }));
+        request.control_context = Some(context);
+        let mut interactive = request.clone();
+        author_continuation(&mut interactive);
+        assert!(interactive.control_context.unwrap().handoff.is_some());
+        request.child_agent = Some(ChildAgent {
+            path: "/root/worker".into(),
+            parent: "/root".into(),
+            profile_instructions: String::new(),
+            forked: false,
+        });
+        author_continuation(&mut request);
+        assert!(request.control_context.unwrap().handoff.is_none());
     }
 
     fn fixture_session(

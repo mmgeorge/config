@@ -448,8 +448,19 @@ impl SqliteStore {
         task: &crate::agent::AgentTask,
         parent: &Exchange,
     ) -> Result<crate::agent::AgentTask> {
+        self.admit_agent_with_history(agent, task, parent, None)
+    }
+
+    /// Admit model work with the exact history captured before provider preparation.
+    pub(crate) fn admit_agent_with_history(
+        &mut self,
+        agent: &Agent,
+        task: &crate::agent::AgentTask,
+        parent: &Exchange,
+        history: Option<&crate::agent::ManagedSpawnHistory>,
+    ) -> Result<crate::agent::AgentTask> {
         self.verify_agent_admission(agent, task, parent)?;
-        { self.event_admit_agent_task(agent, task, parent) }
+        self.event_admit_agent_task(agent, task, parent, history)
     }
 
     fn verify_agent_admission(

@@ -1563,14 +1563,11 @@ pub struct SpawnAgentRequest {
     /// Use the profile's access mode when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<SpawnAccess>,
-    /// Fork the parent's last finished provider conversation.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub fork: bool,
     pub text: String,
 }
 ```
 
-Supply `profile` by name to select a built-in such as `worker`. `SpawnAccess` accepts `read` and `write`. The model's `agent_spawn` tool accepts `fork: true`. The editor's session command creates fresh child work.
+Supply `profile` by name to select a built-in such as `worker`. `SpawnAccess` accepts `read` and `write`. Both `agent_spawn` and `session.active.agent.start` apply the profile's History setting and reject a caller-supplied `fork`.
 
 ## Agent
 

@@ -1526,7 +1526,7 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   eq(check_mark[2], 3)
   local marker_column = status.content.lines[4]:find("⠋", 1, true) - 1
   eq(check_mark[3], marker_column)
-  current_time = 120
+  current_time = require("forge.render.spinner").circle_frame_interval_ms
   tick()
   wait_until(function()
     return vim.api.nvim_buf_get_extmark_by_id(status.buffer, status.animation_namespace, check_mark[1], { details = true })[3].virt_text[1][1] == "◓"
@@ -5750,9 +5750,8 @@ T["subagent_spawn_access"] = function()
   picker.close()
 end
 
--- requires-forge-host
-T["question_answer_opens_new_exchange_once"] = function()
-  local workspace = temp.directory("answer-opener")
+local function mock_session_requests(name)
+  local workspace = temp.directory(name)
   local started = host.start({ config = true })
   vim.fn.chdir(workspace)
   require("forge").setup({ harness = { provider = "mock" } })
@@ -5771,6 +5770,72 @@ T["question_answer_opens_new_exchange_once"] = function()
   wait_until(function() return initialized or failure end, "Harness did not initialize")
   eq(failure, nil)
   session_id = initialized.session.id
+  return request
+end
+
+-- requires-forge-host
+T["manual_child_forks_a_finished_parent_turn_by_default"] = function()
+  local request = mock_session_requests("manual-native-history")
+  local method = "session.active.provider.mock_response"
+  request(method, { operation = "script", script = { terminal = "completed", steps = {
+    { kind = "message", content = "response", text = "Found the entry point." },
+    { kind = "barrier", id = "finish-parent" },
+  } } })
+  request("session.active.prompt.submit", { text = "Find the entry point." })
+  request(method, { operation = "wait", id = "finish-parent" })
+  request(method, { operation = "release", id = "finish-parent" })
+  wait_until(function()
+    return request("session.active.state.get").status.kind == "idle"
+  end, "parent did not finish")
+  local parent = request("session.active.state.get").session
+  local child = request("session.active.agent.start", {
+    operation_id = "manual-native", profile = "worker", access = "read", text = "Explain the entry point.",
+  }).agent
+  eq(child.selection.forked, true)
+  eq(type(child.provider_thread_id), "string")
+  eq(child.provider_thread_id ~= parent.provider_session_id, true)
+  eq(request("session.active.state.get").session.provider_session_id, parent.provider_session_id)
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["manual_child_reuses_its_conversation_after_history_changes"] = function()
+  local request = mock_session_requests("agent-history")
+  local snapshot = request("agent.profile.get")
+  local function worker(settings)
+    for _, source in ipairs(settings.sources) do
+      if source.id == "builtin:worker" then return source end
+    end
+    error("Missing worker profile")
+  end
+  eq(worker(snapshot).history, "fork")
+  local saved = request("agent.profile.save", { id = "builtin:worker", mode = snapshot.mode, history = "fresh" })
+  eq(worker(saved).history, "fresh")
+  eq(worker(saved).history_overridden, true)
+  local params = { operation_id = "manual-history", profile = "worker", access = "read", text = "Inspect the workspace." }
+  local first = request("session.active.agent.start", params)
+  eq(first.command_result.id, params.operation_id)
+  eq(first.agent.selection.forked, nil)
+  eq(first.task.ordinal, 1)
+  local reset = request("agent.profile.save", { id = "builtin:worker", mode = snapshot.mode, reset_history = true })
+  eq(worker(reset).history, "fork")
+  eq(worker(reset).history_overridden, false)
+  local replay = request("session.active.agent.start", params)
+  eq(replay.agent.id, first.agent.id)
+  eq(replay.task.id, first.task.id)
+  local next_assignment = request("session.active.agent.followup", {
+    operation_id = "continue-history", target = first.agent.id, message = "Summarize the result.",
+  })
+  eq(next_assignment.command_result.id, "continue-history")
+  eq(next_assignment.task.ordinal, 2)
+  eq(next_assignment.agent.id, first.agent.id)
+  eq(next_assignment.task.id ~= first.task.id, true)
+  eq(host.stop(), true)
+end
+
+-- requires-forge-host
+T["question_answer_opens_new_exchange_once"] = function()
+  local request = mock_session_requests("answer-opener")
   request("session.active.provider.mock_response", { operation = "script", script = {
     steps = { { kind = "tool_call", name = "question_ask", arguments = { questions = {
       { header = "Layout", question = "Which layout?", options = {} },

@@ -25,6 +25,15 @@ pub enum AgentProfileAccess {
     Write,
 }
 
+/// Choose which conversation a new child receives.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProfileHistory {
+    #[default]
+    Fork,
+    Fresh,
+}
+
 /// Settings resolved for a single provider before model capability validation.
 pub(super) struct AgentProfile {
     /// Prompt delivered as the child's standing instructions.
@@ -33,6 +42,8 @@ pub(super) struct AgentProfile {
     pub(super) builtin: Option<BuiltinAgentId>,
     /// Provider selected for this child independently of its parent.
     pub(super) provider: ProviderId,
+    /// Requested history before provider capabilities are applied.
+    pub(super) history: ProfileHistory,
     /// Copy the parent's provider, model, effort, context tier, and service tier.
     ///
     /// When set, the model fields below are unused and the provider is the parent's.
@@ -65,6 +76,8 @@ struct Metadata {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ForgeDefaults {
+    #[serde(default)]
+    history: ProfileHistory,
     #[serde(default)]
     write_access: AgentProfileAccess,
 }
@@ -101,6 +114,9 @@ pub(super) struct Source {
     /// `inherit`, `default`, or a specific provider ID.
     provider: String,
     provider_choices: Vec<String>,
+    effective_provider: ProviderId,
+    history: ProfileHistory,
+    history_overridden: bool,
     /// Provider that `default` selects for a Markdown definition.
     #[serde(skip_serializing_if = "Option::is_none")]
     default_provider: Option<String>,
@@ -167,6 +183,8 @@ struct Update {
     #[serde(default)]
     mode: ProfileMode,
     enabled: Option<bool>,
+    history: Option<ProfileHistory>,
+    reset_history: Option<bool>,
     provider: Option<String>,
     model_provider: Option<String>,
     model_override: Option<ModelSettings>,
@@ -265,6 +283,9 @@ impl AgentProfileStore {
                     description: definition.description.into(),
                     enabled: true,
                     provider: INHERIT.into(),
+                    effective_provider: self.root_provider.clone(),
+                    history: ProfileHistory::Fork,
+                    history_overridden: false,
                     provider_choices: std::iter::once(INHERIT.into())
                         .chain(
                             registry::descriptors()
@@ -282,6 +303,7 @@ impl AgentProfileStore {
                 metadata: Metadata {
                     forge: ForgeDefaults {
                         write_access: definition.default_access,
+                        history: ProfileHistory::Fork,
                     },
                     ..Metadata::default()
                 },
@@ -364,6 +386,9 @@ impl AgentProfileStore {
                     description: metadata.description.clone(),
                     enabled: true,
                     provider: DEFAULT.into(),
+                    effective_provider: self.root_provider.clone(),
+                    history: metadata.forge.history,
+                    history_overridden: false,
                     provider_choices,
                     default_provider: Some(
                         default_provider.unwrap_or_else(|| self.root_provider.to_string()),
@@ -390,6 +415,21 @@ impl AgentProfileStore {
         .filter(|provider| source.provider_choices.contains(provider))
         {
             source.provider = provider;
+        }
+        source.effective_provider = match source.provider.as_str() {
+            INHERIT => self.root_provider.clone(),
+            DEFAULT => match &source.default_provider {
+                Some(provider) => registry::select(provider)?,
+                None => self.root_provider.clone(),
+            },
+            provider => registry::select(provider)?,
+        };
+        if let Some(history) = preferences::host_get_on(
+            settings,
+            &self.key(mode, &source.id, "history"),
+        )? {
+            source.history = history;
+            source.history_overridden = true;
         }
         source.model_override = if is_specific(&source.provider) {
             preferences::host_get_on(settings, &self.key(mode, &source.id, &source.provider))?
@@ -437,7 +477,7 @@ impl AgentProfileStore {
     }
 
     /// Find the enabled definition for a name, preferring the workspace source.
-    pub(super) fn resolve(&self, name: Option<&str>) -> Result<(String, AgentProfile)> {
+    fn enabled_definition(&self, name: Option<&str>) -> Result<Definition> {
         let (definitions, error, _) = self.definitions()?;
         let default;
         let name = if let Some(name) = name {
@@ -448,21 +488,24 @@ impl AgentProfileStore {
                 .as_deref()
                 .with_context(|| error.unwrap_or_else(|| "no enabled Rulesync subagents".into()))?
         };
-        let definition = definitions
+        definitions
             .into_iter()
             .rev()
             .find(|definition| definition.source.name == name && definition.source.enabled)
-            .with_context(|| format!("subagent profile is missing or disabled: {name}"))?;
+            .with_context(|| format!("subagent profile is missing or disabled: {name}"))
+    }
+
+    /// Recheck the current authority without changing the captured model or history.
+    pub(super) fn enabled_access(&self, name: &str) -> Result<AgentProfileAccess> {
+        Ok(self.enabled_definition(Some(name))?.metadata.forge.write_access)
+    }
+
+    /// Resolve the selected definition and its provider defaults for a new child.
+    pub(super) fn resolve(&self, name: Option<&str>) -> Result<(String, AgentProfile)> {
+        let definition = self.enabled_definition(name)?;
         let source = definition.source;
         let inherit_model = source.provider == INHERIT;
-        let provider = match source.provider.as_str() {
-            INHERIT => self.root_provider.clone(),
-            DEFAULT => match &source.default_provider {
-                Some(provider) => registry::select(provider)?,
-                None => self.root_provider.clone(),
-            },
-            provider => registry::select(provider)?,
-        };
+        let provider = source.effective_provider;
         let settings = match source.model_override {
             _ if inherit_model => ModelSettings::default(),
             Some(settings) => settings,
@@ -492,11 +535,12 @@ impl AgentProfileStore {
             service_tier,
         } = settings;
         Ok((
-            name.to_owned(),
+            source.name,
             AgentProfile {
                 instructions: definition.instructions,
                 builtin: definition.builtin,
                 provider,
+                history: source.history,
                 inherit_model,
                 model: model.unwrap_or_else(|| DEFAULT.into()),
                 reasoning_effort: effort.unwrap_or_else(|| DEFAULT.into()),
@@ -509,16 +553,7 @@ impl AgentProfileStore {
 
     /// Check current availability without re-resolving an existing child's model.
     pub fn require_enabled(&self, name: &str) -> Result<()> {
-        let snapshot = self.snapshot()?;
-        ensure!(
-            snapshot
-                .document
-                .profiles
-                .get(name)
-                .is_some_and(|profile| profile.enabled),
-            "subagent profile is missing or disabled: {name}"
-        );
-        Ok(())
+        self.enabled_access(name).map(|_| ())
     }
 
     /// Save the active mode or one profile override without editing its source file.
@@ -528,10 +563,19 @@ impl AgentProfileStore {
             preferences::host_set(&self.data_root, PROFILE_MODE_KEY, &set_mode)?;
             return self.snapshot();
         }
+        if params.get("history").is_some() || params.get("reset_history").is_some() {
+            // Count supplied keys before serde turns an explicit null into None.
+            ensure!(
+                params.get("mode").is_some() && params.as_object().is_some_and(|fields| fields.len() == 3),
+                "save one history setting with the current subagent profile scope"
+            );
+        }
         let Update {
             id,
             mode,
             enabled,
+            history,
+            reset_history,
             provider,
             model_provider,
             model_override,
@@ -546,8 +590,14 @@ impl AgentProfileStore {
             .into_iter()
             .find(|source| source.id == id)
             .context("subagent definition is no longer available")?;
-        match (enabled, provider, model_provider, model_override) {
-            (Some(enabled), None, None, None) => {
+        match (enabled, provider, model_provider, model_override, history, reset_history) {
+            (None, None, None, None, Some(history), None) => {
+                preferences::host_set(&self.data_root, &self.key(mode, &id, "history"), &history)?;
+            }
+            (None, None, None, None, None, Some(true)) => {
+                preferences::host_remove(&self.data_root, &self.key(mode, &id, "history"))?;
+            }
+            (Some(enabled), None, None, None, None, None) => {
                 let key = self.key(mode, &id, "disabled");
                 if enabled {
                     preferences::host_remove(&self.data_root, &key)?;
@@ -555,7 +605,7 @@ impl AgentProfileStore {
                     preferences::host_set(&self.data_root, &key, &true)?;
                 }
             }
-            (None, Some(provider), None, None) => {
+            (None, Some(provider), None, None, None, None) => {
                 ensure!(
                     source.provider_choices.contains(&provider),
                     "provider is not available for this agent"
@@ -567,7 +617,7 @@ impl AgentProfileStore {
                     preferences::host_set(&self.data_root, &key, &provider)?;
                 }
             }
-            (None, None, Some(provider), model) => {
+            (None, None, Some(provider), model, None, None) => {
                 ensure!(
                     is_specific(&source.provider),
                     "model overrides require a specific provider, not {}",
@@ -660,6 +710,45 @@ mod tests {
     use super::*;
     use crate::settings::SettingsStore;
     use serde_json::json;
+
+    #[test]
+    fn profile_history_is_scoped_to_the_source_and_root_provider() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let directory = workspace.path().join(".rulesync/subagents");
+        fs::create_dir_all(&directory)?;
+        fs::write(directory.join("audit.md"), "---\nname: audit\nforge:\n  history: fresh\n---\nReview.")?;
+        fs::write(directory.join("bad.md"), "---\nname: bad\nforge:\n  history: invalid\n---\nReview.")?;
+        let open = |provider| -> Result<_> {
+            Ok(AgentProfileStore::new(data.path().into(), workspace.path().into(), registry::select(provider)?))
+        };
+        let store = open("codex")?;
+        let snapshot = store.snapshot()?;
+        assert!(snapshot.error.is_some());
+        let id = &snapshot.sources.iter().find(|row| row.name == "audit").unwrap().id;
+        assert_eq!(store.resolve(Some("worker"))?.1.history, ProfileHistory::Fork);
+        assert_eq!(store.resolve(Some("audit"))?.1.history, ProfileHistory::Fresh);
+        assert!(store.save(json!({"id":id,"history":"fork"})).is_err());
+        store.save(json!({"id":id,"mode":"global","history":"fork"}))?;
+        store.save(json!({"id":id,"provider":"copilot"}))?;
+        let profile = open("codex")?.resolve(Some("audit"))?.1;
+        assert_eq!(profile.history, ProfileHistory::Fork);
+        assert_eq!(profile.provider.as_str(), "copilot");
+        store.save(json!({"set_mode":"provider"}))?;
+        assert_eq!(store.resolve(Some("audit"))?.1.history, ProfileHistory::Fresh);
+        assert!(store.save(json!({"id":id,"history":"fresh"})).is_err());
+        assert!(store.save(json!({"id":id,"mode":"provider","history":"invalid"})).is_err());
+        assert!(store.save(json!({"id":id,"mode":"provider","history":"fork","enabled":false})).is_err());
+        assert!(store.save(json!({"id":id,"mode":"provider","history":"fork","model_override":null})).is_err());
+        assert!(store.save(json!({"id":id,"mode":"provider","history":null,"reset_history":true})).is_err());
+        store.save(json!({"id":id,"mode":"provider","history":"fork"}))?;
+        assert_eq!(open("claude")?.resolve(Some("audit"))?.1.history, ProfileHistory::Fresh);
+        store.save(json!({"id":id,"mode":"provider","reset_history":true}))?;
+        assert_eq!(store.resolve(Some("audit"))?.1.history, ProfileHistory::Fresh);
+        store.save(json!({"set_mode":"global"}))?;
+        assert_eq!(store.resolve(Some("audit"))?.1.history, ProfileHistory::Fork);
+        Ok(())
+    }
 
     #[test]
     fn profile_mode_persists_and_isolates_root_provider_overrides() -> Result<()> {

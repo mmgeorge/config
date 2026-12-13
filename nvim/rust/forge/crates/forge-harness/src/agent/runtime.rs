@@ -271,6 +271,9 @@ impl AgentRuntime {
                         feedback: feedback.feedback(),
                     },
                 );
+                if let Some(context) = request.control_context.as_mut() {
+                    context.handoff = None;
+                }
                 request.submission = None;
                 request.recovered_input = Default::default();
                 request.pending_message_ids.clear();

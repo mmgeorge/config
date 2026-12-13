@@ -8,6 +8,28 @@ use crate::provider::{
     ProviderRequest, ThreadOwner,
 };
 
+/// Distinguish a pinned copy from a text transfer throughout admission.
+pub(crate) enum AgentHistory<Native> {
+    Fresh,
+    Native(Native),
+    Handoff(Box<ManagedSpawnHistory>),
+}
+
+/// Hold the resolved profile until asynchronous model validation.
+pub(crate) struct SpawnSelection {
+    pub(crate) selection: AgentSelection,
+    inherit_model: bool,
+    pub(crate) history: super::profile::ProfileHistory,
+}
+
+/// Keep the fitted record and exact source boundary fixed across launch retries.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ManagedSpawnHistory {
+    pub(crate) through_session_id: String,
+    pub(crate) through_exchange_id: i64,
+    pub(crate) handoff: forge_provider_api::forge::Handoff,
+}
+
 /// Pin the source conversation and the owner that will receive its copy.
 pub(crate) struct AgentForkPoint {
     pub(crate) target: ThreadOwner,
@@ -19,7 +41,7 @@ pub(crate) struct AgentForkPoint {
 /// Holds a selected child and any native history prepared for its admission.
 pub(crate) struct PreparedAgentSpawn {
     pub(crate) selection: AgentSelection,
-    pub(crate) fork: Option<PreparedAgentFork>,
+    pub(crate) history: AgentHistory<PreparedAgentFork>,
 }
 
 /// Bind the reserved child identity to its copied provider conversation.
@@ -33,7 +55,7 @@ impl PreparedAgentSpawn {
     pub(crate) fn fresh(selection: AgentSelection) -> Self {
         Self {
             selection,
-            fork: None,
+            history: AgentHistory::Fresh,
         }
     }
 }
@@ -206,12 +228,25 @@ impl AgentProviderFactory {
         })
     }
 
+    /// Resolve the configured model for a standalone selection.
     pub async fn resolve(
         &self,
         root: &ProviderRequest,
         root_provider: ProviderId,
         spawn: &SpawnAgentRequest,
     ) -> Result<AgentSelection> {
+        let selected = self.select_spawn(root, root_provider, spawn)?;
+        self.resolve_model(root, selected).await
+    }
+
+    /// Pin the effective provider, profile and authority before taking a history snapshot.
+    pub(crate) fn select_spawn(
+        &self,
+        root: &ProviderRequest,
+        root_provider: ProviderId,
+        spawn: &SpawnAgentRequest,
+    ) -> Result<SpawnSelection> {
+        ensure!(!spawn.text.trim().is_empty(), "child message must not be empty");
         let (profile_name, profile) = self.profiles.resolve(spawn.profile.as_deref())?;
         let mut access = root.access.clone();
         access.write_access = resolve_spawn_write_scope(
@@ -223,10 +258,6 @@ impl AgentProviderFactory {
         let provider = profile.provider;
         let same_provider = provider == root_provider;
         ensure!(
-            !spawn.fork || same_provider,
-            "agent_spawn fork requires the parent's provider ({root_provider}), but profile {profile_name} uses {provider}"
-        );
-        ensure!(
             forge_providers::registry::resolve(&provider)?.selectable || same_provider,
             "This provider is not available for manual selection"
         );
@@ -234,7 +265,6 @@ impl AgentProviderFactory {
             !profile.inherit_model || same_provider,
             "profile {profile_name} inherits the parent's model but resolved provider {provider}"
         );
-        let explicit_context = profile.context_window;
         let (model, effort, context_window, service_tier) = if profile.inherit_model {
             (
                 root.model.clone(),
@@ -246,11 +276,11 @@ impl AgentProviderFactory {
             (
                 profile.model,
                 profile.reasoning_effort,
-                explicit_context.clone(),
+                profile.context_window,
                 serde_json::from_value(serde_json::json!(profile.service_tier))?,
             )
         };
-        let mut selection = AgentSelection {
+        let selection = AgentSelection {
             profile: profile_name,
             instructions: profile.instructions,
             builtin: profile.builtin,
@@ -265,7 +295,47 @@ impl AgentProviderFactory {
                 .resolve_access(access),
             approval_mode: root.approval_mode,
         };
-        if !profile.inherit_model {
+        Ok(SpawnSelection {
+            selection,
+            inherit_model: profile.inherit_model,
+            history: profile.history,
+        })
+    }
+
+    /// A provider copy can outlive the permissions that allowed it to start.
+    pub(crate) fn validate_spawn_access(
+        &self,
+        root: &ProviderRequest,
+        spawn: &SpawnAgentRequest,
+        selection: &AgentSelection,
+    ) -> Result<()> {
+        let mut access = root.access.clone();
+        access.write_access = resolve_spawn_write_scope(
+            access.write_access,
+            self.profiles.enabled_access(&selection.profile)?,
+            spawn.access,
+            &selection.profile,
+        )?;
+        let capability = &forge_providers::registry::resolve(&selection.provider)?.capability;
+        ensure!(
+            capability.resolve_access(access) == selection.access
+                && root.approval_mode == selection.approval_mode,
+            "access changed while preparing child profile {} on {}",
+            selection.profile,
+            selection.provider,
+        );
+        Ok(())
+    }
+
+    /// Validate the pinned model without looking up the profile again.
+    async fn resolve_model(
+        &self,
+        root: &ProviderRequest,
+        selected: SpawnSelection,
+    ) -> Result<AgentSelection> {
+        let mut selection = selected.selection;
+        if !selected.inherit_model {
+            let provider = &selection.provider;
             let model_list = self.catalog(provider.clone(), root.clone()).await?.models;
             let model = if selection.model == "default" {
                 model_list
@@ -303,7 +373,7 @@ impl AgentProviderFactory {
                     .any(|window| &window.id == selected)
             });
             ensure!(
-                explicit_context.is_none() || valid_context,
+                selection.context_window.is_none() || valid_context,
                 "context tier is not supported by model {}",
                 selection.model
             );
@@ -318,30 +388,23 @@ impl AgentProviderFactory {
     pub(crate) async fn prepare_spawn(
         &self,
         mut root: ProviderRequest,
-        root_provider: ProviderId,
-        spawn: &SpawnAgentRequest,
+        selected: SpawnSelection,
         provider: &Provider,
-        point: Option<AgentForkPoint>,
+        history: AgentHistory<AgentForkPoint>,
         prompt: Option<&super::AgentPromptSelection>,
     ) -> Result<PreparedAgentSpawn> {
-        let selection = self.resolve(&root, root_provider, spawn).await?;
+        let selection = self.resolve_model(&root, selected).await?;
         let selection = self
             .resolve_prompt_selection(root.clone(), selection, prompt)
             .await?;
-        if !spawn.fork {
-            return Ok(PreparedAgentSpawn::fresh(selection));
-        }
-        ensure!(
-            !spawn.text.trim().is_empty(),
-            "child message must not be empty"
-        );
-        ensure!(
-            provider.descriptor().capability.native_fork,
-            "the parent's provider does not support conversation forks"
-        );
-        let point = point.context(
-            "agent_spawn fork requires a provider checkpoint from a finished parent exchange",
-        )?;
+        let point = match history {
+            AgentHistory::Fresh => return Ok(PreparedAgentSpawn::fresh(selection)),
+            AgentHistory::Handoff(record) => return Ok(PreparedAgentSpawn {
+                selection,
+                history: AgentHistory::Handoff(record),
+            }),
+            AgentHistory::Native(point) => point,
+        };
         root.provider_session_id = Some(point.provider_session_id);
         root.execution_owner = None;
         root.control_context = None;
@@ -362,7 +425,7 @@ impl AgentProviderFactory {
             .context("fork the parent's provider conversation")?;
         Ok(PreparedAgentSpawn {
             selection,
-            fork: Some(PreparedAgentFork {
+            history: AgentHistory::Native(PreparedAgentFork {
                 agent_id: point.agent_id,
                 provider_thread_id: result.provider_session_id,
             }),

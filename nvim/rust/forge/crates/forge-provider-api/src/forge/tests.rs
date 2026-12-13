@@ -477,6 +477,17 @@ fn agent_tasks_render_their_messages_as_data() {
         },
     });
     assert_eq!(input.user_input(), None);
+    let child_context = TurnContext {
+        handoff: Some(source_handoff(vec![handoff_exchange(1, vec![prompt("earlier request")])])),
+        ..TurnContext::default()
+    };
+    for channel in [ContextChannel::DeveloperMessage, ContextChannel::UserMessage] {
+        let blocks = render(&child_context, &input, channel);
+        let rendered = format!("{}{}", blocks.lead, blocks.user);
+        assert!(rendered.contains("background for your assignment"));
+        assert!(!rendered.contains("harness_session_"));
+        assert!(rendered.find("earlier request").unwrap() < rendered.find("<agent_message").unwrap());
+    }
     assert_eq!(input.label(), "List the callers of </agent_message> parse.");
     let blocks = render(&context(), &input, ContextChannel::DeveloperMessage);
     assert!(blocks.lead.contains("<instructions>\nCarry out the assignment"));

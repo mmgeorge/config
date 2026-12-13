@@ -352,6 +352,8 @@ context that the Forge transcript still shows.
 
 ## Turn context
 
+Managed assignments use `TurnKind::AgentTask` to select child handoff framing even on turns that omit repeated standing instructions. The shared renderer places `<handoff>` in the data channel before the assignment and inbox. Its 120,000-byte budget uses the same framing during measurement. The text supplies background only. Codex, Claude Code and Copilot can copy a native checkpoint on the same provider. Antigravity starts fresh on the same provider. All four accept a text handoff across providers.
+
 A model that acted on the permissions and task from conversation open would use stale settings. Harness supplies those values through typed standing sections selected for each primary prompt. For providers that report history changes, Harness sends a section when its value changes or the conversation may have lost it. It compares borrowed child-agent and task instructions with the last accepted sections before creating owned delivery data. Bundled Antigravity can compact without notifying the client, so Harness supplies every applicable section on each primary prompt. [Antigravity compaction reports](https://github.com/google-antigravity/antigravity-cli/issues/1509)
 
 | Section | Contents |

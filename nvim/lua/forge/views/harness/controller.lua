@@ -2266,7 +2266,7 @@ function M.select_agent_exchange(session_id, exchange_id)
   select_agent_timeline(harness_state(), session_id, "follow", exchange_id)
 end
 
---- Admit a fresh child using a global profile and explicit task text.
+--- Admit a child with the selected profile and an explicit assignment.
 ---@param profile string|ForgeSpawnRequest
 ---@param text? string
 ---@param access? ForgeSpawnAccess

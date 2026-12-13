@@ -292,6 +292,24 @@ pub(super) fn newest_compaction(connection: &Connection, session_id: &str) -> Re
         .query_row([session_id], |row| row.get(0))?)
 }
 
+impl crate::storage::SqliteStore {
+    /// Get the pinned ancestor thread and checkpoint without copying a live head.
+    pub(crate) fn inherited_agent_checkpoint(
+        &self,
+        session_id: &str,
+        stops_at_compaction: bool,
+    ) -> Result<Option<(String, String)>> {
+        self.read_snapshot(|| {
+            let source = session::get(&self.connection, session_id)?
+                .context("missing parent session for child fork")?;
+            let Some((owner, turn)) = inherited_tip(&self.connection, &source, stops_at_compaction)? else {
+                return Ok(None);
+            };
+            Ok(owner.provider_thread_id.zip(turn.provider_boundary_id))
+        })
+    }
+}
+
 /// Find the original native checkpoint without following the parent's newer work.
 ///
 /// A pin can fall inside an open exchange. Only the turn must have finished. If the

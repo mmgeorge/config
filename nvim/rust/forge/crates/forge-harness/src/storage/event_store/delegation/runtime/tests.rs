@@ -143,7 +143,7 @@ fn captured_agent_headers_do_not_read_session_events() -> Result<()> {
         source: AgentSource::User,
         instruction: "Review the previous result.",
     })
-    .admit(&transaction, 2, 2, None, Some(&followup))?
+    .admit(&transaction, 2, 2, None, Some(&serde_json::to_string(&followup)?))?
     else {
         anyhow::bail!("new follow-up replayed an existing assignment");
     };
@@ -200,6 +200,55 @@ fn captured_agent_headers_do_not_read_session_events() -> Result<()> {
             .iter()
             .any(|entry| entry.id == nested.id && entry.inbox.is_empty())
     );
+    Ok(())
+}
+
+#[test]
+fn managed_history_survives_rejection_until_start_or_completion() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = session("root", directory.path().to_str().unwrap());
+    let mut store = SqliteStore::open(directory.path())?;
+    store.save_session(&root)?;
+    let agent = managed_agent(&root, AgentSource::User)?;
+    let mut parent = Exchange::agent_admission(&root.id, 1, "Assign".into(), 1);
+    let task = assignment(&agent, &parent);
+    let record = ManagedSpawnHistory {
+        through_session_id: root.id.clone(),
+        through_exchange_id: 1,
+        handoff: forge_provider_api::forge::Handoff {
+            source_session_id: root.id.clone(),
+            source_name: "frozen".into(),
+            from_provider: "codex".into(),
+            from_model: "source-model".into(),
+            exchanges: vec![],
+            omitted: vec![],
+            checks: vec![],
+        },
+    };
+    let task = store.admit_manual_agent_task(&agent, &task, &parent, Some(&record))?;
+    parent.id.clone_from(&task.parent_exchange_id);
+    assert!(store.managed_assignment_selection(&agent.id, &task.id)?.is_none());
+    store.admit_agent_task(&agent, &task, &parent)?;
+    store.connection.execute(
+        "INSERT INTO turn (exchange_id, provider, state, requested_at_ms, finished_at_ms)
+         VALUES (?1, 'mock', 3, 2, 3)", [&task.id],
+    )?;
+    drop(store);
+    let store = SqliteStore::open(directory.path())?;
+    assert_eq!(store.pending_managed_handoff(&agent.id)?, Some(record.handoff));
+    store.connection.execute("UPDATE turn SET started_at_ms = 2 WHERE exchange_id = ?1", [&task.id])?;
+    assert!(store.pending_managed_handoff(&agent.id)?.is_none());
+    store.connection.execute(
+        "UPDATE turn SET started_at_ms = NULL, native_completed_at_ms = 3,
+             native_completion_digest = zeroblob(32), state = 2 WHERE exchange_id = ?1",
+        [&task.id],
+    )?;
+    assert!(store.pending_managed_handoff(&agent.id)?.is_none());
+    store.connection.execute("DELETE FROM turn WHERE exchange_id = ?1", [&task.id])?;
+    store.connection.execute(
+        "UPDATE exchange SET assignment_selection_json = 'invalid' WHERE id = ?1", [&task.id],
+    )?;
+    assert!(store.pending_managed_handoff(&agent.id).is_err());
     Ok(())
 }
 
@@ -328,7 +377,7 @@ fn indexed_managed_assignment_restores_settled_agents_fold() -> Result<()> {
     let mut agent = managed_agent(&root, AgentSource::User)?;
     let parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
     let task = assignment(&agent, &parent);
-    let mut task = store.admit_manual_agent_task(&agent, &task, &parent)?;
+    let mut task = store.admit_manual_agent_task(&agent, &task, &parent, None)?;
     store.start_managed_task(&agent, &task.id)?;
 
     let reopened = SqliteStore::open(directory.path())?;

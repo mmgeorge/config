@@ -49,9 +49,6 @@ pub struct SpawnAgentRequest {
     /// Use the profile's access mode when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<SpawnAccess>,
-    /// Fork the parent's last finished provider conversation.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub fork: bool,
     pub text: String,
 }
 
@@ -60,11 +57,6 @@ impl SpawnAgentRequest {
     pub(crate) fn matches_admission(&self, agent: &Agent, task: &AgentTask) -> bool {
         task.ordinal == 1
             && task.message == self.text
-            && self.fork
-                == agent
-                    .selection
-                    .as_ref()
-                    .is_some_and(|selection| selection.forked)
             && self
                 .profile
                 .as_deref()
@@ -496,6 +488,7 @@ impl ReservedAgentWork {
 pub struct AgentAdmission {
     owner: Arc<Mutex<AgentStateStore>>,
     work: Arc<ReservedAgentWork>,
+    pub(crate) history: Option<Box<super::ManagedSpawnHistory>>,
     builtin_assignment: Option<super::BuiltinAssignment>,
 }
 
@@ -1092,15 +1085,8 @@ impl AgentCoordinator {
         parent_exchange_id: &str,
         now_ms: i64,
     ) -> Result<AgentAdmission> {
-        let super::PreparedAgentSpawn {
-            mut selection,
-            fork,
-        } = prepared;
-        ensure!(
-            spawn.fork == fork.is_some(),
-            "child fork preparation is missing or unexpected"
-        );
-        selection.forked = spawn.fork;
+        let super::PreparedAgentSpawn { mut selection, history } = prepared;
+        selection.forked = matches!(&history, super::AgentHistory::Native(_));
         validate_message(&spawn.text)?;
         ensure!(
             matches!(request.source, AgentSource::User | AgentSource::Model),
@@ -1118,6 +1104,7 @@ impl AgentCoordinator {
             return Ok(AgentAdmission {
                 owner: self.state.clone(),
                 work: existing.clone(),
+                history: None,
                 builtin_assignment: None,
             });
         }
@@ -1156,10 +1143,15 @@ impl AgentCoordinator {
             ordinal += 1;
         };
         let mut agent = Agent::pending(&self.session_id, &selection.profile, &spawn.text, now_ms);
-        if let Some(fork) = fork {
-            agent.id = fork.agent_id;
-            agent.provider_thread_id = Some(fork.provider_thread_id.into());
-        }
+        let history = match history {
+            super::AgentHistory::Fresh => None,
+            super::AgentHistory::Handoff(record) => Some(record),
+            super::AgentHistory::Native(fork) => {
+                agent.id = fork.agent_id;
+                agent.provider_thread_id = Some(fork.provider_thread_id.into());
+                None
+            }
+        };
         agent.task_path = format!("{}/{task_name}", forge_provider_api::forge::ROOT_AGENT_PATH);
         agent.task_name = task_name;
         agent.source = request.source;
@@ -1193,6 +1185,7 @@ impl AgentCoordinator {
         Ok(AgentAdmission {
             owner: self.state.clone(),
             work: admission,
+            history,
             builtin_assignment: None,
         })
     }
@@ -1250,6 +1243,7 @@ impl AgentCoordinator {
             return Ok(AgentAdmission {
                 owner: self.state.clone(),
                 work: existing.clone(),
+                history: None,
                 builtin_assignment: None,
             });
         }
@@ -1336,6 +1330,7 @@ impl AgentCoordinator {
         Ok(AgentAdmission {
             owner: self.state.clone(),
             work: admission,
+            history: None,
             builtin_assignment: None,
         })
     }

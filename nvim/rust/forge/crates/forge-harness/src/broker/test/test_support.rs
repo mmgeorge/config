@@ -352,7 +352,6 @@ pub(super) fn admit_child_fixture(
         100,
     );
     let spawn = crate::agent::SpawnAgentRequest {
-        fork: false,
         profile: Some(name.into()),
         access: None,
         text: "Inspect".into(),

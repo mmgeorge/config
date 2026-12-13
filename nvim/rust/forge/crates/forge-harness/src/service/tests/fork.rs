@@ -153,7 +153,7 @@ async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
     let store = crate::storage::HistoryReader::current(&controller.data_root)?;
     let presentation = controller.broker.lock().await.presentation();
 
-    for (number, fails) in [(1, true), (2, false)] {
+    for number in 1..=2 {
         script
             .dispatch(
                 &session_id,
@@ -164,7 +164,6 @@ async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
                             name: "agent_spawn".into(),
                             arguments: json!({
                                 "profile": "reader",
-                                "fork": true,
                                 "text": "Inspect the entry point.",
                             }),
                         }],
@@ -200,11 +199,7 @@ async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
         };
         assert_eq!(spawn.title, "agent_spawn");
         assert!(spawn.output.is_empty());
-        let expected = if fails {
-            "agent_spawn fork requires a provider checkpoint from a finished parent exchange"
-        } else {
-            "\"status\":\"admitted\""
-        };
+        let expected = "\"status\":\"admitted\"";
         {
             let presentation = presentation.lock().expect("session presentation lock");
             let resident = presentation
@@ -218,35 +213,24 @@ async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
                 .context("missing resident spawn tool")?;
             assert!(spawn.output.contains(expected), "{}", &*spawn.output);
         }
-        assert_eq!(
-            store.list_agent_task(&session_id)?.len(),
-            usize::from(!fails)
-        );
+        let assignments = store.list_agent_task(&session_id)?;
+        assert_eq!(assignments.len(), number);
+        let task = assignments.iter().find(|task| task.parent_exchange_id == exchange.id)
+            .context("missing the child for this assigning exchange")?;
+        let agent = store.list_agent_run(&session_id)?.into_iter()
+            .find(|agent| agent.id == task.agent_id)
+            .context("child was not retained")?;
+        let selection = agent.selection.context("child selection missing")?;
+        assert_eq!(selection.forked, number == 2);
+        assert_eq!(selection.access.write_access, crate::session::WriteScope::Off);
+        let child_thread = agent.provider_thread_id.context("child thread missing")?;
+        let parent = store.load_session(&session_id)?.context("parent missing")?;
+        assert_ne!(parent.provider_session_id.as_deref(), Some(child_thread.as_str()));
+        let exchange = store.load_exchange(&task.id)?.context("child exchange missing")?;
+        assert_eq!(task.state, crate::exchange::ExchangeState::Complete);
+        assert!(exchange.checkpoint_before.is_none());
+        assert!(exchange.checkpoint_after.is_none());
     }
-    let agent = store
-        .list_agent_run(&session_id)?
-        .into_iter()
-        .find(|agent| !agent.is_primary())
-        .context("forked child was not retained")?;
-    let selection = agent.selection.context("forked child selection missing")?;
-    assert!(selection.forked);
-    assert_eq!(
-        selection.access.write_access,
-        crate::session::WriteScope::Off
-    );
-    let child_thread = agent.provider_thread_id.context("forked thread missing")?;
-    let parent = store.load_session(&session_id)?.context("parent missing")?;
-    assert_ne!(
-        parent.provider_session_id.as_deref(),
-        Some(child_thread.as_str())
-    );
-    let task = store.list_agent_task(&session_id)?.remove(0);
-    let exchange = store
-        .load_exchange(&task.id)?
-        .context("child exchange missing")?;
-    assert_eq!(task.state, crate::exchange::ExchangeState::Complete);
-    assert!(exchange.checkpoint_before.is_none());
-    assert!(exchange.checkpoint_after.is_none());
     service.shutdown(Duration::from_secs(5)).await?;
     reader.abort();
     Ok(())

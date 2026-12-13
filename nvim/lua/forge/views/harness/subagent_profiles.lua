@@ -12,11 +12,18 @@ local notifications = require("forge.infra.notifications")
 ---@field scope "builtin"|"user"|"workspace"
 ---@field enabled boolean
 ---@field provider string `inherit`, `default`, or a provider ID
+---@field history "fork"|"fresh"
+---@field history_overridden boolean
+---@field effective_provider string
 ---@field provider_choices string[]
 ---@field default_provider? string provider that `default` selects for a Markdown definition
 ---@field model_override? {model: string, effort?: string, context_window?: string, service_tier?: string}
 
 local owner = "subagent-profiles"
+local history_help = "Fork copies finished history when a checkpoint is available on this provider. "
+  .. "Otherwise the child starts fresh. Emulated forks send conversation history to the selected provider "
+  .. "as a text handoff. Some context may be omitted. Fresh shares the workspace without copying history."
+local request_generation = 0
 local mode_option_id = "profile-mode"
 local sections = {
   { scope = "user", label = "User" },
@@ -24,14 +31,12 @@ local sections = {
   { scope = "builtin", label = "Built-in" },
 }
 
---- Open subagent settings, or open a named Markdown definition when one exists.
----@param state ForgeHarnessPresentationState
----@param host table
----@param selected_name? string
-function Profiles.open(state, host, selected_name)
+local function open_profiles(state, host, selected_name, selected_id, field)
+  request_generation = request_generation + 1
+  local request_id = request_generation
+  local parent_provider = state.session.provider
   local session_id = state.session.id
   local generation = client.host_get_generation()
-  local field, selected_id = "provider", nil
   local pending = false
   local mode = "global"
   local model_open = false
@@ -40,7 +45,11 @@ function Profiles.open(state, host, selected_name)
   local source_error, show
 
   local function current()
-    return state.session and state.session.id == session_id and client.host_get_generation() == generation
+    if request_id ~= request_generation or not state.session or state.session.id ~= session_id
+      or client.host_get_generation() ~= generation then return false end
+    if state.session.provider == parent_provider then return true end
+    open_profiles(state, host, selected_name, selected_id, field)
+    return false
   end
 
   local function load(result)
@@ -51,15 +60,17 @@ function Profiles.open(state, host, selected_name)
 
   local function return_on_cancel(_, reason)
     if reason == "user" then
-      vim.schedule(function() if current() and not picker.is_open() then show() end end)
+      vim.schedule(function() if not picker.is_open() and current() then show() end end)
     end
   end
 
-  local function save(params, done)
+  local function save(params, done, active)
+    if not current() or pending then return end
     if params.id then params.mode = mode end
     pending = true
     client.request({ session_id = session_id, method = "agent.profile.save", params = params }, function(result, failure)
       pending = false
+      if active and not active() or not active and not picker.is_open(owner) then return end
       if not current() then return end
       if failure then notifications.error(failure, "Subagents") else load(result) end
       done(not failure)
@@ -96,7 +107,7 @@ function Profiles.open(state, host, selected_name)
     client.request({ session_id = session_id, method = "session.active.agent.model.list", params = { provider = provider } },
       function(catalog, failure)
         pending = false
-        if not current() or not picker.is_open(owner) or selected_id ~= source.id or field ~= "model" then return end
+        if not picker.is_open(owner) or not current() or selected_id ~= source.id or field ~= "model" then return end
         if failure then notifications.error(failure, "Subagents") return end
         local override = type(source.model_override) == "table" and source.model_override or nil
         local models = vim.deepcopy(catalog.models)
@@ -115,14 +126,13 @@ function Profiles.open(state, host, selected_name)
           on_dispose = function() model_open = false end,
           on_close = return_on_cancel,
           on_confirm = function(config)
-            if pending then return false end
+            if pending or not model_open or not current() then return false end
             save({
               id = source.id, model_provider = provider,
               model_override = config,
             }, function(saved)
-              if not saved or not model_open then return end
-              show()
-            end)
+              if saved then show() end
+            end, function() return model_open end)
             return false
           end,
         })
@@ -135,6 +145,39 @@ function Profiles.open(state, host, selected_name)
     picker.close(false)
     local opened, failure = pcall(vim.api.nvim_cmd, { cmd = "tabedit", args = { source.path } }, {})
     if not opened then notifications.error(failure, "Subagents") end
+  end
+
+  ---@param source ForgeAgentSource
+  local function open_choice(source, property, title, options, selected_index)
+    selected_id = source.id
+    local active, scope = true, mode
+    picker.open({
+      owner = owner .. "-" .. property, host = host,
+      page_list = { {
+        id = "subagent-" .. property, title = title .. " · " .. source.name, option_list = options,
+        selected_index = selected_index, empty_text = "No choices available.",
+      } },
+      on_close = return_on_cancel,
+      on_dispose = function() active = false end,
+      on_confirm = function(result)
+        if not active or pending or not current() or scope ~= mode or selected_id ~= source.id
+          or not result.option then return false end
+        local choice = result.option.value
+        if property == "provider" and choice == source.provider then show()
+        else
+          save({ id = source.id, [property] = choice }, function() show() end, function() return active end)
+        end
+        return false
+      end,
+    })
+  end
+
+  ---@param source ForgeAgentSource
+  local function open_history(source)
+    open_choice(source, "history", "History", {
+      { id = "fork", label = "Fork", value = "fork", detail = history_help },
+      { id = "fresh", label = "Fresh", value = "fresh", detail = "Share the workspace without copying history" },
+    }, source.history == "fresh" and 2 or 1)
   end
 
   ---@param source ForgeAgentSource
@@ -157,27 +200,7 @@ function Profiles.open(state, host, selected_name)
       options[index] = { id = provider, label = label, detail = detail, value = provider }
       if provider == source.provider then selected_index = index end
     end
-    local provider_open = true
-    picker.open({
-      owner = owner .. "-provider", host = host,
-      page_list = { {
-        id = "subagent-provider", title = "Provider · " .. source.name, option_list = options,
-        selected_index = selected_index, empty_text = "No providers available.",
-      } },
-      on_close = return_on_cancel,
-      on_dispose = function() provider_open = false end,
-      on_confirm = function(result)
-        if pending or not current() or not result.option then return false end
-        local provider = result.option.value
-        if provider == source.provider then show()
-        else
-          save({ id = source.id, provider = provider }, function(saved)
-            if saved and provider_open then show() end
-          end)
-        end
-        return false
-      end,
-    })
+    open_choice(source, "provider", "Provider", options, selected_index)
   end
 
   show = function(reset_selection)
@@ -186,7 +209,7 @@ function Profiles.open(state, host, selected_name)
     local mode_selected = selected_id == mode_option_id or #sources == 0
     local options, selected_index = {
       {
-        id = mode_option_id, label = "Profile scope", columns = { "Profile scope", mode_label, "" },
+        id = mode_option_id, label = "Profile scope", columns = { "Profile scope", mode_label, "", "" },
         column_segments = mode_selected and { [2] = { { mode_label, "ForgePickerSelected" } } } or nil,
       },
     }, 1
@@ -208,16 +231,23 @@ function Profiles.open(state, host, selected_name)
             end
             model = table.concat(settings, " · ")
           end
-          local column_segments
+          local history = source.history == "fresh" and "Fresh" or "Fork"
+          local emulated = history == "Fork" and source.effective_provider and source.effective_provider ~= parent_provider
+          local columns = { label, provider, model, history }
+          local column_segments = {}
           if selected then
-            local on_model = field == "model" and editable
-            local column = on_model and 3 or 2
-            local value = on_model and model or provider
-            column_segments = { [column] = { { value, "ForgePickerSelected" } } }
+            if field == "model" and not editable then field = "provider" end
+            local column = field == "history" and 4 or field == "model" and 3 or 2
+            column_segments[column] = { { columns[column], "ForgePickerSelected" } }
+          end
+          if emulated then
+            columns[4] = history .. " (emulated)"
+            column_segments[4] = column_segments[4] or { { history } }
+            column_segments[4][2] = { " (emulated)", "Comment" }
           end
           options[#options + 1] = {
             id = source.id, section = section.label, label = label, value = source,
-            columns = { label, provider, model }, column_segments = column_segments,
+            columns = columns, column_segments = column_segments,
           }
         end
       end
@@ -226,19 +256,20 @@ function Profiles.open(state, host, selected_name)
       owner = owner, host = host,
       page_list = { {
         id = owner, title = "Subagents", subtitle = source_error,
-        column_headers = { "Agent", "Provider", "Model" }, option_list = options,
-        highlight_selected_text = false,
+        column_headers = { "Agent", "Provider", "Model", "History" }, option_list = options,
+        highlight_selected_text = false, wrap_column = 3,
         selected_index = selected_index, empty_text = "No subagent definitions found.",
       } },
       on_change = function(context)
         local id = context.option and context.option.id
         if id == selected_id then return end
         selected_id = id
-        vim.schedule(function() if current() and picker.is_open(owner) then show() end end)
+        vim.schedule(function() if picker.is_open(owner) and current() then show() end end)
       end,
       on_confirm = function(result)
-        if pending or not result.option then return false end
+        if pending or not current() or not result.option then return false end
         if result.option.id == mode_option_id then toggle_mode()
+        elseif field == "history" then open_history(result.option.value)
         elseif field == "model" and model_editable(result.option.value) then open_model(result.option.value)
         else open_provider(result.option.value) end
         return false
@@ -253,16 +284,25 @@ function Profiles.open(state, host, selected_name)
               if picker.is_open(owner) then show() end
             end)
           end },
-        { id = "next-field", command = "next_field", label = "next field", show_hint = true, callback = function(context)
-          if pending or not context.option or context.option.id == mode_option_id then return end
+        { id = "next-field", command = "next_field", label = "next field", desc = "Cycle editable fields. " .. history_help, show_hint = true, callback = function(context)
+          if pending or not current() or not context.option or context.option.id == mode_option_id then return end
           selected_id = context.option.id
-          field = field == "provider" and "model" or "provider"
+          if field == "provider" and model_editable(context.option.value) then field = "model"
+          elseif field == "history" then field = "provider"
+          else field = "history" end
           show()
         end },
-        { id = "inherit-model", key = "<BS>", label = "inherit model", show_hint = true,
-          desc = "Clear the entire model override for the selected agent and provider", callback = function(context)
+        { id = "inherit-model", key = "<BS>", label = "reset field", show_hint = true,
+          desc = "Clear the focused model or history override", callback = function(context)
             local source = context.option and context.option.value
-            if pending or field ~= "model" or not source or not model_editable(source)
+            if pending or not source then return end
+            if field == "history" and source.history_overridden then
+              save({ id = source.id, reset_history = true }, function()
+                if picker.is_open(owner) then show() end
+              end)
+              return
+            end
+            if field ~= "model" or not model_editable(source)
               or type(source.model_override) ~= "table" then return end
             save({ id = source.id, model_provider = source.provider, model_override = vim.NIL }, function()
               if picker.is_open(owner) then show() end
@@ -297,6 +337,14 @@ function Profiles.open(state, host, selected_name)
     end
     show(selected_id ~= nil)
   end)
+end
+
+--- Open subagent settings, or open a named Markdown definition when one exists.
+---@param state ForgeHarnessPresentationState
+---@param host table
+---@param selected_name? string
+function Profiles.open(state, host, selected_name)
+  open_profiles(state, host, selected_name, nil, "provider")
 end
 
 return Profiles

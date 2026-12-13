@@ -263,6 +263,21 @@ mod tests {
     }
 
     #[test]
+    fn multi_agent_skill_reaches_shared_provider_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("source/multi-agent/SKILL.md");
+        let body = include_str!("../../../../../../rulesync-global/.rulesync/skills/multi-agent/SKILL.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, body).unwrap();
+        for provider in ["codex", "claude", "copilot"] {
+            let mut profile = ResourceProfile::create(root.path(), provider).unwrap();
+            profile.bind_skills(&[skill("multi-agent", &file, true)], "skills").unwrap();
+            let entrypoint = profile.path().join("skills/multi-agent/SKILL.md");
+            assert_eq!(std::fs::read_to_string(entrypoint).unwrap(), body);
+        }
+    }
+
+    #[test]
     fn selected_skill_links_exclude_siblings_and_drop_preserves_sources() {
         let root = tempfile::tempdir().unwrap();
         let selected = root.path().join("source/selected");

@@ -2952,6 +2952,7 @@ async fn run_prompt_inner(
         .push(testing::TestSubmittedInput {
             turn_id: request.turn_id.clone(),
             turn: request.input.clone(),
+            message_block: request.user_message_block(),
             attachments: request
                 .attachments
                 .iter()

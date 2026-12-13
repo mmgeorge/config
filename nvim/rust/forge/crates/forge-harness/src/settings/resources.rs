@@ -239,6 +239,44 @@ mod test {
     use crate::provider::ProviderCatalogRequest;
     use crate::session::{AccessPolicy, ApprovalMode};
 
+    #[test]
+    fn multi_agent_skill_resolves_for_every_selectable_provider() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::storage::layout::prepare(root.path())?;
+        SettingsStore::open(root.path())?.configure_catalog(root.path())?;
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let global = root.path().join("rulesync-global/.rulesync/skills/multi-agent");
+        let body = include_str!("../../../../../../../rulesync-global/.rulesync/skills/multi-agent/SKILL.md");
+        let scope = || ResourceCatalogScope {
+            workspace: workspace.to_str().unwrap(),
+            session_id: "root",
+        };
+        assert!(SessionResources::load(root.path(), scope(), "codex", "codexcli")?.skill.is_empty());
+        std::fs::create_dir_all(&global)?;
+        std::fs::write(global.join("SKILL.md"), body)?;
+        for registration in forge_providers::registry::descriptors().into_iter().filter(|item| item.selectable) {
+            let provider = registration.id.as_str();
+            let target = registration.capability.integration.resource_target.as_deref().unwrap_or(provider);
+            let loaded = SessionResources::load(root.path(), scope(), provider, target)?;
+            assert_eq!(loaded.selected_skill.len(), 1, "{provider}");
+            let skill = &loaded.skill[0];
+            assert_eq!(skill.name, "multi-agent");
+            assert_eq!(std::fs::read_to_string(skill.path.as_ref().unwrap())?, body);
+            let mut disabled = crate::settings::PortableSettings::default();
+            disabled.skill.insert(skill.resource_id.clone().unwrap(), false);
+            let loaded = SessionResources::load_with_selection(
+                root.path(), scope(), provider, target, Some(&disabled),
+            )?;
+            assert!(loaded.selected_skill.is_empty());
+        }
+        let duplicate = workspace.join(".rulesync/skills/multi-agent");
+        std::fs::create_dir_all(&duplicate)?;
+        std::fs::write(duplicate.join("SKILL.md"), body)?;
+        assert!(SessionResources::load(root.path(), scope(), "codex", "codexcli").is_err());
+        Ok(())
+    }
+
     /// Keep incompatible servers visible without preventing compatible Antigravity launches.
     #[test]
     fn antigravity_resource_incompatibility_isolated_per_server() -> anyhow::Result<()> {

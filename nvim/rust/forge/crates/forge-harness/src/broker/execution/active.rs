@@ -53,7 +53,7 @@ impl ActiveExchange {
         broker.commit_agent_reservation(
             &mut self.record,
             admission,
-            crate::storage::SqliteStore::admit_agent_task,
+            crate::storage::SqliteStore::admit_agent_with_history,
         )
     }
 

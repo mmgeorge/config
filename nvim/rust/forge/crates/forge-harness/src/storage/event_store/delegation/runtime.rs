@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    agent::{Agent, AgentSource, AgentTask},
+    agent::{Agent, AgentSource, AgentTask, ManagedSpawnHistory},
     exchange::{Exchange, ExchangeState},
     storage::{ResidentAssignmentParent, SqliteStore},
 };
@@ -57,8 +57,9 @@ impl SqliteStore {
         agent: &Agent,
         task: &AgentTask,
         parent: &Exchange,
+        history: Option<&ManagedSpawnHistory>,
     ) -> Result<AgentTask> {
-        self.admit_managed_assignment(agent, task, parent, ParentAdmission::Retain)
+        self.admit_managed_assignment(agent, task, parent, history, ParentAdmission::Retain)
     }
 
     /// Commit the completed host admission together with its independent manual assignment.
@@ -67,9 +68,10 @@ impl SqliteStore {
         agent: &Agent,
         task: &AgentTask,
         parent: &Exchange,
+        history: Option<&ManagedSpawnHistory>,
     ) -> Result<AgentTask> {
         self.verify_agent_admission(agent, task, parent)?;
-        self.admit_managed_assignment(agent, task, parent, ParentAdmission::CompleteManual)
+        self.admit_managed_assignment(agent, task, parent, history, ParentAdmission::CompleteManual)
     }
 
     fn admit_managed_assignment(
@@ -77,6 +79,7 @@ impl SqliteStore {
         agent: &Agent,
         task: &AgentTask,
         parent: &Exchange,
+        history: Option<&ManagedSpawnHistory>,
         parent_admission: ParentAdmission,
     ) -> Result<AgentTask> {
         let staged_assignment = Assignment {
@@ -188,8 +191,12 @@ impl SqliteStore {
             },
             ..staged_assignment
         };
-        let selection = if task.ordinal > 1 && task.source == AgentSource::User {
-            agent.selection.as_ref()
+        // The first assignment owns the immutable handoff. Later manual rows own model controls.
+        ensure!(task.ordinal == 1 || history.is_none(), "a follow-up cannot replace child history");
+        let selection_json = if task.ordinal == 1 {
+            history.map(serde_json::to_string).transpose()?
+        } else if task.source == AgentSource::User {
+            agent.selection.as_ref().map(serde_json::to_string).transpose()?
         } else {
             None
         };
@@ -203,7 +210,7 @@ impl SqliteStore {
             task.created_at_ms,
             task.ordinal,
             parent_turn_id,
-            selection,
+            selection_json.as_deref(),
         )?
         else {
             anyhow::bail!("child assignment changed during admission");
@@ -240,6 +247,32 @@ impl SqliteStore {
         Ok(admitted)
     }
 
+    /// Load the original child record only until a native start or successful completion.
+    pub(crate) fn pending_managed_handoff(
+        &self,
+        child_id: &str,
+    ) -> Result<Option<forge_provider_api::forge::Handoff>> {
+        use super::super::{state_code::StateCode, turn::record::Lifecycle};
+        let record = self.connection.query_row(
+            "SELECT assignment_selection_json FROM exchange
+             WHERE session_id = ?1 AND assignment_ordinal = 1
+               AND assignment_selection_json IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM exchange AS work JOIN turn ON turn.exchange_id = work.id
+                 WHERE work.session_id = ?1 AND work.assignment_operation_id IS NOT NULL
+                   AND (turn.started_at_ms IS NOT NULL
+                     OR (turn.native_completed_at_ms IS NOT NULL AND turn.state = ?2))
+               )",
+            params![child_id, StateCode(Lifecycle::Completed)],
+            |row| row.get::<_, String>(0),
+        ).optional()?;
+        record.map(|json| {
+            serde_json::from_str::<ManagedSpawnHistory>(&json)
+                .map(|record| record.handoff)
+                .context("decode the saved child handoff")
+        }).transpose()
+    }
+
     /// Read the model controls captured for the exact follow-up at its admission.
     pub(crate) fn managed_assignment_selection(
         &self,
@@ -250,7 +283,8 @@ impl SqliteStore {
             .connection
             .query_row(
                 "SELECT assignment_selection_json FROM exchange
-             WHERE session_id = ?1 AND id = ?2 AND assignment_operation_id IS NOT NULL",
+             WHERE session_id = ?1 AND id = ?2 AND assignment_operation_id IS NOT NULL
+               AND assignment_ordinal > 1",
                 params![child_id, exchange_id],
                 |row| row.get::<_, Option<String>>(0),
             )

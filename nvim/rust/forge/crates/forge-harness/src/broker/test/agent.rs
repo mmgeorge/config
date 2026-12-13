@@ -451,7 +451,6 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
     let mut admission = Vec::new();
     for name in ["first", "sibling"] {
         let spawn = crate::agent::SpawnAgentRequest {
-            fork: false,
             profile: Some(name.into()),
             access: None,
             text: "Inspect".into(),
@@ -1255,7 +1254,7 @@ pub(super) fn admit_model_task(
     let work = match broker.commit_agent_reservation(
         parent,
         admission,
-        crate::storage::SqliteStore::admit_agent_task,
+        crate::storage::SqliteStore::admit_agent_with_history,
     )? {
         crate::agent::AgentCommit::Admitted(work) => work,
         crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
@@ -1310,6 +1309,13 @@ async fn managed_coordination_profile_catalog_reaches_the_model() -> Result<()> 
     assert_eq!(openings.len(), 1);
     let spawn = openings[0].iter().find(|tool| tool.name == "agent_spawn").context("spawn tool")?;
     assert!(spawn.input_schema["properties"]["profile"].get("enum").is_none());
+    assert!(spawn.input_schema["properties"].get("fork").is_none());
+    assert!(spawn.description.contains("Checks cannot start"));
+    for fork in [true, false] {
+        assert!(serde_json::from_value::<crate::agent::SpawnAgentRequest>(
+            json!({"profile":"worker","text":"Inspect","fork":fork}),
+        ).is_err());
+    }
     let turns = turns.lock().unwrap();
     assert_eq!(turns.len(), 5);
     assert!(turns[0].contains("atlas: Locate the atlas index"), "{}", turns[0]);
@@ -1338,7 +1344,6 @@ async fn start_message_recipient(
                     profile: Some("worker".into()),
                     text: "Inspect".into(),
                     access: None,
-                    fork: false,
                 }),
             },
             None,
@@ -1646,7 +1651,6 @@ async fn verify_foreground_send(active: bool) -> Result<()> {
             &mut broker,
             &mut staged.exchange,
             AgentOperation::Spawn(SpawnAgentRequest {
-                fork: false,
                 profile: Some("worker".into()),
                 access: None,
                 text: "Inspect the entry point".into(),
@@ -1739,7 +1743,6 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
         &mut broker,
         &mut staged.exchange,
         AgentOperation::Spawn(SpawnAgentRequest {
-            fork: false,
             profile: Some("worker".into()),
             access: None,
             text: "Inspect the entry point".into(),
@@ -1827,7 +1830,6 @@ async fn resumed_parent_can_reuse_a_stopped_child() -> Result<()> {
         &mut broker,
         &mut parent,
         crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-            fork: false,
             profile: Some("explorer".into()),
             access: None,
             text: "Inspect".into(),
@@ -2541,7 +2543,6 @@ async fn recovery_settles_children_before_closing_parent() -> Result<()> {
         &mut broker,
         &mut parent,
         crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-            fork: false,
             profile: Some("explorer".into()),
             access: None,
             text: "Inspect".into(),
@@ -2682,7 +2683,6 @@ async fn managed_coordination_child_report_waits_for_owned_background_terminal()
             &mut broker,
             &mut parent,
             crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-                fork: false,
                 profile: Some("explorer".into()),
                 access: None,
                 text: "Run a background terminal".into(),
@@ -2920,7 +2920,6 @@ async fn write_off_child_dispatch_denies_writes_under_a_shared_reservation() -> 
         &mut broker,
         &mut parent,
         crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-            fork: false,
             profile: Some("explorer".into()),
             access: None,
             text: "Inspect".into(),
@@ -2988,7 +2987,6 @@ async fn child_requests_keep_spawn_access_and_approval_after_root_changes() -> R
         &mut broker,
         &mut parent,
         crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-            fork: false,
             profile: Some("worker".into()),
             access: None,
             text: "Work".into(),
@@ -3051,7 +3049,6 @@ async fn child_requests_keep_spawn_access_and_approval_after_root_changes() -> R
             &narrowed_root,
             crate::provider::ProviderId::new(broker.session.provider.as_str())?,
             &crate::agent::SpawnAgentRequest {
-                fork: false,
                 profile: Some("code-explorer".into()),
                 access: None,
                 text: "Later".into(),
@@ -3081,7 +3078,6 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
     broker.agent_coordinator.set_enabled(true);
     let mut parent = open_model_parent(&mut broker, "Delegating parent", 100)?;
     let spawn = crate::agent::SpawnAgentRequest {
-        fork: false,
         profile: Some("explorer".into()),
         access: None,
         text: "Inspect".into(),
@@ -3369,29 +3365,187 @@ async fn child_spawn_access_follows_parent_and_profile() -> Result<()> {
     Ok(())
 }
 
-/// Reject a fork before asking a different provider for its catalog.
 #[tokio::test]
-async fn agent_spawn_forks_reject_a_different_profile_provider() -> Result<()> {
+async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()> {
     let workspace = repository();
     let data = tempfile::tempdir()?;
-    let broker = planning_question_broker(workspace.path(), data.path(), false);
-    let root = broker.provider_request(
-        ProviderInput::from_user_text(String::new()),
-        PromptMode::Chat,
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    broker.session.access.write_access = crate::session::WriteScope::Workspace;
+    let spawn = serde_json::from_value(json!({"profile":"write-required","text":"Fix it."}))?;
+    let root = broker.spawn_request()?;
+    let selection = broker.agent_provider_factory.select_spawn(
+        &root, forge_providers::registry::select(&broker.session.provider)?, &spawn,
+    )?.selection;
+    broker.validate_spawn_access(&spawn, &selection)?;
+    broker.session.access.write_access = crate::session::WriteScope::Off;
+    assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
+    broker.session.access.write_access = crate::session::WriteScope::Workspace;
+    let file = workspace.path().join(".rulesync/subagents/write-required.md");
+    std::fs::write(&file, "---\nname: write-required\nforge:\n  write_access: read\n---\nRead only.")?;
+    assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
+    std::fs::remove_file(file)?;
+    assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
+    Ok(())
+}
+
+/// The fixture accepts prompts but rejects native copies. Give it a saved checkpoint to
+/// distinguish a failed copy from the normal empty and unavailable cases.
+#[tokio::test]
+async fn agent_spawn_forks_require_a_usable_checkpoint_and_preserve_copy_errors() -> Result<()> {
+    use super::super::AgentPreparation;
+    use crate::agent::AgentHistory;
+
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    let params = json!({"profile":"worker", "text":"Inspect the workspace."});
+    let spawn = serde_json::from_value(params.clone())?;
+    let capture = |broker: &HarnessBroker| {
+        broker.capture_agent_start(&broker.spawn_request()?, &spawn, "")
+    };
+    let fresh = |broker: &HarnessBroker| -> Result<bool> {
+        Ok(matches!(capture(broker)?, AgentPreparation::Spawn(_, AgentHistory::Fresh)))
+    };
+    broker.capability.native_fork = true;
+    assert!(fresh(&broker)?);
+    let connection = crate::storage::test::raw_connection(data.path())?;
+    broker.session.provider_session_id = Some("source-thread".into());
+    connection.execute("UPDATE session SET provider_thread_id = 'source-thread' WHERE id = ?1",
+        [&broker.session.id])?;
+    connection.execute(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, opening_text)
+         VALUES (1, ?1, 3, 1, 9, 0, 'Inspect first')",
+        [&broker.session.id],
     )?;
-    let spawn = serde_json::from_value(json!({
-        "profile": "worker", "fork": true, "text": "Inspect the workspace."
+    connection.execute(
+        "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, started_at_ms,
+                           finished_at_ms, completion_reason)
+         VALUES (1, 1, 'mock', 2, 2, 3, 9, '\"normal\"')",
+        [],
+    )?;
+    assert!(fresh(&broker)?);
+    connection.execute("UPDATE turn SET provider_boundary_id = 'first-checkpoint' WHERE id = 1", [])?;
+    let AgentPreparation::Spawn(_, AgentHistory::Native(point)) = capture(&broker)? else {
+        anyhow::bail!("missing checkpoint")
+    };
+    assert_eq!(point.checkpoint_id, "first-checkpoint");
+    assert_eq!(point.provider_session_id.as_str(), "source-thread");
+    broker.capability.native_fork = false;
+    assert!(fresh(&broker)?);
+    broker.capability.native_fork = true;
+    let failure = Box::pin(broker.start_agent(params)).await.err().context("copy failure was ignored")?;
+    let message = format!("{failure:#}");
+    assert!(message.contains("worker") && message.contains("fork the parent's provider conversation"), "{message}");
+    assert_eq!(broker.agent_coordinator.active_count(), 0);
+    assert!(broker.store.list_agent_task(&broker.session.id)?.is_empty());
+    broker.capability.conversation_rewind_stops_at_compaction = true;
+    connection.execute(
+        "INSERT INTO compaction (session_id, item_id, provider_thread_id, provider_operation_id,
+             display_at_ms, observed_at_ms, result_json, state, manual, turn_restarted)
+         VALUES (?1, 'compact', 'source-thread', 'compact', 200, 200, '{}', 1, 0, 0)",
+        [&broker.session.id],
+    )?;
+    assert!(fresh(&broker)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_spawn_forks_send_only_finished_history_once() -> Result<()> {
+    Box::pin(assert_child_handoff(crate::agent::AgentSource::User, false)).await
+}
+
+#[tokio::test]
+async fn agent_spawn_forks_keep_model_handoff_with_lsp_enabled() -> Result<()> {
+    Box::pin(assert_child_handoff(crate::agent::AgentSource::Model, true)).await
+}
+
+/// Substitute the mock at the adapter boundary after selecting a cross-provider handoff.
+async fn assert_child_handoff(source: crate::agent::AgentSource, lsp_enabled: bool) -> Result<()> {
+    use crate::agent::{AgentCommit, AgentOperation, AgentRequest, AgentSource};
+    use super::super::AgentPreparation;
+
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(workspace.path(), data.path(), false);
+    broker.agent_coordinator.set_enabled(true);
+    broker.lsp.set_enabled(&broker.session.id, lsp_enabled);
+    let profiles = broker.agent_provider_factory.profiles.clone();
+    profiles.save(json!({"id":"builtin:worker","provider":"copilot"}))?;
+    let spawn = serde_json::from_value::<crate::agent::SpawnAgentRequest>(json!({
+        "profile": "worker", "access":"read", "text": "Inspect the workspace."
     }))?;
-    let error = broker
-        .agent_provider_factory
-        .resolve(&root, forge_providers::registry::select("codex")?, &spawn)
-        .await
-        .expect_err("the worker profile inherits the mock provider");
-    assert!(
-        error
-            .to_string()
-            .contains("agent_spawn fork requires the parent's provider (codex)")
-    );
+    let root = broker.provider_request(ProviderInput::from_user_text(String::new()), PromptMode::Chat)?;
+    assert!(matches!(broker.capture_agent_start(&root, &spawn, "")?,
+        AgentPreparation::Spawn(_, crate::agent::AgentHistory::Fresh)));
+    let prompt = "EXPLICIT_NEXT_TURN finished discovery";
+    Box::pin(broker.run_interaction(
+        prompt.into(), PromptMode::Chat, Some(ExchangeAdmission::chat(prompt.into())),
+    )).await?;
+    let model = source == AgentSource::Model;
+    let mut parent = if model {
+        open_model_parent(&mut broker, "Active assignment", 110)?
+    } else {
+        Exchange::agent_admission(&broker.session.id, 2, "Active assignment".into(), 110)
+    };
+    let root = broker.provider_request(ProviderInput::from_user_text(String::new()), PromptMode::Chat)?;
+    let AgentPreparation::Spawn(mut selected, history) = broker.capture_agent_start(&root, &spawn, &parent.id)? else {
+        anyhow::bail!("missing child preparation")
+    };
+    assert_eq!(selected.selection.provider.as_str(), "copilot");
+    assert!(matches!(&history, crate::agent::AgentHistory::Handoff(_)));
+    profiles.save(json!({"id":"builtin:worker","mode":"global","history":"fresh"}))?;
+    assert!(matches!(broker.capture_agent_start(&root, &spawn, &parent.id)?,
+        AgentPreparation::Spawn(_, crate::agent::AgentHistory::Fresh)));
+
+    selected.selection.provider = forge_providers::registry::nonselectable_id().unwrap();
+    let prepared = Box::pin(AgentPreparation::Spawn(selected, history)
+        .prepare(&broker.agent_provider_factory, root, &broker.provider, None)).await?;
+    assert_eq!(prepared.selection.access.write_access, crate::session::WriteScope::Off);
+    let request = AgentRequest {
+        selection: None,
+        operation_id: "cross-provider".into(),
+        source,
+        operation: AgentOperation::Spawn(spawn.clone()),
+    };
+    let admission = broker.agent_coordinator.reserve_spawn(&request, &spawn, prepared, &parent.id, 110)?;
+    let admit = if model {
+        crate::storage::SqliteStore::admit_agent_with_history
+    } else {
+        crate::storage::SqliteStore::admit_manual_agent_task
+    };
+    let AgentCommit::Admitted(work) = broker.commit_agent_reservation(&mut parent, admission, admit)? else {
+        anyhow::bail!("new child replayed")
+    };
+    let id = work.agent.id.clone();
+    assert!(!work.agent.selection.as_ref().unwrap().forked);
+    assert!(broker.store.pending_managed_handoff(&id)?.is_some());
+    broker.agent_registry.insert(work.agent.clone());
+    let mut events = Vec::new();
+    broker.launch_managed_agent(work, &mut events).await?;
+    let control = broker.child_provider_by_agent[&id].mock_response_control().unwrap();
+    settle_managed_children(&mut broker).await?;
+    let inputs = control.submitted_inputs(&id);
+    let block = &inputs.last().context("missing initial submission")?.message_block;
+    assert!(block.contains("finished discovery"), "{block}");
+    assert!(block.contains("background for your assignment"), "{block}");
+    assert!(!block.contains("Active assignment"));
+    assert!(block.find("</handoff>").unwrap() < block.find("Inspect the workspace.").unwrap());
+    assert!(broker.store.pending_managed_handoff(&id)?.is_none());
+    let replay = broker.handle_agent_request(request, model.then_some(&mut parent), &mut events).await?;
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["agent"]["id"], id);
+    broker.handle_agent_request(AgentRequest {
+        selection: None,
+        operation_id: "continue-child".into(),
+        source,
+        operation: AgentOperation::Followup { target: id.clone(), message: "Continue".into() },
+    }, model.then_some(&mut parent), &mut events).await?;
+    let control = broker.child_provider_by_agent[&id].mock_response_control().unwrap();
+    settle_managed_children(&mut broker).await?;
+    let inputs = control.submitted_inputs(&id);
+    let block = &inputs.last().context("missing follow-up")?.message_block;
+    assert!(block.contains("Continue"));
+    assert!(!block.contains("<handoff "));
     Ok(())
 }
 

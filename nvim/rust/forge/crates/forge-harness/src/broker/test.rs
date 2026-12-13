@@ -5302,7 +5302,6 @@ async fn resumes_latest_repository_session_after_broker_restart() {
             &mut broker,
             &mut exchange,
             crate::agent::AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
-                fork: false,
                 profile: Some("reviewer".into()),
                 access: None,
                 text: "Inspect the workspace".into(),

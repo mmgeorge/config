@@ -8,23 +8,11 @@ All calls inherit the [request lifecycle and failure contract](lua-client.md#req
 
 All methods in this chapter use runtime readiness and emit no request-progress stream. None starts a model turn or performs a remote network mutation. Settings writes with explicit session context can reconfigure that session's provider and emit `task_operation` and session-configuration events. Without context, they persist shared settings without creating a conversation. Keep the captured session/view owner when adopting any asynchronous result.
 
-**Profile snapshots** contain `path` (the local JSON file), `revision` (an opaque string used for conditional save), `document`, and optional `error`. A missing file supplies the built-in defaults and revision `missing`. A malformed or unreadable file returns an error-bearing snapshot with the last validated document or defaults. `unreadable` is not a safe revision for overwriting an unobserved file. Profile saves validate the document, take the file lock, verify the exact revision, and atomically replace the file. Lock contention, invalid content, stale revision, and I/O failures reject the save. Reread after an unknown outcome.
+**Subagent profile snapshots** contain the active `mode`, per-source `sources`, the resolved `document` and an optional `error`. The [profile store](../../../rust/forge/crates/forge-harness/src/agent/profile.rs) combines built-ins and Rulesync Markdown definitions with overrides from the active scope. Global overrides apply across parent providers. Provider overrides belong to the parent provider. Each scope falls back to the source definition independently.
 
-A profile document has required `default_profile: string` and `profiles: object`, keyed by profile name. The default must name an enabled entry. Names contain 1–64 ASCII letters, digits, `_`, or `-`, and cannot be `root`, `Main`, or `primary`. Each profile accepts:
+The document maps profile names to enablement and descriptions in `profiles`. An enabled workspace definition takes precedence over a user definition with the same name. The optional `default_profile` prefers an enabled Rulesync profile named `explore`, then the first enabled Rulesync name in alphabetical order. Built-ins require explicit selection.
 
-| Field | Type and default | Domain |
-| --- | --- | --- |
-| `enabled` | Boolean, `true` | Enables selection of this profile. |
-| `description` | String, empty | UI description. |
-| `instructions` | String, empty | Persistent child instructions. |
-| `provider` | String, `inherit` | `inherit`, `codex`, `copilot`, `claude`, or `antigravity`. |
-| `model` | String, `inherit` | Nonblank model choice or inheritance value. |
-| `reasoning_effort` | String, `inherit` | Nonblank effort choice or inheritance value. |
-| `service_tier` | String, `inherit` | `inherit`, `default`, `fast`, or `ultrafast`. |
-| `approval_mode` | String, `inherit` | `inherit`, `ask`, `deny`, or `allow`. |
-| `write_access` | String, `inherit` | `inherit` uses the root's write scope. `read` removes write access. `write` requires the root to allow writes. The reader also accepts legacy `off` as `read`. |
-
-Unknown profile fields fail decoding. These are reusable child definitions, not a list of running agents. The [profile store](../../../rust/forge/crates/forge-harness/src/agent/profile.rs) owns validation, file locking, and fallback reads.
+Markdown frontmatter supports `forge.write_access` (`read` by default, `inherit` or `write`) and `forge.history` (`fork` by default or `fresh`). Fork can send finished conversation text to another provider. See [child ownership](../architecture/child-agents.md#child-ownership) for checkpoint selection and handoff delivery.
 
 **Permission document results** contain `path` and `source`, both strings. `source` is canonical pretty JSON with a trailing LF. Its top-level `permission` object is required, and `$schema` is an optional string. `permission` maps categories to pattern/decision objects. Categories are `bash`, `edit`, `elevate`, `mcp`, `read`, `tool`, and `webfetch`. Patterns must be nonblank. Decisions are `allow`, `ask`, or `deny`. Unknown top-level fields and unsupported categories fail validation. Saving compiles and atomically writes the new policy before replacing the usable in-memory document. Invalid JSON, invalid rules, and I/O failures leave the prior usable policy. Saves have no expected-revision field, so callers must reread rather than assume concurrent edits are merged. The [permission store](../../../rust/forge/crates/forge-harness/src/permissions/store.rs) owns this lifecycle.
 
@@ -46,7 +34,7 @@ List built-in and Rulesync subagent definitions and effective spawn names.
 
 - **Context:** Shared service with explicit evaluation context.
 - **Input:** Empty object. The optional envelope session supplies the workspace and root provider. Otherwise the method uses the initialized workspace and provider.
-- **Result and effects:** `sources` lists the picker rows with source ID, name, scope, enabled state, provider choices, selected provider, and the model override for a specific provider. File-backed rows also carry a path and `default_provider`, the provider their `default` choice selects. Built-in rows use scope `builtin` and a stable ID such as `builtin:worker`. `document` lists profiles by spawn name and the default Rulesync profile, if any. `error` describes rejected source files.
+- **Result and effects:** `sources` lists the picker rows with source ID, name, scope, enabled state, provider choices, selected provider, the model override for a specific provider, `effective_provider` (resolved provider ID), `history` (`fork` or `fresh`) and `history_overridden` (whether this scope has an explicit value). File-backed rows also carry a path and `default_provider`, the provider their `default` choice selects. Built-in rows use scope `builtin` and a stable ID such as `builtin:worker`. `document` lists profiles by spawn name and the default Rulesync profile, if any. `error` describes rejected source files.
 - **Boundary:** The response does not include subagent instructions or change existing children.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).
 
@@ -57,7 +45,7 @@ List built-in and Rulesync subagent definitions and effective spawn names.
 Save one setting for a built-in or Rulesync profile.
 
 - **Context:** Shared service with explicit evaluation context.
-- **Input:** `id` from the source row and exactly one setting: `enabled`, `provider`, or `model_provider` with `model_override`. `provider` is one of the row's `provider_choices`: `inherit`, `default` for Markdown rows, or a provider ID. A model override requires a specific provider. The model override replaces the definition's settings. It includes `model` and optional `effort`, `context_window`, and `service_tier`, which use provider or model defaults when absent. Use a null `model_override` to restore the definition's settings for that provider.
+- **Input:** `id` from the source row, the displayed `mode` (`global` or `provider`), and exactly one of `enabled`, `provider`, `model_provider` with `model_override`, `history` (`fork` or `fresh`) or `reset_history: true`. Reset removes this scope's History override only. A separate `set_mode` request switches scopes. `provider` is one of the row's `provider_choices`: `inherit`, `default` for Markdown rows, or a provider ID. A model override requires a specific provider. The model override replaces the definition's settings. It includes `model` and optional `effort`, `context_window`, and `service_tier`, which use provider or model defaults when absent. Use a null `model_override` to restore the definition's settings for that provider.
 - **Result and effects:** Updates `settings.db` and returns a fresh snapshot in the same format as `agent.profile.get`.
 - **Boundary:** The definition must still exist. The current provider must match `model_provider` when saving a model choice. This method never writes to the Markdown file.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).

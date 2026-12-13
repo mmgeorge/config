@@ -23,7 +23,6 @@ fn selection(provider: ProviderId) -> AgentSelection {
 
 fn request(operation_id: &str, task_name: &str) -> (AgentRequest, SpawnAgentRequest) {
     let spawn = SpawnAgentRequest {
-        fork: false,
         profile: Some(task_name.into()),
         access: None,
         text: "bounded task".into(),
@@ -230,7 +229,6 @@ fn followups_serialize_and_interruption_cancels_pending_without_restarting() {
 /// Admit one model-delegated child and return its committed work.
 fn admitted_model_child(coordinator: &AgentCoordinator) -> super::AgentWork {
     let spawn = SpawnAgentRequest {
-        fork: false,
         profile: Some("review".into()),
         access: None,
         text: "bounded task".into(),

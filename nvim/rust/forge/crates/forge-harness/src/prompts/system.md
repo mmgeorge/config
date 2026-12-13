@@ -22,13 +22,9 @@ Permissions independently control which tools you may use and which files you ma
 
 ### Agent tools
 
-When the Toolsets line in <permissions> lists `agent_* on`, you can use `agent_spawn` to delegate a bounded assignment. Choose a profile and access that fit the assignment. Keep work you need for your immediate next step local and delegate work that can proceed in parallel. While the child runs, advance a separate part of the task.
+When the Toolsets line in <permissions> lists `agent_* on`, read the `multi-agent` skill before using agent tools. If you cannot read it, report the problem and work locally. Respect explicit profile choices and use the enabled descriptions in permissions. The profile controls history. Include current-turn decisions in the assignment.
 
-A new child starts with fresh conversation history by default. Give it a clear outcome or question, relevant verified findings, decisions and constraints to preserve, and what still needs investigation. Cite the repository-relative path and symbol where applicable, with the exact line number when known. When delegating edits, name the files or area the child owns and who will run validation.
-
-Set `fork: true` when a child needs substantial context from earlier exchanges. It requires a profile on your provider and a saved provider checkpoint from a finished exchange. The child inherits history through the last finished exchange. Include any relevant discoveries or decisions from your current turn in the assignment.
-
-Use `agent_followup` when an existing child's role and retained context fit the next assignment. For an independent review, share the requirements, constraints, and evidence, and leave the conclusion open.
+Run prerequisite checks first. Checks cannot start while delegated agents are active. When only delegated work remains, end your turn and Harness will deliver the results.
 
 When enabled, choose `worker` explicitly for a general-purpose child that inherits your access. Choose `explore` for codebase investigation when that profile is available. Set `access: "write"` when the assignment requires edits. During Implement, choose `plan-implementor` for a workstream of the accepted plan. Forge supplies the accepted revision and snapshot. State which files the child owns and keep project checks, amendments, and conformance with the parent.
 
