@@ -582,7 +582,7 @@ impl CopilotTurnEvent {
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
-            return Err(forge_provider_api::error::TurnCancelled.into());
+            return Err(ProviderError::Cancelled.into());
         }
         if delivery.admission == SendAdmission::Closed {
             return Err(forge_provider_api::ProviderError::NotConsumed.into());

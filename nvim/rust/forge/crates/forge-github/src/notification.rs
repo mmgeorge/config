@@ -1,4 +1,4 @@
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, GithubError, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};

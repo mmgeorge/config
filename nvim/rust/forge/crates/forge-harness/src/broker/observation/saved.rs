@@ -303,14 +303,19 @@ impl SavedReads<'_> {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         });
-        let failure = exchange.finalization_error.clone().or_else(|| {
-            exchange
-                .turn
-                .iter()
-                .rev()
-                .find_map(|turn| turn.errors().last())
-                .map(ToString::to_string)
-        });
+        let turn_failure = exchange
+            .turn
+            .iter()
+            .rev()
+            .find_map(|turn| turn.errors().last())
+            .map(ToString::to_string);
+        let failure = match (turn_failure, exchange.finalization_error.as_deref()) {
+            (Some(turn), Some(finalization)) if turn != finalization => {
+                Some(format!("{turn}\nFinalization: {finalization}"))
+            }
+            (Some(turn), _) => Some(turn),
+            (None, finalization) => finalization.map(str::to_owned),
+        };
         let settings = crate::settings::SettingsStore::read_only(self.data_root)?.get(
             &session.workspace,
             &session.id,

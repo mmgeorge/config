@@ -13,6 +13,8 @@ pub(crate) enum CodexDecodeError {
     Json(#[from] serde_json::Error),
     #[error("invalid Codex collaboration item: {0}")]
     CollaborationItem(serde_json::Error),
+    #[error("invalid Codex tool status")]
+    ToolStatus(#[source] InvalidCodexToolStatus),
     #[error(transparent)]
     Provider(#[from] forge_provider_api::ProviderError),
     #[error(transparent)]
@@ -82,7 +84,7 @@ pub(crate) fn dynamic_tool_response(text: String, success: bool) -> CallbackRepl
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid Codex tool status")]
-struct InvalidCodexToolStatus;
+pub(crate) struct InvalidCodexToolStatus;
 
 /// Classify the native item representation before constructing the canonical typed start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -904,7 +906,11 @@ pub(crate) fn normalize_tool_activity<'native>(
                         .then(|| "inProgress".to_owned())
                 })
         });
-    let status = status.as_deref().map(parse_tool_status).transpose()?;
+    let status = status
+        .as_deref()
+        .map(parse_tool_status)
+        .transpose()
+        .map_err(CodexDecodeError::ToolStatus)?;
     let arguments_supplied = arguments.is_some()
         || outer.arguments.is_some()
         || fields.command.is_some()

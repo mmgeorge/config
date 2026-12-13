@@ -1,7 +1,7 @@
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, GithubError, Result, ensure};
 
 /// A repository lease shared by cooperating Forge processes.
 ///

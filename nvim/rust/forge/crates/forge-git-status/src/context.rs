@@ -156,10 +156,10 @@ impl StatusContextService {
             .read(
                 Arc::clone(&repository),
                 bytes,
-                move |local, cancellation| collect_native(&local, &workspace, &cancellation),
+                move |local, cancellation| Ok(collect_native(&local, &workspace, &cancellation)),
             )
             .await?
-            .value;
+            .value?;
         ensure!(
             repository.generation() == generation,
             "Status context was superseded by a repository change"
@@ -191,6 +191,7 @@ impl StatusContextService {
             })
             .await
             .map(|result| result.value)
+            .map_err(Into::into)
     }
 }
 

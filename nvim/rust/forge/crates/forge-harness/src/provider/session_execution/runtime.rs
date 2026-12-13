@@ -406,20 +406,31 @@ impl SessionExecutionRegistry {
             .values()
             .cloned()
             .collect();
-        let mut failure = None;
+        let mut failures = Vec::new();
         for owner in owners {
             if let Some(engine) = owner.engine.get()
                 && let Err(error) = engine.close().await
             {
-                failure.get_or_insert(error);
+                failures.push(error);
             }
             if let Err(error) = owner.observer.retire_background().await {
-                failure.get_or_insert(error);
+                failures.push(error);
             }
         }
-        match failure {
-            Some(error) => Err(error.into()),
+        let mut failures = failures.into_iter();
+        match failures.next() {
             None => Ok(()),
+            Some(primary) => {
+                let secondary: Vec<_> = failures.collect();
+                if secondary.is_empty() {
+                    Err(primary.into())
+                } else {
+                    Err(ProviderError::Combined {
+                        primary: Box::new(primary),
+                        secondary,
+                    }.into())
+                }
+            }
         }
     }
 }

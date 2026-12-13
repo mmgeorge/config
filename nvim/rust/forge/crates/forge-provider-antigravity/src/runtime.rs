@@ -114,7 +114,7 @@ mod tests {
 
     /// Resolve an absolute agy override even when the installation is outside PATH.
     #[test]
-    fn absolute_override_resolves_without_searching_path() -> Result<()> {
+    fn absolute_override_resolves_without_searching_path() -> std::io::Result<()> {
         let directory = tempfile::tempdir()?;
         let program = directory.path().join("agy.exe");
         std::fs::write(&program, [])?;
@@ -127,7 +127,8 @@ mod tests {
         ];
         let runtime = AcpRuntime::new(ProviderKind::Antigravity, command.clone());
 
-        assert_eq!(runtime.resolve()?.command, command);
+        let resolved = runtime.resolve().expect("the executable fixture exists");
+        assert_eq!(resolved.command, command);
         Ok(())
     }
 }

@@ -5,6 +5,7 @@ use crate::events as wire;
 use super::{AcpConnectionError, AcpHandler};
 use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionResponse, ScopedPermissions};
+use forge_provider_api::lifecycle::ObservationFailure;
 use forge_provider_api::*;
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
 use serde::Deserialize;
@@ -587,10 +588,7 @@ impl AcpSessionState {
             .publication_sink()
             .await
             .ok_or_else(|| {
-                ProviderError::failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::LifecycleUnavailable,
-                )
+                ProviderError::Observation(ObservationFailure::LifecycleUnavailable)
             })?
             .scope()
             .clone())
@@ -1037,10 +1035,7 @@ impl AcpSessionState {
             let active = active
                 .as_ref()
                 .ok_or_else(|| {
-                    ProviderError::failure(
-                        ProviderOperation::TurnStart,
-                        ProviderFailureKind::LifecycleUnavailable,
-                    )
+                    ProviderError::Observation(ObservationFailure::LifecycleUnavailable)
                 })?;
             (
                 active.sink.invocation_scope()?.clone(),
@@ -1064,10 +1059,7 @@ impl AcpSessionState {
                     .address(session_id)
                     .await
                     .ok_or_else(|| {
-                        ProviderError::failure(
-                            ProviderOperation::TurnStart,
-                            ProviderFailureKind::LifecycleUnavailable,
-                        )
+                        ProviderError::Observation(ObservationFailure::LifecycleUnavailable)
                     })?,
             };
             self.observe_native_start(now_ms()).await?;
@@ -1642,7 +1634,9 @@ fn tool_output(update: &wire::Tool) -> Result<Option<String>> {
             .unwrap_or_default();
         return Ok(Some(format!("{text}{exit}")));
     }
-    Ok(Some(serde_json::to_string_pretty(raw)?))
+    serde_json::to_string_pretty(raw)
+        .map(Some)
+        .map_err(|_| ProviderError::Observation(ObservationFailure::Protocol))
 }
 
 fn file_changes(update: &wire::Tool) -> ProviderChangeSet {
@@ -1766,10 +1760,13 @@ impl AcpHandler for AcpSessionState {
         }
         let observation: Result<()> = async {
             let wire::Notification { session_id, kind } =
-                wire::Notification::deserialize(parameter)?;
+                wire::Notification::deserialize(parameter)
+                    .map_err(|_| ProviderError::Observation(ObservationFailure::Protocol))?;
             if self.admit_update(&session_id, &kind).await? {
-                self.apply_update(&session_id, kind.decode(parameter)?)
-                    .await?;
+                let update = kind
+                    .decode(parameter)
+                    .map_err(|_| ProviderError::Observation(ObservationFailure::Protocol))?;
+                self.apply_update(&session_id, update).await?;
             }
             Ok(())
         }
@@ -1777,8 +1774,8 @@ impl AcpHandler for AcpSessionState {
         match observation {
             Ok(()) => Ok(()),
             Err(error) => {
-                let observation = match error.downcast_ref::<ProviderError>() {
-                    Some(ProviderError::Observation(failure)) => failure.clone(),
+                let observation = match error.primary_cause() {
+                    ProviderError::Observation(failure) => failure.clone(),
                     _ => forge_provider_api::lifecycle::ObservationFailure::Protocol,
                 };
                 let cause = provider_failure(ProviderFailureKind::Protocol);

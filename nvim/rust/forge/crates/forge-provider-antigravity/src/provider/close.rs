@@ -69,12 +69,17 @@ impl AcpProvider {
         session.state.revoke_authority().await;
         pending.await;
         let mut retained = session.close_task.lock().await;
-        if let Some(task) = retained.as_ref()
+        let previous = if let Some(task) = retained.as_ref()
             && task.is_finished()
-            && task.join().await.is_err()
         {
-            retained.take();
-        }
+            let failure = task.join().await.err();
+            if failure.is_some() {
+                retained.take();
+            }
+            failure
+        } else {
+            None
+        };
         let task = retained
             .get_or_insert_with(|| {
                 let session = session.clone();
@@ -92,20 +97,26 @@ impl AcpProvider {
                 owners.remove(&session.owner);
             }
         }
-        result
+        match (previous, result) {
+            (Some(first), Err(retry)) => Err(combine_errors(vec![first, retry])),
+            (_, result) => result,
+        }
     }
 
     async fn shutdown_sessions(&self, operation_id: OperationId) -> Result<(), ProviderError> {
         self.admission.store(false, Ordering::Release);
         let mut retained = self.shutdown_task.lock().await;
-        if retained.as_ref().is_some_and(|task| task.is_finished()) {
-            if let Some(task) = retained.as_ref()
-                && task.join().await.is_ok()
-            {
+        let previous = if let Some(task) = retained.as_ref()
+            && task.is_finished()
+        {
+            let Err(error) = task.join().await else {
                 return Ok(());
-            }
+            };
             retained.take();
-        }
+            Some(error)
+        } else {
+            None
+        };
         let task = retained
             .get_or_insert_with(|| {
                 let provider = self.clone();
@@ -116,7 +127,10 @@ impl AcpProvider {
             })
             .clone();
         drop(retained);
-        task.join().await
+        match (previous, task.join().await) {
+            (Some(first), Err(retry)) => Err(combine_errors(vec![first, retry])),
+            (_, result) => result,
+        }
     }
 }
 

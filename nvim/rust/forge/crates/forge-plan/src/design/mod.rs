@@ -1405,7 +1405,10 @@ fn patch_file(path: &str, original: &str, patch: &[&str]) -> Result<String> {
                 })
                 .collect::<Vec<_>>();
             let [(index, shift)] = shifted.as_slice() else {
-                bail!(context_mismatch(path, chunk, &text, search_start, &before));
+                bail!(
+                    "{}",
+                    context_mismatch(path, chunk, &text, search_start, &before)
+                );
             };
             let after = after
                 .iter()

@@ -1048,7 +1048,9 @@ fn parse_check_invocations(
                     invocation.operation != Operation::Fix,
                     "fix is not a verification operation"
                 );
-                definition.validate_invocation(&invocation)
+                definition
+                    .validate_invocation(&invocation)
+                    .map_err(Into::into)
             });
         if let Err(error) = result {
             report.check(index + 1, line, format!("{error:#}"));

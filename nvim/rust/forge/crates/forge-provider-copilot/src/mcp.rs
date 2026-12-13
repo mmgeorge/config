@@ -222,11 +222,12 @@ pub fn start_selected(
             failure.extend(result);
         }
         if let Err(error) = verify_selected(&binding, &selected, &mut failure).await {
-            let detail = error
-                .downcast_ref::<github_copilot_sdk::Error>()
-                .and_then(rpc_error_detail)
-                .map(String::from)
-                .unwrap_or_else(|| error.to_string());
+            let detail = match error.kind() {
+                crate::failure::CopilotError::Sdk(source) => rpc_error_detail(source),
+                _ => None,
+            }
+            .map(String::from)
+            .unwrap_or_else(|| error.to_string());
             for name in selected {
                 failure.entry(name).or_insert_with(|| detail.clone());
             }

@@ -4,124 +4,158 @@
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
     /// HEAD or the active branch changed while collecting generation inputs.
-    #[error("repository changed during commit comparison")]
     ComparisonChanged,
     /// The operation rejected its input or current state.
-    #[error("{0}")]
     Rejected(String),
     /// The operation failed with a more specific cause.
-    #[error("{classification}")]
     Classified {
         classification: Box<Self>,
         source: Box<Self>,
     },
-    #[error("{message}")]
     Context {
         message: String,
         source: Box<Self>,
     },
-    #[error("{0}")]
     Io(#[from] std::io::Error),
-    #[error("{0}")]
     Json(#[from] serde_json::Error),
-    #[error("{0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("{0}")]
     Join(#[from] tokio::task::JoinError),
-    #[error("{0}")]
     Elapsed(#[from] tokio::time::error::Elapsed),
-    #[error("{0}")]
     Yaml(#[from] serde_yaml_ng::Error),
-    #[error("{0}")]
     Toml(#[from] toml::de::Error),
-    #[error("{0}")]
     Utf8(#[from] std::str::Utf8Error),
-    #[error("{0}")]
     FromUtf8(#[from] std::string::FromUtf8Error),
-    #[error("{0}")]
     ParseInt(#[from] std::num::ParseIntError),
-    #[error("{0}")]
     TryFromInt(#[from] std::num::TryFromIntError),
-    #[error("{0}")]
     Uuid(#[from] uuid::Error),
-    #[error("{0}")]
     Receive(#[from] tokio::sync::oneshot::error::RecvError),
-    #[error("{0}")]
     ProviderError(#[source] Box<forge_provider_api::error::ProviderError>),
-    #[error("{0}")]
     TurnCancelled(#[from] forge_provider_api::error::TurnCancelled),
-    #[error("{0}")]
     SessionLeaseConflict(#[from] crate::session::SessionLeaseConflict),
-    #[error("{0}")]
     TranscriptProjectionFailure(#[from] crate::buffer::TranscriptProjectionFailure),
-    #[error("{0}")]
     StaleTask(#[from] crate::task::StaleTask),
-    #[error("{0}")]
     ResolutionTimeout(#[from] forge_plan::resolution_deadline::ResolutionTimeout),
-    #[error("{0}")]
     RequestNotAdmitted(#[from] crate::broker::RequestNotAdmitted),
-    #[error("{0}")]
     PromptRefused(#[from] crate::broker::PromptRefused),
-    #[error("{0}")]
     SessionNotFound(#[from] crate::broker::SessionNotFound),
-    #[error("{0}")]
     TurnRetracted(#[from] crate::broker::TurnRetracted),
-    #[error("{0}")]
     CompactionEvidenceError(#[from] crate::broker::compaction::CompactionEvidenceError),
-    #[error("{0}")]
     ToolTimeout(#[from] crate::provider::tool_timeout::ToolTimeout),
-    #[error("{0}")]
     SessionOwnerUnavailable(#[from] crate::session::SessionOwnerUnavailable),
-    #[error("{0}")]
     ExistingCompactionOwner(#[from] crate::storage::ExistingCompactionOwner),
-    #[error("{0}")]
     ProviderLifecycleFailure(#[source] Box<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>),
-    #[error("{0}")]
     RepositoryAccessError(#[from] crate::workspace_lock::RepositoryAccessError),
-    #[error("{0}")]
     WorkingDocumentChanged(#[from] crate::plan::WorkingDocumentChanged),
-    #[error("{0}")]
     StorageError(#[source] Box<forge_harness_storage::StorageError>),
+    CommandFailure(#[source] Box<crate::exchange::command::CommandFailure>),
+    ConfigurationRejection(#[from] crate::exchange::command::ConfigurationRejection),
+    TaskCommandFailure(#[source] Box<crate::exchange::command::TaskCommandFailure>),
+    CommandJournalError(#[source] Box<crate::exchange::journal::CommandJournalError>),
+    InputRejection(#[source] Box<crate::input::InputRejection>),
+    CommandAnalysisError(#[from] forge_provider_api::permissions::CommandAnalysisError),
+    ObservationFailure(#[source] Box<forge_provider_api::lifecycle::ObservationFailure>),
+    RuntimeVersionError(#[source] Box<forge_provider_api::version::RuntimeVersionError>),
+    UnsupportedCapability(#[from] forge_provider_api::capability::UnsupportedCapability),
+    RetryableFailure(#[source] Box<forge_provider_api::retry::RetryableFailure>),
+    EventDeliveryError(#[from] forge_provider_api::events::EventDeliveryError),
+    ThreadOwnerError(#[from] forge_thread_identity::ThreadOwnerError),
+    HistoryWriteFailure(#[from] crate::storage::writer::HistoryWriteFailure),
+    DescendantUnsettled(#[from] crate::storage::DescendantUnsettled),
+    TraceError(#[source] Box<forge_trace::TraceError>),
+    ContractError(#[from] forge_buffer::ContractError),
+    InputTimeoutError(#[from] crate::session::InputTimeoutError),
+    GitError(#[source] Box<forge_git::GitError>),
+    CheckpointError(#[source] Box<forge_checkpoint::CheckpointError>),
+    ExchangeError(#[source] Box<forge_exchange::ExchangeError>),
+    CheckError(#[source] Box<forge_checks::CheckError>),
+    PlanError(#[source] Box<forge_plan::PlanError>),
+    PlanReviewError(#[source] Box<forge_plan_review::PlanReviewError>),
+    SessionViewError(#[source] Box<forge_session_view::SessionViewError>),
+    TranscriptError(#[source] Box<forge_transcript::TranscriptError>),
+    ForegroundFailureContext(#[source] Box<crate::broker::ForegroundFailureContext>),
+    CheckFailure(#[from] crate::checks::failure::CheckFailure),
+    CommandTimeout(#[from] crate::checks::CommandTimeout),
+    TuiTestDisabled(#[from] crate::provider::approval::TuiTestDisabled),
+}
+
+impl std::fmt::Display for HarnessError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if formatter.alternate() {
+            return formatter.write_str(&self.diagnostic().0);
+        }
+        match self {
+            Self::ComparisonChanged => formatter.write_str("repository changed during commit comparison"),
+            Self::Rejected(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Classified { classification, .. } => std::fmt::Display::fmt(classification, formatter),
+            Self::Context { message, .. } => formatter.write_str(message),
+            Self::Io(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Json(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Sqlite(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Join(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Elapsed(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Yaml(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Toml(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Utf8(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::FromUtf8(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ParseInt(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TryFromInt(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Uuid(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Receive(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ProviderError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TurnCancelled(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::SessionLeaseConflict(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TranscriptProjectionFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::StaleTask(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ResolutionTimeout(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::RequestNotAdmitted(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::PromptRefused(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::SessionNotFound(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TurnRetracted(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CompactionEvidenceError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ToolTimeout(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::SessionOwnerUnavailable(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ExistingCompactionOwner(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ProviderLifecycleFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::RepositoryAccessError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::WorkingDocumentChanged(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::StorageError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CommandFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ConfigurationRejection(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TaskCommandFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CommandJournalError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::InputRejection(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CommandAnalysisError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ObservationFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::RuntimeVersionError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::UnsupportedCapability(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::RetryableFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::EventDeliveryError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ThreadOwnerError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::HistoryWriteFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::DescendantUnsettled(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TraceError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ContractError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::InputTimeoutError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::GitError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CheckpointError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ExchangeError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CheckError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::PlanError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::PlanReviewError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::SessionViewError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TranscriptError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ForegroundFailureContext(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CheckFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CommandTimeout(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TuiTestDisabled(cause) => std::fmt::Display::fmt(cause, formatter),
+        }
+    }
 }
 
 impl From<forge_harness_storage::StorageError> for HarnessError {
     fn from(source: forge_harness_storage::StorageError) -> Self {
         Self::StorageError(Box::new(source))
     }
-    #[error("{0}")]
-    CommandFailure(#[source] Box<crate::exchange::command::CommandFailure>),
-    #[error("{0}")]
-    ConfigurationRejection(#[from] crate::exchange::command::ConfigurationRejection),
-    #[error("{0}")]
-    TaskCommandFailure(#[source] Box<crate::exchange::command::TaskCommandFailure>),
-    #[error("{0}")]
-    CommandJournalError(#[source] Box<crate::exchange::journal::CommandJournalError>),
-    #[error("{0}")]
-    InputRejection(#[source] Box<crate::input::InputRejection>),
-    #[error("{0}")]
-    CommandAnalysisError(#[from] forge_provider_api::permissions::CommandAnalysisError),
-    #[error("{0}")]
-    ObservationFailure(#[source] Box<forge_provider_api::lifecycle::ObservationFailure>),
-    #[error("{0}")]
-    RuntimeVersionError(#[source] Box<forge_provider_api::version::RuntimeVersionError>),
-    #[error("{0}")]
-    UnsupportedCapability(#[from] forge_provider_api::capability::UnsupportedCapability),
-    #[error("{0}")]
-    RetryableFailure(#[source] Box<forge_provider_api::retry::RetryableFailure>),
-    #[error("{0}")]
-    EventDeliveryError(#[from] forge_provider_api::events::EventDeliveryError),
-    #[error("{0}")]
-    ThreadOwnerError(#[from] forge_thread_identity::ThreadOwnerError),
-    #[error("{0}")]
-    HistoryWriteFailure(#[from] crate::storage::writer::HistoryWriteFailure),
-    #[error("{0}")]
-    DescendantUnsettled(#[from] crate::storage::DescendantUnsettled),
-    #[error("{0}")]
-    TraceError(#[source] Box<forge_trace::TraceError>),
-    #[error("{0}")]
-    ContractError(#[from] forge_buffer::ContractError),
-    #[error("{0}")]
-    InputTimeoutError(#[from] crate::session::InputTimeoutError),
 }
 
 impl From<crate::exchange::command::CommandFailure> for HarnessError {
@@ -170,22 +204,6 @@ impl From<forge_trace::TraceError> for HarnessError {
     fn from(source: forge_trace::TraceError) -> Self {
         Self::TraceError(Box::new(source))
     }
-    #[error("{0}")]
-    GitError(#[source] Box<forge_git::GitError>),
-    #[error("{0}")]
-    CheckpointError(#[source] Box<forge_checkpoint::CheckpointError>),
-    #[error("{0}")]
-    ExchangeError(#[source] Box<forge_exchange::ExchangeError>),
-    #[error("{0}")]
-    CheckError(#[source] Box<forge_checks::CheckError>),
-    #[error("{0}")]
-    PlanError(#[source] Box<forge_plan::PlanError>),
-    #[error("{0}")]
-    PlanReviewError(#[source] Box<forge_plan_review::PlanReviewError>),
-    #[error("{0}")]
-    SessionViewError(#[source] Box<forge_session_view::SessionViewError>),
-    #[error("{0}")]
-    TranscriptError(#[source] Box<forge_transcript::TranscriptError>),
 }
 
 impl From<forge_git::GitError> for HarnessError {
@@ -234,20 +252,12 @@ impl From<forge_transcript::TranscriptError> for HarnessError {
     fn from(source: forge_transcript::TranscriptError) -> Self {
         Self::TranscriptError(Box::new(source))
     }
-    #[error("{0}")]
-    ForegroundFailureContext(#[source] Box<crate::broker::ForegroundFailureContext>),
 }
 
 impl From<crate::broker::ForegroundFailureContext> for HarnessError {
     fn from(source: crate::broker::ForegroundFailureContext) -> Self {
         Self::ForegroundFailureContext(Box::new(source))
     }
-    #[error("{0}")]
-    CheckFailure(#[from] crate::checks::failure::CheckFailure),
-    #[error("{0}")]
-    CommandTimeout(#[from] crate::checks::CommandTimeout),
-    #[error("{0}")]
-    TuiTestDisabled(#[from] crate::provider::approval::TuiTestDisabled),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
@@ -296,6 +306,38 @@ impl HarnessError {
             return classification.into_kind();
         }
         self
+    }
+
+    /// Render safe causes once and report whether a provider diagnostic supplied the last cause.
+    pub(crate) fn diagnostic(&self) -> (String, bool) {
+        use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
+        use forge_provider_api::ProviderError;
+
+        let mut message = String::new();
+        for cause in self.chain() {
+            let detail = cause.to_string();
+            if !detail.is_empty()
+                && message != detail
+                && !message.strip_suffix(&detail).is_some_and(|prefix| prefix.ends_with(": "))
+            {
+                if !message.is_empty() {
+                    message.push_str(": ");
+                }
+                message.push_str(&detail);
+            }
+
+            // These provider errors format their complete safe diagnostic themselves.
+            if cause.is::<ProviderError>()
+                || cause.is::<crate::broker::ForegroundFailureContext>()
+                || matches!(
+                    cause.downcast_ref::<ProviderLifecycleFailure>(),
+                    Some(ProviderLifecycleFailure::Provider(_))
+                )
+            {
+                return (message, true);
+            }
+        }
+        (message, false)
     }
 
     /// Visit diagnostic sources in order from the failed operation to its cause.

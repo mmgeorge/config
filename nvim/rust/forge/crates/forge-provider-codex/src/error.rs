@@ -89,6 +89,35 @@ pub(crate) fn connection_failure(operation: ProviderOperation, error: CodexError
     }
 }
 
+/// Describe owned app-server collection failures without exposing paths or native payloads.
+pub(crate) fn shutdown_runtime_failure(
+    error: CodexError,
+    operation: ProviderOperation,
+    kind: ProviderFailureKind,
+) -> ProviderError {
+    let reason = match error {
+        CodexError::TerminateServer(source) => {
+            format!("terminate the owned Codex app-server: {}", source.kind())
+        }
+        CodexError::CollectServer(source) => {
+            format!("collect the owned Codex app-server: {}", source.kind())
+        }
+        CodexError::DiagnosticReader(source) if source.is_panic() => {
+            "the Codex diagnostic reader panicked during collection".into()
+        }
+        CodexError::DiagnosticReader(_) => "the Codex diagnostic reader could not be joined".into(),
+        _ => "collect the owned Codex runtime".into(),
+    };
+    ProviderError::from_failure(
+        ProviderFailure::new(operation, kind)
+            .at_phase(
+                forge_provider_api::ProviderPhase::Close,
+                forge_provider_api::FailureDisposition::Invalidated,
+            ),
+        Some(reason),
+    )
+}
+
 pub(crate) fn combine_errors(mut errors: Vec<ProviderError>) -> Result<(), ProviderError> {
     if errors.is_empty() {
         return Ok(());

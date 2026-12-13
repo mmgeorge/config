@@ -139,7 +139,7 @@ impl SourceDocumentService {
         );
         let admission = self.admitted.admit(id.clone())?;
         let source = SourceVersion::new(text, forge_syntax::source::Representation::Raw)
-            .map_err(|error| crate::error::rejected!("invalid literal source: {error:?}"))?;
+            .context("invalid literal source")?;
         self.adopt_version(
             id,
             title,

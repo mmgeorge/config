@@ -89,3 +89,67 @@ async fn dropped_observer_does_not_cancel_or_repeat_native_work() {
     assert_eq!(count.load(Ordering::Acquire), 1);
     assert_eq!(interruptions.load(Ordering::Acquire), 0);
 }
+
+/// Report both failed utility workers when one generation releases its private operations.
+#[tokio::test]
+async fn generation_release_retains_each_failed_worker() {
+    use forge_provider_api::catalog::QueryContext;
+    use forge_provider_api::provider::TemporaryGenerationOperations;
+    use forge_provider_api::{BindingId, ProviderFailureKind};
+
+    let models = Store::new();
+    let close = Store::new();
+    let (_models_source, models_operation) = context("temporary-models");
+    let (_close_source, close_operation) = context("temporary-close");
+    let binding = BindingId::new("temporary-binding").unwrap();
+    assert!(
+        models
+            .observe(
+                models_operation.clone(),
+                ProviderOperation::ModelList,
+                QueryContext::Binding(binding.clone()),
+                async { panic!("model worker failed") },
+                interrupted,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        close
+            .observe(
+                close_operation.clone(),
+                ProviderOperation::ThreadClose,
+                binding,
+                async { panic!("close worker failed") },
+                interrupted,
+            )
+            .await
+            .is_err()
+    );
+
+    let error = TemporaryGenerationOperations {
+        models: Some(models_operation.id().clone()),
+        close: Some(close_operation.id().clone()),
+        ..Default::default()
+    }
+    .release(&Store::new(), &models, &Store::new(), &close)
+    .await
+    .unwrap_err();
+    let ProviderError::Combined { primary, secondary } = error else {
+        panic!("release lost an independent worker failure");
+    };
+    assert_eq!(secondary.len(), 1);
+    for (error, operation) in std::iter::once(*primary)
+        .chain(secondary)
+        .zip([ProviderOperation::ModelList, ProviderOperation::ThreadClose])
+    {
+        let ProviderError::Failure { failure, .. } = error else {
+            panic!("release lost the typed collection failure");
+        };
+        assert_eq!(
+            failure,
+            forge_provider_api::ProviderFailure::new(operation, ProviderFailureKind::Runtime)
+                .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated),
+        );
+    }
+}

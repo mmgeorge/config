@@ -1148,7 +1148,9 @@ mod tests {
             remote_error("Failed to read session history-id; retry, or load it with session/load"),
             "history-id",
         );
-        let error = error.downcast::<ProviderError>().unwrap();
+        let OpenError::Provider(error) = error else {
+            panic!("resume failure lost its provider classification");
+        };
         assert_eq!(
             error.primary_failure().unwrap().kind(),
             ProviderFailureKind::Initialization
@@ -1165,7 +1167,7 @@ mod tests {
             "Failed to read session other-id; retry, or load it with session/load",
         ] {
             let error = resume_failure(remote_error(message), "history-id");
-            assert!(error.downcast_ref::<AcpConnectionError>().is_some());
+            assert!(matches!(error, OpenError::Connection(_)));
         }
     }
 

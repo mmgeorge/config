@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, GithubError, Result, ensure};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, LINK, USER_AGENT};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,7 @@ pub struct GithubClient {
 
 /// Reports whether a transport error proves its request never reached GitHub.
 pub(super) fn request_not_sent(error: &GithubError) -> bool {
-    error.downcast_ref::<RequestNotSent>().is_some()
+    error.request_not_sent_kind().is_some()
 }
 
 enum ApiEndpoint {
@@ -366,7 +366,7 @@ impl GithubClient {
     }
 
     async fn admit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let not_sent = |kind, message: String| RequestNotSent { kind, message };
+        let not_sent = RequestNotSent::new;
         if self.closed.load(Ordering::SeqCst) {
             return Err(not_sent(
                 RemoteFailureKind::Busy,
@@ -559,8 +559,8 @@ fn remote_result<Response>(
     result.unwrap_or_else(|failure| {
         Err(RemoteFailure {
             kind: failure
-                .downcast_ref::<RequestNotSent>()
-                .map_or(RemoteFailureKind::Transport, |not_sent| not_sent.kind),
+                .request_not_sent_kind()
+                .unwrap_or(RemoteFailureKind::Transport),
             message: diagnostic(&format!("{failure:#}")),
         })
     })

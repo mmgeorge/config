@@ -203,6 +203,18 @@ categories remain unavailable in the picker.
 
 Irrecoverable transcript publication failures are classified as `invalid_state`. Lua then stops automatic retries, keeps the last applied transcript, and reports that reopening is required. Admission failures report `not_admitted`. A request naming a durable session that does not exist reports `session_not_found`; Lua treats it as terminal, stops retrying, and marks the view because a deleted session never becomes readable again. Other failures report `request_failed`. `forge_harness::broker::request_failure_code` owns this classification for both the host and broker responses.
 
+## Error handling
+
+The component that owns an operation classifies its failures with concrete error types. Callers use that classification to decide whether to retry, cancel, reject a request, or retain resources for later cleanup. Carry underlying errors as sources and add the operation and resource identity where they are known. Keep recovery decisions independent of message formatting.
+
+When the operation and its cleanup both fail, retain the operation failure as the primary cause and attach the cleanup failure alongside it. When cleanup is the only failure, report it directly. Collection across several resources retains each independent failure and identifies the affected resource or phase. If a retry also fails, retain both distinct causes with their attempt context. A retry that succeeds confirms collection. Any earlier failure still relevant to the operation outcome remains available.
+
+For example, a failed child shutdown can leave the child holding its execution slot. The diagnostic identifies whether the shutdown fence, provider shutdown, or execution collection failed and gives the underlying reason. The child releases the slot when Forge confirms collection.
+
+At the protocol and presentation boundaries, use the typed classification for stable error codes and render the safe cause chain with the independent failures. Preserve the same diagnostic facts in live and saved history when the owning records carry them. Show both the turn failure and the finalization failure when both occurred. Redact secrets and restrict provider details according to the existing boundary policy before exposing or persisting a diagnostic.
+
+Exercise the normal entry point with deterministic failures. Cover the operation and cleanup failing separately and together, and cover a retry that fails differently when the path retries. Verify the recovery decision and the diagnostic the caller receives. When the failure is durable, reopen the record and verify that its diagnostic still contains the relevant causes.
+
 ## Flow control
 
 All host output passes through `forge-protocol::outbound`, which reserves storage before encoding. Ordinary frames are chunked to at most 512 KiB encoded and control records to 4 KiB. Queue admission allows 4096 frames, with 32 records reserved for control traffic and no aggregate byte ceiling. Serialization failure or a closed channel poisons the connection, and the first failure stays the diagnostic for every later sender. Saturation is not a failure: the non-waiting `send` returns `WouldBlock` and leaves the connection open, the waiting senders wait for frame capacity, and `send_progress` discards an advisory progress frame. Request tasks therefore send responses and lossless events through the waiting senders, so an editor that stops draining delays them rather than ending the host.

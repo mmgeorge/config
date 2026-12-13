@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::error::{Context, Result};
+use crate::error::{Context, GithubError, Result};
 use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::completion::snapshot_matches;

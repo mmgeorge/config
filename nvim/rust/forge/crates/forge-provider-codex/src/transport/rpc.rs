@@ -708,16 +708,40 @@ impl NativeRpc {
             .connection
             .close()
             .await
-            .map_err(|_| failure(ProviderOperation::Shutdown, ProviderFailureKind::Transport));
+            .map_err(|error| {
+                let reason = if error.is_panic() {
+                    "the Codex socket owner panicked during collection"
+                } else {
+                    "the Codex socket owner was cancelled before collection"
+                };
+                ProviderError::from_failure(
+                    forge_provider_api::ProviderFailure::new(
+                        ProviderOperation::Shutdown,
+                        ProviderFailureKind::Transport,
+                    )
+                    .at_phase(
+                        forge_provider_api::ProviderPhase::Close,
+                        forge_provider_api::FailureDisposition::Invalidated,
+                    ),
+                    Some(reason.into()),
+                )
+            });
         let mut reader = self.reader.lock().await;
         let collection = if let Some(running) = reader.as_mut() {
             running.abort();
             let result = match running.await {
                 Ok(()) => Ok(()),
                 Err(error) if error.is_cancelled() => Ok(()),
-                Err(_) => Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Runtime,
+                Err(_) => Err(ProviderError::from_failure(
+                    forge_provider_api::ProviderFailure::new(
+                        ProviderOperation::Shutdown,
+                        ProviderFailureKind::Runtime,
+                    )
+                    .at_phase(
+                        forge_provider_api::ProviderPhase::Collection,
+                        forge_provider_api::FailureDisposition::Uncertain,
+                    ),
+                    Some("the Codex dispatcher panicked during collection".into()),
                 )),
             };
             reader.take();

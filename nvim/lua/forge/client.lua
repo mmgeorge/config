@@ -532,7 +532,10 @@ end
 ---@param finished fun(result: table)
 local function host_collect_process(client, process, still_running, finished)
   if vim.fn.has("win32") ~= 1 then
-    pcall(process.kill, process, 9)
+    local sent, failure = pcall(process.kill, process, 9)
+    if not sent then
+      notifications.error("Forge forced shutdown could not kill its process: " .. tostring(failure), "Forge")
+    end
     vim.defer_fn(function()
       if not still_running() then return end
       local collected, result = pcall(process.wait, process, 0)
@@ -560,7 +563,9 @@ local function host_collect_process(client, process, still_running, finished)
       if client.taskkill_process == taskkill_process then client.taskkill_process = nil end
       if not still_running() then return end
       if result.code ~= 0 then
-        notifications.error("Forge forced shutdown failed: " .. vim.trim(result.stderr or "taskkill failed"), "Forge")
+        local detail = vim.trim(result.stderr or "")
+        if detail == "" then detail = ("taskkill exited with code %d (signal %d)"):format(result.code, result.signal or 0) end
+        notifications.error("Forge forced shutdown failed: " .. detail, "Forge")
         return
       end
       local collected, collection_failure = pcall(process.wait, process, 0)
@@ -1599,9 +1604,12 @@ function M.host_stop(reason, on_stopped)
         shutdown_timer:close()
       end
       if not still_running() then return end
-      notifications.error(("The Forge host did not stop within %d seconds, so Forge ended its process. "
+      notifications.error(("The Forge host did not stop within %d seconds. Forge is trying to end its process. "
         .. "Requests it had not answered may or may not have taken effect."):format(host_drain_timeout_ms / 1000), "Forge")
-      pcall(process.kill, process, 15)
+      local signalled, signal_failure = pcall(process.kill, process, 15)
+      if not signalled then
+        notifications.error("Forge forced shutdown could not terminate its process: " .. tostring(signal_failure), "Forge")
+      end
       host_collect_process(client, process, still_running, function(collected)
         if not still_running() then return end
         if collected and client.receiver then receive.finish(client.receiver, collected) end

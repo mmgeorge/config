@@ -20,8 +20,32 @@ pub enum ProfileError {
     MissingSkillDirectory(String),
     #[error("invalid resource destination")]
     InvalidDestination,
-    #[error("resource links could not be collected: {0}")]
-    IncompleteCleanup(#[source] std::io::Error),
+    #[error(transparent)]
+    IncompleteCleanup(#[from] ProfileCleanupError),
+}
+
+/// Keep the filesystem cause for each private resource link that could not be removed.
+#[derive(Debug)]
+pub struct ProfileCleanupError {
+    failures: Vec<(PathBuf, std::io::Error)>,
+}
+
+impl std::fmt::Display for ProfileCleanupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("resource links could not be collected")?;
+        for (link, error) in &self.failures {
+            write!(formatter, "\n{}: {error}", link.display())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ProfileCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.failures
+            .first()
+            .map(|(_, error)| error as &(dyn std::error::Error + 'static))
+    }
 }
 
 impl ProfileError {
@@ -30,7 +54,20 @@ impl ProfileError {
         self,
         operation: forge_provider_api::ProviderOperation,
     ) -> forge_provider_api::ProviderError {
-        use forge_provider_api::ProviderFailureKind;
+        use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind};
+        if let Self::IncompleteCleanup(error) = &self {
+            let failures = error
+                .failures
+                .iter()
+                .map(|(_, error)| {
+                    ProviderError::from_failure(
+                        ProviderFailure::new(operation, ProviderFailureKind::Runtime),
+                        Some(format!("remove private resource link: {}", error.kind())),
+                    )
+                })
+                .collect();
+            return crate::error::combine_errors(failures);
+        }
         let (kind, remedy) = match &self {
             Self::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 (ProviderFailureKind::Authorization, None)
@@ -56,7 +93,8 @@ impl ProfileError {
     /// Get the OS condition behind a filesystem failure, which the typed provider error drops.
     pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
         match self {
-            Self::Io(error) | Self::IncompleteCleanup(error) => Some(error.kind()),
+            Self::Io(error) => Some(error.kind()),
+            Self::IncompleteCleanup(error) => error.failures.first().map(|(_, error)| error.kind()),
             Self::InvalidSkillName(_)
             | Self::DuplicateSkillName(_)
             | Self::MissingSkillSource(_)
@@ -132,8 +170,7 @@ impl ResourceProfile {
 
     /// Collect links and the private directory while retaining failed cleanup for retry.
     pub fn close(&mut self) -> Result<(), ProfileError> {
-        let mut failed = Vec::new();
-        let mut cause = None;
+        let mut failures = Vec::new();
         for link in self.links.drain(..).rev() {
             #[cfg(windows)]
             let result = junction::delete(&link);
@@ -142,13 +179,12 @@ impl ResourceProfile {
             if let Err(error) = result
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                failed.push(link);
-                cause.get_or_insert(error);
+                failures.push((link, error));
             }
         }
-        self.links = failed;
-        if let Some(cause) = cause {
-            return Err(ProfileError::IncompleteCleanup(cause));
+        if !failures.is_empty() {
+            self.links = failures.iter().map(|(link, _)| link.clone()).collect();
+            return Err(ProfileCleanupError { failures }.into());
         }
         if let Some(directory) = &self.directory {
             match std::fs::remove_dir_all(directory.path()) {
@@ -202,4 +238,38 @@ pub fn selected_skill_paths(
                 .ok_or_else(|| ProfileError::MissingSkillSource(name.to_owned()))?;
             Ok((name, Path::new(path)))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_provider_api::{ProviderError, ProviderOperation};
+    use std::io::{Error, ErrorKind};
+
+    /// Preserve each cleanup cause without exposing private link paths or source messages.
+    #[test]
+    fn profile_cleanup_retains_each_link_failure_without_exposing_paths() {
+        let error = ProfileError::from(ProfileCleanupError {
+            failures: vec![
+                (
+                    "private-link-one".into(),
+                    Error::new(ErrorKind::PermissionDenied, "private-source-one"),
+                ),
+                (
+                    "private-link-two".into(),
+                    Error::new(ErrorKind::ResourceBusy, "private-source-two"),
+                ),
+            ],
+        });
+        let error = error.into_provider_error(ProviderOperation::ThreadClose);
+        let diagnostic = error.to_string();
+        let ProviderError::Combined { primary, secondary } = error else {
+            panic!("profile cleanup lost an independent failure");
+        };
+        assert_eq!(secondary.len(), 1);
+        assert!(primary.message().unwrap().contains(&ErrorKind::PermissionDenied.to_string()));
+        assert!(secondary[0].message().unwrap().contains(&ErrorKind::ResourceBusy.to_string()));
+        assert!(!diagnostic.contains("private-link"));
+        assert!(!diagnostic.contains("private-source"));
+    }
 }

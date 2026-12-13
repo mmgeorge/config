@@ -7,6 +7,13 @@ local notifications = require("forge.infra.notifications")
 local source_actions = require("forge.views.harness.source_actions")
 local owner = "forge-harness-checks"
 local category_priority = { typecheck = 0, test = 1, format = 2, lint = 3, build = 4, custom = 5 }
+local builtin_category = {
+  ["rust-build"] = "build",
+  ["rust-check"] = "typecheck",
+  ["rust-clippy"] = "lint",
+  ["rust-nextest"] = "test",
+  vitest = "test",
+}
 
 ---@class ForgeCheckDefinition
 ---@field id string
@@ -158,9 +165,10 @@ function Checks.open(state, host)
     if type(explicit) == "table" then
       return vim.tbl_map(function(definition)
         local command = definition.command
+        local category = command and command.type or builtin_category[definition.builtin]
         return {
           id = definition.name, name = definition.name,
-          category = command and command.type or "test", directory = definition.directory or ".",
+          category = category or "custom", directory = definition.directory or ".",
           explicit = definition,
         }
       end, explicit)

@@ -286,13 +286,10 @@ pub async fn open(
                         .map(ProviderError::Observation)
                         .unwrap_or_else(|| startup_failure(&error))
                 });
-                if let Err(_cleanup) = events.close().await {
+                if let Err(cleanup) = events.close().await {
                     return Err(ProviderError::PreparationCleanup {
                         cause: Box::new(cause),
-                        cleanup: Box::new(super::error::native_failure(
-                            ProviderOperation::ThreadClose,
-                            ProviderFailureKind::Runtime,
-                        )),
+                        cleanup: Box::new(super::error::subscription_cleanup_failure(cleanup)),
                     }
                     .into());
                 }

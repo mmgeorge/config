@@ -24,6 +24,24 @@ pub enum WalkthroughError {
     Join(#[from] tokio::task::JoinError),
     #[error("{0}")]
     Git(#[source] Box<forge_git::GitError>),
+    /// The repository read pool could not admit the Walkthrough operation.
+    #[error("{0}")]
+    ReadAdmission(#[from] forge_git::read_pool::ReadAdmissionError),
+    /// An inventory filename was not UTF-8.
+    #[error("{0}")]
+    FromUtf8(#[from] std::string::FromUtf8Error),
+    /// Walkthrough content could not be represented as a source version.
+    #[error("{0}")]
+    Source(#[from] forge_syntax::source::SourceError),
+    /// The projection worker exited without returning a result.
+    #[error("{0}")]
+    ProjectionDelivery(#[from] tokio::sync::oneshot::error::RecvError),
+    /// The inventory command stopped after its owner rejected continued collection.
+    #[error("{source}\nInventory command: {command}")]
+    InventoryInterrupted {
+        source: Box<Self>,
+        command: Box<forge_git::GitError>,
+    },
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.

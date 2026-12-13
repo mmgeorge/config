@@ -16,10 +16,22 @@ pub enum CopilotError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Toml(#[from] toml::de::Error),
+    #[error(transparent)]
+    Diff(#[from] forge_diff::patch::PatchParseError),
+    #[error(transparent)]
+    IntegerConversion(#[from] std::num::TryFromIntError),
+    #[error(transparent)]
+    BindingId(#[from] forge_provider_api::session::BindingIdError),
+    #[error(transparent)]
+    SessionId(#[from] forge_provider_api::provider_session_id::ProviderSessionIdError),
+    #[error(transparent)]
+    Delivery(#[from] forge_provider_api::events::EventDeliveryError),
     #[error("{0}")]
     Join(#[from] tokio::task::JoinError),
     #[error("{0}")]
-    Elapsed(#[from] tokio::time::failure::Elapsed),
+    Elapsed(#[from] tokio::time::error::Elapsed),
     #[error("{0}")]
     Sdk(#[source] Box<github_copilot_sdk::Error>),
     #[error("{0}")]

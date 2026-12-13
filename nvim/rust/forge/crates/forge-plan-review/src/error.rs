@@ -24,6 +24,21 @@ pub enum PlanReviewError {
     Join(#[from] tokio::task::JoinError),
     #[error("{0}")]
     Plan(#[source] Box<forge_plan::PlanError>),
+    /// A source version could not be created or compared.
+    #[error("{0}")]
+    Source(#[from] forge_syntax::source::SourceError),
+    /// Syntax decorations could not be prepared for review.
+    #[error("{0}")]
+    Decoration(#[from] forge_diff_view::code::CodeDecorationError),
+    /// A review source was not valid UTF-8.
+    #[error("{0}")]
+    Utf8(#[from] std::string::FromUtf8Error),
+    /// A numeric review field was invalid.
+    #[error("{0}")]
+    ParseInt(#[from] std::num::ParseIntError),
+    /// A review check could not be resolved.
+    #[error("{0}")]
+    Check(#[from] forge_checks::CheckError),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.

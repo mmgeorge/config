@@ -336,9 +336,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .and_then(std::io::Error::raw_os_error),
+            match error.kind() {
+                crate::failure::CopilotError::Io(error) => error.raw_os_error(),
+                _ => None,
+            },
             Some(libc::ELOOP)
         );
         std::fs::remove_file(&path)?;

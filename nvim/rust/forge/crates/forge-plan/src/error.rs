@@ -35,6 +35,30 @@ pub enum PlanError {
     Channel(#[from] std::sync::mpsc::RecvError),
     #[error("{0}")]
     Send(#[from] std::sync::mpsc::SendError<()>),
+    /// A TOML declaration could not be parsed.
+    #[error("{0}")]
+    Toml(#[from] toml::de::Error),
+    /// A generated declaration difference was not valid UTF-8.
+    #[error("{0}")]
+    Utf8(#[from] std::string::FromUtf8Error),
+    /// A declaration path was outside the expected directory.
+    #[error("{0}")]
+    PathPrefix(#[from] std::path::StripPrefixError),
+    /// A declaration failed validation.
+    #[error("{0}")]
+    Declaration(#[from] crate::declaration::DeclarationValidationError),
+    /// A mutation of a plan document failed.
+    #[error("{0}")]
+    Mutation(#[from] crate::edit::PlanMutationError),
+    /// A check selection or invocation was invalid.
+    #[error("{0}")]
+    Check(#[from] forge_checks::CheckError),
+    /// A question deadline could not be computed.
+    #[error("{0}")]
+    InputTimeout(#[from] forge_protocol::timeout::InputTimeoutError),
+    /// A plan revision could not construct a source version.
+    #[error("{0}")]
+    Source(#[from] forge_syntax::source::SourceError),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.

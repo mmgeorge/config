@@ -20,6 +20,12 @@ pub enum SourceViewError {
     Contract(#[from] forge_buffer::ContractError),
     #[error("{0}")]
     Join(#[from] tokio::task::JoinError),
+    /// A source preparation worker ended before delivering a result.
+    #[error("{0}")]
+    Receive(#[from] tokio::sync::oneshot::error::RecvError),
+    /// The requested text could not be represented as source.
+    #[error("{0}")]
+    InvalidSource(#[from] forge_syntax::source::SourceError),
     #[error("{0}")]
     Git(#[source] Box<forge_git::GitError>),
 }

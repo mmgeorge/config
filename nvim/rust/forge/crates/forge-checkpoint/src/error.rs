@@ -28,6 +28,28 @@ pub enum CheckpointError {
     TryFromInt(#[from] std::num::TryFromIntError),
     #[error("{0}")]
     Git(#[source] Box<forge_git::GitError>),
+    /// The repository read pool could not admit the checkpoint operation.
+    #[error("{0}")]
+    ReadAdmission(#[from] forge_git::read_pool::ReadAdmissionError),
+    /// Checkpoint bytes could not be represented as a source version.
+    #[error("{0}")]
+    Source(#[from] forge_syntax::source::SourceError),
+    /// The captured path did not belong to the expected root.
+    #[error("{0}")]
+    StripPrefix(#[from] std::path::StripPrefixError),
+    /// The checkpoint buffer could not reserve space for the captured object.
+    #[error("{0}")]
+    Reserve(#[from] std::collections::TryReserveError),
+    /// Windows could not provide file identity information for the captured object.
+    #[cfg(windows)]
+    #[error("{0}")]
+    WindowsFileIdentity(#[from] windows::core::Error),
+    /// A Git operation stopped after the checkpoint owner rejected further work.
+    #[error("{source}\nGit operation: {git}")]
+    CaptureInterrupted {
+        source: Box<Self>,
+        git: Box<forge_git::GitError>,
+    },
     #[error("{0}")]
     Persist(#[from] tempfile::PersistError),
 }

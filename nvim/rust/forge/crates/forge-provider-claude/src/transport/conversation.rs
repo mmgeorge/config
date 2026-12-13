@@ -972,7 +972,14 @@ pub(crate) async fn fork_session(
     }
     .await;
     let collected = live.transport.shutdown().await;
-    result.and(collected)?;
+    match (result, collected) {
+        (Ok(_), result) => result,
+        (Err(primary), Ok(())) => Err(primary),
+        (Err(primary), Err(cleanup)) => Err(forge_provider_runtime::error::with_cleanup(
+            primary,
+            vec![cleanup],
+        )),
+    }?;
     if let Some(fork_point) = &fork_point {
         unstarted.fork(target_id, fork_point);
     }

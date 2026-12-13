@@ -57,7 +57,7 @@ pub struct StashResult {
 impl StatusService {
     /// List the current Git stash stack for the owning Status repository.
     pub async fn stash_list(&self, document: &DocumentId) -> Result<Vec<StashEntry>> {
-        stash::list(&self.store, self.stash_repository(document).await?).await
+        Ok(stash::list(&self.store, self.stash_repository(document).await?).await?)
     }
 
     /// Open one immutable stash layer with the normal Status file body machinery.

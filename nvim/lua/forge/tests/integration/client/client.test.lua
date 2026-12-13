@@ -31,6 +31,11 @@ local function mock_host(on_request)
     host.stdout = function(chunk) options.stdout(nil, chunk) end
     host.emit = function(message) host.stdout(vim.json.encode(message) .. "\n") end
     return {
+      pid = 123,
+      kill = function(_, signal)
+        if host.kill then host.kill(signal) end
+      end,
+      wait = function() return { code = 0 } end,
       write = function(_, encoded)
         if exited then return end
         local request = vim.json.decode(encoded)
@@ -43,7 +48,7 @@ local function mock_host(on_request)
         elseif request.method == "host.trace.configure" then
           host.emit({ id = request.id, result = { level = "none" } })
         elseif request.method == "host.shutdown" then
-          vim.schedule(function() exit({ code = 0 }) end)
+          if not host.delay_shutdown then vim.schedule(function() exit({ code = 0 }) end) end
         elseif request.method ~= "host.transport.consumed" then
           on_request(request)
         end
@@ -51,6 +56,58 @@ local function mock_host(on_request)
     }
   end)
   return host
+end
+
+local function force_mock_host_shutdown(windows)
+  local client = require("forge.client")
+  local ready = false
+  client.host_start(function(_, failure)
+    eq(failure, nil)
+    ready = true
+  end)
+  wait_until(function() return ready end, "mock host did not finish starting")
+  local has = vim.fn.has
+  stub(vim.fn, "has", function(feature)
+    if feature == "win32" then return windows and 1 or 0 end
+    return has(feature)
+  end)
+  local drain
+  stub(vim.uv, "new_timer", function()
+    return {
+      start = function(_, _, _, callback) drain = callback end,
+      is_closing = function() return false end,
+      stop = function() end,
+      close = function() end,
+    }
+  end)
+  client.host_stop()
+  drain()
+end
+
+T["forced_shutdown_reports_unix_kill_failure"] = function()
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local host = mock_host(function() end)
+  host.delay_shutdown = true
+  host.kill = function(signal)
+    if signal == 9 then error("permission denied", 0) end
+  end
+  stub(vim, "defer_fn", function(callback) vim.schedule(callback) end)
+  force_mock_host_shutdown(false)
+  wait_until(function() return #diagnostics >= 2 end, "forced shutdown did not report the kill failure")
+  eq(diagnostics:messages()[2], "Forge forced shutdown could not kill its process: permission denied")
+end
+
+T["forced_shutdown_reports_taskkill_exit_without_stderr"] = function()
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local host = mock_host(function() end)
+  host.delay_shutdown = true
+  stub(vim, "system", function(_, _, callback)
+    callback({ code = 5, stderr = "  ", signal = 0 })
+    return {}
+  end)
+  force_mock_host_shutdown(true)
+  wait_until(function() return #diagnostics >= 2 end, "forced shutdown did not report the taskkill exit")
+  eq(diagnostics:messages()[2], "Forge forced shutdown failed: taskkill exited with code 5 (signal 0)")
 end
 
 T["publication_replay"] = function()

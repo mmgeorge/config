@@ -120,15 +120,13 @@ impl CodexConnection {
     }
 
     /// Close and collect the socket owner after the adapter has drained required native work.
-    pub async fn close(&self) -> Result<(), CodexConnectionError> {
+    pub async fn close(&self) -> Result<(), tokio::task::JoinError> {
         let mut task = self.task.lock().await;
         let Some(running) = task.as_mut() else {
             return Ok(());
         };
         let _ = self.commands.send(Command::Close).await;
-        let collected = running.await.map_err(|error| {
-            CodexConnectionError::Closed(format!("Codex socket owner failed: {error}"))
-        });
+        let collected = running.await;
         task.take();
         collected
     }

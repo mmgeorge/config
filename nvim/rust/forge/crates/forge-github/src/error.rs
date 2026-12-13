@@ -34,6 +34,42 @@ pub enum GithubError {
     /// Reports an HTTP client failure.
     #[error(transparent)]
     Http(#[from] reqwest::Error),
+    /// Reports an invalid HTTP method.
+    #[error("{0}")]
+    HttpMethod(#[source] <reqwest::Method as std::str::FromStr>::Err),
+    /// Reports failure to enter an active Tokio runtime.
+    #[error(transparent)]
+    Runtime(#[from] tokio::runtime::TryCurrentError),
+    /// Reports a worker that ended before delivering its result.
+    #[error(transparent)]
+    WorkerReply(#[from] tokio::sync::oneshot::error::RecvError),
+    /// Reports a worker that could not be joined.
+    #[error(transparent)]
+    WorkerJoin(#[from] tokio::task::JoinError),
+    /// Reports an elapsed deadline.
+    #[error(transparent)]
+    Deadline(#[from] tokio::time::error::Elapsed),
+    /// Reports a wall clock outside the supported range.
+    #[error(transparent)]
+    Clock(#[from] std::time::SystemTimeError),
+    /// Reports a value outside the supported integer range.
+    #[error(transparent)]
+    IntegerRange(#[from] std::num::TryFromIntError),
+    /// Reports failure to acquire a filesystem lease.
+    #[error(transparent)]
+    FileLock(#[from] std::fs::TryLockError),
+    /// Reports failure to inspect the checkout.
+    #[error(transparent)]
+    Git(#[from] forge_git::GitError),
+    /// Reports invalid UTF-8 in command output.
+    #[error(transparent)]
+    Utf8(#[from] std::string::FromUtf8Error),
+    /// Reports a path outside its expected base directory.
+    #[error(transparent)]
+    PathPrefix(#[from] std::path::StripPrefixError),
+    /// Reports failure to publish a temporary file.
+    #[error(transparent)]
+    Publish(#[from] tempfile::PersistError),
     /// Reports a redb database failure.
     #[error(transparent)]
     RedbDatabase(#[from] redb::DatabaseError),
@@ -143,6 +179,10 @@ impl GithubError {
                 source.request_not_sent_kind()
             }
             Self::Invalid(_) | Self::Io(_) | Self::Json(_) | Self::Http(_)
+            | Self::HttpMethod(_) | Self::Runtime(_) | Self::WorkerReply(_)
+            | Self::WorkerJoin(_) | Self::Deadline(_) | Self::Clock(_)
+            | Self::IntegerRange(_) | Self::FileLock(_) | Self::Git(_) | Self::Utf8(_)
+            | Self::PathPrefix(_) | Self::Publish(_)
             | Self::RedbDatabase(_) | Self::RedbTransaction(_) | Self::RedbTable(_)
             | Self::RedbStorage(_) | Self::RedbCommit(_) | Self::Remote(_) => None,
         }

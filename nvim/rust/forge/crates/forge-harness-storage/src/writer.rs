@@ -779,20 +779,38 @@ fn run_batch<Owner: HistoryOwner>(
             .context("commit history batch")
     };
     if let Err(error) = commit {
-        let rolled_back = connection.execute_batch("ROLLBACK").is_ok()
-            || (unconfirmed_rollback.is_some() && connection.is_autocommit());
-        let reason = error.chain_display();
-        if !rolled_back {
+        let rollback_error = connection
+            .execute_batch("ROLLBACK")
+            .err()
+            .filter(|_| !(unconfirmed_rollback.is_some() && connection.is_autocommit()));
+        let mut reason = error.chain_display();
+        if let Some(rollback) = &rollback_error {
+            reason.push_str(&format!("\nCould not roll back history batch: {rollback}"));
             let mut failures: Vec<_> = awaiting
                 .iter()
                 .filter_map(|(scope, _)| scope.clone().map(|scope| (scope, reason.clone())))
                 .collect();
             if let Some((Some(scope), error, _)) = &unconfirmed_rollback {
-                failures.push((scope.clone(), error.chain_display()));
+                failures.push((
+                    scope.clone(),
+                    format!(
+                        "{}\nCould not roll back history batch: {rollback}",
+                        error.chain_display()
+                    ),
+                ));
             }
             fence_scopes(shared, failures);
         }
-        if let Some((_, error, settle)) = unconfirmed_rollback {
+        if let Some((_, mut error, settle)) = unconfirmed_rollback {
+            if let Some(rollback) = rollback_error {
+                error = crate::StorageError::Context {
+                    message: format!(
+                        "could not roll back history batch: {rollback}\n{}",
+                        error.chain_display()
+                    ),
+                    source: Box::new(error),
+                };
+            }
             settle(Err(error));
         }
         for (_, settle) in awaiting {
@@ -1077,6 +1095,7 @@ mod tests {
         for command in [first, orphan] {
             let error = command.join().unwrap().unwrap_err();
             assert!(error.to_string().contains("commit history batch"));
+            assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
         }
         assert!(notices(&observer)?.is_empty());
         assert!(writer.failure(&scope("session")).is_none());
@@ -1085,6 +1104,34 @@ mod tests {
             insert_notice(transaction, "session", "retried")
         })?;
         assert_eq!(notices(&observer)?, ["retried"]);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_batch_rollback_reports_both_sqlite_failures() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+        let (_root, writer, _observer) = fixture()?;
+        let scope = scope("session");
+        let error = writer
+            .commit_scoped(scope.clone(), |transaction| {
+                transaction.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Rollback,
+                    } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }))?;
+                defer_missing_owner(transaction)
+            })
+            .unwrap_err();
+
+        let failure = writer
+            .failure(&scope)
+            .expect("unconfirmed rollback fences writes");
+        for diagnostic in [error.to_string(), failure.to_string()] {
+            assert!(diagnostic.contains("commit history batch: FOREIGN KEY constraint failed"));
+            assert!(diagnostic.contains("Could not roll back history batch: not authorized"));
+        }
         Ok(())
     }
 }

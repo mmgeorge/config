@@ -3,7 +3,7 @@ use std::{future::Future, pin::Pin};
 use super::{GraphQuery, MutationVariables, NodeVariables};
 use crate::review_api::RequestedReviewers;
 use crate::review_mutation::{DiffSide, ReviewEvent};
-use crate::error::Result;
+use crate::error::{GithubError, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{ApiRequest, GithubClient, remote_result, request_not_sent};
@@ -934,7 +934,8 @@ impl GithubClient {
         method: &'static str,
         body: Option<ReviewBody<'_>>,
     ) -> Result<Result<Response, RemoteFailure>> {
-        let method = reqwest::Method::from_bytes(method.as_bytes())?;
+        let method =
+            reqwest::Method::from_bytes(method.as_bytes()).map_err(GithubError::HttpMethod)?;
         let hostname = request.resource.repository.hostname();
         let api_request = match (endpoint.as_str(), &body) {
             ("graphql", Some(payload)) => ApiRequest::graphql(hostname, payload),

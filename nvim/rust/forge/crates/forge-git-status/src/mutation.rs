@@ -84,7 +84,7 @@ pub enum StatusOperationTicket {
 impl StatusOperationTicket {
     pub async fn finish(self) -> Result<Arc<WriteOutcome>> {
         match self {
-            Self::Write(ticket) => ticket.finish().await,
+            Self::Write(ticket) => Ok(ticket.finish().await?),
             Self::Pending(mut receiver) => loop {
                 if let Some(outcome) = receiver.borrow_and_update().clone() {
                     return Ok(outcome);
@@ -1339,7 +1339,7 @@ impl StatusService {
                     .cloned()
                     .collect();
                 let expected = completed.iter().cloned().collect();
-                crate::ignored::update(&directory, &root, &expected, &completed, false).map(|_| ())
+                crate::ignored::settle(&directory, &root, &expected, &completed, false)
             }))?;
         }
         let operation = intent.operation();

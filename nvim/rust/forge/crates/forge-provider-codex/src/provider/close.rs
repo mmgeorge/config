@@ -24,8 +24,11 @@ impl CodexProvider {
         crate::operation::mark_changed();
         let _shutdown = self.shutdown_lock.lock().await;
         let mut errors = Vec::new();
-        if self.generation_only && self.runtime.shutdown().await.is_err() {
-            errors.push(failure(
+        if self.generation_only
+            && let Err(error) = self.runtime.shutdown().await
+        {
+            errors.push(crate::error::shutdown_runtime_failure(
+                error,
                 ProviderOperation::Shutdown,
                 ProviderFailureKind::Transport,
             ));
@@ -35,10 +38,19 @@ impl CodexProvider {
         }
         let mut catalog = self.catalog.lock().await;
         let catalog_result = match catalog.as_mut() {
-            Some(CatalogConnection::Starting(task)) => Some(task.await.unwrap_or_else(|_| {
-                Err(failure(
-                    ProviderOperation::Shutdown,
-                    ProviderFailureKind::Runtime,
+            Some(CatalogConnection::Starting(task)) => Some(task.await.unwrap_or_else(|error| {
+                let reason = if error.is_panic() {
+                    "the Codex catalog worker panicked during collection"
+                } else {
+                    "the Codex catalog worker was cancelled before collection"
+                };
+                Err(ProviderError::from_failure(
+                    ProviderFailure::new(ProviderOperation::Shutdown, ProviderFailureKind::Runtime)
+                        .at_phase(
+                            forge_provider_api::ProviderPhase::Close,
+                            forge_provider_api::FailureDisposition::Invalidated,
+                        ),
+                    Some(reason.into()),
                 ))
             })),
             Some(CatalogConnection::Ready(rpc)) => Some(Ok(rpc.clone())),
@@ -122,8 +134,9 @@ impl CodexProvider {
             self.catalog.lock().await.take();
         }
         drop(discovery);
-        if self.runtime.shutdown().await.is_err() {
-            errors.push(failure(
+        if let Err(error) = self.runtime.shutdown().await {
+            errors.push(crate::error::shutdown_runtime_failure(
+                error,
                 ProviderOperation::Shutdown,
                 ProviderFailureKind::Transport,
             ));
@@ -138,12 +151,13 @@ impl CodexProvider {
         }
         let error = combine_errors(errors).expect_err("nonempty shutdown failures were retained");
         let mut cause = self.shutdown_failure.lock().await;
-        if cause.is_none() {
-            *cause = Some(error);
+        match cause.as_ref() {
+            Some(first) => Err(crate::error::combine_primary(first.clone(), error)),
+            None => {
+                *cause = Some(error.clone());
+                Err(error)
+            }
         }
-        Err(cause
-            .clone()
-            .expect("shutdown retains its first cleanup failure"))
     }
 
     /// Revoke authority before collecting every retained native binding resource.
@@ -210,8 +224,11 @@ impl CodexProvider {
             errors.push(error);
         }
         *session.observations.write().await = true;
-        if !self.generation_only && session.runtime.lock().await.shutdown().await.is_err() {
-            errors.push(failure(
+        if !self.generation_only
+            && let Err(error) = session.runtime.lock().await.shutdown().await
+        {
+            errors.push(crate::error::shutdown_runtime_failure(
+                error,
                 ProviderOperation::Shutdown,
                 ProviderFailureKind::Transport,
             ));
@@ -237,10 +254,13 @@ impl CodexProvider {
         }
         if let Err(error) = combine_errors(errors) {
             let mut cause = session.close_failure.lock().await;
-            if cause.is_none() {
-                *cause = Some(error.clone());
-            }
-            return Err(cause.clone().expect("failed close retains its first cause"));
+            return match cause.as_ref() {
+                Some(first) => Err(crate::error::combine_primary(first.clone(), error)),
+                None => {
+                    *cause = Some(error.clone());
+                    Err(error)
+                }
+            };
         }
         session.sink.fail(events::EventDeliveryError::Closed);
         self.closed_bindings.lock().await.insert(binding.clone());
@@ -275,9 +295,18 @@ impl CodexProvider {
         runtime
             .shutdown()
             .await
-            .map_err(|_| failure(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime))?;
+            .map_err(|error| {
+                crate::error::shutdown_runtime_failure(
+                    error,
+                    ProviderOperation::ThreadClose,
+                    ProviderFailureKind::Runtime,
+                )
+            })?;
         if let Some(profile) = session.profile.lock().await.as_mut() {
-            let _ = profile.close();
+            // Keep the binding's cleanup owner available while its profile still needs collection.
+            profile
+                .close()
+                .map_err(|error| error.into_provider_error(ProviderOperation::ThreadClose))?;
         }
         session.sink.fail(events::EventDeliveryError::Closed);
         self.closed_bindings.lock().await.insert(binding.clone());

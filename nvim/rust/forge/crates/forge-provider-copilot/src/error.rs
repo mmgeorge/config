@@ -24,6 +24,22 @@ pub(super) fn sdk_failure(
     )
 }
 
+/// Report a subscription collection failure without exposing native reader payloads.
+pub(crate) fn subscription_cleanup_failure(error: crate::failure::CopilotError) -> ProviderError {
+    error.into_provider().unwrap_or_else(|error| {
+        let reason = match error.kind() {
+            crate::failure::CopilotError::Join(source) if source.is_panic() => {
+                "the Copilot subscription reader panicked during collection"
+            }
+            _ => "the Copilot subscription reader could not be collected",
+        };
+        ProviderError::from_failure(
+            ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Transport),
+            Some(reason.into()),
+        )
+    })
+}
+
 /// Project the original SDK or adapter message through an operation's context.
 pub(super) fn contextual_failure(
     operation: ProviderOperation,

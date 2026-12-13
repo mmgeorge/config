@@ -104,7 +104,7 @@ impl RollbackRun {
             RollbackStage::Prepare => RollbackEvent::Prepare,
             RollbackStage::Working { task, deadline } => tokio::select! {
                 biased;
-                result = task => RollbackEvent::Worked(result.unwrap_or(Err(RollbackFailure::RecoveryRequired)).map(Box::new)),
+                result = task => RollbackEvent::Worked(result.unwrap_or_else(|error| Err(rollback_worker_failure(&error))).map(Box::new)),
                 _ = tokio::time::sleep_until(*deadline) => RollbackEvent::Deadline,
             },
             RollbackStage::Commit(_) => RollbackEvent::Commit,
@@ -274,6 +274,14 @@ impl RollbackRun {
     }
 }
 
+/// Identify an interrupted rollback worker without exposing its panic payload.
+fn rollback_worker_failure(error: &tokio::task::JoinError) -> RollbackFailure {
+    let outcome = if error.is_cancelled() { "was cancelled" } else { "panicked" };
+    RollbackFailure::RestoreIncomplete {
+        cause: format!("rollback worker {} {outcome}", error.id()),
+    }
+}
+
 /// Hold rollback work after command completion without granting a replacement execution permit.
 pub(super) struct RollbackRecovery {
     stage: RollbackStage,
@@ -288,11 +296,14 @@ impl RollbackRecovery {
         if let RollbackStage::Working { task, .. } = &mut self.stage {
             let result = task
                 .await
-                .unwrap_or(Err(RollbackFailure::RecoveryRequired))
+                .unwrap_or_else(|error| Err(rollback_worker_failure(&error)))
                 .map(Box::new);
             self.stage = match result {
                 Ok(result) => RollbackStage::Commit(result),
-                Err(_) => RollbackStage::Consumed,
+                Err(error) => {
+                    tracing::warn!(error = %error, "retained rollback work failed");
+                    RollbackStage::Consumed
+                }
             };
         }
         if let RollbackStage::Acquiring(task) = &mut self.stage {

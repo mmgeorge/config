@@ -3,32 +3,15 @@
 use super::ProviderError;
 use forge_provider_api::error::{ProviderFailure, ProviderFailureKind, ProviderOperation};
 
-/// Render host context up to the first provider error, which displays its own causes.
+/// Render the complete safe Harness diagnostic.
 pub(crate) fn display(error: &crate::error::HarnessError) -> String {
-    provider_display(error).unwrap_or_else(|| format!("{error:#}"))
+    format!("{error:#}")
 }
 
-/// Get the diagnostic through the first cause that renders the complete provider error.
+/// Get the diagnostic when its cause chain ends at a provider error.
 pub(crate) fn provider_display(error: &crate::error::HarnessError) -> Option<String> {
-    use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
-
-    let end = error.chain().position(|cause| {
-        // Transparent startup errors forward the provider's source.
-        cause.is::<ProviderError>()
-            || cause.is::<crate::broker::ForegroundFailureContext>()
-            || matches!(
-                cause.downcast_ref::<ProviderLifecycleFailure>(),
-                Some(ProviderLifecycleFailure::Provider(_))
-            )
-    })?;
-    Some(
-        error
-            .chain()
-            .take(end + 1)
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(": "),
-    )
+    let (message, provider) = error.diagnostic();
+    provider.then_some(message)
 }
 
 /// Preserve known recovery identities while discarding unclassified external details.

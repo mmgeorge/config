@@ -2208,6 +2208,7 @@ pub(super) fn test_inventory(
                 text.map(|text| super::analysis::callables(&file.file, text))
                     .transpose()
                     .map(Option::unwrap_or_default)
+                    .map_err(Into::into)
             };
         let before = declarations(
             design

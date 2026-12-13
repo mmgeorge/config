@@ -257,9 +257,9 @@ impl CopilotSession {
                 forge_provider_api::error::ProviderFailureKind::Rejected,
             ));
         }
-        self.events.close().await?;
+        let intake = self.events.close().await;
         self.inner.stop_event_loop().await;
-        Ok(())
+        intake
     }
 
     pub fn id(&self) -> String {
@@ -280,7 +280,13 @@ impl CopilotSession {
         if self.events.client_stopped() {
             // A stopped transport is not proof that its process and resources were collected.
             // Keep cleanup ownership until the runtime supplies a CollectedClient witness.
-            return intake.and_then(|()| self.generation.ensure_healthy());
+            return match (intake, self.generation.ensure_healthy()) {
+                (Err(primary), Err(cleanup)) => Err(forge_provider_runtime::error::with_cleanup(
+                    primary,
+                    vec![cleanup],
+                )),
+                (Ok(()), result) | (result, Ok(())) => result,
+            };
         }
         let native = crate::transport::request::typed("session.disconnect", self.inner.disconnect())
             .await

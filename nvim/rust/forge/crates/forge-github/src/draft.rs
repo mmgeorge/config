@@ -207,9 +207,8 @@ impl DraftStore {
         }
         let mut bytes = Vec::new();
         File::open(&self.path)?.read_to_end(&mut bytes)?;
-        let value = serde_json::from_slice(&bytes).map_err(|error| {
-            GithubError::Invalid(format!("review draft is malformed and was preserved: {error}"))
-        })?;
+        let value = serde_json::from_slice(&bytes)
+            .context("review draft is malformed and was preserved")?;
         Ok(Some(value))
     }
 

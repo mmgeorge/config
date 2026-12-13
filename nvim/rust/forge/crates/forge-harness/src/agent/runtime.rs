@@ -33,7 +33,7 @@ pub struct AgentRuntime {
 
 impl AgentRuntime {
     /// Always join the registry, even when the adapter reports a shutdown error.
-    async fn collect_child(&self) -> Result<(), String> {
+    async fn collect_child(&self) -> std::result::Result<(), String> {
         let fence = self.execution_registry.begin_orderly_shutdown().await;
         let native = self.provider.shutdown().await;
         let registry = self.execution_registry.close().await;
@@ -42,7 +42,7 @@ impl AgentRuntime {
             failures.push(format!("execution shutdown fence: {error}"));
         }
         if let Err(error) = native {
-            failures.push(format!("shutdown: {error}"));
+            failures.push(format!("provider shutdown: {error}"));
         }
         if let Err(error) = registry {
             failures.push(format!("execution collection: {error}"));
@@ -316,35 +316,58 @@ impl AgentRuntime {
             preserve_child_failure(&mut output, error);
         }
         // Settle native work and publish its final observations before child completion.
+        let mut initial_failure = None;
         let cleanup = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let (collection, observation_error) = events
                 .forward_until(&self, &owner, async {
                     let Err(first) = self.collect_child().await else {
-                        return (None, None);
+                        return None;
                     };
+                    initial_failure = Some(first);
                     // Closing a joined driver can return its original observation failure once.
                     // Recheck all owners before deciding that the child still holds a slot.
-                    let retained = self.collect_child().await.err();
-                    (Some(first), retained)
+                    self.collect_child().await.err()
                 })
                 .await;
-            let observation_error = observation_error.or(events.drain(&self, &owner).await.err());
-            (collection, observation_error)
+            let drain_error = events.drain(&self, &owner).await.err();
+            (collection, observation_error, drain_error)
         })
         .await;
-        let cleanup = match cleanup {
-            Ok(((first, retained), observation_error)) => {
+        let cleanup_error = match cleanup {
+            Ok((retained, observation_error, drain_error)) => {
                 if let Some(error) = observation_error {
                     preserve_child_failure(&mut output, error);
                 }
-                if let Some(first) = first
-                    && output.is_ok()
-                {
-                    output = Err(crate::error::HarnessError::Rejected(first));
+                if let Some(error) = drain_error {
+                    preserve_child_failure(&mut output, error);
                 }
-                Ok(retained.map(|_| "Child shutdown is still unconfirmed after retry.".to_owned()))
+                match (initial_failure, retained) {
+                    (Some(first), Some(retry)) => {
+                        if output.is_ok() {
+                            output = Err(crate::error::HarnessError::Rejected(first.clone()));
+                        }
+                        Some(format!(
+                            "Child shutdown is still unconfirmed after retry.\nInitial attempt: {first}\nRetry: {retry}"
+                        ))
+                    }
+                    (Some(first), None) => {
+                        preserve_child_failure(
+                            &mut output,
+                            crate::error::HarnessError::Rejected(format!(
+                                "Initial child shutdown failed: {first}"
+                            )),
+                        );
+                        None
+                    }
+                    (None, _) => None,
+                }
             }
-            Err(error) => Err(error),
+            Err(_) => Some(match initial_failure {
+                Some(first) => format!(
+                    "Child cleanup exceeded 30 seconds.\nInitial attempt: {first}"
+                ),
+                None => "child cleanup exceeded 30 seconds".to_owned(),
+            }),
         };
         let output = output.map(|mut output: ProviderCompletion| {
             if output.provider_session_id.is_none() {
@@ -352,10 +375,6 @@ impl AgentRuntime {
             }
             output
         });
-        let cleanup_error = match cleanup {
-            Ok(retained) => retained,
-            Err(_) => Some("child cleanup exceeded 30 seconds".to_owned()),
-        };
         let delivered = self
             .sender
             .send(AgentCommand::Completed {
@@ -454,13 +473,22 @@ fn preserve_child_failure(output: &mut Result<ProviderCompletion>, additional: c
         output,
         Err(crate::error::HarnessError::Rejected(format!("child failure is being recorded"))),
     );
-    *output = Err(match prior {
-        Ok(_) => additional,
-        Err(original) => {
-            let message =
-                format!("{original:#}; additional child observation failure: {additional:#}");
-            original.context(message)
+    let mut failure = prior.err();
+    retain_observation_failure(&mut failure, additional);
+    *output = Err(failure.expect("child failure was retained"));
+}
+
+/// Preserve the first failure's classification while retaining subsequent diagnostics.
+fn retain_observation_failure(
+    failure: &mut Option<crate::error::HarnessError>,
+    additional: crate::error::HarnessError,
+) {
+    *failure = Some(match failure.take() {
+        Some(original) => {
+            let diagnostic = crate::storage::error_message(&additional);
+            original.context(format!("Additional child failure: {diagnostic}"))
         }
+        None => additional,
     });
 }
 
@@ -542,11 +570,11 @@ impl ChildObservation {
                     match event {
                         Ok(Some(event)) => {
                             if let Err(error) = runtime.publish(owner, event).await {
-                                failure.get_or_insert(error);
+                                retain_observation_failure(&mut failure, error);
                             }
                         }
                         Ok(None) => {},
-                        Err(error) => { failure.get_or_insert(error); }
+                        Err(error) => retain_observation_failure(&mut failure, error),
                     }
                 }
             }
@@ -561,7 +589,7 @@ impl ChildObservation {
                 Ok(event) => {
                     self.observe(&event);
                     if let Err(error) = runtime.publish(owner, event).await {
-                        failure.get_or_insert(error);
+                        retain_observation_failure(&mut failure, error);
                     }
                 }
                 Err(crate::provider::events::EventDeliveryError::Empty) => break,
@@ -571,7 +599,7 @@ impl ChildObservation {
                 }
                 Err(error) => {
                     self.stream = None;
-                    failure.get_or_insert(child_delivery_error(error));
+                    retain_observation_failure(&mut failure, child_delivery_error(error));
                     break;
                 }
             }

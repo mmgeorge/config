@@ -34,7 +34,21 @@ impl TemporaryGenerationOperations {
             submit.release_utility_operation(self.submit.as_ref()),
             close.release_utility_operation(self.close.as_ref()),
         );
-        outcomes.0.and(outcomes.1).and(outcomes.2).and(outcomes.3)
+        let mut failures = [outcomes.0, outcomes.1, outcomes.2, outcomes.3]
+            .into_iter()
+            .filter_map(Result::err);
+        let Some(primary) = failures.next() else {
+            return Ok(());
+        };
+        let secondary: Vec<_> = failures.collect();
+        if secondary.is_empty() {
+            Err(primary)
+        } else {
+            Err(ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary,
+            })
+        }
     }
 }
 

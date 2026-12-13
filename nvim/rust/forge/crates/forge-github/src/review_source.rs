@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::error::{Result, ensure};
+use crate::error::{GithubError, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::model::GithubRepositoryId;

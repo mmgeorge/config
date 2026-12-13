@@ -1834,10 +1834,11 @@ impl ReadOnlyPlanReview {
                 design.parsed()?.proposed_calls.get(&reference.path),
             )
         };
+        let text = text.context("reference file is missing")?;
         let presentation = self.source.analysis.clone().run(|| {
             super::calls::present(
                 &reference.path,
-                text.context("reference file is missing")?,
+                text,
                 calls.map(Vec::as_slice).unwrap_or_default(),
             )
         })?;

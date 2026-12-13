@@ -151,29 +151,46 @@ impl OwnerShutdown {
                 }
             }
             ShutdownEvent::Recovered(result) => {
-                match *result {
+                let failure = match *result {
                     Ok((retained, Ok(()))) if self.attempt_count < 2 => {
                         drop(retained);
                         self.attempt_count += 1;
                         self.state =
                             ShutdownState::Collecting(ExchangeStop::for_shutdown(services));
+                        None
                     }
                     Ok((retained, Ok(()))) => {
                         self.state = ShutdownState::Settled {
                             _resources: retained,
-                        }
+                        };
+                        None
                     }
-                    Ok((retained, Err(_))) => {
+                    Ok((retained, Err(error))) => {
+                        tracing::warn!(error = %error, "shutdown recovery could not collect retained work");
                         self.state = ShutdownState::Blocked {
                             _resources: retained,
-                        }
+                        };
+                        Some(TransitionFailure::Domain(
+                            crate::error::HarnessError::from(error)
+                                .context("shutdown recovery could not collect retained work"),
+                        ))
                     }
-                    Err(_) => self.state = ShutdownState::Lost,
-                }
+                    Err(error) => {
+                        tracing::warn!(
+                            worker = %error.id(),
+                            cancelled = error.is_cancelled(),
+                            "shutdown recovery worker could not be joined"
+                        );
+                        self.state = ShutdownState::Lost;
+                        Some(TransitionFailure::Domain(
+                            shutdown_worker_failure("recovery", &error),
+                        ))
+                    }
+                };
                 ShutdownProgress {
                     events: Vec::new(),
                     input: None,
-                    failure: None,
+                    failure,
                 }
             }
             ShutdownEvent::Retired(result) => {
@@ -188,9 +205,16 @@ impl OwnerShutdown {
                         };
                         Some(TransitionFailure::Domain(error))
                     }
-                    Err(_) => {
+                    Err(error) => {
                         self.state = ShutdownState::Lost;
-                        Some(TransitionFailure::Uncertain)
+                        tracing::warn!(
+                            worker = %error.id(),
+                            cancelled = error.is_cancelled(),
+                            "shutdown retirement worker could not be joined"
+                        );
+                        Some(TransitionFailure::Domain(
+                            shutdown_worker_failure("retirement", &error),
+                        ))
                     }
                 };
                 ShutdownProgress {
@@ -229,6 +253,15 @@ impl OwnerShutdown {
             (retirement, result)
         })
     }
+}
+
+/// Identify a failed shutdown worker without exposing its panic payload.
+fn shutdown_worker_failure(phase: &str, error: &tokio::task::JoinError) -> crate::error::HarnessError {
+    let outcome = if error.is_cancelled() { "was cancelled" } else { "panicked" };
+    crate::error::HarnessError::Rejected(format!(
+        "shutdown {phase} worker {} {outcome}",
+        error.id()
+    ))
 }
 
 /// Preserve retained resources alongside the result of collecting their native work.

@@ -720,7 +720,10 @@ impl BackgroundManager {
                     self.prune_closed_presentation(&previous.session_id).await;
                 }
                 Err(error) => {
-                    cleanup_failure.get_or_insert(error);
+                    retain_background_failure(
+                        &mut cleanup_failure,
+                        error.context(format!("collect Background session {}", previous.session_id)),
+                    );
                 }
             }
         }
@@ -845,7 +848,10 @@ impl BackgroundManager {
         let mut tasks = self.tasks.lock().await;
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = result {
-                failure.get_or_insert_with(|| crate::error::HarnessError::from(error));
+                retain_background_failure(
+                    &mut failure,
+                    crate::error::HarnessError::from(error).context("join Background worker"),
+                );
             }
         }
         drop(tasks);
@@ -868,7 +874,10 @@ impl BackgroundManager {
                         .retain(|pending| !Arc::ptr_eq(pending, &runtime));
                 }
                 Err(error) => {
-                    failure.get_or_insert(error);
+                    retain_background_failure(
+                        &mut failure,
+                        error.context(format!("collect Background session {}", runtime.session_id)),
+                    );
                 }
             }
         }
@@ -876,11 +885,18 @@ impl BackgroundManager {
             Some(error) => Err(error),
             None => {
                 let traces = std::mem::take(&mut *self.trace.lock().await);
-                tokio::task::spawn_blocking(move || {
-                    for trace in traces.into_values() {
-                        trace.close()?;
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let mut failure = None;
+                    for (path, trace) in traces {
+                        if let Err(error) = trace.close() {
+                            retain_background_failure(
+                                &mut failure,
+                                crate::error::HarnessError::from(error)
+                                    .context(format!("collect Background trace for {}", path.display())),
+                            );
+                        }
                     }
-                    Ok::<_, forge_trace::TraceError>(())
+                    failure.map_or(Ok(()), Err)
                 })
                 .await
                 .context("collect Background trace writers")??;
@@ -1035,6 +1051,20 @@ impl BackgroundManager {
             }),
         })
     }
+}
+
+/// Keep the first failure's classification and add each failed cleanup to its diagnostic.
+fn retain_background_failure(
+    failure: &mut Option<crate::error::HarnessError>,
+    additional: crate::error::HarnessError,
+) {
+    *failure = Some(match failure.take() {
+        Some(primary) => {
+            let diagnostic = crate::storage::error_message(&additional);
+            primary.context(format!("Additional Background cleanup failure: {diagnostic}"))
+        }
+        None => additional,
+    });
 }
 
 /// Collect a retired Background owner's trace only after native execution cleanup succeeds.

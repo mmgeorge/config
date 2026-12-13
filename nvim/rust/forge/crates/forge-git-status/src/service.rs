@@ -266,12 +266,14 @@ impl StatusService {
             .reads
             .submit(1024 * 1024, move |cancellation| {
                 cancellation.check()?;
-                let result = crate::ignored::load(directory.as_deref(), &root)?;
-                cancellation.check()?;
+                let result = crate::ignored::load(directory.as_deref(), &root);
+                if result.is_ok() {
+                    cancellation.check()?;
+                }
                 Ok(result)
             })?
             .finish()
-            .await
+            .await?
     }
 
     /// Publishes all section and file headers without acquiring diff bodies or syntax trees.
@@ -465,19 +467,24 @@ impl StatusService {
                 filename.as_os_str().as_encoded_bytes().len(),
                 move |cancellation| {
                     cancellation.check()?;
-                    let parent = filename
-                        .parent()
-                        .context("local file has no parent")?
-                        .canonicalize()
-                        .context("resolve local file parent")?;
-                    let filename =
-                        parent.join(filename.file_name().context("local file has no name")?);
-                    cancellation.check()?;
-                    Ok((parent, filename))
+                    let result = (|| -> Result<_> {
+                        let parent = filename
+                            .parent()
+                            .context("local file has no parent")?
+                            .canonicalize()
+                            .context("resolve local file parent")?;
+                        let filename =
+                            parent.join(filename.file_name().context("local file has no name")?);
+                        Ok((parent, filename))
+                    })();
+                    if result.is_ok() {
+                        cancellation.check()?;
+                    }
+                    Ok(result)
                 },
             )?
             .finish()
-            .await?;
+            .await??;
         let repository = self
             .store
             .open(parent)
@@ -496,15 +503,19 @@ impl StatusService {
                 root.as_os_str().as_encoded_bytes().len(),
                 move |cancellation| {
                     cancellation.check()?;
-                    let root = root.canonicalize().context("resolve local diff worktree")?;
-                    Ok(filename
-                        .strip_prefix(root)
-                        .context("local file is outside resolved worktree")?
-                        .to_path_buf())
+                    Ok(root
+                        .canonicalize()
+                        .context("resolve local diff worktree")
+                        .and_then(|root| {
+                            filename
+                                .strip_prefix(root)
+                                .context("local file is outside resolved worktree")
+                                .map(Path::to_path_buf)
+                        }))
                 },
             )?
             .finish()
-            .await?;
+            .await??;
         let mut raw = Vec::new();
         for component in relative.components() {
             let std::path::Component::Normal(component) = component else {
@@ -710,7 +721,7 @@ impl StatusService {
             )
         };
         let intent = self.writer.prepare(repository, action).await?;
-        self.writer.submit(intent)
+        Ok(self.writer.submit(intent)?)
     }
 
     /// Produces one bounded body delivery. `more` requests another visible-demand turn.
@@ -1331,10 +1342,10 @@ impl StatusService {
                 .reads
                 .submit(retained, move |cancellation| {
                     cancellation.check()?;
-                    crate::ignored::update(&directory, &root, &expected, &private_path, ignored)
+                    Ok(crate::ignored::update(&directory, &root, &expected, &private_path, ignored))
                 })?
                 .finish()
-                .await?;
+                .await??;
             return Ok(StatusAction::Projection(
                 self.refresh(&input.document).await?,
             ));
@@ -1364,7 +1375,7 @@ impl StatusService {
                     .cloned()
                     .collect();
                 if !completed.is_empty() {
-                    crate::ignored::update(&directory, &root, &expected, &completed, ignore)?;
+                    crate::ignored::settle(&directory, &root, &expected, &completed, ignore)?;
                 }
                 Ok(())
             }))?;

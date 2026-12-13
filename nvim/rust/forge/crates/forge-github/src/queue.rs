@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::error::{Result, bail, ensure};
+use crate::error::{GithubError, Result, bail, ensure};
 use tokio::sync::oneshot;
 
 use crate::model::GithubRepositoryId;

@@ -102,6 +102,13 @@ pub enum TraceError {
     /// A preceding write failed; the original typed cause remains available.
     #[error("Harness trace writer failed: {0}")]
     WriterFailed(Arc<TraceError>),
+    /// Both operations failed while writing or clearing trace data.
+    #[error("{primary}\nAdditional trace failure: {secondary}")]
+    Combined {
+        #[source]
+        primary: Box<TraceError>,
+        secondary: Box<TraceError>,
+    },
 }
 
 impl TraceError {
@@ -112,6 +119,9 @@ impl TraceError {
                 true
             }
             Self::WriterFailed(source) => source.is_diagnostic(),
+            Self::Combined { primary, secondary } => {
+                primary.is_diagnostic() && secondary.is_diagnostic()
+            }
             Self::Closed | Self::Poisoned | Self::Panicked => false,
         }
     }
@@ -407,8 +417,7 @@ impl TraceWriter {
         self.admission.close()?;
         self.shared.closed.store(true, Ordering::Release);
         let result = self.control(Command::Close);
-        task.join().map_err(|_| TraceError::Panicked)?;
-        result
+        combine_trace_results(result, task.join().map_err(|_| TraceError::Panicked))
     }
 
     /// Wait for a control operation outside the record hot path.
@@ -602,12 +611,12 @@ impl Files {
                     continue;
                 }
                 Command::Flush(reply) => {
-                    let result = self.flush().and_then(|()| prior_failure(&failure));
+                    let result = combine_trace_results(prior_failure(&failure), self.flush());
                     let _ = reply.send(result);
                     continue;
                 }
                 Command::Close(reply) => {
-                    let result = self.flush().and_then(|()| prior_failure(&failure));
+                    let result = combine_trace_results(prior_failure(&failure), self.flush());
                     if let Err(error) = result {
                         let _ = writeln!(
                             std::io::stderr(),
@@ -669,11 +678,13 @@ impl Files {
         let file = open_global(&self.path)?;
         file.lock()
             .map_err(|source| io_error("lock trace clear", &self.path, source))?;
-        let result = file.set_len(0);
-        let unlocked = file.unlock();
-        result
-            .and(unlocked)
-            .map_err(|source| io_error("clear trace", &self.path, source))?;
+        let result = file
+            .set_len(0)
+            .map_err(|source| io_error("clear trace", &self.path, source));
+        let unlocked = file
+            .unlock()
+            .map_err(|source| io_error("unlock trace clear", &self.path, source));
+        combine_trace_results(result, unlocked)?;
         self.file = (self.level != LogLevel::None).then_some(file);
         if self.level == LogLevel::Trace {
             self.write_record(timestamp_ms(), "global", "trace.cleared", &())?;
@@ -700,7 +711,7 @@ impl Files {
         let unlocked = lock
             .unlock()
             .map_err(|source| io_error("unlock session trace", &path, source));
-        result.and(unlocked)
+        combine_trace_results(result, unlocked)
     }
 
     /// Decode owned metadata away from the provider event reducer.
@@ -732,13 +743,13 @@ impl Files {
             event: bounded_text(event),
             payload,
         };
-        let line = serde_json::to_vec(&record).map_err(TraceError::Encoding)?;
-        let global_result = if let Some(file) = self.file.as_mut() {
-            append_global(file, &self.path, &line)
-        } else {
-            Ok(())
-        };
-        detail_result.and(global_result)
+        let global_result = serde_json::to_vec(&record)
+            .map_err(TraceError::Encoding)
+            .and_then(|line| match self.file.as_mut() {
+                Some(file) => append_global(file, &self.path, &line),
+                None => Ok(()),
+            });
+        combine_trace_results(detail_result, global_result)
     }
 
     /// Rotate by rename so active readers retain their original detail segment.
@@ -766,7 +777,7 @@ impl Files {
         let unlocked = lock
             .unlock()
             .map_err(|source| io_error("unlock session trace", &path, source));
-        result.and(unlocked)
+        combine_trace_results(result, unlocked)
     }
 
     /// Publish diagnostic-only losses even when no subsequent record is accepted.
@@ -904,7 +915,18 @@ fn append_global(file: &mut File, path: &Path, line: &[u8]) -> TraceResult<()> {
     });
     let unlocked = file.unlock();
     let unlocked = unlocked.map_err(|source| io_error("unlock Harness trace", path, source));
-    result.and(unlocked)
+    combine_trace_results(result, unlocked)
+}
+
+/// Retain both causes when independently attempted trace operations fail.
+fn combine_trace_results(first: TraceResult<()>, second: TraceResult<()>) -> TraceResult<()> {
+    match (first, second) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(primary), Err(secondary)) => Err(TraceError::Combined {
+            primary: Box::new(primary),
+            secondary: Box::new(secondary),
+        }),
+    }
 }
 
 /// Emit bounded physical records while preserving an oversized logical JSON record losslessly.
@@ -1010,4 +1032,45 @@ pub(super) fn session_path(directory: &Path, session_id: &str) -> PathBuf {
         format!("_{}", hex::encode(session_id.as_bytes()))
     };
     directory.join("logs").join(format!("{name}.jsonl"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestStorage(PathBuf);
+
+    impl TraceStorage for TestStorage {
+        fn directory(&self) -> &Path {
+            &self.0
+        }
+
+        fn saved_level(&self) -> Option<LogLevel> {
+            None
+        }
+
+        fn save_level(&self, _: LogLevel) -> TraceResult<()> {
+            Ok(())
+        }
+    }
+
+    // The public writer owns its writable aggregate descriptor. Verify that both destination
+    // failures survive by providing a read-only descriptor at the internal filesystem boundary.
+    #[test]
+    fn report_both_trace_destination_failures() -> TraceResult<()> {
+        let root = tempfile::tempdir().unwrap();
+        let detail = session_path(root.path(), "session");
+        File::create(root.path().join("logs")).unwrap();
+        let mut files = Files::open(TestStorage(root.path().to_owned()))?;
+        files.file = Some(File::open(&files.path).unwrap());
+
+        let error = files.write_record(0, "session", "example", &()).unwrap_err();
+        assert!(error.is_diagnostic());
+        let TraceError::Combined { primary, secondary } = error else {
+            panic!("expected failures from both trace destinations");
+        };
+        assert!(matches!(*primary, TraceError::Io { path, .. } if path == detail));
+        assert!(matches!(*secondary, TraceError::Io { path, .. } if path == files.path));
+        Ok(())
+    }
 }

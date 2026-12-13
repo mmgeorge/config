@@ -67,26 +67,37 @@ impl RollbackEffect {
                     let objects = self.objects.clone();
                     let preview = tokio::task::spawn_blocking(move || {
                         let mut preview =
-                            RestorePreview::prepare(&objects, &workspace, &expected, &target)?;
+                            RestorePreview::prepare(&objects, &workspace, &expected, &target)
+                                .map_err(|error| {
+                                    preparation_failure("preparing the restore preview", &error)
+                                })?;
                         preview.exchange_ids = exchanges;
-                        preview.save(&objects)?;
-                        Ok::<_, crate::error::HarnessError>(preview)
+                        preview.save(&objects).map_err(|error| {
+                            preparation_failure("saving the restore preview", &error)
+                        })?;
+                        Ok::<_, RollbackFailure>(preview)
                     })
                     .await
-                    .map_err(|_| RollbackFailure::PreparationFailed)?
-                    .map_err(|_| RollbackFailure::PreparationFailed)?;
+                    .map_err(|error| {
+                        preparation_worker_failure("collecting the restore preview worker", error)
+                    })??;
                     (Some(preview), None)
                 }
                 RollbackWork::Reverse(journal) => {
                     let objects = self.objects.clone();
                     let preview = tokio::task::spawn_blocking(move || {
-                        let preview = journal.reverse(&objects)?;
-                        preview.save(&objects)?;
-                        Ok::<_, crate::error::HarnessError>(preview)
+                        let preview = journal.reverse(&objects).map_err(|error| {
+                            preparation_failure("preparing the reverse restore preview", &error)
+                        })?;
+                        preview.save(&objects).map_err(|error| {
+                            preparation_failure("saving the reverse restore preview", &error)
+                        })?;
+                        Ok::<_, RollbackFailure>(preview)
                     })
                     .await
-                    .map_err(|_| RollbackFailure::PreparationFailed)?
-                    .map_err(|_| RollbackFailure::PreparationFailed)?;
+                    .map_err(|error| {
+                        preparation_worker_failure("collecting the reverse restore preview worker", error)
+                    })??;
                     (Some(preview), None)
                 }
                 RollbackWork::Restore { preview, resume } => {
@@ -163,11 +174,11 @@ impl HarnessBroker {
                 let id = self
                     .store
                     .checkpoint_owner(&self.session.id, &selection.exchange_id)
-                    .map_err(|_| RollbackFailure::PreparationFailed)?;
+                    .map_err(|error| preparation_failure("finding the checkpoint owner", &error))?;
                 let history = self
                     .store
                     .list_exchange(&self.session.id)
-                    .map_err(|_| RollbackFailure::PreparationFailed)?;
+                    .map_err(|error| preparation_failure("loading rollback history", &error))?;
                 let position = history
                     .iter()
                     .position(|exchange| exchange.id == id)
@@ -186,15 +197,15 @@ impl HarnessBroker {
                     .collect();
                 self.store
                     .require_settled_exchange_tree(&self.session.id, &exchanges)
-                    .map_err(|_| RollbackFailure::PreparationFailed)?;
+                    .map_err(|error| preparation_failure("checking descendant settlement", &error))?;
                 // Applying rewinds the conversation after restoring files, so a rewind known to be
                 // impossible refuses the preview before the user confirms any restore.
                 crate::exchange::rollback::rewind_target(
                     &history,
                     position,
-                    &self
-                        .rewind_provider()
-                        .map_err(|_| RollbackFailure::PreparationFailed)?,
+                    &self.rewind_provider().map_err(|error| {
+                        preparation_failure("resolving the rewind provider", &error)
+                    })?,
                 )?;
                 use crate::storage::ExchangeCheckpointRole;
                 let (expected_exchange, expected_role) = history
@@ -215,7 +226,7 @@ impl HarnessBroker {
                 let expected = self
                     .store
                     .load_exchange_checkpoint(expected_exchange, expected_role)
-                    .map_err(|_| RollbackFailure::PreparationFailed)?
+                    .map_err(|error| preparation_failure("loading the expected checkpoint", &error))?
                     .ok_or(RollbackFailure::PreparationFailed)?;
                 let (target_exchange, target_role) = history[..position]
                     .iter()
@@ -235,7 +246,7 @@ impl HarnessBroker {
                 let target = self
                     .store
                     .load_exchange_checkpoint(target_exchange, target_role)
-                    .map_err(|_| RollbackFailure::PreparationFailed)?
+                    .map_err(|error| preparation_failure("loading the target checkpoint", &error))?
                     .ok_or(RollbackFailure::PreparationFailed)?;
                 if expected.session_id != self.session.id || target.session_id != self.session.id {
                     return Err(RollbackFailure::StaleAuthority);
@@ -401,5 +412,29 @@ impl HarnessBroker {
             .map_err(|error| RollbackFailure::Unsupported {
                 reason: crate::broker::display_error_chain(&error),
             })
+    }
+}
+
+/// Carry the cause through rollback's serializable failure boundary.
+fn preparation_failure(
+    operation: &str,
+    error: &(dyn std::error::Error + 'static),
+) -> RollbackFailure {
+    RollbackFailure::PreparationStepFailed {
+        operation: operation.to_owned(),
+        cause: crate::broker::display_error_chain(error),
+    }
+}
+
+/// Report why collection failed without forwarding the worker's panic payload.
+fn preparation_worker_failure(operation: &str, error: tokio::task::JoinError) -> RollbackFailure {
+    let cause = if error.is_cancelled() {
+        "worker was cancelled"
+    } else {
+        "worker panicked"
+    };
+    RollbackFailure::PreparationStepFailed {
+        operation: operation.to_owned(),
+        cause: cause.to_owned(),
     }
 }

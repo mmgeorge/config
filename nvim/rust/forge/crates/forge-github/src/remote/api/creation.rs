@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::error::{Context, Result, bail, ensure};
+use crate::error::{Context, GithubError, Result, bail, ensure};
 use forge_git::command::{CommandLimits, read_command};
 use serde::{Deserialize, Serialize};
 

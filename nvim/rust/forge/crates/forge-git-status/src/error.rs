@@ -32,6 +32,36 @@ pub enum StatusError {
     Contract(#[from] forge_buffer::ContractError),
     #[error("{0}")]
     Input(#[from] crate::protocol::StatusInputError),
+    /// Admission to a Git read failed.
+    #[error("{0}")]
+    ReadAdmission(#[from] forge_git::read_pool::ReadAdmissionError),
+    /// A Status operation exceeded its deadline.
+    #[error("{0}")]
+    Deadline(#[from] tokio::time::error::Elapsed),
+    /// A Status worker closed before returning its result.
+    #[error("{0}")]
+    Receive(#[from] tokio::sync::oneshot::error::RecvError),
+    /// A Status notification stream closed.
+    #[error("{0}")]
+    Watch(#[from] tokio::sync::watch::error::RecvError),
+    /// A local path lay outside the worktree.
+    #[error("{0}")]
+    PathPrefix(#[from] std::path::StripPrefixError),
+    /// A Status edit was invalid.
+    #[error("{0}")]
+    Edit(#[from] forge_diff::edit::EditError),
+    /// The remote tracking reference could not be resolved.
+    #[error("{0}")]
+    TrackingReference(#[from] gix::repository::branch_remote_tracking_ref_name::Error),
+    /// The saved configuration could not be parsed.
+    #[error("{0}")]
+    ConfigParse(#[from] jsonc_parser::errors::ParseError),
+    /// A private path store could not be locked.
+    #[error("{0}")]
+    FileLock(#[from] std::fs::TryLockError),
+    /// A source comparison failed.
+    #[error("{0}")]
+    Source(#[from] forge_syntax::source::SourceError),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
@@ -61,6 +91,48 @@ impl StatusError {
 impl From<forge_git::GitError> for StatusError {
     fn from(source: forge_git::GitError) -> Self {
         Self::Git(Box::new(source))
+    }
+}
+
+impl From<gix::reference::find::existing::Error> for StatusError {
+    fn from(source: gix::reference::find::existing::Error) -> Self {
+        forge_git::GitError::from(source).into()
+    }
+}
+
+impl From<gix::reference::find::Error> for StatusError {
+    fn from(source: gix::reference::find::Error) -> Self {
+        forge_git::GitError::from(source).into()
+    }
+}
+
+impl From<gix::object::find::existing::Error> for StatusError {
+    fn from(source: gix::object::find::existing::Error) -> Self {
+        forge_git::GitError::from(source).into()
+    }
+}
+
+impl From<gix::object::try_into::Error> for StatusError {
+    fn from(source: gix::object::try_into::Error) -> Self {
+        forge_git::GitError::from(source).into()
+    }
+}
+
+impl From<gix::objs::decode::Error> for StatusError {
+    fn from(source: gix::objs::decode::Error) -> Self {
+        forge_git::GitError::from(source).into()
+    }
+}
+
+impl From<gix::object::commit::Error> for StatusError {
+    fn from(source: gix::object::commit::Error) -> Self {
+        forge_git::GitError::from(source).into()
+    }
+}
+
+impl From<gix::hash::hasher::Error> for StatusError {
+    fn from(source: gix::hash::hasher::Error) -> Self {
+        forge_git::GitError::from(source).into()
     }
 }
 

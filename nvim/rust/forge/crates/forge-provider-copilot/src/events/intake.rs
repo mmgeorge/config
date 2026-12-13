@@ -65,7 +65,7 @@ pub(crate) struct SessionIntake {
     commands: mpsc::UnboundedSender<Command>,
     failure: watch::Receiver<Option<ObservationFailure>>,
     client: ClientGeneration,
-    task: Mutex<Option<JoinHandle<()>>>,
+    task: Mutex<Option<JoinHandle<Result<(), ProviderError>>>>,
     observation_times: ObservationTimes,
 }
 
@@ -187,12 +187,10 @@ impl SessionIntake {
                     }
                 }
             }.await;
-            let result = result.and(stream.close().await.map_err(|_| {
-                native_failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Transport,
-                )
-            }));
+            let cleanup = stream
+                .close()
+                .await
+                .map_err(crate::error::subscription_cleanup_failure);
             let current = match state {
                 IntakeState::Active {
                     context, sender, ..
@@ -203,9 +201,9 @@ impl SessionIntake {
                 IntakeState::Retained(context) => Some(context),
                 IntakeState::Unbound(_) => None,
             };
-            if let Err(error) = result {
-                let reason = match error {
-                    ProviderError::Observation(reason) => reason,
+            if let Some(error) = result.as_ref().err().or_else(|| cleanup.as_ref().err()) {
+                let reason = match error.primary_cause() {
+                    ProviderError::Observation(reason) => reason.clone(),
                     _ => ObservationFailure::Protocol,
                 };
                 native.fail(reason);
@@ -220,6 +218,13 @@ impl SessionIntake {
             }
             if let Some(reply) = closing {
                 let _ = reply.send(());
+            }
+            match (result, cleanup) {
+                (Err(primary), Err(cleanup)) => Err(forge_provider_runtime::error::with_cleanup(
+                    primary,
+                    vec![cleanup],
+                )),
+                (_, cleanup) => cleanup,
             }
         });
         Self {
@@ -281,14 +286,14 @@ impl SessionIntake {
         if self.commands.send(Command::Close { reply }).is_ok() {
             let _ = response.await;
         }
-        pending.await.map_err(|_error| {
+        let result = pending.await.map_err(|_error| {
             crate::error::native_failure(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Protocol,
             )
         })?;
         task.take();
-        Ok(())
+        result
     }
 
     /// Report whether the shared native transport has already been stopped.
@@ -712,7 +717,8 @@ mod tests {
                     "assistant.streaming_delta",
                     crate::test_peer::Empty {},
                 ))
-                .await?;
+                .await
+                .expect("the intake fixture retains its event receiver");
         }
         let mut receiver = intake.attach(Arc::new(Mutex::new(context))).await?;
         sender
@@ -721,12 +727,48 @@ mod tests {
                 "assistant.streaming_delta",
                 crate::test_peer::Empty {},
             ))
-            .await?;
+            .await
+            .expect("the intake fixture retains its event receiver");
         for id in ["first", "second", "third"] {
             assert_eq!(receiver.recv().await?.id, id);
         }
         intake.close().await?;
         Ok(())
+    }
+
+    /// Preserve both observation loss and an independent subscription reader failure.
+    #[tokio::test]
+    async fn close_retains_observation_and_subscription_collection_failures() {
+        let (read, _read_peer) = tokio::io::duplex(4096);
+        let (write, _write_peer) = tokio::io::duplex(4096);
+        let client = Client::from_streams(read, write, std::env::temp_dir()).unwrap();
+        let generation = ClientGeneration::new(client, None);
+        generation.fail(ObservationFailure::Disconnected);
+        let (_events, receiver) = mpsc::channel(1);
+        let (finished, completed) = oneshot::channel();
+        let producer = tokio::spawn(async move {
+            finished.send(()).unwrap();
+            panic!("subscription worker panic detail");
+        });
+        completed.await.unwrap();
+        let intake = SessionIntake::new(
+            SessionEventStream::fixture(receiver, producer),
+            generation,
+        );
+
+        let error = intake.close().await.unwrap_err();
+        let ProviderError::Combined { primary, secondary } = error else {
+            panic!("close lost the subscription collection failure");
+        };
+        assert!(matches!(
+            *primary,
+            ProviderError::Observation(ObservationFailure::Disconnected)
+        ));
+        assert_eq!(secondary.len(), 1);
+        assert_eq!(
+            secondary[0].message(),
+            Some("the Copilot subscription reader panicked during collection"),
+        );
     }
 
     /// Preserve concise reasoning as status-eligible summaries for streaming and snapshot delivery.

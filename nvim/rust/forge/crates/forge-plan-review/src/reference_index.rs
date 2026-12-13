@@ -16,7 +16,7 @@ pub fn build(
     };
     let mut resolver = DeclarationResolver::planned(workspace, design, baseline)?;
     resolver.discard_snapshot_originals();
-    PlanReferenceIndex::extract(design, baseline, resolver)
+    PlanReferenceIndex::extract(design, baseline, resolver).map_err(Into::into)
 }
 
 fn legacy(document: &PlanDocument, workspace: &std::path::Path) -> Result<PlanReferenceIndex> {

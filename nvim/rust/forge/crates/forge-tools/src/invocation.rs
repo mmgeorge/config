@@ -133,7 +133,9 @@ impl ToolRequest {
         if object.contains_key("operation") {
             return Err(LspDecodeError::OperationField);
         }
-        Query::deserialize(arguments)?.select(operation)
+        Query::deserialize(arguments)?
+            .select(operation)
+            .map_err(LspDecodeError::from)
     }
 
     /// Decode the two mutation shapes before the host authorizes their paths.

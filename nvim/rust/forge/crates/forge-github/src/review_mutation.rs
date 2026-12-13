@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, GithubError, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::queue::{RemoteCompletion, RemoteIntent, RemoteResource, RemoteScope};

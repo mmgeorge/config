@@ -87,39 +87,41 @@ impl SemInventory {
         let result = store
             .reads
             .submit(16 * 1024 * 1024, move |cancellation| {
-                let started = Instant::now();
-                let mut check = || {
-                    cancellation.check()?;
-                    check_owner()?;
-                    ensure!(
-                        started.elapsed() < Duration::from_secs(30),
-                        "Sem inventory exceeded 30 seconds"
-                    );
-                    Ok(())
-                };
-                let tracked = run(
-                    std::process::Command::new("sem")
-                        .args(["diff", "HEAD", "--format", "json", "--no-cosmetics", "-C"])
-                        .arg(&root),
-                    &mut check,
-                )?;
-                let tracked: Tracked = serde_json::from_slice(&tracked)
-                    .context("invalid Sem tracked inventory JSON")?;
-                let added = if untracked.is_empty() {
-                    Vec::new()
-                } else {
-                    let output = run(
+                Ok((|| -> Result<_> {
+                    let started = Instant::now();
+                    let mut check = || {
+                        cancellation.check()?;
+                        check_owner()?;
+                        ensure!(
+                            started.elapsed() < Duration::from_secs(30),
+                            "Sem inventory exceeded 30 seconds"
+                        );
+                        Ok(())
+                    };
+                    let tracked = run(
                         std::process::Command::new("sem")
-                            .args(["entities", "--format", "json"])
-                            .args(&untracked),
+                            .args(["diff", "HEAD", "--format", "json", "--no-cosmetics", "-C"])
+                            .arg(&root),
                         &mut check,
                     )?;
-                    decode_untracked(&output, &untracked)?
-                };
-                Self::normalize(&root, tracked.changes, added, status)
+                    let tracked: Tracked = serde_json::from_slice(&tracked)
+                        .context("invalid Sem tracked inventory JSON")?;
+                    let added = if untracked.is_empty() {
+                        Vec::new()
+                    } else {
+                        let output = run(
+                            std::process::Command::new("sem")
+                                .args(["entities", "--format", "json"])
+                                .args(&untracked),
+                            &mut check,
+                        )?;
+                        decode_untracked(&output, &untracked)?
+                    };
+                    Self::normalize(&root, tracked.changes, added, status)
+                })())
             })?
             .finish()
-            .await?;
+            .await??;
         ensure!(
             repository.generation() == generation,
             "Sem inventory was superseded by repository change"
@@ -244,7 +246,7 @@ fn inventory_path(root: &Path, filename: &str) -> Result<RepositoryPath> {
                 .all(|component| matches!(component, Component::Normal(_))),
             "Sem entity path must be worktree-relative or an absolute worktree path"
         );
-        return RepositoryPath::new(filename.into_bytes());
+        return Ok(RepositoryPath::new(filename.into_bytes())?);
     }
     let root = root
         .to_str()
@@ -259,22 +261,37 @@ fn inventory_path(root: &Path, filename: &str) -> Result<RepositoryPath> {
         filename.starts_with(&prefix)
     };
     ensure!(matches, "Sem entity is outside the resolved worktree");
-    RepositoryPath::new(filename.as_bytes()[prefix.len()..].to_vec())
+    Ok(RepositoryPath::new(filename.as_bytes()[prefix.len()..].to_vec())?)
 }
 
 fn run(
     command: &mut std::process::Command,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
+    let mut interruption = None;
     let output = read_command(
         command,
         CommandLimits {
             stderr_bytes: 64 * 1024,
             timeout: Duration::from_secs(30),
         },
-        check,
-    )
-    .context("Sem inventory failed, no fallback inventory engine is available")?;
+        || match check() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                interruption = Some(error);
+                Err(forge_git::GitError::Rejected("Sem inventory owner ended collection".into()))
+            }
+        },
+    );
+    let output = output
+        .map_err(|command| match interruption {
+            Some(source) => crate::error::WalkthroughError::InventoryInterrupted {
+                source: Box::new(source),
+                command: Box::new(command),
+            },
+            None => command.into(),
+        })
+        .context("Sem inventory failed, no fallback inventory engine is available")?;
     ensure!(
         output.status.success(),
         "Sem inventory failed: {}",

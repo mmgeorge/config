@@ -256,10 +256,10 @@ impl GitCheckpoint {
         let (record, _capture) = repositories
             .reads
             .submit(capture.input_bytes, move |cancellation| {
-                capture.run(&objects, cancellation)
+                Ok(capture.run(&objects, cancellation))
             })?
             .finish()
-            .await?;
+            .await??;
         Ok(record)
     }
 
@@ -312,7 +312,9 @@ impl GitCheckpoint {
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<CheckpointRecord> {
         check()?;
-        let signature = forge_git::checkpoint::signature(&self.workspace, &mut check)?;
+        let signature = run_git_capture(&mut check, |check| {
+            forge_git::checkpoint::signature(&self.workspace, check)
+        })?;
         let previous = self
             .cache
             .lock()
@@ -327,7 +329,9 @@ impl GitCheckpoint {
             check()?;
             return Ok(previous.record.clone());
         }
-        let inventory = forge_git::checkpoint::inventory(&self.workspace, &signature, &mut check)?;
+        let inventory = run_git_capture(&mut check, |check| {
+            forge_git::checkpoint::inventory(&self.workspace, &signature, check)
+        })?;
         let cache_dir = objects.git_storage().join("verified");
         let cache_path =
             cache_dir.join(crate::digest(self.workspace.as_os_str().as_encoded_bytes()));
@@ -509,13 +513,15 @@ impl GitCheckpoint {
             });
         }
         check()?;
-        let repository = forge_git::checkpoint::retain(
-            &self.workspace,
-            &objects.git_storage(),
-            inventory.tree.as_deref(),
-            git_files.values().map(|file| file.object_id.as_str()),
-            &mut check,
-        )?;
+        let repository = run_git_capture(&mut check, |check| {
+            forge_git::checkpoint::retain(
+                &self.workspace,
+                &objects.git_storage(),
+                inventory.tree.as_deref(),
+                git_files.values().map(|file| file.object_id.as_str()),
+                check,
+            )
+        })?;
         if !references.is_empty() || !prior_refs.is_empty() {
             fs::create_dir_all(&cache_dir)?;
             let mut temporary = tempfile::NamedTempFile::new_in(&cache_dir)?;
@@ -571,6 +577,28 @@ impl GitCheckpoint {
             .map_err(|_| crate::error::rejected!("checkpoint cache poisoned"))? = Some(Arc::new(cached));
         Ok(record)
     }
+}
+
+/// Stop the Git operation on a failed checkpoint check and retain both error types.
+fn run_git_capture<T>(
+    check: &mut impl FnMut() -> Result<()>,
+    run: impl FnOnce(&mut dyn FnMut() -> Result<(), forge_git::GitError>) -> Result<T, forge_git::GitError>,
+) -> Result<T> {
+    let mut interruption = None;
+    let result = run(&mut || match check() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            interruption = Some(error);
+            Err(forge_git::GitError::Rejected("checkpoint owner ended capture".into()))
+        }
+    });
+    result.map_err(|git| match interruption {
+        Some(source) => crate::error::CheckpointError::CaptureInterrupted {
+            source: Box::new(source),
+            git: Box::new(git),
+        },
+        None => git.into(),
+    })
 }
 
 fn checkpoint_scopes(repository: &RepositoryState) -> Result<Vec<MutationScope>> {
@@ -715,36 +743,38 @@ async fn checkpoint_source(
     let objects = objects.clone();
     reads
         .submit(input_bytes, move |cancellation| {
-            let before_content = match before_id.as_ref() {
-                Some(identity) => identity.read(&objects, &before_root)?,
-                None => Vec::new(),
-            };
-            cancellation.check()?;
-            let after_content = match after_id.as_ref() {
-                Some(identity) => identity.read(&objects, &after_root)?,
-                None => Vec::new(),
-            };
-            cancellation.check()?;
-            if before_content == after_content {
-                return Ok(CheckpointSource::IdenticalBytes);
-            }
-            let old = SourceVersion::new(before_content, Representation::Raw);
-            cancellation.check()?;
-            let new = SourceVersion::new(after_content, Representation::Raw);
-            match (old, new) {
-                (Ok(old), Ok(new)) => Ok(CheckpointSource::Text(SourcePair { old, new })),
-                (Err(SourceError::Binary), _) | (_, Err(SourceError::Binary)) => {
-                    Ok(CheckpointSource::Binary)
+            Ok((|| -> Result<_> {
+                let before_content = match before_id.as_ref() {
+                    Some(identity) => identity.read(&objects, &before_root)?,
+                    None => Vec::new(),
+                };
+                cancellation.check()?;
+                let after_content = match after_id.as_ref() {
+                    Some(identity) => identity.read(&objects, &after_root)?,
+                    None => Vec::new(),
+                };
+                cancellation.check()?;
+                if before_content == after_content {
+                    return Ok(CheckpointSource::IdenticalBytes);
                 }
-                (Err(SourceError::UnsupportedEncoding), _)
-                | (_, Err(SourceError::UnsupportedEncoding)) => {
-                    Ok(CheckpointSource::UnsupportedEncoding)
+                let old = SourceVersion::new(before_content, Representation::Raw);
+                cancellation.check()?;
+                let new = SourceVersion::new(after_content, Representation::Raw);
+                match (old, new) {
+                    (Ok(old), Ok(new)) => Ok(CheckpointSource::Text(SourcePair { old, new })),
+                    (Err(SourceError::Binary), _) | (_, Err(SourceError::Binary)) => {
+                        Ok(CheckpointSource::Binary)
+                    }
+                    (Err(SourceError::UnsupportedEncoding), _)
+                    | (_, Err(SourceError::UnsupportedEncoding)) => {
+                        Ok(CheckpointSource::UnsupportedEncoding)
+                    }
+                    (Err(error), _) | (_, Err(error)) => Err(error.into()),
                 }
-                (Err(error), _) | (_, Err(error)) => Err(error.into()),
-            }
+            })())
         })?
         .finish()
-        .await
+        .await?
 }
 
 struct RestoreWait {

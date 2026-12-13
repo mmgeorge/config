@@ -116,21 +116,23 @@ impl WalkthroughService {
             .store
             .reads
             .submit(0, move |cancellation| {
-                cancellation.check()?;
-                let path = root.join(".walkthrough.json");
-                let metadata = std::fs::symlink_metadata(&path)
-                    .context("Walkthrough artifact is unavailable")?;
-                ensure!(
-                    metadata.is_file() && !metadata.file_type().is_symlink(),
-                    "Walkthrough artifact must be a regular file"
-                );
-                let mut bytes = Vec::new();
-                std::fs::File::open(path)?.read_to_end(&mut bytes)?;
-                cancellation.check()?;
-                Artifact::parse(&bytes)
+                Ok((|| -> Result<_> {
+                    cancellation.check()?;
+                    let path = root.join(".walkthrough.json");
+                    let metadata = std::fs::symlink_metadata(&path)
+                        .context("Walkthrough artifact is unavailable")?;
+                    ensure!(
+                        metadata.is_file() && !metadata.file_type().is_symlink(),
+                        "Walkthrough artifact must be a regular file"
+                    );
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+                    cancellation.check()?;
+                    Artifact::parse(&bytes)
+                })())
             })?
             .finish()
-            .await?;
+            .await??;
         admission.check()?;
         let observation = repository.snapshot(&self.store).await?;
         let head = match &observation.head {

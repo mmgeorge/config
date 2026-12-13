@@ -85,6 +85,19 @@ fn read(path: &Path, key: &str) -> Result<IgnoredPathSet> {
     Ok(result)
 }
 
+/// Publish ignored path changes when a Git write settles.
+pub(crate) fn settle(
+    directory: &Path,
+    root: &Path,
+    expected: &IgnoredPathSet,
+    selected: &[RepositoryPath],
+    ignored: bool,
+) -> Result<(), forge_git::GitError> {
+    update(directory, root, expected, selected, ignored)
+        .map(|_| ())
+        .map_err(|error| forge_git::GitError::Io(std::io::Error::other(error)))
+}
+
 pub(crate) fn update(
     directory: &Path,
     root: &Path,

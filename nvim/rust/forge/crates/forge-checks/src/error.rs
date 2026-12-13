@@ -20,6 +20,15 @@ pub enum CheckError {
     ParseInt(#[from] std::num::ParseIntError),
     #[error("{0}")]
     TryFromInt(#[from] std::num::TryFromIntError),
+    /// A check adapter rejected the operation.
+    #[error("{0}")]
+    Adapter(#[from] crate::adapter::AdapterError),
+    /// The saved checks use an outdated format.
+    #[error("{0}")]
+    OutdatedFormat(#[from] crate::explicit::OutdatedChecksFormat),
+    /// A path lies outside the expected base.
+    #[error("{0}")]
+    StripPrefix(#[from] std::path::StripPrefixError),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.

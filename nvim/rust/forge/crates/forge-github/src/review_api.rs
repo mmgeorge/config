@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::error::{Result, ensure};
+use crate::error::{GithubError, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 mod record;

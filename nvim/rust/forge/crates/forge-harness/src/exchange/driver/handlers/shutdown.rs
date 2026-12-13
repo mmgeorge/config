@@ -37,6 +37,25 @@ impl ExchangeDriver {
         for event in progress.events {
             let _ = retain_publication(event, None, services, session_id, step);
         }
+        if let Some(failure) = progress.failure {
+            let reason = match failure {
+                TransitionFailure::Domain(error) => {
+                    crate::provider::lifecycle_error::display(&error)
+                }
+                failure => failure.to_string(),
+            };
+            let event = forge_protocol::message::SessionEvent::new(
+                session_id.clone(),
+                forge_protocol::contract::SessionEventName::ProviderEvent,
+                crate::exchange::notification::ProviderDiagnostic {
+                    code: Some("shutdown_failed"),
+                    text: &reason,
+                    data: None,
+                },
+            )
+            .expect("provider diagnostic is serializable");
+            let _ = retain_publication(event, None, services, session_id, step);
+        }
         WakeEnd::Finished
     }
 

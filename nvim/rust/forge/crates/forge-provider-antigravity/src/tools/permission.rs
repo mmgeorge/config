@@ -385,7 +385,8 @@ fn reported_paths<'tool>(
     let mut paths = BTreeSet::new();
     for location in tool.locations.iter().map(wire::Reported::checked) {
         for row in location.map_err(PermissionError::ToolLocations)? {
-            paths.insert(nonempty_path(&row.checked()?.path)?);
+            let row = row.checked().map_err(PermissionError::ToolLocations)?;
+            paths.insert(nonempty_path(&row.path)?);
         }
     }
     for location in input.locations.iter().flatten() {
@@ -393,7 +394,9 @@ fn reported_paths<'tool>(
     }
     for content in tool.content.iter().map(wire::Reported::checked) {
         for row in content.map_err(PermissionError::ToolContent)? {
-            if let wire::Block::Diff { path, .. } = row.checked()? {
+            if let wire::Block::Diff { path, .. } =
+                row.checked().map_err(PermissionError::ToolContent)?
+            {
                 paths.insert(nonempty_path(path)?);
             }
         }
