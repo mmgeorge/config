@@ -1,4 +1,4 @@
-use super::event_stream;
+use crate::events::stream;
 use anyhow::Context;
 use forge_provider_api::ProviderError;
 use std::sync::Arc;
@@ -252,7 +252,7 @@ impl CopilotTerminalMonitor {
         session: &std::sync::Arc<super::handle::CopilotSession>,
         publication: TerminalPublication,
     ) -> Self {
-        let event = event_stream::SessionEventStream::new(
+        let event = stream::SessionEventStream::new(
             session,
             |event| event.event_type == "session.background_tasks_changed",
             publication.owner.to_string(),
@@ -262,7 +262,7 @@ impl CopilotTerminalMonitor {
 
     /// Retain the reader inside the cooperative monitor until explicit collection joins both.
     fn from_stream(
-        mut event: event_stream::SessionEventStream,
+        mut event: stream::SessionEventStream,
         session: std::sync::Weak<github_copilot_sdk::session::Session>,
         publication: TerminalPublication,
     ) -> Self {
@@ -285,21 +285,21 @@ impl CopilotTerminalMonitor {
                         // Refresh once at attachment; refreshing on each notification would
                         // manufacture another notification and create a feedback loop.
                         if first {
-                            super::request::typed(
+                            crate::transport::request::typed(
                                 "session.tasks.refresh",
                                 session.rpc().tasks().refresh(),
                             )
                                 .await
                                 .context("refresh Copilot background terminals")?;
                         }
-                        let result = super::request::typed(
+                        let result = crate::transport::request::typed(
                             "session.tasks.list",
                             session.rpc().tasks().list(),
                         )
                             .await
                             .context("list Copilot background terminals")?;
                         Ok(crate::task::parse_snapshot(
-                            result.tasks.iter().map(crate::wire::fields),
+                            result.tasks.iter().map(crate::transport::wire::fields),
                         )
                         .map_err(|error| {
                             ProviderError::from(

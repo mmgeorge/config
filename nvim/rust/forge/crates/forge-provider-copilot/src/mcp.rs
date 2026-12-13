@@ -125,7 +125,7 @@ pub async fn exclude_unselected<'a>(
     let statuses = &session.events.mcp;
     let session = &session.inner;
     super::operation::wait(async {
-        let loaded = super::request::typed(
+        let loaded = crate::transport::request::typed(
             "session.mcp.listConfigured",
             session.rpc().mcp().list_configured(),
         )
@@ -134,7 +134,7 @@ pub async fn exclude_unselected<'a>(
         for server in loaded.servers.iter().filter(|server| {
             server.enabled && !selected.clone().any(|name| name == server.name.as_str())
         }) {
-            super::request::typed(
+            crate::transport::request::typed(
                 "session.mcp.disable",
                 session.rpc().mcp().disable(McpDisableRequest {
                     server_name: server.name.clone(),
@@ -145,7 +145,7 @@ pub async fn exclude_unselected<'a>(
                     format!("exclude unselected Copilot MCP server {}", server.name)
                 })?;
         }
-        let verified = super::request::typed(
+        let verified = crate::transport::request::typed(
             "session.mcp.listConfigured",
             session.rpc().mcp().list_configured(),
         )
@@ -195,7 +195,7 @@ pub fn start_selected(
                 let name = request.server_name.clone();
                 // The first poll runs inside the open operation, whose deadline must not bound a
                 // startup the native runtime already bounds; the request is awaited unwrapped.
-                let result = super::request::typed(
+                let result = crate::transport::request::typed(
                     "session.mcp.startServer",
                     session.rpc().mcp().start_server(request),
                 )
@@ -247,7 +247,7 @@ async fn verify_selected(
     let session = &binding.inner;
     // Startup can re-enable servers natively; enforce the selected set again before reading status.
     exclude_unselected(binding, selected.iter().map(String::as_str)).await?;
-    let verified = super::operation::wait(super::request::typed(
+    let verified = super::operation::wait(crate::transport::request::typed(
         "session.mcp.listConfigured",
         session.rpc().mcp().list_configured(),
     ))

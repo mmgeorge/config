@@ -109,7 +109,7 @@ pub(super) async fn token_credits(
             include_ephemeral: false,
             cursor: cursor.as_deref(),
         };
-        let reply = super::operation::wait(super::request::call(
+        let reply = super::operation::wait(crate::transport::request::call(
             client,
             "session.eventLog.read",
             Some(params),
@@ -124,18 +124,18 @@ pub(super) async fn token_credits(
             #[derive(Default, serde::Deserialize)]
             #[serde(default, rename_all = "camelCase")]
             struct ReceiptId<'a> {
-                #[serde(borrow, deserialize_with = "super::wire::optional")]
+                #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
                 accounting: Option<Accounting<'a>>,
-                #[serde(borrow, deserialize_with = "super::wire::optional")]
+                #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
                 api_call_id: Option<&'a str>,
             }
             #[derive(Default, serde::Deserialize)]
             #[serde(default, rename_all = "camelCase")]
             struct Accounting<'a> {
-                #[serde(borrow, deserialize_with = "super::wire::present")]
-                usage_id: Option<super::wire::TextField<'a>>,
+                #[serde(borrow, deserialize_with = "crate::transport::wire::present")]
+                usage_id: Option<crate::transport::wire::TextField<'a>>,
             }
-            let receipt: ReceiptId = super::wire::fields(&event.data);
+            let receipt: ReceiptId = crate::transport::wire::fields(&event.data);
             let identity = match receipt
                 .accounting
                 .and_then(|accounting| accounting.usage_id)
@@ -206,7 +206,7 @@ pub(super) async fn read(session: &Session) -> Result<Option<ProviderUsage>, Pro
     let metrics = session.rpc().usage();
     let (quota, metrics) = tokio::join!(
         read_quota(session),
-        super::operation::wait(super::request::typed(
+        super::operation::wait(crate::transport::request::typed(
             "session.usage.getMetrics",
             metrics.get_metrics(),
         )),
@@ -224,7 +224,7 @@ async fn read_quota(
     session: &Session,
 ) -> Result<(Option<SessionQuotaProjection>, Option<ProviderUsage>), ProviderError> {
     let quota = session.rpc().quota();
-    let projection = super::operation::wait(super::request::typed(
+    let projection = super::operation::wait(crate::transport::request::typed(
         "session.quota.refresh",
         quota.refresh(),
     ))
@@ -251,10 +251,10 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
 
     let client = session.client();
     // The generated SDK keeps the session's identity lookup private.
-    let session_identity: AccountIdentity = super::request::call(
+    let session_identity: AccountIdentity = crate::transport::request::call(
         client,
         "session.gitHubAuth.getCurrentAuthInfo",
-        Some(super::request::SessionRequest {
+        Some(crate::transport::request::SessionRequest {
             session_id: session.id().as_ref(),
         }),
     )
@@ -262,7 +262,7 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
     .ok()?
     .ok()?;
     let client_identity =
-        super::request::call::<Account>(client, "account.getCurrentAuth", Some(CurrentAuth {}))
+        crate::transport::request::call::<Account>(client, "account.getCurrentAuth", Some(CurrentAuth {}))
             .await
             .ok()?
             .ok()?
@@ -289,7 +289,7 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
         return None;
     }
     super::operation::check().ok()?;
-    super::request::typed("account.getQuota", client.rpc().account().get_quota())
+    crate::transport::request::typed("account.getQuota", client.rpc().account().get_quota())
         .await
         .ok()
 }

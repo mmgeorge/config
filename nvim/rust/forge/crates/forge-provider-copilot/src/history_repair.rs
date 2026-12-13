@@ -28,7 +28,7 @@ pub async fn repair(session: &super::handle::CopilotSession) -> Result<Option<Hi
         .take_while(|event| event.id != event_id)
         .map(|event| event.id.as_str())
         .collect::<Vec<_>>();
-    let result = super::request::typed(
+    let result = crate::transport::request::typed(
         "session.history.truncate",
         session.rpc().history().truncate(HistoryTruncateRequest { event_id }),
     )
@@ -83,9 +83,9 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
     let mut history = Vec::new();
     let mut seen_cursor = HashSet::new();
     loop {
-        let page = super::request::typed(
+        let page = crate::transport::request::typed(
             "session.eventLog.read",
-            session.rpc().event_log().read(super::request::history_page(cursor.clone())),
+            session.rpc().event_log().read(crate::transport::request::history_page(cursor.clone())),
         )
             .await
             .map_err(|error| {

@@ -1,7 +1,7 @@
 use super::AcpKind as ProviderKind;
-use super::permission::permission_reply;
-use super::tool_semantics::{ToolKind, normalize_descriptor};
-use super::wire;
+use crate::tools::permission::permission_reply;
+use crate::tools::{ToolKind, normalize_descriptor};
+use crate::events as wire;
 use super::{AcpConnectionError, AcpHandler};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -41,7 +41,7 @@ pub struct AcpSessionState {
     callback_work: Arc<RwLock<()>>,
     operation: RwLock<Option<ActiveOperation>>,
     output: Mutex<forge_provider_api::completion::ProviderCompletion>,
-    catalog: RwLock<super::wire::Catalog>,
+    catalog: RwLock<crate::events::Catalog>,
     mcp_server_names: OnceLock<Vec<String>>,
     capabilities: RwLock<
         Option<(
@@ -314,7 +314,7 @@ impl AcpSessionState {
     /// The evidence starts the turn. When it follows the publication of the turn's prompt, it
     /// also shows that the agent took that prompt, which [`PromptObservation::observed`] reports.
     ///
-    /// [`PromptObservation::observed`]: super::submission::PromptObservation::observed
+    /// [`PromptObservation::observed`]: crate::input::PromptObservation::observed
     pub(super) async fn observe_native_start(
         &self,
         observed_at_ms: i64,
@@ -835,7 +835,7 @@ impl AcpSessionState {
     pub(super) async fn finish_with_transcript(
         &self,
         outcome: forge_provider_api::turn::TurnOutcome,
-        transcript: Option<super::transcript::TranscriptCursor>,
+        transcript: Option<crate::events::transcript::TranscriptCursor>,
     ) -> Result<(), ProviderError> {
         if self.active.read().await.is_none() {
             self.finish_compaction().await;
@@ -869,7 +869,7 @@ impl AcpSessionState {
         &self,
         address: &TurnAddress,
         outcome: forge_provider_api::turn::TurnOutcome,
-        replies: Option<super::transcript::TranscriptReplies>,
+        replies: Option<crate::events::transcript::TranscriptReplies>,
     ) -> Result<(), ProviderError> {
         // The end of the turn settles every pending role, whatever the outcome. Harness hides an
         // interrupted response and keeps other prose, so a reply left unclassified at an
@@ -920,7 +920,7 @@ impl AcpSessionState {
         &self,
         address: &TurnAddress,
         mut response: AcpMessage,
-        split: super::transcript::TranscriptSplit,
+        split: crate::events::transcript::TranscriptSplit,
     ) -> Result<(), ProviderError> {
         response.text = split.first;
         self.emit(response.complete(MessageOutcome::Completed))
@@ -1012,7 +1012,7 @@ impl AcpSessionState {
         if !self.is_admitting() {
             return Ok(permission_reply(None));
         }
-        let Some(options) = super::permission::OncePermissionOptions::parse(&request.options)
+        let Some(options) = crate::tools::permission::OncePermissionOptions::parse(&request.options)
         else {
             return Ok(permission_reply(None));
         };
@@ -1078,13 +1078,13 @@ impl AcpSessionState {
             );
             let mcp_server_names = self.mcp_server_names.get().map_or(&[][..], Vec::as_slice);
             let Ok(request) =
-                super::permission::permission_request(self.kind, &tool, subject, mcp_server_names)
+                crate::tools::permission::permission_request(self.kind, &tool, subject, mcp_server_names)
             else {
                 return Ok(permission_reply(None));
             };
             let mounted_host_tool = mcp_server_names
                 .iter()
-                .any(|name| name == super::permission::HOST_TOOL_SERVER)
+                .any(|name| name == crate::tools::permission::HOST_TOOL_SERVER)
                 && !request.target_list.is_empty()
                 && request.target_list.iter().all(|target| {
                     matches!(
@@ -1786,7 +1786,7 @@ impl AcpHandler for AcpSessionState {
 }
 
 #[async_trait]
-impl super::submission::PromptObservation for AcpSessionState {
+impl crate::input::PromptObservation for AcpSessionState {
     fn published(&self) {
         self.prompt_delivery.send_if_modified(|delivery| {
             let first = *delivery == PromptDelivery::Unpublished;
@@ -1885,18 +1885,18 @@ impl AcpSessionState {
     }
 
     /// Get the current model and mode configuration.
-    pub(super) async fn catalog(&self) -> super::wire::Catalog {
+    pub(super) async fn catalog(&self) -> crate::events::Catalog {
         self.catalog.read().await.clone()
     }
 
     /// Install the opening session catalog.
-    pub(super) async fn update_catalog(&self, catalog: super::wire::Catalog) {
+    pub(super) async fn update_catalog(&self, catalog: crate::events::Catalog) {
         *self.catalog.write().await = catalog;
         self.publish_capabilities().await;
     }
 
     /// Replace only live controls, retaining the original model family snapshot.
-    pub(super) async fn update_options(&self, options: Vec<super::wire::ConfigOption>) {
+    pub(super) async fn update_options(&self, options: Vec<crate::events::ConfigOption>) {
         self.catalog.write().await.config_options = options;
         self.publish_capabilities().await;
     }

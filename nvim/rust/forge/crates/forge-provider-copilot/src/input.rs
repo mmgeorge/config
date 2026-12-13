@@ -276,7 +276,7 @@ mod tests {
             vec![response]
         });
         for case in ["rpc", "malformed", "success"] {
-            let reply = super::super::request::call(
+            let reply = crate::transport::request::call(
                 &client,
                 "session.send",
                 Some(Probe {

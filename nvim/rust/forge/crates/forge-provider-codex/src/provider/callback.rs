@@ -1,0 +1,230 @@
+//! Answer native tool and permission requests under their active invocation.
+
+use super::session::CodexBinding;
+use super::turn::NoticeParameters;
+use crate::error::failure;
+use crate::transport::protocol::NativeMessage;
+use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::permissions::{
+    PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
+};
+use forge_provider_api::session::PromptRequest;
+use serde::Deserialize;
+use std::sync::Arc;
+
+/// Name the host tool item a native callback gates.
+async fn callback_subject(
+    session: &CodexBinding,
+    request: &PromptRequest,
+    native_item_id: Option<&str>,
+) -> PermissionSubject {
+    let Some(native_item_id) = native_item_id else {
+        return PermissionSubject::Unattached;
+    };
+    let Some(turn_id) = request.scope.turn_id().ok() else {
+        return PermissionSubject::Unattached;
+    };
+    session
+        .normalization
+        .lock()
+        .await
+        .tool_item_id(&turn_id, native_item_id)
+        .map_or(PermissionSubject::Unattached, PermissionSubject::Tool)
+}
+
+pub(super) async fn handle_native_request(
+    session: &CodexBinding,
+    request: &Arc<PromptRequest>,
+    message: NativeMessage,
+) -> Result<(), ProviderError> {
+    let id = message
+        .id
+        .clone()
+        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+    let method = message.method.as_str();
+    let Ok(address) = crate::events::decode::NativeAddress::deserialize(&message.params) else {
+        return session.rpc.lock().await.reject_request(&id).await;
+    };
+    if session.is_fenced() || session.isolated {
+        return session.rpc.lock().await.reject_request(&id).await;
+    }
+    if session
+        .normalization
+        .lock()
+        .await
+        .validate_callback(&address, &request.scope)
+        .is_err()
+    {
+        return session.rpc.lock().await.reject_request(&id).await;
+    }
+    let response = match method {
+        "item/tool/call" => {
+            let request_call = crate::events::decode::DynamicToolCall::deserialize(message.params)
+                .map_err(|_| {
+                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                })?;
+            let mut call = crate::events::decode::dynamic_tool_call(request_call);
+            let name = call.name.as_str();
+            if !request.tools.iter().any(|tool| tool.name == name) {
+                // Codex registers its catalog once per thread, so the model can see tools this
+                // invocation rejects; the host explains which toolset or task enables them.
+                crate::events::decode::dynamic_tool_response(
+                    request.provider_tools.unavailable_reason(name),
+                    false,
+                )
+            } else {
+                let admission = request.permissions.before_tool(&request.scope).await;
+                // A stop revokes the host callback before the native turn can report its terminal.
+                if matches!(&admission, Err(ProviderError::Cancelled)) {
+                    return session.rpc.lock().await.reject_request(&id).await;
+                }
+                admission?;
+                let permission = PermissionRequest {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    provider: crate::REGISTRATION.identity(),
+                    subject: callback_subject(session, request, Some(call.id.as_str())).await,
+                    reason: None,
+                    target_list: vec![PermissionTarget::HostTool {
+                        name: name.to_owned(),
+                    }],
+                };
+                if let PermissionSubject::Tool(item) = &permission.subject {
+                    call.item_id = Some(item.clone());
+                }
+                let authorization = request
+                    .permissions
+                    .authorize(&request.scope, permission)
+                    .await;
+                match authorization {
+                    PermissionResponse::Allow => {
+                        if session.is_fenced() {
+                            return session.rpc.lock().await.reject_request(&id).await;
+                        }
+                        session.normalization.lock().await.replay_sensitive = true;
+                        let result = request
+                            .provider_tools
+                            .call_reply(&request.scope, call)
+                            .await;
+                        match result {
+                            // A refused host call reports `success: false` with its reason, so
+                            // Codex and the timeline show a failed call rather than a success.
+                            Ok(reply) => {
+                                let success = !reply.is_failure();
+                                crate::events::decode::dynamic_tool_response(reply.text, success)
+                            }
+                            Err(_) => crate::events::decode::dynamic_tool_response(
+                                "The requested tool could not be completed.".into(),
+                                false,
+                            ),
+                        }
+                    }
+                    PermissionResponse::Deny { reason } => crate::events::decode::dynamic_tool_response(
+                        reason.unwrap_or_else(|| "The requested tool was denied.".into()),
+                        false,
+                    ),
+                    PermissionResponse::Cancelled => crate::events::decode::dynamic_tool_response(
+                        "The requested tool was cancelled.".into(),
+                        false,
+                    ),
+                }
+            }
+        }
+        "item/commandExecution/requestApproval"
+        | "item/fileChange/requestApproval"
+        | "item/permissions/requestApproval"
+        | "mcpServer/elicitation/request" => {
+            let params = NoticeParameters::deserialize(&message.params).map_err(|_| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+            })?;
+            let subject = callback_subject(session, request, params.item_id).await;
+            let prepared = session
+                .approval_context
+                .prepare(&message, subject)
+                .map_err(|_| {
+                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                })?;
+            let decision = request
+                .permissions
+                .authorize(&request.scope, prepared.request.clone())
+                .await;
+            if session.is_fenced() {
+                return session.rpc.lock().await.reject_request(&id).await;
+            }
+            // Codex reports the item declined after both `decline` and `cancel`, and its decline
+            // reply carries no reason, so the declined item would otherwise report a generic
+            // denial to the user, also for an approval that a stop of the turn cancelled.
+            let refusal = match &decision {
+                PermissionResponse::Deny {
+                    reason: Some(reason),
+                } => forge_provider_api::SanitizedMessage::new(reason.as_str())
+                    .ok()
+                    .map(|reason| crate::events::normalization::ApprovalRefusal::Denied { reason }),
+                PermissionResponse::Cancelled => {
+                    Some(crate::events::normalization::ApprovalRefusal::Cancelled)
+                }
+                PermissionResponse::Allow | PermissionResponse::Deny { reason: None } => None,
+            };
+            if let Some(refusal) = refusal
+                && let Some(native_item_id) = params.item_id
+                && let Some(turn_id) = request.scope.turn_id().ok()
+            {
+                session.normalization.lock().await.approval_refusal_record(
+                    &turn_id,
+                    native_item_id,
+                    refusal,
+                );
+            }
+            prepared.validate().map_err(|_| {
+                ProviderError::from(
+                    ProviderFailure::new(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::ResourceConflict,
+                    )
+                    .at_phase(
+                        forge_provider_api::ProviderPhase::Observation,
+                        forge_provider_api::FailureDisposition::Uncertain,
+                    ),
+                )
+            })?;
+            // Codex turns a decline into "rejected by user" for the model, so a Harness policy
+            // refusal would read as the user's and its permitted route would never reach the
+            // model. A developer message queued into the running turn carries the real answer.
+            if let PermissionResponse::Deny {
+                reason: Some(reason),
+            } = &decision
+                && let Some(thread) = params
+                    .thread_id
+                    .and_then(|thread| forge_provider_api::ProviderSessionId::try_from(thread).ok())
+            {
+                let rpc = session.rpc.lock().await;
+                // Best effort: the declined item still shows the reason to the user, and a
+                // runtime that refuses the message must not turn the decline into a failure.
+                let _ = session
+                    .turn_context
+                    .lock()
+                    .await
+                    .deliver(&rpc, &thread, &[declined_call_note(reason)], || {})
+                    .await;
+            }
+            crate::tools::approval::codex_response(&message, &decision)
+        }
+        _ => {
+            return Err(failure(
+                ProviderOperation::TurnStart,
+                ProviderFailureKind::Protocol,
+            ));
+        }
+    };
+    if session.is_fenced() {
+        return session.rpc.lock().await.reject_request(&id).await;
+    }
+    session.rpc.lock().await.respond(&id, response).await
+}
+
+/// Explain a declined approval to the model, which Codex tells only that the user rejected it.
+fn declined_call_note(reason: &str) -> String {
+    format!(
+        "Codex reports the tool call it just declined as \"rejected by user\". Harness answered that approval request, and this is its answer: {reason}"
+    )
+}

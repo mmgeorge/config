@@ -80,7 +80,7 @@ impl CompactionMonitor {
         turn_event: Arc<CopilotTurnEvent>,
         harness_session_id: String,
     ) -> Self {
-        let subscription = super::event_stream::SessionEventStream::new(
+        let subscription = crate::events::stream::SessionEventStream::new(
             session,
             |event| {
                 matches!(
@@ -101,7 +101,7 @@ impl CompactionMonitor {
 
     /// Own subscription delivery and collection independently of the native session handle.
     fn from_stream(
-        mut subscription: super::event_stream::SessionEventStream,
+        mut subscription: crate::events::stream::SessionEventStream,
         thread_id: String,
         subscription_state: CompactionSubscription,
         _turn_event: Arc<CopilotTurnEvent>,
@@ -134,7 +134,7 @@ impl CompactionMonitor {
                     }
                     let event_thread = thread_id.as_str();
                     let mut state = subscription_state.state.lock().await;
-                    let update = super::decode::decode_compaction(
+                    let update = crate::events::decode::decode_compaction(
                         &event,
                         sink.scope().thread_id().clone().as_str(),
                         state.get(event_thread),

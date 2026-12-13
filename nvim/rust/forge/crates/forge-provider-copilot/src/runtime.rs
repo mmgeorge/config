@@ -428,7 +428,7 @@ pub(crate) async fn validate_version(
             .unwrap_or_else(|| "SDK-managed Copilot".into()),
         semver::Version::new(1, 0, 103),
     );
-    let status = super::operation::wait(super::request::call::<Status>(
+    let status = super::operation::wait(crate::transport::request::call::<Status>(
         client,
         "status.get",
         None::<()>,

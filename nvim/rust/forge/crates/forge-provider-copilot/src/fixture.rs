@@ -151,8 +151,8 @@ pub(super) fn tool(
     tool_call_id: &str,
     name: &str,
     arguments: Option<impl Serialize>,
-) -> crate::wire::ToolRequest {
-    crate::wire::ToolRequest {
+) -> crate::transport::wire::ToolRequest {
+    crate::transport::wire::ToolRequest {
         tool_call_id: Some(tool_call_id.into()),
         name: Some(name.into()),
         arguments: crate::test_peer::encode(arguments),

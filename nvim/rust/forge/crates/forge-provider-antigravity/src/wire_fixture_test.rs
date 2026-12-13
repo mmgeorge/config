@@ -1,9 +1,9 @@
 //! Verify private submission ordering, native terminal evidence and callback withdrawal.
 
-use super::{AcpConnection, AcpHandler, AcpLaunch, submission::AcpSubmission};
+use super::{AcpConnection, AcpHandler, AcpLaunch, input::AcpSubmission};
 use crate::support::peer::{Empty, RequestId, call, reply};
 use crate::support::{FixtureReceipt, InMemoryPeer, wire_peer_handler};
-use crate::wire::ClientRequest;
+use crate::events::ClientRequest;
 use agent_client_protocol::schema::v1::RequestPermissionResponse;
 use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, RequestPermissionOutcome};
 use async_trait::async_trait;
@@ -15,10 +15,10 @@ fn prompt(text: &str) -> PromptRequest {
     PromptRequest::new("fixture", vec![text.into()])
 }
 
-fn permission_callback(id: &str) -> crate::wire::Permission {
-    crate::wire::Permission {
+fn permission_callback(id: &str) -> crate::events::Permission {
+    crate::events::Permission {
         session_id: id.into(),
-        tool_call: crate::wire::Tool::default(),
+        tool_call: crate::events::Tool::default(),
         options: Vec::new(),
     }
 }
@@ -87,10 +87,10 @@ impl WireFixture {
 
     async fn ready(&self) -> Result<(), ProviderError> {
         self.connection
-            .request("initialize", super::wire::Initialize::default())
+            .request("initialize", crate::events::Initialize::default())
             .await
             .map_err(|error| {
-                crate::native_error::acp(error, forge_provider_api::ProviderOperation::ThreadOpen)
+                crate::error::acp(error, forge_provider_api::ProviderOperation::ThreadOpen)
             })?;
         self.connection
             .request(
@@ -99,7 +99,7 @@ impl WireFixture {
             )
             .await
             .map_err(|error| {
-                crate::native_error::acp(error, forge_provider_api::ProviderOperation::ThreadOpen)
+                crate::error::acp(error, forge_provider_api::ProviderOperation::ThreadOpen)
             })?;
         Ok(())
     }
@@ -270,7 +270,7 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
 async fn chained_steers_are_each_accepted_by_the_previous_reply() {
     let fixture = WireFixture::start("steering_split").await.unwrap();
     fixture.ready().await.unwrap();
-    let cancellation = super::connection::PromptCancellation::default();
+    let cancellation = crate::transport::PromptCancellation::default();
     let submit = |kind, text, signal| {
         fixture.connection.submit(
             kind,
@@ -325,7 +325,7 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
     assert_eq!(
         second_end
             .usage()
-            .map(super::response::NativePromptUsage::tokens),
+            .map(crate::transport::response::NativePromptUsage::tokens),
         Some(forge_provider_api::usage::TokenUsage {
             input: Some(28775),
             cached_input: Some(12485),
@@ -368,7 +368,7 @@ async fn pre_dispatch_cancellation_keeps_prompts_and_steers_off_the_wire() {
         (AcpSubmission::Steer, "steer"),
     ] {
         let receipt = FixtureReceipt::named(text);
-        let cancellation = super::connection::PromptCancellation::default();
+        let cancellation = crate::transport::PromptCancellation::default();
         cancellation.stop();
         let error = fixture
             .connection
@@ -405,7 +405,7 @@ async fn pre_dispatch_cancellation_keeps_prompts_and_steers_off_the_wire() {
 async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer() {
     let fixture = WireFixture::start("cancel_multiple").await.unwrap();
     fixture.ready().await.unwrap();
-    let cancellation = super::connection::PromptCancellation::default();
+    let cancellation = crate::transport::PromptCancellation::default();
     let original_receipt = FixtureReceipt::named("original");
     let steer_receipt = FixtureReceipt::named("pending-steer");
     let original = fixture.connection.submit(
@@ -452,11 +452,11 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
     let (original, steer) = tokio::join!(original, steer);
     assert_eq!(
         original.unwrap().outcome(),
-        super::response::PromptOutcome::Cancelled,
+        crate::transport::response::PromptOutcome::Cancelled,
     );
     assert_eq!(
         steer.unwrap().outcome(),
-        super::response::PromptOutcome::Cancelled,
+        crate::transport::response::PromptOutcome::Cancelled,
     );
     assert!(original_receipt.state.lock().unwrap().accepted);
     assert!(steer_receipt.state.lock().unwrap().accepted);
@@ -515,14 +515,14 @@ impl AcpHandler for PendingPermissionCallbacks {
                 let _drop_notice = CallbackDropNotice(&self.withdrawn_dropped);
                 self.withdrawn_started.notify_one();
                 self.withdrawn_release.notified().await;
-                Ok(super::permission::permission_reply(Some(
+                Ok(crate::tools::permission::permission_reply(Some(
                     "withdrawn-choice",
                 )))
             }
             "unrelated" => {
                 self.unrelated_started.notify_one();
                 self.unrelated_release.notified().await;
-                Ok(super::permission::permission_reply(Some("fixture-choice")))
+                Ok(crate::tools::permission::permission_reply(Some("fixture-choice")))
             }
             _ => panic!("unexpected permission callback"),
         }
@@ -587,7 +587,7 @@ async fn wire_permission_cancellation_drops_only_the_withdrawn_callback() {
     .await
     .unwrap();
     connection
-        .request("initialize", super::wire::Initialize::default())
+        .request("initialize", crate::events::Initialize::default())
         .await
         .unwrap();
     connection

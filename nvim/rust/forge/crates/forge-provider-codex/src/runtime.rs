@@ -1,4 +1,4 @@
-use super::connection::CodexConnection;
+use crate::transport::connection::CodexConnection;
 use anyhow::{Context, Result};
 use forge_process::process;
 use forge_provider_api::{ProviderError, error::RuntimeLaunchFailure};
@@ -80,7 +80,7 @@ impl Drop for DiagnosticReader {
 
 struct CodexAppServer {
     child: Box<dyn ChildWrapper>,
-    models: super::rpc::ModelCatalog,
+    models: crate::transport::rpc::ModelCatalog,
     endpoint: String,
     diagnostics: DiagnosticReader,
 }
@@ -115,7 +115,7 @@ enum ServerSource {
     Managed(Vec<String>),
     Local {
         port: std::num::NonZeroU16,
-        models: super::rpc::ModelCatalog,
+        models: crate::transport::rpc::ModelCatalog,
     },
 }
 
@@ -163,7 +163,7 @@ impl CodexRuntime {
     }
 
     /// Check whether the app-server that owns this socket can still hold native threads.
-    pub(super) async fn owns_connection(&self, rpc: &super::rpc::NativeRpc) -> Result<bool> {
+    pub(super) async fn owns_connection(&self, rpc: &crate::transport::rpc::NativeRpc) -> Result<bool> {
         if let ServerSource::Local { models, .. } = &self.source {
             return Ok(
                 !self.closed.load(Ordering::Acquire) && models.same_runtime(rpc.model_catalog())
@@ -181,7 +181,7 @@ impl CodexRuntime {
     /// Open an inspection socket on the exact running app-server without starting a replacement.
     pub(super) async fn connect_for_usage(
         &self,
-        rpc: &super::rpc::NativeRpc,
+        rpc: &crate::transport::rpc::NativeRpc,
     ) -> Result<Option<CodexConnection>> {
         if matches!(self.source, ServerSource::Local { .. }) {
             if !self.owns_connection(rpc).await? {
@@ -238,7 +238,7 @@ impl CodexRuntime {
             .map(|server| server.endpoint.clone())
             .context("shared Codex app-server did not retain its endpoint")?;
         loop {
-            super::operations::check().map_err(anyhow::Error::from)?;
+            crate::operation::check().map_err(anyhow::Error::from)?;
             let result = CodexConnection::connect(&endpoint)
                 .await
                 .map_err(anyhow::Error::from);

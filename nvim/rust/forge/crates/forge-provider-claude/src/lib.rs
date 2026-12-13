@@ -7,16 +7,13 @@
 mod registration;
 pub use registration::REGISTRATION;
 
-mod conversation;
-mod host_tools;
 mod process;
 mod profile;
 mod provider;
 mod recovery;
 mod session;
-mod tool_targets;
+mod tools;
 mod transport;
-mod wire;
 
 pub use process::{ClaudeCommand, ClaudeLauncher};
 pub use provider::ClaudeProvider;

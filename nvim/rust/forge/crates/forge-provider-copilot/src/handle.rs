@@ -26,7 +26,7 @@ pub struct CopilotClient {
 
 pub struct CopilotSession {
     pub(crate) inner: Arc<github_copilot_sdk::session::Session>,
-    pub(crate) events: super::intake::SessionIntake,
+    pub(crate) events: crate::events::intake::SessionIntake,
     pub(crate) generation: super::client_generation::ClientGeneration,
     pub(crate) instructions:
         Arc<std::sync::Mutex<forge_provider_runtime::instructions::InstructionTracker>>,
@@ -85,7 +85,7 @@ impl CopilotClient {
 
     pub async fn models(&self) -> Result<Vec<ProviderModel>, ProviderError> {
         let result: Result<Vec<ProviderModel>> = async {
-            let models = super::request::typed("models.list", self.inner.list_models())
+            let models = crate::transport::request::typed("models.list", self.inner.list_models())
                 .await
                 .context("list Copilot models")?;
             let mut models: Vec<_> = models
@@ -106,7 +106,7 @@ impl CopilotClient {
     }
     pub async fn discover_mcp(&self, workspace: &str) -> Result<Vec<McpDefinition>, ProviderError> {
         let result: Result<Vec<McpDefinition>> = async {
-            let discovery = super::request::typed(
+            let discovery = crate::transport::request::typed(
                 "mcp.discover",
                 self.inner.rpc().mcp().discover(McpDiscoverRequest {
                     include_effective_source: Some(true),
@@ -155,7 +155,7 @@ impl CopilotClient {
     ) -> Result<String, ProviderError> {
         let result: Result<String> = async {
             super::operation::dispatch_for(forge_provider_api::ProviderOperation::ThreadFork)?;
-            Ok(super::request::typed(
+            Ok(crate::transport::request::typed(
                 "sessions.fork",
                 self.inner.rpc().sessions().fork(SessionsForkRequest {
                     name: None,
@@ -190,7 +190,7 @@ impl CopilotClient {
             checkpoint,
             ProviderOperation::ThreadFork,
             |cursor| async move {
-                super::request::typed(
+                crate::transport::request::typed(
                     "sessions.readPersistedEvents",
                     self.inner.rpc().sessions().read_persisted_events(SessionsReadPersistedEventsRequest {
                         session_id: SessionId::new(session_id),
@@ -215,12 +215,12 @@ impl CopilotSession {
         operation: ProviderOperation,
     ) -> Result<Option<ForkCut>, ProviderError> {
         resolve_fork_cut(checkpoint, operation, |cursor| async move {
-            super::request::typed(
+            crate::transport::request::typed(
                 "session.eventLog.read",
                 self.inner.rpc().event_log().read(EventLogReadRequest {
                     direction: Some(EventsReadDirection::Forward),
                     max: Some(100),
-                    ..super::request::history_page(cursor)
+                    ..crate::transport::request::history_page(cursor)
                 }),
             )
                 .await
@@ -282,7 +282,7 @@ impl CopilotSession {
             // Keep cleanup ownership until the runtime supplies a CollectedClient witness.
             return intake.and_then(|()| self.generation.ensure_healthy());
         }
-        let native = super::request::typed("session.disconnect", self.inner.disconnect())
+        let native = crate::transport::request::typed("session.disconnect", self.inner.disconnect())
             .await
             .map_err(|error| {
                 transport_failure(
@@ -306,7 +306,7 @@ impl CopilotSession {
         message: String,
         prompt: String,
     ) -> Result<Withdrawal, ProviderError> {
-        let response = super::request::typed(
+        let response = crate::transport::request::typed(
             "session.queue.withdrawMessage",
             self.inner.rpc().queue().withdraw_message(QueueWithdrawMessageRequest {
                 message_id: message,
@@ -337,7 +337,7 @@ impl CopilotSession {
     /// Interrupt foreground generation while preserving independently owned shell tasks.
     pub async fn abort(&self) -> Result<(), ProviderError> {
         self.ensure_healthy()?;
-        let result = super::request::typed(
+        let result = crate::transport::request::typed(
             "session.abort",
             self.inner.rpc().abort(AbortRequest::default()),
         )
@@ -375,14 +375,14 @@ impl CopilotSession {
     pub async fn get_todos(&self) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
         self.ensure_healthy()?;
         let operation = ProviderOperation::GetTodos;
-        let snapshot = super::operation::wait(super::request::typed(
+        let snapshot = super::operation::wait(crate::transport::request::typed(
             "session.plan.readSqlTodosWithDependencies",
             self.inner.rpc().plan().read_sql_todos_with_dependencies(),
         )
         )
         .await?
         .map_err(|error| transport_failure(operation, &error))?;
-        super::decode::todos(snapshot.rows)
+        crate::events::decode::todos(snapshot.rows)
             .ok_or_else(|| native_failure(operation, ProviderFailureKind::Protocol))
     }
 
@@ -391,7 +391,7 @@ impl CopilotSession {
         &self,
     ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
-        let inventory = crate::task::parse_snapshot(tasks.tasks.iter().map(crate::wire::fields))
+        let inventory = crate::task::parse_snapshot(tasks.tasks.iter().map(crate::transport::wire::fields))
             .map_err(|error| {
                 forge_provider_api::ProviderFailure::terminal_inventory(
                     forge_provider_api::ProviderOperation::TerminalList,
@@ -404,12 +404,12 @@ impl CopilotSession {
     /// Refresh native liveness before reading task rows for display or cancellation.
     async fn native_terminal_tasks(&self) -> Result<TaskList, ProviderError> {
         self.ensure_healthy()?;
-        super::request::typed("session.tasks.refresh", self.inner.rpc().tasks().refresh())
+        crate::transport::request::typed("session.tasks.refresh", self.inner.rpc().tasks().refresh())
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TerminalList, &error)
             })?;
-        super::request::typed("session.tasks.list", self.inner.rpc().tasks().list())
+        crate::transport::request::typed("session.tasks.list", self.inner.rpc().tasks().list())
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TerminalList, &error)
@@ -420,7 +420,7 @@ impl CopilotSession {
     pub async fn terminate_all(&self) -> Result<(), ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
         let identities =
-            crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::wire::fields))
+            crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::transport::wire::fields))
                 .map_err(|error| {
                     forge_provider_api::ProviderFailure::terminal_inventory(
                         forge_provider_api::ProviderOperation::TerminalTerminate,
@@ -448,7 +448,7 @@ impl CopilotSession {
         effort: Option<String>,
         context: Option<&str>,
     ) -> Result<(), ProviderError> {
-        super::request::typed(
+        crate::transport::request::typed(
             "session.model.switchTo",
             self.inner.set_model(model, Some(model_options(effort, context)?)),
         )
@@ -470,7 +470,7 @@ impl CopilotSession {
         context: Option<&str>,
     ) -> Result<(), ProviderError> {
         let options = model_options(effort, context)?;
-        let result = super::request::typed(
+        let result = crate::transport::request::typed(
             "session.model.switchTo",
             self.inner.rpc().model().switch_to(ModelSwitchToRequest {
                 model_id: model.to_owned(),
@@ -491,7 +491,7 @@ impl CopilotSession {
     }
     pub async fn skills(&self) -> Result<Vec<SkillDefinition>, ProviderError> {
         let result: Result<Vec<SkillDefinition>> = async {
-            let skill_list = super::request::typed(
+            let skill_list = crate::transport::request::typed(
                 "session.skills.list",
                 self.inner.rpc().skills().list(),
             )
@@ -553,7 +553,7 @@ impl CopilotSession {
                 FailureDisposition::Unchanged,
             )),
             result = async {
-                match super::request::typed(
+                match crate::transport::request::typed(
                     "session.metadata.getContextAttribution",
                     metadata.get_context_attribution(),
                 )
@@ -579,7 +579,7 @@ impl CopilotSession {
     ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
         const OPERATION: ProviderOperation = ProviderOperation::Inspect;
         context.check_admission(OPERATION)?;
-        let reply = super::request::typed(
+        let reply = crate::transport::request::typed(
             "session.metadata.contextInfo",
             self.inner.rpc().metadata().context_info(MetadataContextInfoRequest {
                 output_token_limit: 0,
@@ -605,10 +605,10 @@ impl CopilotSession {
         let mcp = rpc.mcp();
         let metadata = rpc.metadata();
         let (tools, attribution) = tokio::join!(
-            super::request::typed("session.mcp.listTools", mcp.list_tools(McpListToolsRequest {
+            crate::transport::request::typed("session.mcp.listTools", mcp.list_tools(McpListToolsRequest {
                 server_name: row.name.clone()
             })),
-            super::request::typed(
+            crate::transport::request::typed(
                 "session.metadata.getContextAttribution",
                 metadata.get_context_attribution(),
             )
@@ -649,7 +649,7 @@ impl CopilotSession {
         let result: Result<()> = async {
             let inventory = self.native_terminal_tasks().await?;
             let identities = crate::task::copilot_task_identities(
-                inventory.tasks.iter().map(crate::wire::fields),
+                inventory.tasks.iter().map(crate::transport::wire::fields),
             )
             .map_err(|error| {
                 ProviderError::from(forge_provider_api::ProviderFailure::terminal_inventory(
@@ -664,7 +664,7 @@ impl CopilotSession {
             super::operation::dispatch_for(
                 forge_provider_api::ProviderOperation::TerminalTerminate,
             )?;
-            let result = super::request::typed(
+            let result = crate::transport::request::typed(
                 "session.tasks.cancel",
                 self.inner.rpc().tasks().cancel(github_copilot_sdk::rpc::TasksCancelRequest { id: id.into() }),
             )
@@ -688,12 +688,12 @@ impl CopilotSession {
     }
     /// Capture a durable event anchor before sending, independently of process-local cursors.
     pub async fn delivery_boundary(&self) -> Result<(String, Option<String>), ProviderError> {
-        let tail = super::request::typed("session.eventLog.tail", self.inner.rpc().event_log().tail())
+        let tail = crate::transport::request::typed("session.eventLog.tail", self.inner.rpc().event_log().tail())
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TurnStart, &error)
             })?;
-        let history = super::request::typed(
+        let history = crate::transport::request::typed(
             "session.eventLog.read",
             self.inner.rpc().event_log().read(EventLogReadRequest {
                 agent_ids: None,
@@ -737,7 +737,7 @@ impl CopilotSession {
             let mut last_event = None;
             let mut seen = HashSet::new();
             loop {
-                let history = super::request::typed(
+                let history = crate::transport::request::typed(
                     "session.eventLog.read",
                     self.inner.rpc().event_log().read(EventLogReadRequest {
                         agent_ids: None,
@@ -764,7 +764,7 @@ impl CopilotSession {
                     anyhow::ensure!(
                         !found
                             && event.id == event_id
-                            && super::wire::fields::<super::wire::Identity>(&event.data).message_id
+                            && crate::transport::wire::fields::<crate::transport::wire::Identity>(&event.data).message_id
                                 == Some(message_id.as_str()),
                         "Copilot retraction would remove another input"
                     );
@@ -784,7 +784,7 @@ impl CopilotSession {
                 "Copilot retraction history boundary changed"
             );
             super::operation::dispatch_for(forge_provider_api::ProviderOperation::InputRetract)?;
-            let result = super::request::typed(
+            let result = crate::transport::request::typed(
                 "session.history.truncate",
                 self.inner.rpc().history().truncate(HistoryTruncateRequest { event_id }),
             )
@@ -819,7 +819,7 @@ impl CopilotSession {
             return Ok(());
         };
         super::operation::dispatch_for(OPERATION)?;
-        let result = super::request::typed(
+        let result = crate::transport::request::typed(
             "session.history.truncate",
             self.inner.rpc().history().truncate(HistoryTruncateRequest { event_id }),
         )
@@ -855,7 +855,7 @@ impl CopilotSession {
         let mut past_checkpoint = after.is_none();
         let mut seen = HashSet::new();
         loop {
-            let history = super::request::typed(
+            let history = crate::transport::request::typed(
                 "session.eventLog.read",
                 self.inner.rpc().event_log().read(EventLogReadRequest {
                     agent_ids: None,
@@ -923,7 +923,7 @@ impl CopilotSession {
             completed_at_ms: None,
             result,
         };
-        match super::request::typed(
+        match crate::transport::request::typed(
             "session.history.compact",
             self.inner.rpc().history().compact(),
         )
@@ -960,7 +960,7 @@ impl CopilotSession {
         let result: Result<()> = async {
             let mut stage = "inspect Copilot skill selection";
             super::operation::wait(async {
-                let loaded = super::request::typed(
+                let loaded = crate::transport::request::typed(
                     "session.skills.list",
                     self.inner.rpc().skills().list(),
                 )
@@ -972,7 +972,7 @@ impl CopilotSession {
                             .iter()
                             .any(|wanted| wanted.name == skill.name && wanted.enabled)
                 }) {
-                    super::request::typed(
+                    crate::transport::request::typed(
                         "session.skills.disable",
                         self.inner.rpc().skills().disable(SkillsDisableRequest {
                             name: skill.name.clone(),
@@ -984,7 +984,7 @@ impl CopilotSession {
                         })?;
                 }
                 stage = "verify Copilot skill selection";
-                let loaded = super::request::typed(
+                let loaded = crate::transport::request::typed(
                     "session.skills.list",
                     self.inner.rpc().skills().list(),
                 )

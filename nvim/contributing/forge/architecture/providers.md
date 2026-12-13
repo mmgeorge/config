@@ -4,6 +4,23 @@ Each provider reports identities, phases, tools, and failures differently, and a
 
 [Harness](harness.md) covers the session lifecycle, [Permissions](permissions.md) covers approvals, and [Provider configuration](provider-configuration.md) covers settings, resources, and models. Input delivery is in [Provider submissions](../provider-submissions.md).
 
+## Native adapter layout
+
+Start in the adapter's `src/provider.rs` for the provider contract and state shared across operations. Follow the matching module under `src/provider/` for the operation itself. For example, `open.rs` establishes a binding, `prompt.rs` starts a turn, `steer.rs` addresses a running turn, and `interrupt.rs` handles Stop. An adapter implements only the operations its protocol supports.
+
+Use these entry points to compare how adapters deliver and interrupt turns.
+
+| Adapter | Initial turn | Steering | Stop | Shared input |
+| --- | --- | --- | --- | --- |
+| Codex | [provider/prompt.rs](../../../rust/forge/crates/forge-provider-codex/src/provider/prompt.rs) | [provider/steer.rs](../../../rust/forge/crates/forge-provider-codex/src/provider/steer.rs) | [provider/interrupt.rs](../../../rust/forge/crates/forge-provider-codex/src/provider/interrupt.rs) | [provider/input.rs](../../../rust/forge/crates/forge-provider-codex/src/provider/input.rs) |
+| Copilot | [provider/prompt.rs](../../../rust/forge/crates/forge-provider-copilot/src/provider/prompt.rs) | [provider/steer.rs](../../../rust/forge/crates/forge-provider-copilot/src/provider/steer.rs) | [provider/interrupt.rs](../../../rust/forge/crates/forge-provider-copilot/src/provider/interrupt.rs) | [input.rs](../../../rust/forge/crates/forge-provider-copilot/src/input.rs) |
+| Claude | [provider/prompt.rs](../../../rust/forge/crates/forge-provider-claude/src/provider/prompt.rs) | [provider/steer.rs](../../../rust/forge/crates/forge-provider-claude/src/provider/steer.rs) | [provider/interrupt.rs](../../../rust/forge/crates/forge-provider-claude/src/provider/interrupt.rs) | [provider/input.rs](../../../rust/forge/crates/forge-provider-claude/src/provider/input.rs) |
+| Antigravity | [provider/prompt.rs](../../../rust/forge/crates/forge-provider-antigravity/src/provider/prompt.rs) | [provider/steer.rs](../../../rust/forge/crates/forge-provider-antigravity/src/provider/steer.rs) | [provider/interrupt.rs](../../../rust/forge/crates/forge-provider-antigravity/src/provider/interrupt.rs) | [input.rs](../../../rust/forge/crates/forge-provider-antigravity/src/input.rs) |
+
+The `transport/` modules own native requests and connections. The `events/` modules translate observations, and `tools/` handles tool and permission callbacks. Claude keeps its decoder under `session/events/` because it updates the running session as it reads frames.
+
+Session state, input dispatch and recovery stay with the adapter that owns the native evidence. The shared `forge-provider-runtime` turn runner retains the worker, collects its resources and publishes the terminal result. The mock provider follows the same public contract through scripted responses.
+
 ## Transport ownership
 
 The registered factories launch the configured native command. An embedding caller can supply transport resources directly while the adapter still owns protocol negotiation, event translation and turn settlement.
@@ -513,7 +530,7 @@ Copilot acknowledges `session.send` before it begins the message's turn, and an 
 
 Cancellation before native dispatch keeps its typed result through host admission and collection. The execution owner captures the prevented submission and attempt identities before starting asynchronous collection. The collection result retains that proof even if completion removes the live attempt, so a matching configuration replacement remains authorized. A newer cancellation fence rejects an older replacement.
 
-Codex callbacks run outside the socket reader, so an LSP lookup or approval cannot block steering or cancellation. Steering targets the exact active invocation. Codex reports a steer's consumption as a `userMessage` item whose `clientId` matches the `clientUserMessageId` sent on `turn/steer`; [`record_pending_input` in Codex 0.164.0](https://github.com/openai/codex/blob/rust-v0.164.0/codex-rs/core/src/hook_runtime.rs#L673) passes that ID into the recorded user prompt, and `forge-provider-codex/src/normalization.rs` publishes the item with its submission ID. Shared Harness owns continuation after child completion and admits a continuation under the same exchange with a fresh turn identity after native settlement and host commit. Adapters never schedule autonomous continuation or reopen settled work.
+Codex callbacks run outside the socket reader, so an LSP lookup or approval cannot block steering or cancellation. Steering targets the exact active invocation. Codex reports a steer's consumption as a `userMessage` item whose `clientId` matches the `clientUserMessageId` sent on `turn/steer`; [`record_pending_input` in Codex 0.164.0](https://github.com/openai/codex/blob/rust-v0.164.0/codex-rs/core/src/hook_runtime.rs#L673) passes that ID into the recorded user prompt, and `forge-provider-codex/src/events/normalization.rs` publishes the item with its submission ID. Shared Harness owns continuation after child completion and admits a continuation under the same exchange with a fresh turn identity after native settlement and host commit. Adapters never schedule autonomous continuation or reopen settled work.
 
 Codex socket intake and notification dispatch retain incoming frames without an aggregate byte ceiling. Control replies can reach their waiters while tool notifications await consumption. Shared host queues and the Copilot adapter use the explicitly selected 4096-frame capacity; the Copilot SDK subscription is configured to the same capacity for both new and resumed sessions. Observation failures retain their normalized category through execution failure and stream closure.
 

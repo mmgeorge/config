@@ -43,7 +43,7 @@ pub struct SessionOptions {
     pub system_message: String,
     pub resources: SessionResources,
     pub tools: Vec<ControlToolDefinition>,
-    pub native_callbacks: Option<Arc<dyn super::provider::NativeCallbackRouter>>,
+    pub native_callbacks: Option<Arc<dyn crate::provider::callbacks::NativeCallbackRouter>>,
 }
 
 /// Create or resume through the SDK while host callbacks retain policy and tools.
@@ -89,18 +89,18 @@ pub async fn open(
         };
         let skill_directories = options.resources.skill_directories.clone();
         let reasoning_effort = options.reasoning_effort.clone();
-        let callbacks: Arc<dyn super::provider::NativeCallbackRouter> = options
+        let callbacks: Arc<dyn crate::provider::callbacks::NativeCallbackRouter> = options
             .native_callbacks
             .clone()
-            .unwrap_or_else(|| Arc::new(super::provider::NoopNativeCallbacks));
-        let mut tool_list = super::control::tool_list(options.tools, callbacks.clone());
+            .unwrap_or_else(|| Arc::new(crate::provider::callbacks::NoopNativeCallbacks));
+        let mut tool_list = crate::tools::control::tool_list(options.tools, callbacks.clone());
         if !options.isolated_text
             && let Some(shell) = callbacks.shell()
         {
             shell
                 .prepare(shell_client, options.workspace.clone(), &native_id)
                 .await?;
-            tool_list.extend(super::shell_tools::tools(shell));
+            tool_list.extend(crate::tools::shell_tools::tools(shell));
         }
         let system_message = SystemMessageConfig::new()
             .with_mode(if options.isolated_text {
@@ -113,9 +113,9 @@ pub async fn open(
             if options.isolated_text {
                 Arc::new(github_copilot_sdk::handler::DenyAllHandler)
             } else {
-                super::permission::handler(callbacks.clone())
+                crate::tools::permissions::handler(callbacks.clone())
             };
-        let checkpoint_hooks = super::permission::checkpoint_hooks(callbacks);
+        let checkpoint_hooks = crate::tools::permissions::checkpoint_hooks(callbacks);
         super::operation::check()?;
         let (method, prepared) = if let Some(session_id) = options.session_id.as_deref() {
             let mut config = ResumeSessionConfig::new(SessionId::new(session_id));
@@ -247,15 +247,15 @@ pub async fn open(
                     .context("prepare Copilot session")?,
             )
         };
-        let mut events = super::event_stream::SessionEventStream::from_subscription(
+        let mut events = crate::events::stream::SessionEventStream::from_subscription(
             prepared.subscribe(),
             native_id,
             |_| true,
             correlation_id.to_owned(),
-            super::event_stream::StartupState::Pending,
+            crate::events::stream::StartupState::Pending,
             generation.clone(),
         );
-        let start = || super::request::typed(method, prepared.start());
+        let start = || crate::transport::request::typed(method, prepared.start());
         let started = async {
             super::operation::dispatch()?;
             start()
@@ -274,8 +274,8 @@ pub async fn open(
         }
         .await;
         events.finish_startup(match &started {
-            Ok(_) => super::event_stream::StartupOutcome::Started,
-            Err(_) => super::event_stream::StartupOutcome::Failed,
+            Ok(_) => crate::events::stream::StartupOutcome::Started,
+            Err(_) => crate::events::stream::StartupOutcome::Failed,
         });
         let session = match started {
             Ok(session) => session,
@@ -301,7 +301,7 @@ pub async fn open(
         };
         let mut session = super::handle::CopilotSession {
             inner: Arc::new(session),
-            events: super::intake::SessionIntake::new(events, generation.clone()),
+            events: crate::events::intake::SessionIntake::new(events, generation.clone()),
             generation,
             instructions: Default::default(),
             disabled_instruction_sources: Default::default(),
@@ -378,7 +378,7 @@ pub(super) async fn confirm_isolated_instructions(
         skip_custom_instructions: Some(true),
         ..Default::default()
     };
-    let result = super::request::typed(
+    let result = crate::transport::request::typed(
         "session.options.update",
         session.inner.rpc().options().update(patch),
     )

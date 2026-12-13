@@ -720,7 +720,7 @@ impl CopilotTurnEvent {
         {
             state.produced_output = true;
         }
-        let identity: super::wire::Identity = super::wire::fields(&event.data);
+        let identity: crate::transport::wire::Identity = crate::transport::wire::fields(&event.data);
         let envelope_root = event.agent_id.is_none() && identity.parent_tool_call_id.is_none();
         let lifecycle = matches!(
             event.event_type.as_str(),

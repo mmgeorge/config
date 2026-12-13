@@ -1,7 +1,7 @@
 use super::AcpKind as ProviderKind;
-use super::connection::PromptCancellation;
+use crate::transport::PromptCancellation;
 use super::session::AcpSessionState;
-use super::wire::{self, Catalog, Choice, ConfigOption, Handshake};
+use crate::events::{self as wire, Catalog, Choice, ConfigOption, Handshake};
 use super::{AcpConnection, AcpConnectionError, AcpLaunch};
 use agent_client_protocol::schema::v1 as acp;
 use anyhow::{Context, Result, ensure};
@@ -43,7 +43,7 @@ pub(super) enum ConfigurationOutcome {
 
 /// Own the connection, negotiated capabilities, and native session configuration.
 pub struct AcpConversation {
-    usage_launch: Option<super::connection::AcpUsageLaunch>,
+    usage_launch: Option<crate::transport::AcpUsageLaunch>,
     usage_plan: Option<String>,
     id: String,
     transport: AcpConnection,
@@ -82,7 +82,7 @@ impl AcpConversation {
             let mut servers = Vec::new();
             if let Some(endpoint) = &options.control_endpoint {
                 servers.push(super::resources::http_server(
-                    super::permission::HOST_TOOL_SERVER,
+                    crate::tools::permission::HOST_TOOL_SERVER,
                     &endpoint.url,
                     &endpoint.headers,
                 ));
@@ -171,7 +171,7 @@ impl AcpConversation {
             Ok((id, initialized, initial_model, instructions, usage_plan)) => Ok(Self {
                 usage_launch,
                 usage_plan,
-                transcript: profile.and_then(|profile| super::transcript::path(profile, &id)),
+                transcript: profile.and_then(|profile| crate::events::transcript::path(profile, &id)),
                 id,
                 transport,
                 state,
@@ -184,7 +184,7 @@ impl AcpConversation {
                     Ok(cause) => cause,
                     Err(error) => match error.downcast::<AcpConnectionError>() {
                         Ok(source) => {
-                            crate::native_error::acp(source, ProviderOperation::ThreadOpen)
+                            crate::error::acp(source, ProviderOperation::ThreadOpen)
                         }
                         Err(_) => ProviderError::failure(
                             ProviderOperation::ThreadOpen,
@@ -198,7 +198,7 @@ impl AcpConversation {
                     Ok(()) => Err(cause),
                     Err(cleanup) => Err(ProviderError::PreparationCleanup {
                         cause: Box::new(cause),
-                        cleanup: Box::new(crate::native_error::acp(
+                        cleanup: Box::new(crate::error::acp(
                             cleanup,
                             forge_provider_api::ProviderOperation::ThreadOpen,
                         )),
@@ -209,7 +209,7 @@ impl AcpConversation {
     }
 
     /// Get the quota launch associated with the authenticated conversation.
-    pub(super) fn usage_launch(&self) -> Option<&super::connection::AcpUsageLaunch> {
+    pub(super) fn usage_launch(&self) -> Option<&crate::transport::AcpUsageLaunch> {
         self.usage_launch.as_ref()
     }
 
@@ -224,8 +224,8 @@ impl AcpConversation {
     }
 
     /// Observe the CLI's transcript from the point before this invocation starts.
-    pub(super) async fn transcript_cursor(&self) -> Option<super::transcript::TranscriptCursor> {
-        super::transcript::TranscriptCursor::capture(self.transcript.as_deref()?).await
+    pub(super) async fn transcript_cursor(&self) -> Option<crate::events::transcript::TranscriptCursor> {
+        crate::events::transcript::TranscriptCursor::capture(self.transcript.as_deref()?).await
     }
 
     /// Report the native adapter version from the initialization handshake.
@@ -262,16 +262,16 @@ impl AcpConversation {
     /// `acceptance` fires at that point.
     pub(super) async fn submit(
         &self,
-        method: super::submission::AcpSubmission,
+        method: crate::input::AcpSubmission,
         parameter: acp::PromptRequest,
         receipt: Option<Arc<dyn forge_provider_api::submission::InputReceipt>>,
         dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
-        cancellation: Option<&super::connection::PromptCancellation>,
-        acceptance: Option<super::submission::AcceptanceSignal>,
-    ) -> Result<super::response::NativePromptEnd, ProviderError> {
-        let observation: Option<&dyn super::submission::PromptObservation> = match method {
-            super::submission::AcpSubmission::Prompt => Some(self.state.as_ref()),
-            super::submission::AcpSubmission::Steer => None,
+        cancellation: Option<&crate::transport::PromptCancellation>,
+        acceptance: Option<crate::input::AcceptanceSignal>,
+    ) -> Result<crate::transport::response::NativePromptEnd, ProviderError> {
+        let observation: Option<&dyn crate::input::PromptObservation> = match method {
+            crate::input::AcpSubmission::Prompt => Some(self.state.as_ref()),
+            crate::input::AcpSubmission::Steer => None,
         };
         self.transport
             .submit(
@@ -295,7 +295,7 @@ impl AcpConversation {
             )
             .await
             .map_err(|error| {
-                crate::native_error::acp(error, forge_provider_api::ProviderOperation::ThreadClose)
+                crate::error::acp(error, forge_provider_api::ProviderOperation::ThreadClose)
             })
     }
 
@@ -303,19 +303,19 @@ impl AcpConversation {
     pub(super) fn prompt_end(
         &self,
         input: &forge_provider_api::CoveredInput,
-    ) -> Option<super::response::NativePromptEnd> {
+    ) -> Option<crate::transport::response::NativePromptEnd> {
         self.transport.prompt_end(input)
     }
 
     /// Interrupt this conversation while retaining the outstanding prompt's terminal response.
     pub(super) fn cancel(
         &self,
-        cancellation: &super::connection::PromptCancellation,
+        cancellation: &crate::transport::PromptCancellation,
     ) -> Result<(), ProviderError> {
         cancellation
             .notify(&self.transport, &self.id)
             .map_err(|error| {
-                crate::native_error::acp(
+                crate::error::acp(
                     error,
                     forge_provider_api::ProviderOperation::TurnInterrupt,
                 )
@@ -609,7 +609,7 @@ pub(super) async fn initialize(
     let initialized = transport
         .request_initialization(wire::Initialize::default())
         .await
-        .map_err(|source| crate::native_error::acp(source, operation))?
+        .map_err(|source| crate::error::acp(source, operation))?
         .map_err(|_| ProviderError::failure(operation, ProviderFailureKind::Protocol))?;
     validate_initialization(requirement, operation, &initialized)?;
     Ok(initialized)
@@ -622,7 +622,7 @@ pub(super) fn launch_failure(
     error: AcpConnectionError,
 ) -> ProviderError {
     let AcpConnectionError::Process { source, .. } = error else {
-        return crate::native_error::acp(error, operation);
+        return crate::error::acp(error, operation);
     };
     let failure = match source.kind() {
         std::io::ErrorKind::NotFound => RuntimeLaunchFailure::NotFound,
@@ -1089,7 +1089,7 @@ mod tests {
     fn resume_explains_only_the_observed_history_read_failure() {
         let remote_error = |message: &str| AcpConnectionError::Remote {
             method: "session/resume".into(),
-            failure: Some(super::super::connection::AcpRemoteFailure::Protocol),
+            failure: Some(crate::transport::AcpRemoteFailure::Protocol),
             source: Box::new(agent_client_protocol::Error::new(-32603, message)),
         };
         let error = resume_failure(

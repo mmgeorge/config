@@ -1,5 +1,5 @@
 use super::{AcpHandler, AcpKind, session::AcpSessionState};
-use crate::wire::{Block, Body, Location, Reported, Tool};
+use crate::events::{Block, Body, Location, Reported, Tool};
 use agent_client_protocol::schema::v1::RequestPermissionResponse;
 use async_trait::async_trait;
 use forge_provider_api::events;
@@ -139,14 +139,14 @@ fn permission_frame(
     session_id: &str,
     tool_call: Tool,
     options: &[Choice],
-) -> crate::wire::ClientRequest {
+) -> crate::events::ClientRequest {
     let params = serde_json::to_value(Permission {
         session_id,
         tool_call,
         options,
     })
     .unwrap();
-    crate::wire::ClientRequest::decode("session/request_permission", &params)
+    crate::events::ClientRequest::decode("session/request_permission", &params)
 }
 
 fn selected(reply: RequestPermissionResponse) -> Option<String> {
@@ -642,8 +642,8 @@ impl TranscriptReplay<'_> {
             .join(session_id)
             .join(".system_generated/logs");
         std::fs::create_dir_all(&logs).unwrap();
-        let path = super::transcript::path(directory.path(), session_id).unwrap();
-        let history = super::transcript::TranscriptCursor::capture(&path)
+        let path = crate::events::transcript::path(directory.path(), session_id).unwrap();
+        let history = crate::events::transcript::TranscriptCursor::capture(&path)
             .await
             .unwrap();
         let mut rows = vec![
@@ -923,7 +923,7 @@ async fn native_mcp_permission_resolves_the_launched_server() {
 async fn native_host_mcp_uses_http_permission_boundary() {
     let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
     state
-        .set_mcp_server_names(vec![super::permission::HOST_TOOL_SERVER.into()])
+        .set_mcp_server_names(vec![crate::tools::permission::HOST_TOOL_SERVER.into()])
         .unwrap();
     for tool_call in [
         input(
@@ -933,7 +933,7 @@ async fn native_host_mcp_uses_http_permission_boundary() {
             },
         ),
         named("host-call", "mcp_forge-harness-control_harness_config"),
-        mcp_call(super::permission::HOST_TOOL_SERVER, "harness_config"),
+        mcp_call(crate::tools::permission::HOST_TOOL_SERVER, "harness_config"),
     ] {
         let response = state
             .request(permission_frame("root", tool_call, OPTIONS))

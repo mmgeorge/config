@@ -12,7 +12,7 @@
 //! item injected into an active turn as that turn's pending input, and the decline reply itself
 //! has no field for a reason.
 
-use super::rpc::{MethodReply, NativeRpc};
+use crate::transport::rpc::{MethodReply, NativeRpc};
 use forge_provider_api::{ProviderError, ProviderSessionId, error::ProviderOperation};
 use serde::Serialize;
 

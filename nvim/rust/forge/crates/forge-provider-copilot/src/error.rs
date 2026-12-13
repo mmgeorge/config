@@ -68,11 +68,11 @@ pub(super) fn shutdown_failure(errors: &github_copilot_sdk::StopErrors) -> Provi
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct SessionError<'a> {
-    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
     error_type: Option<&'a str>,
-    #[serde(deserialize_with = "super::wire::optional")]
+    #[serde(deserialize_with = "crate::transport::wire::optional")]
     status_code: Option<u64>,
-    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
     message: Option<&'a str>,
 }
 
@@ -123,7 +123,7 @@ pub(crate) fn session_error(
 }
 
 /// Classify native tool diagnostics independently of the tool's actual output.
-pub(crate) fn tool_failure_kind(data: &super::wire::ToolEvent) -> ProviderFailureKind {
+pub(crate) fn tool_failure_kind(data: &crate::transport::wire::ToolEvent) -> ProviderFailureKind {
     match data.error.as_ref().and_then(|error| error.code) {
         Some("denied" | "rejected") => ProviderFailureKind::Authorization,
         Some("timeout") => ProviderFailureKind::Timeout,

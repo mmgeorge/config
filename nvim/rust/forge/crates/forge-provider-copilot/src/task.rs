@@ -33,13 +33,13 @@ pub(crate) struct Task<'a> {
     #[serde(rename = "type")]
     kind: Option<&'a str>,
     status: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
     id: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
     command: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
     execution_mode: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "super::wire::optional")]
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
     attachment_mode: Option<&'a str>,
 }
 

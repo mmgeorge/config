@@ -10,11 +10,8 @@ pub use registration::REGISTRATION;
 mod catalog;
 mod client_generation;
 mod compaction;
-mod control;
-mod decode;
 mod error;
-mod event_decoder;
-mod event_stream;
+mod events;
 mod file_change;
 #[cfg(test)]
 mod fixture;
@@ -22,28 +19,21 @@ mod handle;
 mod history_repair;
 mod input;
 mod instructions;
-mod intake;
 mod mcp;
-mod message_state;
 mod operation;
-mod permission;
-mod prompt;
 mod provider;
-mod request;
 mod runtime;
 mod session;
 mod session_directory;
 mod sessions;
-mod shell_session;
-mod shell_tools;
 mod task;
 mod terminal;
+mod tools;
+mod transport;
 mod turn;
 mod usage;
-mod wire;
 
 mod compaction_metrics;
-mod tool_semantics;
 mod workspace_config;
 
 #[cfg(test)]

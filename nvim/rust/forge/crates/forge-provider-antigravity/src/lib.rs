@@ -1,32 +1,27 @@
 //! Antigravity ACP transport and session lifecycle.
 
-mod native_error;
-mod registration;
-pub use registration::REGISTRATION;
-
 mod attachments;
-mod connection;
-mod kind;
-mod resources;
-use kind::AcpKind;
-mod profile;
-mod response;
-
-use connection::{AcpConnection, AcpConnectionError, AcpHandler, AcpLaunch, AcpRemoteFailure};
-use response::PromptOutcome;
-mod runtime;
-
-mod submission;
-mod wire;
-
-mod permission;
-mod session;
-
 mod conversation;
-
+mod error;
+mod events;
+mod input;
+mod kind;
+mod profile;
 mod provider;
-pub use connection::AcpStreams;
+mod registration;
+mod resources;
+mod runtime;
+mod session;
+mod tools;
+mod transport;
+
+use kind::AcpKind;
+use transport::response::PromptOutcome;
+use transport::{AcpConnection, AcpConnectionError, AcpHandler, AcpLaunch, AcpRemoteFailure};
+
 pub use provider::AcpProvider;
+pub use registration::REGISTRATION;
+pub use transport::AcpStreams;
 
 #[cfg(test)]
 mod session_fixture_test;
@@ -35,6 +30,3 @@ mod session_fixture_test;
 mod support;
 #[cfg(test)]
 mod wire_fixture_test;
-
-mod tool_semantics;
-mod transcript;

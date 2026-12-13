@@ -147,7 +147,7 @@ pub(super) async fn apply_exclusions(
         BTreeSet::new()
     } else {
         let instructions = rpc.instructions();
-        let sources = super::operation::wait(super::request::typed(
+        let sources = super::operation::wait(crate::transport::request::typed(
             "session.instructions.getSources",
             instructions.get_sources(),
         ))

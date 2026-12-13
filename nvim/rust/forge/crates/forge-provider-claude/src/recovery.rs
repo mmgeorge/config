@@ -43,9 +43,9 @@ struct Entry {
     rewound: bool,
     #[serde(default)]
     is_sidechain: bool,
-    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    #[serde(default, deserialize_with = "crate::transport::wire::optional_field")]
     message: Option<Message>,
-    #[serde(default, deserialize_with = "super::wire::optional_field")]
+    #[serde(default, deserialize_with = "crate::transport::wire::optional_field")]
     attachment: Option<Attachment>,
 }
 
@@ -74,7 +74,7 @@ struct Message {
 #[serde(untagged)]
 enum Content {
     Text(String),
-    Blocks([super::wire::content::TextBlock; 1]),
+    Blocks([crate::transport::wire::content::TextBlock; 1]),
 }
 
 struct TranscriptBranch {
@@ -376,7 +376,7 @@ mod tests {
     #[serde(untagged)]
     enum Marker {
         Text(&'static str),
-        Blocks([super::super::wire::content::TextBlock; 1]),
+        Blocks([crate::transport::wire::content::TextBlock; 1]),
     }
 
     fn transcript_lines(records: &[Record]) -> anyhow::Result<String> {
@@ -506,7 +506,7 @@ mod tests {
                 uuid: marker,
                 parent_uuid: Some(absorbed),
                 message: Some(Body {
-                    content: Marker::Blocks([super::super::wire::content::TextBlock {
+                    content: Marker::Blocks([crate::transport::wire::content::TextBlock {
                         text: "[Request interrupted by user]".into(),
                     }]),
                 }),
