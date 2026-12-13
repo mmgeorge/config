@@ -51,6 +51,12 @@ provider turn releases execution.
 
 Before dispatch, the steering claim saves the prepared input and its exchange address in the recipient's pending queue. When the provider accepts the steer, the owner inserts its history row and deletes the pending row in one transaction. The steering row names its admitted turn and original authored prompt, whose text and attachment paths remain available for recall. A correlated consumption observation can update the row's display time.
 
+An aside already has a pending row when it requests steering. Claim that row in
+place only if the recipient, ID and original typed session message match. Keep
+its position in the live inbox and index it under the accepting exchange.
+Verify this path with `aside_steers_its_running_origin`, which holds the mock
+turn open until it accepts both the aside and a subsequent user steer.
+
 - **Codex** acknowledges input through the native `turn/start` or `turn/steer` response. The adapter sends an attempt-specific `clientUserMessageId` and reports consumption from the matching native `userMessage.clientId`.
 - **Copilot** acknowledges input when `session.send` returns its native message ID. It reports consumption from the root `user.message` with that ID.
 - **Claude Code** acknowledges input when the CLI's `command_lifecycle` reports the frame UUID as queued or later. The `started` observation identifies a steer that joins the next model request. The adapter publishes it before the output on that invocation, including when a queued steer starts a second CLI turn.

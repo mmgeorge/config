@@ -1732,6 +1732,85 @@ async fn aside_inspects_and_messages_its_running_origin() -> Result<()> {
     fixture.finish(scenario).await
 }
 
+/// Verify an aside and a subsequent user steer both reach the held invocation.
+#[tokio::test]
+async fn aside_steers_its_running_origin() -> Result<()> {
+    use crate::provider::mock_response::MockResponseCommand;
+    use forge_provider_api::testing::{
+        TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    };
+    let fixture = RunningSourceFixture::start().await?;
+    let scenario = async {
+        let origin = &fixture.session_id;
+        let (aside, aside_id) = fixture
+            .fork_with(json!({"session_id": origin, "aside": true}))
+            .await?;
+        fixture
+            .script
+            .dispatch(
+                &aside_id,
+                MockResponseCommand::Script {
+                    script: TestPromptScript {
+                        acceptance: TestInputAcceptance::BeforeResponse,
+                        steps: vec![TestPromptStep::ToolCall {
+                            name: "origin_message".into(),
+                            arguments: json!({"message": "Check the cache.", "delivery": "steer"}),
+                        }],
+                        terminal: TestPromptTerminal::Completed,
+                    },
+                },
+            )
+            .await?;
+        submit_input(
+            &fixture.service,
+            &aside,
+            &aside_id,
+            31,
+            "report-back",
+            "Steer the origin",
+            &fixture.sink,
+        )
+        .await?;
+        settle_exchanges(&aside, &aside_id, 1).await?;
+        submit_input(
+            &fixture.service,
+            &fixture.controller,
+            origin,
+            32,
+            "next-steer",
+            "Check the index.",
+            &fixture.sink,
+        )
+        .await?;
+
+        // Releasing early would let a deferred message arrive through a new turn.
+        let history = crate::storage::test::raw_connection(&fixture.controller.data_root)?;
+        let accepted = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let count: usize = history.query_row(
+                    "SELECT count(*) FROM steer WHERE session_id = ?1",
+                    [origin],
+                    |row| row.get(0),
+                )?;
+                if count == 2 {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        fixture.release(origin, &fixture.hold_id).await?;
+        accepted.context("the held turn did not accept both steers")??;
+        settle_exchanges(&fixture.controller, origin, 2).await?;
+        let store = crate::storage::SqliteStore::open(&fixture.controller.data_root)?;
+        let exchanges = store.list_exchange(origin)?;
+        assert_eq!(exchanges[1].turn.len(), 1);
+        Ok(())
+    }
+    .await;
+    fixture.finish(scenario).await
+}
+
 /// A fork of an aside keeps the aside's origin, and an ordinary fork names none.
 ///
 /// The aside has run no turn, so forking it opens its provider binding only as a fork source and

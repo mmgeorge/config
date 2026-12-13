@@ -187,6 +187,30 @@ impl PendingMessage {
         Ok(serde_json::from_slice(&self.payload)?)
     }
 
+    /// Get the exact queued row an aside's steering claim can replace.
+    fn queued_session_message(&self) -> Result<Option<Self>> {
+        let PendingPayload::Provider(ProviderPayload {
+            input,
+            source: PendingSource::Steering { .. },
+            authored_prompt_id: Some(_),
+        }) = self.decode()?
+        else {
+            return Ok(None);
+        };
+        let kind = input.turn().kind();
+        if !matches!(kind, forge_provider_api::forge::TurnKind::SessionMessage { .. }) {
+            return Ok(None);
+        }
+        // The journal queues the typed turn before binding the authored prompt.
+        // Dispatch may also add current question context to the steering request.
+        Self::prepare(
+            self.id.clone(),
+            self.recipient_session_id.clone(),
+            &ProviderInput::kind(kind.clone()),
+        )
+        .map(Some)
+    }
+
     fn with_source(
         id: String,
         recipient_session_id: String,
@@ -673,13 +697,32 @@ impl PendingInbox {
 
 impl PendingQueue {
     fn insert(&mut self, message: PendingMessage) -> bool {
-        let std::collections::hash_map::Entry::Vacant(entry) = self.by_id.entry(message.id.clone())
-        else {
-            return false;
+        use std::collections::hash_map::Entry;
+
+        let order = match self.by_id.entry(message.id.clone()) {
+            Entry::Vacant(entry) => {
+                let order = self.next_order;
+                self.next_order += 1;
+                entry.insert(order);
+                order
+            }
+            Entry::Occupied(entry) => {
+                let order = *entry.get();
+                // Only a committed aside steering claim changes an existing payload.
+                // Keep its queue position and index the exchange that now owns it.
+                let current = self.by_order[&order].as_ref();
+                if current == &message {
+                    return false;
+                }
+                let Ok(Some(queued)) = message.queued_session_message() else {
+                    return false;
+                };
+                if current != &queued {
+                    return false;
+                }
+                order
+            }
         };
-        let order = self.next_order;
-        self.next_order += 1;
-        entry.insert(order);
         if let Ok(PendingPayload::Provider(payload)) = message.decode() {
             if let forge_provider_api::forge::TurnKind::CheckResult { result } =
                 payload.input.turn().kind()
@@ -729,19 +772,26 @@ pub(crate) fn enqueue(connection: &Connection, message: &PendingMessage) -> Resu
 
 /// Retain an earlier submission of these exact bytes when a live admission retries.
 ///
-/// A reused ID with a different recipient or payload fails in the source transaction.
+/// An aside can claim its original queued message for steering. Other changes fail.
 pub(crate) fn ensure_pending(connection: &Connection, message: &PendingMessage) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
         "ensuring a pending message requires a source transaction"
     );
-    let changed = connection.execute(
+    let mut changed = connection.execute(
         "INSERT INTO pending_messages (id, recipient_session_id, payload) VALUES (?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
          WHERE pending_messages.recipient_session_id = excluded.recipient_session_id
            AND pending_messages.payload = excluded.payload",
         params![message.id, message.recipient_session_id, message.payload],
     )?;
+    if changed == 0 && let Some(queued) = message.queued_session_message()? {
+        changed = connection.execute(
+            "UPDATE pending_messages SET payload = ?1
+             WHERE id = ?2 AND recipient_session_id = ?3 AND payload = ?4",
+            params![message.payload, message.id, message.recipient_session_id, queued.payload],
+        )?;
+    }
     ensure!(
         changed == 1,
         "pending message ID {:?} has different content",

@@ -197,6 +197,13 @@ Reconnect returns the current session and input snapshots with the owner's live 
 
 `origin_message` delivers through `SessionMessageRouter`, which `BrokerRuntime` owns and `SessionControllerRegistry` binds, because a broker owns one session and cannot reach another session's controller. `SessionControllerRegistry::deliver_session_message` resolves the origin, waits for its own fork, attaches its publishers to the editor connection retained from the latest request, and submits the message as a `TurnKind::SessionMessage` that names the sending aside. The queue shows the turn's label, and the origin's model receives a `<session_message>` data element whose fixed instructions let it act on the message only where it agrees with the origin user's requests, so an aside's words never arrive with the origin user's authority. `CommandRequest::from_host_input` attaches the typed turn after the editor's own decoding, because `CommandRequest::from_input` never accepts one from an editor request. `queue` delivery, the default, waits behind the origin's running turn and queued input and never resumes a queue the user suspended; `steer` delivery carries the queue's control revision and enters the running turn as the user's own steering would. The registry releases the retained connection once shutdown has quiesced every request, so the outbound channel still closes with the editor.
 
+The input journal saves an aside's typed message before the owner selects a
+route. When the owner selects steering, the shared provider bridge claims
+that same pending row for the running exchange. The claim matches the original
+sender and content before adding the authored prompt reference and exchange
+address. The live inbox updates the row in place after commit so Stop and
+recovery see the same owner.
+
 ## Commands and operations
 
 The Neovim composer parses Harness slash commands before it submits, queues, or

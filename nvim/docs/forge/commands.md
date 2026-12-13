@@ -1058,9 +1058,10 @@ asking about the session you came from. The question is sent to the aside at onc
 the origin session keeps running undisturbed. The aside's agent reads the origin's
 history, including its running exchange, through the session history tools, which stay
 on in an aside regardless of `/config`. It can also send the origin a message with its
-`origin_message` tool, for example to pass on a finding. The message appears in the
-origin's queue labeled with the aside's name and ID, and runs after the origin's current
-turn; the agent can instead steer it into the running turn. The origin's agent receives
+`origin_message` tool, for example to pass on a finding. By default, the message
+waits in the origin's queue behind the current turn. With `delivery="steer"`,
+the aside sends it into the running turn under the same rules as a user steer.
+Both routes label the message with the aside's name and ID. The origin's agent receives
 it as a message from the aside rather than as your own words, so it acts on the message
 only where it agrees with what you asked in the origin, and the message cannot widen the
 origin's permissions. An

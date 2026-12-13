@@ -121,6 +121,52 @@ fn enqueue_requires_the_sources_transaction_and_preserves_duplicate_rows() -> Re
     Ok(())
 }
 
+/// Verify that only the original aside can claim its queue row, including after reattachment.
+#[test]
+fn aside_steering_claim_preserves_identity_and_exchange_ownership() -> Result<()> {
+    use crate::{provider::ProviderInput, storage::PromptId};
+    use forge_provider_api::forge::{SessionMessage, TurnKind};
+
+    let mut connection = database()?;
+    let owners = PendingInboxes::default();
+    let parent = owners.attach(&connection, "parent", Default::default())?;
+    let aside = |sender: &str| ProviderInput::kind(TurnKind::SessionMessage {
+        message: SessionMessage {
+            from_session_id: sender.into(),
+            from_session_name: "aside".into(),
+            text: "Check the cache.".into(),
+        },
+    });
+    let queued = PendingMessage::prepare("send".into(), "parent".into(), &aside("child"))?;
+    let transaction = connection.transaction()?;
+    enqueue(&transaction, &queued)?;
+    transaction.commit()?;
+    owners.publish(queued);
+
+    let prompt = PromptId::new(9)?;
+    let claim = |sender: &str, exchange: &str| PendingMessage::prepare_steering(
+        "send".into(),
+        "parent".into(),
+        &aside(sender).with_authored_prompt_id(Some(prompt)),
+        exchange,
+    );
+    let steering = claim("child", "27")?;
+    let transaction = connection.transaction()?;
+    assert!(ensure_pending(&transaction, &claim("other", "27")?).is_err());
+    ensure_pending(&transaction, &steering)?;
+    ensure_pending(&transaction, &steering)?;
+    assert!(ensure_pending(&transaction, &claim("child", "28")?).is_err());
+    transaction.commit()?;
+    owners.publish(steering);
+    let restored = owners.attach(&connection, "parent", Default::default())?;
+    for inbox in [parent, restored] {
+        assert_eq!(inbox.pending_steer_ids("27"), ["send"]);
+        assert_eq!(inbox.snapshot().len(), 1);
+        assert_eq!(*inbox.get("send").unwrap(), claim("child", "27")?);
+    }
+    Ok(())
+}
+
 #[test]
 fn replacement_owner_loads_exact_inputs_without_a_live_tool_route() -> Result<()> {
     use crate::{provider::ProviderInput, storage::PromptId};
