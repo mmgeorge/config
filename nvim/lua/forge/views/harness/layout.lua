@@ -306,16 +306,15 @@ function M.attach_auto_height(composer_buf, composer_win)
   })
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = group,
-    callback = resize,
+    callback = function() M.resize_composer(composer_buf, composer_win, true) end,
   })
 end
 
 ---@param composer_buf integer
 ---@param composer_win integer
----@param text_edit? boolean The caller is a composer text edit. Such an edit moves the geometry
----observer's windows only when it changes the composer height, so an edit that keeps the height
----skips the observer, which otherwise captures and restores every transcript view per keystroke.
-function M.resize_composer(composer_buf, composer_win, text_edit)
+---@param height_only? boolean Text edits and global resizes need the observer only when height
+---changes. Status already observes global resizes and captures transcript views in its own pass.
+function M.resize_composer(composer_buf, composer_win, height_only)
   if not (vim.api.nvim_buf_is_valid(composer_buf) and vim.api.nvim_win_is_valid(composer_win)) then return end
   if vim.api.nvim_win_get_buf(composer_win) ~= composer_buf then return end
   local options = config.options.harness
@@ -338,7 +337,7 @@ function M.resize_composer(composer_buf, composer_win, text_edit)
   if restore then
     vim.api.nvim_win_call(composer_win, function() vim.fn.winrestview(view) end)
   end
-  if composer_observer[composer_win] and (height_changed or not text_edit) then composer_observer[composer_win]() end
+  if composer_observer[composer_win] and (height_changed or not height_only) then composer_observer[composer_win]() end
 end
 
 ---Align the final display row without changing the focused window.

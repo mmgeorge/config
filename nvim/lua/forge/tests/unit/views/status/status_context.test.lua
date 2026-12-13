@@ -1,15 +1,31 @@
 -- Unit tests for `forge.views.status.status_context` (status_context.lua).
 local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
-local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local buffer_support = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local eq = MiniTest.expect.equality
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+local function animation_clock()
+  local now, tick = 0, nil
+  stub(vim.uv, "now", function() return now end)
+  stub(require("forge.infra.render_loop"), "every", function(period, callback)
+    eq(period, 64)
+    tick = callback
+    return function() tick = nil end
+  end)
+  return function()
+    now = now + 64
+    if tick then tick(now) end
+  end
+end
+
 T["status_context"] = function()
+  local advance = animation_clock()
+  local frames = {}
   local ai = require("forge.integrations.ai_commit")
   local gh = require("forge.integrations.gh")
   local config = require("forge.infra.config")
@@ -35,6 +51,7 @@ T["status_context"] = function()
     get_info = function() return { workspace = "fixture" } end,
     get_about_source = function() return vim.deepcopy(about_source) end,
     ignored_paths = function() return { "excluded.txt" } end,
+    animate = function(role, frame) frames[role] = frame end,
     present = function(value) applied = applied + 1; presentation[#presentation + 1] = value end,
     open_commit = function(action) opened = action.oid end })
   owner.refresh({ info_loaded = true })
@@ -89,12 +106,13 @@ T["status_context"] = function()
   local pending_about = { state = "generating", model = "luna · thinking low · fast" }
   generation[#generation](pending_about)
   assert(presentation[#presentation].about.model == pending_about.model, "pending About omitted the model")
-  local progress_text = presentation[#presentation].about.text
-  wait_until(function() return presentation[#presentation].about.text ~= progress_text end,
-    "pending About did not publish an animated frame")
+  local publications = #presentation
+  advance()
+  eq(frames.about, "⠙")
+  eq(#presentation, publications)
   pending_about.model = "resolved-luna · thinking low · fast"
-  wait_until(function() return presentation[#presentation].about.model == pending_about.model end,
-    "pending About did not publish the resolved model")
+  advance()
+  eq(presentation[#presentation].about.model, pending_about.model)
   local pending_generation_count = #generation
   current = true
   owner.activate("status:context:about")
@@ -203,6 +221,7 @@ T["status_pr_cache"] = function()
 end
 
 T["remote_progress"] = function()
+  local advance = animation_clock()
   local render = require("forge.status_render")
   local context = require("forge.views.status.status_context")
   local writer = require("forge.git.write")
@@ -240,7 +259,20 @@ T["remote_progress"] = function()
   local owner = context.attach({ document_id = replica.document, workspace = "fixture",
     is_alive = function() return true end, capture_input = function() end, is_input_current = function() return true end,
     get_about_source = function() return { file = {} } end,
-    present = function(presentation) render.present_context(replica, presentation) end })
+    present = function(presentation) render.present_context(replica, presentation) end,
+    animate = function(role, frame) render.animate_context(replica, role, frame) end })
+  local function marks()
+    return vim.api.nvim_buf_get_extmarks(replica.buffer, vim.api.nvim_get_namespaces().ForgeStatusProgress,
+      0, -1, { details = true })
+  end
+  local function expect_tick(glyph)
+    local revision = replica.publication_revision
+    local tick = vim.api.nvim_buf_get_changedtick(replica.buffer)
+    advance()
+    eq(marks()[1][4].virt_text[1][1], glyph)
+    eq(replica.publication_revision, revision)
+    eq(vim.api.nvim_buf_get_changedtick(replica.buffer), tick)
+  end
   local handlers = context.producer_handlers({ workspace = "fixture", context = function() return owner end,
     is_alive = function() return alive end, refresh_status = function() refreshes = refreshes + 1 end })
   local function expect(value)
@@ -254,8 +286,7 @@ T["remote_progress"] = function()
   local before = buffer_support.text(replica.buffer)
   handlers.push()
   expect("Pushing…")
-  local initial = buffer_support.text(replica.buffer)
-  wait_until(function() return buffer_support.text(replica.buffer) ~= initial end, "push spinner did not animate")
+  expect_tick("⠙")
   assert(#vim.api.nvim_list_bufs() == buffer_count, "push created a scratch console")
   handlers.push()
   handlers.pull()
@@ -265,8 +296,7 @@ T["remote_progress"] = function()
   local root = replica.root
   pending[1].progress("Writing objects: 80% (160/200)\n")
   expect("Writing objects: 80% (160/200)")
-  local progressing = buffer_support.text(replica.buffer)
-  wait_until(function() return buffer_support.text(replica.buffer) ~= progressing end, "Git output stopped the spinner")
+  expect_tick("⠹")
   expect("Writing objects: 80% (160/200)")
   pending[1].progress("Writing objects: 100% (200/200), done.\nTotal 200 (delta 20), reused 0 (delta 0)\n")
   expect("Writing objects: 100% (200/200)")
@@ -277,7 +307,8 @@ T["remote_progress"] = function()
   assert(buffer_support.text(replica.buffer) == before and refreshes == 1, "success failed to clear temporary progress")
   pending[1].progress("late progress")
   assert(buffer_support.text(replica.buffer) == before, "late progress reappeared after completion")
-  vim.wait(150, function() return false end, 5)
+  advance()
+  eq(marks(), {})
   assert(buffer_support.text(replica.buffer) == before, "completed push kept animating")
   info.upstream = { oid = string.rep("b", 40), reference = "origin/main", subject = "upstream" }
   info.push = info.upstream
@@ -286,6 +317,7 @@ T["remote_progress"] = function()
   root = replica.root
   handlers.pull()
   expect("Pulling…")
+  expect_tick("⠼")
   assert(replica.root == root, "existing remote row rebuilt the inventory")
   pending[2].progress("Receiving objects: 75% (150/200)\rResolving deltas: 20% (4/20)\n")
   expect("Resolving deltas: 20% (4/20)")
@@ -301,7 +333,7 @@ T["remote_progress"] = function()
   local closed_text = buffer_support.text(replica.buffer)
   pending[3].progress("Writing objects: 99%")
   pending[3].callback({ ok = true })
-  vim.wait(150, function() return false end, 5)
+  advance()
   assert(buffer_support.text(replica.buffer) == closed_text, "closed context adopted late progress")
   assert(#vim.api.nvim_list_bufs() == buffer_count, "remote operations created a scratch console")
 end

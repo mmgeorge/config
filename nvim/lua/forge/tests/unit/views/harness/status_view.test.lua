@@ -95,19 +95,10 @@ T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
   local current_time, tick, period = 0, nil, nil
   local status
   stub(vim.uv, "now", function() return current_time end)
-  local new_timer
-  new_timer = stub(vim.uv, "new_timer", function()
-    local timer = assert(new_timer())
-    return {
-      start = function(handle, timeout, interval, callback)
-        if not status or status.timer ~= handle then return timer:start(timeout, interval, callback) end
-        tick, period = callback, interval
-        return 0
-      end,
-      stop = function() return timer:stop() end,
-      close = function() return timer:close() end,
-      is_closing = function() return timer:is_closing() end,
-    }
+  stub(require("forge.infra.render_loop"), "every", function(interval, callback)
+    period = interval
+    tick = function() callback(current_time) end
+    return function() tick = nil end
   end)
   local layout = require("forge.views.harness.layout")
   local transcript_buffer, transcript_window, _, composer_window = layout.open("check-spinners")
@@ -149,10 +140,17 @@ T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
   eq(initial[1][4].virt_text[1][2], "ForgeTimelineStatusSpinner")
   eq(initial[2][4].virt_text[1][1], "◐")
   eq(period, 64)
+  local writes = {}
+  local set_mark = vim.api.nvim_buf_set_extmark
+  stub(vim.api, "nvim_buf_set_extmark", function(buf, namespace, row, column, options)
+    if namespace == status.animation_namespace then writes[#writes + 1] = options.id end
+    return set_mark(buf, namespace, row, column, options)
+  end)
   current_time = 64
   tick()
   wait_until(function() return marks()[1][4].virt_text[1][1] == "⠙" end, "status spinner did not advance")
   eq(marks()[2][4].virt_text[1][1], "◐")
+  eq(writes, { 1 })
   local text = buffer.lines(status.buffer)
   for index, frame in ipairs({ "◓", "◑", "◒", "◐" }) do
     current_time = index * 128
@@ -316,7 +314,7 @@ T["harness_status_view"] = function()
   vim.api.nvim_buf_delete(view.buffer, { force = true })
   assert(view.closed)
   view:close()
-  assert(not vim.api.nvim_buf_is_valid(view.buffer) and view.timer == nil)
+  assert(not vim.api.nvim_buf_is_valid(view.buffer) and view.stop_animation == nil)
   forge_buffer.close(transcript)
   vim.api.nvim_buf_delete(composer_buffer, { force = true })
   dofile("nvim/lua/forge/tests/support/status_scroll.lua")
@@ -357,24 +355,24 @@ T["timeline_status"] = function()
   eq(spinner.frame_at(640), "⠋")
   for _, phase in ipairs({ "Working", "Planning", "Revising plan", "Implementing", "Verifying", "Resolving", "Saving exchange", "Waiting for 2 agents" }) do
     publish(phase, true)
-    assert(status.timer and mark()[3].virt_text[1][1] ~= "◷")
-    eq(status.timer:get_repeat(), 64)
+    assert(status.stop_animation and mark()[3].virt_text[1][1] ~= "◷")
+    eq(status.animation_interval, 64)
   end
   for _, phase in ipairs({ "Paused", "Waiting for your answer", "Waiting for plan review", "Planning stopped", "Saving exchange failed" }) do
     publish(phase, false)
-    assert(status.timer == nil and mark()[3].virt_text[1][1] == "◷")
+    assert(status.stop_animation == nil and mark()[3].virt_text[1][1] == "◷")
   end
   publish("Working", true)
   local state = { status = { kind = "working" } }
   status:render({ status_notice = { text = "Waiting for your approval", waiting = true, animated = false } }, commands)
-  assert(status.timer == nil and mark()[3].virt_text[1][1] == "◷")
+  assert(status.stop_animation == nil and mark()[3].virt_text[1][1] == "◷")
   assert(table.concat(status.content.lines):find("Waiting for your approval", 1, true))
   state.connection_error = "Waiting for provider or tool · 30s without update"
   status:render({ status_notice = health.notice(state) }, commands)
   assert(table.concat(status.content.lines):find("30s without update", 1, true))
   state.host_error = "Stopped · lost connection"
   status:render({ status_notice = health.notice(state) }, commands)
-  eq(status.timer, nil)
+  eq(status.stop_animation, nil)
   status:render({}, commands)
   local first = mark()[3].virt_text[1][1]
   local text = buffer.lines(status.buffer)

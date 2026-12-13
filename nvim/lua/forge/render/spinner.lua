@@ -1,6 +1,8 @@
+local frames = require("forge.infra.spinner_frames")
+local render_loop = require("forge.infra.render_loop")
 local M = {}
 
-M.frame_list = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+M.frame_list = frames.frames
 --- Target duration of one animation frame in milliseconds.
 M.frame_interval_ms = 64
 --- Clockwise circle frames shared by loading lists and check trees.
@@ -10,7 +12,7 @@ M.circle_frame_interval_ms = 128
 ---@param now_ms integer
 ---@return string
 function M.frame_at(now_ms)
-  return M.frame_list[math.floor(now_ms / M.frame_interval_ms) % #M.frame_list + 1]
+  return frames.at(now_ms, M.frame_interval_ms)
 end
 
 ---@param now_ms integer
@@ -23,21 +25,17 @@ end
 ---@param update fun(frame: string)
 ---@return fun()
 function M.watch(current, update)
-  local timer = assert(vim.uv.new_timer())
-  local stopped = false
-  local function stop()
-    if stopped then return end
-    stopped = true
-    timer:stop()
-    timer:close()
-  end
-  local function tick()
-    if stopped then return end
+  if not current() then return function() end end
+  local frame = M.frame_at(vim.uv.now())
+  update(frame)
+  local stop
+  stop = render_loop.every(M.frame_interval_ms, function(now)
     if not current() then stop() return end
-    update(M.frame_at(vim.uv.now()))
-  end
-  timer:start(M.frame_interval_ms, M.frame_interval_ms, vim.schedule_wrap(tick))
-  tick()
+    local next_frame = M.frame_at(now)
+    if next_frame == frame then return end
+    frame = next_frame
+    update(frame)
+  end)
   return stop
 end
 

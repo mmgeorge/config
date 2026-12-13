@@ -431,11 +431,13 @@ function M.open_mcp(options)
     local details_by_id = {}
     local loading_name = nil
     local animation_elapsed_ms = 0
-    local animation_timer = nil
+    local release_animation
     local pending_by_id = {}
     local closed = false
     local refreshing = false
-    local refresh_ticks = 0
+    -- Keep catalog polling independent of whether any visible row is spinning.
+    local poll = assert(vim.uv.new_timer())
+    local poll_interval = 2176
     local default_notice
     local build_spec
     local start_animation
@@ -462,11 +464,7 @@ function M.open_mcp(options)
     end
 
     local function stop_animation()
-      if animation_timer then
-        animation_timer:stop()
-        animation_timer:close()
-        animation_timer = nil
-      end
+      if release_animation then release_animation() release_animation = nil end
       loading_name = nil
       animation_elapsed_ms = 0
     end
@@ -500,22 +498,19 @@ function M.open_mcp(options)
 
     start_animation = function(name)
       if name then loading_name = name end
-      if animation_timer then return end
+      if release_animation or not (loading_name or vim.iter(current_mcp_list):any(mcp_status_spins)) then return end
       animation_elapsed_ms = 0
-      animation_timer = assert(vim.uv.new_timer())
-      animation_timer:start(spinner.circle_frame_interval_ms, spinner.circle_frame_interval_ms, vim.schedule_wrap(function()
+      local started = vim.uv.now()
+      release_animation = require("forge.infra.render_loop").every(spinner.circle_frame_interval_ms, function(now)
         if closed or not picker.is_open(owner) or (options.is_current and not options.is_current()) then
           stop_animation()
           return
         end
-        animation_elapsed_ms = animation_elapsed_ms + spinner.circle_frame_interval_ms
-        if loading_name or vim.iter(current_mcp_list):any(mcp_status_spins) then picker.update(build_spec()) end
-        refresh_ticks = refresh_ticks + 1
-        if refresh_ticks >= 17 and not next(pending_by_id) and not refreshing then
-          refresh_ticks = 0
-          refresh()
-        end
-      end))
+        local elapsed = now - started
+        if spinner.circle_frame_at(elapsed) == spinner.circle_frame_at(animation_elapsed_ms) then return end
+        animation_elapsed_ms = elapsed
+        picker.update(build_spec())
+      end, started)
     end
 
     build_spec = function()
@@ -613,11 +608,21 @@ function M.open_mcp(options)
         on_close = function()
           closed = true
           stop_animation()
+          if not poll:is_closing() then poll:stop() poll:close() end
         end,
       }
     end
     picker.update(build_spec())
     start_animation(nil)
+    poll:start(poll_interval, poll_interval, vim.schedule_wrap(function()
+      if closed or poll:is_closing() then return end
+      if not picker.is_open(owner) or (options.is_current and not options.is_current()) then
+        poll:stop()
+        poll:close()
+        return
+      end
+      refresh()
+    end))
   end, options.state)
 end
 

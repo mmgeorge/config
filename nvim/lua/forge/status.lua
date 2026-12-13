@@ -1503,6 +1503,7 @@ function M.open(options)
           return source
         end,
         present = function(presentation) buffer.present_context(state.replica, presentation) end,
+        animate = function(role, frame) buffer.animate_context(state.replica, role, frame) end,
         request = function(params, callback) request(state, params, callback, "repository.status.context") end,
         is_input_current = current,
         input_window = function(captured)

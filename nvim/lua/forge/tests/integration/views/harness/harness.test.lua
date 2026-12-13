@@ -1479,19 +1479,9 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   local current_time, tick = 0, nil
   local status
   stub(vim.uv, "now", function() return current_time end)
-  local new_timer
-  new_timer = stub(vim.uv, "new_timer", function()
-    local timer = assert(new_timer())
-    return {
-      start = function(handle, timeout, interval, callback)
-        if not status or status.timer ~= handle then return timer:start(timeout, interval, callback) end
-        tick = callback
-        return 0
-      end,
-      stop = function() return timer:stop() end,
-      close = function() return timer:close() end,
-      is_closing = function() return timer:is_closing() end,
-    }
+  stub(require("forge.infra.render_loop"), "every", function(_, callback)
+    tick = function() callback(current_time) end
+    return function() tick = nil end
   end)
   local snapshot = vim.json.decode(table.concat(vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/status-layout.json"), "\n"))
   local commands = require("forge.shared.view_command_set").new()
@@ -6648,6 +6638,12 @@ T["steering_waits_for_consumption"] = function()
   local replica = require("forge.buffer")
   local apply_async = replica.apply_async
   local transcript = session.harness.presentation.transcript
+  local status_view = session.harness.presentation.status_view
+  local render, compositions, handoff_compositions = status_view.render, 0, nil
+  stub(status_view, "render", function(...)
+    compositions = compositions + 1
+    return render(...)
+  end)
   stub(replica, "apply_async", function(document, update, alive, done)
     if document ~= transcript then
       return apply_async(document, update, alive, done)
@@ -6655,7 +6651,13 @@ T["steering_waits_for_consumption"] = function()
     vim.schedule(function()
       local _, copies = (status_text() .. "\n" .. transcript_text()):gsub(vim.pesc(steer_text), "")
       samples[#samples + 1] = copies
-      apply_async(document, update, alive, done)
+      apply_async(document, update, alive, function(result)
+        local before = compositions
+        done(result)
+        if not handoff_compositions and transcript_text():find(steer_text, 1, true) then
+          handoff_compositions = compositions - before
+        end
+      end)
     end)
   end)
   hold:release()
@@ -6667,6 +6669,7 @@ T["steering_waits_for_consumption"] = function()
   replica.apply_async = apply_async
   eq(#samples > 0, true)
   for _, copies in ipairs(samples) do eq(copies, 1) end
+  eq(handoff_compositions, 1)
   eq(transcript_text():find("Steering: " .. steer_text, 1, true), nil)
   assert(not transcript_text():find("Short answer", 1, true), "the response preceded its consumed steering")
   mock_response({ operation = "release", id = "after-consumption" })

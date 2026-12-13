@@ -101,6 +101,7 @@ function M.open(options, callback)
     clear_loading()
     if owner.transcript then owner.transcript.fold_loading = {} end
     if previous ~= owner.failure then notice(owner.failure) end
+    if owner.ready and options.status_context then pcall(owner.status_view.render, owner.status_view) end
     if options.on_update then pcall(options.on_update) end
     owner.settle_selection(owner.failure)
     settle_rendered(false)
@@ -189,13 +190,17 @@ function M.open(options, callback)
       if failure and retryable and valid_request(current) then
         diagnostic.set(owner, "sync_failure", "Retrying transcript " .. operation .. ": " .. tostring(failure),
           { owner = identity, category = "presentation", severity = "info" })
+        if options.status_context then owner.status_view:render() end
         if options.on_update then options.on_update() end
         table.insert(queued, 1, current)
         retrying = true
         vim.defer_fn(function() retrying = false dispatch_next() end, 1000)
         return
       end
-      if not failure then diagnostic.set(owner, "sync_failure", nil) end
+      if not failure and owner.sync_failure then
+        diagnostic.set(owner, "sync_failure", nil)
+        if options.status_context then owner.status_view:render() end
+      end
       perf.event("harness", "ui.request", { phase = "end", session_id = options.session_id,
         operation = current.params.operation, revision = current.params.revision,
         elapsed_ms = perf.elapsed_ms(started), status = failure and "error" or "ok" })
@@ -233,16 +238,20 @@ function M.open(options, callback)
       valid = valid, cancel = cancel }
     dispatch_next()
   end
+  -- Only an acknowledged profile can suppress a subsequent resize for that view.
+  local acknowledged_width = {}
   local function view_for(window)
     if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= owner.transcript.buffer then return nil end
     local view = owner.views[window]
     if view then return view end
     view = layout.open_transcript_view(owner.transcript, window)
     owner.views[window] = view
-    request({ operation = "open_view", document = identity, view = view.id,
-      width = require("forge.width").capture(window) }, function(_, failure)
+    local width = require("forge.width").capture(window)
+    request({ operation = "open_view", document = identity, view = view.id, width = width }, function(_, failure)
       if not alive() then return end
-      if failure then notice(failure) else owner.sync() end
+      if failure then notice(failure) return end
+      acknowledged_width[view.id] = width
+      owner.sync()
     end)
     return view
   end
@@ -264,9 +273,13 @@ function M.open(options, callback)
     return semantic or (owner.transcript.revision == captured.revision
       and vim.deep_equal(location.position, captured.position))
   end
-  local function open_request()
-    return { operation = "open", document = identity, view = owner.view.id,
+  local function request_open(done)
+    local params = { operation = "open", document = identity, view = owner.view.id,
       width = require("forge.width").capture(options.transcript_window) }
+    request(params, function(opened, failure)
+      if not failure then acknowledged_width[params.view] = params.width end
+      done(opened, failure)
+    end)
   end
   local transcript_tick = vim.api.nvim_buf_get_changedtick(options.transcript_buffer)
   local function reject_open(message)
@@ -280,9 +293,11 @@ function M.open(options, callback)
     settle_rendered(false)
     callback(nil, message)
   end
+  local transfer_timing
   owner.transcript = replica.open(identity, { buffer = options.transcript_buffer, generated = true, preserve_view = true, preserve_topline = true, source_projected = true,
     expected_changedtick = transcript_tick, filetype = "ForgeHarness", notice = notice,
     before_commit = function()
+      if transfer_timing and not transfer_timing.commit then transfer_timing.commit = perf.now() end
       if not owner.save_timeline then return end
       local saved = {}
       for _, window in ipairs(vim.fn.win_findbuf(options.transcript_buffer)) do
@@ -302,6 +317,8 @@ function M.open(options, callback)
   local status_options = {
     transcript = owner.transcript, transcript_window = options.transcript_window,
     composer_window = options.composer_window, alive = alive, notice = notice,
+    status_context = options.status_context,
+    on_resize = function() owner.schedule_resize() end,
     refresh = function() if owner.ready and not owner.closed then owner.sync() end end,
   }
   owner.status_view = require("forge.views.harness.status_view").new(status_options)
@@ -332,7 +349,7 @@ function M.open(options, callback)
   owner.transcript.fold_loading = {}
   owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window)
   owner.views[options.transcript_window] = owner.view
-  request(open_request(), function(opened, failure)
+  request_open(function(opened, failure)
     if startup then startup.mark("document.open.received", { error = failure, rust = opened and opened.startup_timing }) end
     if not alive() then
       request({ operation = "close", document = identity }, function() end)
@@ -593,6 +610,7 @@ function M.open(options, callback)
     end
     owner.refresh_ready = nil
     owner.pending, owner.syncing = false, true
+    local sync_started = perf.timing_enabled() and perf.now()
     local waiters = sync_waiter_list
     sync_waiter_list = {}
     local recovering = false
@@ -613,7 +631,7 @@ function M.open(options, callback)
         reject_openings()
         if recovering then fail("Harness snapshots could not be adopted") return end
         recovering = true
-        request(open_request(), receive)
+        request_open(receive)
       end
       -- Arm the next elapsed label immediately, including during a long transcript reflow.
       owner.status_view:schedule_refresh(result.activity_due_in_ms)
@@ -684,6 +702,7 @@ function M.open(options, callback)
         local previous = staging(owner.status_view.snapshot)
         local transfer = recovering or (previous and (hint_changed or not vim.deep_equal(previous, staging(result.status))))
         if not transfer then publish_status() end
+        if transfer and sync_started then transfer_timing = {} end
         local update = snapshot or patches[1]
         if not snapshot and not transfer and #patches > 1 then update = { patch = patches } end
         replica.apply_async(owner.transcript, update, alive, guard(function(applied)
@@ -695,8 +714,18 @@ function M.open(options, callback)
               applied = replica.apply_patch(owner.transcript, patches[index])
             end
           end
+          local timing = transfer_timing
+          transfer_timing = nil
           if applied.kind ~= "Applied" then recover() return end
           if transfer then publish_status() end
+          if timing and timing.commit then
+            local finished = perf.now()
+            perf.event("harness", "ui.staging_commit", {
+              session_id = options.session_id, patch_count = #patches,
+              sync_ms = perf.elapsed_ms(sync_started, finished),
+              commit_ms = perf.elapsed_ms(timing.commit, finished),
+            }, true)
+          end
           complete()
         end))
       end))
@@ -938,6 +967,7 @@ function M.open(options, callback)
       if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= owner.transcript.buffer then
         input.close(view)
         owner.views[window] = nil
+        acknowledged_width[view.id] = nil
         owner.transcript.fold_loading[window] = nil
         if owner.section_intent then owner.section_intent[view.id] = nil end
         if owner.section_request then owner.section_request[view.id] = nil end
@@ -951,26 +981,49 @@ function M.open(options, callback)
     end
   end
 
+  local resize_scheduled = false
+  function owner.schedule_resize()
+    if resize_scheduled or owner.closed then return end
+    resize_scheduled = true
+    vim.schedule(function()
+      resize_scheduled = false
+      owner.resize()
+    end)
+  end
+
   function owner.resize()
-    if not alive() or not owner.ready then return end
+    if owner.closed then return end
+    if not alive() or not owner.ready then owner.status_view:resize() return end
     owner.refresh_views()
     clamp_preview()
     owner.status_view:resize()
     owner.pending_width = owner.pending_width or {}
     for window, view in pairs(owner.views) do
-      owner.pending_width[view.id] = { view = view.id, width = require("forge.width").capture(window) }
+      owner.pending_width[view.id] = require("forge.width").capture(window)
     end
     if owner.resizing then return end
     -- Each view's width is independent, so a failed or discarded update for one view reports its
     -- failure and still sends the widths that remain.
+    local changed = false
     local function send_width()
       local view, pending = next(owner.pending_width)
-      if not view or not pending then owner.sync() return end
+      while view and vim.deep_equal(acknowledged_width[view], pending) do
+        owner.pending_width[view] = nil
+        view, pending = next(owner.pending_width)
+      end
+      if not view then
+        if changed then owner.sync() end
+        return
+      end
       owner.pending_width[view], owner.resizing = nil, true
-      request({ operation = "resize", document = identity, view = pending.view, width = pending.width }, function(_, failure)
+      request({ operation = "resize", document = identity, view = view, width = pending }, function(_, failure)
         owner.resizing = false
         if not alive() then return end
-        if failure then notice(failure) end
+        if failure then
+          notice(failure)
+        else
+          acknowledged_width[view], changed = pending, true
+        end
         send_width()
       end, nil, function()
         owner.resizing = false
@@ -1263,7 +1316,6 @@ function M.open(options, callback)
     return true
   end
   owner.group = vim.api.nvim_create_augroup("ForgeHarnessPresentation" .. tostring(vim.uv.hrtime()), { clear = true })
-  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, { group = owner.group, callback = owner.resize })
   vim.api.nvim_create_autocmd("TextYankPost", {
     group = owner.group, buffer = options.transcript_buffer,
     callback = function()

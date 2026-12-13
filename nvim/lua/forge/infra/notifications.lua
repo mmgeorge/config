@@ -20,24 +20,24 @@ local config = require("forge.infra.config")
 ---@param message fun(elapsed_seconds: integer): string Current status, evaluated on each animation frame.
 ---@return ForgeProgressNotice notice The caller must finish this notice on every terminal path.
 function M.progress(id, title, message)
-  local started = vim.uv.hrtime()
+  local frames = require("forge.infra.spinner_frames")
+  local started, interval = vim.uv.now(), 120
   local active = true
-  local timer = assert(vim.uv.new_timer(), "Cannot create progress notification timer")
-  local frame_list = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
-  local function render()
+  local function render(now)
     if not active then return end
-    local elapsed = math.floor((vim.uv.hrtime() - started) / 1e9)
-    vim.notify(message(elapsed), vim.log.levels.INFO, {
+    local elapsed = now - started
+    vim.notify(message(math.floor(elapsed / 1000)), vim.log.levels.INFO, {
       id = id, title = title, timeout = false,
-      icon = frame_list[math.floor((vim.uv.hrtime() - started) / 120e6) % #frame_list + 1],
+      icon = frames.at(elapsed, interval),
     })
   end
+  render(started)
+  local stop = require("forge.infra.render_loop").every(interval, render, started)
   local notice = {}
   function notice.finish(text, level)
     if not active then return end
     active = false
-    timer:stop()
-    timer:close()
+    stop()
     if text then
       vim.notify(text, level or vim.log.levels.INFO, {
         id = id, title = title, timeout = level == vim.log.levels.ERROR and 8000 or 3000,
@@ -45,8 +45,6 @@ function M.progress(id, title, message)
       })
     end
   end
-  render()
-  timer:start(120, 120, vim.schedule_wrap(render))
   return notice
 end
 

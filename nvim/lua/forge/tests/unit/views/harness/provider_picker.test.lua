@@ -308,16 +308,20 @@ T["provider_catalog"] = function()
   picker.close(false)
   -- The picker polls MCP status from a repeating `vim.uv` timer. A mock timer lets the fixture
   -- advance ticks deterministically instead of waiting for the real interval.
-  local active_timer_set = {}
-  vim.uv.new_timer = function()
+  local active_timer_set, now = {}, 0
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(vim.uv, "now", function() return now end)
+  stub(vim.uv, "new_timer", function()
     local timer = {}
-    function timer:start(_, _, callback) self.callback = callback active_timer_set[self] = true end
+    function timer:start(delay, interval, callback)
+      self.callback, self.interval, active_timer_set[self] = callback, interval, now + delay
+    end
     function timer:stop() active_timer_set[self] = nil end
     function timer:close() self.closed = true active_timer_set[self] = nil end
     function timer:is_closing() return self.closed == true end
-    function timer:is_active() return active_timer_set[self] == true end
+    function timer:is_active() return active_timer_set[self] ~= nil end
     return timer
-  end
+  end)
   local function flush_scheduled()
     local flushed = false
     vim.schedule(function() flushed = true end)
@@ -325,14 +329,18 @@ T["provider_catalog"] = function()
   end
   local function advance_ticks(count)
     for _ = 1, count do
+      now = now + 128
       local timer_list = vim.tbl_keys(active_timer_set)
       for _, timer in ipairs(timer_list) do
-        if active_timer_set[timer] then timer.callback() end
+        if active_timer_set[timer] and active_timer_set[timer] <= now then
+          active_timer_set[timer] = timer.interval > 0 and now + timer.interval or nil
+          timer.callback()
+        end
       end
       flush_scheduled()
     end
   end
-  -- Advance at most two refresh intervals; the picker refreshes every 17 ticks.
+  -- Advance at most two catalog refresh intervals.
   local function advance_until(predicate, message)
     for _ = 1, 34 do
       if predicate() then return end
@@ -369,6 +377,11 @@ T["provider_catalog"] = function()
     MiniTest.expect.equality(mcp_page.option_list[2].columns[5], "status unavailable")
     advance_ticks(1)
   end
+  -- Skip two frames while the editor is busy. The next callback catches up to 1024 ms.
+  now = now + 256
+  advance_ticks(1)
+  mcp_picker = picker._state_for_test()
+  eq(picker_state.page(mcp_picker.state, mcp_picker.spec).option_list[1].label, "◐ starting-server")
   advance_until(function() return pending_refresh ~= nil end,
     "starting servers should refresh their status without reopening the picker")
   advance_ticks(34)

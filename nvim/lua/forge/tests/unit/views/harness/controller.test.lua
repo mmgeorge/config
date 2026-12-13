@@ -2657,6 +2657,38 @@ T["approval_is_held_in_replace_and_command_line_mode"] = function()
   wait_until(function() return #opened == 1 end, "leaving Command-line mode did not open the held approval")
 end
 
+T["approval_and_rename_each_refresh_one_hint_with_or_without_winbar_commands"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local state = require("forge.session").harness
+  local controller = require("forge.views.harness.controller")
+  state.session = { id = "typing", provider = "mock", model = "mock" }
+  state.composer_buf = buffer.scratch()
+  local receive
+  stub(require("forge.client"), "session_events_subscribe", function(callback)
+    receive = callback
+    return function() end
+  end)
+  mock_client.record()
+  stub(require("forge.views.harness.workspace"), "attach", function() end)
+  stub(require("forge.views.harness.prompt_history"), "attach", function() end)
+  stub(require("forge.views.harness.session_name"), "rename", function(_, _, _, refresh) refresh() end)
+  state.transcript_buf = buffer.scratch()
+  controller.attach()
+  state.transcript_win = vim.api.nvim_get_current_win()
+  local renders = 0
+  state.presentation = { transcript = {}, status_view = { render = function() renders = renders + 1 end } }
+  for _, commands in ipairs({ true, false }) do
+    state.command_set = commands and controller.command_set() or nil
+    renders = 0
+    state.approval = { { request_id = "typed-over" } }
+    receive("provider_event", { kind = "approval_cancelled", data = { request_id = "typed-over" } }, "typing")
+    eq(#state.approval, 0)
+    eq(renders, 1)
+    controller.rename_session("renamed")
+    eq(renders, 2)
+  end
+end
+
 -- The notice that names a held approval outlived the request by its notifier's timeout: a stop
 -- cancelled the approval and the notice still said one was waiting. Resolving or cancelling the
 -- request withdraws the notice and forgets the held popup in the same event.

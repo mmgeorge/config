@@ -1146,6 +1146,12 @@ T["steering_handoff_publishes_the_final_revision_and_hint_together"] = function(
   wait_until(function() return owner.can_interrupt_steering end, "steering was not staged")
 
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local perf = require("forge.infra.perf")
+  local timing
+  stub(perf, "timing_enabled", function() return true end)
+  stub(perf, "event", function(_, name, payload)
+    if name == "ui.staging_commit" then timing = payload end
+  end)
   local cooperative = require("forge.cooperative")
   local checkpoint = cooperative.checkpoint
   local intermediate
@@ -1175,6 +1181,8 @@ T["steering_handoff_publishes_the_final_revision_and_hint_together"] = function(
     patch = { patch(0, "first direction"), patch(1, "first direction and second direction") } })
   wait_until(function() return not owner.syncing end, "the handoff did not settle")
   eq(published, { 2, false })
+  eq(timing.patch_count, 2)
+  eq(timing.sync_ms >= timing.commit_ms, true)
   eq(buffer.line(fixture.transcript, 1), "first direction and second direction")
   eq(intermediate == 1, false)
 end
@@ -1228,6 +1236,27 @@ T["open_survives_buffer_swap"] = function()
   assert(fixture.owner.ready, "presentation did not become ready")
 end
 
+T["resize_burst_captures_one_profile_per_view"] = function()
+  local fixture = pending_presentation()
+  local width = require("forge.width")
+  local capture, calls = width.capture, 0
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(width, "capture", function(window)
+    calls = calls + 1
+    local profile = capture(window)
+    profile.columns = profile.columns + 1
+    return profile
+  end)
+  for _ = 1, 10 do vim.api.nvim_exec_autocmds("WinResized", { group = fixture.owner.status_view.group }) end
+  local resize = fixture.take("resize")
+  eq(calls, 1)
+  fixture.owner.resize()
+  resize.callback({})
+  fixture.take("sync").callback({ patch = {} })
+  fixture.owner.resize()
+  eq(#fixture.pending, 0)
+end
+
 T["resize_failure_continues"] = function()
   local fixture = pending_presentation()
   vim.cmd("vsplit")
@@ -1237,6 +1266,8 @@ T["resize_failure_continues"] = function()
   -- Answer the refresh that the new view requests before measuring widths.
   fixture.take("sync").callback({ patch = {} })
   wait_until(function() return not fixture.owner.syncing end, "view refresh did not settle")
+  -- Both windows must differ from the profiles acknowledged when they opened.
+  vim.api.nvim_win_set_width(fixture.window, vim.api.nvim_win_get_width(fixture.window) - 3)
   fixture.owner.resize()
   local first = fixture.take("resize")
   first.callback(nil, "resize fixture failure", { code = "invalid_request" })
@@ -1244,6 +1275,9 @@ T["resize_failure_continues"] = function()
   assert(second.params.view ~= first.params.view, "the remaining view's width was not sent")
   second.callback({})
   eq(fixture.notices, { "resize fixture failure" })
+  fixture.take("sync").callback({ patch = {} })
+  fixture.owner.resize()
+  eq(fixture.take("resize").params.view, first.params.view)
 end
 
 T["select_agent_reports_failure"] = function()
@@ -1825,7 +1859,10 @@ T["update_scheduling"] = function()
   assert(owner.transcript.revision == 0 and owner.transcript.update_pending and owner.syncing,
     "large snapshot preparation did not yield before publication")
   local count = #requests
-  owner.sync()
+  local completed = {}
+  for index = 1, 10 do
+    owner.sync(function() completed[#completed + 1] = index end)
+  end
   assert(#requests == count, "a second sync overtook pending buffer updates")
   wait_until(function() return owner.transcript.revision == 50 end, "snapshot preparation stalled", { timeout_ms = 3000 })
   assert(observed_revision == 0, "queued editor work waited for preparation to finish")
@@ -1836,7 +1873,10 @@ T["update_scheduling"] = function()
   assert(timing.maximum_commit_ms < 250, "atomic snapshot publication exceeded the commit budget")
   wait_until(function() return requests[#requests].params.revision == 50 end, "trailing refresh did not dispatch")
   assert(requests[#requests].params.revision == 50, "follow-up sync used an intermediate revision")
+  MiniTest.expect.equality(#requests, count + 1)
+  MiniTest.expect.equality(completed, {})
   requests[#requests].callback({ patch = {} })
+  MiniTest.expect.equality(completed, { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 })
   assert(not owner.syncing and not owner.applying)
   owner.close()
   requests[#requests].callback({})

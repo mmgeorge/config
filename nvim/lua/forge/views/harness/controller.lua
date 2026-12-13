@@ -493,26 +493,27 @@ local function write_winbar(state)
   end
 end
 
+vim.api.nvim_create_autocmd("User", {
+  group = vim.api.nvim_create_augroup("ForgeHarnessActiveWinbars", { clear = true }),
+  pattern = "ForgeActiveSessionChanged",
+  callback = function()
+    for _, state in pairs(session.harness_by_id) do
+      if state.transcript_buf and vim.api.nvim_buf_is_valid(state.transcript_buf)
+        and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
+        M.with_state(state, function() write_winbar(state) end)
+      end
+    end
+  end,
+})
+
 function M.refresh_winbar()
   local state = harness_state()
-  local active_id = session.active_session_id()
-  if active_id and state.session and state.session.id == active_id and not state.initial_snapshot_pending then
-    M.activate_for_editor(state)
+  local active = session.active_session_status()
+  if active and state.session and state.session.id == active.id and not state.initial_snapshot_pending then
+    local model = M.session_model_status(state)
+    if model ~= active.model_status then session.activate_session(active.id, model) end
   end
-  vim.api.nvim_create_autocmd("User", {
-    group = vim.api.nvim_create_augroup("ForgeHarnessActiveWinbars", { clear = true }),
-    pattern = "ForgeActiveSessionChanged",
-    callback = function()
-      for _, state in pairs(session.harness_by_id) do
-        if state.transcript_buf and vim.api.nvim_buf_is_valid(state.transcript_buf)
-          and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
-          M.with_state(state, function() write_winbar(state) end)
-        end
-      end
-    end,
-  })
-  if not state.command_set then return end
-  write_winbar(state)
+  if state.command_set then write_winbar(state) end
   render_status_hint(state)
 end
 
@@ -560,6 +561,21 @@ local function working_seconds()
   return math.floor(((state.status or {}).duration_ms or 0) / 1000)
 end
 
+local function status_context(state)
+  local recoverable = vim.tbl_filter(function(entry) return entry.local_only and entry.draft_state ~= "pending" end,
+    state.queue or {})
+  return {
+    restore_recovery = state.restore_recovery, recap = state.recap, rename_status = state.rename_status,
+    message_notice = diagnostic.get(state, "execution_notice", "warning"),
+    status_notice = require("forge.views.harness.health").notice(state),
+    questions = state.questions,
+    can_interrupt_steering = function() return M.can_interrupt_steering(state) end,
+    recoverable_drafts = #recoverable > 0
+      and queue_editor.staging(state, composer_text(state.composer_buf), recoverable) or nil,
+    queue_pause_hint = M.paused_queue_hint(state),
+  }
+end
+
 render_status_hint = function(state)
   if state.initial_snapshot_pending then return end
   if state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf)
@@ -570,31 +586,18 @@ render_status_hint = function(state)
       layout.resize_composer(state.composer_buf, state.composer_win)
     end
   end
-  if state.presentation and state.presentation.transcript then
-    local recoverable = vim.tbl_filter(function(entry) return entry.local_only and entry.draft_state ~= "pending" end,
-      state.queue or {})
-    local status_context = {
-      restore_recovery = state.restore_recovery, recap = state.recap, rename_status = state.rename_status,
-      message_notice = diagnostic.get(state, "execution_notice", "warning"),
-      status_notice = require("forge.views.harness.health").notice(state),
-      questions = state.questions,
-      can_interrupt_steering = function() return M.can_interrupt_steering(state) end,
-      recoverable_drafts = #recoverable > 0
-        and queue_editor.staging(state, composer_text(state.composer_buf), recoverable) or nil,
-      queue_pause_hint = M.paused_queue_hint(state),
-    }
-    if state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
-      state.presentation.status_view:render(status_context, M.command_set())
-    end
+  if state.presentation and state.presentation.transcript
+    and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
+    state.presentation.status_view:render(status_context(state), state.command_set or M.command_set())
   end
 end
 
 local function render()
   local state = harness_state()
-  if state.initial_snapshot_pending then M.refresh_winbar() return end
-  render_status_hint(state)
-  if state.host_error then M.refresh_winbar() return end
-  if state.switching_provider then M.refresh_winbar() return end
+  if state.initial_snapshot_pending or state.host_error or state.switching_provider then
+    M.refresh_winbar()
+    return
+  end
   if not (state.transcript_buf and vim.api.nvim_buf_is_valid(state.transcript_buf)
       and state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf)) then return end
   if not (state.session and state.session.id) then
@@ -612,8 +615,12 @@ local function render()
     state.presentation = nil
     owner = nil
   end
-  -- The status hint was composed above, so this path writes the winbar alone.
-  if owner and not owner.closed then owner.sync() write_winbar(state) return end
+  if owner and not owner.closed then
+    render_status_hint(state)
+    owner.sync()
+    write_winbar(state)
+    return
+  end
   if not (state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)) then
     state.transcript_win = vim.fn.win_findbuf(state.transcript_buf)[1]
     if not state.transcript_win then return end
@@ -634,9 +641,9 @@ local function render()
     transcript_window = state.transcript_win, composer_window = not state.pending_rebuild and state.composer_win or nil,
     is_alive = function() return vim.api.nvim_buf_is_valid(state.transcript_buf) and vim.api.nvim_buf_is_valid(state.composer_buf) end,
     notice = function(message) if owns_presentation() then notifications.error(message, "ForgeHarness") end end,
+    status_context = function() return status_context(state), state.command_set or M.command_set() end,
     on_update = function(speed_changed)
       if speed_changed and owns_presentation() then M.with_state(state, function() write_winbar(state) end) end
-      render_status_hint(state)
       if render_observer_for_test then render_observer_for_test(vim.api.nvim_buf_get_lines(state.transcript_buf, 0, -1, false), { native = true }) end
     end,
   }, function(opened, failure)
@@ -1007,14 +1014,12 @@ local function on_event(event, payload)
         state.approval[#state.approval + 1] = request
       end
       M.refresh_winbar()
-      render_status_hint(state)
       vim.schedule(function() M.present_approval(false, state) end)
     elseif payload.kind == "approval_resolved" or payload.kind == "approval_cancelled" then
       local request = payload.data or payload
       remove_approval(state, request.request_id)
       reconcile_approval_presentation(state)
       M.refresh_winbar()
-      render_status_hint(state)
       if #state.approval > 0 then vim.schedule(function() M.present_approval(false, state) end) end
     elseif payload.kind == "agent_updated" then
       if require("forge.views.harness.agent_catalog").replace(state, payload.data or payload) then
@@ -1606,7 +1611,6 @@ function M.rename_session(name)
   local state = harness_state()
   local model = selected_setting(state, "model")
   require("forge.views.harness.session_name").rename(state, name, model, function()
-    render_status_hint(state)
     M.refresh_winbar()
   end)
 end

@@ -118,7 +118,7 @@ function M.producer_handlers(options)
     local operation = { status = action == "push" and "Pushing…" or "Pulling…" }
     remote_active = operation
     local function publish(frame)
-      context.set_remote_action({ action = action, status = frame .. " " .. operation.status })
+      context.set_remote_action({ action = action, status = frame .. " " .. operation.status }, frame)
     end
     local stop_spinner = spinner.watch(function()
       return remote_active == operation and options.is_alive()
@@ -141,7 +141,7 @@ function M.producer_handlers(options)
       latest = percentage or latest
       if latest then
         operation.status = latest
-        publish(spinner.frame_at(vim.uv.now()))
+        context.set_remote_action({ action = action, status = spinner.frame_at(vim.uv.now()) .. " " .. latest })
       end
     end)
   end
@@ -225,9 +225,15 @@ function M.attach(options)
   end
 
   ---@param action? {action: "push"|"pull", status: string}
-  function owner.set_remote_action(action)
+  ---@param frame? string
+  function owner.set_remote_action(action, frame)
     if not alive() then return end
+    local previous = owner.presentation.remote_action
     owner.presentation.remote_action = action
+    if frame and previous and action and action.action == previous.action and options.animate then
+      options.animate(action.action == "push" and "push" or "upstream", frame)
+      return
+    end
     publish()
   end
 
@@ -243,9 +249,14 @@ function M.attach(options)
       if not alive() or revision ~= owner.about_revision then return end
       if owner.stop_about_progress then owner.stop_about_progress() owner.stop_about_progress = nil end
       owner.about = result
-      local function present_about(progress_text)
+      local function present_about(progress_text, frame)
+        local previous = owner.presentation.about
         owner.presentation.about = { state = result.state, text = progress_text or result.message or "", model = result.model,
           merge = owner.merge }
+        if frame and previous.state == "generating" and previous.model == result.model and options.animate then
+          options.animate("about", frame)
+          return
+        end
         publish()
       end
       if result.state == "generating" then

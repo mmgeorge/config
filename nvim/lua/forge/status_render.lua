@@ -1339,9 +1339,38 @@ function M.present_sidebar(session)
   return { kind = "Applied", revision = session.revision }
 end
 
+local progress_namespace = vim.api.nvim_create_namespace("ForgeStatusProgress")
+local progress_mark = { push = 1, upstream = 2, about = 3 }
+
+---Only overlay the glyph. A real progress change replaces the underlying context row.
+---@param session ForgeStatusReplica
+---@param role string
+---@param frame string
+function M.animate_context(session, role, frame)
+  if session.status ~= "Applied" then return end
+  local id = "status:context:" .. role
+  if not session.sequence.node[id] then return end
+  local chunks = session.source_entry[id].chunk[1]
+  if not chunks[2] or chunks[2][2] ~= "ForgeStatusFetching" then return end
+  local _, start = session.sequence:position(id)
+  local row = buffer.physical_row(session, start)
+  if not row then return end
+  local source = session.decoration_location and session.decoration_location(row)
+  if session.decoration_location and (not source or source.block ~= id) then return end
+  local column = #chunks[1][1] + (source and source.display_indent or 0)
+  vim.api.nvim_buf_set_extmark(session.buffer, progress_namespace, row, column, {
+    id = progress_mark[role], virt_text = { { frame, "ForgeStatusFetching" } }, virt_text_pos = "overlay",
+    end_col = column + #frame, invalidate = true, undo_restore = false,
+  })
+  require("forge.infra.command_line_redraw").request()
+end
+
 ---@param session ForgeStatusReplica
 ---@param presentation table
 function M.present_context(session, presentation)
+  if session.presentation.remote_action or (session.presentation.about or {}).state == "generating" then
+    vim.api.nvim_buf_clear_namespace(session.buffer, progress_namespace, 0, -1)
+  end
   session.presentation = presentation
   if session.inventory and session.status == "Applied" then
     local ok, failure = pcall(function()

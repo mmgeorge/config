@@ -142,6 +142,12 @@ regions. A change to either region patches its source and visible rows without
 reconstructing the file inventory. Views with inline comment cards retain their
 source-aware publication path.
 
+Push, pull and About publish their initial text, changed Git output or model, and
+completion through the context renderer. Between those updates the shared
+animation clock replaces only the spinner glyph with an overlay on the owning
+row. This leaves the buffer text, sidebar projection and expanded diffs intact.
+The next context publication clears the overlays before replacing the rows.
+
 An external refresh observes the whole inventory because Forge does not know which paths changed. A known write instead reconciles the staged and unstaged sides of its affected paths. Both send changed records, retired handles, and section edits. Adding one file to Staged sends its handle and insertion offset, not the other staged handles. The host still maintains a sorted vector, so an insertion can shift handles in memory without reading those files or serializing their rows.
 
 The editor applies section edits against the base revision. It uses the row index to skip consecutive runs of unchanged files, including their loaded bodies. For example, removing the last unstaged file changes the physical position of every staged file but does not require text or metadata edits for any of them. A matching settlement advances the inventory revision and pending operations without rewriting buffer text.

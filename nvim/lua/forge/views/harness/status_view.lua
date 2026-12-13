@@ -6,6 +6,8 @@
 ---@field notice fun(message: string)
 ---@field recover? fun(document: table)
 ---@field refresh? fun()
+---@field status_context? fun(): HarnessStatusContext, ForgeViewCommandSet
+---@field on_resize? fun()
 
 ---@class HarnessStatusView
 ---@field buffer integer
@@ -21,7 +23,10 @@
 ---@field namespace integer
 ---@field animation_namespace integer
 ---@field group integer
----@field timer? uv.uv_timer_t
+---@field stop_animation? fun()
+---@field animation_interval? integer
+---@field phase_frame? string
+---@field check_frame? string
 ---@field label_timer? uv.uv_timer_t Requests the synchronization that brings the next elapsed label.
 ---@field release_geometry? fun()
 ---@field closed boolean
@@ -56,7 +61,10 @@ function StatusView.new(options)
   if options.composer_window then
     self.release_geometry = require("forge.views.harness.layout").observe_composer(options.composer_window, function() self:resize() end)
   end
-  vim.api.nvim_create_autocmd({ "WinResized", "VimResized", "TabEnter", "BufWinEnter" }, {
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = self.group, callback = options.on_resize or function() self:resize() end,
+  })
+  vim.api.nvim_create_autocmd({ "TabEnter", "BufWinEnter" }, {
     group = self.group, callback = function() self:resize() end,
   })
   vim.api.nvim_create_autocmd("WinScrolled", {
@@ -152,6 +160,7 @@ end
 ---@param commands? ForgeViewCommandSet
 function StatusView:render(context, commands)
   if self.closed then return end
+  if not context and self.options.status_context then context, commands = self.options.status_context() end
   if context then
     context.background_terminals = self.context.background_terminals
     self.context = context
@@ -194,41 +203,61 @@ function StatusView:render(context, commands)
   command_line_redraw.request()
 end
 
-function StatusView:update_animation()
-  if self.timer then self.timer:stop() self.timer:close() self.timer = nil end
-  if not vim.api.nvim_buf_is_valid(self.buffer) then return end
-  vim.api.nvim_buf_clear_namespace(self.buffer, self.animation_namespace, 0, -1)
+---Only a new layout can move a mark. Clock ticks update changed glyphs in place.
+---@param now integer
+function StatusView:draw_animation(now)
+  if self.closed or self.suspended or not self.options.alive()
+    or not self.window or not vim.api.nvim_win_is_valid(self.window) then
+    if self.stop_animation then self.stop_animation() end
+    self.stop_animation, self.animation_interval = nil, nil
+    return
+  end
   local content = self.content
-  local leading_rows = self.leading_rows
-  local visible = not self.suspended and self.window and vim.api.nvim_win_is_valid(self.window)
+  if not content then return end
+  local changed = false
+  local phase = content.animated and spinner.frame_at(now)
+  if phase and phase ~= self.phase_frame then
+    vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.animated + self.leading_rows, 0,
+      { id = 1, virt_text = { { phase, "ForgeTimelineStatusSpinner" } }, virt_text_win_col = 0 })
+    self.phase_frame, changed = phase, true
+  end
+  local circle = spinner.circle_frame_at(now)
+  if content.spinners and circle ~= self.check_frame then
+    for index, marker in ipairs(content.spinners) do
+      vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, marker.row + self.leading_rows, marker.column,
+        { id = index + 1, virt_text = { { circle, "ForgeStatusHint" } }, virt_text_pos = "overlay" })
+      changed = true
+    end
+    self.check_frame = circle
+  end
+  if changed then command_line_redraw.request() end
+end
+
+function StatusView:update_animation()
+  local content = self.content
+  local valid = vim.api.nvim_buf_is_valid(self.buffer)
+  local visible = valid and self.options.alive() and not self.suspended and self.window and vim.api.nvim_win_is_valid(self.window)
+  local interval
+  if visible and content then
+    if content.animated then interval = spinner.frame_interval_ms
+    elseif content.spinners and #content.spinners > 0 then interval = spinner.circle_frame_interval_ms end
+  end
+  if self.stop_animation and self.animation_interval ~= interval then
+    self.stop_animation()
+    self.stop_animation, self.animation_interval = nil, nil
+  end
+  if not valid then return end
+  vim.api.nvim_buf_clear_namespace(self.buffer, self.animation_namespace, 0, -1)
+  self.phase_frame, self.check_frame = nil, nil
   if content and content.waiting and visible then
-    vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.waiting + leading_rows, 0,
+    vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.waiting + self.leading_rows, 0,
       { id = 1, virt_text = { { "◷", "ForgeStatusHint" } }, virt_text_win_col = 0 })
   end
-  if content and (content.animated or #(content.spinners or {}) > 0) and visible then
-    local timer, failure = vim.uv.new_timer()
-    if not timer then self.options.notice("Could not start the status animation timer: " .. tostring(failure)) return end
-    -- A tick scheduled before this timer stopped must not overwrite the next state's icon.
-    local function draw()
-      if self.timer ~= timer or self.closed or self.suspended or not self.options.alive() then return end
-      local now = vim.uv.now()
-      if content.animated then
-        local frame = spinner.frame_at(now)
-        vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.animated + leading_rows, 0,
-          { id = 1, virt_text = { { frame, "ForgeTimelineStatusSpinner" } }, virt_text_win_col = 0 })
-      end
-      local circle_frame = spinner.circle_frame_at(now)
-      for index, marker in ipairs(content.spinners or {}) do
-        vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, marker.row + leading_rows, marker.column,
-          { id = index + 1, virt_text = { { circle_frame, "ForgeStatusHint" } }, virt_text_pos = "overlay" })
-      end
-      command_line_redraw.request()
-    end
-    self.timer = timer
-    draw()
-    local interval = content.animated and spinner.frame_interval_ms or spinner.circle_frame_interval_ms
-    timer:start(interval, interval, vim.schedule_wrap(draw))
-  end
+  if not interval then return end
+  self:draw_animation(vim.uv.now())
+  if self.stop_animation then return end
+  self.animation_interval = interval
+  self.stop_animation = require("forge.infra.render_loop").every(interval, function(now) self:draw_animation(now) end)
 end
 
 ---Request one synchronization after `delay_ms`, when the host reports that a running elapsed
@@ -368,7 +397,6 @@ function StatusView:close(wiping)
   self:suspend(true)
   self.closed = true
   if self.release_geometry then self.release_geometry() end
-  if self.timer then self.timer:stop() self.timer:close() self.timer = nil end
   self:schedule_refresh(nil)
   vim.api.nvim_del_augroup_by_id(self.group)
   if self.details and vim.api.nvim_win_is_valid(self.details.window) then vim.api.nvim_win_close(self.details.window, true) end
