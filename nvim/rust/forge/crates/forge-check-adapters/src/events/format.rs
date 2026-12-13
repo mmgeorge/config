@@ -1,8 +1,10 @@
 use super::super::contract::{ITEM_LIMIT, validate_path};
 use super::super::{AdapterError, PathSelection, RunExit};
 use super::TestPhase;
+use super::diagnostics::DiagnosticCollection;
 use forge_checks::results::{
-    FormatFileResult, FormatOperation, FormatProgress, FormatResult, FormatStatus,
+    Diagnostic, FormatFileResult, FormatOperation, FormatProgress, FormatResult, FormatStatus,
+    Severity,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -35,6 +37,7 @@ pub enum FormatEvent {
     Output {
         text: String,
     },
+    Diagnostic(Diagnostic),
     Error {
         message: String,
     },
@@ -55,6 +58,7 @@ pub struct FormatSink {
     complete: bool,
     unsupported: bool,
     record_count: usize,
+    findings: DiagnosticCollection,
     phase: Option<TestPhase>,
     widened: Option<String>,
     remaining_text: usize,
@@ -81,6 +85,7 @@ impl FormatSink {
             complete: false,
             unsupported: false,
             record_count: 0,
+            findings: DiagnosticCollection::default(),
             phase: None,
             widened: None,
             remaining_text: TEXT_LIMIT,
@@ -125,6 +130,8 @@ impl FormatSink {
     pub fn progress(&self) -> FormatProgress {
         FormatProgress {
             phase: self.phase,
+            errors: self.findings.count(Severity::Error),
+            warnings: self.findings.count(Severity::Warning),
             total: self.declared_files.then_some(self.files.len()),
             reported: self
                 .files
@@ -186,8 +193,10 @@ impl FormatSink {
             operation: self.operation,
             selection: self.selection,
             widened: self.widened,
+            diagnostics: self.findings.diagnostics,
+            truncated: self.findings.truncated,
             files: self.files.into_values().collect(),
-            truncated_bytes: self.truncated_bytes,
+            truncated_bytes: self.truncated_bytes + self.findings.truncated_bytes,
             error: self.error,
             protocol_error: self.protocol_error,
             exit: exit.and_then(|exit| exit.code),
@@ -207,6 +216,7 @@ impl FormatSink {
         match event {
             FormatEvent::Unknown | FormatEvent::Output { .. } => {}
             FormatEvent::Phase { name, .. } => self.phase = Some(name),
+            FormatEvent::Diagnostic(diagnostic) => self.findings.accept(diagnostic)?,
             FormatEvent::Plan { files, widened } => {
                 if self.plan_seen || self.file_seen {
                     return Err(AdapterError::Protocol(

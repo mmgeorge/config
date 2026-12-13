@@ -11,6 +11,15 @@ all final checks.
 
 Run `rust-build` inside Harness, or build the development executable with Cargo. The output is `nvim/rust/forge/target/debug/forge` (`forge.exe` on Windows).
 
+Inspect `check_definition_list` before selecting a Rust check. With the
+[Cargo builtins](../../docs/forge/checks.md#rust-builtins), use `rust-check`
+or `rust-clippy` with a package selector for focused feedback. Neither
+refreshes the executable. For compiler failures, start with the locations
+in `check_result` and request structured details for related notes and edits.
+When switching an existing project, keep its Nextest definition and any
+command that provides lint fixes. Publish the binary build definition last
+after the running host advertises the new builtins.
+
 ```nu
 cd nvim/rust/forge
 cargo build --profile dev --locked --bin forge
@@ -100,6 +109,10 @@ features of vendored workspace members in the host.
 Cargo still distinguishes host build dependencies, test targets and normal
 libraries. Check the actual artifact paths when comparing reuse. Use
 `cargo nextest run --cargo-profile dev --locked --workspace` for full coverage.
+
+The shared Nextest setup script sets `RUST_MIN_STACK` to 16 MiB for test
+processes. This gives unoptimized service futures room on Rust test threads
+without changing the development profile or the host worker configuration.
 
 Use `rust-test` for Rust tests and [Editor tests](editor-tests.md) for Lua selection and fixtures. See [Verification by area](verification-by-area.md) for targeted coverage and [Check adapter integration](extending-project-checks.md#check-adapter-process-integration) for runner and process tests.
 

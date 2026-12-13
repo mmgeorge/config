@@ -29,6 +29,9 @@ fn published_categories_match_constructible_contracts() {
     });
     let adapters = [
         ("script", config),
+        ("rust_build", AdapterConfig::RustBuild(Default::default())),
+        ("rust_check", AdapterConfig::RustCheck(Default::default())),
+        ("rust_clippy", AdapterConfig::RustClippy(Default::default())),
         (
             "rust_nextest",
             AdapterConfig::RustNextest(RustNextestOptions::default()),

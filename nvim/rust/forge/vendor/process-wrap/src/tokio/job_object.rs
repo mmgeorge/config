@@ -228,7 +228,7 @@ impl ChildWrapper for JobObjectChild {
 		terminate_job(self.job_port.job, 1)
 	}
 
-	fn wait_with_job_cleanup(
+	fn wait_with_cleanup_on_root_exit(
 		&mut self,
 	) -> Pin<Box<dyn Future<Output = Result<ExitStatus>> + Send + '_>> {
 		if self.collection.is_some() {

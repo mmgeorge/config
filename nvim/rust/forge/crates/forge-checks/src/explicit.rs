@@ -7,7 +7,10 @@ use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{CheckCategory, CheckOperation};
+use super::{
+    CheckCategory, CheckOperation,
+    adapter::{AdapterConfig, AdapterError, CargoOptions, RustNextestOptions},
+};
 
 pub use forge_protocol::checks::{CaseAddress, Invocation, Operation, Selector};
 
@@ -55,6 +58,8 @@ pub struct Definition {
     directory: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     before: Vec<BeforeCommand>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cargo: Option<SavedCargoOptions>,
     #[serde(flatten)]
     backend: Backend,
 }
@@ -79,7 +84,7 @@ enum Backend {
 #[serde(deny_unknown_fields)]
 struct RawDefinition {
     name: String,
-    /// Run one check at a time within this workspace group. Defaults to `cargo` for `rust-nextest`.
+    /// Run one check at a time within this workspace group. Defaults to `cargo` for Rust builtins.
     serial_group: Option<String>,
     directory: Option<String>,
     #[serde(default)]
@@ -89,6 +94,27 @@ struct RawDefinition {
     _legacy_ignore: Option<serde::de::IgnoredAny>,
     command: Option<Command>,
     builtin: Option<Builtin>,
+    cargo: Option<SavedCargoOptions>,
+}
+
+/// Preserve omitted flags so the builtin and configured package can supply scope defaults.
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedCargoOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cargo_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<bool>,
+    #[serde(default)]
+    all_targets: bool,
+    #[serde(default)]
+    deny_warnings: bool,
 }
 
 impl<'de> Deserialize<'de> for Definition {
@@ -103,18 +129,44 @@ impl<'de> Deserialize<'de> for Definition {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Builtin {
+    RustBuild,
+    RustCheck,
+    RustClippy,
     RustNextest,
     Vitest,
 }
 
 impl Builtin {
     /// Get the builtins available in the saved check schema.
-    pub const ALL: [Self; 2] = [Self::RustNextest, Self::Vitest];
+    pub const ALL: [Self; 5] = [
+        Self::RustBuild,
+        Self::RustCheck,
+        Self::RustClippy,
+        Self::RustNextest,
+        Self::Vitest,
+    ];
 
     /// Get the adapter configuration retained in check evidence.
-    fn adapter_config(self) -> super::adapter::AdapterConfig {
-        use super::adapter::{AdapterConfig, RustNextestOptions};
+    fn adapter_config(self, saved: Option<SavedCargoOptions>) -> AdapterConfig {
+        let options = || {
+            let saved = saved.unwrap_or_default();
+            let defaults = CargoOptions::default();
+            CargoOptions {
+                cargo_profile: saved.cargo_profile.unwrap_or(defaults.cargo_profile),
+                locked: saved.locked.unwrap_or(defaults.locked),
+                workspace: saved
+                    .workspace
+                    .unwrap_or(self != Self::RustBuild && saved.package.is_none()),
+                package: saved.package,
+                bin: saved.bin,
+                all_targets: saved.all_targets,
+                deny_warnings: saved.deny_warnings,
+            }
+        };
         match self {
+            Self::RustBuild => AdapterConfig::RustBuild(options()),
+            Self::RustCheck => AdapterConfig::RustCheck(options()),
+            Self::RustClippy => AdapterConfig::RustClippy(options()),
             Self::RustNextest => AdapterConfig::RustNextest(RustNextestOptions {
                 locked: true,
                 ..RustNextestOptions::default()
@@ -186,6 +238,7 @@ impl TryFrom<RawDefinition> for Definition {
             directory,
             before,
             _legacy_ignore: _,
+            cargo,
             command,
             builtin,
         } = raw;
@@ -218,13 +271,28 @@ impl TryFrom<RawDefinition> for Definition {
                 anyhow::bail!("{name}: declare exactly one of command or builtin");
             }
         };
-        Ok(Self {
+        ensure!(
+            cargo.is_none()
+                || matches!(
+                    builtin,
+                    Some(Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy)
+                ),
+            "{name}: cargo options require rust-build, rust-check or rust-clippy"
+        );
+        let definition = Self {
             name,
             serial_group,
             directory,
             before,
+            cargo,
             backend,
-        })
+        };
+        if definition.cargo.is_some() {
+            definition
+                .cargo_config(&Selector::All)
+                .with_context(|| definition.name.clone())?;
+        }
+        Ok(definition)
     }
 }
 
@@ -382,6 +450,7 @@ impl Definition {
             before: Vec::new(),
             _legacy_ignore: None,
             builtin: None,
+            cargo: None,
             command: Some(command),
         })
     }
@@ -395,6 +464,7 @@ impl Definition {
             before: Vec::new(),
             _legacy_ignore: None,
             command: None,
+            cargo: None,
             builtin: Some(builtin),
         })
     }
@@ -412,8 +482,8 @@ impl Definition {
     /// Get the configured group or the builtin's default for scheduling and discovery.
     pub fn serial_group(&self) -> Option<&str> {
         self.serial_group.as_deref().or(match self.builtin() {
-            Some(Builtin::RustNextest) => Some("cargo"),
             Some(Builtin::Vitest) | None => None,
+            Some(_) => Some("cargo"),
         })
     }
 
@@ -431,6 +501,7 @@ impl Definition {
             Backend::Builtin {
                 builtin: Builtin::Vitest,
             } => Ok(super::adapter::VITEST_COMMAND.into()),
+            Backend::Builtin { .. } => Ok(self.cargo_config(&invocation.select)?.display()),
         }
     }
 
@@ -456,7 +527,12 @@ impl Definition {
     pub fn category(&self) -> CheckCategory {
         match &self.backend {
             Backend::Command { command } => command.category(),
-            Backend::Builtin { .. } => CheckCategory::Test,
+            Backend::Builtin { builtin } => match builtin {
+                Builtin::RustBuild => CheckCategory::Build,
+                Builtin::RustCheck => CheckCategory::TypeCheck,
+                Builtin::RustClippy => CheckCategory::Lint,
+                Builtin::RustNextest | Builtin::Vitest => CheckCategory::Test,
+            },
         }
     }
 
@@ -464,7 +540,9 @@ impl Definition {
     pub fn supervisor_definition(&self) -> Result<super::CheckDefinition> {
         let directory = self.directory().to_owned();
         let runner = match self.builtin() {
-            Some(builtin) => super::CheckRunner::Adapter(builtin.adapter_config()),
+            Some(builtin) => {
+                super::CheckRunner::Adapter(builtin.adapter_config(self.cargo.clone()))
+            }
             None => super::CheckRunner::Command(
                 self.bind(
                     Path::new("."),
@@ -486,8 +564,10 @@ impl Definition {
             area: directory.clone(),
             trigger: super::CheckTrigger::AnyChange,
             scope: match &runner {
-                super::CheckRunner::Command(_) => super::CheckScope::All,
-                super::CheckRunner::Adapter(_) => super::CheckScope::Tests,
+                super::CheckRunner::Adapter(_) if self.category() == CheckCategory::Test => {
+                    super::CheckScope::Tests
+                }
+                _ => super::CheckScope::All,
             },
             directory,
             runner,
@@ -503,6 +583,46 @@ impl Definition {
             }
             CheckCategory::Test | CheckCategory::Build | CheckCategory::Custom => Operation::Run,
         }
+    }
+
+    /// Only an unrestricted workspace can be narrowed to an arbitrary package.
+    fn accepts_package(&self) -> bool {
+        let workspace_default = match self.builtin() {
+            Some(Builtin::RustBuild) => false,
+            Some(Builtin::RustCheck | Builtin::RustClippy) => true,
+            _ => return false,
+        };
+        self.cargo.as_ref().map_or(workspace_default, |options| {
+            options.workspace.unwrap_or(workspace_default)
+                && options.package.is_none()
+                && options.bin.is_none()
+        })
+    }
+
+    /// Bind the selected package without widening a fixed target or retaining workspace mode.
+    pub fn cargo_config(&self, select: &Selector) -> Result<AdapterConfig, AdapterError> {
+        let Some(builtin @ (Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy)) =
+            self.builtin()
+        else {
+            return Err(AdapterError::Unsupported("expected a Cargo builtin".into()));
+        };
+        let mut saved = self.cargo.clone().unwrap_or_default();
+        match select {
+            Selector::All => {}
+            Selector::Package { package } if self.accepts_package() => {
+                saved.workspace = Some(false);
+                saved.package = Some(package.clone());
+            }
+            _ => {
+                return Err(AdapterError::Unsupported(format!(
+                    "{} does not support this selector",
+                    self.name
+                )));
+            }
+        }
+        let config = builtin.adapter_config(Some(saved));
+        config.validate(self.category())?;
+        Ok(config)
     }
 
     /// Validate a requested invocation without enumerating test cases or launching its command.
@@ -549,6 +669,15 @@ impl Definition {
                     }
                     _ => anyhow::bail!("vitest supports run.all, run.file and exact case IDs"),
                 }
+            }
+            Backend::Builtin { .. } => {
+                ensure!(
+                    invocation.operation == self.default_operation(),
+                    "{} requires {:?}",
+                    self.name,
+                    self.default_operation()
+                );
+                self.cargo_config(&invocation.select)?;
             }
         }
         Ok(())
@@ -634,8 +763,15 @@ impl Definition {
                 SelectorCapability::new(File, vec!["path"]),
                 SelectorCapability::new(Case, vec!["ids"]),
             ],
+            Backend::Builtin { .. } => {
+                let mut options = vec![SelectorCapability::new(All, vec![])];
+                if self.accepts_package() {
+                    options.push(SelectorCapability::new(Package, vec!["package"]));
+                }
+                options
+            }
         };
-        BTreeMap::from([(Operation::Run, options)])
+        BTreeMap::from([(self.default_operation(), options)])
     }
 }
 

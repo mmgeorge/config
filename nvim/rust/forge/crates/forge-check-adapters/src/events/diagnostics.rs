@@ -76,11 +76,8 @@ pub struct DiagnosticSink {
     record_count: usize,
     phase: Option<TestPhase>,
     widened: Option<String>,
-    diagnostics: Vec<Diagnostic>,
-    counts: BTreeMap<Severity, usize>,
-    truncated: BTreeMap<Severity, usize>,
-    retained_bytes: usize,
-    truncated_bytes: u64,
+    message: Option<String>,
+    findings: DiagnosticCollection,
     artifacts: Vec<(String, Option<String>)>,
     error: Option<String>,
     protocol_error: Option<String>,
@@ -107,11 +104,8 @@ impl DiagnosticSink {
             record_count: 0,
             phase: None,
             widened: None,
-            diagnostics: Vec::new(),
-            counts: BTreeMap::new(),
-            truncated: BTreeMap::new(),
-            retained_bytes: 0,
-            truncated_bytes: 0,
+            message: None,
+            findings: DiagnosticCollection::default(),
             artifacts: Vec::new(),
             error: None,
             protocol_error: None,
@@ -153,22 +147,15 @@ impl DiagnosticSink {
     pub fn progress(&self) -> DiagnosticProgress {
         DiagnosticProgress {
             phase: self.phase,
+            message: self.message.clone(),
             targets_total: self.declared_targets.then_some(self.targets.len()),
             targets_finished: self
                 .targets
                 .values()
                 .filter(|target| target.status.is_some())
                 .count(),
-            errors: self
-                .counts
-                .get(&Severity::Error)
-                .copied()
-                .unwrap_or_default(),
-            warnings: self
-                .counts
-                .get(&Severity::Warning)
-                .copied()
-                .unwrap_or_default(),
+            errors: self.findings.count(Severity::Error),
+            warnings: self.findings.count(Severity::Warning),
         }
     }
 
@@ -206,14 +193,7 @@ impl DiagnosticSink {
                 Some(RunExit {
                     success: false,
                     code,
-                }) if self.error.is_none()
-                    && self
-                        .counts
-                        .get(&Severity::Error)
-                        .copied()
-                        .unwrap_or_default()
-                        == 0 =>
-                {
+                }) if self.error.is_none() && self.findings.count(Severity::Error) == 0 => {
                     self.error = Some(format!(
                         "the tool exited with status {code:?} without reporting an error"
                     ));
@@ -228,9 +208,9 @@ impl DiagnosticSink {
             selection: self.selection,
             widened: self.widened,
             targets: self.targets.into_values().collect(),
-            diagnostics: self.diagnostics,
-            truncated: self.truncated,
-            truncated_bytes: self.truncated_bytes,
+            diagnostics: self.findings.diagnostics,
+            truncated: self.findings.truncated,
+            truncated_bytes: self.findings.truncated_bytes,
             artifacts: self.artifacts,
             error: self.error,
             protocol_error: self.protocol_error,
@@ -250,7 +230,10 @@ impl DiagnosticSink {
         self.record_count += 1;
         match event {
             DiagnosticEvent::Unknown | DiagnosticEvent::Output { .. } => {}
-            DiagnosticEvent::Phase { name, .. } => self.phase = Some(name),
+            DiagnosticEvent::Phase { name, message } => {
+                self.phase = Some(name);
+                self.message = message;
+            }
             DiagnosticEvent::Plan { targets, widened } => {
                 if self.plan_seen || self.target_seen {
                     return Err(AdapterError::Protocol(
@@ -309,8 +292,7 @@ impl DiagnosticSink {
                 target.duration_ms = duration_ms;
                 self.target_seen = true;
             }
-            DiagnosticEvent::Diagnostic(mut diagnostic) => {
-                diagnostic_validate(&diagnostic)?;
+            DiagnosticEvent::Diagnostic(diagnostic) => {
                 if self.declared_targets
                     && diagnostic
                         .target
@@ -321,21 +303,7 @@ impl DiagnosticSink {
                         "diagnostic references an unplanned target".into(),
                     ));
                 }
-                *self.counts.entry(diagnostic.severity).or_default() += 1;
-                let keep = self.diagnostics.len() < DIAGNOSTIC_LIMIT;
-                let mut remaining = if keep {
-                    TEXT_LIMIT.saturating_sub(self.retained_bytes)
-                } else {
-                    0
-                };
-                let before = remaining;
-                self.truncated_bytes += diagnostic_text_retain(&mut diagnostic, &mut remaining);
-                self.retained_bytes += before - remaining;
-                if keep {
-                    self.diagnostics.push(diagnostic);
-                } else {
-                    *self.truncated.entry(diagnostic.severity).or_default() += 1;
-                }
+                self.findings.accept(diagnostic)?;
             }
             DiagnosticEvent::Artifact { path, kind } => {
                 if self.category != DiagnosticCategory::Build {
@@ -397,15 +365,52 @@ impl DiagnosticSink {
     }
 }
 
+/// Count accepted findings independently from retained detail in every command category.
+#[derive(Default)]
+pub(super) struct DiagnosticCollection {
+    pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) truncated: BTreeMap<Severity, usize>,
+    pub(super) truncated_bytes: u64,
+    counts: BTreeMap<Severity, usize>,
+    retained_bytes: usize,
+}
+
+impl DiagnosticCollection {
+    pub(super) fn count(&self, severity: Severity) -> usize {
+        self.counts.get(&severity).copied().unwrap_or_default()
+    }
+
+    pub(super) fn accept(&mut self, mut diagnostic: Diagnostic) -> Result<(), AdapterError> {
+        diagnostic_validate(&diagnostic)?;
+        *self.counts.entry(diagnostic.severity).or_default() += 1;
+        if self.diagnostics.len() >= DIAGNOSTIC_LIMIT {
+            *self.truncated.entry(diagnostic.severity).or_default() += 1;
+            self.truncated_bytes += diagnostic_text_retain(&mut diagnostic, &mut 0);
+        } else {
+            let mut remaining = TEXT_LIMIT - self.retained_bytes;
+            self.truncated_bytes += diagnostic_text_retain(&mut diagnostic, &mut remaining);
+            self.retained_bytes = TEXT_LIMIT - remaining;
+            self.diagnostics.push(diagnostic);
+        }
+        Ok(())
+    }
+}
+
 /// Validate location ownership before truncation can remove diagnostic text.
 fn diagnostic_validate(diagnostic: &Diagnostic) -> Result<(), AdapterError> {
-    if let Some(path) = &diagnostic.path {
-        validate_path(path)?;
-    }
-    if diagnostic.range.is_some() && diagnostic.path.is_none() {
-        return Err(AdapterError::Protocol(
-            "diagnostic range requires a repository path".into(),
-        ));
+    let primary = (&diagnostic.path, &diagnostic.range);
+    let related = diagnostic
+        .related
+        .iter()
+        .map(|note| (&note.path, &note.range));
+    for (path, range) in std::iter::once(primary).chain(related) {
+        if let Some(path) = path {
+            validate_path(path)?;
+        } else if range.is_some() {
+            return Err(AdapterError::Protocol(
+                "diagnostic range requires a repository path".into(),
+            ));
+        }
     }
     for fix in &diagnostic.fixes {
         for edit in &fix.edits {
@@ -428,12 +433,12 @@ fn diagnostic_text_retain(diagnostic: &mut Diagnostic, remaining: &mut usize) ->
     {
         omitted += text_retain(text, remaining);
     }
-    for fix in &mut diagnostic.fixes {
-        omitted += text_retain(&mut fix.message, remaining);
-        for edit in &mut fix.edits {
-            omitted += text_retain(&mut edit.replacement, remaining);
-        }
+    for note in &mut diagnostic.related {
+        omitted += text_retain(&mut note.message, remaining);
     }
+    omitted +=
+        forge_checks::results::SuggestedFix::retain_complete(&mut diagnostic.fixes, remaining)
+            as u64;
     omitted
 }
 
@@ -453,7 +458,44 @@ mod tests {
             target: None,
             rendered: None,
             fixes: vec![],
+            related: vec![],
         }
+    }
+
+    /// Exercise the private text budget without allocating a full command log.
+    #[test]
+    fn grouped_edits_are_retained_only_when_every_replacement_fits() {
+        use forge_checks::results::{
+            RelatedInformation, SourcePosition, SourceRange, SuggestedFix, TextEdit,
+        };
+
+        let mut finding = diagnostic(Severity::Error, "move".into());
+        finding.related.push(RelatedInformation {
+            message: "note".into(),
+            path: None,
+            range: None,
+        });
+        let edit = TextEdit {
+            path: "src/lib.rs".into(),
+            range: SourceRange::new(SourcePosition::new(1, 1).unwrap(), None).unwrap(),
+            replacement: "é".into(),
+        };
+        finding.fixes.push(SuggestedFix {
+            message: "fix".into(),
+            applicability: Some("maybe".into()),
+            edits: vec![edit.clone(), edit],
+        });
+
+        let mut exact = finding.clone();
+        let mut remaining = 20;
+        assert_eq!(diagnostic_text_retain(&mut exact, &mut remaining), 0);
+        assert_eq!(remaining, 0);
+        assert_eq!(exact, finding);
+
+        let mut remaining = 19;
+        assert_eq!(diagnostic_text_retain(&mut finding, &mut remaining), 12);
+        assert_eq!(remaining, 11);
+        assert!(finding.fixes.is_empty());
     }
 
     /// Preserve exact severity counts and failure status after both retention limits.

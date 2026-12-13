@@ -13,6 +13,7 @@ pub(super) fn latest_line(output: &str) -> Option<String> {
 fn message_line(line: &str) -> Option<&str> {
     let line = line.trim();
     if line.is_empty()
+        || line.starts_with("{\"reason\":")
         || line.chars().all(|character| {
             character.is_whitespace()
                 || matches!(

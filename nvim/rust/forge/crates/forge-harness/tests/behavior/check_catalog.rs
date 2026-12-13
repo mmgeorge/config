@@ -9,6 +9,42 @@ use forge_harness::{
 };
 
 #[test]
+fn cargo_checks_admit_package_scope_without_widening_file_requests() -> Result<()> {
+    let mut harness = Harness::in_memory();
+    for (name, builtin) in [("types", Builtin::RustCheck), ("lint", Builtin::RustClippy)] {
+        harness = harness.check(Definition::for_builtin(name, builtin)?);
+    }
+    let host = harness.build()?;
+    let checks = host.checks();
+    for definition in checks.explicit.as_ref().unwrap() {
+        let name = definition.name();
+        let select = |select| -> Result<_> {
+            let invocation = Invocation {
+                check: name.into(),
+                operation: Operation::Check,
+                select,
+            };
+            definition.validate_invocation(&invocation)?;
+            RunRequest::from(invocation).selections(&checks.config, &ChangeInventory::Untracked)
+        };
+        let package = Selector::Package {
+            package: "forge-checks".into(),
+        };
+        assert!(matches!(
+            &select(package.clone())?[name],
+            CheckSelection::Explicit { invocation } if invocation.select == package
+        ));
+        assert!(
+            select(Selector::File {
+                path: "src/lib.rs".into()
+            })
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn exclusions_change_selection_without_changing_the_authored_digest() -> Result<()> {
     let web = Definition::for_builtin("web", Builtin::Vitest)?;
     let core = Definition::for_builtin("core", Builtin::RustNextest)?;

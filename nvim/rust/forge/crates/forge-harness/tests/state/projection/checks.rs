@@ -84,6 +84,8 @@ fn selected_command(
 
 fn test_results(cases: Vec<CaseResult>) -> TestRunResult {
     TestRunResult {
+        diagnostics: Vec::new(),
+        truncated: Default::default(),
         selection: Default::default(),
         items: Vec::new(),
         widened: None,
@@ -393,6 +395,7 @@ fn quickfix_only_includes_located_diagnostics_and_preserves_severity() -> Result
 
 fn diagnostic_run() -> Result<CheckRun> {
     let diagnostic = |severity, message: &str, path: Option<&str>| Diagnostic {
+        related: Vec::new(),
         severity,
         message: message.into(),
         path: path.map(str::to_owned),
@@ -474,6 +477,8 @@ fn format_results_preserve_file_details_after_restore() -> Result<()> {
         1..11,
     );
     command.result = Some(AdapterResult::Format(FormatResult {
+        diagnostics: Vec::new(),
+        truncated: Default::default(),
         operation: FormatOperation::Check,
         selection: Default::default(),
         widened: Some("checked workspace".into()),

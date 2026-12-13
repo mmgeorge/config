@@ -174,6 +174,9 @@ pub fn validate_path(path: &str) -> Result<(), AdapterError> {
 #[serde(rename_all = "snake_case")]
 pub enum AdapterConfig {
     Script(ScriptAdapterConfig),
+    RustBuild(CargoOptions),
+    RustCheck(CargoOptions),
+    RustClippy(CargoOptions),
     RustNextest(RustNextestOptions),
     RustFormat(RustFormatOptions),
     Vitest,
@@ -183,6 +186,9 @@ impl AdapterConfig {
     /// Reject unsupported categories and malformed options without allocating a runner.
     pub fn validate(&self, category: CheckCategory) -> Result<(), AdapterError> {
         match self {
+            Self::RustBuild(options) => options.validate(category, CheckCategory::Build)?,
+            Self::RustCheck(options) => options.validate(category, CheckCategory::TypeCheck)?,
+            Self::RustClippy(options) => options.validate(category, CheckCategory::Lint)?,
             Self::RustNextest(options) => {
                 if category != CheckCategory::Test {
                     return Err(AdapterError::Protocol(
@@ -217,6 +223,9 @@ impl AdapterConfig {
     /// Get the fixed invocation shown during admission and check review.
     pub fn display(&self) -> String {
         let command = match self {
+            Self::RustBuild(options) => return options.display("build"),
+            Self::RustCheck(options) => return options.display("check"),
+            Self::RustClippy(options) => return options.display("clippy"),
             Self::RustNextest(options) => match &options.nextest_command {
                 Some(command) => command,
                 None => return "cargo nextest".into(),
@@ -226,6 +235,110 @@ impl AdapterConfig {
             Self::Vitest => return VITEST_COMMAND.into(),
         };
         crate::invocation::display(&command[0], &command[1..])
+    }
+}
+
+/// Resolved compilation settings retained with a Cargo invocation.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CargoOptions {
+    pub cargo_profile: String,
+    pub locked: bool,
+    pub package: Option<String>,
+    pub bin: Option<String>,
+    pub workspace: bool,
+    pub all_targets: bool,
+    pub deny_warnings: bool,
+}
+
+impl Default for CargoOptions {
+    fn default() -> Self {
+        Self {
+            cargo_profile: dev(),
+            locked: true,
+            package: None,
+            bin: None,
+            workspace: false,
+            all_targets: false,
+            deny_warnings: false,
+        }
+    }
+}
+
+impl CargoOptions {
+    /// Reject ambiguous targets and options that the selected operation would ignore.
+    fn validate(
+        &self,
+        category: CheckCategory,
+        expected: CheckCategory,
+    ) -> Result<(), AdapterError> {
+        if category != expected {
+            return Err(AdapterError::Protocol(format!(
+                "expected {expected:?} category"
+            )));
+        }
+        if self.workspace && self.package.is_some() {
+            return Err(AdapterError::Protocol(
+                "choose either workspace or package".into(),
+            ));
+        }
+        if self.bin.is_some() && self.all_targets {
+            return Err(AdapterError::Protocol(
+                "choose either bin or all_targets".into(),
+            ));
+        }
+        if self.deny_warnings && category != CheckCategory::Lint {
+            return Err(AdapterError::Protocol(
+                "deny_warnings requires rust-clippy".into(),
+            ));
+        }
+        for (field, value) in [
+            ("cargo_profile", Some(&self.cargo_profile)),
+            ("package", self.package.as_ref()),
+            ("bin", self.bin.as_ref()),
+        ] {
+            if let Some(value) = value
+                && (value.is_empty()
+                    || value.starts_with('-')
+                    || value.chars().any(|ch| {
+                        ch.is_whitespace() || ch.is_control() || matches!(ch, '*' | '?' | '[' | ']')
+                    }))
+            {
+                return Err(AdapterError::Protocol(format!("invalid Cargo {field}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Get the selected scope and policy flags for execution and review.
+    pub fn arguments(&self) -> Vec<String> {
+        let mut args = vec!["--profile".into(), self.cargo_profile.clone()];
+        if self.locked {
+            args.push("--locked".into());
+        }
+        if self.workspace {
+            args.push("--workspace".into());
+        }
+        if self.all_targets {
+            args.push("--all-targets".into());
+        }
+        if let Some(package) = &self.package {
+            args.extend(["--package".into(), package.clone()]);
+        }
+        if let Some(bin) = &self.bin {
+            args.extend(["--bin".into(), bin.clone()]);
+        }
+        if self.deny_warnings {
+            args.extend(["--".into(), "-D".into(), "warnings".into()]);
+        }
+        args
+    }
+
+    /// Show the selected Cargo scope without resolving a manifest or launching Cargo.
+    fn display(&self, command: &str) -> String {
+        let mut args = vec![command.into()];
+        args.extend(self.arguments());
+        crate::invocation::display("cargo", &args)
     }
 }
 

@@ -3,7 +3,9 @@ use anyhow::{Context, Result};
 use forge_checks::{
     adapter_result::AdapterResult,
     request::{DetailCursor, DetailRequest},
-    results::{Diagnostic, DiagnosticResult, Severity, TargetResult, TargetStatus},
+    results::{
+        Diagnostic, DiagnosticResult, RelatedInformation, Severity, TargetResult, TargetStatus,
+    },
 };
 use forge_harness::{
     checks::{CheckRun, CheckState, CommandCheck},
@@ -83,6 +85,11 @@ fn lint_results() -> Result<AdapterResult> {
         widened: None,
         targets,
         diagnostics: vec![Diagnostic {
+            related: vec![RelatedInformation {
+                message: "previous use".into(),
+                path: Some("src/other.rs".into()),
+                range: None,
+            }],
             severity: Severity::Error,
             message: "界".repeat(22_000),
             path: Some("lib.rs".into()),
@@ -204,7 +211,10 @@ async fn verify_pages(turn: &PromptRequest) -> Result<()> {
     let first: DiagnosticPage = detail(turn, &args).await?;
     assert_eq!(first.command_id, "lint");
     assert_eq!(first.results[0].message.len(), 65_535);
-    assert_eq!(first.preview_omitted_bytes, 465);
+    let related = &first.results[0].related[0];
+    assert_eq!(related.path.as_deref(), Some("src/other.rs"));
+    assert_eq!(related.message, "p");
+    assert_eq!(first.preview_omitted_bytes, 465 + "previous use".len() - 1);
     assert_eq!(first.counts.diagnostics, 3);
     args.cursor = first.next_cursor;
     verify_access(turn, &args.cursor).await?;

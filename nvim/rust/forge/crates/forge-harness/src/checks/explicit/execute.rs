@@ -1,11 +1,9 @@
-use std::sync::Arc;
-
 use super::{Definition, Invocation, ScopeBinding, Selector};
 use crate::checks::{
     adapter::{
-        AdapterContext, AdapterError, AdapterProcesses, ProcessSpec, RunExit, RustNextestAdapter,
-        VitestAdapter,
-        events::{TestEventSink, TestProgress, TestRunResult},
+        AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult,
+        DiagnosticAdapter, PathSelection, ProcessSpec, RunExit, RustNextestAdapter, VitestAdapter,
+        events::{DiagnosticResult, DiagnosticSink, TestEventSink},
     },
     invocation::CheckInvocation,
 };
@@ -35,29 +33,18 @@ impl CheckCommandExecutor for LocalCheckCommands {
     }
 }
 
-/// Publish optional execution observations without changing the execution outcome.
-pub(in crate::checks) trait ProgressSink: Send + Sync {
-    fn publish(&self, update: Arc<TestProgress>);
-}
-
-impl ProgressSink for tokio::sync::watch::Sender<Option<Arc<TestProgress>>> {
-    fn publish(&self, update: Arc<TestProgress>) {
-        self.send_replace(Some(update));
-    }
-}
-
 /// Bind check execution to Forge-owned processes and progress delivery.
 pub(in crate::checks) struct ExecutionContext<'a> {
     pub executor: &'a dyn CheckCommandExecutor,
     pub adapter: AdapterContext<'a>,
-    pub progress: &'a dyn ProgressSink,
+    pub progress: &'a tokio::sync::watch::Sender<Option<AdapterProgress>>,
     pub setup: &'a tokio::sync::watch::Sender<Option<String>>,
 }
 
-/// Retain the process result independently of observed test results.
+/// Retain the process result independently of observed adapter results.
 pub(in crate::checks) struct ExecutionResult {
     pub outcome: Outcome,
-    pub test_report: Option<TestRunResult>,
+    pub report: Option<AdapterResult>,
 }
 
 /// Distinguish process failures from a command that exits unsuccessfully.
@@ -129,7 +116,7 @@ pub(in crate::checks) async fn execute_with_before(
         };
         return Ok(ExecutionResult {
             outcome,
-            test_report: None,
+            report: None,
         });
     }
     if backend.definition().before().len() != 0 {
@@ -168,9 +155,78 @@ impl CheckAdapter for CommandAdapter<'_> {
             .await;
         Ok(ExecutionResult {
             outcome: outcome(result)?,
-            test_report: None,
+            report: None,
         })
     }
+}
+
+impl ExecutionContext<'_> {
+    /// Forward live updates while keeping execution under the supervisor's cancellation scope.
+    async fn observe<T: Clone + Send + Sync>(
+        &self,
+        run: impl Future<Output = Result<RunExit, AdapterError>> + Send,
+        mut progress: tokio::sync::watch::Receiver<T>,
+        wrap: fn(T) -> AdapterProgress,
+    ) -> Result<RunExit, AdapterError> {
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                result = &mut run => return result,
+                Ok(()) = progress.changed() => {
+                    self.progress.send_replace(Some(wrap(progress.borrow_and_update().clone())));
+                }
+            }
+        }
+    }
+}
+
+/// Run a saved diagnostic check with its target selection already resolved by the catalog.
+pub(in crate::checks) struct DiagnosticCheck<'a>(pub &'a Definition, pub DiagnosticAdapter);
+
+#[async_trait::async_trait]
+impl CheckAdapter for DiagnosticCheck<'_> {
+    fn definition(&self) -> &Definition {
+        self.0
+    }
+
+    async fn execute(
+        &self,
+        context: &ExecutionContext<'_>,
+        _request: &Invocation,
+    ) -> Result<ExecutionResult, AdapterError> {
+        let selection = PathSelection::default();
+        let mut events = DiagnosticSink::new(self.1.category(), selection.clone())?;
+        let progress = events.progress_subscribe();
+        let result = context
+            .observe(
+                self.1.run(&context.adapter, &selection, &mut events),
+                progress,
+                AdapterProgress::Diagnostics,
+            )
+            .await;
+        let (progress, report) = finish_diagnostics(events, &result);
+        context.progress.send_replace(Some(progress));
+        Ok(ExecutionResult {
+            outcome: outcome(result)?,
+            report: Some(AdapterResult::Diagnostics(report)),
+        })
+    }
+}
+
+/// Retain partial findings and final counts even on cancellation or protocol failure.
+pub(in crate::checks) fn finish_diagnostics(
+    mut events: DiagnosticSink,
+    result: &Result<RunExit, AdapterError>,
+) -> (AdapterProgress, DiagnosticResult) {
+    if let Err(error) = result {
+        events.failure(error);
+    }
+    let progress = AdapterProgress::Diagnostics(events.progress());
+    let report = events.finish(
+        result.as_ref().ok().copied(),
+        matches!(result, Err(AdapterError::Cancelled)),
+    );
+    (progress, report)
 }
 
 /// Select the event producer for an admitted builtin test check.
@@ -203,7 +259,7 @@ impl CheckAdapter for BuiltinAdapter<'_> {
         };
         let mut events =
             TestEventSink::new(selection.clone(), &context.adapter.scratch.join("cases"))?;
-        let mut progress = events.progress_subscribe();
+        let progress = events.progress_subscribe();
         let result = {
             let run = async {
                 match &self.1 {
@@ -244,22 +300,14 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                     }
                 }
             };
-            tokio::pin!(run);
-            loop {
-                tokio::select! {
-                    result = &mut run => break result,
-                    changed = progress.changed() => {
-                        if changed.is_ok() {
-                            context.progress.publish(progress.borrow_and_update().clone());
-                        }
-                    }
-                }
-            }
+            context.observe(run, progress, AdapterProgress::Tests).await
         };
         if let Err(error) = &result {
             events.failure(error);
         }
-        context.progress.publish(events.progress());
+        context
+            .progress
+            .send_replace(Some(AdapterProgress::Tests(events.progress())));
         let report = events.finish(
             result.as_ref().ok().copied(),
             matches!(result, Err(AdapterError::Cancelled)),
@@ -267,7 +315,7 @@ impl CheckAdapter for BuiltinAdapter<'_> {
         let outcome = outcome(result)?;
         Ok(ExecutionResult {
             outcome,
-            test_report: Some(report),
+            report: Some(AdapterResult::Tests(report)),
         })
     }
 }

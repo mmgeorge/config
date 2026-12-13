@@ -62,12 +62,7 @@ pub(super) async fn discover(
 ) -> Result<Discovery> {
     let (stop, stopped) = watch::channel(false);
     let scratch = tempfile::tempdir_in(&runner.root)?;
-    let processes = AdapterProcesses::new(
-        CheckCategory::Test,
-        stopped,
-        deadline,
-    )
-    .owner_bind(process_owner);
+    let processes = AdapterProcesses::new(stopped, deadline).owner_bind(process_owner);
     let operation = collect(runner, inputs, request, &processes, scratch.path());
     tokio::pin!(operation);
     tokio::select! {

@@ -74,7 +74,7 @@ crate::generic_wrap::Wrap!(Command, Child, ChildWrapper, |child| child);
 pub trait ChildWrapper: Any + std::fmt::Debug + Send + Sync {
 	/// Wait for the command and collect its descendants. A Windows job terminates its
 	/// remaining members once the root exits and retains the root's exit status.
-	fn wait_with_job_cleanup(
+	fn wait_with_cleanup_on_root_exit(
 		&mut self,
 	) -> Pin<Box<dyn Future<Output = Result<ExitStatus>> + Send + '_>> {
 		self.wait()

@@ -37,6 +37,7 @@ impl StreamEvent for TestEvent {
     fn output(&self) -> Option<&str> {
         match self {
             Self::Output { id: None, text } => Some(text),
+            Self::Diagnostic(diagnostic) => diagnostic.rendered.as_deref(),
             Self::Error { message } => Some(message),
             Self::Output { id: Some(_), .. }
             | Self::Phase { .. }
@@ -77,6 +78,7 @@ impl StreamEvent for FormatEvent {
         match self {
             Self::Output { text } => Some(text),
             Self::Error { message } => Some(message),
+            Self::Diagnostic(diagnostic) => diagnostic.rendered.as_deref(),
             Self::Phase { .. }
             | Self::Plan { .. }
             | Self::File { .. }

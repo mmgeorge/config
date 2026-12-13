@@ -11,8 +11,8 @@ pub use forge_checks::results::{
 };
 pub use forge_checks::results::{
     Diagnostic, DiagnosticResult, FormatFileResult, FormatOperation, FormatResult, FormatStatus,
-    Severity, SourcePosition, SourceRange, SuggestedFix, TargetId, TargetResult, TargetStatus,
-    TextEdit,
+    RelatedInformation, Severity, SourcePosition, SourceRange, SuggestedFix, TargetId,
+    TargetResult, TargetStatus, TextEdit,
 };
 pub use format::{FormatEvent, FormatSink};
 pub use test::{TestEvent, TestEventSink};

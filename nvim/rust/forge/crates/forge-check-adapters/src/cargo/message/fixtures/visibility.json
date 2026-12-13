@@ -1,0 +1,76 @@
+{
+  "reason": "compiler-message",
+  "manifest_path": "crates/forge-provider-mock/Cargo.toml",
+  "message": {
+    "$message_type": "diagnostic",
+    "message": "visibility qualifiers are not permitted here",
+    "code": {
+      "code": "E0449"
+    },
+    "level": "error",
+    "spans": [
+      {
+        "file_name": "crates\\forge-provider-mock\\src\\provider\\fixtures.rs",
+        "byte_start": 13480,
+        "byte_end": 13490,
+        "line_start": 360,
+        "line_end": 360,
+        "column_start": 5,
+        "column_end": 15,
+        "is_primary": true,
+        "text": [
+          {
+            "text": "    pub(super) fn take_script(&self, owner: &ThreadId) -> Option<testing::TestPromptScript> {",
+            "highlight_start": 5,
+            "highlight_end": 15
+          }
+        ],
+        "label": null,
+        "suggested_replacement": null,
+        "suggestion_applicability": null,
+        "expansion": null
+      }
+    ],
+    "children": [
+      {
+        "message": "trait items always share the visibility of their trait",
+        "code": null,
+        "level": "note",
+        "spans": [],
+        "children": [],
+        "rendered": null
+      },
+      {
+        "message": "remove the qualifier",
+        "code": null,
+        "level": "help",
+        "spans": [
+          {
+            "file_name": "crates\\forge-provider-mock\\src\\provider\\fixtures.rs",
+            "byte_start": 13480,
+            "byte_end": 13490,
+            "line_start": 360,
+            "line_end": 360,
+            "column_start": 5,
+            "column_end": 15,
+            "is_primary": true,
+            "text": [
+              {
+                "text": "    pub(super) fn take_script(&self, owner: &ThreadId) -> Option<testing::TestPromptScript> {",
+                "highlight_start": 5,
+                "highlight_end": 15
+              }
+            ],
+            "label": null,
+            "suggested_replacement": "",
+            "suggestion_applicability": "MachineApplicable",
+            "expansion": null
+          }
+        ],
+        "children": [],
+        "rendered": null
+      }
+    ],
+    "rendered": "\u001b[1m\u001b[91merror[E0449]\u001b[0m\u001b[1m\u001b[97m: visibility qualifiers are not permitted here\u001b[0m\n   \u001b[1m\u001b[96m--> \u001b[0mcrates\\forge-provider-mock\\src\\provider\\fixtures.rs:360:5\n    \u001b[1m\u001b[96m|\u001b[0m\n\u001b[1m\u001b[96m360\u001b[0m \u001b[1m\u001b[96m|\u001b[0m     pub(super) fn take_script(&self, owner: &ThreadId) -> Option<testing::TestPromptScript> {\n    \u001b[1m\u001b[96m|\u001b[0m     \u001b[1m\u001b[91m^^^^^^^^^^\u001b[0m \u001b[1m\u001b[91mhelp: remove the qualifier\u001b[0m\n    \u001b[1m\u001b[96m|\u001b[0m\n    \u001b[1m\u001b[96m= \u001b[0m\u001b[1m\u001b[97mnote\u001b[0m: trait items always share the visibility of their trait\n\n"
+  }
+}

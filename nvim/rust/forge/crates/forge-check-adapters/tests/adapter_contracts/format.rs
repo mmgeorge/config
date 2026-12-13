@@ -121,7 +121,6 @@ async fn scoped_check_and_apply_do_not_walk_child_modules() -> anyhow::Result<()
     };
     let (_cancel, receiver) = watch::channel(false);
     let processes = AdapterProcesses::new(
-        forge_checks::CheckCategory::Format,
         receiver,
         Instant::now() + std::time::Duration::from_secs(10),
     );

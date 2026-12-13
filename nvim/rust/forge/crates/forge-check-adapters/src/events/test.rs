@@ -1,9 +1,11 @@
 use super::super::contract::{ITEM_LIMIT, validate_path, validate_tree};
 use super::super::{AdapterError, RunExit, TestItem, TestItemId, TestSelection};
+use super::diagnostics::DiagnosticCollection;
 #[cfg(test)]
 use forge_checks::CheckState;
 use forge_checks::results::{
-    CaseResult, CaseStatus, TestFailure, TestPhase, TestProgress, TestRunResult, pending_case,
+    CaseResult, CaseStatus, Diagnostic, Severity, TestFailure, TestPhase, TestProgress,
+    TestRunResult, pending_case,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,6 +55,7 @@ pub enum TestEvent {
         #[serde(default)]
         failures: Vec<TestFailure>,
     },
+    Diagnostic(Diagnostic),
     Error {
         message: String,
     },
@@ -72,6 +75,7 @@ pub struct TestEventSink {
     complete: bool,
     unsupported: bool,
     record_count: usize,
+    findings: DiagnosticCollection,
     widened: Option<String>,
     progress: Arc<TestProgress>,
     error: Option<String>,
@@ -105,6 +109,7 @@ impl TestEventSink {
             complete: false,
             unsupported: false,
             record_count: 0,
+            findings: DiagnosticCollection::default(),
             widened: None,
             progress: Arc::default(),
             error: None,
@@ -216,6 +221,8 @@ impl TestEventSink {
             items: self.items.into_values().collect(),
             selection: self.selection,
             widened: self.widened,
+            diagnostics: self.findings.diagnostics,
+            truncated: self.findings.truncated,
             cases: self.cases.into_values().collect(),
             not_found,
             error: self.error,
@@ -223,7 +230,7 @@ impl TestEventSink {
             exit: exit.and_then(|exit| exit.code),
             cancelled,
             unsupported: self.unsupported,
-            output_truncated_bytes: self.output_truncated_bytes,
+            output_truncated_bytes: self.output_truncated_bytes + self.findings.truncated_bytes,
         }
     }
 
@@ -237,6 +244,13 @@ impl TestEventSink {
         self.record_count += 1;
         match event {
             TestEvent::Unknown => Ok(()),
+            TestEvent::Diagnostic(diagnostic) => {
+                self.findings.accept(diagnostic)?;
+                let progress = Arc::make_mut(&mut self.progress);
+                progress.errors = self.findings.count(Severity::Error);
+                progress.warnings = self.findings.count(Severity::Warning);
+                Ok(())
+            }
             TestEvent::Phase { name, message } => {
                 if self.progress.phase != Some(name) || self.progress.message != message {
                     let progress = Arc::make_mut(&mut self.progress);

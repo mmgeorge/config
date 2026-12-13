@@ -2,9 +2,13 @@ use super::{
     AdapterContext, AdapterError, BuildAdapter, FormatAdapter, LintAdapter, PathSelection, RunExit,
     RustFormatAdapter, RustFormatOptions, RustNextestAdapter, RustNextestOptions, ScriptAdapter,
     ScriptAdapterConfig, TestAdapter, TypeCheckAdapter, VitestAdapter,
+    cargo::CargoAdapter,
     events::{DiagnosticCategory, DiagnosticSink},
 };
-use forge_checks::{CheckCategory, adapter::AdapterConfig};
+use forge_checks::{
+    CheckCategory,
+    adapter::{AdapterConfig, CargoOptions},
+};
 use serde::Serialize;
 
 /// Construct the executable contract after checking the configured category and options.
@@ -14,6 +18,15 @@ pub fn build(
 ) -> Result<CategoryAdapter, AdapterError> {
     config.validate(category)?;
     match config {
+        AdapterConfig::RustBuild(options) => Ok(CategoryAdapter::Diagnostics(
+            DiagnosticAdapter::Build(Box::new(CargoAdapter::Build(options.clone()))),
+        )),
+        AdapterConfig::RustCheck(options) => Ok(CategoryAdapter::Diagnostics(
+            DiagnosticAdapter::TypeCheck(Box::new(CargoAdapter::Check(options.clone()))),
+        )),
+        AdapterConfig::RustClippy(options) => Ok(CategoryAdapter::Diagnostics(
+            DiagnosticAdapter::Lint(Box::new(CargoAdapter::Clippy(options.clone()))),
+        )),
         AdapterConfig::RustNextest(options) => Ok(CategoryAdapter::Test(Box::new(
             RustNextestAdapter::new(options.clone())?,
         ))),
@@ -104,6 +117,27 @@ pub struct AdapterCatalogEntry {
 /// Get the adapter catalog from the types compiled into this Harness build.
 pub fn catalog() -> Vec<AdapterCatalogEntry> {
     vec![
+        AdapterCatalogEntry {
+            kind: "rust_build",
+            categories: &[CheckCategory::Build],
+            summary: "Builds Cargo targets and reports compiler diagnostics and artifacts.",
+            use_when: "The project needs compiled Rust binaries or libraries.",
+            options: schemars::schema_for!(CargoOptions),
+        },
+        AdapterCatalogEntry {
+            kind: "rust_check",
+            categories: &[CheckCategory::TypeCheck],
+            summary: "Checks Cargo targets and reports compiler diagnostics.",
+            use_when: "The project needs Rust type checking without linking.",
+            options: schemars::schema_for!(CargoOptions),
+        },
+        AdapterCatalogEntry {
+            kind: "rust_clippy",
+            categories: &[CheckCategory::Lint],
+            summary: "Runs Clippy and reports lint and compiler diagnostics.",
+            use_when: "Clippy is installed and the project needs read-only Rust linting.",
+            options: schemars::schema_for!(CargoOptions),
+        },
         AdapterCatalogEntry {
             kind: "rust_format",
             categories: &[CheckCategory::Format],

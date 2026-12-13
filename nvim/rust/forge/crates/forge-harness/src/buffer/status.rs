@@ -645,10 +645,10 @@ fn append_checks(
         let mut show_output = true;
         if let Some(AdapterProgress::Tests(tests)) = &command.progress {
             let failed_cases = command.state == CheckState::Failed && tests.failed > 0;
-            if let Some(total) = tests
-                .total
-                .filter(|_| tests.phase != Some(TestPhase::Build) && (running || failed_cases))
-            {
+            if let Some(total) = tests.total.filter(|_| {
+                !matches!(tests.phase, Some(TestPhase::Build | TestPhase::Check))
+                    && (running || failed_cases)
+            }) {
                 details.push(format!(
                     "{}/{} tests · {} failed",
                     tests.finished, total, tests.failed
@@ -656,34 +656,36 @@ fn append_checks(
                 show_output = false;
             } else if running {
                 show_output = tests.phase != Some(TestPhase::Run);
-                let detail = match tests.phase {
-                    Some(TestPhase::Build) => "Building",
-                    Some(TestPhase::Discover) => "Discovering tests",
-                    Some(TestPhase::Run) => "Running tests",
-                    None => "Preparing tests",
-                };
-                let message = tests
-                    .message
-                    .as_deref()
-                    .filter(|_| show_output)
-                    .map(|message| message.split_whitespace().collect::<Vec<_>>().join(" "));
-                if let Some(message) = message.filter(|message| !message.is_empty()) {
-                    details.push(format!("{detail} · {message}"));
-                } else {
-                    details.push(detail.into());
-                }
+                append_phase(&mut details, tests.phase, tests.message.as_deref());
             }
         }
         if running {
             if let Some(AdapterProgress::Diagnostics(diagnostics)) = &command.progress {
-                let targets = diagnostics.targets_total.map_or_else(
-                    || format!("{} targets", diagnostics.targets_finished),
-                    |total| format!("{}/{total} targets", diagnostics.targets_finished),
-                );
-                details.push(format!(
-                    "{targets} · {} errors · {} warnings",
-                    diagnostics.errors, diagnostics.warnings
-                ));
+                if diagnostics.phase.is_some() {
+                    append_phase(
+                        &mut details,
+                        diagnostics.phase,
+                        diagnostics.message.as_deref(),
+                    );
+                }
+                if let Some(total) = diagnostics.targets_total {
+                    details.push(format!("{}/{total} targets", diagnostics.targets_finished));
+                }
+            }
+            if let Some(progress) = &command.progress {
+                let (errors, warnings) = match progress {
+                    AdapterProgress::Tests(tests) => (tests.errors, tests.warnings),
+                    AdapterProgress::Diagnostics(diagnostics) => {
+                        (diagnostics.errors, diagnostics.warnings)
+                    }
+                    AdapterProgress::Format(format) => (format.errors, format.warnings),
+                };
+                for (count, label) in [(errors, "error"), (warnings, "warning")] {
+                    if count > 0 {
+                        let suffix = if count == 1 { "" } else { "s" };
+                        details.push(format!("{count} {label}{suffix}"));
+                    }
+                }
             }
             if let Some(AdapterProgress::Format(format)) = &command.progress
                 && (format.total.is_some() || format.reported > 0)
@@ -768,6 +770,30 @@ fn append_checks(
 /// Count running children for the agents branch heading.
 fn agents_heading(agents: &[StatusAgent]) -> String {
     format!("Agents · {} running", agents.len())
+}
+
+/// Keep compiler phase labels consistent across test and diagnostic adapters.
+fn append_phase(
+    details: &mut Vec<String>,
+    phase: Option<forge_checks::results::TestPhase>,
+    message: Option<&str>,
+) {
+    use forge_checks::results::TestPhase;
+    let label = match phase {
+        Some(TestPhase::Build) => "Building",
+        Some(TestPhase::Check) => "Checking",
+        Some(TestPhase::Discover) => "Discovering tests",
+        Some(TestPhase::Run) => "Running tests",
+        None => "Preparing tests",
+    };
+    details.push(label.into());
+    if phase != Some(TestPhase::Run)
+        && let Some(message) = message.map(str::trim)
+        && !message.is_empty()
+        && !message.starts_with("{\"")
+    {
+        details.push(message.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
 }
 
 /// Render one row per unfinished child: elapsed time, identity, tool progress, and reasoning.
@@ -1174,6 +1200,17 @@ mod tests {
         run.commands[3].state = CheckState::Failed;
         run.commands[3].completed_at_ms = Some(18_000);
         run.commands[3].error = Some("skill_marker_aligns_with_commentary failed".into());
+        run.commands[2].preview = r#"{"reason":"compiler-artifact"}"#.into();
+        run.commands[2].adapter_progress = Some(AdapterProgress::Diagnostics(
+            forge_checks::results::DiagnosticProgress {
+                phase: Some(TestPhase::Check),
+                message: Some("forge-protocol".into()),
+                targets_total: None,
+                targets_finished: 3,
+                errors: 1,
+                warnings: 2,
+            },
+        ));
         let checks = CheckActivity::from_run(&run).unwrap();
         let block = StatusView {
             id: "status",
@@ -1185,8 +1222,12 @@ mod tests {
         .render(&WidthProfile::default(), 18_000)?
         .block
         .unwrap();
+        let rows = block.text.wire_rows();
+        assert!(
+            rows.contains(&"├ ⠋ tests · 15s · Checking · forge-protocol · 1 error · 2 warnings")
+        );
         assert_eq!(
-            block.text.wire_rows().last().copied(),
+            rows.last().copied(),
             Some("└ ✗ Lua host tests · case · 1 · 3s · failed · 1/1 tests · 1 failed"),
         );
         Ok(())

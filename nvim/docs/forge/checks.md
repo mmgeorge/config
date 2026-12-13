@@ -88,9 +88,9 @@ The live row shows the requested scope while the adapter builds or discovers tes
 The `checks` list preserves definition order. Each name is unique. Set
 `directory` relative to the repository root or omit it to use the root.
 
-The `rust-nextest` builtin uses the `cargo` serial group by default. Set
+The Rust builtins use the `cargo` serial group by default. Set
 `"serial_group": "cargo"` on Cargo build and check commands to have them
-wait in the same queue. An explicit group on `rust-nextest` overrides its
+wait in the same queue. An explicit group on a Rust builtin overrides its
 default. Commands and Vitest have no default group.
 
 The group covers the entire run, including setup and test execution. Use a
@@ -130,8 +130,9 @@ no effect.
 The status area shows all running checks in the session, followed by checks
 waiting to start. Each row shows the check name and selector, including `all`
 for a full run and `case · N` for N selected cases. Running checks have a spinner
-and elapsed time. Waiting checks show `· queued`. During Nextest's build phase,
-the progress detail shows `Building` and the latest built package name.
+and elapsed time. Waiting checks show `· queued`. Cargo progress shows
+`Building` or `Checking` and the most recent newly compiled package.
+Parallel compilation can already be working on another package.
 
 File selectors show an indented path bullet below the check in live status. Both status and plan review show the full path when it fits. On narrower views, `…/` marks omitted leading directories so the filename and as many parent directories as possible stay visible. This does not change the path used for execution.
 
@@ -166,6 +167,30 @@ mapping only if the command accepts multiple exact IDs. A filter mapping needs
 a `description` of what it matches and a `{filter}` argument. Forge passes the
 nonblank filter string as one argument. The command must report its own
 no-match failures. A CLI-only check's exit code does not establish case counts.
+
+### Rust builtins
+
+These definitions target a binary and two workspace checks in a nested project.
+
+```json
+{
+  "checks": [
+    {"name":"rust-build","directory":"nvim/rust/forge","builtin":"rust-build","cargo":{"cargo_profile":"dev","locked":true,"bin":"forge"}},
+    {"name":"rust-check","directory":"nvim/rust/forge","builtin":"rust-check","cargo":{"cargo_profile":"dev","locked":true,"workspace":true,"all_targets":true}},
+    {"name":"rust-clippy","directory":"nvim/rust/forge","builtin":"rust-clippy","cargo":{"cargo_profile":"dev","locked":true,"workspace":true,"all_targets":true}}
+  ]
+}
+```
+
+Use `run` with `all` for the binary build. A build with `workspace: true`
+and no fixed binary or package also accepts `package`. Use `check` with `all` or
+`package` for the workspace checks. Selecting a package replaces the workspace
+scope. Clippy reports suggested edits without applying them. Set
+`deny_warnings` to true for Clippy to treat warnings as errors.
+
+The initial result summarizes compiler findings. Open `check_detail` with
+`results: true` for retained diagnostics, related locations, suggested edits
+and artifacts. Omit `results` for the original output while the owner is live.
 
 The `rust-nextest` builtin supports `all`, `package`, exact case IDs, and
 case-sensitive literal substrings of fully qualified Rust test names. Its filter

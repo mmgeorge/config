@@ -2,11 +2,12 @@
 
 mod watchdog;
 pub use forge_checks::adapter::{
-    AdapterConfig, RustFormatOptions, RustNextestOptions, ScriptAdapterConfig,
+    AdapterConfig, CargoOptions, RustFormatOptions, RustNextestOptions, ScriptAdapterConfig,
 };
 pub use forge_checks::{LiveCheckOutput, OutputFormat, OutputStream};
 pub use watchdog::CheckWatchdog;
 
+mod cargo;
 mod catalog;
 use forge_checks::discovery as contract;
 pub mod events;

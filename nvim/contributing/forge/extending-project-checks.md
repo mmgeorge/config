@@ -1,15 +1,27 @@
 # Extending project checks
 
 Use the [project checks reference](../../docs/forge/checks.md) to choose one
-command category and its selectors, or use `builtin: "rust-nextest"` or
-`builtin: "vitest"`. For
+command category and its selectors, or choose a Cargo, Nextest or Vitest builtin. For
 command checks, the check runner owns the child process, log, exit status, and
 cancellation. No stdin or JSONL adapter protocol is required.
 
 Set `serial_group` on definitions that share an exclusive resource. The
-`rust-nextest` builtin already uses `cargo` unless the definition overrides it.
+Rust builtins already use `cargo` unless the definition overrides it.
 Verify that a second request waits and an unrelated verifier can still start.
 Exercise cancellation both before launch and during process collection.
+
+### Report compiler diagnostics
+
+Decode tool output in the adapter. Send each finding through the category
+sink, including when the tool returns an array. Attach secondary locations
+and notes to the primary diagnostic and group edits that must apply together.
+Keep rendered text for detailed inspection. Supply the phase and package as
+progress so the editor can hide raw JSON.
+
+Replay recorded output through the decoder. Verify that the initial failure
+and the reopened detail page agree on the code and location. Check a cached
+build, a failure without a source span and a failed discovery with no cases.
+See the [Rust checks acceptance criteria](rust-checks.md#rollout-and-acceptance).
 
 ### Single-file commands
 

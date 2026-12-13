@@ -1,8 +1,5 @@
 use super::{AdapterError, RunExit};
-use std::{
-    path::Path,
-    process::Stdio,
-};
+use std::{path::Path, process::Stdio};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, watch},
@@ -18,7 +15,6 @@ use forge_checks::OutputFormat;
 /// Launch child trees with one command's cancellation, absolute deadline, and live output.
 pub struct AdapterProcesses {
     watchdog: crate::watchdog::CheckWatchdog,
-    category: forge_checks::CheckCategory,
     cancelled: watch::Receiver<bool>,
     deadline: Instant,
     output: crate::LiveCheckOutput,
@@ -36,14 +32,9 @@ impl AdapterProcesses {
     }
 
     /// Create a launcher from the supervisor's execution resources.
-    pub fn new(
-        category: forge_checks::CheckCategory,
-        cancelled: watch::Receiver<bool>,
-        deadline: Instant,
-    ) -> Self {
+    pub fn new(cancelled: watch::Receiver<bool>, deadline: Instant) -> Self {
         Self {
             watchdog: crate::watchdog::CheckWatchdog::new(),
-            category,
             cancelled,
             deadline,
             output: crate::LiveCheckOutput::new(),
@@ -109,26 +100,21 @@ impl AdapterProcesses {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.active()?;
-        let owner = self.owner.clone();
-        let mut child = match &owner {
-            Some(owner) => owner.spawn(command),
-            None => forge_process::process::spawn_owned(command),
-        }
-        .map_err(AdapterError::Launch)?;
-        let stdin = child.stdin().take();
+        let mut child = forge_process::check::CheckChild::spawn(command, self.owner.clone())
+            .map_err(AdapterError::Launch)?;
+        let stdin = child.stdin.take();
         let mut stdout = child
-            .stdout()
+            .stdout
             .take()
             .ok_or_else(|| AdapterError::Protocol("process stdout unavailable".into()))?;
         let mut stderr = child
-            .stderr()
+            .stderr
             .take()
             .ok_or_else(|| AdapterError::Protocol("process stderr unavailable".into()))?;
         let request = spec.stdin;
         let log_stdout = spec.log_stdout;
         let mut cancelled = self.cancelled.clone();
         let deadline = self.deadline;
-        let category = self.category;
         let watchdog = self.watchdog.clone();
         let (stop, mut stopped) = watch::channel(false);
         let (send, recv) = mpsc::channel(16);
@@ -142,11 +128,8 @@ impl AdapterProcesses {
             };
             tokio::pin!(input);
             let operation = async {
-                let mut exit = if category == forge_checks::CheckCategory::Test {
-                    child.wait_with_job_cleanup()
-                } else {
-                    child.wait()
-                };
+                let exit = child.wait_with_cleanup_on_root_exit();
+                tokio::pin!(exit);
                 let mut stdout_buffer = [0; READ_SIZE];
                 let mut stderr_buffer = [0; READ_SIZE];
                 let mut stderr_tail = StderrTail::default();
@@ -208,10 +191,8 @@ impl AdapterProcesses {
             let result = operation.await;
             if result.is_err() {
                 // Collect the owned tree before exposing an interrupted or failed command.
-                child.start_kill().map_err(AdapterError::Process)?;
-                child.wait().await.map_err(AdapterError::Process)?;
+                child.terminate().await.map_err(AdapterError::Process)?;
             }
-            drop(owner);
             result
         };
         let worker = tokio::spawn(collect);

@@ -45,6 +45,8 @@ def main [] {
   ^git -C $template commit -qm seed
 
   [
+    # Unoptimized service futures can exceed the default test thread stack.
+    "RUST_MIN_STACK=16777216"
     $"TMP=($run)"
     $"TEMP=($run)"
     $"TMPDIR=($run)"

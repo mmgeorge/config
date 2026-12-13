@@ -9,7 +9,7 @@ use forge_checks::explicit::{
 };
 use forge_checks::{
     CheckCategory,
-    adapter::{AdapterConfig, RustNextestOptions, ScriptAdapterConfig},
+    adapter::{AdapterConfig, CargoOptions, RustNextestOptions, ScriptAdapterConfig},
 };
 use std::path::Path;
 
@@ -84,6 +84,161 @@ fn serial_group_overrides_the_builtin_default() -> Result<()> {
         assert_eq!(grouped("custom")?.serial_group(), Some("custom"));
         assert!(grouped(" ").is_err());
     }
+    Ok(())
+}
+
+/// Bind one package without passing --workspace or changing the authored check.
+#[test]
+fn cargo_checks_narrow_the_workspace_only_for_package_selection() -> Result<()> {
+    for (builtin, category) in [
+        (Builtin::RustCheck, CheckCategory::TypeCheck),
+        (Builtin::RustClippy, CheckCategory::Lint),
+    ] {
+        let definition = Definition::for_builtin("analysis", builtin)?;
+        assert_eq!(definition.category(), category);
+        assert_eq!(definition.serial_group(), Some("cargo"));
+        let capabilities = definition.capabilities();
+        assert_eq!(capabilities.len(), 1);
+        let selectors = capabilities[&Operation::Check]
+            .iter()
+            .map(|item| item.selector)
+            .collect::<Vec<_>>();
+        assert_eq!(selectors, [SelectorType::All, SelectorType::Package]);
+        let mut invocation = Invocation {
+            check: "analysis".into(),
+            operation: Operation::Check,
+            select: Selector::Package {
+                package: "forge-checks".into(),
+            },
+        };
+        let preview = definition.template(&invocation)?;
+        assert!(preview.contains("--package forge-checks"));
+        assert!(!preview.contains("--workspace"));
+        invocation.select = Selector::All;
+        assert!(definition.template(&invocation)?.contains("--workspace"));
+        invocation.operation = Operation::Fix;
+        assert!(definition.validate_invocation(&invocation).is_err());
+        invocation.operation = Operation::Check;
+        invocation.select = Selector::File {
+            path: "src/lib.rs".into(),
+        };
+        assert!(definition.validate_invocation(&invocation).is_err());
+        invocation.select = Selector::Package {
+            package: "forge-*".into(),
+        };
+        assert!(definition.validate_invocation(&invocation).is_err());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct CargoCheck {
+    name: &'static str,
+    builtin: Builtin,
+    cargo: CargoOptions,
+}
+
+#[test]
+fn workspace_build_can_target_one_package() -> Result<()> {
+    let definition = configuration::read_definition(CargoCheck {
+        name: "build",
+        builtin: Builtin::RustBuild,
+        cargo: CargoOptions {
+            workspace: true,
+            ..Default::default()
+        },
+    })?;
+    let invocation = Invocation {
+        check: "build".into(),
+        operation: Operation::Run,
+        select: Selector::Package {
+            package: "forge-checks".into(),
+        },
+    };
+    assert_eq!(
+        definition.template(&invocation)?,
+        "cargo build --profile dev --locked --package forge-checks"
+    );
+    Ok(())
+}
+
+/// Keep the authored binary and release profile through serialization and admission.
+#[test]
+fn cargo_build_retains_its_fixed_target() -> Result<()> {
+    let definition = configuration::read_definition(CargoCheck {
+        name: "release",
+        builtin: Builtin::RustBuild,
+        cargo: CargoOptions {
+            cargo_profile: "release".into(),
+            bin: Some("forge".into()),
+            ..Default::default()
+        },
+    })?;
+    let definition = configuration::read_definition(definition)?;
+    assert_eq!(definition.category(), CheckCategory::Build);
+    assert_eq!(definition.capabilities()[&Operation::Run].len(), 1);
+    let mut invocation = Invocation {
+        check: "release".into(),
+        operation: Operation::Run,
+        select: Selector::All,
+    };
+    assert_eq!(
+        definition.template(&invocation)?,
+        "cargo build --profile release --locked --bin forge"
+    );
+    invocation.select = Selector::Package {
+        package: "another".into(),
+    };
+    assert!(definition.validate_invocation(&invocation).is_err());
+    Ok(())
+}
+
+/// Prevent saved options from silently widening or changing a check.
+#[test]
+fn cargo_options_must_match_the_builtin_and_target() -> Result<()> {
+    let check = |builtin, cargo| {
+        configuration::read_definition(CargoCheck {
+            name: "verify",
+            builtin,
+            cargo,
+        })
+    };
+    assert!(check(Builtin::Vitest, CargoOptions::default()).is_err());
+    let fixed = CargoOptions {
+        package: Some("forge".into()),
+        ..Default::default()
+    };
+    let definition = check(Builtin::RustCheck, fixed.clone())?;
+    assert_eq!(definition.capabilities()[&Operation::Check].len(), 1);
+    assert!(
+        definition
+            .cargo_config(&Selector::Package {
+                package: "another".into()
+            })
+            .is_err()
+    );
+    assert!(
+        check(
+            Builtin::RustCheck,
+            CargoOptions {
+                workspace: true,
+                ..fixed
+            }
+        )
+        .is_err()
+    );
+    let lint = CargoOptions {
+        all_targets: true,
+        deny_warnings: true,
+        workspace: true,
+        ..Default::default()
+    };
+    assert!(check(Builtin::RustCheck, lint.clone()).is_err());
+    let definition = check(Builtin::RustClippy, lint.clone())?;
+    assert_eq!(
+        definition.cargo_config(&Selector::All)?,
+        AdapterConfig::RustClippy(lint)
+    );
     Ok(())
 }
 

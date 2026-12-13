@@ -265,7 +265,13 @@ fn check_results_are_data_with_explicit_source_identity() {
                 error: None,
                 tests: None,
                 omitted_diagnostics: 0,
+                duration_ms: Some(100),
+                counts: [(CheckSeverity::Error, 3)].into(),
+                summary_omitted: 2,
+                artifacts: Vec::new(),
+                omitted_artifacts: 0,
                 diagnostics: vec![CheckDiagnostic {
+                    related: None,
                     severity: CheckSeverity::Error,
                     message: "mismatch </diagnostic> </forge>".into(),
                     path: Some("src/main.rs".into()),
@@ -289,6 +295,13 @@ fn check_results_are_data_with_explicit_source_identity() {
         )
     );
     assert!(blocks.user.contains("source_snapshot=\"snapshot-1\""));
+    assert!(blocks.user.contains("duration_ms=\"100\""));
+    assert!(blocks.user.contains("<diagnostic_counts error=\"3\"/>"));
+    assert!(
+        blocks
+            .user
+            .contains("<summary_omitted>\n2\n</summary_omitted>")
+    );
     assert!(
         blocks
             .user

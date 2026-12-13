@@ -764,6 +764,8 @@ mod tests {
             live_output: Default::default(),
             preview: String::new(),
             result: Some(AdapterResult::Tests(TestRunResult {
+                diagnostics: Vec::new(),
+                truncated: Default::default(),
                 selection: Default::default(),
                 items: Vec::new(),
                 widened: None,

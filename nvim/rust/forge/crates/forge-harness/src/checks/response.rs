@@ -121,15 +121,17 @@ struct ResultPage {
 #[serde(tag = "category", rename_all = "snake_case")]
 enum Category {
     Tests {
+        truncated: std::collections::BTreeMap<Severity, usize>,
         output_truncated_bytes: u64,
         counts: TestCounts,
     },
     Diagnostics {
         truncated: std::collections::BTreeMap<Severity, usize>,
         truncated_bytes: u64,
-        counts: DiagnosticCounts,
+        counts: TargetCounts,
     },
     Format {
+        truncated: std::collections::BTreeMap<Severity, usize>,
         operation: FormatOperation,
         truncated_bytes: u64,
         counts: FormatCounts,
@@ -138,6 +140,8 @@ enum Category {
 
 #[derive(Serialize)]
 struct TestCounts {
+    #[serde(flatten)]
+    diagnostics: DiagnosticCounts,
     cases: usize,
     not_found: usize,
 }
@@ -146,12 +150,20 @@ struct TestCounts {
 struct DiagnosticCounts {
     diagnostics: usize,
     retained_diagnostics: usize,
+}
+
+#[derive(Serialize)]
+struct TargetCounts {
+    #[serde(flatten)]
+    diagnostics: DiagnosticCounts,
     targets: usize,
     artifacts: usize,
 }
 
 #[derive(Serialize)]
 struct FormatCounts {
+    #[serde(flatten)]
+    diagnostics: DiagnosticCounts,
     files: usize,
 }
 
@@ -181,6 +193,7 @@ enum Entries {
 /// Resolve a cursor against the retained adapter result.
 trait ResultPages: Sized + 'static {
     fn collections(result: &super::adapter::AdapterResult) -> &'static [Self];
+    fn first(result: &super::adapter::AdapterResult) -> Self;
     fn count(self, result: &super::adapter::AdapterResult) -> Result<usize>;
     fn page(
         self,
@@ -194,12 +207,24 @@ impl ResultPages for ResultCollection {
     /// Get the ordered collections belonging to this command's category contract.
     fn collections(result: &super::adapter::AdapterResult) -> &'static [Self] {
         match result {
-            super::adapter::AdapterResult::Tests(_) => &[Self::Cases, Self::NotFound],
+            super::adapter::AdapterResult::Tests(_) => {
+                &[Self::Cases, Self::NotFound, Self::Diagnostics]
+            }
             super::adapter::AdapterResult::Diagnostics(_) => {
                 &[Self::Diagnostics, Self::Targets, Self::Artifacts]
             }
-            super::adapter::AdapterResult::Format(_) => &[Self::Files],
+            super::adapter::AdapterResult::Format(_) => &[Self::Files, Self::Diagnostics],
         }
+    }
+
+    /// Surface compiler failures directly when no tests or files were reported.
+    fn first(result: &super::adapter::AdapterResult) -> Self {
+        let collections = Self::collections(result);
+        collections
+            .iter()
+            .copied()
+            .find(|candidate| candidate.count(result).is_ok_and(|count| count > 0))
+            .unwrap_or(collections[0])
     }
 
     /// Get a collection's length, rejecting a cursor from another result contract.
@@ -208,7 +233,7 @@ impl ResultPages for ResultCollection {
         match (self, result) {
             (Self::Cases, AdapterResult::Tests(result)) => Ok(result.cases.len()),
             (Self::NotFound, AdapterResult::Tests(result)) => Ok(result.not_found.len()),
-            (Self::Diagnostics, AdapterResult::Diagnostics(result)) => Ok(result.diagnostics.len()),
+            (Self::Diagnostics, result) => Ok(result.diagnostics().len()),
             (Self::Targets, AdapterResult::Diagnostics(result)) => Ok(result.targets.len()),
             (Self::Artifacts, AdapterResult::Diagnostics(result)) => Ok(result.artifacts.len()),
             (Self::Files, AdapterResult::Format(result)) => Ok(result.files.len()),
@@ -217,7 +242,7 @@ impl ResultPages for ResultCollection {
                 AdapterResult::Diagnostics(_) | AdapterResult::Format(_),
             )
             | (
-                Self::Diagnostics | Self::Targets | Self::Artifacts,
+                Self::Targets | Self::Artifacts,
                 AdapterResult::Tests(_) | AdapterResult::Format(_),
             )
             | (Self::Files, AdapterResult::Tests(_) | AdapterResult::Diagnostics(_)) => {
@@ -241,8 +266,8 @@ impl ResultPages for ResultCollection {
             (Self::NotFound, AdapterResult::Tests(result)) => Ok(Entries::NotFound {
                 not_found: result.not_found[start..end].to_vec(),
             }),
-            (Self::Diagnostics, AdapterResult::Diagnostics(result)) => Ok(Entries::Diagnostics {
-                results: result.diagnostics[start..end].to_vec(),
+            (Self::Diagnostics, result) => Ok(Entries::Diagnostics {
+                results: result.diagnostics()[start..end].to_vec(),
             }),
             (Self::Targets, AdapterResult::Diagnostics(result)) => Ok(Entries::Targets {
                 targets: result.targets[start..end].to_vec(),
@@ -258,7 +283,7 @@ impl ResultPages for ResultCollection {
                 AdapterResult::Diagnostics(_) | AdapterResult::Format(_),
             )
             | (
-                Self::Diagnostics | Self::Targets | Self::Artifacts,
+                Self::Targets | Self::Artifacts,
                 AdapterResult::Tests(_) | AdapterResult::Format(_),
             )
             | (Self::Files, AdapterResult::Tests(_) | AdapterResult::Diagnostics(_)) => {
@@ -584,7 +609,7 @@ fn result_detail(
             .result
             .as_ref()
             .expect("selected structured result exists");
-        (index, ResultCollection::collections(result)[0])
+        (index, ResultCollection::first(result))
     };
     let command = selected[command_index];
     let result = command
@@ -620,7 +645,7 @@ fn result_detail(
                         command
                             .result
                             .as_ref()
-                            .map(|result| (index, ResultCollection::collections(result)[0], 0))
+                            .map(|result| (index, ResultCollection::first(result), 0))
                     })
             })
     };
@@ -633,11 +658,18 @@ fn result_detail(
             collection,
         }),
     });
+    let retained_diagnostics = result.diagnostics().len();
+    let diagnostics = DiagnosticCounts {
+        diagnostics: retained_diagnostics + result.truncated_diagnostics().values().sum::<usize>(),
+        retained_diagnostics,
+    };
     let (category, mut widened, mut error, mut protocol_error) = match result {
         super::adapter::AdapterResult::Tests(result) => (
             Category::Tests {
+                truncated: result.truncated.clone(),
                 output_truncated_bytes: result.output_truncated_bytes,
                 counts: TestCounts {
+                    diagnostics,
                     cases: result.cases.len(),
                     not_found: result.not_found.len(),
                 },
@@ -650,10 +682,8 @@ fn result_detail(
             Category::Diagnostics {
                 truncated: result.truncated.clone(),
                 truncated_bytes: result.truncated_bytes,
-                counts: DiagnosticCounts {
-                    diagnostics: result.diagnostics.len()
-                        + result.truncated.values().sum::<usize>(),
-                    retained_diagnostics: result.diagnostics.len(),
+                counts: TargetCounts {
+                    diagnostics,
                     targets: result.targets.len(),
                     artifacts: result.artifacts.len(),
                 },
@@ -664,9 +694,11 @@ fn result_detail(
         ),
         super::adapter::AdapterResult::Format(result) => (
             Category::Format {
+                truncated: result.truncated.clone(),
                 operation: result.operation,
                 truncated_bytes: result.truncated_bytes,
                 counts: FormatCounts {
+                    diagnostics,
                     files: result.files.len(),
                 },
             },
@@ -728,15 +760,16 @@ impl TextPreview {
             Entries::Diagnostics { results } => {
                 for diagnostic in results {
                     self.optional(&mut diagnostic.code);
-                    for fix in &mut diagnostic.fixes {
-                        for edit in &mut fix.edits {
-                            self.text(&mut edit.replacement);
-                        }
-                        self.text(&mut fix.message);
-                    }
+                    self.omitted += forge_checks::results::SuggestedFix::retain_complete(
+                        &mut diagnostic.fixes,
+                        &mut self.remaining,
+                    );
                     self.text(&mut diagnostic.message);
                     self.optional(&mut diagnostic.rendered);
                     self.optional(&mut diagnostic.source);
+                    for related in &mut diagnostic.related {
+                        self.text(&mut related.message);
+                    }
                 }
             }
             Entries::Files { results } => {

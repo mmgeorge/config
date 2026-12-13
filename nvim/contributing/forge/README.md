@@ -10,7 +10,7 @@ Read the [architecture overview](architecture/README.md) first, then select the 
 | --- | --- | --- |
 | Add language support | [Adding a language](adding-language.md) | [Languages](architecture/languages.md), [Planning](architecture/planning.md) |
 | Configure check inputs or repository callbacks | [Extending project checks](extending-project-checks.md) | [Project checks](architecture/project-checks.md), [Languages](architecture/languages.md) |
-| Review the proposed Cargo adapters and shared Rust diagnostics | [Rust checks plan](rust-checks.md) | [Project checks](architecture/project-checks.md) |
+| Verify Cargo adapters and shared Rust diagnostics | [Rust checks plan](rust-checks.md) | [Project checks](architecture/project-checks.md) |
 | Update a parser or query | [Updating Tree-sitter](updating-tree-sitter.md) | [Languages](architecture/languages.md) |
 | Build a change or choose Rust checks | [Building and testing](building-and-testing.md) | [Host and protocol](architecture/host-and-protocol.md) |
 | Write or run an editor fixture | [Editor tests](editor-tests.md) | [Buffers and rendering](architecture/buffers-and-rendering.md) |

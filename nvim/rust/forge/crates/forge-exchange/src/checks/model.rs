@@ -40,11 +40,49 @@ pub struct CommandCheck<CommandContext = Option<CheckCommand>> {
     #[serde(skip)]
     pub preview: String,
     /// Validated structured outcome of the adapter's category contract.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "restore_result",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub result: Option<forge_checks::adapter_result::AdapterResult>,
     /// Accepted live progress from the adapter's category contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_progress: Option<forge_checks::adapter_result::AdapterProgress>,
+}
+
+/// Recheck saved location ownership before surfacing paths from a restored report.
+fn restore_result<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<forge_checks::adapter_result::AdapterResult>, D::Error> {
+    use forge_checks::{adapter::validate_path, adapter_result::AdapterResult};
+    use serde::de::Error;
+
+    let result = Option::<AdapterResult>::deserialize(deserializer)?;
+    if let Some(report) = &result {
+        for finding in report.diagnostics() {
+            let primary = (&finding.path, &finding.range);
+            let related = finding.related.iter().map(|note| (&note.path, &note.range));
+            for (path, range) in std::iter::once(primary).chain(related) {
+                if let Some(path) = path {
+                    validate_path(path).map_err(D::Error::custom)?;
+                } else if range.is_some() {
+                    return Err(D::Error::custom(
+                        "diagnostic range requires a repository path",
+                    ));
+                }
+            }
+            for edit in finding.fixes.iter().flat_map(|fix| &fix.edits) {
+                validate_path(&edit.path).map_err(D::Error::custom)?;
+            }
+        }
+        if let AdapterResult::Diagnostics(build) = report {
+            for (path, _) in &build.artifacts {
+                validate_path(path).map_err(D::Error::custom)?;
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Compare the retained command evidence independently of its live output and preview.
@@ -157,10 +195,9 @@ impl<CommandContext> CommandCheck<CommandContext> {
             self.error.as_deref().unwrap_or(""),
         );
         let mut located = Vec::new();
-        if let Some(forge_checks::adapter_result::AdapterResult::Diagnostics(result)) = &self.result
-        {
+        if let Some(result) = &self.result {
             for diagnostic in result
-                .diagnostics
+                .diagnostics()
                 .iter()
                 .filter(|diagnostic| diagnostic.severity == forge_checks::results::Severity::Error)
             {
@@ -187,8 +224,13 @@ impl<CommandContext> CommandCheck<CommandContext> {
                     summary.push_str(&message);
                 }
             }
-            let omitted = result
-                .truncated
+            use forge_checks::adapter_result::AdapterResult;
+            let (truncated, truncated_bytes) = match result {
+                AdapterResult::Diagnostics(report) => (&report.truncated, report.truncated_bytes),
+                AdapterResult::Tests(report) => (&report.truncated, 0),
+                AdapterResult::Format(report) => (&report.truncated, 0),
+            };
+            let omitted = truncated
                 .get(&forge_checks::results::Severity::Error)
                 .copied()
                 .unwrap_or_default();
@@ -197,10 +239,9 @@ impl<CommandContext> CommandCheck<CommandContext> {
                     "\n{omitted} additional error diagnostics omitted; inspect saved output."
                 ));
             }
-            if result.truncated_bytes > 0 {
+            if truncated_bytes > 0 {
                 summary.push_str(&format!(
-                    "\n{} bytes of diagnostic text omitted; inspect saved output.",
-                    result.truncated_bytes
+                    "\n{truncated_bytes} bytes of diagnostic text omitted; inspect saved output."
                 ));
             }
         }

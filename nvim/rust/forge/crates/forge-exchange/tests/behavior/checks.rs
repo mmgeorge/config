@@ -140,6 +140,7 @@ fn diagnostic(
         target: None,
         rendered: None,
         fixes: Vec::new(),
+        related: Vec::new(),
     }
 }
 
@@ -258,6 +259,8 @@ fn format_findings_name_each_unsuccessful_file() {
         "formatter",
         "prettier",
         AdapterResult::Format(FormatResult {
+            diagnostics: Vec::new(),
+            truncated: Default::default(),
             operation: FormatOperation::Check,
             selection: Default::default(),
             widened: None,
@@ -362,6 +365,8 @@ fn completion_preserves_diagnostics_and_test_coverage() {
         "tests",
         "tests",
         AdapterResult::Tests(TestRunResult {
+            diagnostics: Vec::new(),
+            truncated: Default::default(),
             selection: Default::default(),
             items: Vec::new(),
             widened: None,
@@ -400,4 +405,92 @@ fn completion_preserves_diagnostics_and_test_coverage() {
     assert_eq!(tests.diagnostics[0].test_id.as_deref(), Some("failed"));
     assert_eq!(tests.diagnostics[0].path.as_deref(), Some("src/test.rs"));
     assert_eq!(tests.diagnostics[0].line, Some(9));
+}
+
+/// Preserve full evidence across history while showing each actionable location once.
+#[test]
+fn completion_groups_compiler_errors_before_any_test_executes() {
+    let mut error = diagnostic(
+        Severity::Error,
+        "mismatch",
+        Some("src/lib.rs"),
+        Some((4, 8)),
+        Some("E0308"),
+    );
+    error
+        .related
+        .push(forge_checks::results::RelatedInformation {
+            path: Some("src/other.rs".into()),
+            range: error.range,
+            message: "declared here".into(),
+        });
+    let mut other = error.clone();
+    other.path = Some("src/main.rs".into());
+    let warning = diagnostic(Severity::Warning, "unused", None, None, None);
+    let command = completed(
+        "tests",
+        "nextest",
+        AdapterResult::Tests(TestRunResult {
+            diagnostics: vec![warning, error.clone(), error, other],
+            truncated: BTreeMap::from([(Severity::Warning, 2)]),
+            selection: Default::default(),
+            items: Vec::new(),
+            widened: None,
+            cases: Vec::new(),
+            not_found: Vec::new(),
+            error: None,
+            protocol_error: None,
+            exit: Some(1),
+            cancelled: false,
+            unsupported: false,
+            output_truncated_bytes: 0,
+        }),
+    );
+    let mut saved = serde_json::to_value(command).unwrap();
+    let restored: CommandCheck = serde_json::from_value(saved.clone()).unwrap();
+    let run = failed_run(vec![restored]);
+    let summary = &result(&run, "exchange").checks[0];
+    assert!(summary.tests.is_none() && summary.test_report.is_none());
+    assert_eq!(summary.counts[&CheckSeverity::Error], 3);
+    assert_eq!(summary.counts[&CheckSeverity::Warning], 3);
+    assert_eq!(summary.omitted_diagnostics, 2);
+    assert_eq!(summary.summary_omitted, 2);
+    assert_eq!(summary.diagnostics.len(), 2);
+    assert_eq!(
+        summary.diagnostics[0].related.as_ref().unwrap().path,
+        "src/other.rs"
+    );
+    assert_eq!(summary.diagnostics[1].path.as_deref(), Some("src/main.rs"));
+    assert_eq!(
+        run.commands[0].result.as_ref().unwrap().diagnostics().len(),
+        4
+    );
+    saved["result"]["diagnostics"][1]["related"][0]["path"] = "../outside".into();
+    assert!(serde_json::from_value::<CommandCheck>(saved).is_err());
+}
+
+/// A passing build reports artifacts and warning totals without expanding advisory text.
+#[test]
+fn completion_summarizes_successful_build() {
+    let mut report = diagnostics(vec![diagnostic(
+        Severity::Warning,
+        "unused",
+        None,
+        None,
+        None,
+    )]);
+    report.truncated.clear();
+    report.exit = Some(0);
+    report.artifacts.push(("target/debug/forge".into(), None));
+    let mut command = completed("build", "cargo build", AdapterResult::Diagnostics(report));
+    command.state = CheckState::Passed;
+    command.exit_code = Some(0);
+    let mut run = failed_run(vec![command]);
+    run.state = CheckState::Passed;
+    let summary = &result(&run, "exchange").checks[0];
+    assert_eq!(summary.duration_ms, Some(1));
+    assert_eq!(summary.artifacts, ["target/debug/forge"]);
+    assert_eq!(summary.counts[&CheckSeverity::Warning], 1);
+    assert_eq!(summary.summary_omitted, 1);
+    assert!(summary.diagnostics.is_empty());
 }

@@ -137,8 +137,44 @@ pub struct TextEdit {
 /// Keep a named set of suggested edits as diagnostic data.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SuggestedFix {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability: Option<String>,
     pub message: String,
     pub edits: Vec<TextEdit>,
+}
+
+impl SuggestedFix {
+    /// Budget each suggestion as a unit so a partial replacement cannot look like a deletion.
+    pub fn retain_complete(fixes: &mut Vec<Self>, remaining: &mut usize) -> usize {
+        let mut omitted = 0;
+        fixes.retain(|fix| {
+            let bytes = fix.message.len()
+                + fix.applicability.as_ref().map_or(0, String::len)
+                + fix
+                    .edits
+                    .iter()
+                    .map(|edit| edit.replacement.len())
+                    .sum::<usize>();
+            if bytes > *remaining {
+                omitted += bytes;
+                false
+            } else {
+                *remaining -= bytes;
+                true
+            }
+        });
+        omitted
+    }
+}
+
+/// Attach a secondary location or explanatory note to a single finding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RelatedInformation {
+    pub message: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub range: Option<SourceRange>,
 }
 
 /// Preserve a tool diagnostic and its optional repository location.
@@ -160,6 +196,17 @@ pub struct Diagnostic {
     pub rendered: Option<String>,
     #[serde(default)]
     pub fixes: Vec<SuggestedFix>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedInformation>,
+}
+
+fn has_errors(diagnostics: &[Diagnostic], truncated: &BTreeMap<Severity, usize>) -> bool {
+    truncated
+        .get(&Severity::Error)
+        .is_some_and(|count| *count > 0)
+        || diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error)
 }
 
 /// Preserve target coverage even when execution ends before a terminal event.
@@ -203,16 +250,7 @@ impl DiagnosticResult {
                     .status
                     .is_none_or(|status| status == TargetStatus::Failed)
             })
-            || self
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.severity == Severity::Error)
-            || self
-                .truncated
-                .get(&Severity::Error)
-                .copied()
-                .unwrap_or_default()
-                > 0
+            || has_errors(&self.diagnostics, &self.truncated)
         {
             return CheckState::Failed;
         }
@@ -250,6 +288,10 @@ pub struct FormatFileResult {
 /// Retain formatting coverage, bounded detail text, and independent failure causes.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FormatResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub truncated: BTreeMap<Severity, usize>,
     pub operation: FormatOperation,
     pub selection: PathSelection,
     pub widened: Option<String>,
@@ -273,6 +315,7 @@ impl FormatResult {
         }
         if self.error.is_some()
             || self.exit.is_some_and(|code| code != 0)
+            || has_errors(&self.diagnostics, &self.truncated)
             || self.files.iter().any(|file| match file.status {
                 None | Some(FormatStatus::Failed) => true,
                 Some(FormatStatus::Unformatted) => self.operation == FormatOperation::Check,
@@ -290,6 +333,7 @@ impl FormatResult {
 #[serde(rename_all = "snake_case")]
 pub enum TestPhase {
     Build,
+    Check,
     Discover,
     Run,
 }
@@ -328,6 +372,10 @@ pub struct TestFailure {
 /// Publish progress derived only from accepted events.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TestProgress {
+    #[serde(default)]
+    pub errors: usize,
+    #[serde(default)]
+    pub warnings: usize,
     pub phase: Option<TestPhase>,
     /// Latest detail for the current phase, cleared when the phase changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +435,10 @@ impl CaseResult {
 /// Preserve the result and failure causes of one adapter test run.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TestRunResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub truncated: BTreeMap<Severity, usize>,
     pub selection: TestSelection,
     /// Preserve the discovered hierarchy used to group cases without interpreting IDs.
     pub items: Vec<TestItem>,
@@ -411,6 +463,7 @@ impl TestRunResult {
             return CheckState::ConfigurationError;
         }
         if self.error.is_some()
+            || has_errors(&self.diagnostics, &self.truncated)
             || !self.not_found.is_empty()
             || self
                 .cases
@@ -451,6 +504,8 @@ pub fn pending_case(id: TestItemId, item: Option<TestItem>) -> Result<CaseResult
 /// Publish observed diagnostic and target counts, without inventing a processed set.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DiagnosticProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     pub phase: Option<TestPhase>,
     pub targets_total: Option<usize>,
     pub targets_finished: usize,
@@ -461,6 +516,10 @@ pub struct DiagnosticProgress {
 /// Count reported outcomes without claiming an unknown processed-file total.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FormatProgress {
+    #[serde(default)]
+    pub errors: usize,
+    #[serde(default)]
+    pub warnings: usize,
     pub phase: Option<TestPhase>,
     pub total: Option<usize>,
     pub reported: usize,

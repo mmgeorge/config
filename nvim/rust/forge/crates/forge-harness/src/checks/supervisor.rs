@@ -2021,18 +2021,16 @@ impl CheckSupervisor {
             None => CheckDeadline::new(self.execution_timeout()?),
         };
         deadline.check()?;
-        let process_owner = target.process_owner.clone();
-        let mut child = process_owner
-            .spawn(command)
-            .map_err(super::failure::CheckFailure::launch)
-            .context("start configured check")?;
-        let mut stdout = child.stdout().take().context("check stdout unavailable")?;
-        let mut stderr = child.stderr().take().context("check stderr unavailable")?;
+        let mut child =
+            forge_process::check::CheckChild::spawn(command, Some(target.process_owner.clone()))
+                .map_err(super::failure::CheckFailure::launch)
+                .context("start configured check")?;
+        let mut stdout = child.stdout.take().context("check stdout unavailable")?;
+        let mut stderr = child.stderr.take().context("check stderr unavailable")?;
         let process_cancelled = Arc::clone(cancelled);
         let process_external = external_cancelled.cloned();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let worker = tokio::spawn(async move {
-            let _process_owner = process_owner;
             let cancelled = async {
                 tokio::select! {
                     _ = process_cancelled.wait(process_external) => {},
@@ -2042,10 +2040,9 @@ impl CheckSupervisor {
             tokio::select! {
                 biased;
                 _ = cancelled => {
-                    child.start_kill()?;
-                    Ok((child.wait().await?, true))
+                    Ok((child.terminate().await?, true))
                 }
-                status = child.wait() => Ok((status?, false)),
+                status = child.wait_with_cleanup_on_root_exit() => Ok((status?, false)),
             }
         });
         let mut process = CheckProcess {
@@ -2147,8 +2144,8 @@ impl CheckSupervisor {
         };
         use super::explicit::Builtin;
         use super::explicit::execute::{
-            BuiltinAdapter, BuiltinRunner, CheckAdapter, CommandAdapter, ExecutionContext, Outcome,
-            execute_with_before,
+            BuiltinAdapter, BuiltinRunner, CheckAdapter, CommandAdapter, DiagnosticCheck,
+            ExecutionContext, Outcome, execute_with_before,
         };
         let CheckSelection::Explicit { invocation } = &command.selection else {
             anyhow::bail!("explicit execution requires an explicit invocation");
@@ -2169,18 +2166,28 @@ impl CheckSupervisor {
             None if command.operation.is_some() => {
                 anyhow::bail!("command arguments were not resolved")
             }
-            None => Box::new(BuiltinAdapter(
-                definition,
-                match definition.builtin().context("missing builtin adapter")? {
-                    Builtin::RustNextest => {
-                        BuiltinRunner::Nextest(RustNextestAdapter::new(RustNextestOptions {
-                            locked: true,
-                            ..RustNextestOptions::default()
-                        })?)
-                    }
-                    Builtin::Vitest => BuiltinRunner::Vitest(VitestAdapter),
-                },
-            )),
+            None => match definition.builtin().context("missing builtin adapter")? {
+                Builtin::RustNextest => Box::new(BuiltinAdapter(
+                    definition,
+                    BuiltinRunner::Nextest(RustNextestAdapter::new(RustNextestOptions {
+                        locked: true,
+                        ..RustNextestOptions::default()
+                    })?),
+                )),
+                Builtin::Vitest => Box::new(BuiltinAdapter(
+                    definition,
+                    BuiltinRunner::Vitest(VitestAdapter),
+                )),
+                Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy => {
+                    let config = definition.cargo_config(&invocation.select)?;
+                    let forge_check_adapters::CategoryAdapter::Diagnostics(adapter) =
+                        forge_check_adapters::build(&config, command.category)?
+                    else {
+                        anyhow::bail!("expected a diagnostic adapter for {}", definition.name());
+                    };
+                    Box::new(DiagnosticCheck(definition, adapter))
+                }
+            },
         };
         backend.definition().validate_invocation(invocation)?;
         let deadline = match target.deadline {
@@ -2191,13 +2198,9 @@ impl CheckSupervisor {
         let (progress_sink, mut progress) = tokio::sync::watch::channel(None);
         let (setup_sink, mut setup) = tokio::sync::watch::channel(None);
         let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
-        let processes = AdapterProcesses::new(
-            command.category,
-            stopped,
-            deadline.instant(),
-        )
-        .bind_output(run.commands[index].live_output.clone())
-        .owner_bind(Some(target.process_owner.clone()));
+        let processes = AdapterProcesses::new(stopped, deadline.instant())
+            .bind_output(run.commands[index].live_output.clone())
+            .owner_bind(Some(target.process_owner.clone()));
         let workspace = dunce::canonicalize(&self.workspace)?;
         let context = ExecutionContext {
             executor: self.executor.as_ref(),
@@ -2242,7 +2245,7 @@ impl CheckSupervisor {
                             let progress = progress.borrow_and_update().clone();
                             processes.watchdog().update();
                             if let Some(progress) = progress
-                                && record_test_progress(&mut run.commands[index].adapter_progress, progress)
+                                && record_progress(&mut run.commands[index].adapter_progress, progress)
                                 && let Err(error) = self.update_progress(run, target.sink)
                             {
                                 stop.send_replace(true);
@@ -2257,7 +2260,7 @@ impl CheckSupervisor {
         drop(backend);
         let check = &mut run.commands[index];
         check.preview = setup.borrow().clone().unwrap_or_default();
-        check.adapter_progress = progress.borrow().clone().map(AdapterProgress::Tests);
+        check.adapter_progress = progress.borrow().clone();
         let result = outcome?;
         use forge_protocol::checks::ProcessOutcome;
         command.outcome = match &result.outcome {
@@ -2282,7 +2285,14 @@ impl CheckSupervisor {
                 } else {
                     CheckState::Failed
                 };
-                if let Some(report) = &result.test_report {
+                if let Some(AdapterResult::Diagnostics(report)) = &result.report {
+                    check.state = report.state();
+                    check.error = report
+                        .protocol_error
+                        .clone()
+                        .or_else(|| report.error.clone());
+                }
+                if let Some(AdapterResult::Tests(report)) = &result.report {
                     check.state = report.state();
                     check.error = report
                         .error
@@ -2330,7 +2340,7 @@ impl CheckSupervisor {
             command.resolved = Some(command.selection.clone());
         }
         check.context = command;
-        check.result = result.test_report.map(AdapterResult::Tests);
+        check.result = result.report;
         Ok(())
     }
 
@@ -2359,13 +2369,9 @@ impl CheckSupervisor {
         deadline.check()?;
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let scratch = tempfile::tempdir().context("create check adapter scratch directory")?;
-        let processes = AdapterProcesses::new(
-            context.category,
-            receiver,
-            deadline.instant(),
-        )
-        .bind_output(run.commands[index].live_output.clone())
-        .owner_bind(Some(target.process_owner.clone()));
+        let processes = AdapterProcesses::new(receiver, deadline.instant())
+            .bind_output(run.commands[index].live_output.clone())
+            .owner_bind(Some(target.process_owner.clone()));
         let workspace = self.workspace.canonicalize()?;
         let adapter_context = AdapterContext {
             workspace: &workspace,
@@ -2411,7 +2417,7 @@ impl CheckSupervisor {
                                 if changed.is_ok() {
                                     let progress = progress.borrow_and_update().clone();
                                     processes.watchdog().update();
-                                    if record_test_progress(&mut run.commands[index].adapter_progress, progress)
+                                    if record_progress(&mut run.commands[index].adapter_progress, AdapterProgress::Tests(progress))
                                         && let Err(error) = self.update_progress(run, target.sink)
                                     {
                                         stop.send_replace(true);
@@ -2495,9 +2501,11 @@ impl CheckSupervisor {
                             }
                             changed = progress.changed() => {
                                 if changed.is_ok() {
-                                    run.commands[index].adapter_progress = Some(AdapterProgress::Diagnostics(progress.borrow_and_update().clone()));
+                                    let progress = AdapterProgress::Diagnostics(progress.borrow_and_update().clone());
                                     processes.watchdog().update();
-                                    if let Err(error) = self.update_progress(run, target.sink) {
+                                    if record_progress(&mut run.commands[index].adapter_progress, progress)
+                                        && let Err(error) = self.update_progress(run, target.sink)
+                                    {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;
                                         return Err(error);
@@ -2507,17 +2515,9 @@ impl CheckSupervisor {
                         }
                     }
                 };
-                let interrupted = matches!(outcome, Err(AdapterError::Cancelled));
-                let exit = match outcome {
-                    Ok(exit) => Some(exit),
-                    Err(error) => {
-                        events.failure(&error);
-                        None
-                    }
-                };
-                run.commands[index].adapter_progress =
-                    Some(AdapterProgress::Diagnostics(events.progress()));
-                let result = events.finish(exit, interrupted);
+                let (progress, result) =
+                    super::explicit::execute::finish_diagnostics(events, &outcome);
+                run.commands[index].adapter_progress = Some(progress);
                 run.commands[index].state = result.state();
                 run.commands[index].exit_code = result.exit;
                 run.commands[index].error = result
@@ -2999,16 +2999,21 @@ fn persist_record(root: &Path, path: &Path, run: &CheckRun) -> Result<()> {
 }
 
 /// Update a command only when the adapter changed a displayed progress field.
-fn record_test_progress(
+fn record_progress(
     retained: &mut Option<super::adapter::AdapterProgress>,
-    progress: Arc<super::adapter::events::TestProgress>,
+    progress: super::adapter::AdapterProgress,
 ) -> bool {
     use super::adapter::AdapterProgress;
-    if matches!(retained, Some(AdapterProgress::Tests(previous)) if Arc::ptr_eq(previous, &progress))
-    {
+    let unchanged = match (retained.as_ref(), &progress) {
+        (Some(AdapterProgress::Tests(previous)), AdapterProgress::Tests(current)) => {
+            Arc::ptr_eq(previous, current)
+        }
+        (previous, current) => previous == Some(current),
+    };
+    if unchanged {
         return false;
     }
-    *retained = Some(AdapterProgress::Tests(progress));
+    *retained = Some(progress);
     true
 }
 
@@ -3032,6 +3037,35 @@ fn append_preview(preview: &mut String, bytes: &[u8]) {
 }
 
 pub(crate) use forge_exchange::checks::now_ms;
+
+// Public supervisor runs launch real commands, so exercise progress publication in isolation.
+#[cfg(test)]
+mod tests {
+    use super::record_progress;
+    use crate::checks::adapter::{
+        AdapterProgress,
+        events::{DiagnosticProgress, TestPhase},
+    };
+
+    #[test]
+    fn publishes_package_changes_without_repeating_identical_counts_and_package() {
+        let checking = |package: &str| {
+            AdapterProgress::Diagnostics(DiagnosticProgress {
+                phase: Some(TestPhase::Check),
+                message: Some(package.into()),
+                targets_total: None,
+                targets_finished: 0,
+                errors: 0,
+                warnings: 1,
+            })
+        };
+        let mut retained = None;
+        assert!(record_progress(&mut retained, checking("forge-checks")));
+        assert!(!record_progress(&mut retained, checking("forge-checks")));
+        assert!(record_progress(&mut retained, checking("forge-harness")));
+        assert_eq!(retained, Some(checking("forge-harness")));
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod test_support {

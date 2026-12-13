@@ -257,7 +257,6 @@ fn cli_path(path: &Path) -> Result<String, AdapterError> {
 mod tests {
     use super::*;
     use crate::AdapterProcesses;
-    use forge_checks::CheckCategory;
     use tokio::{
         io::{AsyncWrite, AsyncWriteExt},
         sync::watch,
@@ -301,11 +300,7 @@ mod tests {
         let (endpoint, listener) = endpoint_bind(directory.path())?;
         let token = Uuid::new_v4();
         let (_cancel, stopped) = watch::channel(false);
-        let processes = AdapterProcesses::new(
-            CheckCategory::Test,
-            stopped,
-            Instant::now() + Duration::from_secs(3),
-        );
+        let processes = AdapterProcesses::new(stopped, Instant::now() + Duration::from_secs(3));
         let context = AdapterContext {
             workspace: directory.path(),
             directory: directory.path(),

@@ -103,7 +103,8 @@ impl RustNextestAdapter {
             "-E".into(),
             filter.into(),
             "--cargo-message-format".into(),
-            "json,json-render-diagnostics".into(),
+            // json-render-diagnostics sends compiler messages to stderr instead.
+            "json".into(),
         ]);
         if self.options.locked {
             args.push("--locked".into());
@@ -153,8 +154,14 @@ impl RustNextestAdapter {
     ) -> Result<nextest_metadata::TestListSummary, AdapterError> {
         let mut args = self.arguments("list", expression, scope);
         args.extend(["--message-format".into(), "json".into()]);
+        let reader = build::BuildReader {
+            workspace,
+            repository: context.workspace,
+            directory: context.directory,
+            next_phase: TestPhase::Discover,
+        };
         let (output, result) = capture_filtered(context, &args, |line| {
-            build::consume(line, workspace, events.as_deref_mut())
+            reader.consume(line, events.as_deref_mut())
         })
         .await?;
         if !result.exit.success {
@@ -449,17 +456,15 @@ impl RustNextestAdapter {
                 .await
                 .map_err(|error| launch_error(&args[0], error))?;
             let translated = async {
-                let mut running = false;
+                let reader = build::BuildReader {
+                    workspace: &workspace,
+                    repository: context.workspace,
+                    directory: context.directory,
+                    next_phase: TestPhase::Run,
+                };
                 while let Some(line) = process.next_line().await? {
-                    if build::consume(&line, &workspace, Some(events))? {
+                    if reader.consume(&line, Some(events))? {
                         continue;
-                    }
-                    if !running {
-                        events.accept(TestEvent::Phase {
-                            name: TestPhase::Run,
-                            message: None,
-                        })?;
-                        running = true;
                     }
                     for event in plan.translate(&line, &workspace.root, context.workspace)? {
                         events.accept(event)?;
@@ -749,6 +754,10 @@ mod tests {
         let run = adapter.arguments("run", "all()", &CargoScope::Workspace);
         assert_eq!(&list[..3], ["cargo", "nextest", "list"]);
         assert_eq!(&run[..3], ["cargo", "nextest", "run"]);
+        assert!(
+            list.windows(2)
+                .any(|pair| pair == ["--cargo-message-format", "json"])
+        );
         assert_eq!(&list[3..], &run[3..]);
     }
 }

@@ -74,8 +74,8 @@ with the run. `forge-transcript` composes the heading and case rows from the
 same measurements for live and reopened details.
 
 The check definition resolves its serial group for both scheduling and
-`check_definition_list`. An explicit group takes precedence. Only `rust-nextest`
-has a default (`cargo`). Saved definitions retain the authored fields.
+`check_definition_list`. The Rust builtins share the `cargo` queue by default.
+An explicit group takes precedence. Saved definitions retain the authored fields.
 
 The session owner registers each accepted tool run against the serial groups
 in its frozen definitions. The host keeps FIFO tickets keyed by workspace and
@@ -105,7 +105,7 @@ Forge cancels and collects checks it owns during normal operation. A replacement
 
 Forge uses a local `process-wrap` patch for cancellation-safe Tokio collection. One retained collector owns descendant waiting across cancelled or repeated calls; a cached root exit cannot bypass collection. On Windows, it queries the job's active-process count instead of interpreting any completion-port notification as completion. Collection errors remain errors on subsequent waits. The job reference retained by its collector is released when collection finishes or its child wrapper is abandoned, preserving kill-on-close behavior. The Unix collector still has upstream `waitpid` scope and does not prove that reparented or escaped descendants have exited. This normal-lifetime collection fix does not establish durable child registration or recovery after host death.
 
-On Windows, each test adapter CLI runs in its own job. When the CLI exits, Forge preserves its exit status, terminates the remaining job members, collects the job, and drains the output pipes. This applies to test discovery and execution. Case counts and protocol completion events describe test progress. The CLI's exit triggers cleanup.
+On Windows, each check adapter CLI runs in its own job. When the CLI exits, Forge preserves its exit status, terminates the remaining job members, collects the job, and drains the output pipes. This applies to saved commands, setup, discovery and execution. A helper that inherits an output pipe cannot hold the check open after the CLI exits. Commands must wait for any child work they require before returning.
 
 Adapter process output defaults to text. An adapter can declare `json` or `jsonl` for its stdout. The live capture keeps the stdout format alongside the raw streams so the timeline can format an expanded preview. Nextest declares JSONL for execution.
 
@@ -169,7 +169,19 @@ selection before admission, even when the plan selected the check earlier.
 Agent configuration replacements preserve ignored definitions. Legacy
 `ignore` fields do not affect selection.
 
-The validated definition selects a fixed CLI template or a builtin test adapter.
+The validated definition selects a fixed CLI template or a builtin adapter.
+Build, check, Clippy and Nextest share the Cargo message decoder. An artifact
+identifies the latest completed package. Fresh artifacts can supply a binary
+path without suggesting new compilation. The process owner retains raw output
+separately from the phase and package displayed in status.
+
+Category sinks share diagnostic validation, counting and retention. Each
+finding owns its related locations, notes and grouped edits. These details
+do not increase the finding count. Completion selects distinct findings for
+the agent summary while structured detail pages preserve retained occurrences.
+Nextest keeps compiler diagnostics alongside case results so discovery can
+fail before any case runs.
+
 Test command definitions advertise their own filter semantics. The nextest builtin
 lists eligible cases by binary and matches exact IDs, module prefixes and
 literal name substrings against that list. The same list supplies unselected
