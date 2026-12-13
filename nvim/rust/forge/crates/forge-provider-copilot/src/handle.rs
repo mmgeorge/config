@@ -6,8 +6,6 @@ use forge_provider_api::context::{
     ContextBreakdown, ContextCategory, ContextCategoryKind, ContextEntry, ContextPresence,
     ContextSection, ContextSource, ContextUsage,
 };
-use forge_provider_api::input::MessageInput;
-use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{
     CheckpointId, Compaction, CompactionState, FailureDisposition, ProviderError,
     ProviderFailureKind, ProviderModel, ProviderOperation, ProviderPhase,
@@ -15,8 +13,7 @@ use forge_provider_api::{
 use github_copilot_sdk::rpc::*;
 use github_copilot_sdk::session_events::{ReasoningSummary, SkillSource};
 use github_copilot_sdk::types::ContextTier;
-use github_copilot_sdk::{DeliveryMode, SessionId, SetModelOptions};
-use sha2::{Digest, Sha256};
+use github_copilot_sdk::{SessionId, SetModelOptions};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -302,46 +299,32 @@ impl CopilotSession {
             (Ok(()), Ok(())) => Ok(()),
         }
     }
-    /// Interrupt foreground generation while preserving independently owned shell tasks.
+
     /// Withdraw the identified accepted message if it is safe for the runtime to remove.
     pub(super) async fn withdraw_unanswered(
         &self,
         message: String,
         prompt: String,
     ) -> Result<Withdrawal, ProviderError> {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct WithdrawMessage<'a> {
-            session_id: &'a str,
-            #[serde(flatten)]
-            request: github_copilot_sdk::rpc::QueueWithdrawMessageRequest,
-        }
-        let response = super::request::call(
-            self.inner.client(),
+        let response = super::request::typed(
             "session.queue.withdrawMessage",
-            Some(WithdrawMessage {
-                session_id: self.inner.id().as_ref(),
-                request: github_copilot_sdk::rpc::QueueWithdrawMessageRequest {
-                    message_id: message,
-                    expected_prompt: prompt,
-                },
+            self.inner.rpc().queue().withdraw_message(QueueWithdrawMessageRequest {
+                message_id: message,
+                expected_prompt: prompt,
             }),
         )
         .await;
         match response {
-            Ok(response) => {
-                let response: github_copilot_sdk::rpc::QueueWithdrawMessageResult = response
-                    .map_err(|_| {
-                        forge_provider_api::ProviderFailure::new(
-                            forge_provider_api::ProviderOperation::TurnInterrupt,
-                            forge_provider_api::ProviderFailureKind::Protocol,
-                        )
-                    })?;
-                Ok(match (response.removed, response.interrupted) {
-                    (true, _) => Withdrawal::Removed,
-                    (false, true) => Withdrawal::Interrupted,
-                    (false, false) => Withdrawal::Refused,
-                })
+            Ok(response) => Ok(match (response.removed, response.interrupted) {
+                (true, _) => Withdrawal::Removed,
+                (false, true) => Withdrawal::Interrupted,
+                (false, false) => Withdrawal::Refused,
+            }),
+            Err(error) if matches!(error.kind(), github_copilot_sdk::ErrorKind::Json) => {
+                Err(super::error::native_failure(
+                    ProviderOperation::TurnInterrupt,
+                    ProviderFailureKind::Protocol,
+                ))
             }
             Err(error) if error.rpc_code() == Some(-32601) => Ok(Withdrawal::Refused),
             Err(error) => Err(transport_failure(
@@ -351,6 +334,7 @@ impl CopilotSession {
         }
     }
 
+    /// Interrupt foreground generation while preserving independently owned shell tasks.
     pub async fn abort(&self) -> Result<(), ProviderError> {
         self.ensure_healthy()?;
         let result = super::request::typed(
@@ -971,71 +955,7 @@ impl CopilotSession {
             Err(error) => Err(transport_failure(OPERATION, &error)),
         }
     }
-    pub async fn steer(
-        &self,
-        input: MessageInput,
-        receipt: Option<Arc<dyn InputReceipt>>,
-        scope: &forge_provider_api::InvocationScope,
-        workspace: &str,
-        authority: super::turn::NativeSendAuthority<'_>,
-    ) -> Result<String, ProviderError> {
-        self.ensure_healthy()?;
-        let message = super::input::message(input.prompt, input.attachments.iter())
-            .with_mode(DeliveryMode::Immediate);
-        if let Some(receipt) = &receipt {
-            let (cursor, anchor) = self.delivery_boundary().await?;
-            self.ensure_healthy()?;
-            receipt
-                .clone()
-                .record_sending(Some(super::prompt::sending_recovery_token(
-                    scope.thread_id.clone(),
-                    receipt.id().clone(),
-                    receipt.attempt_id()?,
-                    super::prompt::NativeDeliveryBoundary {
-                        session_id: self.id(),
-                        cursor,
-                        anchor,
-                    },
-                    workspace.to_owned(),
-                    hex::encode(Sha256::digest(message.prompt.as_bytes())),
-                )?))
-                .await?;
-        }
-        self.ensure_healthy()?;
-        let accepted = match super::input::send(
-            &self.inner,
-            message,
-            None,
-            authority,
-            ProviderOperation::TurnSteer,
-        )
-        .await
-        {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                if super::operation::current().is_some_and(|operation| !operation.dispatched())
-                    && let Some(receipt) = &receipt
-                {
-                    receipt.clone().record_rejected(error.clone()).await?;
-                }
-                return Err(error);
-            }
-        };
-        if let Some(receipt) = receipt {
-            let receipt_id = receipt.id().clone();
-            let attempt_id = receipt.attempt_id()?;
-            receipt
-                .record_accepted(Some(super::prompt::accepted_recovery_token(
-                    receipt_id,
-                    attempt_id,
-                    scope.thread_id.clone(),
-                    self.id(),
-                    accepted.clone(),
-                )?))
-                .await?;
-        }
-        Ok(accepted)
-    }
+
     pub async fn reconcile_skills(&self, selected: &[SkillSelection]) -> Result<(), ProviderError> {
         let result: Result<()> = async {
             let mut stage = "inspect Copilot skill selection";

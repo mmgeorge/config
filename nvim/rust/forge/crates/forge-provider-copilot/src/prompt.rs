@@ -1,4 +1,5 @@
 use super::event_decoder::CopilotEventDecoder;
+use super::input::{self, NativeDeliveryBoundary};
 use super::turn::{CopilotTurnEvent, CopilotTurnEventGuard};
 use super::wire::{Identity, fields};
 use forge_provider_api::completion::ProviderCompletion;
@@ -12,13 +13,11 @@ use forge_provider_api::{
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use github_copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
 use github_copilot_sdk::session::Session;
-use serde::{Deserialize, Serialize};
 
 #[derive(Default, serde::Deserialize)]
 struct Idle {
     aborted: bool,
 }
-use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
 #[derive(Default)]
@@ -239,7 +238,7 @@ pub async fn run(
         .chain(options.attachments.attachments.iter());
     let mut message_prompt = options.attachments.prompt;
     message_prompt.push_str(&prompt);
-    let message = super::input::message(message_prompt, attachments);
+    let message = input::message(message_prompt, attachments);
     let sending = turn_event_guard
         .send_native(
             cursor.clone(),
@@ -249,29 +248,21 @@ pub async fn run(
                 owned_session.ensure_healthy()?;
                 control.before_send(&options.scope).await?;
                 if let Some(submission) = &options.receipt {
-                    submission
-                        .clone()
-                        .record_sending(Some(sending_recovery_token(
-                            options.scope.thread_id.clone(),
-                            options.submission_id.clone().ok_or_else(|| {
-                                native_failure(
-                                    ProviderOperation::TurnStart,
-                                    ProviderFailureKind::Rejected,
-                                )
-                            })?,
-                            submission.attempt_id()?,
-                            NativeDeliveryBoundary {
-                                session_id: session.id().to_string(),
-                                cursor: cursor.clone(),
-                                anchor: anchor.clone(),
-                            },
-                            options.workspace.clone(),
-                            hex::encode(Sha256::digest(message.prompt.as_bytes())),
-                        )?))
-                        .await?;
+                    input::record_sending(
+                        submission,
+                        &options.scope,
+                        NativeDeliveryBoundary {
+                            session_id: session.id().to_string(),
+                            cursor: cursor.clone(),
+                            anchor: anchor.clone(),
+                        },
+                        &options.workspace,
+                        &message.prompt,
+                    )
+                    .await?;
                 }
                 owned_session.ensure_healthy()?;
-                let receipt = super::input::send(
+                let message_id = input::send(
                     session,
                     message,
                     options.dispatch.as_ref(),
@@ -280,23 +271,15 @@ pub async fn run(
                 )
                 .await?;
                 if let Some(submission) = &options.receipt {
-                    submission
-                        .clone()
-                        .record_accepted(Some(accepted_recovery_token(
-                            options.submission_id.clone().ok_or_else(|| {
-                                native_failure(
-                                    ProviderOperation::TurnStart,
-                                    ProviderFailureKind::Rejected,
-                                )
-                            })?,
-                            submission.attempt_id()?,
-                            options.scope.thread_id.clone(),
-                            session.id().to_string(),
-                            receipt.clone(),
-                        )?))
-                .await?;
+                    input::record_accepted(
+                        submission,
+                        &options.scope,
+                        session.id().to_string(),
+                        &message_id,
+                    )
+                    .await?;
                 }
-                Ok(receipt)
+                Ok(message_id)
             },
         )
         .await;
@@ -494,89 +477,6 @@ fn normalized_result(
 
 fn native_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
     ProviderError::from(ProviderFailure::new(operation, kind))
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub(super) enum NativeRecoveryEvidence {
-    Sending {
-        version: u8,
-        submission_id: forge_provider_api::SubmissionId,
-        attempt_id: forge_provider_api::DeliveryAttemptId,
-        owner: forge_provider_api::ThreadId,
-        workspace: String,
-        session_id: String,
-        cursor: String,
-        anchor: Option<String>,
-        content_digest: String,
-    },
-    Accepted {
-        version: u8,
-        submission_id: forge_provider_api::SubmissionId,
-        attempt_id: forge_provider_api::DeliveryAttemptId,
-        owner: forge_provider_api::ThreadId,
-        session_id: String,
-        message_id: String,
-    },
-}
-
-/// Bind the volatile cursor and durable anchor to the native history that supplied both.
-pub(super) struct NativeDeliveryBoundary {
-    pub session_id: String,
-    pub cursor: String,
-    pub anchor: Option<String>,
-}
-
-pub(super) fn sending_recovery_token(
-    owner: forge_provider_api::ThreadId,
-    submission_id: forge_provider_api::SubmissionId,
-    attempt_id: forge_provider_api::DeliveryAttemptId,
-    boundary: NativeDeliveryBoundary,
-    workspace: String,
-    content_digest: String,
-) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
-    let NativeDeliveryBoundary {
-        session_id,
-        cursor,
-        anchor,
-    } = boundary;
-    recovery_token(NativeRecoveryEvidence::Sending {
-        version: 2,
-        submission_id,
-        attempt_id,
-        owner,
-        workspace,
-        session_id,
-        cursor,
-        anchor,
-        content_digest,
-    })
-}
-
-pub(super) fn accepted_recovery_token(
-    submission_id: forge_provider_api::SubmissionId,
-    attempt_id: forge_provider_api::DeliveryAttemptId,
-    owner: forge_provider_api::ThreadId,
-    session_id: String,
-    message_id: String,
-) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
-    recovery_token(NativeRecoveryEvidence::Accepted {
-        version: 2,
-        submission_id,
-        attempt_id,
-        owner,
-        session_id,
-        message_id,
-    })
-}
-
-fn recovery_token(
-    evidence: NativeRecoveryEvidence,
-) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
-    let bytes = serde_json::to_vec(&evidence)
-        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-    forge_provider_api::RecoveryToken::new(bytes)
-        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
 }
 
 async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<String, ProviderError> {

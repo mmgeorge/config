@@ -6,19 +6,36 @@ use anyhow::{Context, Result};
 use std::time::Duration;
 
 /// Approval is acknowledged while the planning exchange still owns the next outcome.
-#[tokio::test]
-async fn plan_acceptance_is_recorded_before_planning_exchange_close() -> Result<()> {
-    plan_acceptance_case(false).await
+#[test]
+fn plan_acceptance_is_recorded_before_planning_exchange_close() -> Result<()> {
+    run_plan_acceptance(false)
 }
 
 /// Stop after approval prevents the accepted plan from starting early.
-#[tokio::test]
-async fn stop_after_plan_acceptance_does_not_start_execution() -> Result<()> {
-    plan_acceptance_case(true).await
+#[test]
+fn stop_after_plan_acceptance_does_not_start_execution() -> Result<()> {
+    run_plan_acceptance(true)
+}
+
+/// Match the host worker stack for foreground settlement while retaining a pausable clock.
+fn run_plan_acceptance(cancel: bool) -> Result<()> {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(plan_acceptance_case(cancel))
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Cross the scan interval during the pending handoff unless Stop cancels it.
 async fn plan_acceptance_case(cancel: bool) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct CompletePlan {}
+
     use crate::buffer::session::PresentationRequest;
     use crate::exchange::command::{
         Command, CommandId, CommandRequest, InputControl, PlanExecutionSelection, TaskCommand,
@@ -219,7 +236,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                             TestPromptStep::Barrier {
                                 id: TestHoldId::new("implement-ready")?,
                             },
-                            TestPromptStep::tool("plan_complete", super::super::Empty {})?,
+                            TestPromptStep::tool("plan_complete", CompletePlan {})?,
                             TestPromptStep::CollectionBarrier {
                                 id: TestHoldId::new("implement-collected")?,
                             },

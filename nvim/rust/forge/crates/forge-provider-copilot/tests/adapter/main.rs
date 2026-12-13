@@ -1003,6 +1003,76 @@ async fn stop_before_the_native_start_waits_for_the_start_then_aborts_the_turn()
         .unwrap();
 }
 
+/// Confirm an immediate steer against its own attempt on the already running turn.
+#[tokio::test(start_paused = true)]
+async fn tracked_steer_confirms_its_own_dispatch() {
+    use forge_provider_api::session::{SteeringAcceptance, SteeringDelivery, SteeringRequest};
+    use forge_provider_api::submission::DispatchReporter;
+
+    let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::DeferredStart(Arc::new(
+        std::sync::atomic::AtomicBool::new(true),
+    )))
+    .await;
+    let binding = opened.binding.id;
+    let session = opened.binding.provider_session_id.as_ref().unwrap().as_str();
+    let scope = forge_provider_api::InvocationScope::new(opened.binding.thread_id, "steer-root");
+    let initial = Arc::new(AcceptedReceipt {
+        id: "initial".try_into().unwrap(),
+        attempt: forge_provider_api::DeliveryAttemptId::new("initial-attempt").unwrap(),
+        accepted: AtomicU64::new(0),
+    });
+    let request = queued_request(&binding, scope.clone(), configuration(), initial.clone());
+    let starting = provider.turn_start(context("start"), &binding, request);
+    tokio::pin!(starting);
+    while initial.accepted.load(Ordering::Acquire) == 0 {
+        assert!(futures_util::poll!(starting.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+    for frame in deferred_start_frames(session) {
+        peer.notify(&frame).await;
+    }
+    starting.await.unwrap();
+
+    let receipt = Arc::new(AcceptedReceipt {
+        id: "steer".try_into().unwrap(),
+        attempt: forge_provider_api::DeliveryAttemptId::new("steer-attempt").unwrap(),
+        accepted: AtomicU64::new(0),
+    });
+    let (dispatch, observer) = DispatchReporter::channel(
+        binding.clone(),
+        scope.clone(),
+        receipt.id.clone(),
+        receipt.attempt.clone(),
+    );
+    let request = SteeringRequest {
+        scope: scope.clone(),
+        delivery: SteeringDelivery::Tracked { receipt: receipt.clone() },
+        dispatch: Some(dispatch),
+        input: forge_provider_api::forge::TurnInput::user(
+            forge_provider_api::PromptInput::Text("change direction".into()),
+        ),
+        attachments: Arc::from([]),
+    };
+    let accepted = provider.turn_steer(context("steer"), &binding, request).await.unwrap();
+    assert_eq!(accepted, SteeringAcceptance::Tracked { submission_id: receipt.id.clone() });
+    assert_eq!(receipt.accepted.load(Ordering::Acquire), 1);
+    let confirmation = observer.current().unwrap().expect("steer dispatch");
+    assert_eq!(confirmation.attempt_id(), &receipt.attempt);
+    assert_eq!(confirmation.scope(), &scope);
+    let requests = peer.requests();
+    let mut sends = requests.iter().filter(|request| request.method == "session.send");
+    let steer = sends.nth(1).unwrap().params::<github_copilot_sdk::rpc::SendRequest>();
+    assert_eq!(steer.prompt, "change direction");
+    assert_eq!(steer.mode, Some(github_copilot_sdk::rpc::SendMode::Immediate));
+    assert!(sends.next().is_none());
+    provider.turn_interrupt(context("stop"), &binding, CancelRequest {
+        scope,
+        input: forge_provider_api::operations::InterruptInput::Retain,
+    }).await.unwrap();
+    provider.thread_close(context("close"), &binding).await.unwrap();
+    provider.shutdown(context("shutdown")).await.unwrap();
+}
+
 /// Remove an accepted queued message without waiting for a native start or abort event.
 #[tokio::test(start_paused = true)]
 async fn restoring_stop_withdraws_accepted_queued_input() {
@@ -1117,7 +1187,9 @@ test_peer::response(request, Attribution { context_attribution: None })
                 test_peer::response(request, github_copilot_sdk::rpc::QueueWithdrawMessageResult {removed:true,interrupted:false})
             }
             "session.send" if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) => {
-                test_peer::response(request, crate::test_peer::message("accepted-input", None))
+                send_count += 1;
+                let id = if send_count == 1 { "accepted-input" } else { "accepted-steer" };
+                test_peer::response(request, crate::test_peer::message(id, None))
             }
             "session.send"
                 if matches!(

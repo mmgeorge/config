@@ -1,8 +1,11 @@
+use super::error::native_failure;
 use forge_provider_api::input::FileAttachment;
-use forge_provider_api::{
-    ProviderError, ProviderFailureKind, ProviderOperation,
-};
+use forge_provider_api::submission::InputReceipt;
+use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
 use github_copilot_sdk::types::{Attachment, MessageOptions};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 /// Encode explicitly admitted files without discovering attachments in prompt text.
 pub fn message<'attachment>(
@@ -153,6 +156,86 @@ fn acknowledgement_failure(
         ),
         message.map(str::to_owned),
     )
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum NativeRecoveryEvidence {
+    Sending {
+        version: u8,
+        submission_id: forge_provider_api::SubmissionId,
+        attempt_id: forge_provider_api::DeliveryAttemptId,
+        owner: forge_provider_api::ThreadId,
+        workspace: String,
+        session_id: String,
+        cursor: String,
+        anchor: Option<String>,
+        content_digest: String,
+    },
+    Accepted {
+        version: u8,
+        submission_id: forge_provider_api::SubmissionId,
+        attempt_id: forge_provider_api::DeliveryAttemptId,
+        owner: forge_provider_api::ThreadId,
+        session_id: String,
+        message_id: String,
+    },
+}
+
+/// Bind the volatile cursor and durable anchor to the native history that supplied both.
+pub(super) struct NativeDeliveryBoundary {
+    pub session_id: String,
+    pub cursor: String,
+    pub anchor: Option<String>,
+}
+
+/// Save the history boundary before the SDK can consume a tracked prompt or steer.
+pub(super) async fn record_sending(
+    receipt: &Arc<dyn InputReceipt>,
+    scope: &forge_provider_api::InvocationScope,
+    boundary: NativeDeliveryBoundary,
+    workspace: &str,
+    prompt: &str,
+) -> Result<(), ProviderError> {
+    let token = recovery_token(NativeRecoveryEvidence::Sending {
+        version: 2,
+        submission_id: receipt.id().clone(),
+        attempt_id: receipt.attempt_id()?,
+        owner: scope.thread_id.clone(),
+        workspace: workspace.to_owned(),
+        session_id: boundary.session_id,
+        cursor: boundary.cursor,
+        anchor: boundary.anchor,
+        content_digest: hex::encode(Sha256::digest(prompt.as_bytes())),
+    })?;
+    receipt.clone().record_sending(Some(token)).await
+}
+
+/// Retain the native message ID so recovery can distinguish acceptance from consumption.
+pub(super) async fn record_accepted(
+    receipt: &Arc<dyn InputReceipt>,
+    scope: &forge_provider_api::InvocationScope,
+    session_id: String,
+    message_id: &str,
+) -> Result<(), ProviderError> {
+    let token = recovery_token(NativeRecoveryEvidence::Accepted {
+        version: 2,
+        submission_id: receipt.id().clone(),
+        attempt_id: receipt.attempt_id()?,
+        owner: scope.thread_id.clone(),
+        session_id,
+        message_id: message_id.to_owned(),
+    })?;
+    receipt.clone().record_accepted(Some(token)).await
+}
+
+fn recovery_token(
+    evidence: NativeRecoveryEvidence,
+) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
+    let bytes = serde_json::to_vec(&evidence)
+        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+    forge_provider_api::RecoveryToken::new(bytes)
+        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
 }
 
 #[cfg(test)]

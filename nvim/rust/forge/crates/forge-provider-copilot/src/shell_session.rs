@@ -1248,22 +1248,13 @@ async fn open(
                 )
             })?,
     );
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct PauseQueue<'a> {
-        session_id: &'a str,
-        paused: bool,
-    }
-    let admitted = super::request::call::<serde::de::IgnoredAny>(
-        &preparation.client.inner,
+    let admitted = super::request::typed(
         "session.queue.setDrainPaused",
-        Some(PauseQueue {
-            session_id: id.as_ref(),
-            paused: true,
-        }),
+        session.rpc().queue().set_drain_paused(
+            github_copilot_sdk::rpc::QueueSetDrainPausedRequest { paused: true },
+        ),
     )
     .await
-    .map(|_| ())
     .map_err(|error| {
         super::error::sdk_failure(
             ProviderOperation::ThreadOpen,
