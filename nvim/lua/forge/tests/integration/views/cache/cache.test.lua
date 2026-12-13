@@ -21,4 +21,23 @@ T["cache_refresh_ignores_replies_after_refresh_or_close"] = function()
   notices:assert_none()
 end
 
+T["refresh restores the cache view after a host disconnect"] = function()
+  local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local notices = notify.capture()
+  host:defer(rpc.cache_usage)
+  local id = require("forge.views.cache").open()
+  host:disconnect("Connection lost")
+  MiniTest.expect.equality(notices:messages(), { "Connection lost" })
+  MiniTest.expect.equality(buffer.line(id, 1), "Cache request failed. Press r to retry.")
+
+  host:reconnect()
+  host:respond(rpc.cache_usage, mock_client.recording("cache-usage.json"))
+  keymap.invoke("r", { buffer = id })
+  MiniTest.expect.equality(buffer.find_row(id, "Root trees") ~= nil, true)
+  MiniTest.expect.equality(vim.bo[id].readonly, true)
+end
+
 return T

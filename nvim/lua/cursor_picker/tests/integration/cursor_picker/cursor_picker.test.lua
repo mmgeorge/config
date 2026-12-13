@@ -52,9 +52,10 @@ T["Harper applies a suggestion after the picker returns to the Harness composer"
     text_correction = { enabled = false },
     harper = { enabled = true, cmd = { vim.v.progpath }, disabled_rules = false },
   })
+  -- Let FileType and BufEnter attach the same prompt owner on both visits.
+  vim.fn.chdir(workspace)
   local _, _, buffer, window = require("forge.views.harness.layout").open("picker")
   vim.api.nvim_set_current_win(window)
-  require("forge.text.harper").attach(buffer, { kind = "prose", root = workspace })
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { "Fix the the typo." })
   vim.api.nvim_win_set_cursor(0, { 1, 5 })
   wait_until(function() return #vim.diagnostic.get(buffer) > 0 end, "Missing Harper diagnostic")

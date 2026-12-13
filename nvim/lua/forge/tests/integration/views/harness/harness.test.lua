@@ -4329,4 +4329,26 @@ T["usage_ignores_late_reply_after_session_switch"] = function()
   eq(vim.api.nvim_win_is_valid(panel_win), false)
 end
 
+T["a terminal update supersedes a delayed read from the same session"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:defer(rpc.active.document)
+  local updates = {}
+  local observer = require("forge.views.harness.terminals").watch({
+    session_id = "current",
+    alive = function() return true end,
+    capability = function() return { background_terminals = true } end,
+    update = function(snapshot) updates[#updates + 1] = snapshot end,
+    notice = error,
+  })
+  MiniTest.finally(observer.close)
+  local pending = host:take(rpc.active.document)
+  eq(pending.spec.params.operation, "background_terminals")
+  local current = { supported = true, terminal = { { id = "running" } } }
+  host:publish("provider_event", { kind = "terminals_changed", data = current }, "current")
+  host:publish("provider_event", { kind = "terminals_changed", data = {} }, "other")
+  pending:reply({ supported = true, terminal = {} })
+  eq(updates, { current })
+end
+
 return T

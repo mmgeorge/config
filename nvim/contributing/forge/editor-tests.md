@@ -124,6 +124,23 @@ When a payload lacks a Rust check that compares its recording, capture a new pay
 
 ## Control reply timing
 
+Call `mock_client.new()` inside a case to install a scripted client. It starts connected and restores the client functions when the case ends. Register routes before opening the view. Use a bound `forge.rpc` operation or its method string. Unregistered requests fail the case.
+
+```lua
+local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local rpc = require("forge.rpc")
+local host = mock_client.new()
+host:defer(rpc.cache_usage)
+local id = require("forge.views.cache").open()
+local pending = host:take(rpc.cache_usage)
+pending:reply(mock_client.recording("cache-usage.json"))
+MiniTest.expect.equality(vim.bo[id].readonly, true)
+```
+
+`take` waits for the oldest unclaimed pending request for that operation. Keep separate handles to reply out of order. Each accepts progress updates followed by one `reply(value)` or `fail(message, detail)`. Use `respond(operation, value)` for immediate replies or `handle(operation, function(request) ... end)` to inspect `request.spec` and choose a response. The client keeps snapshots in `host.requests`. Drain scheduled work before calling `host:expect_no_request(operation)`.
+
+Deliver session events with `host:publish(event, payload, session_id)` and document updates with `host:publish_document(document, event, update)`. Supply the exact payload the editor should consume. The mock never calculates a domain transition. `disconnect(reason)` notifies subscribers and fails outstanding requests. `reconnect()` advances the host generation.
+
 Give the test control of asynchronous work at the client boundary. Capture the reply callback for the operation under test, perform the editor action while that reply is pending, then deliver the response. Use `wait_until` with the expected buffer, cursor or view change as its condition. For a stale-reply regression, deliver the replies out of order and drain scheduled work before checking which result remains visible.
 
 ## Observe state and activity
