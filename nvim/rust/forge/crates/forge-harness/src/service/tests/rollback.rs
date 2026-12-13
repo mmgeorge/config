@@ -2,6 +2,7 @@
 //! and what task and timeline state survives it.
 use super::super::SessionController;
 use super::bootstrap::service;
+use super::output::Output;
 use super::owner_transition::{settle_exchanges, submit_input};
 use crate::provider::mock_response::{MockResponseCommand, MockResponseControl};
 use crate::storage::SqliteStore;
@@ -47,18 +48,8 @@ impl RollbackScene {
                 .mock_response_control()
                 .context("mock controls missing")?,
         );
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let frames = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let received = frames.clone();
-        let reader = tokio::spawn(async move {
-            while let Some(frame) = output.recv().await? {
-                received
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_slice(frame.bytes())?);
-            }
-            Ok::<(), anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let Output { frames, reader } = Output::start(output);
         controller.start_provider(&sink).await;
         controller.attach_input(&sink).await?;
         Ok(Self {

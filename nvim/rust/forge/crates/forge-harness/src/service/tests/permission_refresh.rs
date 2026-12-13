@@ -68,11 +68,8 @@ async fn write_after_edit(during_turn: bool) -> Result<()> {
         .lock()
         .await
         .set_provider_for_test(provider);
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     let edit = || {
         std::fs::write(
@@ -184,11 +181,8 @@ async fn unrelated_denial_from_another_writer_keeps_control_tools_working() -> R
         .lock()
         .await
         .set_provider_for_test(provider);
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     submit_input(
         &service,

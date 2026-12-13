@@ -986,7 +986,7 @@ impl LiveHistoryFixture {
         let registry = service.registry().await?;
         let session = registry.initial_session_id().to_owned();
         let controller = registry.resolve(&session).await?;
-        let (sink, mut output) = outbound::channel();
+        let (sink, output) = outbound::channel();
         let errors = Arc::new(RequestFailures::default());
         let observed_errors = Arc::clone(&errors);
         let sink = sink.observe_responses(move |response| {
@@ -999,10 +999,7 @@ impl LiveHistoryFixture {
             }
             Ok(())
         });
-        let reader = tokio::spawn(async move {
-            while output.recv().await?.is_some() {}
-            Ok(())
-        });
+        let reader = super::bootstrap::drain_output(output);
         controller.wait_for_provider(&sink).await?;
         controller.attach_input(&sink).await?;
         let document = DocumentId("resident-history".into());

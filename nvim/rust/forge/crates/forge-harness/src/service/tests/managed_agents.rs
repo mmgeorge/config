@@ -26,11 +26,8 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
     let (root, controller) = controller_fixture().await?;
     std::fs::write(root.path().join("child & source.txt"), "Child requirements")?;
     controller.agent_coordinator.set_enabled(true);
-    let (sink, mut output) = outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<_, anyhow::Error>(())
-    });
+    let (sink, output) = outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_agents(&sink).await?;
     let request = |id, method: &str, params| Request {
         id,
@@ -83,7 +80,11 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
             }),
         )
     };
-    let message = send(2, "session.active.agent.message.send", "child-source-message");
+    let message = send(
+        2,
+        "session.active.agent.message.send",
+        "child-source-message",
+    );
     super::super::owner_commands::apply(
         &controller,
         &message,
@@ -163,11 +164,8 @@ async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
-    let (sink, mut output) = outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<_, anyhow::Error>(())
-    });
+    let (sink, output) = outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
     controller.attach_agents(&sink).await?;
     controller.attach_input(&sink).await?;

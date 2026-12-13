@@ -2,6 +2,7 @@
 
 use super::super::SessionController;
 use super::bootstrap::initialize;
+use super::output::Output;
 use super::owner_fixture::owner_transition_fixture;
 use super::owner_transition::{finish_first_exchange, settle_exchanges, submit_input};
 use crate::session::SessionStore;
@@ -142,11 +143,8 @@ async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<_, anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
     controller.attach_agents(&sink).await?;
     controller.attach_input(&sink).await?;
@@ -544,18 +542,11 @@ impl RunningSourceFixture {
             .provider_handle()
             .mock_response_control()
             .context("mock controls missing")?;
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let outbound_frames = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let received_frames = Arc::clone(&outbound_frames);
-        let reader = tokio::spawn(async move {
-            while let Some(frame) = output.recv().await? {
-                received_frames
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_slice(frame.bytes())?);
-            }
-            Ok::<(), anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let Output {
+            frames: outbound_frames,
+            reader,
+        } = Output::start(output);
         finish_first_exchange(&service, &controller, &session_id, &sink).await?;
         let mut fixture = Self {
             service,

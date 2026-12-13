@@ -5,6 +5,7 @@ mod configuration_start;
 mod fork;
 mod managed_agents;
 mod native_agents;
+mod output;
 mod owner_cancel;
 mod owner_dispatch;
 mod owner_fixture;
@@ -28,6 +29,7 @@ mod transcript;
 use super::*;
 use crate::provider::{ProviderCatalogRequest, TextGeneration};
 use bootstrap::{initialize, service};
+use output::Output;
 
 /// Deliver direct request document changes through the idle session publisher.
 #[tokio::test]
@@ -1358,13 +1360,10 @@ async fn cancelled_deferred_input_is_retracted_without_replay() -> Result<()> {
         .acquire_owned()
         .await?;
     let mut active = controller.parent_input.activate(None)?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
+    let (sink, output) = forge_protocol::outbound::channel();
     let source = fixture.path().join("retained.png");
     std::fs::write(&source, b"\x89PNG\r\n\x1a\nretained image")?;
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let reader = bootstrap::drain_output(output);
     let operation: InputOperation = serde_json::from_value(json!({
         "id":"deferred-op","action":{"kind":"submit","message":{
             "id":"deferred-input","text":"café 東京","intent":"auto","attachments":[source]
@@ -1443,11 +1442,8 @@ async fn retired_lane_returns_undispatched_steering_to_the_queue() -> Result<()>
         .acquire_owned()
         .await?;
     let mut active = controller.parent_input.activate(None)?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = bootstrap::drain_output(output);
     let operation: InputOperation = serde_json::from_value(json!({
         "id":"steer-op","action":{"kind":"submit","message":{
             "id":"steer-input","text":"Also update the changelog","intent":"auto"
@@ -1636,17 +1632,11 @@ async fn active_cancel_collects_native_terminal_and_preserves_queued_input() -> 
                 },
             )
             .await?;
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let responses = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let seen = responses.clone();
-        let reader = tokio::spawn(async move {
-            while let Some(frame) = output.recv().await? {
-                seen.lock()
-                    .unwrap()
-                    .push(serde_json::from_slice(frame.bytes())?);
-            }
-            Ok::<(), anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let Output {
+            frames: responses,
+            reader,
+        } = Output::start(output);
         controller.attach_input(&sink).await?;
         let submit = |id: &str, intent: InputIntent| InputOperation {
             id: format!("op-{id}"),
@@ -2265,11 +2255,8 @@ async fn waiting_question_pauses_the_exchange_clock_until_answered() -> Result<(
             },
         )
         .await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     controller.coordinator.submissions.apply(InputOperation {
         id: "operation-ask".into(),
@@ -2749,11 +2736,8 @@ async fn input_retry_reuses_the_prompt_id_with_a_fresh_attempt() -> Result<()> {
     let controller = registry.resolve(registry.initial_session_id()).await?;
     let session_id = registry.initial_session_id().to_owned();
     controller.trace.configure(forge_trace::LogLevel::Trace)?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = bootstrap::drain_output(output);
     let message = |id: &str| -> Result<InputOperation> {
         Ok(serde_json::from_value(
             json!({"id":format!("submit-{id}"), "action":{

@@ -484,6 +484,11 @@ At handoff, the host opens each source file and detects its current media type. 
 
 ## Execution and cancellation
 
+Retained operations that need no separate cleanup use `without_cleanup` to
+report a provisional interruption. The adapter still chooses the operation,
+phase and failure disposition. The supervisor waits for the native worker's
+authoritative outcome even when cleanup completes immediately.
+
 Harness workflow intent never crosses the provider boundary. `PromptRequest` carries a provider-neutral `ExecutionMode`, which is `Planning` for plan drafting and plan discussion and `Default` otherwise; ACP maps `Planning` to a native plan mode when the agent offers one. Task starts arrive as host-prepared text: Harness renders the "Goal started", "Plan started", or "Execution started" heading ahead of the task's own input before the request reaches any adapter, so every provider receives the same announcement and none inspects task kinds.
 
 Native adapters signal stop before collecting local callbacks. Codex sends `turn/interrupt`, Copilot sends abort and repeats it to cover a pending send, and ACP revokes callback authority and sends `session/cancel`, which keeps the agent process and its response reader. With the Antigravity CLI, that cancel ends an interrupted shell command together with its `powershell` wrapper, so ACP needs no process step of its own.

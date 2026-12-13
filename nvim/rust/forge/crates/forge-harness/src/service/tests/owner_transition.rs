@@ -1,5 +1,6 @@
 use super::super::{HarnessBroker, SessionController, prepare_new_session, prompt};
 use super::bootstrap::initialize;
+use super::output::Output;
 use super::owner_fixture::owner_transition_fixture;
 use crate::session::SessionStore;
 use anyhow::{Context, Result};
@@ -128,11 +129,8 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         .lock()
         .await
         .set_provider_for_test(provider);
-    let (sink, mut frames) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while frames.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, frames) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(frames);
     submit_input(
         &service,
         &controller,
@@ -853,11 +851,8 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
         .lock()
         .await
         .set_provider_for_test(provider);
-    let (sink, mut frames) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while frames.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, frames) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(frames);
     submit_input(
         &service,
         &controller,
@@ -1180,7 +1175,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         .lock()
         .await
         .set_provider_for_test(provider);
-    let (sink, mut frames) = forge_protocol::outbound::channel();
+    let (sink, frames) = forge_protocol::outbound::channel();
     let (errors, mut reported_errors) = tokio::sync::mpsc::unbounded_channel();
     let sink = sink.observe_responses(move |response| {
         if let Some(error) = response.error() {
@@ -1188,10 +1183,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         }
         Ok(())
     });
-    let reader = tokio::spawn(async move {
-        while frames.recv().await?.is_some() {}
-        Ok::<_, anyhow::Error>(())
-    });
+    let reader = super::bootstrap::drain_output(frames);
     controller.attach_input(&sink).await?;
     submit_input(
         &service,
@@ -1578,11 +1570,8 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
         .lock()
         .await
         .set_provider_for_test(provider);
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     let scenario = async {
         submit_input(
@@ -1960,18 +1949,11 @@ async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let responses = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-    let received = responses.clone();
-    let reader = tokio::spawn(async move {
-        while let Some(frame) = output.recv().await? {
-            received
-                .lock()
-                .unwrap()
-                .push(serde_json::from_slice(frame.bytes())?);
-        }
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let Output {
+        frames: responses,
+        reader,
+    } = Output::start(output);
     controller.start_provider(&sink).await;
     controller.attach_input(&sink).await?;
     let scenario = async {
@@ -2093,18 +2075,8 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let frames = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-    let received = frames.clone();
-    let reader = tokio::spawn(async move {
-        while let Some(frame) = output.recv().await? {
-            received
-                .lock()
-                .unwrap()
-                .push(serde_json::from_slice(frame.bytes())?);
-        }
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let Output { frames, reader } = Output::start(output);
     controller.start_provider(&sink).await;
     controller.attach_input(&sink).await?;
     let newest_wake = || {

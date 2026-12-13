@@ -175,11 +175,8 @@ impl HeldDispatch {
         );
         broker.set_provider_for_test(provider.clone());
         let controller = SessionController::new(broker).await?;
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let reader = tokio::spawn(async move {
-            while output.recv().await?.is_some() {}
-            Ok::<(), anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let reader = super::bootstrap::drain_output(output);
         controller
             .trace
             .configure_default(forge_trace::LogLevel::Trace)?;

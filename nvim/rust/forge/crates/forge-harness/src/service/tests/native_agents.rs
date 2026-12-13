@@ -18,11 +18,8 @@ async fn native_subagent_does_not_admit_a_child_or_fail_the_root_turn() -> Resul
     let registry = service.registry().await?;
     let session_id = registry.initial_session_id().to_owned();
     let controller = registry.resolve(&session_id).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
     controller.attach_input(&sink).await?;
     let scenario = async {

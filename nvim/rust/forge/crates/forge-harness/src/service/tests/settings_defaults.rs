@@ -522,11 +522,8 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
     );
     broker.set_provider_for_test(provider.clone());
     let controller = super::super::SessionController::new(broker).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     let scenario = async {
         let opened = controller.observer.snapshot()?.session;
         anyhow::ensure!(

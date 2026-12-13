@@ -3,6 +3,7 @@
 
 use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
+use super::output::Output;
 use crate::provider::mock_response::MockResponseCommand;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
@@ -32,18 +33,8 @@ impl Fixture {
         let registry = service.registry().await?;
         let session = registry.initial_session_id().to_owned();
         let controller = registry.resolve(&session).await?;
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let frames = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-        let received = frames.clone();
-        let reader = tokio::spawn(async move {
-            while let Some(frame) = output.recv().await? {
-                received
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_slice(frame.bytes())?);
-            }
-            Ok::<(), anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let Output { frames, reader } = Output::start(output);
         controller.attach_input(&sink).await?;
         Ok(Self {
             service,

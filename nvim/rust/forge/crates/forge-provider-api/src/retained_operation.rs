@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
+    future::{Future, Ready, ready},
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
 };
@@ -35,6 +35,16 @@ impl<Cleanup> Interruption<Cleanup> {
             cleanup,
         }
     }
+}
+
+/// Report a provisional interruption when the native worker needs no separate cleanup.
+/// The store still waits for the worker's authoritative result.
+pub fn without_cleanup(
+    operation: ProviderOperation,
+    phase: ProviderPhase,
+    disposition: FailureDisposition,
+) -> impl FnOnce(OperationInterruption) -> Interruption<Ready<Result<(), ProviderError>>> {
+    move |reason| Interruption::new(reason.failure(operation, phase, disposition), ready(Ok(())))
 }
 
 /// Retain one typed domain's immutable requests, native workers, and authoritative outcomes.

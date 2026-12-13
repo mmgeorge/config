@@ -210,11 +210,8 @@ async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
     let script = provider
         .mock_response_control()
         .context("fixture controls missing")?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     let scenario = async {
         let hold = || async {

@@ -1,5 +1,6 @@
 use super::super::{HarnessBroker, SessionController};
 use super::bootstrap::{initialize, service};
+use super::output::Output;
 use crate::exchange::command::ExchangeContinuationAuthority as _;
 use crate::plan::WorkspaceDesign;
 use crate::storage::SqliteStore;
@@ -43,11 +44,8 @@ async fn goal_successor_starts_ahead_of_a_queued_follow_up() -> Result<()> {
             .await?;
         Ok::<_, anyhow::Error>(result["id"].as_str().context("hold id missing")?.to_owned())
     };
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     let first = hold().await?;
     service
@@ -280,11 +278,8 @@ async fn goal_request_waits_for_native_completion(blocked: bool, interrupted: bo
             },
         )
         .await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -430,11 +425,8 @@ async fn directory_planning_submits_real_files_and_preserves_review_snapshot() -
     let registry = service.registry().await?;
     let session_id = registry.initial_session_id().to_owned();
     let controller = registry.resolve(&session_id).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -529,7 +521,7 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
     // The editor draws what the presentation publishes, so completion is read from an open
     // transcript rather than from a fresh snapshot of durable state.
     let transcript = forge_buffer::identity::DocumentId("transcript:plan-acceptance".into());
-    let (sink, mut output) = forge_protocol::outbound::channel();
+    let (sink, output) = forge_protocol::outbound::channel();
     let published = service
         .document(
             Some(session_id.clone()),
@@ -597,10 +589,7 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
             },
         )
         .await?;
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service.dispatch(Some(session_id.clone()), Request { id: 2, method: "session.active.prompt.submit".into(),
         params: json!({"operation_id":"planning-response-input","text":"Explain the proposed implementation."}) }, &sink).await?;
@@ -1110,11 +1099,8 @@ async fn task_control_heading_phases(action: &str) -> Result<Vec<String>> {
         )
         .await?;
     let hold_id = held["id"].as_str().unwrap().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -1254,18 +1240,11 @@ async fn task_control_sent_while_stopping(action: &str) -> Result<Option<crate::
         )
         .await?;
     let hold_id = held["id"].as_str().unwrap().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let frame_list = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-    let received = frame_list.clone();
-    let reader = tokio::spawn(async move {
-        while let Some(frame) = output.recv().await? {
-            received
-                .lock()
-                .unwrap()
-                .push(serde_json::from_slice(frame.bytes())?);
-        }
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let Output {
+        frames: frame_list,
+        reader,
+    } = Output::start(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -1392,11 +1371,8 @@ async fn interrupted_task_start_keeps_its_exchange(
         )
         .await?;
     let hold_id = held["id"].as_str().unwrap().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -1684,11 +1660,8 @@ async fn paused_output_free_continuation_leaves_no_exchange() -> Result<()> {
         )
         .await?;
     let hold_id = held["id"].as_str().unwrap().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -1811,7 +1784,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
         )
         .await?;
     let hold_id = held["id"].as_str().unwrap().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
+    let (sink, output) = forge_protocol::outbound::channel();
     let transcript = forge_buffer::identity::DocumentId("active-task-clear".into());
     let opened_revision = if action == "clear" {
         let opened = service
@@ -1831,10 +1804,7 @@ async fn task_control_aliases_collect_active_work_and_replay_owner_receipts_case
     } else {
         None
     };
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -1994,11 +1964,8 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
         let controller = registry.resolve(&session_id).await?;
         let provider = controller.provider_handle();
         let script = provider.mock_response_control().unwrap();
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let reader = tokio::spawn(async move {
-            while output.recv().await?.is_some() {}
-            Ok::<(), anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let reader = super::bootstrap::drain_output(output);
         controller.attach_input(&sink).await?;
         let mut previous = None;
         let mut previous_plan: Option<String> = None;
@@ -2185,11 +2152,8 @@ async fn goal_continue_on_paused_task_is_rejected_without_fencing_the_session() 
             },
         )
         .await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -2460,11 +2424,8 @@ async fn a_turn_that_runs_while_its_task_is_paused_reads_as_working() -> Result<
         )
         .await?;
     let hold_id = held["id"].as_str().unwrap().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service
         .dispatch(
@@ -2633,11 +2594,8 @@ impl StoppedGoalFixture {
             1,
         )?;
         drop(store);
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let reader = tokio::spawn(async move {
-            while output.recv().await?.is_some() {}
-            Ok::<(), anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let reader = super::bootstrap::drain_output(output);
         controller.start_provider(&sink).await;
         controller.attach_input(&sink).await?;
         Ok(Self {
@@ -2861,11 +2819,8 @@ async fn resume_that_cannot_schedule_its_input_leaves_the_goal_paused() -> Resul
         1,
     )?;
     drop(store);
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     let resume = || -> Result<Command> {
         let task = controller

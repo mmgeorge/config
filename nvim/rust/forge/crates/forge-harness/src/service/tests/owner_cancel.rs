@@ -1438,11 +1438,8 @@ impl MockOwnerFixture {
     async fn attach(root: tempfile::TempDir, controller: Arc<SessionController>) -> Result<Self> {
         let session = controller.observer.session_id().to_owned();
         controller.agent_coordinator.set_enabled(true);
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let reader = tokio::spawn(async move {
-            while output.recv().await?.is_some() {}
-            Ok::<_, anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let reader = super::bootstrap::drain_output(output);
         controller.attach_agents(&sink).await?;
         controller.attach_input(&sink).await?;
         Ok(Self {
@@ -2977,11 +2974,8 @@ async fn stop_removes_an_unclassified_streamed_reply_from_the_transcript() -> Re
         ViewId("view:stopped-reply".into()),
         Default::default(),
     )?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     let scenario = async {
         prompt::apply(

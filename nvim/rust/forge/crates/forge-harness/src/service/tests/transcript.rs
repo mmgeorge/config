@@ -29,11 +29,8 @@ async fn settled_and_reopened_thought_excludes_reasoning_summaries() -> Result<(
     let registry = service.registry().await?;
     let session = registry.initial_session_id().to_owned();
     let controller = registry.resolve(&session).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
     controller.attach_input(&sink).await?;
     let scenario = async {

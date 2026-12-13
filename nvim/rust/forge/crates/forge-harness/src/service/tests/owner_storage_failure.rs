@@ -162,11 +162,8 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     controller
         .trace
         .configure_default(forge_trace::LogLevel::Trace)?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
     while !controller.provider_ready().await {
         tokio::task::yield_now().await;

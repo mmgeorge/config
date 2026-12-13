@@ -1305,6 +1305,12 @@ The replacement host keeps committed checkpoints. An exchange whose owner exited
 
 The controller validates candidate updates before replacing the task and committing its dependent artifacts. Artifact snapshots remain available for the plan, timeline, and transport adapters, but consumers cannot obtain a mutable borrow of the live task. Loading a task also validates its workflow against the serialized phase and lifecycle summary.
 
+Under the session mutation gate, `commit_task_effects_locked` validates the
+fence and applies the caller's change to a copy of the active task. It keeps
+the caller's return value while `commit_event_task_effects` persists and
+publishes the task and its effects against the same runtime snapshot. A
+replayed exchange close returns no new value.
+
 Gate phases contain an `ExecutionContract` whose private construction requires an accepted revision and a workspace baseline. Verify additionally requires accepted manual actions and passing automated evidence for that revision. `SuspensionReason` distinguishes user pause, no progress, total exchange exhaustion, provider limits, and reported failures while retaining the workflow variant.
 
 Goal completion and blocking tools acknowledge a pending request in the invocation's retained host-effect batch. They do not change the task during live publication. A normally finished request stays on the current task until exchange close. A stopped or failed exchange cannot complete or block the task from that request. The close transaction records the result once.

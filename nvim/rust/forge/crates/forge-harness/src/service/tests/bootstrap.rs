@@ -172,6 +172,16 @@ fn fixture_report(id: u64, report: super::super::SharedReport) -> Result<Respons
     })
 }
 
+/// Discard unused frames until the channel closes and report receive errors through the handle.
+pub(super) fn drain_output(
+    mut output: forge_protocol::outbound::MessageReceiver,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        while output.recv().await?.is_some() {}
+        Ok(())
+    })
+}
+
 /// Create the isolated service runtime used by owner workflows.
 pub(super) fn service() -> SessionFixture {
     let diff = DiffEngine::new(CacheLimits::default(), 1);

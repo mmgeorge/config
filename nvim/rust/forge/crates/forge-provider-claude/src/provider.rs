@@ -10,7 +10,9 @@ use super::wire::stdout::CommandState;
 use async_trait::async_trait;
 use forge_provider_api::ThreadId;
 use forge_provider_api::events::{self, ProviderEventSink};
-use forge_provider_api::retained_operation::{IdentityRegistry, Interruption, Store};
+use forge_provider_api::retained_operation::{
+    IdentityRegistry, Interruption, Store, without_cleanup,
+};
 use forge_provider_api::session::{
     BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringRequest,
 };
@@ -2830,16 +2832,11 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                 ProviderOperation::InputRetract,
                 payload,
                 async move { provider.retract_input(&binding, request).await },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::InputRetract,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::InputRetract,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -2925,16 +2922,11 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                         None => Ok(None),
                     }
                 },
-                |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::UsageRead,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::UsageRead,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -2986,16 +2978,11 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                 ProviderOperation::SkillList,
                 payload,
                 async move { provider.list_skills(query).await },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::SkillList,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::SkillList,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -3014,16 +3001,11 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                 ProviderOperation::McpList,
                 payload,
                 async move { provider.list_mcp(query).await },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::McpList,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::McpList,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -3045,16 +3027,11 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                     )
                     .into())
                 },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::TerminalList,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::TerminalList,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -3077,16 +3054,11 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                     )
                     .into())
                 },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::TerminalTerminate,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::TerminalTerminate,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }

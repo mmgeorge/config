@@ -57,11 +57,8 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
             },
         )
         .await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.attach_input(&sink).await?;
     service.dispatch(Some(session.clone()), Request { id: 2, method: "session.active.input.apply".into(),
         params: json!({"id":"original-owner-input","action":{"kind":"submit","message":{"id":"original-owner-input","text":"Keep this transcript through configuration","intent":"auto","attachments":[]}}}) }, &sink).await?;

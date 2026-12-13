@@ -7,7 +7,9 @@ use super::{
 use async_trait::async_trait;
 use forge_provider_api::ThreadId;
 use forge_provider_api::events::{self, ProviderEventSink};
-use forge_provider_api::retained_operation::{IdentityRegistry, Interruption, Store};
+use forge_provider_api::retained_operation::{
+    IdentityRegistry, Interruption, Store, without_cleanup,
+};
 use forge_provider_api::session::{
     BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringRequest,
 };
@@ -1868,16 +1870,11 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                     }
                     Ok(())
                 },
-                |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::ThreadClose,
-                            ProviderPhase::Close,
-                            FailureDisposition::Uncertain,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::ThreadClose,
+                    ProviderPhase::Close,
+                    FailureDisposition::Uncertain,
+                ),
             )
             .await
     }
@@ -2059,16 +2056,11 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                 ProviderOperation::InputRetract,
                 payload,
                 async move { provider.retract_input(&binding, request).await },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::InputRetract,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::InputRetract,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -2170,16 +2162,11 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                         .read_antigravity_usage(&work_context, &binding)
                         .await
                 },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            operation,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    operation,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -2198,16 +2185,11 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                 ProviderOperation::SkillList,
                 payload,
                 async move { provider.list_skills(query).await },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::SkillList,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::SkillList,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -2226,16 +2208,11 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                 ProviderOperation::McpList,
                 payload,
                 async move { provider.list_mcp(query).await },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::McpList,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::McpList,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -2257,16 +2234,11 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                     )
                     .into())
                 },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::TerminalList,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::TerminalList,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -2289,16 +2261,11 @@ impl forge_provider_api::provider::Provider for AcpProvider {
                     )
                     .into())
                 },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::TerminalTerminate,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::TerminalTerminate,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }

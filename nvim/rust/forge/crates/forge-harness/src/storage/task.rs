@@ -4,6 +4,14 @@ use rusqlite::TransactionBehavior;
 use crate::task::{Task, TaskRevision, WorkflowSnapshot};
 
 use super::SqliteStore;
+use super::admission::{RuntimeSnapshot, SessionAdmission};
+
+/// Keep the proposed task and its effects tied to the snapshot the mutation validated.
+struct PreparedTaskMutation<'exchange> {
+    runtime: std::sync::Arc<RuntimeSnapshot>,
+    active: Option<Task>,
+    effects: TaskEffects<'exchange>,
+}
 
 /// Records that must become visible in the same commit as the session task mutation.
 #[derive(Default)]
@@ -226,27 +234,39 @@ impl SqliteStore {
         document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
         change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
     ) -> Result<Option<Output>> {
-        self.commit_event_task_effects(session_id, fence, now_ms, document, change)
-    }
-
-    /// Hold the same mutation gate for task authority, review artifacts, and publication.
-    fn commit_event_task_effects<'exchange, Output>(
-        &mut self,
-        session_id: &str,
-        fence: TaskFence<'_>,
-        now_ms: i64,
-        document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
-        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskEffects<'exchange>)>,
-    ) -> Result<Option<Output>> {
         if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
         let admission = self.session_admission(session_id)?;
         let runtime = admission.runtime()?;
-        let previous = runtime.active_task.clone();
-        fence.validate(previous.as_ref())?;
-        let mut active = previous.clone();
-        let (output, mut effects) = change(&mut active)?;
+        fence.validate(runtime.active_task.as_ref())?;
+        let mut active = runtime.active_task.clone();
+        let (output, effects) = change(&mut active)?;
+        let mutation = PreparedTaskMutation {
+            runtime,
+            active,
+            effects,
+        };
+        let committed =
+            self.commit_event_task_effects(session_id, now_ms, document, &admission, mutation)?;
+        Ok(committed.map(|()| output))
+    }
+
+    /// Persist and publish under the caller's mutation gate. A replayed close has no new result.
+    fn commit_event_task_effects(
+        &mut self,
+        session_id: &str,
+        now_ms: i64,
+        document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
+        admission: &SessionAdmission,
+        mutation: PreparedTaskMutation<'_>,
+    ) -> Result<Option<()>> {
+        let PreparedTaskMutation {
+            runtime,
+            mut active,
+            mut effects,
+        } = mutation;
+        let previous = &runtime.active_task;
         if let Some(rollback) = &effects.rollback {
             rollback.validate_owner(self, session_id)?;
         }
@@ -629,7 +649,7 @@ impl SqliteStore {
                     }
                 }
             } else if !retired_question_rows.is_empty()
-                && let Some(previous) = &previous
+                && let Some(previous) = previous
                 && let Some(refresh) = crate::question::prepare_task_retirement_snapshot(
                     &self.data_root,
                     session_id,
@@ -688,7 +708,7 @@ impl SqliteStore {
             if let Some(state) = command_state {
                 state.publish();
             }
-            Ok(Some(output))
+            Ok(Some(()))
         })();
         for id in claimed {
             let committed = if matches!(&result, Ok(Some(_))) {

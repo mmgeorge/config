@@ -60,12 +60,9 @@ async fn provider_error_message_configuration_start() -> Result<()> {
     )?;
     broker.set_provider_for_test(provider.provider_handle());
     let controller = SessionController::new(broker).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
+    let (sink, output) = forge_protocol::outbound::channel();
     let (responses, mut replies) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
     controller.attach_input(&sink).await?;
 
@@ -341,11 +338,8 @@ async fn second_configuration_waits_for_the_replayed_turn_to_start() -> Result<(
     broker.set_provider_for_test(provider.clone());
     let controller = SessionController::new(broker).await?;
     let session = controller.observer.session_id().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
     controller.attach_input(&sink).await?;
     let configure = |id: u64, effort: &'static str| {
@@ -521,11 +515,8 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
     broker.set_provider_for_test(provider.clone());
     let controller = SessionController::new(broker).await?;
     let session = controller.observer.session_id().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
-    });
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = super::bootstrap::drain_output(output);
     controller.start_provider(&sink).await;
     controller.attach_input(&sink).await?;
     let scenario = async {

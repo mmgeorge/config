@@ -1,7 +1,9 @@
 //! Reusable normalized provider fixture with retained invocation collection.
 use crate::provider::{ScopeOwner, ThreadOwner};
 
-use forge_provider_api::retained_operation::{IdentityRegistry, Interruption, Store};
+use forge_provider_api::retained_operation::{
+    IdentityRegistry, Interruption, Store, without_cleanup,
+};
 use forge_provider_api::{
     capability::{CapabilityManifest, ProviderFeature, UnsupportedCapability},
     catalog::{McpDefinition, McpQuery, QueryContext},
@@ -1485,16 +1487,11 @@ impl Provider for EventFixtureProvider {
                         .configure_inner(work_context, &binding, configuration)
                         .await
                 },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::ThreadConfigure,
-                            ProviderPhase::Preparation,
-                            FailureDisposition::Uncertain,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::ThreadConfigure,
+                    ProviderPhase::Preparation,
+                    FailureDisposition::Uncertain,
+                ),
             )
             .await
     }
@@ -1511,16 +1508,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::ThreadFork,
                 request,
                 async { Err(UnsupportedCapability(ProviderFeature::NativeFork).into()) },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::ThreadFork,
-                            ProviderPhase::Admission,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::ThreadFork,
+                    ProviderPhase::Admission,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -1539,16 +1531,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::ThreadCompact,
                 (binding.clone(), request),
                 async { Err(UnsupportedCapability(ProviderFeature::NativeCompact).into()) },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::ThreadCompact,
-                            ProviderPhase::Admission,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::ThreadCompact,
+                    ProviderPhase::Admission,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -1572,16 +1559,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::ThreadClose,
                 payload,
                 async move { owner.close_inner(work_context, &binding).await },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::ThreadClose,
-                            ProviderPhase::Close,
-                            FailureDisposition::Invalidated,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::ThreadClose,
+                    ProviderPhase::Close,
+                    FailureDisposition::Invalidated,
+                ),
             )
             .await
     }
@@ -1643,16 +1625,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::TurnInterrupt,
                 payload,
                 async move { owner.cancel_inner(work_context, &binding, request).await },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::TurnInterrupt,
-                            ProviderPhase::Collection,
-                            FailureDisposition::Uncertain,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::TurnInterrupt,
+                    ProviderPhase::Collection,
+                    FailureDisposition::Uncertain,
+                ),
             )
             .await
     }
@@ -1741,16 +1718,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::TurnSteer,
                 payload,
                 async move { owner.steer_inner(work_context, &binding, request).await },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::TurnSteer,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Uncertain,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::TurnSteer,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Uncertain,
+                ),
             )
             .await
     }
@@ -1775,16 +1747,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::InputRetract,
                 payload,
                 async move { owner.retract_inner(work_context, &binding, request).await },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::InputRetract,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Uncertain,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::InputRetract,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Uncertain,
+                ),
             )
             .await
     }
@@ -1802,16 +1769,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::Shutdown,
                 (),
                 async move { owner.shutdown_inner(work_context).await },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::Shutdown,
-                            ProviderPhase::Close,
-                            FailureDisposition::Invalidated,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::Shutdown,
+                    ProviderPhase::Close,
+                    FailureDisposition::Invalidated,
+                ),
             )
             .await
     }
@@ -1834,16 +1796,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::ModelList,
                 payload,
                 async move { owner.models_inner(work_context, query).await },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::ModelList,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::ModelList,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -1860,16 +1817,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::SkillList,
                 query,
                 async { Err(UnsupportedCapability(ProviderFeature::SkillCatalog).into()) },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::SkillList,
-                            ProviderPhase::Admission,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::SkillList,
+                    ProviderPhase::Admission,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -1892,16 +1844,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::McpList,
                 payload,
                 async move { owner.mcp_inner(work_context, query).await },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::McpList,
-                            ProviderPhase::Observation,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::McpList,
+                    ProviderPhase::Observation,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -1918,16 +1865,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::TerminalList,
                 binding.clone(),
                 async { Err(UnsupportedCapability(ProviderFeature::BackgroundTerminals).into()) },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::TerminalList,
-                            ProviderPhase::Admission,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::TerminalList,
+                    ProviderPhase::Admission,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }
@@ -1945,16 +1887,11 @@ impl Provider for EventFixtureProvider {
                 ProviderOperation::TerminalTerminate,
                 (binding.clone(), terminal.clone()),
                 async { Err(UnsupportedCapability(ProviderFeature::BackgroundTermination).into()) },
-                |reason| {
-                    Interruption::new(
-                        reason.failure(
-                            ProviderOperation::TerminalTerminate,
-                            ProviderPhase::Admission,
-                            FailureDisposition::Unchanged,
-                        ),
-                        async { Ok(()) },
-                    )
-                },
+                without_cleanup(
+                    ProviderOperation::TerminalTerminate,
+                    ProviderPhase::Admission,
+                    FailureDisposition::Unchanged,
+                ),
             )
             .await
     }

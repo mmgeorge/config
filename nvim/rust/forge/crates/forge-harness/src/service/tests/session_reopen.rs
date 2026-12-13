@@ -4,6 +4,7 @@
 
 use super::super::{SessionController, SessionControllerRegistry, SessionFixture};
 use super::bootstrap::{initialize, service};
+use super::output::Output;
 use super::owner_transition::submit_input;
 use crate::input::InputDelivery;
 use crate::provider::mock_response::MockResponseCommand;
@@ -25,34 +26,13 @@ const POLL: Duration = Duration::from_secs(1);
 static FAILED_TURN: std::sync::LazyLock<Value> =
     std::sync::LazyLock::new(|| json!({"failed":"protocol"}));
 
-/// Collect every frame the host sends, so publications never wait on a full output.
-struct Output {
-    message: Arc<std::sync::Mutex<Vec<Value>>>,
-    reader: tokio::task::JoinHandle<Result<()>>,
-}
-
 impl Output {
-    fn start(mut output: forge_protocol::outbound::MessageReceiver) -> Self {
-        let message = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let received = message.clone();
-        let reader = tokio::spawn(async move {
-            while let Some(frame) = output.recv().await? {
-                received
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_slice(frame.bytes())?);
-            }
-            Ok(())
-        });
-        Self { message, reader }
-    }
-
     /// Wait for the response to one request.
     async fn response(&self, id: u64) -> Result<Value> {
         tokio::time::timeout(BOUND, async {
             loop {
                 if let Some(response) = self
-                    .message
+                    .frames
                     .lock()
                     .unwrap()
                     .iter()

@@ -5,6 +5,7 @@
 
 use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
+use super::output::Output;
 use crate::plan::WorkspaceDesign;
 use crate::session::SessionStore;
 use crate::storage::SqliteStore;
@@ -217,18 +218,11 @@ impl ReviewFixture {
         let registry = service.registry().await?;
         let session_id = registry.initial_session_id().to_owned();
         let controller = registry.resolve(&session_id).await?;
-        let (sink, mut output) = forge_protocol::outbound::channel();
-        let frame_list = Arc::new(Mutex::new(Vec::new()));
-        let received = Arc::clone(&frame_list);
-        let reader = tokio::spawn(async move {
-            while let Some(frame) = output.recv().await? {
-                received
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_slice(frame.bytes())?);
-            }
-            Ok::<(), anyhow::Error>(())
-        });
+        let (sink, output) = forge_protocol::outbound::channel();
+        let Output {
+            frames: frame_list,
+            reader,
+        } = Output::start(output);
         controller.attach_input(&sink).await?;
         Ok(Self {
             root,
@@ -368,36 +362,40 @@ impl ReviewFixture {
             }
         })
         .await
-        .with_context(|| {
-            let plan = self.plan().ok().flatten();
-            let exchange = self
-                .store()
-                .ok()
-                .and_then(|store| store.latest_exchange(&self.session_id).ok().flatten());
-            let task = self.controller.task_controller.current().ok().flatten();
-            let queue = self
-                .controller
-                .coordinator
-                .submissions
-                .snapshot()
-                .ok()
-                .map(|snapshot| {
-                    snapshot
-                        .messages
-                        .iter()
-                        .map(|message| (message.text.clone(), message.delivery()))
-                        .collect::<Vec<_>>()
-                });
-            format!(
-                "{what} never settled: queue {queue:?}; task turn {:?} budget {:?}; plan {:?} revision {:?}, latest exchange {:?} {:?}",
-                task.as_ref().map(|task| (&task.turn, &task.observed_turn, task.status())),
-                plan.as_ref().map(|plan| &plan.generation),
-                plan.as_ref().map(|plan| plan.state),
-                plan.as_ref().map(|plan| plan.model_revision),
-                exchange.as_ref().map(|exchange| exchange.ordinal),
-                exchange.as_ref().map(|exchange| exchange.state()),
-            )
-        })?
+        .with_context(|| self.timeout_diagnostics(what))?
+    }
+
+    /// Read the session state only when a wait expires.
+    fn timeout_diagnostics(&self, what: &str) -> String {
+        let plan = self.plan().ok().flatten();
+        let exchange = self
+            .store()
+            .ok()
+            .and_then(|store| store.latest_exchange(&self.session_id).ok().flatten());
+        let task = self.controller.task_controller.current().ok().flatten();
+        let queue = self
+            .controller
+            .coordinator
+            .submissions
+            .snapshot()
+            .ok()
+            .map(|snapshot| {
+                snapshot
+                    .messages
+                    .iter()
+                    .map(|message| (message.text.clone(), message.delivery()))
+                    .collect::<Vec<_>>()
+            });
+        format!(
+            "{what} never settled: queue {queue:?}; task turn {:?} budget {:?}; plan {:?} revision {:?}, latest exchange {:?} {:?}",
+            task.as_ref()
+                .map(|task| (&task.turn, &task.observed_turn, task.status())),
+            plan.as_ref().map(|plan| &plan.generation),
+            plan.as_ref().map(|plan| plan.state),
+            plan.as_ref().map(|plan| plan.model_revision),
+            exchange.as_ref().map(|exchange| exchange.ordinal),
+            exchange.as_ref().map(|exchange| exchange.state()),
+        )
     }
 
     /// Plan through the mock planner until its first revision awaits review.
