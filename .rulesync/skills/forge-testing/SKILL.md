@@ -13,7 +13,9 @@ For resource selection and permission decisions, start with `forge_harness::Harn
 
 For a service workflow, import `forge_test::prelude::*` and start with `let mut test = Test::new().await?`. Use `test.provider().respond("Done").await?`, then `let exchange = test.chat("Review").await?`. When you need to act before settlement, split that into `let prompt = test.submit("Review").await?` and `test.settled(&prompt).await?`. Assert the saved outcome and finish with `test.shutdown().await`. See [working examples](references/recipes.md).
 
-Each call to `test.provider().turn([...]).await?` queues one sequence of `TestPromptStep` actions for the next provider invocation. Use `step::run_check("first")`, `step::barrier("waiting")` and `step::response("Done")` for ordinary actions. Use `respond` for a single reply. Queue behavior before submitting. Keep raw mock command JSON inside `forge-test`. Use `step::tool` with real tool arguments only when no dedicated helper fits. Check names and arbitrary tool arguments are validated at runtime.
+Each call to `test.provider().turn([...]).await?` queues one sequence of `TestPromptStep` actions for the next provider invocation. Use `step::run_check("first")`, `step::barrier("waiting")` and `step::response("Done")` for ordinary actions. Use `respond` for a single reply. Queue behavior before submitting. Use the typed provider controls in `forge-test`. Use `step::tool` with real tool arguments only when no dedicated helper fits. Check names and arbitrary tool arguments are validated at runtime.
+
+Use the `testing` skill for fixture design and `protocols` for transport boundaries. Prefer a high-level operation such as `test.fork_to("claude").await?`. For a specific editor command, use `test.client.rpc(Some(&test.session), SessionCommand::pause("pause")).await?` with `forge_harness::protocol::SessionCommand`. Read session state through `client.state(session).await?` and its `ActiveState` fields. Use `send_rpc` for interleaving and `rpc_response` when the response envelope matters. Inspect `Response::error()` for a rejected operation. Add missing typed operations to the owning protocol module. Keep method strings, JSON construction, and frame decoding out of scenarios. Do not move synthetic replies into JSON files or test Serde round trips.
 
 ## Choose the owner
 
@@ -49,6 +51,16 @@ Treat any Rust case under `src/` as a unit test, including a separate test-only 
 A parser, algorithm or data structure with a usable public interface still belongs in `tests/`. Exercise races, cancellation, retries, provider events, permissions and recovery through integration tests with controlled mocks. Use a held interrupt to prove Stop acknowledges before collection. Reserve private concurrency tests for an invariant that remains invisible through those controls.
 
 When reviewing old tests, delete obvious construction checks, simple getters, pass-throughs and duplicates. For a duplicate, identify the surviving case and the same failure it detects. Replace a private workflow test only when it catches a meaningful behavioral failure. Preserve distinct failure paths and platform-specific coverage. Avoid adding a public API solely to move a test.
+
+## Audit requests and observations
+
+Trace every `serde_json::Value`, including inferred values, aliases, collections and test assertions. Replace known shapes with the production request, response or event type. Pass typed arguments directly to `step::tool` or `call_tool`. Use `query_tool::<T>` when the tool returns a structured reply. For raw model-visible text or refusals, inspect `ToolReply::is_failure()` and `ToolReply::text` from `call_tool`. Keep arbitrary schemas only in tests that exercise generic schema handling. Record the reason for each remaining open payload when reporting a migration.
+
+In Lua production modules, use one `local rpc = require("forge.rpc")` and a named operation such as `rpc.active.stop(session_id, {}, callback)`. In tests, import it once inside the case or an isolation hook. Mock the shared client through `tests/support/mock_client.lua` so the real binding runs. Replacing `package.loaded["forge.client"]` can leave captured references connected to a real host.
+
+## Exercise the transition
+
+When migrating a fixture, check who owns the transition. For example, send an answer through the question RPC and inspect the returned snapshot. Assigning `snapshot.questions[0].resolution` skips revision validation, persistence and delivery. Use `step::ask`, `step::reply` and `step::revise` for the provider side. Reuse production command types in these helpers. A fixture may describe an existing saved record when the test exercises restoration.
 
 ## Read typed state
 
