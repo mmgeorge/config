@@ -158,7 +158,6 @@ function M.build_box_lines(desc, win_width, style)
     if preview and preview.suggestion then
       for _, fold in ipairs(preview.block.metadata.fold or {}) do
         heading[fold.start.row] = fold
-        width[fold.start.row] = 2
       end
       for _, gutter in ipairs(preview.block.metadata.gutter or {}) do
         local row = gutter.position.row

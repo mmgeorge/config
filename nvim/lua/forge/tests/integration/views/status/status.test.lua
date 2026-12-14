@@ -1179,6 +1179,8 @@ T["a saved change suggestion restores its source and asks before applying from t
   vim.api.nvim__inspect_cell(1, 0, 0)
   local host, rpc = mock_client.new(), require("forge.rpc")
   local replica, questions, workspace = discussion_status(host, "arena.rs")
+  -- Resolve the window's text offset before the first preview measures its width.
+  vim.cmd("redraw")
   local source = { path = "arena.rs", fingerprint = "raw:new:0", workspace = workspace, base = "abc" }
   local change = { session_id = "origin", input_id = "request", exchange_id = "42", stream_id = "prompt",
     prompt = "Simplify", source = source }
@@ -1204,18 +1206,21 @@ T["a saved change suggestion restores its source and asks before applying from t
   local params = preview.spec.params
   eq(params.suggestion, { request = change.prompt, opening = opening })
   local heading = "arena.rs +1 -1"
+  local hunk = "@@ -1,1 +1,1 @@"
   preview:reply({ generation = params.generation, block = { id = params.id,
-    text = { "Simplified version", "suggestion 1-1", heading, "fn old() {}", replacement, "Explanation" }, metadata = {
-    fold = { { id = "file", heading_marker = true, start = { row = 2, column = 0 },
-      ["end"] = { position = { row = 5, column = 0 } } } },
-    gutter = { { position = { row = 4, column = 0 }, priority = 100,
+    text = { "Simplified version", "suggestion 1-1", heading, hunk, "fn old() {}", replacement, "Explanation" }, metadata = {
+    fold = {
+      { id = "file", heading_marker = true, start = { row = 2, column = 0 }, ["end"] = { position = { row = 6, column = 0 } } },
+      { id = "hunk", heading_marker = true, start = { row = 3, column = 0 }, ["end"] = { position = { row = 6, column = 0 } } },
+    },
+    gutter = { { position = { row = 5, column = 0 }, priority = 100,
       chunk = { { text = " 1 ", capture = "LineNr" }, { text = "+ ", capture = "DiffAdd" } } } },
     visible_decoration = {
       { capture = "@comment.rust", priority = 110,
-        range = { start = { row = 4, column = 12 }, ["end"] = { row = 4, column = #replacement } } },
+        range = { start = { row = 5, column = 12 }, ["end"] = { row = 5, column = #replacement } } },
       { capture = "@keyword.rust", priority = 110,
-        range = { start = { row = 4, column = 0 }, ["end"] = { row = 4, column = 2 } } },
-    } } }, suggestion = { target = "preview", rows = { start = 2, ["end"] = 5 },
+        range = { start = { row = 5, column = 0 }, ["end"] = { row = 5, column = 2 } } },
+    } } }, suggestion = { target = "preview", rows = { start = 2, ["end"] = 6 },
       edit = { path = "arena.rs", first_line = 1, original = { "fn old() {}" },
         start_line = 1, end_line = 1, replacement = { replacement } } } })
   wait_until(function() return buffer.find_row(replica.buffer, heading) end, "missing preview heading")
@@ -1230,7 +1235,8 @@ T["a saved change suggestion restores its source and asks before applying from t
     return table.concat(cells)
   end
   local border = assert(displayed(row):match("^(.-│ )"))
-  eq(vim.startswith(displayed(row - 1), border .. "▾ " .. heading), true)
+  eq(vim.startswith(displayed(row - 2), border .. heading), true)
+  eq(vim.startswith(displayed(row - 1), border .. hunk), true)
   eq(vim.startswith(displayed(row + 1), border .. " 1 + fn new() {}"), true)
   local last = assert(buffer.find_row(replica.buffer, "Explanation")) - 1
   eq(last > row + 1, true)
@@ -1265,6 +1271,18 @@ T["a saved change suggestion restores its source and asks before applying from t
   eq(vim.api.nvim__inspect_cell(1, screen - 1, sign)[2].background, 0x123456)
   keymap.feed("y")
   eq(vim.fn.getreg('"', 1, true), selected)
+  for _, label in ipairs({ hunk, heading }) do
+    local line = assert(buffer.find_row(replica.buffer, label))
+    vim.api.nvim_win_set_cursor(window, { line, 0 })
+    local comments = require("forge.draft_comments")
+    eq(comments.toggle_thread_fold(replica.buffer, window), true)
+    eq(preview.spec.params.width, params.width)
+    eq(buffer.find_row(replica.buffer, "fn new() {}"), nil)
+    vim.cmd("redraw")
+    eq(vim.startswith(displayed(line), border .. label), true)
+    eq(comments.toggle_thread_fold(replica.buffer, window), true)
+    eq(buffer.find_row(replica.buffer, "fn new() {}"), row + 1)
+  end
   local jumps = {}
   stub(require("forge.views.harness.saved_navigation"), "open_message", function(address)
     jumps[#jumps + 1] = address.stream_id
@@ -1276,8 +1294,8 @@ T["a saved change suggestion restores its source and asks before applying from t
       keymap.invoke(key)
     end
     eq(jumps, { "answer", "answer" })
-    for _, line in ipairs({ "suggestion 1-1", heading, "fn old() {}", "fn new() {}", lines[last] }) do
-      vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, line)), 0 })
+    for line = assert(buffer.find_row(replica.buffer, "suggestion 1-1")), last do
+      vim.api.nvim_win_set_cursor(window, { line, 0 })
       keymap.invoke(key)
       eq(jumps, { "answer", "answer" })
       eq(vim.bo.filetype, "ForgeConfirm")

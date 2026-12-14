@@ -179,8 +179,9 @@ that context from the original prompt and Request Changes from the saved
 source excerpt. The linked fence supplies the preview language. The shared
 diff renderer highlights the old and new hunk ranges with the same groups
 as deletion and addition counts.
-The card draws its left border and the suggestion's fold marker or line numbers
-as one sequence of virtual text. Long diff lines wrap within the card after
+Suggestion file and hunk headings omit fold arrows like the surrounding Status diff.
+The card draws its left border and line numbers as one sequence of virtual text.
+Long diff lines wrap within the card after
 reserving the gutter. Each fragment retains its preview row and byte offset
 for highlighting and actions. The shared `W` selection reads the displayed
 gutter from that row, including blank padding on continuations, and skips

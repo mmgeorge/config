@@ -24,7 +24,7 @@ function M.marks(result, source_row, row, prefix)
     if padding then marks[#marks + 1] = padding end
   end
   for _, fold in ipairs(metadata.fold or {}) do
-    if fold.heading_marker and fold.start.row == source_row then
+    if not result.suggestion and fold.heading_marker and fold.start.row == source_row then
       marks[#marks + 1] = { column = prefix, options = { priority = 200, virt_text_pos = "inline",
         virt_text = { { fold.closed and "▸ " or "▾ ", "Normal" } } } }
     end
