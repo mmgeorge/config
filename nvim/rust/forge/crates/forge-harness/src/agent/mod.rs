@@ -18,13 +18,13 @@ pub(crate) use activity::AgentToolReference;
 pub(crate) use activity::status as tool_activity_status;
 pub use activity::{ActivityRequest, AgentActivity};
 pub(crate) use builtin::{AgentContext, BuiltinAgentId, BuiltinAssignment, builtin_id};
-pub(crate) use coordinator::AgentLaunchHold;
 pub use coordinator::AgentTarget;
 pub use coordinator::{
     AgentAdmission, AgentCommand, AgentCommandSender, AgentCommit, AgentCoordinator,
     AgentForegroundClaim, AgentOperation, AgentQuiescence, AgentRequest, AgentRequestAuthority,
     AgentSettlementDisposition, AgentWork, SpawnAccess, SpawnAgentRequest, SubagentLimit,
 };
+pub(crate) use coordinator::{AgentAdmissionHold, AgentLaunchHold};
 pub use forge_exchange::agent::{
     AgentMessage, AgentSource, AgentTask, MessageDelivery, MessageOutcome,
 };

@@ -903,6 +903,16 @@ be: `/allow` approves it once, `/deny` rejects it with the reject-all reason, an
 leaves it waiting.
 
 An idle write toggle updates the session immediately on its existing provider connection.
+While the permission bar says `change pending`, the displayed permissions still apply.
+This includes writes you have asked Forge to disable. While a change waits on child
+work, you can queue prompts, steer, or use Ctrl-I on an unread steer. The root cannot
+start additional delegated work during this wait. A later approval choice takes precedence.
+
+Existing children keep the access and approval mode they received at spawn, even
+on follow-ups. Disabling writes on the parent leaves a writable child able to write.
+Children spawned after the change takes effect inherit the new settings, subject
+to their profile and requested access.
+
 During a response, Forge lets admitted tool work settle, then resumes the same request
 on that connection under the new scope while independent checks keep running.
 Stop can supersede that resumption.
@@ -1818,9 +1828,10 @@ preview even if delivery is still pending in the status split.
 If the exchange ends without that report, Forge shows the unconfirmed message
 directly below the folded heading. If Harness restarts the exchange, it carries
 the steer in the replacement request without adding a second row. Stopping the
-exchange does not start a replacement. An unsent steer moves to the paused queue. Explicitly
-queued messages remain visible while execution is paused or idle. Sending a prompt
-clears the composer immediately. The prompt appears in the transcript as soon as
+exchange does not start a replacement. Ctrl-C discards unsent steers and queued
+user follow-ups, including earlier submissions still waiting for admission.
+A new prompt sent after Ctrl-C can resume work. Sending a prompt clears the
+composer immediately. The prompt appears in the transcript as soon as
 the local host admits it into an exchange, while the provider may still be starting.
 For Antigravity, Forge confirms a steer on the steer request's own
 non-cancelled reply. ACP v1 has no separate live report that Forge can match to the steer.

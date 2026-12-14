@@ -74,8 +74,12 @@ impl ExchangeDriver {
             }
             DriverWake::InternalCompleted(completion) => {
                 match completion {
-                    Some(Ok((id, Err(error)))) => tracing::warn!(%id, step, %error, "internal publication failed"),
-                    Some(Err(error)) => tracing::error!(step, %error, "internal publication worker failed"),
+                    Some(Ok((id, Err(error)))) => {
+                        tracing::warn!(%id, step, %error, "internal publication failed")
+                    }
+                    Some(Err(error)) => {
+                        tracing::error!(step, %error, "internal publication worker failed")
+                    }
                     Some(Ok((_, Ok(())))) | None => {}
                 }
                 WakeEnd::Finished
@@ -142,7 +146,9 @@ impl ExchangeDriver {
                 self.shutdown_retry_wake(env, state, step, foreground_status, closed)
                     .await
             }
-            DriverWake::BrokerAvailable | DriverWake::CheckGroupReady => WakeEnd::Finished,
+            DriverWake::BrokerAvailable
+            | DriverWake::CheckGroupReady
+            | DriverWake::ChildActivity => WakeEnd::Finished,
             DriverWake::Publication => WakeEnd::Finished,
             DriverWake::PublicationRetry => WakeEnd::Finished,
             DriverWake::PublicationStoreRetry => WakeEnd::Finished,
@@ -226,7 +232,13 @@ impl ExchangeDriver {
         let foreground_pending = foreground.is_some();
         {
             let group_ready = check_runs.group_ready.clone();
+            let mut child_activity = self.commands.child_activity();
             let wake = tokio::select! {
+                _ = async {
+                    if let Some(activity) = &mut child_activity {
+                        let _ = activity.changed().await;
+                    }
+                }, if child_activity.is_some() && command.is_none() && matches!(input_status, TurnStatus::Running(_)) => DriverWake::ChildActivity,
                 // A diagnostic must never complete the wait or restart the other branches.
                 wake = async {
                     let threshold = std::time::Duration::from_secs(30);

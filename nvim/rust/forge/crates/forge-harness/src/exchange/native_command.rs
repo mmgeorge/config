@@ -66,9 +66,7 @@ impl NativeCommandRun {
         (matches!(self.work, NativeWork::SteeringInterrupt { .. }) && self.handoff_input.is_none())
             || matches!(
                 self.stage,
-                NativeCommandStage::DrainingWriteScope
-                    | NativeCommandStage::AwaitingRootIdle
-                    | NativeCommandStage::Collecting
+                NativeCommandStage::DrainingWriteScope | NativeCommandStage::Collecting
             )
             || self.write_scope_change && self.transition.is_some()
     }
@@ -149,7 +147,7 @@ impl NativeCommandRun {
     }
 
     /// Acquire compatibility control before generation observation and any configuration effect.
-    pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
+    pub(super) fn start(mut command: QueuedCommand, services: &OwnerServices) -> Self {
         let (work, native_authority) = match &command.record.request.command {
             Command::CancelExchange(request) if !request.steering.is_empty() => (
                 NativeWork::SteeringInterrupt {
@@ -160,7 +158,10 @@ impl NativeCommandRun {
             Command::ConfigureSession(ConfigurationChange::Settings(patch)) => (
                 NativeWork::Settings(Box::new(SettingsRun::new(
                     command.record.request.id.clone(),
-                    patch.as_ref().clone(),
+                    command
+                        .resolved_patch
+                        .take()
+                        .map_or_else(|| patch.as_ref().clone(), |resolved| *resolved),
                     command.admitted_at,
                 ))),
                 patch.requires_native_authority(),
@@ -229,9 +230,7 @@ impl NativeCommandRun {
         let deadline = self.deadline.filter(|_| {
             !matches!(
                 self.stage,
-                NativeCommandStage::DrainingWriteScope
-                    | NativeCommandStage::AwaitingRootIdle
-                    | NativeCommandStage::AwaitingReplay { .. }
+                NativeCommandStage::DrainingWriteScope | NativeCommandStage::AwaitingReplay { .. }
             )
         });
         tokio::select! {
@@ -273,14 +272,10 @@ impl NativeCommandRun {
                 let result = match (foreground, &self.write_drain) {
                     (TurnStatus::Idle | TurnStatus::Blocked, _) => Ok(()),
                     (_, Some(drain)) => drain.settled().await,
-                    (_, None) => std::future::pending().await,
+                    (_, None) => unreachable!("write drain must own its watchdog"),
                 };
                 NativeCommandEvent::WriteScopeDrained(result)
             }
-            NativeCommandStage::AwaitingRootIdle => match foreground {
-                TurnStatus::Idle | TurnStatus::Blocked => NativeCommandEvent::RootIdle,
-                TurnStatus::Running(_) | TurnStatus::Local => std::future::pending().await,
-            },
             NativeCommandStage::AcquiringExecution(task) => NativeCommandEvent::Execution(
                 task.await
                     .unwrap_or(Err(CommandFailure::OwnershipUnavailable)),
@@ -370,9 +365,12 @@ impl NativeCommandRun {
                             "only permission intent requires execution-time settings resolution"
                         )
                     };
-                    let patch = broker
-                        .owner_permission_patch(*change)
-                        .map_err(OperationFailure::Validation)?;
+                    let patch = match self.command.resolved_patch.take() {
+                        Some(resolved) => *resolved,
+                        None => broker
+                            .owner_permission_patch(*change)
+                            .map_err(OperationFailure::Validation)?,
+                    };
                     self.policy_baseline = Some(broker.owner_policy_baseline());
                     self.work = NativeWork::Settings(Box::new(SettingsRun::new(
                         self.command.record.request.id.clone(),
@@ -404,14 +402,9 @@ impl NativeCommandRun {
                                 .children
                                 .has_active_task(scope.exchange_id.as_str())
                         {
-                            // Stopping a root that waits for its children would finalize it
-                            // over an unsettled delegation tree, so the change applies once the
-                            // root turn ends and leaves the children running.
-                            self.stage = NativeCommandStage::AwaitingRootIdle;
-                            return Ok(NativeCommandProgress::Waiting {
-                                events: Vec::new(),
-                                updates: Vec::new(),
-                            });
+                            return Ok(NativeCommandProgress::WaitForChildren(
+                                scope.exchange_id.clone(),
+                            ));
                         }
                         self.begin_collection(
                             StopIntent::Reconfigure { children },
@@ -433,31 +426,6 @@ impl NativeCommandRun {
             NativeCommandEvent::WriteScopeDrained(result) => {
                 result.map_err(OperationFailure::Domain)?;
                 self.begin_write_scope(foreground, services)
-            }
-            NativeCommandEvent::RootIdle => {
-                let NativeWork::Settings(settings) = &mut self.work else {
-                    unreachable!("only a settled settings change waits for the root to end");
-                };
-                // The wait has no deadline; the configuration gets its own from the moment the
-                // root ended.
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-                self.deadline = Some(deadline);
-                settings.reset_deadline(deadline);
-                if matches!(foreground, TurnStatus::Idle) {
-                    settings.collected();
-                    self.stage = NativeCommandStage::Work;
-                    return Ok(NativeCommandProgress::Waiting {
-                        events: Vec::new(),
-                        updates: Vec::new(),
-                    });
-                }
-                self.begin_collection(
-                    StopIntent::Reconfigure {
-                        children: super::transition::ChildCollectionPolicy::Preserve,
-                    },
-                    foreground,
-                    services,
-                )
             }
             NativeCommandEvent::Compaction(event) => {
                 let NativeWork::Compaction(compaction) = &mut self.work else {
@@ -856,7 +824,6 @@ impl NativeCommandRun {
                     | NativeCommandStage::Work
                     | NativeCommandStage::Collecting
                     | NativeCommandStage::DrainingWriteScope
-                    | NativeCommandStage::AwaitingRootIdle
                     | NativeCommandStage::AwaitingReplay { .. }
                     | NativeCommandStage::ReplayFailed
                     | NativeCommandStage::AcquiringExecution(_)
@@ -913,6 +880,15 @@ impl NativeCommandRun {
         }
     }
 
+    /// Release control and generation permits before waiting. Inspection has no outstanding jobs.
+    pub(super) fn into_pending_configuration(mut self) -> QueuedCommand {
+        let NativeWork::Settings(settings) = self.work else {
+            unreachable!("only inspected settings can wait for children")
+        };
+        self.command.resolved_patch = Some(Box::new(settings.pending_patch()));
+        self.command
+    }
+
     /// Drain callbacks that can survive a normal permission change and preserve child owners.
     fn begin_write_scope(
         &mut self,
@@ -925,9 +901,9 @@ impl NativeCommandRun {
                     .children
                     .has_active_task(scope.exchange_id.as_str());
                 if children {
-                    // Restarting the parent before its children settle would close their exchange.
-                    self.write_drain = None;
-                    true
+                    return Ok(NativeCommandProgress::WaitForChildren(
+                        scope.exchange_id.clone(),
+                    ));
                 } else if !matches!(self.stage, NativeCommandStage::DrainingWriteScope) {
                     let watchdog = services
                         .observer
@@ -1019,6 +995,7 @@ impl NativeCommandRun {
             )
             .map_err(OperationFailure::Domain)?;
         // The old foreground is collected and surviving helpers now use the committed scope.
+        self.command.child_admission.take();
         self.write_drain.take();
         updates.extend(completed.delivery.into_updates());
         self.stage = match (
@@ -1079,7 +1056,6 @@ impl NativeCommandRun {
             NativeCommandStage::Work
             | NativeCommandStage::Collecting
             | NativeCommandStage::DrainingWriteScope
-            | NativeCommandStage::AwaitingRootIdle
             | NativeCommandStage::AwaitingReplay { .. }
             | NativeCommandStage::ReplayFailed
             | NativeCommandStage::PreparingReplacement { .. }
@@ -1108,8 +1084,6 @@ pub(super) enum NativeCommandEvent {
     Observation(Result<ProviderGenerationPermit, CommandFailure>),
     Settings(SettingsEvent),
     WriteScopeDrained(crate::error::Result<()>),
-    /// The root turn ended while a settled change waited for its children's parent.
-    RootIdle,
     ReplayAccepted,
     ReplayFailed,
     Compaction(CompactionEvent),
@@ -1131,7 +1105,6 @@ impl NativeCommandEvent {
             Self::Observation(_) => "configuration_observation_acquired",
             Self::Settings(event) => event.name(),
             Self::WriteScopeDrained(_) => "write_scope_drained",
-            Self::RootIdle => "configuration_root_idle",
             Self::ReplayAccepted => "write_scope_replay_accepted",
             Self::ReplayFailed => "write_scope_replay_failed",
             Self::Compaction(event) => event.name(),
@@ -1145,6 +1118,7 @@ impl NativeCommandEvent {
 
 /// Distinguish published commit facts, replacement work, and command completion.
 pub(super) enum NativeCommandProgress {
+    WaitForChildren(ExchangeId),
     Waiting {
         events: Vec<SessionEvent>,
         updates: Vec<SessionUpdate>,
@@ -1172,9 +1146,6 @@ enum NativeCommandStage {
     AcquiringObservation(tokio::task::JoinHandle<Result<ProviderGenerationPermit, CommandFailure>>),
     Work,
     DrainingWriteScope,
-    /// A settled change found the root running for child agents; it applies once the root turn
-    /// ends, because stopping that turn would finalize it over an unsettled delegation tree.
-    AwaitingRootIdle,
     Collecting,
     AcquiringExecution(tokio::task::JoinHandle<Result<ExecutionPermit, CommandFailure>>),
     AuthorizingReplacement {

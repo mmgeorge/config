@@ -1,9 +1,443 @@
-//! Recover steers only when the replacement never crossed the native dispatch boundary.
+//! Preserve pending steering across root interrupts and recover only proven-unsent drafts.
 use super::{Client, Context, Duration, EventFixtureProvider, Result, descriptor, settled};
 use forge_harness::exchange::ExchangeState;
+use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession};
+use forge_harness::protocol::input::InterruptTurn;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-use forge_test::provider::{native_result, wait_gate};
+use forge_test::provider::{call_tool, held_provider, native_result, wait_gate};
 use std::sync::{Arc, atomic::Ordering};
+
+/// Hold the first steer until its root is interrupted. Leave later results to the next turn.
+struct InterruptibleRoot {
+    providers: crate::MockProvider,
+    turns: tokio::sync::mpsc::UnboundedReceiver<forge_test::provider::HeldTurn>,
+    offers: tokio::sync::mpsc::UnboundedReceiver<forge_provider_api::TurnId>,
+    interrupts: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+fn interruptible_root() -> Result<InterruptibleRoot> {
+    root_with_collection_gate(None)
+}
+
+fn root_with_collection_gate(
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+) -> Result<InterruptibleRoot> {
+    let providers = crate::MockProvider::default();
+    let (native, turns) = held_provider(descriptor());
+    let (offered, offers) = tokio::sync::mpsc::unbounded_channel();
+    let interrupted = Arc::new(tokio::sync::Notify::new());
+    let release = interrupted.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    native.with_steering(move |request| {
+        let _ = offered.send(request.scope.turn_id);
+        let interrupted = interrupted.clone();
+        let pending = first.swap(false, Ordering::AcqRel);
+        async move {
+            if pending {
+                interrupted.notified().await;
+            }
+            Err(forge_provider_api::ProviderError::NotConsumed)
+        }
+    });
+    let (interrupt, interrupts) = tokio::sync::mpsc::unbounded_channel();
+    native.with_interrupt_settlement(move |_| {
+        release.notify_one();
+        let _ = interrupt.send(());
+        let gate = gate.clone();
+        async move {
+            if let Some(gate) = gate {
+                wait_gate(&gate).await?;
+            }
+            Ok(())
+        }
+    });
+    providers.session(crate::with_models(native)?);
+    Ok(InterruptibleRoot {
+        providers,
+        turns,
+        offers,
+        interrupts,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn steering_interrupt_preserves_running_check_and_delivers_its_result_once() -> Result<()> {
+    let InterruptibleRoot {
+        providers,
+        mut turns,
+        mut offers,
+        mut interrupts,
+    } = interruptible_root()?;
+    let mut test = forge_test::Test::new()
+        .provider(providers)
+        .checks(["first"])
+        .await?;
+    let session = &test.session;
+    test.client
+        .submit(session, "opening", "Run the check")
+        .await?;
+    let opening = turns.recv().await.context("opening missing")?;
+    call_tool(
+        &opening.request,
+        "check_run",
+        forge_test::provider::step::check_request("first"),
+    )
+    .await?;
+    let check = test.checks.started("first").await?;
+    test.client
+        .submit(session, "correction", "Inspect the parser")
+        .await?;
+    assert_eq!(
+        offers.recv().await,
+        Some(opening.request.scope.turn_id.clone())
+    );
+    let receipt = test.client.rpc(Some(session), InterruptTurn {}).await?;
+    assert!(!receipt.no_work());
+    interrupts.recv().await.context("no root interrupt")?;
+    let next = turns.recv().await.context("missing replacement")?;
+    assert_eq!(
+        next.request.scope.exchange_id,
+        opening.request.scope.exchange_id
+    );
+    assert_eq!(
+        next.request
+            .input
+            .restarted_steering_ids()
+            .collect::<Vec<_>>(),
+        ["correction"]
+    );
+    next.finish(super::normal_completion())?;
+    check.exit(0)?;
+    let result = turns.recv().await.context("lost check result")?;
+    assert_eq!(
+        result.request.scope.exchange_id,
+        opening.request.scope.exchange_id
+    );
+    assert!(matches!(
+        result.request.input.kind(),
+        forge_provider_api::forge::TurnKind::CheckResult { .. }
+    ));
+    result.finish(super::normal_completion())?;
+    assert_eq!(settled(&test.store, session, 1).await?[0].turn.len(), 3);
+    test.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn steering_interrupt_collects_check_before_queued_yolo() -> Result<()> {
+    use forge_harness::protocol::configuration::{PermissionChange, SetPermission};
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let InterruptibleRoot {
+        providers,
+        mut turns,
+        mut offers,
+        mut interrupts,
+    } = root_with_collection_gate(Some(gate.clone()))?;
+    let mut test = forge_test::Test::new()
+        .provider(providers)
+        .checks(["first"])
+        .await?;
+    let session = &test.session;
+    test.client
+        .submit(session, "opening", "Run a check")
+        .await?;
+    let opening = turns.recv().await.context("opening missing")?;
+    call_tool(
+        &opening.request,
+        "check_run",
+        forge_test::provider::step::check_request("first"),
+    )
+    .await?;
+    let check = test.checks.started("first").await?;
+    test.client
+        .submit(session, "correction", "Inspect the parser")
+        .await?;
+    assert_eq!(
+        offers.recv().await,
+        Some(opening.request.scope.turn_id.clone())
+    );
+    let mut editor = test.client.observer();
+    let interrupt = test.client.rpc(Some(session), InterruptTurn {});
+    let configure = async {
+        interrupts.recv().await.context("interrupt missing")?;
+        check.exit(0)?;
+        let mut change = Box::pin(editor.rpc(
+            Some(session),
+            SetPermission::new("later", PermissionChange::ToggleYolo),
+        ));
+        tokio::select! {
+            result = &mut change => forge_harness::bail!("configuration overtook collection: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        gate.add_permits(2);
+        change.await
+    };
+    let (interrupt, change) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::try_join!(interrupt, configure)
+    })
+    .await
+    .context("overlapping transitions stalled")??;
+    assert!(!interrupt.no_work());
+    assert_eq!(change.state, ConfigurationState::Completed);
+    let next = turns.recv().await.context("missing steering replacement")?;
+    assert_eq!(
+        next.request
+            .input
+            .restarted_steering_ids()
+            .collect::<Vec<_>>(),
+        ["correction"]
+    );
+    assert_eq!(
+        next.request
+            .recovered_inputs
+            .iter()
+            .flat_map(|input| input.input.check_results())
+            .count(),
+        1
+    );
+    let replay = turns.recv().await.context("missing policy replay")?;
+    assert_eq!(
+        replay.request.scope.exchange_id,
+        opening.request.scope.exchange_id
+    );
+    assert!(
+        replay
+            .request
+            .input
+            .restarted_steering_ids()
+            .next()
+            .is_none()
+    );
+    assert!(replay.request.recovered_inputs.is_empty());
+    replay.finish(super::normal_completion())?;
+    let history = settled(&test.store, session, 1).await?;
+    assert_eq!(
+        history[0]
+            .turn
+            .iter()
+            .map(|turn| turn.access_label())
+            .collect::<Vec<_>>(),
+        [Some("rxw"), Some("rxw"), Some("rxwx")]
+    );
+    test.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn steering_interrupt_keeps_child_result_out_of_queued_followup() -> Result<()> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let InterruptibleRoot {
+        providers,
+        mut turns,
+        mut offers,
+        mut interrupts,
+    } = root_with_collection_gate(Some(gate.clone()))?;
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    test.client
+        .rpc(
+            Some(session),
+            ConfigureSession::default().subagent_tools(true),
+        )
+        .await?;
+    let mut children = test.providers.hold_children();
+    test.client.submit(session, "opening", "Delegate").await?;
+    let opening = turns.recv().await.context("missing opening")?;
+    call_tool(
+        &opening.request,
+        "agent_spawn",
+        forge_harness::agent::SpawnAgentRequest {
+            profile: Some("worker".into()),
+            text: "Inspect".into(),
+            access: None,
+        },
+    )
+    .await?;
+    let child = children.recv().await.context("missing child")?;
+    test.client.queue(session, "later", "Follow-up").await?;
+    test.client
+        .submit(session, "correction", "Inspect only the parser")
+        .await?;
+    assert_eq!(
+        offers.recv().await,
+        Some(opening.request.scope.turn_id.clone())
+    );
+    let collect = async {
+        interrupts.recv().await.context("no interrupt")?;
+        child.release().await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            test.store.list_agent_task(session)?[0].state,
+            ExchangeState::Complete
+        );
+        gate.add_permits(1);
+        Ok::<_, forge_harness::HarnessError>(())
+    };
+    let (receipt, _) = tokio::try_join!(test.client.rpc(Some(session), InterruptTurn {}), collect)?;
+    assert!(!receipt.no_work());
+    let next = turns.recv().await.context("missing replacement")?;
+    assert_eq!(
+        next.request.scope.exchange_id,
+        opening.request.scope.exchange_id
+    );
+    assert_eq!(
+        next.request
+            .input
+            .restarted_steering_ids()
+            .collect::<Vec<_>>(),
+        ["correction"]
+    );
+    assert_eq!(
+        next.request
+            .recovered_inputs
+            .iter()
+            .flat_map(|input| input.input.child_results())
+            .count(),
+        1
+    );
+    next.finish(super::normal_completion())?;
+    let later = turns.recv().await.context("missing follow-up")?;
+    assert_ne!(
+        later.request.scope.exchange_id,
+        opening.request.scope.exchange_id
+    );
+    assert!(later.request.recovered_inputs.is_empty());
+    assert_eq!(later.request.input.label(), "Follow-up");
+    later.finish(super::normal_completion())?;
+    assert_eq!(settled(&test.store, session, 2).await?.len(), 2);
+    test.shutdown().await
+}
+
+/// Interrupt the root for unread steering while its child holds a write change pending.
+#[tokio::test(start_paused = true)]
+async fn child_wait_allows_steering_interrupt_before_child_release() -> Result<()> {
+    let InterruptibleRoot {
+        providers,
+        mut turns,
+        mut offers,
+        mut interrupts,
+    } = interruptible_root()?;
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = test.session.as_str();
+    let client = &mut test.client;
+    client
+        .rpc(
+            Some(session),
+            ConfigureSession::default().subagent_tools(true),
+        )
+        .await?;
+    let mut children = test.providers.hold_children();
+    client
+        .submit(session, "opening", "Delegate an inspection")
+        .await?;
+    let opening = turns.recv().await.context("missing root")?;
+    call_tool(
+        &opening.request,
+        "agent_spawn",
+        forge_harness::agent::SpawnAgentRequest {
+            profile: Some("worker".into()),
+            text: "Inspect the sources".into(),
+            access: None,
+        },
+    )
+    .await?;
+    let child = children.recv().await.context("missing child")?;
+
+    let mut editor = client.observer();
+    let mut change = Box::pin(editor.rpc(Some(session), super::permission::toggle_write()));
+    let steer = async {
+        // Let the owner inspect the permission change before the steer enters intake.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        client
+            .submit(session, "correction", "Inspect only the parser")
+            .await?;
+        // The provider answers the steer only once the original turn is interrupted.
+        let turn = offers.recv().await.context("steer never reached root")?;
+        assert_eq!(turn, opening.request.scope.turn_id);
+        let mut second = client.observer();
+        let (first, repeated) = tokio::try_join!(
+            client.rpc(Some(session), InterruptTurn {}),
+            second.rpc(Some(session), InterruptTurn {}),
+        )?;
+        assert_ne!(first.no_work(), repeated.no_work());
+        interrupts
+            .recv()
+            .await
+            .context("root was never interrupted")?;
+        let replacement = turns.recv().await.context("missing steering replacement")?;
+        assert_eq!(
+            replacement.request.scope.exchange_id,
+            opening.request.scope.exchange_id
+        );
+        assert_ne!(
+            replacement.request.scope.turn_id,
+            opening.request.scope.turn_id
+        );
+        assert_eq!(
+            replacement
+                .request
+                .input
+                .restarted_steering_ids()
+                .collect::<Vec<_>>(),
+            ["correction"]
+        );
+        Ok::<_, forge_harness::HarnessError>(replacement)
+    };
+    let replacement = tokio::select! {
+        result = &mut change => forge_harness::bail!("write change overtook steering: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(4), steer) =>
+            result.context("pending write change blocked Ctrl-I while the child was running")??,
+    };
+    let tasks = test.store.list_agent_task(session)?;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, ExchangeState::Running);
+    let additional = call_tool(
+        &replacement.request,
+        "agent_spawn",
+        forge_harness::agent::SpawnAgentRequest {
+            profile: Some("worker".into()),
+            text: "Delegate again before the change can run".into(),
+            access: None,
+        },
+    )
+    .await?;
+    assert!(
+        additional.is_failure() && additional.text.contains("policy transition"),
+        "{}",
+        additional.text
+    );
+    child.release().await?;
+    let receipt = tokio::time::timeout(Duration::from_secs(3), change)
+        .await
+        .context("write change lost during Ctrl-I")??;
+    assert_eq!(receipt.state, ConfigurationState::Completed);
+    let replay = turns.recv().await.context("missing write-scope replay")?;
+    assert_eq!(
+        replay.request.scope.exchange_id,
+        replacement.request.scope.exchange_id
+    );
+    assert!(
+        replay
+            .request
+            .input
+            .restarted_steering_ids()
+            .next()
+            .is_none()
+    );
+    let completed = test.store.list_agent_task(session)?;
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].id, tasks[0].id);
+    assert_eq!(completed[0].state, ExchangeState::Complete);
+    // Admission attaches the ready child report to the replay before sending it.
+    let reports = replay
+        .request
+        .recovered_inputs
+        .iter()
+        .flat_map(|input| input.input.child_results())
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), 1);
+    replay.finish(super::normal_completion())?;
+    assert_eq!(settled(&test.store, session, 1).await?[0].turn.len(), 3);
+    test.shutdown().await
+}
 
 /// A steer admitted during collection belongs to the replacement's initial input.
 #[tokio::test(start_paused = true)]

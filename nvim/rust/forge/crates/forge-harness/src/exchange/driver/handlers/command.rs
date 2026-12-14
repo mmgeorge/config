@@ -604,6 +604,15 @@ impl ExchangeDriver {
                 };
                 collection_signals_move(foreground.as_mut(), || run.take_collection_signal());
                 match progress {
+                    Ok(NativeCommandProgress::WaitForChildren(exchange)) => {
+                        let activity = services.children.activity();
+                        let mut waiting = (*run).into_pending_configuration();
+                        waiting.child_admission.get_or_insert_with(|| {
+                            services.children.hold_new_assignments(exchange.as_str())
+                        });
+                        self.commands.wait_for_children(waiting, exchange, activity);
+                        services.input.changed.notify_one();
+                    }
                     Ok(NativeCommandProgress::Waiting { events, updates }) => {
                         publish_control(events, None, env.context(step), &id);
                         publish_updates(

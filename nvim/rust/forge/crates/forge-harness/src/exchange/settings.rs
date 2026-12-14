@@ -49,6 +49,12 @@ impl SettingsRun {
         })
     }
 
+    /// Keep only the selection while the owner releases preflight authority.
+    pub(super) fn pending_patch(&self) -> SessionConfigurationPatch {
+        assert!(matches!(self.stage, SettingsStage::AwaitingCollection));
+        self.patch.clone()
+    }
+
     /// Rebuild authority after collection instead of committing the preflight snapshot.
     pub(super) fn collected(&mut self) {
         assert!(matches!(self.stage, SettingsStage::AwaitingCollection));

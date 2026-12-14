@@ -257,6 +257,8 @@ Each managed child holds a shared source lock and its own process containment jo
 
 ## Interruption
 
+When the owner defers configuration for active children, the coordinator refuses new spawn and follow-up reservations from the same exchange. Existing reservations and queued assignments can finish. Ctrl-I preserves the hold across root replacement. The owner releases it on completion, cancellation or shutdown.
+
 User Stop targets the selected managed child's observed task. It cancels that child's queued work
 and acknowledges the durable decision while the child's owner terminates and collects its provider.
 The root and other children keep their own execution. Root Stop applies to all work owned by that

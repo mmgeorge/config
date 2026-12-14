@@ -50,6 +50,7 @@ mod state;
 mod step;
 mod wake;
 use super::owner::{OwnerEvent, QuestionUpdatePermit};
+pub(super) use admission::can_pass_child_wait;
 use execution_state::ExecutionState;
 use state::{DriverEnv, DriverState, FailedWork, RunningTasks};
 use step::StepGate;
@@ -846,6 +847,7 @@ enum DriverWake {
     ),
     QuestionWait,
     BrokerAvailable,
+    ChildActivity,
     CheckGroupReady,
     QuestionInput,
     Publication,

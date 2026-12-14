@@ -368,6 +368,20 @@ local function permission_highlight(code)
   return code and not code:find("w", 1, true) and "ForgeHarnessReadOnlyPrompt" or "ForgeHarnessPrompt"
 end
 
+---The access picker sends settings batches while the composer sends individual commands.
+---@param state ForgeHarnessPresentationState
+---@return boolean
+local function permission_waiting(state)
+  if task_control.permission_pending(state) then return true end
+  for _, request in ipairs(state.configuration_requests or {}) do
+    if request.change.access and state.session and request.session_id == state.session.id
+      and request.runtime_epoch == state.runtime_epoch and request.generation == client.host_get_generation() then
+      return true
+    end
+  end
+  return false
+end
+
 ---@return { text: string, group: string }[]
 local function status_text()
   local state = harness_state()
@@ -396,6 +410,7 @@ local function status_text()
   if yolo then append_status("YOLO", "ForgeHarnessYoloIndicator") end
   if active_session.id == session.active_session_id() then append_status("active", "ForgeStatusLabel") end
   append_status(policy_label, permission_highlight(policy_label))
+  if permission_waiting(state) then append_status("change pending", "ForgeStatusHint") end
   if (active_session.access or {}).sandbox ~= false then
     append_status("sandbox", "ForgeStatusLabel")
   end
@@ -3529,7 +3544,8 @@ function M.task_transition(action, submitted_text, completed, method)
       vim.api.nvim_buf_get_lines(buffer, 0, -1, false), attachment.capture(buffer).attachments,
       function() return harness_state() == state and state.composer_buf == buffer end)
   end
-  task_control.transition(state, action, M.render, function(failure, _, detail)
+  local refresh = action.action == "permission" and function() M.with_state(state, M.refresh_winbar) end or M.render
+  task_control.transition(state, action, refresh, function(failure, background, detail)
     -- A task change that committed before its dispatch failed consumed the submission; the host
     -- reports the failure, and offering the text again would invite a second, duplicate change.
     local committed = detail and detail.code == "task_change_committed_dispatch_failed"
@@ -3539,8 +3555,9 @@ function M.task_transition(action, submitted_text, completed, method)
       M.reopen_question(false)
     end
     if completed then completed(not failure, failure) end
-    if harness_state() == state then M.render() end
+    if not background and harness_state() == state then M.render() end
   end, method)
+  if action.action == "permission" then M.refresh_winbar() end
 end
 
 function M.toggle_write()
@@ -3628,7 +3645,7 @@ configure_now = function(next_config, completed)
     if earlier.waiting and earlier.session_id == session_id and earlier.generation == generation then waiting = true end
   end
   local request = { change = vim.deepcopy(next_config), waiting = waiting,
-    session_id = session_id, generation = generation, completed = completed }
+    session_id = session_id, generation = generation, runtime_epoch = state.runtime_epoch, completed = completed }
   state.configuration_requests = state.configuration_requests or {}
   table.insert(state.configuration_requests, request)
   M.refresh_winbar()

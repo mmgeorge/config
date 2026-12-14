@@ -1469,6 +1469,63 @@ T["winbar_reflects_access_and_approval_policy"] = function()
   end
 end
 
+local function displayed_permission(state)
+  local winbar = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
+    { use_winbar = true, maxwidth = 200 }).str
+  return winbar:match("rx%a* · change pending") or winbar:match("rx%a*")
+end
+
+T["permission_marker_tracks_overlapping_commands_without_previewing_access"] = function()
+  local state, controller, mock = harness_controller.open()
+  state.access_abbreviation = "rxwx"
+  local permission = require("forge.rpc").active.permission_set
+  local notices = notify.capture({ notifications = true })
+  mock.host:defer(permission)
+  buffer.set(state.composer_buf, { "/yolo" })
+  controller.submit()
+  local first = mock.host:take(permission)
+  eq(displayed_permission(state), "rxwx · change pending")
+  controller.toggle_write()
+  local second = mock.host:take(require("forge.rpc").active.command_apply)
+  second:reply({})
+  eq(displayed_permission(state), "rxwx · change pending")
+  first:fail("Permission change rejected")
+  eq(displayed_permission(state), "rxwx")
+  eq(notices:messages(), { "Permission change rejected" })
+end
+
+T["permission_marker_ignores_a_previous_owner_reply"] = function()
+  local state, controller, mock = harness_controller.open()
+  state.access_abbreviation = "rxwx"
+  local command = require("forge.rpc").active.command_apply
+  controller.toggle_write()
+  local old = mock.host:take(command)
+  eq(displayed_permission(state), "rxwx · change pending")
+  mock.host:publish("session_configured", { snapshot = {
+    session = state.session, runtime_epoch = "replacement", access_abbreviation = "rx",
+  } }, state.session.id)
+  eq(displayed_permission(state), "rx")
+  controller.toggle_write()
+  local current = mock.host:take(command)
+  old:reply({})
+  eq(displayed_permission(state), "rx · change pending")
+  current:reply({})
+  eq(displayed_permission(state), "rx")
+end
+
+T["permission_marker_follows_access_configuration_until_reply"] = function()
+  local state, controller, mock = harness_controller.open()
+  state.access_abbreviation = "rxwx"
+  controller.configure({ access = { read_access = "full", write_access = "off", sandbox = false } })
+  eq(displayed_permission(state), "rxwx · change pending")
+  mock.host:publish("session_configured", { snapshot = {
+    session = state.session, access_abbreviation = "rx",
+  } }, state.session.id)
+  eq(displayed_permission(state), "rx · change pending")
+  mock.configuration_request[1]:reply({})
+  eq(displayed_permission(state), "rx")
+end
+
 T["winbar_speed_highlights_stop_at_model_name"] = function()
   local state, controller = harness_controller.open()
   state.session.access = { sandbox = true }

@@ -196,6 +196,33 @@ impl SessionInputQueue {
         Ok(Some(update))
     }
 
+    /// A restoring Stop passed this submit before it could mutate the queue. Retain the
+    /// same live receipt as a removal, without inserting the message or resuming delivery.
+    pub(crate) fn discard_before_apply(
+        &self,
+        request: &crate::exchange::command::CommandRequest,
+        input: &str,
+    ) -> Result<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let operation = request.input_operation(&state.snapshot);
+        let serialized = serde_json::to_string(&operation)?;
+        let revision = state.snapshot.revision;
+        let receipt = InputUpdate {
+            operation_id: Some(operation.id.clone()),
+            revision,
+            suspended: state.snapshot.suspended,
+            control_revision: state.snapshot.control_revision,
+            removed: vec![input.to_owned()],
+            ..Default::default()
+        };
+        state.submitted.insert(input.to_owned());
+        state.operation.insert(operation.id, (serialized, receipt));
+        Ok(revision)
+    }
+
     /// Apply one editing or retry operation against the current live queue.
     pub fn apply(&self, operation: InputOperation) -> Result<InputUpdate> {
         ensure!(

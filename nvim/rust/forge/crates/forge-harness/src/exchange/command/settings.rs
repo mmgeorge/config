@@ -113,6 +113,11 @@ impl forge_protocol::RpcRequest for ConfigureSession {
 pub(crate) struct SessionConfigurationPatch(SettingsFields);
 
 impl SessionConfigurationPatch {
+    /// A later approval-only command already committed while this selection waited.
+    pub(crate) fn preserve_current_approval(&mut self) {
+        self.0.approval_mode = None;
+    }
+
     /// Normalize the restricted queued model selection without caller application/restart authority.
     pub(crate) fn queued_model(
         settings: super::QueuedModelSettings,

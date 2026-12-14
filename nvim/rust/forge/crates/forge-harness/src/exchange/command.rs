@@ -76,6 +76,18 @@ pub(crate) enum Command {
 }
 
 impl Command {
+    /// Approval choices can settle active requests while access or model changes wait.
+    pub(super) fn selects_approval_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfigureSession(ConfigurationChange::Permission(
+                PermissionChange::ExecutionPolicy {
+                    change: crate::task::PermissionChange::SetApproval { .. },
+                }
+            ))
+        )
+    }
+
     /// Get the finite command log label without recording input or native payloads.
     pub(super) fn name(&self) -> &'static str {
         match self {

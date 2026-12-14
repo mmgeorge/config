@@ -51,6 +51,16 @@ impl NextCommand {
     }
 }
 
+/// A child wait releases control for inputs and decisions on current work. Keep
+/// other changes ordered, including attempts to create additional child work.
+pub(in crate::exchange) fn can_pass_child_wait(command: &Command) -> bool {
+    matches!(
+        NextCommand::classify(command),
+        NextCommand::QueueOnly | NextCommand::Cancel
+    ) || command.selects_approval_only()
+        || matches!(command, Command::Agent(agent) if !agent.creates_task())
+}
+
 /// Record the active turn's facts that admission rules read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TurnFacts {

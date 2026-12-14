@@ -162,9 +162,10 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
-        if self
-            .admission(services, state, closed)
-            .retry_deferred_configuration
+        if !self.commands.waiting_for_children()
+            && self
+                .admission(services, state, closed)
+                .retry_deferred_configuration
             && self
                 .deferred_configuration
                 .as_ref()
@@ -334,6 +335,11 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
+        if state.command.is_none() && self.commands.waiting_for_children() {
+            let status = self.turn_status(state);
+            self.commands
+                .refresh_child_wait(&status, &services.children);
+        }
         let admission = self.admission(services, state, closed);
         let DriverState {
             foreground,
@@ -472,7 +478,8 @@ impl ExchangeDriver {
             || !self.steering.is_empty()
             || opening;
         let child_work = services.children.collection_count().has_work();
-        let active = provider_work
+        let active = self.commands.waiting_for_children()
+            || provider_work
             || child_work
             || !state.pending.is_empty()
             || !state.check_runs.is_empty()
@@ -759,6 +766,7 @@ impl ExchangeDriver {
         }
         let mut cleanup_events = Vec::new();
         if stops_work {
+            self.commands.interrupt_child_wait(session_id, step);
             if let Some(ActiveCommand::Task(run)) = state.command.as_mut() {
                 run.stop();
             }
@@ -849,6 +857,10 @@ impl ExchangeDriver {
                 return;
             }
         };
+        if restore && stops_work {
+            self.commands
+                .discard_before_stop(&queued.record, &services.input, session_id, step);
+        }
         events.extend(cleanup_events);
         publish_control(events, &input, env.context(step), &id);
         if stops_work {
@@ -956,10 +968,20 @@ impl ExchangeDriver {
             ..
         } = state;
         if !closed && !self.commands.storage_unavailable() {
-            match self.question_inputs.update(services, command_messages.as_ref()) {
-                Ok(Some(progress)) => tracing::debug!(session_id, step, revision = progress.revision, "question input reconciled"),
+            match self
+                .question_inputs
+                .update(services, command_messages.as_ref())
+            {
+                Ok(Some(progress)) => tracing::debug!(
+                    session_id,
+                    step,
+                    revision = progress.revision,
+                    "question input reconciled"
+                ),
                 Ok(None) => {}
-                Err(error) => tracing::warn!(session_id, step, %error, "question input reconciliation failed"),
+                Err(error) => {
+                    tracing::warn!(session_id, step, %error, "question input reconciliation failed")
+                }
             }
         }
         let publication_transport = self
@@ -1293,6 +1315,7 @@ impl ExchangeDriver {
                     || command.is_some()
                     || !pending.is_empty()
                     || self.commands.has_pending()
+                    || self.commands.waiting_for_children()
                     || self.input_delivery.is_some()
                     || !self.steering.is_empty()
                     || !input_cleanup.is_empty()

@@ -80,6 +80,15 @@ local task_method = {
   clear = rpc.active.goal_clear, execute = rpc.active.plan_accept,
 }
 
+---Only commands from the displayed owner can mark its committed policy as pending.
+---@param state ForgeHarnessPresentationState
+---@return boolean
+function M.permission_pending(state)
+  local pending = state.pending_permission
+  return pending ~= nil and state.session ~= nil and pending.session_id == state.session.id
+    and pending.runtime_epoch == state.runtime_epoch and pending.generation == client.host_get_generation()
+end
+
 ---@param state table
 ---@param action table
 ---@param refresh fun()
@@ -91,15 +100,30 @@ function M.transition(state, action, refresh, settled, method)
   local session_id, generation = state.session.id, client.host_get_generation()
   action = vim.deepcopy(action)
   action.operation_id = require("forge.command").identity()
+  local pending
+  if action.action == "permission" then
+    if not M.permission_pending(state) then
+      state.pending_permission = {
+        session_id = session_id, generation = generation, runtime_epoch = state.runtime_epoch, by_id = {},
+      }
+    end
+    pending = state.pending_permission
+    pending.by_id[action.operation_id] = true
+  end
   if action.action == "pause" and state.input then state.input.pause_operation_id = action.operation_id end
   method = method or task_method[action.action] or rpc.active.command_apply
   if task_method[action.action] == method or method == rpc.active.permission_set or method == rpc.active.compact then
     action.action = nil
   end
   method(session_id, action, function(result, failure, detail)
-    if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation then
+    if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation
+      or pending and (state.pending_permission ~= pending or pending.runtime_epoch ~= state.runtime_epoch) then
       settled(failure or "The session changed before command completion", true)
       return
+    end
+    if pending then
+      pending.by_id[action.operation_id] = nil
+      if not next(pending.by_id) then state.pending_permission = nil end
     end
     if detail and detail.code == "task_handoff_stopped" then
       settled(nil, nil, detail)

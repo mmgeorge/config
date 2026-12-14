@@ -648,6 +648,8 @@ struct AgentStateStore {
     subagent_limit: SubagentLimit,
     quiescence_count: usize,
     launch_hold_count: usize,
+    /// The root waiting to apply settings may finish existing work but cannot extend its wait.
+    configuring_exchange: Option<String>,
     foreground_claim_count: usize,
     agent_by_id: HashMap<String, Agent>,
     task_by_id: HashMap<String, Arc<AgentTask>>,
@@ -660,6 +662,17 @@ struct AgentStateStore {
 }
 
 impl AgentStateStore {
+    fn check_admission(&self, source: AgentSource, parent: &str) -> Result<()> {
+        ensure!(
+            self.quiescence_count == 0
+                && self.launch_hold_count == 0
+                && !(source == AgentSource::Model
+                    && self.configuring_exchange.as_deref() == Some(parent)),
+            "child admission is closed during checks, cancellation, or a policy transition"
+        );
+        Ok(())
+    }
+
     fn latest_task(&self, agent_id: &str) -> Option<&Arc<AgentTask>> {
         self.latest_task_by_agent
             .get(agent_id)
@@ -732,6 +745,21 @@ impl AgentQuiescence {
             activity.changed().await?;
         }
         Ok(())
+    }
+}
+
+/// Only fence new reservations. Previously queued children must still be able to launch.
+#[must_use]
+pub(crate) struct AgentAdmissionHold {
+    state: Arc<Mutex<AgentStateStore>>,
+}
+
+impl Drop for AgentAdmissionHold {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .expect("agent state poisoned")
+            .configuring_exchange = None;
     }
 }
 
@@ -952,6 +980,16 @@ impl AgentCoordinator {
         }
     }
 
+    /// The exchange owner serializes policy transitions, including while one waits for children.
+    pub(crate) fn hold_new_assignments(&self, exchange: &str) -> AgentAdmissionHold {
+        let mut state = self.state.lock().expect("agent state poisoned");
+        assert!(state.configuring_exchange.is_none());
+        state.configuring_exchange = Some(exchange.to_owned());
+        AgentAdmissionHold {
+            state: self.state.clone(),
+        }
+    }
+
     /// Atomically require idle children and fence launches until the returned hold drops.
     pub(crate) fn hold_launches(self: &Arc<Self>) -> Result<AgentLaunchHold> {
         let mut state = self.state.lock().expect("agent state poisoned");
@@ -1123,10 +1161,7 @@ impl AgentCoordinator {
                 builtin_assignment: None,
             });
         }
-        ensure!(
-            state.quiescence_count == 0 && state.launch_hold_count == 0,
-            "child admission is closed during checks, cancellation, or a policy transition"
-        );
+        state.check_admission(request.source, parent_exchange_id)?;
         let reservation_count = state
             .admission_by_operation
             .values()
@@ -1262,10 +1297,7 @@ impl AgentCoordinator {
                 builtin_assignment: None,
             });
         }
-        ensure!(
-            state.quiescence_count == 0 && state.launch_hold_count == 0,
-            "child admission is closed during checks, cancellation, or a policy transition"
-        );
+        state.check_admission(request.source, parent_exchange_id)?;
         let reserved_active = state.admission_by_operation.values().any(|admission| {
             admission.agent.id == agent.id
                 && admission.launch

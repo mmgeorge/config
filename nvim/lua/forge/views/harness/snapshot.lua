@@ -39,6 +39,7 @@ function HarnessSnapshot.apply(state, result)
   local session_changed = state.session and result.session and state.session.id ~= result.session.id
   local runtime_changed = state.runtime_epoch ~= result.runtime_epoch
   if state.session and (session_changed or runtime_changed) then
+    state.pending_permission = nil
     state.model_catalog_bound = nil
     require("forge.views.harness.provider_catalog").invalidate_models(state)
   elseif state.session and state.model_catalog_bound and (state.session.model ~= result.session.model

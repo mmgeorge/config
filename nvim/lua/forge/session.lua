@@ -114,6 +114,7 @@ M.empty_diff_rows = {}
 ---@field input? ForgeInputViewState
 ---@field activity? ForgeHarnessActivity
 ---@field stop_request_id? string Active Stop request awaiting acknowledgement.
+---@field pending_permission? { session_id: string, generation: integer, runtime_epoch?: string, by_id: table<string, boolean> } Outstanding permission commands for this owner.
 ---@field status_thoughts? boolean
 ---@field show_token_usage? boolean
 ---@field show_context_growth? boolean
