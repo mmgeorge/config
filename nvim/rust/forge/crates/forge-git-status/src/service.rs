@@ -381,6 +381,39 @@ impl StatusService {
         Ok(self.get(id)?.lock().await.snapshot())
     }
 
+    /// Share the exact text that produced the reviewed rows. A later filesystem
+    /// read could capture a different edit, or the worktree instead of the index.
+    pub async fn discussion_source(
+        &self,
+        id: &DocumentId,
+        base: &str,
+        file: u64,
+        generation: u64,
+    ) -> Result<(PathBuf, forge_syntax::source::SourcePair)> {
+        let owner = self.get(id)?;
+        let document = owner.lock().await;
+        ensure!(
+            document.local_path.is_none()
+                && document.comparison.is_none()
+                && document.stash.is_none()
+                && document.status_head().object.as_deref() == Some(base),
+            "Status comparison changed"
+        );
+        let root = document
+            .repository
+            .identity
+            .worktree_root
+            .clone()
+            .context("Status needs a worktree")?;
+        let source = document
+            .file
+            .get(&file_target(file))
+            .filter(|target| target.generation == generation)
+            .and_then(|target| target.projection.analysis())
+            .context("Status source changed or is no longer loaded")?;
+        Ok((root, source.source().clone()))
+    }
+
     /// Read counts for live file handles without publishing a new inventory or loading bodies.
     pub async fn line_counts(
         &self,
@@ -596,10 +629,9 @@ impl StatusService {
             admission,
             title,
         )?;
-        let prepared = document
-            .diff_view
-            .request_options(view)
-            .map_err(|error| crate::StatusError::external("prepare initial comparison controls", error))?;
+        let prepared = document.diff_view.request_options(view).map_err(|error| {
+            crate::StatusError::external("prepare initial comparison controls", error)
+        })?;
         ensure!(
             document.diff_view.commit(prepared),
             "initial comparison controls were superseded"
@@ -959,12 +991,12 @@ impl StatusService {
                     file.context_requested = true;
                     syntax_diagnostic = diagnostic;
                 }
-                Err(error) if matches!(error.kind(), crate::StatusError::Git(source) if forge_git::repository::transient_observation_failure(source)) => {
+                Err(error) if matches!(error.kind(), crate::StatusError::Git(source) if forge_git::repository::transient_observation_failure(source)) =>
+                {
                     file.projection = crate::document::SourceProjection::Deferred;
                 }
                 Err(error) => {
-                    file.projection = if error.source_unavailable()
-                    {
+                    file.projection = if error.source_unavailable() {
                         crate::document::SourceProjection::Unavailable(format!("{error:#}"))
                     } else {
                         crate::document::SourceProjection::Failed(format!("{error:#}"))
@@ -1138,7 +1170,9 @@ impl StatusService {
                         priority: WorkPriority::Visible,
                     })
                     .await
-                    .map_err(|error| crate::StatusError::external("analyze discard selection", error))?;
+                    .map_err(|error| {
+                        crate::StatusError::external("analyze discard selection", error)
+                    })?;
                 captured.insert(id.clone(), analysis);
             }
             document = owner.lock().await;
@@ -1362,7 +1396,13 @@ impl StatusService {
                 .reads
                 .submit(retained, move |cancellation| {
                     cancellation.check()?;
-                    Ok(crate::ignored::update(&directory, &root, &expected, &private_path, ignored))
+                    Ok(crate::ignored::update(
+                        &directory,
+                        &root,
+                        &expected,
+                        &private_path,
+                        ignored,
+                    ))
                 })?
                 .finish()
                 .await??;

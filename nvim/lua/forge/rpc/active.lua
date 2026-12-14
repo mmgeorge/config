@@ -141,7 +141,8 @@ local M = {}
 ---@alias ForgeActiveRecorded {recorded:boolean}
 ---@alias ForgeActiveSubmitted {input_id:string, accepted:boolean}
 
----@alias ForgeActiveStatusDiff {location:string, excerpt:string[], quote?:string, thread:{request:string, replies:string[]}[], source?:{workspace:string, base:string, path:string, fingerprint:string, discussion_session_id?:string}}
+---@alias ForgeStatusChangeSource {workspace:string, base:string, path:string, fingerprint:string, discussion_session_id?:string, snapshot?:ForgeStatusAnchorSnapshot}
+---@alias ForgeActiveStatusDiff {location:string, excerpt:string[], quote?:string, thread:{request:string, replies:string[]}[], source?:ForgeStatusChangeSource}
 ---@alias ForgeActiveSubmissionTarget
 ---| {owner:"conversation"}
 ---| {owner:"status_diff", action:"request_changes", context:ForgeActiveStatusDiff}

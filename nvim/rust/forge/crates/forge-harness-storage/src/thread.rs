@@ -3,7 +3,7 @@ use super::state_code::StateCode;
 use crate::preferences::SessionListPreference;
 use crate::{Context, Result, ensure};
 use forge_exchange::ExchangeState;
-use forge_provider_api::forge::StatusDiffSource;
+use forge_provider_api::forge::{StatusDiffSnapshot, StatusDiffSource};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +87,9 @@ pub enum SourceAnchor {
         fingerprint: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         line_range: Option<[u64; 2]>,
+        /// Original selection retained independently of the display range.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<StatusDiffSnapshot>,
     },
     PlanReview {
         source_line: u32,
@@ -724,6 +727,37 @@ mod tests {
     }
 
     #[test]
+    fn status_snapshot_survives_display_range_changes_and_identifies_the_original_opening()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let _lease = crate::state::StateLease::open(directory.path())?;
+        let (connection, scope) = reserved_threads()?;
+        save_header_range(directory.path(), "first", [15, 17])?;
+        let links = thread_list(&connection, directory.path(), scope.clone())?;
+        let mut reservation = Reservation {
+            scope,
+            anchor: links[0].source_anchor.clone(),
+            opening_input_id: "opening".into(),
+        };
+        let matches = |request: &Reservation| {
+            thread_matches_reservation(&connection, "first", Some("origin"), request)
+        };
+        assert_eq!(reservation.anchor.range(), Some([15, 17]));
+        assert!(matches(&reservation)?);
+        let SourceAnchor::Status {
+            snapshot: Some(snapshot),
+            ..
+        } = &mut reservation.anchor
+        else {
+            panic!("missing original Status snapshot");
+        };
+        assert_eq!(snapshot.line_range, Some([10, 12]));
+        snapshot.blob = "c".repeat(40);
+        assert!(!matches(&reservation)?);
+        Ok(())
+    }
+
+    #[test]
     fn discovers_opened_threads_and_reads_only_selected_exchange_bodies() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let (connection, scope) = reserved_threads()?;
@@ -836,6 +870,11 @@ mod tests {
             line_range: Some([10, 12]),
             path: "changed.rs".into(),
             fingerprint: "raw:new:0".into(),
+            snapshot: Some(StatusDiffSnapshot {
+                blob: "a".repeat(40),
+                side: forge_provider_api::forge::StatusDiffSide::New,
+                line_range: Some([10, 12]),
+            }),
         };
         let transaction = connection.unchecked_transaction()?;
         reserve(&transaction, "first", &scope, &anchor, "opening")?;

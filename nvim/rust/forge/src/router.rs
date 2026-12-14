@@ -23,6 +23,7 @@ use forge_protocol::message::{DocumentEvent, Message, RequestEvent, Response, Se
 use forge_protocol::outbound::MessageSender;
 use serde::{Deserialize, Serialize};
 mod reply;
+mod status_anchor;
 
 use crate::{host::RoutedRequestEnvelope, runtime::ForgeRuntime};
 
@@ -265,6 +266,14 @@ struct ReviewCommentParams {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusRequest {
+    CaptureDiscussion {
+        source: status_anchor::Source,
+    },
+    MapDiscussion {
+        source: status_anchor::Source,
+        blob: String,
+        ranges: Vec<[u64; 2]>,
+    },
     Commit {
         document: DocumentId,
         message: String,
@@ -963,6 +972,17 @@ impl HostRouter {
                         )?))?;
                         result
                     }
+                    StatusRequest::CaptureDiscussion { source } => {
+                        Response::success(request.id, source.capture(&self.host.status).await?)?
+                    }
+                    StatusRequest::MapDiscussion {
+                        source,
+                        blob,
+                        ranges,
+                    } => Response::success(
+                        request.id,
+                        source.translate(&self.host.status, blob, ranges).await?,
+                    )?,
                     StatusRequest::LineCounts { document, files } => Response::success(
                         request.id,
                         self.host.status.line_counts(&document, files).await?,

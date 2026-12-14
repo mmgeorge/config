@@ -60,11 +60,23 @@ fn open_questions_carry_current_revision_and_reconciliation_instructions() {
 #[test]
 fn status_diff_separates_instruction_from_captured_context() {
     let instruction = "Make the changes requested";
+    let blob = "a".repeat(64);
     let input = TurnInput::new(TurnKind::StatusDiff {
         input: PromptInput::Text("Explain this change.".into()),
         action: StatusDiffAction::RequestChanges,
         context: StatusDiffContext {
-            source: None,
+            source: Some(StatusDiffSource {
+                workspace: "repository".into(),
+                base: "base".into(),
+                path: "src/example.rs".into(),
+                fingerprint: "raw:old:0".into(),
+                discussion_session_id: None,
+                snapshot: Some(StatusDiffSnapshot {
+                    blob: blob.clone(),
+                    side: StatusDiffSide::Old,
+                    line_range: Some([5, 5]),
+                }),
+            }),
             location: "src/example.rs".into(),
             excerpt: vec!["-old".into(), "+new".into()],
             quote: Some("> selected".into()),
@@ -93,6 +105,9 @@ fn status_diff_separates_instruction_from_captured_context() {
     let user = render(&TurnContext::default(), &input, ContextChannel::UserMessage);
     assert!(user.lead.contains(instruction) && user.lead.contains("<status_diff>"));
     assert!(user.user.is_empty());
+    for message in [developer.lead, developer.user, user.lead] {
+        assert!(!message.contains(&blob));
+    }
 }
 
 fn permissions() -> Permissions {

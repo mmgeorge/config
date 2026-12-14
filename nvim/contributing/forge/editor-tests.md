@@ -103,6 +103,7 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 |---|---|---|
 | `status-semantic.json` | `forge-git-status` `linked_status_diff_controls_publish_matching_bodies_and_protocol_fixture` | `integration/views/status/status.test.lua` |
 | `status-origin.json` | `forge-git-status` `displayed_group_selects_the_same_edits_from_each_row` | `integration/views/status/status.test.lua` |
+| `status-discussion-snapshot.json`, `status-discussion-placement.json` | `forge` `status_snapshot_uses_the_displayed_side_and_maps_after_reopening` | `integration/views/status/status.test.lua` |
 | `status-gap.json` | `forge-git-status` `status_gap_rejects_stale_requests_and_expands_from_both_ends` | `integration/views/status/status.test.lua` |
 | `buffer-diff-gaps.json` | `forge-buffer` `embedded_diff_gaps_follow_their_gutters` | `integration/buffer/buffer.test.lua` |
 | `timeline-gap.json` | `forge-harness` `timeline_gap_uses_captured_context_and_rejects_replay` | `integration/views/harness/harness.test.lua`, `integration/buffer/buffer.test.lua` |

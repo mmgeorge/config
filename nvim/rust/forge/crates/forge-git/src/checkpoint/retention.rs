@@ -19,33 +19,11 @@ pub fn retain<'a>(
 ) -> Result<PathBuf> {
     let source = gix::open(workspace)?;
     let format = source.object_hash();
-    let root = storage.join(format.to_string());
+    let root = initialize(storage, format)?;
     let limits = CommandLimits {
         stderr_bytes: 64 * 1024,
         timeout: Duration::from_secs(60),
     };
-    if !root.is_dir() {
-        fs::create_dir_all(storage)?;
-        let temporary = tempfile::tempdir_in(storage)?;
-        let output = read_command(
-            Command::new("git")
-                .args(["init", "--quiet", "--bare", "--template="])
-                .arg(format!("--object-format={format}"))
-                .arg(temporary.path()),
-            limits,
-            &mut *check,
-        )?;
-        ensure!(
-            output.status.success(),
-            "initialize checkpoint object database: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        if let Err(error) = fs::rename(temporary.path(), &root)
-            && !root.is_dir()
-        {
-            return Err(error.into());
-        }
-    }
     let mut needed = BTreeSet::new();
     for blob in blobs {
         needed.insert(gix::ObjectId::from_hex(blob.as_bytes())?);
@@ -89,7 +67,7 @@ pub fn retain<'a>(
         }
     }
     let pack_dir = root.join("objects/pack");
-    // This store only publishes packs. Query each immutable index once rather than
+    // Checkpoint tree retention publishes packs. Query each immutable index once rather than
     // asking the live object database to refresh its inventory on every missing ID.
     for entry in fs::read_dir(&pack_dir)? {
         if needed.is_empty() {
@@ -190,4 +168,101 @@ pub fn retain<'a>(
     }
     check()?;
     Ok(root)
+}
+
+/// Pin the exact displayed bytes in the private database. Independent discussions
+/// sharing a file version share the object and its reachability root.
+pub fn put_status_blob(storage: &Path, workspace: &Path, content: &[u8]) -> Result<String> {
+    let format = gix::open_opts(workspace, gix::open::Options::isolated())?.object_hash();
+    let root = initialize(storage, format)?;
+    let repository = private_repository(&root, format)?;
+    let id = repository.write_blob(content)?.detach();
+    // A pre-existing object can come from a linked pack. Verify its contents
+    // before making it readable through the discussion API.
+    ensure!(
+        repository.find_blob(id)?.data == content,
+        "Status snapshot differs from stored Git blob {id}"
+    );
+    let name = status_reference(id);
+    if repository.try_find_reference(name.as_str())?.is_none() {
+        repository
+            .reference(
+                name.as_str(),
+                id,
+                gix::refs::transaction::PreviousValue::ExistingMustMatch(
+                    gix::refs::Target::Object(id),
+                ),
+                "retain Status discussion source",
+            )
+            .map_err(|error| crate::GitError::external("retain Status snapshot", error))?;
+    }
+    verify_status_reference(&repository, id)?;
+    Ok(id.to_string())
+}
+
+/// Read a discussion snapshot without consulting the original worktree.
+pub fn read_status_blob(storage: &Path, blob: &str) -> Result<Vec<u8>> {
+    let id = gix::ObjectId::from_hex(blob.as_bytes())?;
+    ensure!(id == blob, "invalid Status snapshot identity");
+    let repository = private_repository(&storage.join(id.kind().to_string()), id.kind())?;
+    verify_status_reference(&repository, id)?;
+    let mut object = repository.find_blob(id)?;
+    ensure!(
+        gix::objs::compute_hash(id.kind(), gix::objs::Kind::Blob, &object.data)? == id,
+        "Status snapshot digest mismatch: {id}"
+    );
+    Ok(std::mem::take(&mut object.data))
+}
+
+fn initialize(storage: &Path, format: gix::hash::Kind) -> Result<PathBuf> {
+    let root = storage.join(format.to_string());
+    if !root.is_dir() {
+        fs::create_dir_all(storage)?;
+        let temporary = tempfile::tempdir_in(storage)?;
+        gix::create::into(
+            temporary.path(),
+            gix::create::Kind::Bare,
+            gix::create::Options {
+                destination_must_be_empty: Some(true),
+                fs_capabilities: None,
+                object_hash: Some(format),
+            },
+        )
+        .map_err(|error| {
+            crate::GitError::external("initialize checkpoint object database", error)
+        })?;
+        // Another process may have published its complete database first.
+        if let Err(error) = fs::rename(temporary.path(), &root)
+            && !root.is_dir()
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(root)
+}
+
+fn private_repository(root: &Path, format: gix::hash::Kind) -> Result<gix::Repository> {
+    let repository = gix::open_opts(root, gix::open::Options::isolated().open_path_as_is(true))?;
+    ensure!(
+        repository.is_bare() && repository.object_hash() == format,
+        "unexpected checkpoint object database"
+    );
+    Ok(repository)
+}
+
+fn status_reference(id: gix::ObjectId) -> String {
+    format!("refs/forge/status/{id}")
+}
+
+fn verify_status_reference(repository: &gix::Repository, id: gix::ObjectId) -> Result<()> {
+    let name = status_reference(id);
+    let reference = repository.find_reference(name.as_str())?;
+    ensure!(
+        reference.name().as_bstr() == name.as_bytes()
+            && reference
+                .try_id()
+                .is_some_and(|target| target.detach() == id),
+        "invalid Status snapshot reference {id}"
+    );
+    Ok(())
 }

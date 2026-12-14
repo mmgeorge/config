@@ -14,7 +14,8 @@ use forge_harness::{
     protocol::input::{ApplyInput, InputIntent, InputSubmissionTarget},
 };
 use forge_provider_api::forge::{
-    StatusDiffAction, StatusDiffContext, StatusDiffExchange, StatusDiffSource,
+    StatusDiffAction, StatusDiffContext, StatusDiffExchange, StatusDiffSide, StatusDiffSnapshot,
+    StatusDiffSource,
 };
 use forge_test::provider::step;
 
@@ -165,6 +166,7 @@ fn discussion(root: &tempfile::TempDir) -> OpenThread {
                 path: "source.txt".into(),
                 fingerprint: "raw:new:0".into(),
                 line_range: Some([12, 14]),
+                snapshot: None,
             },
             opening_input_id: "standalone-opening".into(),
         },
@@ -284,11 +286,22 @@ struct InlineDiscussion {
     scope: SourceScope,
 }
 
+fn status_snapshot() -> StatusDiffSnapshot {
+    StatusDiffSnapshot {
+        blob: "b".repeat(40),
+        side: StatusDiffSide::New,
+        line_range: Some([12, 14]),
+    }
+}
+
 async fn inline_discussion() -> Result<InlineDiscussion> {
     let mut test = Test::new().await?;
     test.chat("Remember the word harbor").await?;
     let hold = test.client.hold_turn(&test.session).await?;
-    let opening = discussion(&test.state);
+    let mut opening = discussion(&test.state);
+    if let SourceAnchor::Status { snapshot, .. } = &mut opening.reservation.anchor {
+        *snapshot = Some(status_snapshot());
+    }
     let fork_id = opening.fork_session_id.to_string();
     let id = fork_id.as_str();
     for _ in 0..2 {
@@ -452,6 +465,7 @@ fn status_change(test: &Test, discussion_session_id: Option<String>) -> ApplyInp
                 path: "source.txt".into(),
                 fingerprint: "raw:new:0".into(),
                 discussion_session_id,
+                snapshot: Some(status_snapshot()),
             }),
         }),
     });
@@ -595,10 +609,12 @@ async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Resul
         .await?;
     assert_eq!(queued[0].input_id, "status-change");
     assert!(queued[0].exchange_id.is_none());
+    assert_eq!(queued[0].source.snapshot, Some(status_snapshot()));
     test.client.release(&test.session, &hold).await?;
     settled(&test.store, &test.session, 3).await?;
     let link = test.client.rpc(None, ListStatusChanges(scope)).await?;
     assert_eq!(link.len(), 1);
+    assert_eq!(link[0].source, queued[0].source);
     assert_eq!(
         link[0].source.discussion_session_id.as_deref(),
         Some(id.as_str())

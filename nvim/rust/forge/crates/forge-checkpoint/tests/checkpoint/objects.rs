@@ -1,6 +1,88 @@
 use super::Lease;
 use forge_checkpoint::{ObjectStore, object_path};
+use forge_git::test_support::{
+    init_repository, init_sha256_repository, resolve_revision, set_reference, write_blob,
+    write_commit,
+};
 use std::{fs, sync::Arc};
+
+#[test]
+fn status_snapshots_share_a_private_blob_and_reopen_without_the_worktree() {
+    let directory = Arc::new(tempfile::tempdir().unwrap());
+    let content = b"captured index line\r\nsecond line";
+    for initialize in [init_repository, init_sha256_repository] {
+        let workspace = tempfile::tempdir().unwrap();
+        let repository = initialize(workspace.path());
+        let private = directory
+            .path()
+            .join("objects/git")
+            .join(repository.object_hash().to_string());
+        let objects = ObjectStore::with_lease(Lease(Arc::clone(&directory))).unwrap();
+        let first = objects.put_status_blob(workspace.path(), content).unwrap();
+        let reference = format!("refs/forge/status/{first}");
+        let id = resolve_revision(&private, &reference);
+        assert_eq!(first, id.to_string());
+        assert!(!repository.has_object(id));
+        assert!(
+            repository
+                .try_find_reference(reference.as_str())
+                .unwrap()
+                .is_none()
+        );
+
+        let other = ObjectStore::with_lease(Lease(Arc::clone(&directory))).unwrap();
+        assert_eq!(
+            other.put_status_blob(workspace.path(), content).unwrap(),
+            first
+        );
+        let next = other
+            .put_status_blob(workspace.path(), b"modified")
+            .unwrap();
+        drop((other, objects, repository));
+        workspace.close().unwrap();
+
+        let reopened = ObjectStore::with_lease(Lease(Arc::clone(&directory))).unwrap();
+        assert_eq!(reopened.read_status_blob(&first).unwrap(), content);
+        assert_eq!(reopened.read_status_blob(&next).unwrap(), b"modified");
+    }
+}
+
+#[test]
+fn status_reads_reject_arbitrary_objects_and_misdirected_refs() {
+    let directory = Arc::new(tempfile::tempdir().unwrap());
+    let workspace = tempfile::tempdir().unwrap();
+    let repository = init_repository(workspace.path());
+    let private = directory
+        .path()
+        .join("objects/git")
+        .join(repository.object_hash().to_string());
+    let objects = ObjectStore::with_lease(Lease(Arc::clone(&directory))).unwrap();
+    let snapshot = objects
+        .put_status_blob(workspace.path(), b"selected")
+        .unwrap();
+    let unrelated = write_blob(&private, b"unrelated checkpoint");
+    assert!(objects.read_status_blob(&unrelated.to_string()).is_err());
+    assert!(
+        objects
+            .read_status_blob("refs/forge/status/../../HEAD")
+            .is_err()
+    );
+    assert!(objects.read_status_blob(&snapshot[..8]).is_err());
+    set_reference(
+        &private,
+        &format!("refs/forge/status/{snapshot}"),
+        unrelated,
+    );
+    assert!(objects.read_status_blob(&snapshot).is_err());
+    let commit = write_commit(
+        &private,
+        repository.empty_tree().id().detach(),
+        &[],
+        "fixture",
+    );
+    set_reference(&private, &format!("refs/forge/status/{commit}"), commit);
+    assert!(objects.read_status_blob(&commit.to_string()).is_err());
+}
 
 #[test]
 fn last_store_clone_releases_the_leased_object_directory() {

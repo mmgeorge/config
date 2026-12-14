@@ -7,6 +7,7 @@ pub mod display;
 pub mod edit;
 pub mod engine;
 pub mod intraline;
+pub mod line_mapping;
 pub mod patch;
 pub mod raw;
 pub mod saved_source;

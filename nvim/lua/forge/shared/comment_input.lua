@@ -14,6 +14,7 @@ local prompt = require("forge.shared.prompt")
 ---@field discussion? ForgeInlineThread
 ---@field discussion_quote? string[] Selected discussion text to prefill as a Markdown quote.
 ---@field discussion_sent? fun(sent?: ForgePromptDraft)
+---@field prepare_send? fun(done: fun(failure?: string)) Capture the reviewed source before first submission.
 ---@field confirm? fun(draft: ForgePromptDraft, done: fun(failure?: string))
 ---@field plain? boolean Edit GitHub comment text without prompt commands or attachments.
 ---@field initial_text? string
@@ -90,8 +91,21 @@ function M.open(target, question, save, harness, options)
     if target.state.reposition_input == reposition then target.state.reposition_input = nil end
   end })
   local confirming = false
-  local function deliver(draft, submit)
+  local function deliver(draft, submit, prepared)
     if vim.api.nvim_get_current_win() ~= win then return end
+    if options.prepare_send and not prepared and submit and (vim.trim(draft.text) ~= "" or #draft.attachments > 0) then
+      if confirming then return end
+      confirming = true
+      vim.bo[buf].modifiable = false
+      options.prepare_send(function(failure)
+        confirming = false
+        if not vim.api.nvim_buf_is_valid(buf) then return end
+        vim.bo[buf].modifiable = true
+        if failure then require("forge.infra.notifications").error(failure, heading) return end
+        if not options.is_current or options.is_current() then deliver(draft, submit, true) end
+      end)
+      return
+    end
     if discussion then
       if not discussion.uncertain and vim.trim(draft.text) == "" and #draft.attachments == 0 then return end
       local tick = vim.api.nvim_buf_get_changedtick(buf)

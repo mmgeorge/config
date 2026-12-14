@@ -12,6 +12,7 @@ local client = require("forge.client")
 local input_rpc = require("forge.rpc.input")
 local diff_selection = require("forge.shared.diff_selection")
 local discussions = require("forge.shared.inline_thread")
+local anchors = require("forge.views.status.discussion_anchor")
 
 local namespace = vim.api.nvim_create_namespace("forge.status.diff_questions")
 
@@ -22,7 +23,7 @@ local namespace = vim.api.nvim_create_namespace("forge.status.diff_questions")
 ---@field stream_id? string
 ---@field prompt string
 ---@field location? string Captured provider-facing source label.
----@field source {workspace: string, base: string, path: string, fingerprint: string, discussion_session_id: string?}
+---@field source ForgeStatusChangeSource
 
 ---@param write_link? ForgeInlineThreadLink
 local function submit_change(destination, write_link, attempt, draft, context, done)
@@ -102,6 +103,7 @@ end
 ---@field after? integer
 ---@field scope? {workspace: string, base: string}
 ---@field fingerprint? string
+---@field snapshot? ForgeStatusAnchorSnapshot
 ---@field line_range? integer[] Original one-based selection endpoints.
 ---@field generation? integer
 ---@field heading? boolean
@@ -113,6 +115,8 @@ end
 ---@field excerpt string[]
 ---@field responses? table<string, ForgeInlineThreadExchange[]>
 ---@field matched? boolean
+---@field original_text? string
+---@field display_range? integer[]
 ---@field display_line? integer Zero-based fallback from the resolved anchor.
 ---@field change? ForgeStatusChangeLink
 ---@field handoffs? ForgeStatusChangeLink[]
@@ -146,7 +150,8 @@ local function capture(replica, row)
     before = before, after = after, generation = model.record.generation,
     heading = location.kind == "file" or type(entry.metadata.node) == "table" or #(entry.metadata.fold or {}) > 0,
     scope = not model.owner and live_scope(replica) or nil,
-    fingerprint = location.kind == "file" and file_fingerprint(model) or entry.metadata.diff_question_anchor }
+    fingerprint = location.kind == "file" and file_fingerprint(model) or entry.metadata.diff_question_anchor
+      or (before == nil) ~= (after == nil) and ("line:" .. (after and "new:" or "old:") .. (after or before)) or nil }
 end
 
 local function projected_row(replica, block, row)
@@ -301,44 +306,45 @@ function M.attach(replica)
     return vim.deep_equal(scope, live_scope(replica))
   end
 
+  local mapped, reset_mapping = anchors.attach(replica, function(scope)
+    return not closed and matches_scope(scope)
+  end, function() if state then comments.redraw(state) end end)
+
   local function locate_card(card)
     local anchor = card.anchor
     if anchor.scope and not matches_scope(anchor.scope) then return end
     if not anchor.scope then return relocate(replica, anchor) end
-    if not anchor.fingerprint then
-      local model = replica.file[anchor.file]
-      if model and model.record.generation == anchor.generation and model.record.path == anchor.path then
-        return projected_row(replica, anchor.block, anchor.row), true
-      end
-      return
-    end
     if indexed_files ~= replica.file or indexed_revision ~= replica.publication_revision then
       indexed_files, indexed_revision, indexed_rows = replica.file, replica.publication_revision, {}
     end
-    local rows = indexed_rows[anchor.path]
-    if not rows then
-      rows = {}
-      indexed_rows[anchor.path] = rows
-      for file, model in pairs(replica.file) do
-        if not model.owner and model.record.path == anchor.path and model.body then
-          local fingerprint = file_fingerprint(model)
-          if fingerprint then
-            rows[fingerprint] = rows[fingerprint] == nil and ("file:" .. tostring(file)) or false
+    local best
+    for file, model in pairs(replica.file) do
+      if not model.owner and file_matches(model, anchor) and model.body then
+        if anchor.fingerprint:match("^file:") then
+          local row = projected_row(replica, "file:" .. tostring(file), 0)
+          if row and (not best or model.record.section == anchor.section) then best = { row = row, exact = true } end
+        else
+          if not indexed_rows[file] then
+            indexed_rows[file] = anchors.rows(model, function(block, offset)
+              return projected_row(replica, block, offset)
+            end)
           end
-          for block, entry in pairs(model.body.block) do
-            local key = entry.metadata.diff_question_anchor
-            if key then rows[key] = rows[key] == nil and block or false end
+          local location = mapped(file, model, anchor)
+          local candidate = anchors.nearest(indexed_rows[file], anchor, location, card.original_text or anchor.text)
+          if candidate then
+            candidate.preferred = model.record.section == anchor.section or not anchor.section and model.record.section == "unstaged"
+            if not best or candidate.rank > best.rank or candidate.rank == best.rank
+              and (candidate.distance < best.distance or candidate.distance == best.distance and candidate.preferred) then
+              best = candidate
+            end
           end
         end
       end
     end
-    local block = rows[anchor.fingerprint]
-    if block then
-      local entry = replica.source_entry[block]
-      local before, after
-      if entry then before, after = diff_selection.coordinates(entry.metadata, 0) end
-      card.display_line = after or before
-      return projected_row(replica, block, 0), true
+    if best then
+      if best.exact and not card.original_text then card.original_text = best.text end
+      card.display_line, card.display_range = best.line, best.range
+      return best.row, best.exact or best.distance == 0 and best.range ~= nil
     end
   end
 
@@ -428,6 +434,7 @@ function M.attach(replica)
         end,
         source_label = function(annotation)
           local card = cards[annotation.id]
+          if card.display_range then return diff_selection.label(card.anchor.path, card.display_range) end
           return source_label(card.anchor, card.display_line)
         end,
         thread_fold_changed = function(annotation, collapsed)
@@ -486,8 +493,9 @@ function M.attach(replica)
       local annotation = { id = change.input_id, transient = true, readonly = true,
         source_line = #source + 1, body = change.prompt }
       card = { annotation = annotation,
-        anchor = { path = change.source.path, fingerprint = change.source.fingerprint,
-          line_range = first and { tonumber(first), tonumber(last or first) } or nil, scope = scope },
+        anchor = { path = change.source.path, fingerprint = change.source.fingerprint, snapshot = change.source.snapshot,
+          line_range = change.source.snapshot and change.source.snapshot.line_range
+            or first and { tonumber(first), tonumber(last or first) } or nil, scope = scope },
         context = "", excerpt = {} }
       threads.insert(change.input_id, card)
       state.annotation_list[#state.annotation_list + 1] = annotation
@@ -575,7 +583,7 @@ function M.attach(replica)
         and (not card.anchor.scope or matches_scope(card.anchor.scope)) then
         for file, model in pairs(replica.file) do
           if not done[file] and file_matches(model, card.anchor)
-            and (not card.anchor.fingerprint or model.record.path == card.anchor.path)
+            and not model.owner
             and (card.anchor.fingerprint or file ~= card.anchor.file) then return file end
         end
       end
@@ -590,6 +598,7 @@ function M.attach(replica)
     for _, card in threads.each() do
       watch_discussion(card, true)
     end
+    reset_mapping()
     scope_key, host_generation = key, generation
     current_scope = scope
     if state then comments.redraw(state) end
@@ -614,7 +623,8 @@ function M.attach(replica)
           local discussion = discussions.capture({ scope = source_scope, anchor = anchor, label = anchor.path },
             link.origin_session_id, link)
           local card = add_discussion(discussion, { path = anchor.path, fingerprint = anchor.fingerprint,
-            line_range = anchor.line_range, scope = scope }, true)
+            line_range = anchor.snapshot and anchor.snapshot.line_range or anchor.line_range,
+            snapshot = anchor.snapshot, scope = scope }, true)
           if not state.folded_thread[card.annotation.id] then watch_discussion(card, false) end
         end
       end
@@ -679,7 +689,20 @@ function M.attach(replica)
     end
     local ask = action == "ask"
     local heading = ask and "Ask" or "Request Changes"
-    local label = source_label(anchor, parent and parent.display_line)
+    local label = parent and parent.display_range and diff_selection.label(anchor.path, parent.display_range)
+      or source_label(anchor, parent and parent.display_line)
+    local function prepare(destination)
+      if parent then
+        destination.snapshot = anchor.snapshot
+        return
+      end
+      return function(done)
+        anchors.capture(replica, anchor, function(failure)
+          if not failure then destination.snapshot = anchor.snapshot end
+          done(failure)
+        end)
+      end
+    end
     local function open(options)
       options.heading = heading
       options.filetype = "ForgeDiffQuestionInput"
@@ -703,6 +726,7 @@ function M.attach(replica)
       end
       open({
         discussion = discussion, discussion_quote = parent and visual_lines or nil,
+        prepare_send = prepare(discussion.link.source_anchor),
         discussion_sent = function(sent)
           if closed or threads.archived[discussion.link.fork_session_id] then return end
           local accepted = add_discussion(discussion, anchor, false, sent and sent.text)
@@ -727,6 +751,7 @@ function M.attach(replica)
     local attempt = { input_id = command.identity() }
     open({
       session_model = true,
+      prepare_send = prepare(change_source),
       confirm = function(draft, done)
         local function deliver(exchanges, failure)
           if failure then done(failure) return end

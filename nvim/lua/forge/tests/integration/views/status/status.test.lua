@@ -716,7 +716,63 @@ T["refresh holds the predecessor still when three rows disappear around the curs
   eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.line("w0") }, { "below", 3, top })
 end
 
-T["losing both a discussion and its source resumes at the following line"] = function()
+T["a discussion follows its line when adjacent additions change the hunk"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local replica, questions = discussion_status(host)
+  local links = mock_client.recording("standalone-thread-link.json")
+  links[1].source_anchor.line_range = { 1, 1 }
+  host:respond(rpc.thread_list, links)
+  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Still here" } })
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
+  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  local function visible()
+    local answer = buffer.find_row(replica.buffer, "Still here")
+    eq(answer ~= nil, true)
+    return answer
+  end
+  local initial = visible()
+  replace_rows(replica, { "above", "new content" }, 2, "changed:new:0")
+  eq(visible(), initial + 1)
+  replace_rows(replica, { "above", "new content", "below" }, 3, "again:new:0")
+  eq(visible(), initial + 1)
+end
+
+T["restored Ask and Request Changes share a snapshot mapping after a hunk rewrite"] = function()
+  local host, rpc = mock_client.new(), require("forge.rpc")
+  local replica, questions, workspace = discussion_status(host)
+  replace_rows(replica, { "above", "replacement", "below" }, 2, "changed:new:0")
+  local blob = string.rep("a", 40)
+  local snapshot = { blob = blob, side = "new", line_range = { 1, 1 } }
+  local links = mock_client.recording("standalone-thread-link.json")
+  links[1].source_anchor.line_range = { 1, 1 }
+  links[1].source_anchor.snapshot = snapshot
+  host:respond(rpc.thread_list, links)
+  host:respond(rpc.status_change_list, { {
+    session_id = "origin", input_id = "request", prompt = "Fix it", source = {
+      path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc", snapshot = snapshot,
+    },
+  } })
+  host:defer(rpc.repository_status_document)
+  questions.sync(vim.api.nvim_get_current_win())
+  local ready = false
+  vim.schedule(function() ready = true end)
+  wait_until(function() return ready end, "mapping was not dispatched")
+  local request = host:take(rpc.repository_status_document)
+  local params = request.spec.params
+  eq({ params.operation, params.source.side, params.blob, params.ranges },
+    { "map_discussion", "new", blob, { { 1, 1 } } })
+  request:reply(mock_client.recording("status-discussion-placement.json"))
+  local buf = replica.buffer
+  local upper, lower = buffer.find_row(buf, "replacement"), buffer.find_row(buf, "below")
+  eq(lower - upper, 3)
+  eq(#vim.tbl_filter(function(item) return item.spec.params.operation == "map_discussion" end, host.requests), 1)
+end
+
+T["a new HEAD hides the previous discussion and resumes at the following line"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   local replica, questions = discussion_status(host)
@@ -729,6 +785,7 @@ T["losing both a discussion and its source resumes at the following line"] = fun
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
   require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "Answer text")), 2 })
+  replica.inventory.head.object = "next-commit"
   replace_rows(replica, { "following", "tail", "end" }, 3)
   eq(vim.api.nvim_win_get_cursor(window), { assert(buffer.find_row(replica.buffer, "following")), 0 })
 end
@@ -795,10 +852,43 @@ T["an expanded change request follows its active exchange through live and saved
   eq(vim.fn.line("."), buffer.find_row(replica.buffer, "Saved answer"))
 end
 
+T["a direct change request carries the reviewed file snapshot"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local snapshot = mock_client.recording("status-discussion-snapshot.json")
+  host:defer(rpc.repository_status_document)
+  host:defer(rpc.active.input_get)
+  host:defer(rpc.active.input_apply)
+  local replica, questions = discussion_status(host)
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "new content")), 0 })
+  questions.open(false, "request_changes")
+  local composer = vim.api.nvim_get_current_buf()
+  vim.cmd.stopinsert()
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Add a line above." })
+  keymap.invoke("<C-s>", { buffer = composer })
+  local capture = host:take(rpc.repository_status_document)
+  eq(capture.spec.params.operation, "capture_discussion")
+  capture:reply(snapshot)
+  host:take(rpc.active.input_get):reply({ control_revision = 0, messages = {} })
+  local input = host:take(rpc.active.input_apply)
+  eq(input.spec.params.target.context.source.snapshot, { blob = snapshot.blob, side = "new", line_range = { 1, 1 } })
+end
+
 T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
+  local blob = string.rep("a", 40)
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   host:defer(rpc.thread_open)
+  host:handle(rpc.repository_status_document, function(request)
+    local params = request.spec.params
+    if params.operation == "capture_discussion" then
+      eq(params.source.side, "new")
+      request:reply(mock_client.recording("status-discussion-snapshot.json"))
+    else
+      eq(params.operation, "map_discussion")
+      request:reply({ side = "new", ranges = params.ranges })
+    end
+  end)
   host:defer(rpc.active.input_get)
   host:defer(rpc.active.input_apply)
   host:defer(rpc.thread_exchange_list)
@@ -820,6 +910,7 @@ T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
   local opening = host:take(rpc.thread_open)
   eq(opening.spec.session_id, "origin")
   eq(opening.spec.params.reservation.anchor.fingerprint, "raw:new:0")
+  eq(opening.spec.params.reservation.anchor.snapshot, { blob = blob, side = "new", line_range = { 1, 1 } })
   eq(opening.spec.params.source_label, "diff@source.txt:1")
   local fork_id = opening.spec.params.fork_session_id
   opening:fail("Could not open the fork")

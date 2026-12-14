@@ -82,6 +82,7 @@ fn change_context() -> StatusDiffContext {
             path: "parser.rs".into(),
             fingerprint: "raw:new:0".into(),
             discussion_session_id: Some("discussion".into()),
+            snapshot: None,
         }),
     }
 }

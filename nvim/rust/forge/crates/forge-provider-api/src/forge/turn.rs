@@ -101,6 +101,16 @@ pub enum StatusDiffAction {
     RequestChanges,
 }
 
+/// Side of the original Status comparison captured for a discussion.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusDiffSide {
+    /// File before the change.
+    Old,
+    /// File after the change.
+    New,
+}
+
 /// Evidence captured from the Status view for one turn, not an instruction source.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +139,22 @@ pub struct StatusDiffSource {
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discussion_session_id: Option<String>,
+    /// Original file and selection used to reposition the card after edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<StatusDiffSnapshot>,
+}
+
+/// Immutable placement evidence shared by Status discussions and change requests.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusDiffSnapshot {
+    /// Git object ID of the captured file in Forge's private object store.
+    pub blob: String,
+    /// Comparison side that supplied the file.
+    pub side: StatusDiffSide,
+    /// One-based inclusive selection in the captured file. File headings omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<[u64; 2]>,
 }
 
 /// A prior request and its replies on a Status discussion branch.

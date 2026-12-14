@@ -1447,6 +1447,10 @@ It omits archived discussions. Saved model settings include `context_window`,
 `model_label` and `resolved_model` when available.
 When Forge has the original selected line range, `source_anchor.line_range`
 contains the two one-based endpoints for display.
+Status links can also carry `source_anchor.snapshot`. Request Changes carries
+the same optional `snapshot` on its source. Each records the private Git
+`blob` ID, reviewed `side` (`old` or `new`) and optional original inclusive
+one-based `line_range`. Remapping the display leaves these values intact.
 
 A Status scope identifies a worktree and base commit. A Plan Review scope
 identifies a plan and saved revision. A pull request scope identifies the

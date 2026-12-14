@@ -105,6 +105,21 @@ Select `operation = "body_snapshot"`. The native declaration is in [StatusReques
 
 Producer: [nvim/lua/forge/status.lua:670](../../../../nvim/lua/forge/status.lua).
 
+## repository.status.document / StatusRequest / capture_discussion
+
+Supply `source` with the absolute Harness `data_root`, Status `document`,
+base commit `base`, numeric `file` and `generation`, and `side` (`old` or `new`).
+The [host](../../../rust/forge/src/router/status_anchor.rs) verifies the
+loaded comparison and returns the private Git `blob` ID and actual `side`.
+An empty side falls back to its counterpart.
+
+## repository.status.document / StatusRequest / map_discussion
+
+Supply the same `source` for the current comparison, the saved `blob` and
+`ranges` as pairs of one-based inclusive line numbers. The host returns
+`side` and translated `ranges` in input order with null for unmappable ranges.
+Both operations reject stale file generations and base commits.
+
 ## repository.status.document / StatusRequest / open
 
 Select `operation = "open"`. The native declaration is in [StatusRequest](../../../rust/forge/src/router.rs).

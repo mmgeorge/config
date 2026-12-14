@@ -523,6 +523,14 @@ enum StatusRequest {
         input: forge_git_status::StatusInput,
         gap: forge_buffer::block::GapExpansion,
     },
+    CaptureDiscussion {
+        source: status_anchor::Source,
+    },
+    MapDiscussion {
+        source: status_anchor::Source,
+        blob: String,
+        ranges: Vec<[u64; 2]>,
+    },
     OpenTarget {
         input: forge_git_status::StatusInput,
     },

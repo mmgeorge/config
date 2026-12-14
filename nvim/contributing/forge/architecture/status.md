@@ -152,12 +152,20 @@ requests another page near its last visible row and releases its preview
 generation when invalidated. The preview stays available after a refused
 apply.
 
-The Status host fingerprints the removed and added bytes of each raw hunk and
-identifies changed rows by side and offset. Status indexes those identities by
-path as file bodies arrive. An intact hunk retains its card when staged or
-unstaged. A different base, rewritten hunk, or ambiguous match leaves the fork
-available in Harness history. Status can load a matching file diff while
-leaving its fold closed.
+Status scopes Ask and Request Changes to the worktree and base commit. On
+first send the host captures the entire reviewed side from the loaded file
+generation. The private checkpoint repository retains one Git blob per
+distinct content under `refs/forge/status/<id>`. Threads share identical
+blobs and keep their original side and one-based range in the saved anchor.
+Forge retains these objects indefinitely, including after a base change.
+
+As bodies arrive, `views/status/discussion_anchor.lua` batches ranges by
+snapshot, side and current file generation. The host compares each original
+file directly with the displayed version. Unique moves follow the text.
+Deleted ranges follow the next line or the preceding line at EOF. Status
+places a card on the closest visible source row without opening folds.
+A missing file or changed base hides the card until that comparison returns.
+Older anchors use hunk fingerprints and available line numbers as hints.
 
 ## Refresh
 
@@ -171,8 +179,7 @@ endpoints map independently and clamp toward the surviving selection.
 within an affected file. Unchanged source identities, unique edit fingerprints
 and the unchanged side of an index edit partition the runs. A histogram diff
 matches the remaining text without gutters or cards. These matches can move a
-cursor only. Git uses the captured targets, and thread reattachment still
-requires an unambiguous match.
+cursor only. Git uses the captured targets and threads use their opening snapshots.
 
 The last painted cards retain their source row and message addresses until
 the new projection commits. A progress row follows the same exchange into
@@ -266,11 +273,10 @@ Staging an already-staged selection, or unstaging an already-unstaged selection,
 For Visual stage and unstage, Lua submits each selected visible body row. The
 captured body maps changed rows to a raw hunk and a line on its old or new side.
 
-Inline headers display the basename with the selected line range. The original
-range for an AI discussion lives in a small `thread-headers/` file in the
-versioned state directory. Restoring placement still uses the stored hunk
-fingerprint. A Status change request carries its display location with the
-source context of the queued or admitted request.
+Inline headers display the basename with the mapped line range. Display
+ranges in `thread-headers/` are independent of the immutable opening range.
+A Status change request carries its snapshot with the source context of the
+queued or admitted request. Provider prompts omit the snapshot ID.
 Status shares the published raw-hunk and changed-row indexes with the captured
 selection. It reads block identities and target ranges directly from the
 addressed body revision.

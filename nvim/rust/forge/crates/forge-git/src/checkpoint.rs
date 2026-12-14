@@ -9,7 +9,7 @@ use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 
 mod retention;
-pub use retention::retain;
+pub use retention::{put_status_blob, read_status_blob, retain};
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 /// Captures checkout conversion without retaining mutable repository configuration.

@@ -324,9 +324,13 @@ after `Replace code? [y/N]`. Expanded cards show
 the discussion's elapsed time, successful and total tool calls, and the current
 thought when enabled, as in `Working · 2s · 1/2 tools · Thinking through the problem`.
 An interrupted exchange
-without an answer keeps its prompt and shows **Interrupted**. Staging or unstaging
-an intact hunk preserves its card. A changed base or rewritten hunk leaves the
-discussion accessible in the Harness session picker.
+without an answer keeps its prompt and shows **Interrupted**. Ask and Request
+Changes follow the selected lines through edits, staging and unstaging while
+the worktree stays on the same commit. If the selection disappears, the card
+moves to the closest visible source line. If the file leaves the diff or the
+base commit changes, the discussion remains available in Harness history.
+Forge keeps the reviewed file in its private checkpoint store. Threads on
+identical content share one copy.
 
 Press `Enter` or `.` on a question or answer to jump to that exact message in
 the discussion's timeline. On a working row, the same keys jump to that

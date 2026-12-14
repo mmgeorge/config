@@ -75,6 +75,23 @@ impl ObjectStore {
         self.shared.root.with_file_name("git")
     }
 
+    /// Retain the selected Status source version, using the workspace only for its Git format.
+    pub fn put_status_blob(&self, workspace: &Path, content: &[u8]) -> Result<String> {
+        Ok(forge_git::checkpoint::put_status_blob(
+            &self.git_storage(),
+            workspace,
+            content,
+        )?)
+    }
+
+    /// Read a pinned Status source version after the original comparison has closed.
+    pub fn read_status_blob(&self, blob: &str) -> Result<Vec<u8>> {
+        Ok(forge_git::checkpoint::read_status_blob(
+            &self.git_storage(),
+            blob,
+        )?)
+    }
+
     /// Publishes complete bytes without replacing an existing content identity.
     pub fn put(&self, content: &[u8]) -> Result<String> {
         let object_id = crate::digest(content);

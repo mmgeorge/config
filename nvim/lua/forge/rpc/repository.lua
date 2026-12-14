@@ -161,7 +161,15 @@ local M = {}
 ---| {kind:"restore", target:ForgeRepoStashTarget, capture:ForgeRepoStashCapture[]}
 
 ---@alias ForgeRepoCountTarget {id:integer, generation:integer}
+---@class ForgeStatusAnchorSnapshot
+---@field blob string
+---@field side "old"|"new"
+---@field line_range? integer[]
+
+---@alias ForgeStatusAnchorSource {document:string, base:string, file:integer, generation:integer, data_root:string, side:"old"|"new"}
 ---@alias ForgeRepoStatusRequest
+---| {operation:"capture_discussion", source:ForgeStatusAnchorSource}
+---| {operation:"map_discussion", source:ForgeStatusAnchorSource, blob:string, ranges:integer[][]}
 ---| {operation:"commit", document:string, message:string}
 ---| {operation:"line_counts", document:string, files:ForgeRepoCountTarget[]}
 ---| {operation:"local", document:string, filename:string}
@@ -267,6 +275,8 @@ local M = {}
 ---@field refresh_error? string
 
 ---@alias ForgeRepoStatusResult
+---| ForgeStatusAnchorSnapshot
+---| {side:"old"|"new", ranges:integer[][]}
 ---| ForgeRepoStatusSnapshot
 ---| ForgeRepoStatusDelta
 ---| ForgeRepoFileCount[]
@@ -299,7 +309,7 @@ local M = {}
 
 ---@alias ForgeRepoThreadStep {version:string, step:integer}
 ---@alias ForgeRepoThreadAnchor
----| {kind:"status", path:string, fingerprint:string, line_range?:integer[]}
+---| {kind:"status", path:string, fingerprint:string, line_range?:integer[], snapshot?:ForgeStatusAnchorSnapshot}
 ---| {kind:"plan_review", source_line:integer, walkthrough?:ForgeRepoThreadStep, line_range?:integer[]}
 ---| {kind:"pull_request", path:string, side:"base"|"head", line:integer, walkthrough?:ForgeRepoThreadStep, line_range?:integer[]}
 
@@ -328,7 +338,7 @@ local M = {}
 ---@field input_id string
 ---@field stream_id? string
 ---@field prompt string
----@field source {workspace:string, base:string, path:string, fingerprint:string, discussion_session_id?:string}
+---@field source ForgeStatusChangeSource
 ---@field location string
 
 ---@alias ForgeRepoCompaction {enabled:boolean, threshold_tokens:integer}

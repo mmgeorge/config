@@ -54,13 +54,22 @@ async fn live_activity_shows_steers_until_the_next_message() -> Result<()> {
             "{}",
             text(&sync.status)
         );
-        let visible = text(&transcript.snapshot().await?);
+        let snapshot = transcript.snapshot().await?;
+        let visible = text(&snapshot);
+        let node_for = |label: &str| {
+            snapshot.block.iter()
+                .find(|block| block.text.rows().any(|row| row.contains(label)))
+                .and_then(|block| block.metadata.node.as_ref())
+        };
+        let commentary = node_for("Reading files").context("missing live commentary")?;
+        let steer = node_for(prompt).context("missing preview")?;
+        assert_eq!(steer.parent.as_ref(), Some(&commentary.id));
         assert_eq!(visible.matches(prompt).count(), 1, "{visible}");
         let (_, after) = visible
             .split_once("Reading files")
             .context("lost commentary")?;
         assert!(
-            after.starts_with("\n● Which files?") && after.ends_with(prompt),
+            after.trim_start().starts_with("● Which files?") && after.ends_with(prompt),
             "{visible}"
         );
     }
