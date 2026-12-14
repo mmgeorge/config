@@ -955,6 +955,26 @@ impl AgentCoordinator {
     /// Atomically require idle children and fence launches until the returned hold drops.
     pub(crate) fn hold_launches(self: &Arc<Self>) -> Result<AgentLaunchHold> {
         let mut state = self.state.lock().expect("agent state poisoned");
+        if !state.execution_by_agent.is_empty() {
+            let mut retained_cleanup = state
+                .execution_by_agent
+                .iter()
+                .filter(|(_, execution)| execution.cleanup_failed)
+                .map(|(agent_id, _)| {
+                    let Some(agent) = state.agent_by_id.get(agent_id) else {
+                        return format!("{agent_id} (state unknown)");
+                    };
+                    format!("{} (state: {:?})", agent.label(), agent.state)
+                })
+                .collect::<Vec<_>>();
+            retained_cleanup.sort_unstable();
+            if !retained_cleanup.is_empty() {
+                return Err(crate::HarnessError::Rejected(format!(
+                    "check_run is blocked by retained child cleanup: {}",
+                    retained_cleanup.join(", ")
+                )));
+            }
+        }
         ensure!(
             state.execution_by_agent.is_empty(),
             "checks cannot start while delegated agents are active"
@@ -1599,12 +1619,18 @@ impl AgentCoordinator {
     }
 
     /// Reports model-delegated work of this exchange whose result the parent has yet to receive.
-    pub fn has_unresolved_task(&self, parent_exchange_id: &str) -> bool {
+    pub(crate) fn has_unresolved_task(
+        &self,
+        parent_exchange_id: &str,
+        pending: &crate::storage::pending_messages::PendingInbox,
+    ) -> bool {
         let state = self.state.lock().expect("agent state poisoned");
         state.task_by_id.values().any(|task| {
             task.source == AgentSource::Model
                 && task.parent_exchange_id == parent_exchange_id
-                && !task.parent_reported
+                && (task.completed_at_ms.is_none()
+                    || (task.starts_parent_continuation()
+                        && pending.contains(&AgentTask::report_id(&task.id))))
         })
     }
 

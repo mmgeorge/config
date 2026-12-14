@@ -75,6 +75,17 @@ impl OwnerShutdown {
         matches!(self.state, ShutdownState::Complete)
     }
 
+    /// Determine whether the owner needs another close request before it can progress.
+    pub(super) fn needs_retry(&self) -> bool {
+        matches!(
+            self.state,
+            ShutdownState::RetirementFailed { .. }
+                | ShutdownState::Settled { .. }
+                | ShutdownState::Blocked { .. }
+                | ShutdownState::Lost
+        )
+    }
+
     /// Await one retained shutdown fact without blocking foreground or provider event intake.
     pub(super) async fn next(&mut self, foreground: TurnStatus) -> ShutdownEvent {
         match &mut self.state {

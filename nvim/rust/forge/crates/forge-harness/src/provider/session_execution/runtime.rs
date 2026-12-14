@@ -299,19 +299,53 @@ impl SessionExecutionRegistry {
     /// termination keeps the slot for a later close. The caller must hold the owner's session
     /// exclusively, so no replacement generation can be installed while this runs.
     pub(crate) async fn terminate(&self, owner: &ThreadOwner) -> Result<(), ProviderError> {
-        self.provider.session_terminate_owner(owner).await?;
-        let removed = self
+        if let Some(diagnostic) = self.terminate_confirmed(owner).await? {
+            return Err(diagnostic);
+        }
+        Ok(())
+    }
+
+    /// Terminate one native owner and distinguish retirement from stale observation diagnostics.
+    ///
+    /// A joined execution can retain an observation error after native resources are gone. The
+    /// owner slot may be released when termination succeeds, while the diagnostic remains
+    /// available to the caller.
+    pub(crate) async fn terminate_confirmed(
+        &self,
+        owner: &ThreadOwner,
+    ) -> Result<Option<ProviderError>, ProviderError> {
+        let slot = self
             .owners
             .lock()
             .map_err(|_| protocol("execution registry poisoned"))?
-            .remove(owner);
-        if let Some(slot) = removed {
-            if let Some(engine) = slot.engine.get() {
-                engine.begin_orderly_shutdown();
+            .get(owner)
+            .cloned();
+        if let Some(engine) = slot.as_ref().and_then(|slot| slot.engine.get()) {
+            engine.begin_forced_stop();
+        }
+        self.provider.session_terminate_owner(owner).await?;
+        let mut diagnostic = None;
+        if let Some(slot) = slot {
+            if let Some(engine) = slot.engine.get()
+                && let Err(error) = engine.close().await
+            {
+                match &error {
+                    ProviderError::Observation(_) => diagnostic = Some(error),
+                    ProviderError::Cleanup(report) if report.collected() => {
+                        diagnostic = Some(error)
+                    }
+                    ProviderError::Cleanup(_) => return Err(error),
+                    _ => return Err(error),
+                }
             }
+            slot.observer.retire_background().await?;
+            self.owners
+                .lock()
+                .map_err(|_| protocol("execution registry poisoned"))?
+                .remove(owner);
             slot.observer.close_collected(OwnerCloseReason::Shutdown);
         }
-        Ok(())
+        Ok(diagnostic)
     }
 
     /// Replace one failed owner only after cleanup and consumption of its observation failure.
@@ -2024,6 +2058,11 @@ impl SessionExecution {
     pub(crate) fn begin_orderly_shutdown(&self) {
         self.healthy.store(false, Ordering::Release);
         self.orderly_shutdown.store(true, Ordering::Release);
+    }
+
+    /// Forced retirement closes the driver without issuing a native settlement ticket.
+    pub(crate) fn forced_stop_requested(&self) -> bool {
+        self.forced_stop.is_cancelled()
     }
 
     /// Revoke the actor independently of native process termination and its collection proof.

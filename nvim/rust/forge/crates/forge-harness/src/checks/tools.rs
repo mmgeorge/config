@@ -196,12 +196,9 @@ pub(crate) struct CheckAuthority {
 /// Decide whether a foreground model may start `check_run` itself.
 ///
 /// Verify permits read-only checks, Resolve permits explicit fixes, and ordinary chat permits
-/// both. Check setup and active delegated agents exclude model-owned check operations.
-pub(crate) fn model_check_operations(
-    check_setup_active: bool,
-    active_agent_count: usize,
-) -> CheckToolOperations {
-    if check_setup_active || active_agent_count != 0 {
+/// both. Check setup excludes model-owned check operations.
+pub(crate) fn model_check_operations(check_setup_active: bool) -> CheckToolOperations {
+    if check_setup_active {
         return CheckToolOperations::Unavailable;
     }
     CheckToolOperations::Both
@@ -545,9 +542,8 @@ impl CheckToolScope {
                 let request = RunRequest::from(invocation);
                 ensure!(
                     self.operations.allows(request.purpose)
-                        && self.agent.active_count() == 0
                         && !matches!(self.mode, PromptMode::Plan | PromptMode::PlanDiscussion),
-                    "this check operation is unavailable: plan Verify permits read-only checks, Resolve permits fixes, and check setup or active delegated agents exclude both"
+                    "this check operation is unavailable during check setup or plan execution"
                 );
                 let call_id = identity
                     .clone()
@@ -1246,5 +1242,25 @@ impl CheckSupervisor {
             self.publish(&run, sink).await?;
         }
         self.catalog(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_check_operations;
+    use crate::checks::CheckPurpose;
+
+    #[test]
+    fn model_check_access_is_not_frozen_by_agents_active_at_turn_start() {
+        let operations = model_check_operations(false);
+        assert!(operations.allows(CheckPurpose::Verify));
+        assert!(operations.allows(CheckPurpose::Prepare));
+    }
+
+    #[test]
+    fn check_setup_still_blocks_model_owned_check_operations() {
+        let operations = model_check_operations(true);
+        assert!(!operations.allows(CheckPurpose::Verify));
+        assert!(!operations.allows(CheckPurpose::Prepare));
     }
 }

@@ -138,14 +138,19 @@ after a retry. A successful resume owns
 the controller at the host. If its tab closed while waiting, the session list
 still exposes the local owner and its unload action.
 
-Uppercase `S` in `/sessions` sends `session.active.stop` for the highlighted session.
-The host closes that owner's input admission and reuses exchange shutdown to
-collect the turn, child agents, and checks. Shutdown suspends the input queue
-and keeps its saved entries. The host collects fork and provider startup work,
-retires the native binding, and releases the lease before acknowledging the
-stop. The controller registry fences the session ID against implicit opens
-from late requests. Explicit resume loads a fresh controller from saved
-history and clears the fence.
+Uppercase `S` in `/sessions` sends `session.active.terminate` for the highlighted
+session. The host fences new input and child launches for that controller.
+It terminates the selected provider binding and its managed children, then
+collects their work through the exchange owner. The shared Forge host and
+other sessions keep running. Native work interrupted by termination can have
+an unknown outcome. Termination does not undo file changes.
+
+The graceful `session.active.stop` and forced `session.active.terminate` paths
+both suspend the queue, cancel owned checks, collect fork and startup work,
+and release the lease before reporting success. A forced request can supersede
+a pending graceful close. If collection fails, the controller retains its
+lease and the picker can retry. A repeat after success returns the retired
+epoch. Explicit resume creates a fresh controller from saved history.
 
 The broker runs once per Neovim process, inside the shared Forge host. `client.lua` owns the JSONL connection to that host. Session-scoped requests and events carry a session ID, so sessions run concurrently and there is no globally active session. Listing and previewing saved sessions use shared host services instead. A preview names only the timeline to read and does not resolve a controller for either the caller or the highlighted session. On the Lua side, `session.lua` keeps each session's transcript buffer, composer, windows, and subscriptions in `harness_by_id`.
 

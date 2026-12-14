@@ -110,6 +110,33 @@ async fn thread_rename_requires_acp_title_support() {
     }
 }
 
+/// Terminating one ACP binding leaves its sibling connection able to accept prompts.
+#[tokio::test]
+async fn terminating_a_binding_preserves_the_sibling_agent() {
+    use forge_provider_api::provider::Provider;
+
+    let (fixture, provider, mut sibling) = provider_fixture("ok", "").await;
+    let mut stopped_request = resume_request(&fixture, "stopped-owner");
+    stopped_request.history = forge_provider_api::SessionHistory::Durable {
+        resume: Some("stopped".to_owned().try_into().unwrap()),
+    };
+    let stopped = provider
+        .thread_open(operation_context(), stopped_request)
+        .await
+        .unwrap();
+
+    provider
+        .thread_terminate(operation_context(), &stopped.binding.id)
+        .await
+        .unwrap();
+    send_instruction_fixture_prompt(&provider, &mut sibling, "sibling still responds").await;
+    provider
+        .thread_close(operation_context(), &sibling.binding.id)
+        .await
+        .unwrap();
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// Build an ordinary prompt with a tracked input and the fixture host callbacks.
 fn fixture_prompt(
     opened: &forge_provider_api::OpenedSession,

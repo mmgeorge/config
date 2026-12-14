@@ -546,6 +546,13 @@ pub struct MessageAddress {
     pub(super) durable_predecessor: Option<MessagePredecessor>,
 }
 
+/// Outstanding work captured at message admission or response classification.
+#[derive(Default)]
+pub struct ResponseDependencies {
+    pub checks: Vec<String>,
+    pub awaiting_child: bool,
+}
+
 impl MessageAddress {
     /// Create the original native address before admission determines its predecessor.
     pub fn new(turn: forge_provider_api::TurnAddress, item: forge_provider_api::ItemId) -> Self {
@@ -1990,7 +1997,16 @@ impl Exchange {
                     edit.apply_tool(&call, event, now_ms, |_, _| Ok(()))
                 } else {
                     let owner = MessageAddress::new(turn, item_id.clone());
-                    edit.apply_message(&owner, event, now_ms, pending_check_results, |_, _| Ok(()))
+                    edit.apply_message(
+                        &owner,
+                        event,
+                        now_ms,
+                        ResponseDependencies {
+                            checks: pending_check_results,
+                            awaiting_child: false,
+                        },
+                        |_, _| Ok(()),
+                    )
                 }
             }
             ProviderEvent::Provider { .. }
@@ -2005,11 +2021,10 @@ impl Exchange {
         address: &MessageAddress,
         event: &forge_provider_api::ItemEvent,
         now_ms: i64,
-        pending_checks: Vec<String>,
+        dependencies: ResponseDependencies,
         save: impl FnOnce(&Exchange, &MessageChange) -> crate::error::Result<(), E>,
     ) -> crate::error::Result<ExchangeChange, E> {
-        let Some((edit, undo)) =
-            super::message::stage(self, address, event, now_ms, pending_checks)?
+        let Some((edit, undo)) = super::message::stage(self, address, event, now_ms, dependencies)?
         else {
             return Ok(ExchangeChange::Unchanged);
         };

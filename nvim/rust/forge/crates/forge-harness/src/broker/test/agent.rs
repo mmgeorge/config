@@ -725,7 +725,7 @@ async fn interrupt_all_retries_every_child_cleanup_after_one_fails() -> Result<(
     assert!(interrupted.is_err(), "the failed cleanup must be reported");
     assert!(
         broker.agent_coordinator.cleanup_task(&ordered[0]).is_some(),
-        "the failed cleanup remains retryable"
+        "an adapter shutdown failure remains retryable"
     );
     assert!(
         broker.agent_coordinator.cleanup_task(&ordered[1]).is_none(),
@@ -735,19 +735,24 @@ async fn interrupt_all_retries_every_child_cleanup_after_one_fails() -> Result<(
         broker.agent_coordinator.resolve(&ordered[1])?.state,
         crate::agent::AgentState::Ready
     );
-    // A successful retry clears only the collection obligation.
-    let collected = broker
-        .store
-        .list_agent_task(&broker.session.id)?
-        .into_iter()
+    // Cleanup diagnostics do not replace either assignment's original failure.
+    let collected = broker.store.list_agent_task(&broker.session.id)?;
+    for agent_id in &ordered {
+        let task = collected
+            .iter()
+            .find(|task| task.agent_id == *agent_id)
+            .context("collected child task retained")?;
+        assert_eq!(task.error.as_deref(), Some("provider failed"));
+        assert_eq!(task.state, ExchangeState::Failed);
+    }
+    let exchange = collected
+        .iter()
         .find(|task| task.agent_id == ordered[1])
-        .context("collected child task retained")?;
-    assert_eq!(collected.error.as_deref(), Some("provider failed"));
-    assert_eq!(collected.state, ExchangeState::Failed);
+        .context("second child task retained")?;
     assert_eq!(
         broker
             .store
-            .load_exchange(&collected.id)?
+            .load_exchange(&exchange.id)?
             .context("collected child exchange retained")?
             .finalization_error,
         None

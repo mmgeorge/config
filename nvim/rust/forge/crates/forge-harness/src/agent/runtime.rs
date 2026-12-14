@@ -47,10 +47,9 @@ impl AgentRuntime {
     /// Forward owned observations through shutdown before reporting the child's completion.
     ///
     /// Every admitted task reports exactly one completion. A task that ends before repository
-    /// admission acquired no provider resources and completes with nothing to collect; once
-    /// admission succeeds, every failure still runs provider shutdown and collection, so an early
-    /// error can neither leak a provider nor be mistaken for a cleanup failure. The returned error
-    /// reports only a failure to deliver that completion, or a request with no child owner.
+    /// admission acquired no provider resources and completes with nothing to collect. After
+    /// admission, the runtime retains cleanup state until owner retirement and adapter shutdown
+    /// both succeed. Assignment failures and cleanup diagnostics remain separately reportable.
     pub async fn run(mut self) -> Result<()> {
         let owner = self.request.owner()?;
         crate::error::ensure!(
@@ -326,9 +325,21 @@ impl AgentRuntime {
                         return None;
                     };
                     initial_failure = Some(first);
-                    // Closing a joined driver can return its original observation failure once.
-                    // Recheck all owners before deciding that the child still holds a slot.
-                    self.collect_child().await.err()
+                    // Termination targets only the failed worker. A joined driver can
+                    // still report an observation failure after releasing its binding.
+                    let termination =
+                        match self.execution_registry.terminate_confirmed(&owner).await {
+                            Ok(diagnostic) => {
+                                if let Some(error) = diagnostic {
+                                    retain_observation_failure(&mut initial_failure, error.into());
+                                }
+                                Ok(())
+                            }
+                            Err(error) => Err(crate::HarnessError::from(error)
+                                .context("Forced child termination failed")),
+                        };
+                    crate::HarnessError::collect_failures([termination, self.collect_child().await])
+                        .err()
                 })
                 .await;
             let drain_error = events.drain(&self, &owner).await.err();

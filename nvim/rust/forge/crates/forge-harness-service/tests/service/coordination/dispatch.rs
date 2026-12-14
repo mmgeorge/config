@@ -284,3 +284,55 @@ async fn collected_child_observation_failure_releases_its_execution_slot() -> Re
     assert_eq!(tasks[0].state, ExchangeState::Failed);
     test.shutdown().await
 }
+
+/// An uncollected child keeps the session available for a second termination request.
+#[tokio::test(start_paused = true)]
+async fn termination_retries_a_child_whose_adapter_could_not_shut_down() -> Result<()> {
+    use forge_harness::protocol::session::TerminateSession;
+    use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut test = open(Test::new(), 1).await?;
+    let (native, _requests) = recording_provider(descriptor());
+    let ready = Arc::new(AtomicBool::new(false));
+    let may_close = ready.clone();
+    test.providers.child(native.with_shutdown(move || {
+        let collected = may_close.load(Ordering::SeqCst);
+        async move {
+            if !collected {
+                return Err(ProviderError::failure(
+                    ProviderOperation::Shutdown,
+                    ProviderFailureKind::Transport,
+                ));
+            }
+            Ok(())
+        }
+    }));
+    let session = Some(test.session.as_str());
+    test.client.rpc(session, assignment("retained")).await?;
+    let tasks = wait_for_children(&test.store, &test.session, 1).await?;
+    assert_eq!(tasks[0].state, ExchangeState::Failed);
+    let error = test
+        .client
+        .rpc(session, TerminateSession {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            forge_harness::HarnessError::ProviderError(cause)
+                if matches!(cause.as_ref(), ProviderError::Failure { failure, .. }
+                    if failure.operation() == ProviderOperation::Shutdown
+                        && failure.kind() == ProviderFailureKind::Transport)
+        ),
+        "{error:?}"
+    );
+    ready.store(true, Ordering::SeqCst);
+    let stopped = test.client.rpc(session, TerminateSession {}).await?;
+    assert_eq!(stopped.stopped, test.session);
+    assert_eq!(
+        test.store.list_agent_task(&test.session)?[0].error,
+        tasks[0].error
+    );
+    test.shutdown().await
+}

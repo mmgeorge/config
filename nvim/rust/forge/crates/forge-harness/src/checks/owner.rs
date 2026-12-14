@@ -241,33 +241,6 @@ pub(crate) struct CheckOwnerCompletion {
 
 /// Share the current generation of tool admissions between delivery and response presentation.
 impl CheckSupervisor {
-    /// Capture result dependencies before admitting an assistant message or its final role.
-    pub(crate) fn pending_response_checks(
-        &self,
-        exchange: &crate::exchange::Exchange,
-        event: &forge_provider_api::ProviderEvent,
-    ) -> crate::error::Result<Vec<String>> {
-        use forge_provider_api::{
-            AgentMessageRole, ItemEvent, ItemStart, MessageClassification, MessageItemEvent,
-            ProviderEvent,
-        };
-        if !matches!(
-            event,
-            ProviderEvent::Item {
-                event: ItemEvent::Started(ItemStart::AgentMessage(_))
-                    | ItemEvent::Message {
-                        event: MessageItemEvent::Classified(MessageClassification::Known(
-                            AgentMessageRole::Response
-                        ))
-                    },
-                ..
-            }
-        ) {
-            return Ok(Vec::new());
-        }
-        self.pending_exchange_checks(exchange)
-    }
-
     /// Get admitted checks whose complete results have not reached their exchange.
     pub(crate) fn pending_exchange_checks(
         &self,

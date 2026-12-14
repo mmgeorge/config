@@ -647,7 +647,12 @@ impl SessionRuntime {
         let _activity = self.admit().await?;
         let policy = forge_protocol::contract::method_policy(&request.method)
             .context("unknown Forge method")?;
-        if policy.ownership != Ownership::Required || request.method == "session.active.stop" {
+        if policy.ownership != Ownership::Required
+            || matches!(
+                request.method.as_str(),
+                "session.active.stop" | "session.active.terminate"
+            )
+        {
             return Ok(None);
         }
         let session_id = session_id.context("an explicit session_id is required")?;
@@ -1290,6 +1295,10 @@ struct SessionController {
     input_stopping: AtomicBool,
     /// Serialize shutdown of this controller with deletion and other stop requests.
     stop_request: Mutex<()>,
+    /// Escalate shutdown of this controller without touching another runtime epoch.
+    termination: tokio_util::sync::CancellationToken,
+    /// Notify the caller when collection stops making progress and needs an explicit retry.
+    shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
     /// Ready is terminal for this session's native fork. Ordinary input reads it without the broker.
     provider_fork_ready: AtomicBool,
     /// Name the automatic plan acceptance whose stop was last reported, so input admission
@@ -1455,6 +1464,8 @@ impl SessionController {
             input_task: Mutex::new(None),
             input_stopping: AtomicBool::new(false),
             stop_request: Mutex::new(()),
+            termination: tokio_util::sync::CancellationToken::new(),
+            shutdown_failure: tokio::sync::watch::Sender::new(None),
             provider_fork_ready: AtomicBool::new(matches!(
                 broker.provider_fork_state(),
                 ProviderForkState::Ready
@@ -1484,6 +1495,8 @@ impl SessionController {
             controller.broker.clone(),
             controller.observer.session_id().to_owned(),
             crate::exchange::OwnerServices {
+                termination: controller.termination.clone(),
+                shutdown_failure: controller.shutdown_failure.clone(),
                 provider_lifecycle: controller.provider_lifecycle(),
                 publications: controller.publications.clone(),
                 input: controller.coordinator.submissions.clone(),
@@ -1729,11 +1742,18 @@ impl SessionController {
     async fn finish_exchange_owner(&self) -> Result<()> {
         let mut task = self.exchange_task.lock().await;
         if let Some(pending) = task.as_mut() {
+            let mut failures = self.shutdown_failure.subscribe();
             self.exchange_owner.close().await;
-            pending
-                .await
-                .context("exchange owner failed during shutdown")?;
-            task.take();
+            tokio::select! {
+                result = &mut *pending => {
+                    task.take();
+                    result.context("exchange owner failed during shutdown")?;
+                }
+                _ = failures.changed() => {
+                    let failure = failures.borrow_and_update().clone();
+                    return Err(crate::HarnessError::Rejected(failure.context("session shutdown lost its result")?));
+                }
+            }
         }
         Ok(())
     }
@@ -2847,9 +2867,13 @@ async fn dispatch_session(
             .await
             .map(|_| None);
     }
-    if method == RuntimeMethod::SessionStop {
+    if matches!(
+        method,
+        RuntimeMethod::SessionStop | RuntimeMethod::SessionTerminate
+    ) {
         return Box::pin(stop_session::respond(
             &registry,
+            method == RuntimeMethod::SessionTerminate,
             &session_id,
             request.id,
             message_sink,

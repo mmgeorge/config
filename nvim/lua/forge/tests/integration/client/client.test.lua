@@ -420,4 +420,31 @@ T["command_reconciliation"] = function()
   assert(raced == 1 and broker:subscriber_count() == 0)
 end
 
+T["active_terminate_invalidates_the_matching_session_snapshot"] = function()
+  local client = require("forge.client")
+  local host
+  local request_seen
+  local cached = {
+    session = { id = "terminated-session" },
+    runtime_epoch = "epoch-a",
+  }
+  host = mock_host(function(request)
+    request_seen = request
+    client._client.snapshot = cached
+    client._client.snapshot_by_id["terminated-session"] = cached
+    host.emit({ id = request.id, result = { stopped = request.session_id, runtime_epoch = "epoch-a" } })
+  end)
+  local completion
+  require("forge.rpc").active.terminate("terminated-session", {}, function(result, failure)
+    completion = { result = result, failure = failure }
+  end)
+  wait_until(function() return completion ~= nil end, "termination response did not reach its callback")
+  eq(request_seen.method, "session.active.terminate")
+  eq(request_seen.session_id, "terminated-session")
+  eq(completion.failure, nil)
+  eq(completion.result, { stopped = "terminated-session", runtime_epoch = "epoch-a" })
+  eq(client._client.snapshot, nil)
+  eq(client._client.snapshot_by_id["terminated-session"], nil)
+end
+
 return T

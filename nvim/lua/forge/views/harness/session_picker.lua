@@ -152,12 +152,12 @@ local load_session_list
 
 ---@param instance table
 ---@param entry? table
-local function stop_session(instance, entry)
+local function terminate_session(instance, entry)
   if active ~= instance or not entry or entry.active ~= true or stopping[entry.id] then return end
   local session_id = entry.id
   local host_generation = client.host_get_generation()
   stopping[session_id] = true
-  rpc.active.stop(session_id, {}, function(result, failure)
+  rpc.active.terminate(session_id, {}, function(result, failure)
     stopping[session_id] = nil
     if host_generation ~= client.host_get_generation() then return end
     if failure or not result or result.stopped ~= session_id then
@@ -311,9 +311,9 @@ build_spec = function(instance)
   }
   if instance.manage_sessions then
     row_action_list[#row_action_list + 1] = {
-      id = "stop", key = "S", label = "stop", show_hint = "after_help",
-      desc = "Stop selected active session",
-      callback = function(context) stop_session(instance, context.option and context.option.value) end,
+      id = "terminate", key = "S", label = "terminate", show_hint = "after_help",
+      desc = "Terminate selected active session",
+      callback = function(context) terminate_session(instance, context.option and context.option.value) end,
     }
   end
   for _, scope in ipairs({ "repo", "all" }) do

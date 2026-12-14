@@ -131,6 +131,38 @@ async fn messages_stay_with_their_assignment_and_replay_once() -> Result<()> {
     test.shutdown().await
 }
 
+#[tokio::test]
+async fn termination_collects_the_active_child_and_cancels_queued_work() -> Result<()> {
+    let mut test = open(Test::new(), 1).await?;
+    let session = Some(test.session.as_str());
+    let mut arrivals = test.providers.hold_children();
+    let first = test.client.rpc(session, assignment("active")).await?;
+    let running = arrivals.recv().await.context("child did not start")?;
+    test.client
+        .rpc(
+            session,
+            FollowUp::new("next", &first.agent.id, "Stay queued"),
+        )
+        .await?;
+    test.client.rpc(session, assignment("queued")).await?;
+    test.client
+        .rpc(
+            session,
+            forge_harness::protocol::session::TerminateSession {},
+        )
+        .await?;
+    let tasks = test.store.list_agent_task(&test.session)?;
+    assert_eq!(tasks.len(), 3);
+    assert!(
+        tasks
+            .iter()
+            .all(|task| task.state == ExchangeState::Cancelled)
+    );
+    assert_eq!(running.control.submitted_inputs(&running.thread).len(), 1);
+    assert!(arrivals.try_recv().is_err());
+    test.shutdown().await
+}
+
 /// A full queue cannot start its next child until a slot opens. Interrupt only the selected task.
 #[tokio::test]
 async fn interrupted_children_release_capacity_and_accept_explicit_followups() -> Result<()> {

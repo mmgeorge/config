@@ -2290,7 +2290,7 @@ local function gutter_transcript()
     transcript = { document = document, revision = 0, block = { { id = "diff", text = source, metadata = metadata } } },
     status = { document = document .. ":status", revision = 0, block = {} },
   })
-  assert(presentation.ready)
+  wait_until(function() return presentation.ready end, "gutter presentation did not finish opening")
   editor.prior_copy_count = 0
   vim.keymap.set("x", "<Space>l", function() editor.prior_copy_count = editor.prior_copy_count + 1 end,
     { buffer = state.transcript_buf })
@@ -3458,6 +3458,7 @@ local function session_tabs()
   local workspace_path = vim.fn.getcwd()
   local deleted_by_id = {}
   local document_request_by_session = {}
+  local termination = { requests = {}, fail_next = false }
   local failures = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
 
   ---@param session_id string
@@ -3486,7 +3487,12 @@ local function session_tabs()
   host:handle(rpc.session.list, function(request)
     local result = {}
     for _, session_id in ipairs(listed_id_list) do
-      if not deleted_by_id[session_id] then result[#result + 1] = session_record(session_id) end
+      if not deleted_by_id[session_id] then
+        local entry = session_record(session_id)
+        local view = navigation._registry_for_test()[session_id]
+        entry.active = view ~= nil and view.host_error == nil
+        result[#result + 1] = entry
+      end
     end
     reply(request, result)
   end)
@@ -3506,6 +3512,15 @@ local function session_tabs()
   end)
   host:handle(rpc.active.state_get, function(request)
     reply(request, { session = session_record(request.spec.session_id) })
+  end)
+  host:handle(rpc.active.terminate, function(request)
+    termination.requests[#termination.requests + 1] = request.spec
+    if termination.fail_next then
+      termination.fail_next = false
+      request:fail("mock termination failure", { code = "shutdown_failed" })
+    else
+      reply(request, { stopped = request.spec.session_id, runtime_epoch = "retired" })
+    end
   end)
   host:handle(rpc.text_initialize, function(request)
     reply(request, { profile = request.spec.params.profile, profile_revision = 1 })
@@ -3569,6 +3584,7 @@ local function session_tabs()
   return {
     create = create_session, action = picker_action, registry = navigation._registry_for_test(),
     deleted = deleted_by_id, requests = document_request_by_session, failures = failures,
+    termination = termination,
     controller = controller, session = session, picker = picker, host = host,
   }
 end
@@ -3595,6 +3611,39 @@ T["session_picker_tabs"] = function()
     "a tab label still names the deleted session")
   tabs.picker.close(true)
   tabs.failures:assert_none()
+end
+
+T["session_picker_termination_failure_can_be_retried"] = function()
+  local tabs = session_tabs()
+  local alpha = tabs.create("alpha")
+  local bravo = tabs.create("bravo")
+  local bravo_tab = bravo.timeline_tab
+  tabs.termination.fail_next = true
+
+  tabs.action(alpha, "bravo", "S", "n")
+  wait_until(function() return #tabs.termination.requests == 1 and #tabs.failures > 0 end,
+    "session termination failure was not reported")
+  eq(tabs.termination.requests[1].method, "session.active.terminate")
+  eq(tabs.termination.requests[1].session_id, "bravo")
+  assert(vim.api.nvim_tabpage_is_valid(bravo_tab), "failed termination closed the session tab")
+  assert(tabs.registry.bravo == bravo, "failed termination discarded the session view")
+  assert(tabs.picker.is_open("sessions"), "failed termination closed the picker")
+  eq(tabs.failures:messages(), { "mock termination failure" })
+
+  tabs.picker.close(true)
+  tabs.action(alpha, "bravo", "S", "n")
+  wait_until(function() return #tabs.termination.requests == 2
+      and not vim.api.nvim_tabpage_is_valid(bravo_tab) end,
+    "a second termination did not close the selected session")
+  eq(tabs.termination.requests[2].method, "session.active.terminate")
+  eq(tabs.termination.requests[2].session_id, "bravo")
+  eq(bravo.timeline_tab, nil)
+  eq(bravo.transcript_win, nil)
+  eq(bravo.composer_win, nil)
+  eq(bravo.host_error, "Session stopped")
+  assert(tabs.registry.bravo == bravo, "termination discarded the composer needed for resume")
+  assert(vim.api.nvim_buf_is_valid(bravo.composer_buf), "termination deleted the composer buffer")
+  eq(tabs.failures:messages(), { "mock termination failure" })
 end
 
 T["retained_session_replaces_current_tab_with_draft_intact"] = function()

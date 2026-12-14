@@ -390,6 +390,7 @@ local M = {}
 ---@alias ForgeActiveRename {session_id:string, name:string, expected_name?:string}
 ---@alias ForgeActiveHealth {session_id:string, responsive:boolean}
 ---@alias ForgeActiveStopped {stopped:string, runtime_epoch:string}
+---@alias ForgeActiveTerminated ForgeActiveStopped
 ---@alias ForgeActiveTuiTest {tui_test:boolean}
 ---@alias ForgeActiveCancel {operation_id?:string, restore_prompt_if_no_output?:boolean}
 ---@alias ForgeActiveInterruptResult {outcome:ForgeActiveOutcome}
@@ -595,6 +596,9 @@ M.state_get = bind("session.active.state.get")
 
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeActiveStopped?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.stop = bind("session.active.stop")
+
+---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeActiveTerminated?, failure: string?, detail: ForgeRpcError?), progress?: function)
+M.terminate = bind("session.active.terminate")
 
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeHarnessActiveTask?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.task_get = bind("session.active.task.get")

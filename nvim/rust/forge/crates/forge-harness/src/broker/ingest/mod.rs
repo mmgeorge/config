@@ -25,7 +25,7 @@ struct IngestionContext<'a> {
     start: TurnStartInputs<'a>,
     pending_message_ids: &'a [String],
     access_label: Option<&'a str>,
-    pending_checks: Vec<String>,
+    dependencies: forge_exchange::ResponseDependencies,
     observed_at_ms: i64,
     activity_at: std::time::Instant,
 }
@@ -80,7 +80,7 @@ fn ingest(
                     &MessageAddress::new(address.clone(), item_id.clone()),
                     event,
                     now,
-                    context.pending_checks,
+                    context.dependencies,
                     |source, edit| store.save_message(source, edit),
                 )?
             }

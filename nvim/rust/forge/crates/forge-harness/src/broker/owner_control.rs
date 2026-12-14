@@ -7,9 +7,51 @@ use crate::exchange::command::CancellationOutcome;
 /// Capture a child provider and any previously retained cleanup obligation.
 pub(crate) struct ChildStopTarget {
     pub(crate) owner: crate::provider::ThreadOwner,
-    pub(crate) provider: Arc<Provider>,
-    pub(crate) engine: Option<Arc<crate::provider::session_execution::SessionExecution>>,
+    execution_owner: crate::provider::ThreadOwner,
+    provider: Arc<Provider>,
+    registry: Option<Arc<crate::provider::session_execution::SessionExecutionRegistry>>,
     pub(crate) retry_task: Option<String>,
+}
+
+impl ChildStopTarget {
+    /// Terminate only this child's binding and retry any outstanding private cleanup.
+    pub(crate) async fn terminate(
+        &self,
+        permissions: &crate::provider::approval::PermissionCoordinator,
+    ) -> (Result<(), ProviderError>, Result<(), ProviderError>) {
+        let (native, approvals) = tokio::join!(
+            async {
+                if self.retry_task.is_some() {
+                    if let Some(registry) = &self.registry {
+                        registry.terminate(&self.execution_owner).await?;
+                    } else {
+                        self.provider
+                            .session_terminate_owner(&self.execution_owner)
+                            .await?;
+                    }
+                    self.provider.shutdown().await?;
+                } else {
+                    if let Some(registry) = &self.registry
+                        && let Some(engine) = registry.existing_owner(&self.execution_owner)?
+                    {
+                        engine.begin_forced_stop();
+                    }
+                    self.provider
+                        .session_terminate_native(&self.execution_owner)
+                        .await?;
+                }
+                Ok(())
+            },
+            permissions.cancel_owner(&self.execution_owner, None)
+        );
+        let approvals = approvals.map_err(|error| {
+            crate::provider::lifecycle_error::classify(
+                forge_provider_api::ProviderOperation::ThreadClose,
+                error,
+            )
+        });
+        (native, approvals)
+    }
 }
 
 /// Capture the root exchange selected when an owner control command begins.
@@ -654,14 +696,12 @@ impl HarnessBroker {
                     self.session.id.clone().into(),
                     crate::provider::AgentId::new(agent.clone())?,
                 )?;
-                let engine = match self.child_execution_by_agent.get(agent) {
-                    Some(registry) => registry.existing_owner(&owner)?,
-                    None => None,
-                };
+                let execution_owner = self.managed_execution_owner(&owner);
                 Ok(ChildStopTarget {
                     owner,
+                    execution_owner,
                     provider: provider.clone(),
-                    engine,
+                    registry: self.child_execution_by_agent.get(agent).cloned(),
                     retry_task: self
                         .agent_coordinator
                         .cleanup_task(agent)

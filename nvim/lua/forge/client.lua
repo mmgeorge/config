@@ -795,7 +795,8 @@ local function host_dispatch_message(message, timing, replayed)
       message.error
     )
   else
-    if pending.method == "session.active.stop" and message.result then
+    if message.result
+      and (pending.method == "session.active.stop" or pending.method == "session.active.terminate") then
       local stopped_id = message.result.stopped
       local cached = stopped_id and client.snapshot_by_id[stopped_id]
       if stopped_id and (not cached or cached.runtime_epoch == message.result.runtime_epoch) then

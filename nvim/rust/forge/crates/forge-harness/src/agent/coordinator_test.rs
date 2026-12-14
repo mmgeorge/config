@@ -114,6 +114,39 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
     assert!(coordinator.hold_launches().is_err());
 }
 
+/// Name retained child cleanup in the check admission error and release it after collection.
+#[test]
+fn check_launch_hold_reports_retained_child_name_and_state() {
+    let coordinator = AgentCoordinator::new("root".into());
+    let work = admit(&coordinator, "cleanup", "worker");
+    coordinator
+        .settled(
+            &work.agent.id,
+            &work.task.id,
+            AgentSettlementDisposition::CleanupFailed,
+        )
+        .unwrap();
+    let mut retained_agent = work.agent.clone();
+    retained_agent.state = super::AgentState::Closing;
+    coordinator.retain(retained_agent, work.task.clone()).unwrap();
+
+    let Err(error) = coordinator.hold_launches() else {
+        panic!("checks cannot start while child cleanup is retained");
+    };
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("worker"), "{diagnostic}");
+    assert!(diagnostic.contains("Closing"), "{diagnostic}");
+
+    coordinator
+        .settled(
+            &work.agent.id,
+            &work.task.id,
+            AgentSettlementDisposition::Ready,
+        )
+        .unwrap();
+    assert!(coordinator.hold_launches().is_ok());
+}
+
 /// Send one interrupt request for `work` with the given source and captured target.
 async fn send_interrupt(
     coordinator: &AgentCoordinator,

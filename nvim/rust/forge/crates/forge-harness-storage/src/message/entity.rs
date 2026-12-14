@@ -167,10 +167,12 @@ impl MessageOwner<'_> {
             .map(|role| {
                 serde_json::to_string(&MessageContent::Agent {
                     classification: MessageClassification::Known(role),
+                    awaiting_child: edit.awaiting_child,
                 })
             })
             .transpose()?;
         let kind = match role {
+            Some(_) if edit.awaiting_child => Some(StateCode(TextKind::Commentary)),
             Some(AgentMessageRole::Commentary) => Some(StateCode(TextKind::Commentary)),
             Some(AgentMessageRole::Response) if edit.body.is_some() => {
                 Some(StateCode(TextKind::EarlierAnswer))

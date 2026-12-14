@@ -2309,7 +2309,6 @@ impl HarnessBroker {
                 },
                 operations: crate::checks::model_check_operations(
                     staged.exchange.check_setup.is_some(),
-                    self.agent_coordinator.active_count(),
                 ),
                 agent: self.agent_coordinator.clone(),
                 cancelled: self.turn_cancellation.subscribe(),

@@ -442,7 +442,7 @@ impl HarnessBroker {
         ))
     }
 
-    /// Settle a cancellation the exchange owner already collected, restoring an output-free prompt.
+    /// Settle owner-collected cancellation without requesting a native settlement ticket.
     ///
     /// The owner's collection stopped the native invocation, so a second cleanup would retire
     /// its reader early. Failure settlement therefore starts with that collection as its

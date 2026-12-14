@@ -348,7 +348,12 @@ impl HarnessBroker {
                     ProviderError::Interrupted
                 };
                 if matches!(stopped, ProviderError::Cancelled)
-                    && super::cancellation::restores_prompt(transaction)
+                    && (super::cancellation::restores_prompt(transaction)
+                        || (transaction.engine.forced_stop_requested()
+                            && matches!(
+                                transaction.collection,
+                                Some(ForegroundCollection::Cancel(_))
+                            )))
                 {
                     return self.settle_collected_cancellation(dispatch);
                 }

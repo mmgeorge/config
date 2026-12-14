@@ -531,12 +531,13 @@ impl ExchangeStop {
                     })
                     .transpose()?;
                 let children = self.intent.children();
-                let has_collection_work =
-                    matches!(foreground, TurnStatus::Running(_) | TurnStatus::Local)
-                        || self.invocation.is_some()
-                        || !checks.is_empty()
-                        || (matches!(children, ChildCollectionPolicy::Collect)
-                            && services.children.collection_count().has_work());
+                let has_collection_work = (matches!(self.id, TransitionIdentity::Shutdown(_))
+                    && services.termination.is_cancelled())
+                    || matches!(foreground, TurnStatus::Running(_) | TurnStatus::Local)
+                    || self.invocation.is_some()
+                    || !checks.is_empty()
+                    || (matches!(children, ChildCollectionPolicy::Collect)
+                        && services.children.collection_count().has_work());
                 if has_collection_work {
                     self.foreground_signals.push_back(
                         crate::broker::ForegroundSignal::CollectionStarted(match self.intent {
@@ -1487,7 +1488,6 @@ async fn collect_resources(
         Some(generation) => generation,
         None => services.observe_provider_generation().await,
     };
-    let _generation = generation;
     let session = services.observer.session_id();
     let owner = crate::provider::ThreadOwner::root(session);
     let approvals = if cancel_approvals {
@@ -1500,13 +1500,30 @@ async fn collect_resources(
         Ok(())
     };
     let native = async {
-        let Some(invocation) = invocation else {
+        // Closing a controller permanently retires its binding. An ordinary turn Stop
+        // still needs the provider's interrupt receipt so it can reuse that binding.
+        let shutdown = matches!(child_operation, Some(TransitionIdentity::Shutdown(_)));
+        let terminate = async {
+            if let Some(invocation) = &invocation {
+                invocation.engine.begin_forced_stop();
+            }
+            generation
+                .provider()
+                .session_terminate_native(&owner)
+                .await?;
+            Ok(())
+        };
+        let Some(invocation) = &invocation else {
+            if shutdown && services.termination.is_cancelled() {
+                return terminate.await;
+            }
             return Ok(());
         };
-        let collection = invocation
-            .engine
-            .collect_exchange(invocation.scope, invocation.input)
-            .await?;
+        let collection = tokio::select! {
+            biased;
+            _ = services.termination.cancelled(), if shutdown => return terminate.await,
+            result = invocation.engine.collect_exchange(invocation.scope.clone(), invocation.input) => result?,
+        };
         *invocation
             .collection
             .lock()

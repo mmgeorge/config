@@ -1218,7 +1218,7 @@ fn failed_native_echo_admission_restores_steering_and_source_order() -> forge_ex
             &owner,
             &event,
             4,
-            Vec::new(),
+            forge_exchange::ResponseDependencies::default(),
             |_, change| {
                 assert!(change.input.is_some());
                 Err(forge_exchange::ExchangeError::Rejected("rejected native input".into()))

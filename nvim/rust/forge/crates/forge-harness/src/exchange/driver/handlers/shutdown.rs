@@ -37,6 +37,7 @@ impl ExchangeDriver {
         for event in progress.events {
             let _ = retain_publication(event, None, services, session_id, step);
         }
+        let needs_retry = shutdown.as_ref().is_some_and(|owner| owner.needs_retry());
         if let Some(failure) = progress.failure {
             let reason = match failure {
                 TransitionFailure::Domain(error) => {
@@ -44,6 +45,9 @@ impl ExchangeDriver {
                 }
                 failure => failure.to_string(),
             };
+            if needs_retry {
+                services.shutdown_failure.send_replace(Some(reason.clone()));
+            }
             let event = forge_protocol::message::SessionEvent::new(
                 session_id.clone(),
                 forge_protocol::contract::SessionEventName::ProviderEvent,
@@ -55,6 +59,10 @@ impl ExchangeDriver {
             )
             .expect("provider diagnostic is serializable");
             let _ = retain_publication(event, None, services, session_id, step);
+        } else if needs_retry {
+            services.shutdown_failure.send_replace(Some(
+                "Session work was collected but shutdown still needs to commit. Retry session termination.".into()
+            ));
         }
         WakeEnd::Finished
     }

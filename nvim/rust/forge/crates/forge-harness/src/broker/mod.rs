@@ -4047,8 +4047,8 @@ impl HarnessBroker {
                 self.session.name.clone_from(&renamed.name);
                 encode_reply(id, (renamed, Vec::new()))
             }
-            RuntimeMethod::SessionStop => crate::error::bail!(
-                "session.active.stop must route through the process-wide session coordinator"
+            RuntimeMethod::SessionStop | RuntimeMethod::SessionTerminate => crate::error::bail!(
+                "session retirement must route through the process-wide session coordinator"
             ),
             RuntimeMethod::SessionFork => crate::error::bail!(
                 "session.fork must route through the process-wide session coordinator"
@@ -4955,7 +4955,7 @@ impl HarnessBroker {
         })
     }
 
-    /// Retry a flagged child's retained process cleanup and release its execution on success.
+    /// Retry a flagged child's scoped native termination and release its execution on success.
     async fn retry_managed_agent_cleanup(&mut self, agent: Agent) -> Result<()> {
         let owner = crate::provider::ThreadOwner::new(
             (self.session.id.clone()).into(),
@@ -4969,13 +4969,31 @@ impl HarnessBroker {
                 .cloned()
                 .context("child cleanup obligation has no retained provider adapter")?;
             let execution_owner = self.managed_execution_owner(&owner);
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                provider.session_close_owner(&execution_owner).await?;
-                provider.shutdown().await
+            let registry = self.child_execution_by_agent.get(&agent.id).cloned();
+            let termination = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                match registry {
+                    Some(registry) => registry.terminate_confirmed(&execution_owner).await,
+                    None => {
+                        provider.session_terminate_owner(&execution_owner).await?;
+                        Ok(None)
+                    }
+                }
             })
             .await
-            .context("child cleanup retry exceeded 30 seconds")??;
+            .context("child termination retry exceeded 30 seconds")??;
+            let shutdown =
+                tokio::time::timeout(std::time::Duration::from_secs(30), provider.shutdown())
+                    .await
+                    .map_err(|error| {
+                        crate::HarnessError::from(error)
+                            .context("child adapter shutdown retry exceeded 30 seconds")
+                    })
+                    .and_then(|result| result.map_err(Into::into));
+            shutdown?;
             self.release_child_cleanup(agent, task)?;
+            if let Some(diagnostic) = termination {
+                return Err(diagnostic.into());
+            }
         }
         Ok(())
     }

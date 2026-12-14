@@ -1578,33 +1578,8 @@ async fn collect_failed_foreground(
                     futures_util::future::join_all(children.into_iter().map(|child| {
                         let permissions = permissions.clone();
                         async move {
-                            let crate::broker::ChildStopTarget {
-                                owner,
-                                provider,
-                                engine,
-                                retry_task,
-                            } = child;
-                            if let Some(engine) = engine {
-                                engine.begin_forced_stop();
-                            }
-                            let (native, approvals) = tokio::join!(
-                                async {
-                                    provider.session_terminate_native(&owner).await?;
-                                    if retry_task.is_some() {
-                                        provider.session_close_owner(&owner).await?;
-                                        provider.shutdown().await?;
-                                    }
-                                    Ok::<_, crate::provider::ProviderError>(())
-                                },
-                                permissions.cancel_owner(&owner, None)
-                            );
-                            let approvals = approvals.map_err(|error| {
-                                crate::provider::lifecycle_error::classify(
-                                    forge_provider_api::ProviderOperation::ThreadClose,
-                                    error,
-                                )
-                            });
-                            (owner, retry_task, native, approvals)
+                            let (native, approvals) = child.terminate(&permissions).await;
+                            (child.owner, child.retry_task, native, approvals)
                         }
                     }));
                 let terminated = tokio::time::timeout(STOP_TERMINATION_DEADLINE, async {

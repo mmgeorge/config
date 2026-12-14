@@ -192,6 +192,11 @@ Wire version 67 adds the control request `session.active.stop`. The request enve
 names the target session. The response reports its ID as `stopped` and the
 retired owner's `runtime_epoch` after cleanup releases the lease.
 
+Wire version 78 adds `session.active.terminate` with the same session address
+and response as `session.active.stop`. It forces collection of the selected
+session and its managed children. Both requests bypass ordinary owner admission
+so cleanup can be retried while the controller rejects new input.
+
 Wire version 68 adds `session.usage.tokens.get`. The response groups input and
 output token counts under `total`, `main`, and `subagents`. Counts are decimal
 strings to preserve integer precision, and a partial measurement omits `count`

@@ -139,12 +139,12 @@ impl<'a> ExchangeEdit<'a> {
         address: &MessageAddress,
         event: &ItemEvent,
         now_ms: i64,
-        pending_checks: Vec<String>,
+        dependencies: crate::ResponseDependencies,
         save: impl FnOnce(&Exchange, &MessageChange) -> Result<(), E>,
     ) -> Result<ExchangeChange, E> {
         self.validate(address.turn())?;
         self.record
-            .apply_message(address, event, now_ms, pending_checks, save)
+            .apply_message(address, event, now_ms, dependencies, save)
     }
 
     /// Commit one tool transition under the bound invocation.

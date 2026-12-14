@@ -73,6 +73,7 @@ pub struct StreamingMessageFinish {
     pub body: Option<String>,
     pub append_sequence: u64,
     pub settled_role: Option<AgentMessageRole>,
+    pub awaiting_child: bool,
     visible: bool,
     layout_changed: bool,
 }
@@ -520,6 +521,7 @@ impl Turn {
                     .then(|| message.text().to_owned()),
                 append_sequence: message.append_sequence,
                 settled_role,
+                awaiting_child: message.awaits_child(),
                 visible: message.has_visible_text,
                 layout_changed: message.has_visible_text
                     && (settled_role.is_some()
@@ -739,6 +741,16 @@ impl Turn {
         self.message_by_provider
             .get(item_id)
             .map(|&index| &self.message[index])
+    }
+
+    /// Tie interim parent prose to its original admission even after the child settles.
+    pub(crate) fn mark_awaiting_child(&mut self, item_id: &forge_provider_api::ItemId) {
+        let index = self.message_by_provider[item_id];
+        if let super::message::MessageContent::Agent { awaiting_child, .. } =
+            &mut self.message[index].content
+        {
+            *awaiting_child = true;
+        }
     }
 
     /// Extend a projected native item at the prefix already accepted by the exchange owner.
@@ -1063,6 +1075,7 @@ impl Turn {
                     self.message[index].content,
                     super::message::MessageContent::Agent {
                         classification: forge_provider_api::MessageClassification::Unclassified,
+                        ..
                     }
                 )
             })
@@ -1083,9 +1096,11 @@ impl Turn {
             self.message[index].state = MessageState::Streaming;
         }
         for index in undo.unclassified {
-            self.message[index].content = super::message::MessageContent::Agent {
-                classification: forge_provider_api::MessageClassification::Unclassified,
-            };
+            if let super::message::MessageContent::Agent { classification, .. } =
+                &mut self.message[index].content
+            {
+                *classification = MessageClassification::Unclassified;
+            }
         }
         self.streaming_message = undo.streaming;
     }
@@ -1111,6 +1126,7 @@ fn settled_message_role(
         message.content,
         super::message::MessageContent::Agent {
             classification: MessageClassification::Unclassified,
+            ..
         }
     ) {
         Some(std::mem::replace(pending, AgentMessageRole::Commentary))
@@ -1120,10 +1136,10 @@ fn settled_message_role(
 }
 
 fn finish_streaming_message(message: &mut Message, role: Option<AgentMessageRole>) {
-    if let Some(role) = role {
-        message.content = super::message::MessageContent::Agent {
-            classification: MessageClassification::Known(role),
-        };
+    if let Some(role) = role
+        && let super::message::MessageContent::Agent { classification, .. } = &mut message.content
+    {
+        *classification = MessageClassification::Known(role);
     }
     message.state = MessageState::Interrupted;
 }
@@ -1194,9 +1210,11 @@ impl TryFrom<TurnWire> for Turn {
                 (
                     MessageContent::Agent {
                         classification: before,
+                        ..
                     },
                     MessageContent::Agent {
                         classification: after,
+                        ..
                     },
                 ) => {
                     *before == forge_provider_api::MessageClassification::Unclassified

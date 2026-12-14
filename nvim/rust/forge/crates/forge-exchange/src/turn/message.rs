@@ -55,6 +55,9 @@ pub enum MessageContent {
     },
     Agent {
         classification: MessageClassification,
+        /// The parent still owed a synthesis of delegated results when this prose arrived.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        awaiting_child: bool,
     },
     Reasoning {
         kind: ReasoningKind,
@@ -297,6 +300,7 @@ impl Message {
             } => {
                 let MessageContent::Agent {
                     classification: current,
+                    ..
                 } = &mut self.content
                 else {
                     return Err(protocol());
@@ -380,6 +384,7 @@ impl Message {
             ItemStart::AgentMessage(start) => Ok((
                 MessageContent::Agent {
                     classification: start.classification,
+                    awaiting_child: false,
                 },
                 &start.text,
             )),
@@ -402,9 +407,11 @@ impl Message {
             MessageContent::User { .. } => MessageKind::User,
             MessageContent::Agent {
                 classification: MessageClassification::Unclassified,
+                ..
             } => MessageKind::Unknown,
             MessageContent::Agent {
                 classification: MessageClassification::Known(_),
+                ..
             } => MessageKind::Assistant,
             MessageContent::Reasoning {
                 kind: ReasoningKind::Full,
@@ -425,14 +432,31 @@ impl Message {
             MessageContent::Agent { .. } | MessageContent::Reasoning { .. } => None,
         }
     }
+    /// Keep native response evidence while presenting an interim answer as commentary.
+    pub fn awaits_child(&self) -> bool {
+        matches!(
+            self.content,
+            MessageContent::Agent {
+                awaiting_child: true,
+                ..
+            }
+        )
+    }
+
     /// Get the optional prose role without guessing a reasoning or user role.
     pub fn role(&self) -> Option<AgentMessageRole> {
         match &self.content {
             MessageContent::Agent {
                 classification: MessageClassification::Known(role),
-            } => Some(*role),
+                ..
+            } => Some(if self.awaits_child() {
+                AgentMessageRole::Commentary
+            } else {
+                *role
+            }),
             MessageContent::Agent {
                 classification: MessageClassification::Unclassified,
+                ..
             }
             | MessageContent::User { .. }
             | MessageContent::Reasoning { .. } => None,
@@ -448,7 +472,7 @@ impl Message {
     /// Get prose classification while retaining absence for non-prose content.
     pub fn classification(&self) -> MessageClassification {
         match self.content {
-            MessageContent::Agent { classification } => classification,
+            MessageContent::Agent { classification, .. } => classification,
             MessageContent::User { .. } | MessageContent::Reasoning { .. } => {
                 MessageClassification::Unclassified
             }
@@ -461,13 +485,22 @@ impl Message {
             MessageContent::Reasoning { .. } => MessageDelivery::Commentary,
             MessageContent::Agent {
                 classification: MessageClassification::Unclassified,
+                ..
             } => MessageDelivery::Unknown,
             MessageContent::Agent {
                 classification: MessageClassification::Known(AgentMessageRole::Commentary),
+                ..
             } => MessageDelivery::Commentary,
             MessageContent::Agent {
                 classification: MessageClassification::Known(AgentMessageRole::Response),
-            } => MessageDelivery::Final,
+                awaiting_child,
+            } => {
+                if *awaiting_child {
+                    MessageDelivery::Commentary
+                } else {
+                    MessageDelivery::Final
+                }
+            }
         }
     }
     /// Get the immutable content lifecycle state.

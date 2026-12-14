@@ -6,6 +6,8 @@
 
 Use `require("forge.rpc")` in features. The module groups active-session, session and GitHub operations under `active`, `session` and `github`. Repository and settings operations use names such as `repository_revision_list` and `settings_get`. Each binding declares its parameters and callback result. Pass the session ID first when the contract requires or allows one. Pass nil for an optional session when the operation has no owner.
 
+`rpc.active.stop` collects a selected session before releasing its owner. `rpc.active.terminate` force-ends that session's provider binding, delegated children, and owned work. Both return `{ stopped, runtime_epoch }` after the host retires the session. Termination is scoped to the selected session and leaves other sessions on the same host available.
+
 The binding reads the session policy from `protocol_contract.json` and calls the existing client. The client handles admission and command recovery. `forge.protocol` frames requests and validates inbound envelopes before normalizing JSON nulls. The callback receives a decoded result or a failure. Method-specific LuaLS types describe the result and do not add runtime validation. Initialization, shutdown and transport credits belong to the connection lifecycle.
 
 ## Input queue

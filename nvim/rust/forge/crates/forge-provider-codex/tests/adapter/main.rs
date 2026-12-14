@@ -125,6 +125,66 @@ async fn open_version(
     (provider, result, socket, directory, listener)
 }
 
+#[tokio::test]
+async fn terminating_a_binding_preserves_the_sibling_app_server_connection() {
+    use forge_provider_api::provider::Provider;
+
+    let (provider, stopped, _events, _stopped_socket) = open_durable().await;
+    let listener = stopped.listener;
+    let sibling_peer = async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        answer_native_request(
+            &mut socket,
+            "initialize",
+            Reply::Result(peer::Initialize {
+                user_agent: Some("codex/0.167.0"),
+            }),
+        )
+        .await;
+        assert_eq!(receive(&mut socket).await.method, "initialized");
+        for method in ["config/read", "skills/extraRoots/set", "skills/list"] {
+            answer_native_request(&mut socket, method, ACK).await;
+        }
+        // The first connection already populated the provider's model cache.
+        answer_native_request(&mut socket, "thread/start", opened("sibling-thread")).await;
+        no_background_terminals(&mut socket).await;
+        socket
+    };
+    let sibling_request = SessionRequest {
+        thread_id: forge_provider_api::testing::root_thread("codex-sibling"),
+        mode: forge_provider_api::SessionMode::Interactive,
+        workspace: stopped.workspace.clone(),
+        history: forge_provider_api::SessionHistory::Durable { resume: None },
+        configuration: stopped.configuration.clone(),
+        resource_lease: None,
+        tools: Vec::new(),
+        tool_endpoint: None,
+        system_instructions: String::new(),
+    };
+    let (sibling, mut sibling_socket) = tokio::join!(
+        provider.thread_open(context(), sibling_request),
+        sibling_peer
+    );
+    let sibling = sibling.unwrap();
+
+    provider
+        .thread_terminate(context(), &stopped.binding.id)
+        .await
+        .unwrap();
+    let (terminals, _) = tokio::join!(
+        provider.terminal_list(context(), &sibling.binding.id),
+        answer_native_request(
+            &mut sibling_socket,
+            "thread/backgroundTerminals/list",
+            empty_page()
+        )
+    );
+    assert!(terminals.unwrap().complete);
+    provider.shutdown(context()).await.unwrap();
+}
+
 /// Choose the default model with interactive permission requests.
 fn configuration() -> forge_provider_api::SessionConfiguration {
     forge_provider_api::SessionConfiguration {

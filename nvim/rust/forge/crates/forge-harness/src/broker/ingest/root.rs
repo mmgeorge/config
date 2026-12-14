@@ -86,6 +86,37 @@ impl HarnessBroker {
         })
     }
 
+    /// Snapshot work owed to this parent before its prose can enter the answer slot.
+    fn response_dependencies(
+        &self,
+        exchange: &Exchange,
+        event: &ProviderEvent,
+    ) -> Result<forge_exchange::ResponseDependencies> {
+        use forge_provider_api::{
+            AgentMessageRole, ItemEvent, ItemStart, MessageClassification, MessageItemEvent,
+        };
+        if !matches!(
+            event,
+            ProviderEvent::Item {
+                event: ItemEvent::Started(ItemStart::AgentMessage(_))
+                    | ItemEvent::Message {
+                        event: MessageItemEvent::Classified(MessageClassification::Known(
+                            AgentMessageRole::Response
+                        ))
+                    },
+                ..
+            }
+        ) {
+            return Ok(forge_exchange::ResponseDependencies::default());
+        }
+        Ok(forge_exchange::ResponseDependencies {
+            checks: self.check_runner.pending_exchange_checks(exchange)?,
+            awaiting_child: self
+                .agent_coordinator
+                .has_unresolved_task(&exchange.id, &self.pending),
+        })
+    }
+
     pub(in crate::broker) fn ingest_root(
         &mut self,
         interaction: &mut Exchange,
@@ -94,11 +125,9 @@ impl HarnessBroker {
         pending_message_ids: &[String],
         access_label: Option<&str>,
     ) -> Result<ExchangeChange> {
-        let pending_checks = match observation {
-            HarnessEvent::Native { event, .. } => self
-                .check_runner
-                .pending_response_checks(interaction, event)?,
-            HarnessEvent::Host { .. } => Vec::new(),
+        let dependencies = match observation {
+            HarnessEvent::Native { event, .. } => self.response_dependencies(interaction, event)?,
+            HarnessEvent::Host { .. } => forge_exchange::ResponseDependencies::default(),
         };
         let submission = if matches!(observation, HarnessEvent::Native { event, .. }
             if matches!(event.as_ref(), ProviderEvent::Turn { event: TurnEvent::Started(_), .. }))
@@ -124,7 +153,7 @@ impl HarnessBroker {
                 },
                 pending_message_ids,
                 access_label,
-                pending_checks,
+                dependencies,
                 observed_at_ms: self.clock.now_ms(),
                 activity_at: std::time::Instant::now(),
             },

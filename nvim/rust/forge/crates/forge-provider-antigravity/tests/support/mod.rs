@@ -182,11 +182,11 @@ pub(crate) fn handshake(mode: &str) -> impl Serialize {
 }
 
 /// Open the native session with a choice of effort levels and models.
-fn opened_session() -> impl Serialize {
+fn opened_session(session_id: &str) -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Session {
-        session_id: &'static str,
+        session_id: String,
         models: Models,
         config_options: [Control; 1],
     }
@@ -219,7 +219,7 @@ fn opened_session() -> impl Serialize {
     }
 
     Session {
-        session_id: "fixture",
+        session_id: session_id.to_owned(),
         models: Models {
             current_model_id: "default-model",
             available_models: [
@@ -330,7 +330,10 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
                 failure(id, -32603, "native close failed", false)
             }
             "session/close" if mode == "close_unanswered" => return outgoing,
-            "session/new" | "session/resume" | "session/load" => reply(id, opened_session()),
+            "session/new" => reply(id, opened_session("fixture")),
+            "session/resume" | "session/load" => {
+                reply(id, opened_session(&request.params.session_id))
+            }
             "session/set_title" => {
                 #[derive(Serialize)]
                 struct Title<'a> {

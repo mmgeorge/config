@@ -67,7 +67,7 @@ pub(super) fn stage(
     address: &MessageAddress,
     event: &ItemEvent,
     now_ms: i64,
-    pending_checks: Vec<String>,
+    dependencies: crate::ResponseDependencies,
 ) -> Result<Option<(MessageChange, MessageUndo)>> {
     let Some(index) = record.turn_position(&address.turn) else {
         return Ok(None);
@@ -90,7 +90,7 @@ pub(super) fn stage(
             event: MessageItemEvent::Classified(_),
         }
         | ItemEvent::Completed(_) => existing.and_then(|message| {
-            let previous = message.stage_lifecycle(event, !pending_checks.is_empty())?;
+            let previous = message.stage_lifecycle(event, !dependencies.checks.is_empty())?;
             owner.durable_predecessor = Some(MessagePredecessor {
                 bytes: message.text().len(),
                 sequence: message.append_sequence,
@@ -113,8 +113,11 @@ pub(super) fn stage(
     .then(|| record.node_list.len());
     let entry = record.message_entry_settlement();
     let elapsed_ms = record.metrics.observed_elapsed_ms;
-    if !record.turn[index].record_item_message(item, event, pending_checks, now_ms)? {
+    if !record.turn[index].record_item_message(item, event, dependencies.checks, now_ms)? {
         return Ok(None);
+    }
+    if dependencies.awaiting_child {
+        record.turn[index].mark_awaiting_child(item);
     }
     let undo = MessageUndo {
         turn_index: index,

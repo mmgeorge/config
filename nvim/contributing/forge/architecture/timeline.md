@@ -599,6 +599,12 @@ This also handles a provider that streams its reply before Harness records
 acceptance of the turn's prompt. A provisional response keeps subsequent
 steering in the same conversation section.
 
+Harness also records whether the parent was waiting for a delegated result
+when prose began or received its response classification. The message keeps
+the native classification for replay. Its display role stays commentary even
+after the child report arrives, including on history reads. A subsequent
+answer can occupy the response slot once all required results have arrived.
+
 An exchange remains open while required questions, assigned children, or
 check deliveries hold work. A ready result received between turns can start
 a continuation in that exchange while other work remains. When the last
@@ -1115,9 +1121,9 @@ closing it clears the mark and restores the prior transcript position.
 
 Shift-Enter in `/sessions` closes the picker and resumes the chosen session in its own tab. Session navigation focuses an existing view or creates a tab for the destination. If the user moves to another tab before the reply, navigation restores that window and the selected Harness session after creating the destination.
 
-On a successful `session.active.stop` reply, session navigation closes the retired
-owner's presentation locally, since the host already closed its documents.
-It closes the session's tab and keeps its composer buffer for a later resume.
+On a successful `session.active.stop` or `session.active.terminate` reply,
+session navigation closes the retired owner's presentation locally, since the
+host already closed its documents. It closes the session's tab and keeps its composer buffer for a later resume.
 When that tab is the editor's last one, navigation removes the Harness panes
 and leaves the editor open.
 

@@ -202,6 +202,12 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
         .await?;
     let report = test.client.wait(&test.session, &hold).await?;
     assert!(report.contains("final_answer"), "{report}");
+    let pending = test.store.list_exchange(&test.session)?;
+    assert_eq!(pending.len(), 1);
+    assert!(
+        pending[0].response().is_none(),
+        "a parent waiting for its child exposed an interim answer"
+    );
     let instructions = ["Name the exported types", "Include source paths"];
     for text in instructions {
         test.submit(text).await?;
@@ -220,6 +226,18 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
     test.client.release(&test.session, &hold).await?;
     let exchanges = settled(&test.store, &test.session, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
+    let interim = exchanges[0]
+        .turn
+        .iter()
+        .flat_map(|turn| turn.messages())
+        .find(|message| message.text() == "Waiting for the child")
+        .context("missing interim message in saved history")?;
+    assert_eq!(
+        interim.role(),
+        Some(forge_provider_api::AgentMessageRole::Commentary)
+    );
+    let (_, answer) = exchanges[0].response().context("missing final response")?;
+    assert_ne!(answer.text(), interim.text());
     for expected in instructions {
         assert!(
             exchanges[0]

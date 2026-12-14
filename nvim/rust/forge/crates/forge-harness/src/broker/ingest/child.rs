@@ -322,7 +322,7 @@ impl HarnessBroker {
                             start: TurnStartInputs::Child,
                             pending_message_ids: &pending_message_ids,
                             access_label,
-                            pending_checks: Vec::new(),
+                            dependencies: forge_exchange::ResponseDependencies::default(),
                             observed_at_ms: self.clock.now_ms(),
                             activity_at: std::time::Instant::now(),
                         },

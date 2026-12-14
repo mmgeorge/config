@@ -405,6 +405,36 @@ async fn open(
     (provider, opened)
 }
 
+#[tokio::test]
+async fn terminating_a_binding_preserves_the_sibling_cli() {
+    use forge_provider_api::provider::Provider;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| answering_peer(&["sibling survived"]));
+    let (provider, mut sibling) = open(launcher, workspace.path()).await;
+    let mut stopped_request = session_request(workspace.path());
+    stopped_request.thread_id = forge_provider_api::testing::root_thread("claude-stopped");
+    let stopped = provider
+        .thread_open(operation_context(), stopped_request)
+        .await
+        .unwrap();
+
+    provider
+        .thread_terminate(operation_context(), &stopped.binding.id)
+        .await
+        .unwrap();
+    start_prompt(&provider, &sibling.binding.id, "sibling prompt").await;
+    let (events, completed) = until_completed(&mut sibling.events).await;
+    assert!(matches!(
+        completed.result().outcome(),
+        forge_provider_api::turn::TurnOutcome::Completed { .. }
+    ));
+    assert_eq!(streamed_text(&events), "sibling survived");
+
+    provider.shutdown(operation_context()).await.unwrap();
+    drop(stopped.events);
+}
+
 fn cancel_request(scope: forge_provider_api::InvocationScope) -> forge_provider_api::CancelRequest {
     forge_provider_api::CancelRequest {
         scope,

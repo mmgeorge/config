@@ -1183,10 +1183,12 @@ transcript without starting the provider. Forge closes
 unfinished exchanges, pauses active tasks, and keeps unconfirmed deliveries as context for
 the next new exchange. It does not resend the original prompt or rerun checks. Selecting a
 live session leaves its work running.
-In `/sessions`, press uppercase `S` in Normal mode to stop the highlighted active
-session. Forge cancels its running work, closes its tab if open, and keeps the
-saved conversation under **Inactive**. You can resume the conversation later.
-Queued prompts stay paused until you resume the queue.
+In `/sessions`, press uppercase `S` in Normal mode to terminate the highlighted
+active session. Forge terminates its provider connection, stops its child agents
+and checks, and closes its tab. Other sessions on the same host keep running.
+Termination does not undo file changes. If cleanup fails, the picker reports the
+failure and you can press `S` again. Resume the saved conversation under
+**Inactive**. Queued prompts stay paused until you resume the queue.
 A session of another worktree is history-only; open Harness from that worktree to
 resume it. `J` in Normal mode deletes the selected saved session and closes every tab that shows it.
 Its row leaves the list at once and the selection moves to the next row; if Harness

@@ -7,6 +7,10 @@ use std::{path::PathBuf, sync::Arc};
 /// Retain services for owner-issued preparation, local policy commits, and resource collection.
 #[derive(Clone)]
 pub(crate) struct OwnerServices {
+    /// Request binding termination for this controller's shutdown only.
+    pub(crate) termination: tokio_util::sync::CancellationToken,
+    /// Publish a shutdown failure that requires an explicit retry.
+    pub(crate) shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
     /// Reattach and initialize replacements through a weak service callback.
     pub(crate) provider_lifecycle: super::provider_lifecycle::ProviderLifecycle,
     /// Retain ordered session notifications independently of a transient transport sender.
