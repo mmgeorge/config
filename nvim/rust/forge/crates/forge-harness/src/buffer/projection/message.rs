@@ -82,17 +82,21 @@ pub(in crate::buffer) fn message_suffix_block(
     }))
 }
 
-/// Render the first response directly in the exchange's tail slot.
+/// Render the first commentary or response in the exchange's vacant tail slot.
 pub(in crate::buffer) fn response_tail_block(
     id: &BlockId,
     section_id: &str,
     text: &str,
+    role: MarkdownRole,
     order: usize,
     width: &WidthProfile,
     excerpts: &crate::buffer::source_excerpt::ExcerptCache,
 ) -> Result<ProjectedMessage> {
-    let mut projected = render_message(id, text, Some(MarkdownRole::Response), 2, width, excerpts)?;
+    let mut projected = render_message(id, text, Some(role), 2, width, excerpts)?;
     let block = &mut projected.block;
+    if matches!(role, MarkdownRole::Commentary) {
+        super::mark_progress(block)?;
+    }
     if let Some(node) = &mut block.metadata.node {
         node.order = order;
         block.metadata.content_node = Some(node.id.clone());

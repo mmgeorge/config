@@ -5,13 +5,17 @@ use std::path::Path;
 use crate::error::{Context, Result};
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
+use forge_harness_storage::delegation::history::ParentReference;
 use rusqlite::Connection;
 
-use crate::buffer::projection::{ProjectedEntry, TranscriptAction, retained_row_action};
+use crate::buffer::projection::{
+    ProjectedEntry, TranscriptAction, activity_literal, retained_row_action,
+};
 use crate::storage::event_store::activity::{
     Activity, ActivityRow, Compaction, ToolCall, ToolOutcome,
 };
 use crate::turn::ToolState;
+use forge_provider_api::ServiceTier;
 use forge_transcript::{
     compaction::compaction_heading_label, identity::DisplayId, transcript::TranscriptRenderer,
 };
@@ -106,6 +110,46 @@ pub(super) fn render(
             )
         }
     }
+}
+
+pub(super) fn render_agent_reference(
+    width: &WidthProfile,
+    exchange_id: &str,
+    reference: &ParentReference,
+    resumed: bool,
+) -> Result<ProjectedEntry> {
+    let name = if reference.name.is_empty() {
+        &reference.profile
+    } else {
+        &reference.name
+    };
+    let speed = match reference.service_tier {
+        ServiceTier::Standard => "",
+        ServiceTier::Fast => "󱐌 ",
+        ServiceTier::Ultrafast => "󱐋 ",
+    };
+    let action = if resumed { "Resumed" } else { "Spawned" };
+    let label = format!(
+        "◇ {action} {name} · {} · {speed}{}",
+        reference.provider, reference.model_id
+    );
+    let delegation = reference.display(exchange_id);
+    let id = BlockId(format!(
+        "{exchange_id}:saved-agent-reference:{}",
+        reference.row_id
+    ));
+    let renderer = TranscriptRenderer::new(width)?;
+    let mut block = activity_literal(&renderer, id.clone(), &label)?;
+    block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+    let mut entry = ProjectedEntry::retained_block(block, width, false)?;
+    retained_row_action(
+        &mut entry,
+        TranscriptAction::AgentExchange {
+            session_id: delegation.child_agent_id,
+            exchange_id: delegation.child_exchange_id,
+        },
+    );
+    Ok(entry)
 }
 
 /// Project a settled compaction at its saved standalone or Thought position.
@@ -245,7 +289,7 @@ fn render_read(
     heading: String,
     path: String,
 ) -> Result<ProjectedEntry> {
-    let mut block = renderer.literal(id, &heading, 2)?;
+    let mut block = activity_literal(renderer, id, &heading)?;
     block.metadata.transcript_exchange = Some(exchange_id.to_owned());
     let mut entry = ProjectedEntry::retained_block(block, width, false)?;
     retained_row_action(

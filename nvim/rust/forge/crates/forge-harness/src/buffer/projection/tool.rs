@@ -91,7 +91,7 @@ pub(in crate::buffer) fn tool_append_blocks(
         .block
         .into_iter()
         .map(|mut block| {
-            block.layout.indent += indent.saturating_sub(2);
+            block.layout_mut().indent += indent.saturating_sub(2);
             let heading_rows = block.heading_rows;
             let mut block = block.into_block();
             TranscriptRenderer::prepare_event(&mut block, heading_rows);
@@ -184,7 +184,7 @@ pub(in crate::buffer) fn first_tool_group(
                 return Ok(None);
             }
             let fold = renderer.begin_exchange_activity(section)?;
-            renderer.content(section, &HashMap::new(), 0, content, None)?;
+            renderer.content(section, &HashMap::new(), 0, &content, None)?;
             renderer.finish_exchange_activity(section, fold);
             renderer.offset_layout(0, indent.saturating_sub(2) / 2);
         }

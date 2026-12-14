@@ -36,7 +36,7 @@ fn started(name: &str) -> (Exchange, forge_provider_api::TurnAddress) {
     (exchange, address)
 }
 
-fn finish_turn(exchange: &mut Exchange, address: &forge_provider_api::TurnAddress, at: i64) {
+pub(super) fn finish_turn(exchange: &mut Exchange, address: &forge_provider_api::TurnAddress, at: i64) {
     let outcome = forge_exchange::turn::TurnOutcome::Completed {
         stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
     };

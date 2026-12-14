@@ -1,6 +1,6 @@
 //! Check history projections against their owning SQLite rows.
+use forge_exchange::{ExchangeOutcome, agent::AgentTotals, metrics::context::TurnContext};
 use forge_harness_storage::{Context, Result};
-use forge_exchange::{ExchangeOutcome, metrics::context::TurnContext};
 use forge_harness_storage::{
     activity::{self, Activity, ActivityRow, DisplayKind, DisplayOrder},
     context_growth::write_resident,
@@ -73,6 +73,54 @@ fn saved_opening_requires_visibility_and_keeps_its_pinned_extent() -> Result<()>
     assert_eq!(final_page.total, 3);
     assert!(body.read(&snapshot, 4, 1).is_err());
     assert!(text_prefixes(&snapshot, vec![(stream, 100, true)], 2).is_err());
+    Ok(())
+}
+
+/// Keep old agent folds discoverable and render measured headings from the parent alone.
+#[test]
+fn agent_outcomes_distinguish_failed_children_from_missing_measurements() -> Result<()> {
+    let mut connection = super::database(&["root", "child"])?;
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
+         VALUES (1, 'root', 3, 1, 4, 0), (2, 'root', 3, 5, 6, 0), (3, 'root', 3, 7, 9, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
+                               assigning_exchange_id, assigning_session_id)
+         VALUES (4, 'child', 3, 2, 3, 1, 1, 'root');",
+    )?;
+    super::deny_selects(&transaction)?;
+    for id in [1, 2] {
+        CompletedExchangeSummary::new(id, ExchangeOutcome::Complete).write_row(&transaction)?;
+    }
+    let mut measured = CompletedExchangeSummary::new(3, ExchangeOutcome::Complete);
+    measured.agent_totals = AgentTotals {
+        agent_completed_count: Some(0),
+        agent_failed_count: Some(2),
+        agent_cancelled_count: Some(0),
+        agent_interrupted_count: Some(0),
+        agent_elapsed_ms: Some(3200),
+        agent_tool_count: Some(9),
+        agent_tool_success_count: Some(6),
+        agent_tool_denial_count: Some(1),
+        agent_tool_duration_ms: Some(800),
+        agent_token_input_count: Some(1200),
+        agent_token_cached_input_count: Some(900),
+        agent_token_output_count: Some(100),
+        agent_file_changed_count: Some(4),
+    };
+    measured.write_row(&transaction)?;
+    super::allow_reads(&transaction)?;
+
+    let mut rows = exchange::collapsed_exchanges(&transaction, "root", &[])?;
+    rows.sort_by_key(|row| row.summary.exchange_id);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].opening.has_agents);
+    assert!(!rows[1].opening.has_agents);
+    assert!(rows[2].opening.has_agents);
+    assert_eq!(*rows[2].summary, measured);
+    let addressed = exchange::saved_exchange(&transaction, "root", 3, &[])?.unwrap();
+    assert!(addressed.opening.has_agents);
+    assert_eq!(*addressed.summary, measured);
     Ok(())
 }
 

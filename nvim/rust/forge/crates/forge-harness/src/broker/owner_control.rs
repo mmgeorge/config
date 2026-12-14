@@ -551,6 +551,9 @@ impl HarnessBroker {
                     || self
                         .require_settled_resident_descendants(&exchange)
                         .is_err();
+                if !defer_close {
+                    self.prepare_agent_totals(&mut exchange)?;
+                }
                 exchange.commit_stop(self.clock.now_ms(), |stopped, edits| {
                     check_runner.commit_exchange_stop(&exchange_id, &inbox, || {
                         self.store.save_event_stopped_exchange(

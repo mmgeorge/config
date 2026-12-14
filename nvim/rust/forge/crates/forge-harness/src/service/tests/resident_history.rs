@@ -106,7 +106,7 @@ async fn context_growth_reaches_live_and_reopened_exchange() -> Result<()> {
         if input == "growth" {
             fixture.wait(&hidden).await?;
             fixture.wait_for_usage(51_200).await?;
-            let label = "ctx 42.1k → 51.2k";
+            let label = "│ 42.1k → 51.2k";
             assert!(!contains(&fixture.snapshot().await?, label));
             fixture
                 .controller
@@ -125,7 +125,7 @@ async fn context_growth_reaches_live_and_reopened_exchange() -> Result<()> {
             |row| row.get(0),
         )?;
         let snapshot = fixture.snapshot().await?;
-        let label = "ctx 42.1k → 58.7k";
+        let label = "│ 42.1k → 58.7k";
         assert_eq!(
             contains(&snapshot, label),
             input == "growth",

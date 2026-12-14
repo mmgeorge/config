@@ -366,6 +366,7 @@ impl HarnessBroker {
         outcome: ExchangeOutcome,
     ) -> Result<()> {
         self.require_settled_resident_descendants(exchange)?;
+        self.prepare_agent_totals(exchange)?;
         let now_ms = self.clock.now_ms();
         exchange.commit_finish(outcome, now_ms, |settled, _| {
             self.commit_failed_exchange(settled, now_ms)

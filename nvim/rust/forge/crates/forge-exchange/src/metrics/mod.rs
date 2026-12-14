@@ -56,6 +56,9 @@ pub struct ExchangeMetrics {
     /// Published overlap-adjusted duration used by a hydrated settled exchange.
     #[serde(skip)]
     pub saved_model_active_ms: u64,
+    /// Direct child measurements prepared by the owner for the terminal summary.
+    #[serde(skip)]
+    pub agent_totals: Option<Box<crate::agent::AgentTotals>>,
     /// Context measured by this exchange's running turns, for the live heading. A settled
     /// exchange shows its saved summary instead.
     #[serde(skip)]
@@ -92,6 +95,7 @@ impl PartialEq for ExchangeMetrics {
             reported_response_ms,
             user_wait_resume: _,
             saved_model_active_ms: _,
+            agent_totals: _,
             context: _,
             tool,
             blocker,
@@ -638,6 +642,7 @@ impl Default for ExchangeMetrics {
             reported_response_ms: None,
             user_wait_resume: false,
             saved_model_active_ms: 0,
+            agent_totals: None,
             context: Default::default(),
             tool: BTreeSet::new(),
             blocker: BTreeSet::new(),

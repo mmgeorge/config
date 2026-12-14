@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{Context, Result};
@@ -90,10 +90,6 @@ pub enum TranscriptAction {
         #[serde(skip_serializing_if = "Option::is_none")]
         column: Option<usize>,
     },
-    Quickfix {
-        title: String,
-        items: Vec<forge_transcript::checks::QuickfixItem>,
-    },
     Declaration {
         plan_id: String,
         revision: u32,
@@ -151,6 +147,8 @@ pub struct SavedCheckpoint {
 
 pub struct ProjectedEntry {
     pub(crate) order: Option<crate::timeline::order::DisplayOrder>,
+    /// Identify a saved Agents fold without loading child rows to issue its expansion target.
+    pub(crate) agent_summary_version: Option<String>,
     pub(crate) workspace_error: Option<String>,
     pub entry: TranscriptEntry,
     pub prompt: Vec<BlockId>,
@@ -180,7 +178,9 @@ impl ProjectedEntry {
         width: &WidthProfile,
     ) -> Result<Self> {
         let mut rendered = render_message(&id, text, Some(role), 2, width, &Default::default())?;
-        rendered.block.metadata.node = node;
+        if node.is_some() {
+            rendered.block.metadata.node = node;
+        }
         rendered.block.metadata.transcript_exchange = Some(exchange_id.to_owned());
         let mut entry = Self::retained_block(rendered.block, width, false)?;
         entry.action = rendered.action;
@@ -334,18 +334,32 @@ impl ProjectedEntry {
     ) -> Result<Self> {
         let id = format!("history-tools:{boundary}");
         let renderer = TranscriptRenderer::new(width)?;
-        let mut heading = renderer.literal(BlockId(id.clone()), "Tools", 0)?;
+        let mut heading = activity_literal(&renderer, BlockId(id.clone()), "▸ Tools")?;
         heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
         let mut group = Self::retained_block(heading, width, false)?;
         group.retain_rows(rows);
-        Self::retained_fold(&mut group.entry.block, 0, NodeKind::ToolGroup)?;
+        group.finish_activity(&id, NodeKind::ToolGroup)?;
         refresh_retained_tool_labels(&mut group.entry.block, width, |id| group.tool.get(&id))?;
         group.tool.clear();
         Ok(group)
     }
 
-    pub(crate) fn nest_retained(&mut self, from: usize) -> Result<()> {
-        super::layout::nest_retained(&mut self.entry.block[from..], 2).map_err(crate::HarnessError::from)
+    /// Apply the timeline's section structure to already materialized history rows.
+    pub(crate) fn finish_activity(&mut self, id: &str, kind: NodeKind) -> Result<()> {
+        let blocks = &mut self.entry.block;
+        let end = blocks.last().context("missing activity heading")?;
+        let anchor = block_end(end);
+        if kind != NodeKind::ToolGroup {
+            super::layout::nest_retained(&mut blocks[1..], 2)?;
+        }
+        let heading = &mut blocks[0];
+        let more = heading.metadata.node.as_ref().is_some_and(|node| node.more);
+        // The activity fold takes over the deferred text preview's identity.
+        heading.metadata.fold.retain(|fold| fold.id.0 != id);
+        fold_heading(heading, id, true, kind, Some(anchor)).more = more;
+        TranscriptRenderer::resolve_marker(heading)?;
+        super::nodes::link(blocks);
+        Ok(())
     }
 
     /// Join indexed rows into the document owner for their exchange.
@@ -456,6 +470,7 @@ impl ProjectedEntry {
         let prompt = prompt.then(|| block.id.clone()).into_iter().collect();
         Ok(Self {
             order: None,
+            agent_summary_version: None,
             workspace_error: None,
             entry: TranscriptEntry {
                 id: block.id.0.clone(),
@@ -544,6 +559,104 @@ struct Section {
     child_indent: usize,
 }
 
+pub(crate) const INITIAL_COMMENTARY: &str = "Considering initial steps";
+
+pub(crate) enum ActivityPart {
+    Commentary { has_activity: bool },
+    Tools,
+    Event,
+    Boundary,
+}
+
+impl ActivityPart {
+    pub(super) fn resident(
+        content: &crate::exchange::ExchangeContentView<'_>,
+        part: &crate::exchange::EntryPart<'_>,
+    ) -> Self {
+        use crate::exchange::{EntryPart, InputIntent};
+        match part {
+            EntryPart::Commentary(index) => {
+                let thought = &content.commentary[*index];
+                if thought.message.is_some() || thought.initial_heading {
+                    Self::Commentary {
+                        has_activity: thought.has_activity(),
+                    }
+                } else {
+                    Self::Tools
+                }
+            }
+            EntryPart::Event(nodes)
+                if nodes.iter().any(|node| match node {
+                    ExchangeNode::QuestionPresented { .. } | ExchangeNode::TurnContent { .. } => {
+                        true
+                    }
+                    ExchangeNode::ExchangeInput { prompt } => {
+                        !matches!(prompt.intent, InputIntent::User { .. })
+                    }
+                    _ => false,
+                }) =>
+            {
+                Self::Boundary
+            }
+            EntryPart::Event(_) => Self::Event,
+        }
+    }
+}
+
+/// Steers split tool groups but keep the last commentary as their owner.
+/// Stop each fold at its last activity so trailing events stay independent.
+pub(crate) fn commentary_sections(
+    parts: impl Iterator<Item = ActivityPart>,
+) -> Vec<std::ops::RangeInclusive<usize>> {
+    let mut sections = Vec::new();
+    let mut owner = None;
+    let mut last_activity = None;
+    for (index, part) in parts.chain([ActivityPart::Boundary]).enumerate() {
+        match part {
+            ActivityPart::Commentary { .. } | ActivityPart::Boundary => {
+                if let (Some(start), Some(end)) = (owner.take(), last_activity.take()) {
+                    sections.push(start..=end);
+                }
+                if let ActivityPart::Commentary { has_activity } = part {
+                    owner = Some(index);
+                    last_activity = has_activity.then_some(index);
+                }
+            }
+            ActivityPart::Tools => last_activity = Some(index),
+            ActivityPart::Event => {}
+        }
+    }
+    sections
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentGroupKind {
+    Instructions,
+    Skills,
+    SpawnedAgents,
+    ResumedAgents,
+}
+
+impl ContentGroupKind {
+    pub(crate) fn heading(self, count: usize) -> String {
+        match self {
+            Self::Instructions => format!("≡ Loaded {count} instructions"),
+            Self::Skills => format!("≡ Used {count} skills"),
+            Self::SpawnedAgents => format!("Spawned {count} agents"),
+            Self::ResumedAgents => format!("Resumed {count} agents"),
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Instructions => "instructions",
+            Self::Skills => "skills",
+            Self::SpawnedAgents => "spawned-agents",
+            Self::ResumedAgents => "resumed-agents",
+        }
+    }
+}
+
 #[derive(Default)]
 struct RenderMargin(std::rc::Rc<std::cell::Cell<usize>>);
 
@@ -571,27 +684,32 @@ impl Drop for RenderMarginScope {
 
 struct RenderBlock {
     content: BufferBlock,
-    layout: ContentLayout,
     /// Rows of the heading a closed event fold must leave visible; the rest is its body.
     heading_rows: usize,
 }
 
 impl RenderBlock {
     fn new(mut content: BufferBlock) -> Self {
-        let layout = content.metadata.layout.take().unwrap_or(ContentLayout {
+        content.metadata.layout.get_or_insert(ContentLayout {
             indent: 2,
             marker: None,
             source_indent: 0,
         });
         Self {
             content,
-            layout,
             heading_rows: 1,
         }
     }
 
-    fn into_block(mut self) -> BufferBlock {
-        self.content.metadata.layout = Some(self.layout);
+    fn layout_mut(&mut self) -> &mut ContentLayout {
+        self.content
+            .metadata
+            .layout
+            .as_mut()
+            .expect("render block has a layout")
+    }
+
+    fn into_block(self) -> BufferBlock {
         self.content
     }
 }
@@ -851,7 +969,8 @@ pub(super) fn settle_file_change_group(
     width: &WidthProfile,
     operations: usize,
 ) -> Result<BufferBlock> {
-    refresh_tool_group_heading(previous, width, &file_change_group_label(operations)).map_err(crate::HarnessError::from)
+    refresh_tool_group_heading(previous, width, &file_change_group_label(operations))
+        .map_err(crate::HarnessError::from)
 }
 
 /// Heading facts retained by the currently displayed entry.
@@ -1092,7 +1211,7 @@ pub(super) fn activity_heading_with_child(
                 column: 0,
             },
         },
-        closed: false,
+        closed: node.kind == NodeKind::Exchange,
         heading_start: None,
         collapsed_suffix: None,
         collapse_children: false,
@@ -1175,7 +1294,7 @@ pub(super) fn project_with_options(
         }
         ProjectionSource::RetainedRead { id, read, .. } => projection.read_row(id, read)?,
         ProjectionSource::RetainedAgentSpawn { delegation, run } => {
-            projection.agent_spawn(delegation, run)?;
+            projection.agent_reference(delegation, run, false)?;
         }
         ProjectionSource::RetainedAgentSummary {
             identity,
@@ -1279,6 +1398,7 @@ pub(super) fn project_with_options(
         }
     }
     Ok(ProjectedEntry {
+        agent_summary_version: None,
         order: if let ProjectionSource::Entry(source) = entry {
             source.display_order()
         } else {
@@ -1323,14 +1443,20 @@ fn submitted_artifact_label(event: &crate::plan::ExchangePlanEvent) -> Option<St
 }
 
 impl<'profile> TimelineRenderer<'profile> {
-    fn agent_spawn(
+    fn agent_reference(
         &mut self,
         delegation: &crate::agent::Delegation,
         run: Option<&crate::agent::Agent>,
+        resumed: bool,
     ) -> Result<()> {
-        let text = match run {
+        let label = match run {
             Some(run) => spawned_label(run.label(), run.selection.as_ref()),
             None => "◇ Spawned agent".into(),
+        };
+        let text = if resumed {
+            label.replacen("◇ Spawned", "◇ Resumed", 1)
+        } else {
+            label
         };
         self.literal(
             &delegation.id,
@@ -1369,7 +1495,6 @@ impl<'profile> TimelineRenderer<'profile> {
                             TranscriptAction::Tool { .. }
                                 | TranscriptAction::Diff { .. }
                                 | TranscriptAction::File { .. }
-                                | TranscriptAction::Quickfix { .. }
                                 | TranscriptAction::Url { .. }
                                 | TranscriptAction::SourceLine { .. }
                                 | TranscriptAction::Session { .. }
@@ -1739,12 +1864,7 @@ impl<'profile> TimelineRenderer<'profile> {
                 .map_or(i64::MIN, |turn| turn.started_at_ms())
         });
         let identity = format!("{}:agents", section.id());
-        self.agent_group(
-            &identity,
-            &delegations,
-            section.is_finished(),
-            stop_started_ms,
-        )
+        self.agent_group(&identity, &delegations, true, stop_started_ms)
     }
 
     /// Summarize the latest run of each delegated child that has finished.
@@ -1793,22 +1913,46 @@ impl<'profile> TimelineRenderer<'profile> {
         if finished.is_empty() {
             return Ok(());
         }
-        self.literal(identity, "Agents", None)?;
+        let totals = forge_exchange::agent::AgentTotals::from_exchanges(
+            finished.iter().map(|delegated| delegated.exchange),
+        );
+        let running_count = u64::try_from(latest_runs.len().saturating_sub(finished.len()))?;
+        self.literal(
+            identity,
+            &forge_transcript::agent::totals_label(&totals, running_count, self.heading_display),
+            None,
+        )?;
+        let rows = finished
+            .iter()
+            .map(|delegated| {
+                let number = latest_runs
+                    .iter()
+                    .position(|latest| latest.run.id == delegated.run.id)
+                    .map_or(1, |index| index + 1);
+                agent_result_row(self.now_ms, delegated, self.heading_display, number)
+            })
+            .collect::<Vec<_>>();
+        let labels = forge_transcript::agent::aligned_agent_results(&rows, self.width)?;
         let section = self.begin_section(2);
-        for delegated in finished {
-            self.agent_result(identity, delegated)?;
+        for (delegated, label) in finished.into_iter().zip(labels) {
+            self.agent_result(identity, delegated, &label)?;
         }
         self.finish_section(section, identity, closed);
         Ok(())
     }
 
-    fn agent_result(&mut self, identity: &str, delegated: &DelegatedAgent<'_>) -> Result<()> {
+    fn agent_result(
+        &mut self,
+        identity: &str,
+        delegated: &DelegatedAgent<'_>,
+        label: &str,
+    ) -> Result<()> {
         stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
             let exchange = delegated.exchange;
             let leaf = format!("{identity}:{}", delegated.delegation.id);
             self.literal(
                 &leaf,
-                &agent_result_label(self.now_ms, delegated, self.heading_display),
+                label,
                 Some(TranscriptAction::Agent {
                     run_id: delegated.run.id.clone(),
                 }),
@@ -1968,7 +2112,7 @@ impl<'profile> TimelineRenderer<'profile> {
                 section,
                 agents,
                 depth,
-                section.content(&section.nodes().collect::<Vec<_>>(), true)?,
+                &section.content(&section.nodes().collect::<Vec<_>>(), true)?,
                 None,
             )?;
             return self.agent_results(section, agents);
@@ -1976,7 +2120,16 @@ impl<'profile> TimelineRenderer<'profile> {
         if depth == 0 && self.leading_separator {
             self.literal(&format!("{id}:separator"), "", None)?;
         }
-        let layout = super::layout::ExchangeLayout::new(section)?;
+        let mut layout = super::layout::ExchangeLayout::new(section)?;
+        let progress = if depth == 0
+            && section.state() == ExchangeState::Running
+            && section.collection().is_none()
+            && layout.response.is_none()
+        {
+            layout.take_progress(section)
+        } else {
+            Vec::new()
+        };
         self.content_nodes(
             section,
             agents,
@@ -2038,7 +2191,7 @@ impl<'profile> TimelineRenderer<'profile> {
                 section,
                 agents,
                 depth,
-                layout.thinking,
+                &layout.thinking,
                 Some(&layout.questions),
             )?;
             // A native child the provider ran inside this turn stays inside its Thought, where it
@@ -2054,6 +2207,7 @@ impl<'profile> TimelineRenderer<'profile> {
                 .collect::<Vec<_>>();
             observed.sort_by_key(|(order, _)| *order);
             if depth == 0
+                && progress.is_empty()
                 && observed.is_empty()
                 && layout.questions.group.is_empty()
                 && layout.questions.nested.is_empty()
@@ -2083,6 +2237,22 @@ impl<'profile> TimelineRenderer<'profile> {
             Some(&layout.questions),
         )?;
         let response_position = self.block.len();
+        if !progress.is_empty() {
+            layout.thinking.part = progress;
+            self.content(
+                section,
+                agents,
+                depth,
+                &layout.thinking,
+                Some(&layout.questions),
+            )?;
+            if matches!(
+                layout.thinking.part.first(),
+                Some(crate::exchange::EntryPart::Commentary(_))
+            ) {
+                mark_progress(&mut self.block[response_position])?;
+            }
+        }
         let vacant_response_tail = depth == 0
             && layout.response.is_none()
             && layout.questions.group.is_empty()
@@ -2160,11 +2330,7 @@ impl<'profile> TimelineRenderer<'profile> {
     }
 
     fn finish_exchange_activity(&mut self, section: ConversationSection<'_>, fold: Section) {
-        let node = self.finish_section(
-            fold,
-            &format!("{}:exchange", section.id()),
-            section.is_finished(),
-        );
+        let node = self.finish_section(fold, &format!("{}:exchange", section.id()), true);
         node.kind = NodeKind::Exchange;
         node.lifecycle = if section.is_finished() {
             NodeLifecycle::Settled
@@ -2477,42 +2643,65 @@ impl<'profile> TimelineRenderer<'profile> {
         section: ConversationSection<'exchange>,
         agents: &HashMap<&str, &TimelineEntry>,
         depth: usize,
-        content: crate::exchange::ExchangeContentView<'exchange>,
+        content: &crate::exchange::ExchangeContentView<'exchange>,
         questions: Option<&super::question::QuestionHistory<'exchange>>,
     ) -> Result<()> {
-        for part in &content.part {
+        use crate::exchange::EntryPart;
+        let parts = content
+            .part
+            .iter()
+            .map(|part| ActivityPart::resident(content, part));
+        let mut sections = commentary_sections(parts).into_iter().peekable();
+        let mut active = None;
+        let mut pending = Vec::new();
+        for (position, part) in content.part.iter().enumerate() {
             match part {
-                crate::exchange::EntryPart::Event(nodes) => {
-                    self.content_nodes(section, agents, depth, nodes, questions)?;
-                }
-                crate::exchange::EntryPart::Commentary(index) => {
-                    self.commentary(section, &content.commentary[*index])?;
+                EntryPart::Event(nodes) => pending.extend_from_slice(nodes),
+                EntryPart::Commentary(index) => {
+                    self.content_nodes(section, agents, depth, &pending, questions)?;
+                    pending.clear();
+                    let thought = &content.commentary[*index];
+                    if let Some(message) = thought.message {
+                        self.markdown(&thought.id, message.text(), MarkdownRole::Commentary)?;
+                    } else if thought.initial_heading {
+                        self.markdown(&thought.id, INITIAL_COMMENTARY, MarkdownRole::Commentary)?;
+                    }
+                    if sections
+                        .peek()
+                        .is_some_and(|span| *span.start() == position)
+                    {
+                        active = Some((self.begin_section(2), &thought.id));
+                    }
+                    self.commentary_activity(section, thought)?;
+                    if sections.next_if(|span| *span.end() == position).is_some()
+                        && let Some((fold, id)) = active.take()
+                    {
+                        let live = thought.tools.live || thought.writes.live;
+                        if live
+                            && let Some(heading) =
+                                self.exchange_headings.get_mut(section.id().as_ref())
+                        {
+                            heading.clock_sensitive_fold = true;
+                        }
+                        let node = self.finish_section(fold, id, !live);
+                        node.kind = NodeKind::Thought;
+                        node.lifecycle = if live {
+                            NodeLifecycle::Live
+                        } else {
+                            NodeLifecycle::Settled
+                        };
+                    }
                 }
             }
         }
-        Ok(())
+        self.content_nodes(section, agents, depth, &pending, questions)
     }
 
-    /// Keep active commentary open so the latest tool heading remains visible.
-    fn commentary<'exchange>(
+    fn commentary_activity<'exchange>(
         &mut self,
         interaction: ConversationSection<'exchange>,
         thought: &crate::exchange::CommentaryView<'exchange>,
     ) -> Result<()> {
-        let live = !interaction.is_finished();
-        let section = if let Some(message) = thought.message {
-            self.markdown(&thought.id, message.text(), MarkdownRole::Commentary)?;
-            (live && thought.has_activity()).then(|| self.begin_section(2))
-        } else if live && thought.initial_heading {
-            self.markdown(
-                &thought.id,
-                "Considering initial steps",
-                MarkdownRole::Commentary,
-            )?;
-            Some(self.begin_section(2))
-        } else {
-            None
-        };
         tool::render_group(self, &thought.tools, interaction)?;
         self.approval_timeouts(&thought.tools, interaction.exchange)?;
         if let Some(first) = thought.writes.call.first() {
@@ -2527,22 +2716,7 @@ impl<'profile> TimelineRenderer<'profile> {
         self.check_group(
             &format!("{}:results", thought.id),
             thought.checks.iter().copied(),
-        )?;
-        if let Some(section) = section {
-            let live = thought.tools.live || thought.writes.live;
-            if live && let Some(heading) = self.exchange_headings.get_mut(interaction.id().as_ref())
-            {
-                heading.clock_sensitive_fold = true;
-            }
-            let node = self.finish_section(section, &thought.id, !live);
-            node.kind = NodeKind::Thought;
-            node.lifecycle = if live {
-                NodeLifecycle::Live
-            } else {
-                NodeLifecycle::Settled
-            };
-        }
-        Ok(())
+        )
     }
 
     /// Record each approval that expired for a call in this group directly beneath the group.
@@ -2598,11 +2772,97 @@ impl<'profile> TimelineRenderer<'profile> {
         visible: &[&'exchange ExchangeNode],
         questions: Option<&super::question::QuestionHistory<'exchange>>,
     ) -> Result<()> {
+        if visible.is_empty() {
+            return Ok(());
+        }
         let interaction = section.exchange;
+        let mut seen_agents = HashSet::new();
+        let resumed = interaction
+            .node_list
+            .iter()
+            .filter_map(|node| {
+                if let ExchangeNode::AgentReference { agent } = node
+                    && !seen_agents.insert(agent.child_agent_id.as_str())
+                {
+                    return Some(agent.id.as_str());
+                }
+                None
+            })
+            .collect::<HashSet<_>>();
+        let group_kinds = visible
+            .iter()
+            .map(|node| match node {
+                ExchangeNode::SkillRead { .. } => Some(ContentGroupKind::Skills),
+                ExchangeNode::InstructionRead { .. } => Some(ContentGroupKind::Instructions),
+                ExchangeNode::AgentReference { agent } => {
+                    Some(if !resumed.contains(agent.id.as_str()) {
+                        ContentGroupKind::SpawnedAgents
+                    } else {
+                        ContentGroupKind::ResumedAgents
+                    })
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut grouped_until = 0;
         for (position, node) in visible.iter().enumerate() {
+            if position < grouped_until {
+                continue;
+            }
             if let Some(group) = questions.and_then(|history| history.group.get(node.id())) {
                 self.question_group(group, section, agents, depth)?;
                 continue;
+            }
+            if let Some(kind) = group_kinds[position] {
+                let end = (position + 1..visible.len())
+                    .take_while(|index| {
+                        group_kinds[*index] == Some(kind)
+                            && questions
+                                .and_then(|history| history.group.get(visible[*index].id()))
+                                .is_none()
+                    })
+                    .last()
+                    .map_or(position + 1, |index| index + 1);
+                if end - position > 1 {
+                    let identity = format!(
+                        "{}:activity-group:{}:{}",
+                        interaction.id,
+                        kind.key(),
+                        node.id()
+                    );
+                    self.literal(&identity, &kind.heading(end - position), None)?;
+                    let group = self.begin_section(2);
+                    for member in &visible[position..end] {
+                        match member {
+                            ExchangeNode::SkillRead { id, read, .. } => {
+                                self.read_row(id, ReadRow::Skill(read))?;
+                            }
+                            ExchangeNode::InstructionRead { id, read, .. } => {
+                                self.read_row(id, ReadRow::Instruction(read))?;
+                            }
+                            ExchangeNode::AgentReference { agent } => {
+                                let run = agents
+                                    .get(agent.id.as_str())
+                                    .or_else(|| agents.get(agent.child_agent_id.as_str()))
+                                    .and_then(|entry| match entry {
+                                        TimelineEntry::AgentLifecycle { run, .. } => {
+                                            Some(run.as_ref())
+                                        }
+                                        _ => None,
+                                    });
+                                self.agent_reference(
+                                    agent,
+                                    run,
+                                    kind == ContentGroupKind::ResumedAgents,
+                                )?;
+                            }
+                            _ => unreachable!("activity group contains a different node kind"),
+                        }
+                    }
+                    self.finish_section(group, &identity, true);
+                    grouped_until = end;
+                    continue;
+                }
             }
             match node {
                 ExchangeNode::TimelineEvent { event } => match event.as_ref() {
@@ -2727,7 +2987,11 @@ impl<'profile> TimelineRenderer<'profile> {
                             TimelineEntry::AgentLifecycle { run, .. } => Some(run.as_ref()),
                             _ => None,
                         });
-                    self.agent_spawn(agent, run)?;
+                    self.agent_reference(
+                        agent,
+                        run,
+                        group_kinds[position] == Some(ContentGroupKind::ResumedAgents),
+                    )?;
                 }
                 ExchangeNode::QuestionPresented {
                     id,
@@ -2956,7 +3220,7 @@ impl<'profile> TimelineRenderer<'profile> {
                 .block
                 .last_mut()
                 .expect("question heading was just rendered");
-            if let Some(marker) = &mut heading.layout.marker {
+            if let Some(marker) = &mut heading.layout_mut().marker {
                 marker.capture = "ForgeHarnessPrompt".into();
             }
             let row_count = heading.text.row_count();
@@ -3078,7 +3342,7 @@ impl<'profile> TimelineRenderer<'profile> {
             exchange,
             agents,
             depth,
-            exchange.content(&clarification.content, false)?,
+            &exchange.content(&clarification.content, false)?,
             None,
         )?;
         self.finish_section(section, &id, closed);
@@ -3419,9 +3683,8 @@ impl<'profile> TimelineRenderer<'profile> {
     }
 
     fn literal(&mut self, id: &str, text: &str, action: Option<TranscriptAction>) -> Result<()> {
-        let mut block =
-            TranscriptRenderer::new(self.content_width())?.literal(BlockId(id.into()), text, 2)?;
-        TranscriptRenderer::heading_marker(&mut block, "Normal");
+        let renderer = TranscriptRenderer::new(self.content_width())?;
+        let mut block = activity_literal(&renderer, BlockId(id.into()), text)?;
         self.literal_action(&mut block, action);
         self.push(block)
     }
@@ -3451,7 +3714,7 @@ impl<'profile> TimelineRenderer<'profile> {
 
     fn offset_layout(&mut self, start: usize, depth: usize) {
         for block in &mut self.block[start..] {
-            block.layout.indent += depth * 2;
+            block.layout_mut().indent += depth * 2;
         }
     }
 
@@ -3480,35 +3743,81 @@ impl<'profile> TimelineRenderer<'profile> {
         closed: bool,
         kind: NodeKind,
     ) -> &mut NodeState {
-        let node = NodeState::new(
-            FoldId(identity.into()),
-            kind,
-            if closed {
-                NodeDisplay::Heading
-            } else {
-                NodeDisplay::Full
-            },
-        );
         let selected = &self.block[start..];
-        if selected
-            .iter()
-            .map(|block| block.text.row_count())
-            .sum::<usize>()
-            < 2
-            && kind != NodeKind::Tool
-        {
-            return self.block[start].metadata.node.insert(node);
+        let has_body = kind == NodeKind::Tool
+            || selected
+                .iter()
+                .map(|block| block.text.row_count())
+                .sum::<usize>()
+                >= 2;
+        let end = has_body.then(|| block_end(selected.last().expect("fold has a heading")));
+        fold_heading(&mut self.block[start], identity, closed, kind, end)
+    }
+}
+
+pub(crate) fn activity_literal(
+    renderer: &TranscriptRenderer<'_>,
+    id: BlockId,
+    text: &str,
+) -> Result<BufferBlock> {
+    let mut block = renderer.literal(id, text, 2)?;
+    TranscriptRenderer::heading_marker(&mut block, "Normal");
+    Ok(block)
+}
+
+pub(super) fn mark_progress(block: &mut BufferBlock) -> Result<()> {
+    let marker = block
+        .metadata
+        .layout
+        .as_mut()
+        .and_then(|layout| layout.marker.as_mut())
+        .context("live commentary has no marker")?;
+    marker.text = "●".into();
+    marker.capture = "ForgeHarnessProgress".into();
+    let node = block
+        .metadata
+        .node
+        .as_mut()
+        .context("live commentary has no node")?;
+    node.lifecycle = NodeLifecycle::Live;
+    node.default_display = NodeDisplay::Full;
+    node.display = NodeDisplay::Full;
+    for fold in &mut block.metadata.fold {
+        if fold.id == node.id {
+            fold.closed = false;
         }
-        let heading = &self.block[start];
-        let end = self.block[start + 1..].last().unwrap_or(heading);
-        let anchor = BlockAnchor {
-            block: end.id.clone(),
-            position: TextPosition {
-                row: end.text.row_count(),
-                column: 0,
-            },
-        };
-        self.block[start].metadata.fold.push(FoldRange {
+    }
+    Ok(())
+}
+
+fn block_end(block: &BufferBlock) -> BlockAnchor {
+    BlockAnchor {
+        block: block.id.clone(),
+        position: TextPosition {
+            row: block.text.row_count(),
+            column: 0,
+        },
+    }
+}
+
+fn fold_heading<'a>(
+    heading: &'a mut BufferBlock,
+    identity: &str,
+    closed: bool,
+    kind: NodeKind,
+    end: Option<BlockAnchor>,
+) -> &'a mut NodeState {
+    let node = NodeState::new(
+        FoldId(identity.into()),
+        kind,
+        if closed {
+            NodeDisplay::Heading
+        } else {
+            NodeDisplay::Full
+        },
+    );
+    if let Some(anchor) = end {
+        heading.metadata.fold.push(FoldRange {
             collapsed_suffix: None,
             heading_start: None,
             collapse_children: false,
@@ -3519,10 +3828,9 @@ impl<'profile> TimelineRenderer<'profile> {
             end: anchor,
             closed,
         });
-        let heading = &mut self.block[start];
-        TranscriptRenderer::fold_layout_marker(&heading.content.text, &mut heading.layout);
-        heading.metadata.node.insert(node)
+        TranscriptRenderer::fold_marker(heading);
     }
+    heading.metadata.node.insert(node)
 }
 
 fn observed_state_label(state: crate::agent::ObservedAgentState) -> &'static str {
@@ -3610,11 +3918,12 @@ fn agent_summary(run: &crate::agent::Agent, now_ms: i64) -> String {
 }
 
 /// Format a finished child with its own clock and the parent's display preferences.
-fn agent_result_label(
+fn agent_result_row(
     now_ms: i64,
     delegated: &DelegatedAgent<'_>,
     display: HeadingDisplay,
-) -> String {
+    number: usize,
+) -> forge_transcript::agent::AgentResultRow {
     let exchange = delegated.exchange;
     let mut measurements = live_measurements(exchange, &exchange.tool_clock(), now_ms);
     measurements.context_before = None;
@@ -3625,11 +3934,12 @@ fn agent_result_label(
     AgentResult {
         state: exchange.state(),
         name: delegated.run.label(),
+        number,
         model: delegated.run.selection.as_ref().map(AgentModel::Live),
         changed_files: Some(u64::try_from(files).expect("file count fits in u64")),
         error: exchange.finalization_error.as_deref(),
     }
-    .label(&measurements, display)
+    .row(&measurements, display)
 }
 
 /// Locate the live file change row within its exchange.
@@ -3939,7 +4249,9 @@ fn render_exchange_activity_heading(
         frame.finalization_error,
     );
     let id = BlockId(format!("{}:summary", frame.id));
-    heading.render(width, id, frame.finished).map_err(crate::HarnessError::from)
+    heading
+        .render(width, id, frame.finished)
+        .map_err(crate::HarnessError::from)
 }
 
 /// Find the compaction that holds the exchange heading, as its start and, once it has ended,
@@ -4076,7 +4388,7 @@ pub(crate) mod tests {
                 let live = live.text.wire_rows().join("");
                 let settled = settled.text.wire_rows().join("");
                 assert_eq!(live.contains("out 60"), tokens, "{live}");
-                assert_eq!(live.contains("ctx 0 → 58.7k"), growth, "{live}");
+                assert_eq!(live.contains(" │ 0 → 58.7k"), growth, "{live}");
                 assert_eq!(
                     live.split(" │ ").skip(1).collect::<Vec<_>>(),
                     settled.split(" │ ").skip(1).collect::<Vec<_>>()
@@ -4102,7 +4414,7 @@ pub(crate) mod tests {
                     .expect("child result");
                 let label = child.text.wire_rows().join("");
                 assert_eq!(label.contains("out 60"), tokens, "{label}");
-                assert!(!label.contains("ctx"), "{label}");
+                assert!(!label.contains('→'), "{label}");
                 assert!(child.metadata.target.iter().any(|target| matches!(
                     projected.action.get(&target.id),
                     Some(super::TranscriptAction::Agent { run_id }) if run_id == "child-0"
@@ -4122,7 +4434,7 @@ pub(crate) mod tests {
             },
         );
         let live = super::exchange_activity_heading(exchange, 2, &width, display)?;
-        assert!(!live.text.wire_rows().join("").contains("ctx"));
+        assert!(!live.text.wire_rows().join("").contains('→'));
         let mut missing = measurements;
         missing.context_after = None;
         let settled = settled_exchange_heading(
@@ -4132,7 +4444,7 @@ pub(crate) mod tests {
             &missing,
             display,
         )?;
-        assert!(!settled.text.wire_rows().join("").contains("ctx"));
+        assert!(!settled.text.wire_rows().join("").contains('→'));
         Ok(())
     }
 

@@ -123,6 +123,7 @@ fn check_tree_survives_handoff_until_successor_starts() {
                     .map(|(title, state)| CheckCommandActivity {
                         file: None,
                         title: title.into(),
+                        filter: None,
                         selection: None,
                         state,
                         started_at_ms: Some(0),

@@ -3,8 +3,8 @@ use std::ops::Range;
 use forge_diff::patch::PatchStats;
 use forge_exchange::ExchangeState;
 
-use crate::transcript::TranscriptRenderer;
 use crate::error::Result;
+use crate::transcript::TranscriptRenderer;
 use forge_buffer::{
     block::{BufferBlock, Decoration, TextPosition, TextRange},
     identity::BlockId,
@@ -274,24 +274,24 @@ pub fn token_display(tokens: u64) -> String {
 }
 
 /// Format a child file count only when the child edited workspace files.
-fn agent_file_label(changed: u64) -> Option<String> {
+pub(crate) fn agent_file_label(changed: u64) -> Option<String> {
     (changed > 0).then(|| {
         let noun = if changed == 1 { "file" } else { "files" };
         format!("{changed} {noun} changed")
     })
 }
 
-/// Format `ctx before → after` when both context sizes are known.
-fn context_growth_label(before: Option<u64>, after: Option<u64>) -> Option<String> {
+/// Format `before → after` when both context sizes are known.
+pub(crate) fn context_growth_label(before: Option<u64>, after: Option<u64>) -> Option<String> {
     Some(format!(
-        "ctx {} → {}",
+        "{} → {}",
         token_display(before?),
         token_display(after?)
     ))
 }
 
 /// Keep throughput visible when the provider omits individual token counts.
-fn response_token_label(
+pub(crate) fn response_token_label(
     usage: &forge_provider_api::usage::TokenUsage,
     speed: Option<String>,
 ) -> Option<String> {
@@ -309,7 +309,7 @@ pub fn response_speed(output: Option<u64>, duration: u64) -> Option<String> {
 }
 
 /// Format token expenditure as `input (N% cached) -> output`, omitting unavailable counts.
-fn token_usage_label(usage: &forge_provider_api::usage::TokenUsage) -> Option<String> {
+pub(crate) fn token_usage_label(usage: &forge_provider_api::usage::TokenUsage) -> Option<String> {
     let input = usage.input.map(|input| {
         let mut label = token_display(input);
         // Input sums every request in the exchange, so a bare percentage beside it reads

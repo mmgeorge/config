@@ -7,6 +7,7 @@ use crate::broker::{
     ForegroundAdmission, ForegroundFinalization, HarnessBroker, PlanQuestionResult,
     PlanSubmissionResult, StagedHostCompletion,
 };
+use crate::error::Result;
 use crate::exchange::{
     CheckpointSettlement, Exchange, ExchangeCollection, ExchangeNode, ExchangeOutcome, RunningTurn,
 };
@@ -15,7 +16,6 @@ use crate::provider::{
     HarnessEvent, PromptMode, ProviderRequest, session_execution::InputPresentation,
 };
 use crate::timeline::stream::TimelinePatch;
-use crate::error::Result;
 use forge_protocol::message::SessionEvent;
 use std::sync::Arc;
 
@@ -145,6 +145,11 @@ impl ActiveExchange {
         settlement: &Arc<crate::provider::session_execution::SettlementCell>,
     ) -> Result<()> {
         broker.commit_host_file_change(&mut self.record, change, id, Some(settlement), false)
+    }
+
+    /// Collect child measurements while the foreground still owns its pending close.
+    pub(crate) fn prepare_agent_totals(&mut self, broker: &HarnessBroker) -> Result<()> {
+        broker.prepare_agent_totals(&mut self.record)
     }
 
     pub(crate) fn commit_finish<T>(

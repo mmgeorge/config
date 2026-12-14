@@ -1,13 +1,13 @@
 //! Scalar display facts published with a settled exchange.
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, Row, named_params};
 use serde::{Deserialize, Serialize};
 
 use crate::state_code::{StateCode, StoredState, UnknownStateCode};
 use forge_checks::CheckState;
-use forge_exchange::ExchangeOutcome;
+use forge_exchange::{ExchangeOutcome, agent::AgentTotals};
 
 /// Identify the saved evidence or projection step that prevented displaying edits.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -90,6 +90,9 @@ pub struct CompletedExchangeSummary {
     pub check_case_count: u64,
     pub check_case_passed_count: u64,
 
+    /// Measurements of the latest assignment of each direct child.
+    pub agent_totals: AgentTotals,
+
     pub timeline_has_notices: bool,
 
     /// Context before the exchange's first measured turn.
@@ -144,6 +147,7 @@ impl CompletedExchangeSummary {
             check_definition_passed_count: 0,
             check_case_count: 0,
             check_case_passed_count: 0,
+            agent_totals: AgentTotals::default(),
             timeline_has_notices: false,
             context_before: None,
             context_after: None,
@@ -202,6 +206,21 @@ impl CompletedExchangeSummary {
             check_definition_passed_count: row.get("check_definition_passed_count")?,
             check_case_count: row.get("check_case_count")?,
             check_case_passed_count: row.get("check_case_passed_count")?,
+            agent_totals: AgentTotals {
+                agent_completed_count: row.get("agent_completed_count")?,
+                agent_failed_count: row.get("agent_failed_count")?,
+                agent_cancelled_count: row.get("agent_cancelled_count")?,
+                agent_interrupted_count: row.get("agent_interrupted_count")?,
+                agent_elapsed_ms: row.get("agent_elapsed_ms")?,
+                agent_tool_count: row.get("agent_tool_count")?,
+                agent_tool_success_count: row.get("agent_tool_success_count")?,
+                agent_tool_denial_count: row.get("agent_tool_denial_count")?,
+                agent_tool_duration_ms: row.get("agent_tool_duration_ms")?,
+                agent_token_input_count: row.get("agent_token_input_count")?,
+                agent_token_cached_input_count: row.get("agent_token_cached_input_count")?,
+                agent_token_output_count: row.get("agent_token_output_count")?,
+                agent_file_changed_count: row.get("agent_file_changed_count")?,
+            },
             timeline_has_notices: row.get("timeline_has_notices")?,
             context_before: row.get("context_before")?,
             context_after: row.get("context_after")?,
@@ -266,6 +285,19 @@ impl CompletedExchangeSummary {
                 check_definition_passed_count,
                 check_case_count,
                 check_case_passed_count,
+                agent_completed_count,
+                agent_failed_count,
+                agent_cancelled_count,
+                agent_interrupted_count,
+                agent_elapsed_ms,
+                agent_tool_count,
+                agent_tool_success_count,
+                agent_tool_denial_count,
+                agent_tool_duration_ms,
+                agent_token_input_count,
+                agent_token_cached_input_count,
+                agent_token_output_count,
+                agent_file_changed_count,
                 timeline_has_notices,
                 context_before,
                 context_after,
@@ -308,6 +340,19 @@ impl CompletedExchangeSummary {
                 :check_definition_passed_count,
                 :check_case_count,
                 :check_case_passed_count,
+                :agent_completed_count,
+                :agent_failed_count,
+                :agent_cancelled_count,
+                :agent_interrupted_count,
+                :agent_elapsed_ms,
+                :agent_tool_count,
+                :agent_tool_success_count,
+                :agent_tool_denial_count,
+                :agent_tool_duration_ms,
+                :agent_token_input_count,
+                :agent_token_cached_input_count,
+                :agent_token_output_count,
+                :agent_file_changed_count,
                 :timeline_has_notices,
                 :context_before,
                 :context_after,
@@ -351,6 +396,19 @@ impl CompletedExchangeSummary {
                 ":check_definition_passed_count": self.check_definition_passed_count,
                 ":check_case_count": self.check_case_count,
                 ":check_case_passed_count": self.check_case_passed_count,
+                ":agent_completed_count": self.agent_totals.agent_completed_count,
+                ":agent_failed_count": self.agent_totals.agent_failed_count,
+                ":agent_cancelled_count": self.agent_totals.agent_cancelled_count,
+                ":agent_interrupted_count": self.agent_totals.agent_interrupted_count,
+                ":agent_elapsed_ms": self.agent_totals.agent_elapsed_ms,
+                ":agent_tool_count": self.agent_totals.agent_tool_count,
+                ":agent_tool_success_count": self.agent_totals.agent_tool_success_count,
+                ":agent_tool_denial_count": self.agent_totals.agent_tool_denial_count,
+                ":agent_tool_duration_ms": self.agent_totals.agent_tool_duration_ms,
+                ":agent_token_input_count": self.agent_totals.agent_token_input_count,
+                ":agent_token_cached_input_count": self.agent_totals.agent_token_cached_input_count,
+                ":agent_token_output_count": self.agent_totals.agent_token_output_count,
+                ":agent_file_changed_count": self.agent_totals.agent_file_changed_count,
                 ":timeline_has_notices": self.timeline_has_notices,
                 ":context_before": self.context_before,
                 ":context_after": self.context_after,

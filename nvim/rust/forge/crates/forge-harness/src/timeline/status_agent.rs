@@ -21,7 +21,7 @@ pub struct StatusAgent {
     pub depth: usize,
     /// Child task name.
     pub label: String,
-    /// Resolved model with its speed suffix, when a selection is known.
+    /// Resolved model with its speed icon, when a selection is known.
     pub model_label: Option<String>,
     /// Whether the child exchange is still waiting to start.
     pub starting: bool,
@@ -38,6 +38,19 @@ pub struct StatusAgent {
 }
 
 impl StatusAgent {
+    /// Return the profile name and stable numeric suffix from the agent's task name.
+    pub(crate) fn display_identity(&self) -> (&str, usize) {
+        // Generated task labels carry their stable number, which must not shift when a sibling
+        // finishes and disappears from the live status snapshot.
+        if let Some((profile, number)) = self.label.rsplit_once('-')
+            && !profile.is_empty()
+            && let Ok(number) = number.parse::<usize>()
+        {
+            return (profile, number);
+        }
+        (&self.label, 1)
+    }
+
     /// Return the child's active execution time at `now_ms`.
     pub fn elapsed_ms(&self, now_ms: i64) -> u64 {
         if self.starting {

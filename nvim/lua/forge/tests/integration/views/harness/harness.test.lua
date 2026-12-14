@@ -867,9 +867,10 @@ T["status_agents_branch_coexists_with_question_branch"] = function()
   local lines = status.content.lines
   eq(lines[1]:find(" │ Waiting on the explorers", 1, true) ~= nil, true)
   eq(lines[2], "├ Agents · 3 running")
-  eq(lines[3], "│ ├ ⠋ 43s · code-explorer-1 · gpt-6-luna + · 6/6 tools · 2s · Tracing reservation admission")
-  eq(lines[4], "│ └ ⠋ 43s · code-explorer-2 · gpt-6-luna + · 12/13 tools · 2s")
-  eq(lines[5], "│   └ ⠋ 43s · nested-reviewer · gpt-6-luna +")
+  eq(lines[3], "│ └ code-explorer · 󱐌 gpt-6-luna")
+  eq(lines[4], "│   ◐  #1 43s ·   6/6 · Tracing reservation admission    ◐  #2 43s · 12/13")
+  eq(lines[5], "│   └ nested-reviewer · 󱐌 gpt-6-luna")
+  eq(lines[6], "│     ◐  #1 43s ·   0/0")
   eq(lines[#lines], "└ Should this apply to all sessions?")
   local thought = vim.iter(status.content.highlights):find(function(highlight)
     return highlight.capture == "ForgeHarnessAgentThought"
@@ -880,10 +881,84 @@ T["status_agents_branch_coexists_with_question_branch"] = function()
   for _, mark in ipairs(marks) do
     if mark[2] > 0 then
       spinner_rows[#spinner_rows + 1] = mark[2]
-      eq(mark[3], lines[mark[2] + 1]:find("⠋", 1, true) - 1)
+      eq(lines[mark[2] + 1]:sub(mark[3] + 1, mark[3] + #"◐"), "◐")
     end
   end
-  eq(spinner_rows, { 2, 3, 4 })
+  eq(spinner_rows, { 3, 3, 5 })
+end
+
+T["status_keeps_two_agent_previews_and_spinners_on_one_row"] = function()
+  local row = "  ◐  #1  3.2m · 14/15 · First thought    ◐  #2  3.2m · 28/29 · Second thought"
+  local first_start = row:find("First thought", 1, true) - 1
+  local second_start = row:find("Second thought", 1, true) - 1
+  local first_spinner = row:find("◐", 1, true) - 1
+  local second_spinner = row:find("◐", first_spinner + 2, true) - 1
+  local function range(start_column, end_column)
+    return { start = { row = 1, column = start_column }, ["end"] = { row = 1, column = end_column } }
+  end
+  local snapshot = { block = { { id = "agents", text = { "Working", row }, metadata = {
+    status = { row = 0, animated = true },
+    thought = { range(first_start, first_start + #"First thought"), range(second_start, second_start + #"Second thought") },
+    decoration = {
+      { range = { start = { row = 0, column = 0 }, ["end"] = { row = 2, column = 0 } }, capture = "ForgeStatusHint" },
+      { range = range(first_spinner, first_spinner + #"◐"), capture = "ForgeTimelineStatusSpinner" },
+      { range = range(second_spinner, second_spinner + #"◐"), capture = "ForgeTimelineStatusSpinner" },
+      { range = range(first_start, first_start + #"First"), capture = "ForgeMarkdownEmphasis", priority = 110 },
+      { range = range(second_start, second_start + #"Second"), capture = "ForgeMarkdownEmphasis", priority = 110 },
+    },
+  } } } }
+  local content = require("forge.views.harness.status_hint").compose(snapshot, {}, {}, 120)
+  eq(content.lines[2], row)
+  eq(#content.spinners, 2)
+  local row_highlight = vim.iter(content.highlights):find(function(highlight)
+    return highlight.row == 1 and highlight.column == nil
+  end)
+  eq(row_highlight.capture, "ForgeStatusHint")
+  local styled_ranges = 0
+  for _, highlight in ipairs(content.highlights) do
+    if highlight.capture == "ForgeMarkdownEmphasis" and highlight.row == 1 then
+      styled_ranges = styled_ranges + 1
+    end
+  end
+  eq(styled_ranges, 2)
+end
+
+T["status_animation_keeps_phase_and_agent_marks_distinct"] = function()
+  local view_module = require("forge.views.harness.status_view")
+  local status_buffer = vim.api.nvim_create_buf(false, true)
+  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, status_buffer, { force = true }) end)
+  vim.api.nvim_buf_set_lines(status_buffer, 0, -1, false, { "Working", "First thought    Second thought" })
+  local view = setmetatable({
+    closed = false, suspended = false, options = { alive = function() return true end },
+    window = vim.api.nvim_get_current_win(), buffer = status_buffer, leading_rows = 0,
+    content = { animated = 0, spinners = { { row = 1, column = 0 }, { row = 1, column = 18 } } },
+    animation_namespace = vim.api.nvim_create_namespace(""),
+  }, view_module)
+  view_module.draw_animation(view, 0)
+  local marks = vim.api.nvim_buf_get_extmarks(status_buffer, view.animation_namespace, 0, -1, {})
+  eq(vim.tbl_map(function(mark) return mark[1] end, marks), { 1, 2, 3 })
+end
+
+T["status_split_grows_to_sixteen_rows"] = function()
+  vim.o.lines = 60
+  local transcript_buffer, transcript_window, _, composer_window =
+    require("forge.views.harness.layout").open("status-height")
+  local transcript = require("forge.buffer").open("status-height", { buffer = transcript_buffer, generated = true,
+    expected_changedtick = vim.api.nvim_buf_get_changedtick(transcript_buffer), preserve_view = true })
+  local status = require("forge.views.harness.status_view").new({ transcript = transcript,
+    transcript_window = transcript_window, composer_window = composer_window, alive = function() return true end,
+    notice = error, recover = error })
+  MiniTest.finally(function() pcall(status.close, status) pcall(require("forge.buffer").close, transcript) end)
+  local lines = vim.tbl_map(function(index) return "Agent row " .. index end, vim.fn.range(1, 24))
+  vim.bo[status.buffer].modifiable = true
+  vim.api.nvim_buf_set_lines(status.buffer, 0, -1, false, lines)
+  vim.bo[status.buffer].modifiable = false
+  status.content, status.content_width = { lines = lines }, vim.api.nvim_win_get_width(transcript_window)
+  status.window = vim.api.nvim_open_win(status.buffer, false, {
+    split = "above", win = composer_window, height = 1, focusable = false, mouse = false,
+  })
+  status:resize()
+  eq(vim.api.nvim_win_get_height(status.window), 16)
 end
 
 T["control_responsiveness"] = function()
@@ -2051,6 +2126,41 @@ T["transcript_screen_rows_stay_stable_through_content_and_status_shrinkage"] = f
   local grown = position()
   assert(grown.top > before.top, "new content must scroll into view")
   eq(grown.focused, true)
+end
+
+T["commentary_marker_breathes_until_the_answer_replaces_it"] = function()
+  local draw, stopped
+  stub(require("forge.infra.render_loop"), "every", function(_, callback)
+    draw = callback
+    return function() stopped = true end
+  end)
+  require("forge.infra.highlights").setup()
+  local replica = require("forge.buffer")
+  local transcript = replica.open("progress", { filetype = "ForgeHarness", source_projected = true })
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, transcript.buffer)
+  local function show(revision, capture, text)
+    local block = { id = text, text = { text }, metadata = {
+      target = {}, decoration = {}, editable_region = {},
+      layout = { indent = 2, marker = { text = "●", capture = capture } },
+    } }
+    eq(replica.apply_snapshot(transcript, {
+      document = transcript.document, revision = revision, block = { block },
+    }).kind, "Applied")
+  end
+  show(0, "ForgeHarnessProgress", "Editing")
+  require("forge.input").open(transcript, window, { fold_markers = true })
+  local function color(now)
+    draw(now)
+    vim.cmd("redraw!")
+    local row = vim.fn.screenpos(window, 1, 1).row - 1
+    local cell = vim.api.nvim__inspect_cell(1, row, 0)
+    eq(cell[1], "●")
+    return cell[2].foreground
+  end
+  eq({ color(0), color(1000), color(2000) }, { 0xffffff, 0x808080, 0xffffff })
+  show(1, "ForgeHarnessResponse", "Finished")
+  eq(stopped, true)
 end
 
 T["transcript_message_guides"] = function()

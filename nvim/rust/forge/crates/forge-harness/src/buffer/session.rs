@@ -4048,17 +4048,11 @@ fn project_indexed_text(
         let renderer = super::transcript::TranscriptRenderer::new(width)?;
         let mut block =
             renderer.prompt_with_access(previous.id.clone(), body.text()?, Some(label))?;
-        block.metadata.node.clone_from(&previous.metadata.node);
-        block
-            .metadata
-            .transcript_exchange
-            .clone_from(&previous.metadata.transcript_exchange);
         block
             .metadata
             .prompt_input_id
             .clone_from(&previous.metadata.prompt_input_id);
-        super::layout::materialize(&mut block)?;
-        super::message::prepare(&mut block, width)?;
+        forge_transcript::message::replace(previous, &mut block, width)?;
         super::projection::ProjectedMessage {
             block,
             action: HashMap::new(),
@@ -4620,7 +4614,7 @@ fn apply_projection<'operation>(
             && let Some(exchange) = timeline.projected_exchange(*index, exchange_id)
         {
             if let Some(changes) =
-                append_first_response(open, entry_id, exchange, turn, block_id, &width)?
+                append_first_reply(open, entry_id, exchange, turn, block_id, &width)?
             {
                 changed.extend(changes);
                 continue;
@@ -5582,7 +5576,8 @@ fn append_activity_message(
         return Ok(None);
     };
     let commentary = message.role() == Some(AgentMessageRole::Commentary);
-    if (!commentary && message.delivery() != MessageDelivery::Unknown)
+    if section.response().is_none()
+        || (!commentary && message.delivery() != MessageDelivery::Unknown)
         || (commentary && !message.pending_check_results.is_empty())
     {
         return Ok(None);
@@ -5834,8 +5829,8 @@ fn classify_activity_commentary(
     }))
 }
 
-/// Publish the first answer in its retained response slot.
-fn append_first_response(
+/// Fill the vacant reply slot without projecting the preceding activity.
+fn append_first_reply(
     open: &mut OpenSession,
     entry_id: &str,
     exchange: &crate::exchange::Exchange,
@@ -5868,17 +5863,22 @@ fn append_first_response(
         return Ok(None);
     };
     // A result-dependent answer can change the exchange layout and needs full projection.
-    if exchange
+    let Some(response) = exchange
         .message_for_node(node)
-        .is_none_or(|message| !message.pending_check_results.is_empty())
-    {
-        return Ok(None);
-    }
-    let Some((node, response)) = section
-        .response()
-        .filter(|(response_node, _)| response_node.id() == node.id())
+        .filter(|message| message.pending_check_results.is_empty() && message.has_visible_text)
     else {
         return Ok(None);
+    };
+    use super::projection::MarkdownRole;
+    let role = match section.response() {
+        Some((selected, _)) if selected.id() == node.id() => MarkdownRole::Response,
+        None if super::layout::is_unclassified_stream(response) => MarkdownRole::Message,
+        None if response.role() == Some(forge_provider_api::AgentMessageRole::Commentary)
+            && section.collection().is_none() =>
+        {
+            MarkdownRole::Commentary
+        }
+        _ => return Ok(None),
     };
     let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
@@ -5951,6 +5951,7 @@ fn append_first_response(
         &id,
         &section_id,
         response.text(),
+        role,
         tail.order,
         width,
         &open.excerpts,
@@ -5993,7 +5994,9 @@ fn append_first_response(
     });
     entry.response_tail = None;
     let unsettled = open.unsettled_exchange.contains(&exchange.id);
-    if unsettled {
+    if !matches!(role, MarkdownRole::Response) {
+        entry.activity_tail = None;
+    } else if unsettled {
         entry.response.push(id.clone());
     }
     let mut block = projected.block;
@@ -6367,7 +6370,12 @@ fn update_file_change(
         };
         parent.push(id);
     }
-    if parent.last() != Some(&summary_id) {
+    if parent.last() != Some(&summary_id)
+        && !parent
+            .last()
+            .and_then(|id| document.block(id))
+            .is_some_and(is_progress)
+    {
         return Ok(None);
     }
     let order = tail.map_or(0, |tail| tail.order);
@@ -6610,7 +6618,11 @@ fn append_visible_tool(
         .block(&BlockId(format!("{section_id}:summary")))
         .filter(|block| {
             owns(&block.id)
-                && parent.contains(&block.id)
+                && (parent.contains(&block.id)
+                    || parent
+                        .last()
+                        .and_then(|id| document.block(id))
+                        .is_some_and(is_progress))
                 && block.metadata.transcript_exchange == previous_tool.metadata.transcript_exchange
         })
     else {
@@ -6670,6 +6682,15 @@ fn append_visible_tool(
             block: projected.block,
         },
     ]))
+}
+
+fn is_progress(block: &forge_buffer::block::BufferBlock) -> bool {
+    use forge_buffer::node::{NodeKind, NodeLifecycle};
+    block.metadata.node.as_ref().is_some_and(|node| {
+        node.kind == NodeKind::Thought
+            && node.parent.is_none()
+            && node.lifecycle == NodeLifecycle::Live
+    })
 }
 
 /// Activate the current Thought's first Tools group without rerendering its commentary.
@@ -6742,21 +6763,27 @@ fn begin_commentary_tool_group(
     };
     let Some(previous) = transcript.document.block(&anchor).filter(|block| {
         block.metadata.fold.is_empty()
-            && block.metadata.node.as_ref().is_some_and(|node| {
-                node.kind == NodeKind::Thought && node.parent.as_ref() == Some(&parent.id)
-            })
+            && (is_progress(block)
+                || block.metadata.node.as_ref().is_some_and(|node| {
+                    node.kind == NodeKind::Thought && node.parent.as_ref() == Some(&parent.id)
+                }))
     }) else {
         return Ok(None);
     };
-    let at_section_end = heading.metadata.fold.iter().any(|fold| {
-        fold.id == parent.id
-            && fold.end.block == anchor
-            && fold.end.position
-                == (TextPosition {
-                    row: previous.text.row_count(),
-                    column: 0,
-                })
-    });
+    let progress = is_progress(previous);
+    let at_section_end = if progress {
+        transcript.is_entry_tail(owner, &anchor)
+    } else {
+        heading.metadata.fold.iter().any(|fold| {
+            fold.id == parent.id
+                && fold.end.block == anchor
+                && fold.end.position
+                    == (TextPosition {
+                        row: previous.text.row_count(),
+                        column: 0,
+                    })
+        })
+    };
     if !at_section_end
         || [heading, previous].into_iter().any(|block| {
             transcript.block_owner(&block.id) != Some(owner)
@@ -6768,15 +6795,17 @@ fn begin_commentary_tool_group(
     let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
-    if entry.activity_tail.as_ref().is_none_or(|tail| {
-        tail.section_id != section_id.as_ref()
-            || previous
-                .metadata
-                .node
-                .as_ref()
-                .and_then(|node| node.order.checked_add(1))
-                != Some(tail.next_order)
-    }) {
+    if !progress
+        && entry.activity_tail.as_ref().is_none_or(|tail| {
+            tail.section_id != section_id.as_ref()
+                || previous
+                    .metadata
+                    .node
+                    .as_ref()
+                    .and_then(|node| node.order.checked_add(1))
+                    != Some(tail.next_order)
+        })
+    {
         return Ok(None);
     }
     let Some(exchange_heading) = entry.activity.exchange.get_mut(section_id.as_ref()) else {
@@ -6801,6 +6830,9 @@ fn begin_commentary_tool_group(
         return Ok(None);
     };
     exchange_heading.attach_live_tool();
+    if progress {
+        super::projection::mark_progress(&mut projected.branch.block[0])?;
+    }
     let heading = exchange_heading.refresh(section, heading, width, now_ms, heading_display)?;
     entry
         .activity
@@ -6822,7 +6854,7 @@ fn begin_commentary_tool_group(
         TranscriptChange::ReplaceFoldLeaf {
             owner: owner.to_owned(),
             anchor,
-            parent: vec![summary],
+            parent: if progress { Vec::new() } else { vec![summary] },
             block: projected.branch.block,
         },
     ]))
@@ -7137,8 +7169,20 @@ mod tests {
                 open.view.sections.set(
                     &mut open.view.transcript,
                     super::super::sections::SectionRequest {
-                        view,
+                        view: view.clone(),
                         sequence: 1,
+                        id: &format!("{}:exchange", exchange.id),
+                        expanded: true,
+                        more: false,
+                        page: None,
+                    },
+                )?;
+                open.view.apply_projection()?;
+                open.view.sections.set(
+                    &mut open.view.transcript,
+                    super::super::sections::SectionRequest {
+                        view,
+                        sequence: 2,
                         id: &group,
                         expanded: true,
                         more: false,
@@ -7998,6 +8042,7 @@ mod tests {
         let command = |title: &str, state, started_at_ms, completed_at_ms| CheckCommandActivity {
             file: None,
             title: title.into(),
+            filter: None,
             selection: None,
             started_at_ms: Some(started_at_ms),
             completed_at_ms,

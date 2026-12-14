@@ -84,6 +84,7 @@ impl Transcript {
     pub async fn expand(
         &self,
         frame: &BufferSnapshot,
+        sequence: u64,
         matches: impl Fn(&NodeState) -> bool,
     ) -> Result<()> {
         let node = frame
@@ -95,7 +96,7 @@ impl Transcript {
         self.node(
             &node.id.0,
             node.generation,
-            1,
+            sequence,
             NodeAction::SetExpansion { expanded: true },
             80,
         )

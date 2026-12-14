@@ -252,10 +252,9 @@ impl StatusDocument {
             *document == self.id && revision == self.document.revision(),
             "status document revision changed"
         );
-        let (current, action) = self
-            .action
-            .as_ref()
-            .ok_or_else(|| crate::error::HarnessError::Rejected("status is not actionable".to_owned()))?;
+        let (current, action) = self.action.as_ref().ok_or_else(|| {
+            crate::error::HarnessError::Rejected("status is not actionable".to_owned())
+        })?;
         ensure!(current == target, "status action changed");
         Ok(action.clone())
     }
@@ -427,9 +426,6 @@ impl StatusView<'_> {
                 continue;
             }
             due.elapsed(now_ms, agent.elapsed_ms(now_ms));
-            if let Some(tool_ms) = agent.tool_ms(now_ms) {
-                due.elapsed(now_ms, tool_ms);
-            }
         }
     }
 }
@@ -598,6 +594,114 @@ fn bind_action(
 /// Render selected commands with live progress and failure causes on their heading rows.
 ///
 /// File selectors reserve a bullet from the start, independently of command progress.
+struct CheckStatusRow<'source> {
+    prefix: &'source str,
+    filter: Option<&'source str>,
+    details: &'source str,
+    trailing: &'source str,
+    target: Option<&'source str>,
+    output: Option<&'source str>,
+}
+
+/// Fit one check heading to a physical row, shortening its filter before other details.
+fn check_status_row(width: &WidthProfile, row: CheckStatusRow<'_>) -> Result<String> {
+    let CheckStatusRow {
+        prefix,
+        filter,
+        details,
+        trailing,
+        target,
+        output,
+    } = row;
+    let display_cells = |text: &str| LayoutWidth::from(width).cells(text, 0);
+    let render = |filter: Option<&str>, target: Option<&str>, output: Option<&str>| {
+        let mut line = prefix.to_owned();
+        if let Some(filter) = filter {
+            line.push_str(" · filter ");
+            line.push_str(filter);
+        }
+        line.push_str(details);
+        if let Some(target) = target {
+            line.push_str(" · ");
+            line.push_str(target);
+        }
+        line.push_str(trailing);
+        if let Some(output) = output {
+            line.push_str(" · ");
+            line.push_str(output);
+        }
+        line
+    };
+    let full = render(filter, target, output);
+    if display_cells(&full)? <= width.columns {
+        return Ok(full);
+    }
+
+    if let Some(filter) = filter {
+        let without_filter = render(None, target, output);
+        let filter_prefix = " · filter ";
+        let occupied = display_cells(&without_filter)? + display_cells(filter_prefix)?;
+        if occupied < width.columns {
+            let available = width.columns - occupied;
+            let clipped = LayoutWidth::from(width)
+                .inset(width.columns.saturating_sub(available))
+                .clip_plain(filter, "…")?;
+            if !clipped.is_empty() {
+                let candidate = render(Some(&clipped), target, output);
+                if display_cells(&candidate)? <= width.columns {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    let fixed = render(None, None, None);
+    let fixed_cells = display_cells(&fixed)?;
+    if fixed_cells >= width.columns {
+        return Ok(width.clip_plain(&fixed, "…")?);
+    }
+
+    let separator_cells = display_cells(" · ")?;
+    let target_separator = if target
+        .is_some() { separator_cells } else { Default::default() };
+    let output_separator = if output
+        .is_some() { separator_cells } else { Default::default() };
+    let flexible_cells = width
+        .columns
+        .saturating_sub(fixed_cells + target_separator + output_separator);
+    let fitted_target = target
+        .filter(|_| flexible_cells > 0)
+        .map(|target| {
+            LayoutWidth::from(width)
+                .inset(width.columns.saturating_sub(flexible_cells))
+                .clip_plain(target, "…")
+        })
+        .transpose()?;
+    let used_target = fitted_target
+        .as_deref()
+        .map(display_cells)
+        .transpose()?
+        .unwrap_or_default();
+    let remaining = flexible_cells.saturating_sub(used_target);
+    let fitted_output = output
+        .filter(|_| remaining > 0)
+        .map(|output| {
+            LayoutWidth::from(width)
+                .inset(width.columns.saturating_sub(remaining))
+                .clip_plain(output, "…")
+        })
+        .transpose()?;
+    Ok(render(
+        None,
+        fitted_target.as_deref(),
+        fitted_output.as_deref(),
+    ))
+}
+
+fn one_line_check_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn append_checks(
     block: &mut BufferBlock,
     width: &WidthProfile,
@@ -613,6 +717,7 @@ fn append_checks(
     }
     let mut lines = Vec::new();
     let mut running_rows = Vec::new();
+    let mut diagnostic_decorations = Vec::new();
     while let Some(command) = commands.next() {
         let last = last_group && commands.peek().is_none();
         let branch = if last { "└" } else { "├" };
@@ -639,9 +744,11 @@ fn append_checks(
             running_rows.push(lines.len());
         }
         let mut details = Vec::new();
+        let mut trailing_details = Vec::new();
         if let Some(selection) = &command.selection {
             details.push(selection.clone());
         }
+        let mut target = None;
         let mut show_output = true;
         if let Some(AdapterProgress::Tests(tests)) = &command.progress {
             let failed_cases = command.state == CheckState::Failed && tests.failed > 0;
@@ -656,20 +763,21 @@ fn append_checks(
                 show_output = false;
             } else if running {
                 show_output = tests.phase != Some(TestPhase::Run);
-                append_phase(&mut details, tests.phase, tests.message.as_deref());
+                target = append_phase(&mut details, tests.phase, tests.message.as_deref());
             }
         }
         if running {
             if let Some(AdapterProgress::Diagnostics(diagnostics)) = &command.progress {
                 if diagnostics.phase.is_some() {
-                    append_phase(
+                    target = append_phase(
                         &mut details,
                         diagnostics.phase,
                         diagnostics.message.as_deref(),
                     );
                 }
                 if let Some(total) = diagnostics.targets_total {
-                    details.push(format!("{}/{total} targets", diagnostics.targets_finished));
+                    trailing_details
+                        .push(format!("{}/{total} targets", diagnostics.targets_finished));
                 }
             }
             if let Some(progress) = &command.progress {
@@ -680,10 +788,14 @@ fn append_checks(
                     }
                     AdapterProgress::Format(format) => (format.errors, format.warnings),
                 };
-                for (count, label) in [(errors, "error"), (warnings, "warning")] {
+                for (count, icon, capture) in [
+                    (errors, "", "ForgeStatusError"),
+                    (warnings, "", "ForgeStatusWarning"),
+                ] {
                     if count > 0 {
-                        let suffix = if count == 1 { "" } else { "s" };
-                        details.push(format!("{count} {label}{suffix}"));
+                        let label = format!("{icon} {count}");
+                        diagnostic_decorations.push((lines.len(), label.clone(), capture));
+                        trailing_details.push(label);
                     }
                 }
             }
@@ -694,10 +806,10 @@ fn append_checks(
                     || format!("{} file outcomes", format.reported),
                     |total| format!("{}/{total} files", format.reported),
                 );
-                details.push(format!("{files} · {} unformatted", format.unformatted));
+                trailing_details.push(format!("{files} · {} unformatted", format.unformatted));
             }
         }
-        if show_output
+        let output = if show_output
             && !matches!(
                 command.state,
                 CheckState::Pending | CheckState::Passed | CheckState::Skipped
@@ -706,17 +818,59 @@ fn append_checks(
             && !details.iter().any(|detail| {
                 detail == output_line || detail.ends_with(&format!(" · {output_line}"))
             })
-        {
-            details.push(output_line.clone());
-        }
+            && target.as_deref() != Some(output_line.as_str())
+            && !trailing_details.iter().any(|detail| {
+                detail == output_line || detail.ends_with(&format!(" · {output_line}"))
+            }) {
+            Some(one_line_check_text(output_line))
+        } else {
+            None
+        };
         let details: String = details
             .iter()
             .map(|detail| format!(" · {detail}"))
             .collect();
-        lines.push(format!(
-            "{branch} {marker} {}{elapsed}{outcome}{details}",
-            command.title
-        ));
+        let trailing_details: String = trailing_details
+            .iter()
+            .map(|detail| format!(" · {detail}"))
+            .collect();
+        let line = check_status_row(
+            width,
+            CheckStatusRow {
+                prefix: &format!("{branch} {marker} {}", one_line_check_text(&command.title)),
+                filter: command
+                    .filter
+                    .as_deref()
+                    .map(one_line_check_text)
+                    .as_deref(),
+                details: &format!("{elapsed}{outcome}{details}"),
+                trailing: &trailing_details,
+                target: target.as_deref(),
+                output: output.as_deref(),
+            },
+        )?;
+        for (row, label, capture) in diagnostic_decorations
+            .iter()
+            .filter(|(row, _, _)| *row == lines.len())
+        {
+            if let Some(column) = line.find(label) {
+                block.metadata.decoration.push(Decoration {
+                    range: TextRange {
+                        start: TextPosition {
+                            row: block.text.row_count() + *row,
+                            column,
+                        },
+                        end: TextPosition {
+                            row: block.text.row_count() + *row,
+                            column: column + label.len(),
+                        },
+                    },
+                    capture: (*capture).into(),
+                    priority: 110,
+                });
+            }
+        }
+        lines.push(line);
         if let Some(path) = &command.file {
             let stem = if last { "  " } else { "│ " };
             let layout = LayoutWidth::from(width);
@@ -777,7 +931,7 @@ fn append_phase(
     details: &mut Vec<String>,
     phase: Option<forge_checks::results::TestPhase>,
     message: Option<&str>,
-) {
+) -> Option<String> {
     use forge_checks::results::TestPhase;
     let label = match phase {
         Some(TestPhase::Build) => "Building",
@@ -787,20 +941,17 @@ fn append_phase(
         None => "Preparing tests",
     };
     details.push(label.into());
-    if phase != Some(TestPhase::Run)
-        && let Some(message) = message.map(str::trim)
-        && !message.is_empty()
-        && !message.starts_with("{\"")
-    {
-        details.push(message.split_whitespace().collect::<Vec<_>>().join(" "));
+    if phase == Some(TestPhase::Run) {
+        return None;
     }
+    let message = message.map(str::trim)?;
+    if message.is_empty() || message.starts_with("{\"") {
+        return None;
+    }
+    Some(message.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// Render one row per unfinished child: elapsed time, identity, tool progress, and reasoning.
-///
-/// Rows stay unwrapped so the spinner and reasoning columns keep exact byte positions; the
-/// editor clips each row carrying a reasoning segment to its window. The reasoning segment uses
-/// its own capture so the editor never merges a child's thought into the root preview.
+/// Group live children by profile and model, keeping their activity in aligned status rows.
 fn append_agents(
     block: &mut BufferBlock,
     agents: &[StatusAgent],
@@ -808,6 +959,16 @@ fn append_agents(
     now_ms: i64,
     width: &WidthProfile,
 ) -> Result<()> {
+    struct DisplayAgent<'agent> {
+        agent: &'agent StatusAgent,
+        profile: &'agent str,
+        number: usize,
+        model: &'agent str,
+        elapsed: String,
+        tools: String,
+        thought: Option<(BufferBlock, String)>,
+    }
+
     let mut rows = block
         .text
         .wire_rows()
@@ -815,76 +976,241 @@ fn append_agents(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let start = rows.len();
-    let root = if heading {
-        rows.push(format!("└ {}", agents_heading(agents)));
-        "  "
-    } else {
-        ""
-    };
-    for (index, agent) in agents.iter().enumerate() {
-        let last = agents[index + 1..]
-            .iter()
-            .take_while(|later| later.depth >= agent.depth)
-            .all(|later| later.depth > agent.depth);
-        let branch = if last { "└" } else { "├" };
-        let indent = "  ".repeat(agent.depth);
+    let mut display_agents = Vec::with_capacity(agents.len());
+    for agent in agents {
+        let (profile, number) = agent.display_identity();
         let elapsed = if agent.starting {
             "starting".to_owned()
         } else {
             elapsed_label(agent.elapsed_ms(now_ms) / 1000)
         };
-        let prefix = format!("{root}{indent}{branch} ");
-        let mut row = format!("{prefix}⠋ {elapsed} · {}", agent.label);
-        if let Some(model) = &agent.model_label {
-            row.push_str(&format!(" · {model}"));
-        }
-        if let Some(tools) = forge_transcript::heading::tool_count_label(
-            forge_transcript::heading::ToolTally {
-                successful: agent.tool_completed,
-                total: agent.tool_total,
-                ..Default::default()
-            },
-            agent.tool_ms(now_ms),
-        ) {
-            row.push_str(&format!(" · {tools}"));
-        }
-        let spinner = prefix.len();
-        block
-            .metadata
-            .decoration
-            .push(status_spinner(rows.len(), spinner, "⠋"));
-        if let Some(summary) = &agent.reasoning_summary
-            && let Some(thought) = MarkdownRenderer::styled_sentence(
-                BlockId(format!(
-                    "{}:agent:{}:thought",
-                    block.id.0, agent.exchange_id
-                )),
-                summary,
-                width,
-            )?
-        {
-            row.push_str(" · ");
-            let column = row.len();
-            row.push_str(
-                thought
+        let tools = format!("{}/{}", agent.tool_completed, agent.tool_total);
+        let thought = agent
+            .reasoning_summary
+            .as_deref()
+            .map(|summary| {
+                MarkdownRenderer::styled_sentence(
+                    BlockId(format!(
+                        "{}:agent:{}:thought",
+                        block.id.0, agent.exchange_id
+                    )),
+                    summary,
+                    width,
+                )
+            })
+            .transpose()?
+            .flatten()
+            .map(|thought| {
+                let text = thought
                     .block
                     .text
                     .row(0)
-                    .expect("styled sentence has one row"),
-            );
-            place_thought(
-                block,
-                thought.block,
-                TextPosition {
-                    row: rows.len(),
-                    column,
-                },
-                row.len(),
-                "ForgeHarnessAgentThought",
-            );
-        }
-        rows.push(row);
+                    .expect("styled sentence has one row")
+                    .to_owned();
+                (thought.block, text)
+            });
+        display_agents.push(DisplayAgent {
+            agent,
+            profile,
+            number,
+            model: agent.model_label.as_deref().unwrap_or(""),
+            elapsed,
+            tools,
+            thought,
+        });
     }
+
+    let single_agent = display_agents.len() == 1;
+    let mut groups = Vec::<(usize, String, String, Vec<usize>)>::new();
+    for (index, display) in display_agents.iter().enumerate() {
+        let model = display.model.to_owned();
+        let group = groups.iter_mut().find(|group| {
+            group.0 == display.agent.depth && group.1 == display.profile && group.2 == model
+        });
+        if let Some(group) = group {
+            group.3.push(index);
+        } else {
+            groups.push((
+                display.agent.depth,
+                display.profile.to_owned(),
+                model,
+                vec![index],
+            ));
+        }
+    }
+
+    if heading && !single_agent {
+        rows.push(format!("└ {}", agents_heading(agents)));
+    }
+
+    let number_width = display_agents
+        .iter()
+        .map(|agent| width.cells(&format!("#{}", agent.number), 0))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .max()
+        .unwrap_or_default();
+    let elapsed_width = display_agents
+        .iter()
+        .map(|agent| width.cells(&agent.elapsed, 0))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .max()
+        .unwrap_or_default();
+    let tools_width = display_agents
+        .iter()
+        .map(|agent| width.cells(&agent.tools, 0))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .max()
+        .unwrap_or_default();
+    let has_thoughts = display_agents.iter().any(|agent| agent.thought.is_some());
+    let mut fixed_prefix = String::from("◐  ");
+    fixed_prefix.push_str(&" ".repeat(number_width));
+    fixed_prefix.push(' ');
+    fixed_prefix.push_str(&" ".repeat(elapsed_width));
+    fixed_prefix.push_str(" · ");
+    fixed_prefix.push_str(&" ".repeat(tools_width));
+    let fixed_width = width.cells(&fixed_prefix, 0)?;
+    let deepest_group = groups.iter().map(|group| group.0).max().unwrap_or_default();
+    let row_indent = deepest_group.saturating_mul(2) + 4;
+    let available_width = width.columns.saturating_sub(row_indent);
+    let two_column_width = available_width.saturating_sub(4) / 2;
+    let use_two_columns = !single_agent && fixed_width <= two_column_width;
+    let thought_widths = if use_two_columns && has_thoughts {
+        let flexible = available_width.saturating_sub(fixed_width * 2 + 4);
+        let widest_left_thought = groups
+            .iter()
+            .flat_map(|group| group.3.iter().step_by(2))
+            .filter_map(|index| {
+                display_agents[*index]
+                    .thought
+                    .as_ref()
+                    .map(|(_, text)| text)
+            })
+            .map(|thought| width.cells(thought, 0))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .max()
+            .unwrap_or_default();
+        let preview_space = flexible.saturating_sub(6);
+        if preview_space == 0 {
+            (0, 0)
+        } else {
+            let left = widest_left_thought.min(preview_space / 2);
+            (left, preview_space - left)
+        }
+    } else if !single_agent && !use_two_columns && has_thoughts {
+        (available_width.saturating_sub(fixed_width + 3), 0)
+    } else {
+        (0, 0)
+    };
+    if single_agent {
+        let agent = &mut display_agents[0];
+        let depth = agent.agent.depth;
+        let mut row = format!(
+            "{}└ ◐ {} #{}",
+            "  ".repeat(depth),
+            agent.profile,
+            agent.number
+        );
+        if !agent.model.is_empty() {
+            row.push_str(&format!(" · {}", agent.model));
+        }
+        row.push_str(&format!(" · {} · {}", agent.elapsed, agent.tools));
+        let max_thought_width = width.columns.saturating_sub(width.cells(&row, 0)? + 3);
+        let separator = agent.thought.is_some() && max_thought_width > 0;
+        let thought_column = if separator {
+            row.push_str(" · ");
+            Some(row.len())
+        } else {
+            None
+        };
+        let row_number = rows.len();
+        if let (Some((thought, source)), Some(column)) = (agent.thought.take(), thought_column) {
+            let preview = append_agent_thought(
+                block,
+                row_number,
+                column,
+                thought,
+                &source,
+                max_thought_width,
+                width,
+            )?;
+            row.push_str(&preview);
+        }
+        block.metadata.decoration.push(status_spinner(
+            row_number,
+            row.find('◐').expect("agent row contains its spinner"),
+            "◐",
+        ));
+        rows.push(row);
+    } else {
+        for (group_index, (depth, profile, model, indexes)) in groups.iter().enumerate() {
+            {
+                let last = groups[group_index + 1..]
+                    .iter()
+                    .take_while(|later| later.0 >= *depth)
+                    .all(|later| later.0 > *depth);
+                let branch = if last { "└" } else { "├" };
+                let model_label = if model.is_empty() {
+                    profile.clone()
+                } else {
+                    format!("{profile} · {model}")
+                };
+                rows.push(format!(
+                    "{}{branch} {model_label}",
+                    "  ".repeat(*depth + usize::from(heading))
+                ));
+            }
+
+            for pair in indexes.chunks(if use_two_columns { 2 } else { 1 }) {
+                let row_number = rows.len();
+                let mut row = "  ".repeat(*depth + 2);
+                let left_width =
+                    fixed_width + usize::from(thought_widths.0 > 0) * 3 + thought_widths.0;
+                for (side, index) in pair.iter().enumerate() {
+                    let agent = &mut display_agents[*index];
+                    let preview_width = if side == 0 {
+                        thought_widths.0
+                    } else {
+                        let right_start = (*depth + 2) * 2 + left_width + 4;
+                        row.push_str(
+                            &" ".repeat(right_start.saturating_sub(width.cells(&row, 0)?)),
+                        );
+                        thought_widths.1
+                    };
+                    block
+                        .metadata
+                        .decoration
+                        .push(status_spinner(row_number, row.len(), "◐"));
+                    row.push_str(&format!(
+                        "◐  {:>number_width$} {:>elapsed_width$} · {:>tools_width$}",
+                        format!("#{}", agent.number),
+                        agent.elapsed,
+                        agent.tools
+                    ));
+                    if preview_width > 0
+                        && let Some((thought, source)) = agent.thought.take()
+                    {
+                        row.push_str(" · ");
+                        let preview = append_agent_thought(
+                            block,
+                            row_number,
+                            row.len(),
+                            thought,
+                            &source,
+                            preview_width,
+                            width,
+                        )?;
+                        row.push_str(&preview);
+                    }
+                }
+                rows.push(row);
+            }
+        }
+    }
+
     block.metadata.decoration.push(Decoration {
         range: TextRange {
             start: TextPosition {
@@ -901,6 +1227,50 @@ fn append_agents(
     });
     block.text = BufferText::from_rows(rows)?;
     Ok(())
+}
+
+fn append_agent_thought(
+    block: &mut BufferBlock,
+    row: usize,
+    column: usize,
+    mut thought: BufferBlock,
+    source: &str,
+    max_cells: usize,
+    width: &WidthProfile,
+) -> Result<String> {
+    if max_cells == 0 {
+        return Ok(String::new());
+    }
+    let mut preview_width = width.clone();
+    preview_width.columns = max_cells.max(1);
+    let preview = preview_width.clip_plain(source, "…")?;
+    let retained_bytes = if preview != source && preview.ends_with('…') {
+        preview.len() - '…'.len_utf8()
+    } else {
+        preview.len()
+    };
+    for decoration in &mut thought.metadata.decoration {
+        if decoration.range.start.row == 0 {
+            if decoration.range.end.row > 0 {
+                decoration.range.end.row = 0;
+                decoration.range.end.column = retained_bytes;
+            } else {
+                decoration.range.end.column = decoration.range.end.column.min(retained_bytes);
+            }
+        }
+    }
+    thought.metadata.decoration.retain(|decoration| {
+        decoration.range.start.row != 0 || decoration.range.start.column < retained_bytes
+    });
+    thought.text = BufferText::from_rows(vec![preview.clone()])?;
+    place_thought(
+        block,
+        thought,
+        TextPosition { row, column },
+        column + preview.len(),
+        "ForgeHarnessAgentThought",
+    );
+    Ok(preview)
 }
 
 /// Label the status row while an exchange's result is saved. A cancelled exchange reads as
@@ -1223,13 +1593,59 @@ mod tests {
         .block
         .unwrap();
         let rows = block.text.wire_rows();
-        assert!(
-            rows.contains(&"├ ⠋ tests · 15s · Checking · forge-protocol · 1 error · 2 warnings")
-        );
+        assert!(rows.contains(&"├ ⠋ tests · 15s · Checking · forge-protocol ·  1 ·  2"));
         assert_eq!(
             rows.last().copied(),
             Some("└ ✗ Lua host tests · case · 1 · 3s · failed · 1/1 tests · 1 failed"),
         );
+        let diagnostics = block
+            .metadata
+            .decoration
+            .iter()
+            .filter(|decoration| {
+                matches!(
+                    decoration.capture.as_str(),
+                    "ForgeStatusError" | "ForgeStatusWarning"
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(diagnostics.len(), 2);
+        for decoration in diagnostics {
+            let text = &rows[decoration.range.start.row]
+                [decoration.range.start.column..decoration.range.end.column];
+            assert!(
+                text.starts_with(if decoration.capture == "ForgeStatusError" {
+                    " "
+                } else {
+                    " "
+                })
+            );
+        }
+        Ok(())
+    }
+
+    /// Clip a long explicit filter while keeping the running target and diagnostic counts visible.
+    #[test]
+    fn running_check_filter_is_clipped_before_required_status_details() -> Result<()> {
+        let width = WidthProfile {
+            columns: 114,
+            ..WidthProfile::default()
+        };
+        let row = check_status_row(
+            &width,
+            CheckStatusRow {
+                prefix: "└ ⠋ rust-test",
+                filter: Some("parent_report_keeps_child_failure_and_both_shutdown_attempts"),
+                details: " · 11s · Building",
+                target: Some("forge-provider-antigravity"),
+                trailing: " ·  20 ·  4",
+                output: None,
+            },
+        )?;
+        assert!(row.contains("filter parent_report_"));
+        assert!(row.ends_with("·  20 ·  4"), "{row}");
+        assert!(row.contains("forge-provider-antigravity"), "{row}");
+        assert!(LayoutWidth::from(&width).cells(&row, 0)? <= width.columns);
         Ok(())
     }
 
@@ -1246,7 +1662,7 @@ mod tests {
             exchange_id: format!("{label}:exchange"),
             depth,
             label: label.into(),
-            model_label: Some("gpt-6-luna +".into()),
+            model_label: Some("󱐌 gpt-6-luna".into()),
             starting: false,
             clock: crate::exchange::ExchangeClock::Running {
                 elapsed_ms: 0,
@@ -1287,13 +1703,184 @@ mod tests {
             status_thoughts: true,
             checks: None,
         }
-        .render(&WidthProfile::default(), 44_000)?
+        .render(
+            &WidthProfile {
+                columns: 120,
+                ..WidthProfile::default()
+            },
+            44_000,
+        )?
         .block
         .unwrap();
+        let rows = block.text.wire_rows();
+        assert!(
+            rows.iter().any(|row| row.contains("◐  #1"))
+                && rows.iter().any(|row| row.contains("◐  #2")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.matches('◐').count() == 2),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().all(|row| WidthProfile {
+                columns: 120,
+                ..WidthProfile::default()
+            }
+            .cells(row, 0)
+            .is_ok_and(|cells| cells <= 120)),
+            "{rows:#?}"
+        );
         let document = BufferDocument::new(DocumentId("status-agents:status".into()), vec![block])?;
         forge_test_support::protocol::assert_matches_recording(
             "status-agents.json",
             &document.snapshot(),
+        );
+        Ok(())
+    }
+
+    /// Keep one live child on one compact line without an Agents heading.
+    #[test]
+    fn single_running_agent_uses_compact_identity_and_model_line() -> Result<()> {
+        let agents = vec![running_agent(
+            "code-writer-1",
+            0,
+            (14, 15),
+            Some("Refactoring error enums"),
+        )];
+        let status = SessionPhase::Working {
+            duration_ms: 0,
+            started_at_ms: Some(0),
+            activity: WorkflowActivity::Working,
+            reasoning_summary: None,
+            running_tool: None,
+            execution: None,
+        };
+        let block = StatusView {
+            id: "status",
+            status: &status,
+            agents: &agents,
+            status_thoughts: true,
+            checks: None,
+        }
+        .render(&WidthProfile::default(), 44_000)?
+        .block
+        .unwrap();
+        let rows = block.text.wire_rows();
+        assert_eq!(rows.len(), 2, "{rows:#?}");
+        assert!(
+            rows[1].starts_with("└ ◐ code-writer #1 · 󱐌 gpt-6-luna · 43s · 14/15 · "),
+            "{rows:#?}"
+        );
+        assert!(!rows[1].contains("Agents ·"), "{rows:#?}");
+        assert!(
+            block
+                .metadata
+                .decoration
+                .iter()
+                .any(|decoration| decoration.capture == "ForgeHarnessAgentThought"),
+            "{:#?}",
+            block.metadata.decoration
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sixteen_agents_fit_eleven_rows_and_keep_their_columns_on_resize() -> Result<()> {
+        let agents = (1..=16)
+            .map(|number| {
+                running_agent(
+                    &format!("writer-{number}"),
+                    0,
+                    (number, 20),
+                    Some("Reviewing error handling"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let status = SessionPhase::Working {
+            duration_ms: 0,
+            started_at_ms: Some(0),
+            activity: WorkflowActivity::Working,
+            reasoning_summary: None,
+            running_tool: None,
+            execution: None,
+        };
+        for columns in [120, 68, 50] {
+            let width = WidthProfile {
+                columns,
+                ..WidthProfile::default()
+            };
+            let block = StatusView {
+                id: "status",
+                status: &status,
+                agents: &agents,
+                status_thoughts: true,
+                checks: None,
+            }
+            .render(&width, 44_000)?
+            .block
+            .unwrap();
+            let rows = block.text.wire_rows();
+            assert_eq!(rows.len(), 11, "{rows:?}");
+            let mut right = None;
+            for row in &rows[3..] {
+                assert!(width.cells(row, 0)? <= columns, "{row}");
+                let (left, _) = row.rsplit_once('◐').unwrap();
+                assert!(left.ends_with("    "), "{row}");
+                let offset = width.cells(left, 0)?;
+                assert_eq!(*right.get_or_insert(offset), offset);
+                assert_eq!(row.matches('…').count(), if columns == 68 { 2 } else { 0 });
+                assert_eq!(row.contains("Reviewing"), columns == 120);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep every child when the status window forces one-column agent rows.
+    #[test]
+    fn narrow_agent_status_keeps_all_rows_in_one_column() -> Result<()> {
+        let agents = vec![
+            running_agent("code-writer-1", 0, (6, 6), None),
+            running_agent("code-writer-2", 0, (12, 13), None),
+            running_agent("reviewer-1", 0, (4, 5), None),
+        ];
+        let status = SessionPhase::Working {
+            duration_ms: 0,
+            started_at_ms: Some(0),
+            activity: WorkflowActivity::Working,
+            reasoning_summary: None,
+            running_tool: None,
+            execution: None,
+        };
+        let width = WidthProfile {
+            columns: 32,
+            ..WidthProfile::default()
+        };
+        let block = StatusView {
+            id: "status",
+            status: &status,
+            agents: &agents,
+            status_thoughts: false,
+            checks: None,
+        }
+        .render(&width, 44_000)?
+        .block
+        .unwrap();
+        let rows = block.text.wire_rows();
+        assert_eq!(
+            rows.iter().filter(|row| row.contains('◐')).count(),
+            agents.len(),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("#1")) && rows.iter().any(|row| row.contains("#2")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().filter(|row| row.contains('◐')).all(|row| width
+                .cells(row, 0)
+                .is_ok_and(|cells| cells <= width.columns)),
+            "{rows:#?}"
         );
         Ok(())
     }

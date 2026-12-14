@@ -91,6 +91,7 @@ pub use self::plan_execution::ExecutionControlReply;
 use crate::agent::{Agent, AgentRegistry, AgentState};
 use crate::buffer::session::SessionPresentation;
 use crate::checkpoint::{GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths};
+use crate::error::{Context, Result};
 use crate::exchange::{ActiveWait, Exchange, ExchangeNode, ExchangeState, ProviderChangeIndex};
 use crate::goal::{ContinuationDecision, GoalRecord, GoalState};
 use crate::permissions::store::PermissionStore;
@@ -119,7 +120,6 @@ use crate::timeline::{
     SessionEventKind, SessionEventRecord, TimelineEntry, TimelineProjection, TimelineProjector,
 };
 use crate::workspace::WorkspaceKind;
-use crate::error::{Context, Result};
 use forge_protocol::message::{Request, Response, SessionEvent};
 use forge_trace::TraceStore;
 use serde::{Deserialize, Serialize};
@@ -3287,10 +3287,15 @@ impl HarnessBroker {
         }
         let plan = self.observer.admission.runtime()?.active_plan.clone();
         let document = if let Some(plan) = &plan {
-            match self.plan_file.read_working_document(&self.session.id, &plan.id) {
+            match self
+                .plan_file
+                .read_working_document(&self.session.id, &plan.id)
+            {
                 Ok(document) => Some(document),
                 // A working document is optional until the first draft is saved.
-                Err(error) if matches!(error.kind(), crate::HarnessError::Io(io) if io.kind() == std::io::ErrorKind::NotFound) => None,
+                Err(error) if matches!(error.kind(), crate::HarnessError::Io(io) if io.kind() == std::io::ErrorKind::NotFound) => {
+                    None
+                }
                 Err(error) => return Err(error),
             }
         } else {
@@ -4262,26 +4267,23 @@ impl HarnessBroker {
         let outcome = match attempt {
             None => MessageOutcome::Pending,
             Some(Ok(())) => MessageOutcome::Steered,
-            Some(Err(error)) => {
-                
-                match error.kind() {
-                    crate::error::HarnessError::ProviderError(provider_error) => {
-                        match provider_error.as_ref() {
+            Some(Err(error)) => match error.kind() {
+                crate::error::HarnessError::ProviderError(provider_error) => {
+                    match provider_error.as_ref() {
                         ProviderError::PreparationFailed(_)
                         | ProviderError::NotConsumed
                         | ProviderError::Unsupported(_) => MessageOutcome::Pending,
                         ProviderError::Failure { failure, .. }
-                        if failure.disposition()
-                            == forge_provider_api::FailureDisposition::Unchanged =>
+                            if failure.disposition()
+                                == forge_provider_api::FailureDisposition::Unchanged =>
                         {
                             MessageOutcome::Pending
                         }
                         _ => MessageOutcome::Unconfirmed,
-                        }
                     }
-                    _ => MessageOutcome::Unconfirmed,
                 }
-            }
+                _ => MessageOutcome::Unconfirmed,
+            },
         };
         if receipt.outcome != outcome
             && let Err(error) = self
@@ -4627,12 +4629,10 @@ impl HarnessBroker {
             self.agent_exchange_catalog.admit(&work.task);
         }
         match (result, reserved) {
-            (Err(error), Some(admission)) => {
-                Err(match admission.cancel() {
-                    Ok(()) => error,
-                    Err(cancel) => error.with_secondary(cancel.context("release child reservation")),
-                })
-            }
+            (Err(error), Some(admission)) => Err(match admission.cancel() {
+                Ok(()) => error,
+                Err(cancel) => error.with_secondary(cancel.context("release child reservation")),
+            }),
             (result, _) => result,
         }
     }
@@ -5550,9 +5550,9 @@ impl HarnessBroker {
                 .agent_coordinator
                 .cancellation(owner.agent_id().as_str(), &task_id)
                 .is_ok_and(|cancel| *cancel.borrow());
-        let provider_cancelled = output
-            .as_ref()
-            .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)));
+        let provider_cancelled = output.as_ref().is_err_and(|error| {
+            matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_))
+        });
         // The presentation draws a running child's clock from its last snapshot and the current
         // time whenever it refreshes. Holding it from the settle instant until the settled child
         // replaces the running one orders every refresh before that instant, where its label
@@ -5670,16 +5670,20 @@ impl HarnessBroker {
             // the cleanup obligation remain separate evidence for the parent report.
             task.cancelled_by = interrupted_by.filter(|_| task.state == ExchangeState::Cancelled);
             if let Err(error) = &output
-                && !(task.cancelled_by.is_some() && matches!(error, crate::HarnessError::TurnCancelled(_)))
+                && !(task.cancelled_by.is_some()
+                    && matches!(error, crate::HarnessError::TurnCancelled(_)))
             {
                 append_child_diagnostic(&mut task.error, error);
             }
             if task.error.is_none() {
-                task.error = task.cancelled_by.map(|source| source.cancellation_reason().to_owned());
+                task.error = task
+                    .cancelled_by
+                    .map(|source| source.cancellation_reason().to_owned());
             }
             if let Some(error) = &cleanup_error {
                 append_child_diagnostic(&mut exchange.finalization_error, error);
             }
+            exchange.metrics.agent_totals = self.child_totals(&exchange, &presentation);
             exchange.commit_finish(
                 task.state.try_into()?,
                 settled_at_ms,
@@ -7027,10 +7031,14 @@ impl HarnessBroker {
                             Some("closing checkpoint became stale".into());
                     }
                     Err(error) if interaction.is_finished() => return Err(error),
-                    Err(error) => interaction.finalization_error = Some(crate::broker::display_error_chain(&error)),
+                    Err(error) => {
+                        interaction.finalization_error =
+                            Some(crate::broker::display_error_chain(&error))
+                    }
                 }
             }
             self.require_settled_resident_descendants(interaction)?;
+            self.prepare_agent_totals(interaction)?;
             let outcome = interaction.finalization_outcome().unwrap_or(outcome);
             interaction.commit_finish(outcome, self.clock.now_ms(), |closed, _| {
                 self.store.save_event_exchange_close(closed)
@@ -7124,6 +7132,52 @@ impl HarnessBroker {
             pending.extend(children(record));
         }
         Ok(())
+    }
+
+    /// Capture the last assignment of each direct child before releasing resident ownership.
+    fn prepare_agent_totals(&self, parent: &mut Exchange) -> Result<()> {
+        if parent
+            .node_list
+            .iter()
+            .any(|node| matches!(node, ExchangeNode::AgentReference { .. }))
+        {
+            let presentation = self
+                .presentation
+                .lock()
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+            parent.metrics.agent_totals = self.child_totals(parent, &presentation);
+        }
+        Ok(())
+    }
+
+    /// Include committed child closes still waiting for presentation. Leave the heading
+    /// unmeasured if any latest assignment is missing rather than publishing a partial total.
+    fn child_totals(
+        &self,
+        parent: &Exchange,
+        presentation: &SessionPresentation,
+    ) -> Option<Box<forge_exchange::agent::AgentTotals>> {
+        let mut latest = HashMap::new();
+        for node in &parent.node_list {
+            if let ExchangeNode::AgentReference { agent } = node {
+                latest.insert(&agent.child_agent_id, &agent.child_exchange_id);
+            }
+        }
+        if latest.is_empty() {
+            return None;
+        }
+        let children = latest
+            .into_iter()
+            .map(|(session, id)| {
+                self.unprojected_child_closes
+                    .get(id)
+                    .or_else(|| presentation.resident_exchange(id))
+                    .filter(|child| child.session_id == *session && child.is_finished())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Box::new(
+            forge_exchange::agent::AgentTotals::from_exchanges(children),
+        ))
     }
 
     /// Confirm child settlement from retained executions while the parent still owns them.
@@ -9344,7 +9398,9 @@ impl HarnessBroker {
                 let patch = self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .publish_task_start(
                         interaction,
                         task_event,
@@ -9406,7 +9462,9 @@ impl HarnessBroker {
                     let status = self.live_interaction_status(Some(interaction))?;
                     self.presentation
                         .lock()
-                        .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                        .map_err(|_| {
+                            crate::HarnessError::Poisoned("session presentation lock poisoned")
+                        })?
                         .publish_root_input_acceptance(
                             interaction,
                             &prompt_id,
@@ -9866,7 +9924,9 @@ impl HarnessBroker {
                 .or(self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .retained_native_exchange(address.scope.exchange_id.as_str())
                     .and_then(|exchange| exchange.turn_by_address(address))
                     .map(crate::turn::Turn::started_at_ms));
@@ -9916,7 +9976,9 @@ impl HarnessBroker {
                     let patch = self
                         .presentation
                         .lock()
-                        .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                        .map_err(|_| {
+                            crate::HarnessError::Poisoned("session presentation lock poisoned")
+                        })?
                         .update_exchange_usage(&exchange_id, turn_count, elapsed_ms, *mutation)?;
                     let patch = match patch {
                         Some(patch) => patch,
@@ -9940,7 +10002,9 @@ impl HarnessBroker {
                 let patch = self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .update_resident_tool_output(call(), update)?;
                 Ok(Some(patch))
             }
@@ -9959,7 +10023,9 @@ impl HarnessBroker {
                     let patch = self
                         .presentation
                         .lock()
-                        .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                        .map_err(|_| {
+                            crate::HarnessError::Poisoned("session presentation lock poisoned")
+                        })?
                         .update_background_tool(&exchange_id, *record)?;
                     let patch = match patch {
                         Some(patch) => patch,
@@ -10188,7 +10254,9 @@ impl HarnessBroker {
                 let patch = self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .update_question_waits(
                         interaction,
                         &status,
@@ -10283,7 +10351,9 @@ impl HarnessBroker {
                 let patch = self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .append_retained_read_rows(address, edit)?;
                 if patch.is_some() || !appended {
                     return Ok(Some(patch));
@@ -10575,6 +10645,7 @@ impl HarnessBroker {
             self.persist_finalization_entry(exchange, outcome, now_ms)?;
         } else {
             let task_close = self.task_owns_question_gate(exchange)?;
+            self.prepare_agent_totals(exchange)?;
             exchange.commit_finish(outcome, now_ms, |closed, _| {
                 if task_close {
                     self.store.exchange_close_commit(closed, None, None, None)?;
@@ -11648,7 +11719,9 @@ impl HarnessBroker {
             Some(
                 self.presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .refresh_indexed_compaction(&self.store, thread_id, operation_id)?,
             )
         };

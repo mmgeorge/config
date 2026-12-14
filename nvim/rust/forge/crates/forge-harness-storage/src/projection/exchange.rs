@@ -1,11 +1,11 @@
 //! Load exchange openings and settled summary records independently of document layout.
 
+use crate::Result;
+use crate::ensure;
 use crate::{
     exchange_summary::record::CompletedExchangeSummary,
     state_code::{OpeningKind, StateCode},
 };
-use crate::{Result};
-use crate::ensure;
 use forge_exchange::{
     ExchangeState,
     task::{TaskKind, TaskStart},
@@ -21,11 +21,12 @@ const OPENING_COLUMNS: &str = "
                SELECT count(DISTINCT answer.question_id)
                FROM question_message AS answer
                WHERE answer.exchange_id = owner.id AND answer.kind = 2
-           ) END AS answered_count,
-           EXISTS(SELECT 1 FROM exchange AS child
+           ) END AS answered_count";
+/// Find finished children for active exchanges and summaries without outcome counts.
+const HAS_FINISHED_CHILD: &str = "EXISTS(SELECT 1 FROM exchange AS child
                   WHERE child.assigning_exchange_id = owner.id
                     AND child.history_disposition = 0 AND child.retracted_at_ms IS NULL
-                    AND child.state IN (3, 4, 5, 6)) AS has_agents";
+                    AND child.state IN (3, 4, 5, 6))";
 pub(super) const VISIBLE_OPENINGS: &str = "
     LEFT JOIN question ON question.id = owner.opening_question_id
     WHERE owner.session_id = ?1 AND owner.history_disposition = 0
@@ -64,7 +65,8 @@ pub fn visible_opening(
     summary_state: ExchangeState,
 ) -> Result<Option<OpeningRecord>> {
     let sql = format!(
-        "SELECT {OPENING_COLUMNS} FROM exchange AS owner {VISIBLE_OPENINGS}
+        "SELECT {OPENING_COLUMNS}, {HAS_FINISHED_CHILD} AS has_agents
+         FROM exchange AS owner {VISIBLE_OPENINGS}
          AND owner.id = ?2 AND owner.closed_at_ms IS NULL"
     );
     let mut statement = connection.prepare_cached(&sql)?;
@@ -100,12 +102,11 @@ pub fn collapsed_exchanges(
              UNION ALL
              SELECT value FROM json_each(?2)
          )
-         SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
-                owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                owner.closing_checkpoint_id AS file_checkpoint_after_id
+         SELECT {columns}
          FROM visible JOIN exchange AS owner ON owner.id = visible.id
          JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
-         LEFT JOIN question ON question.id = owner.opening_question_id"
+         LEFT JOIN question ON question.id = owner.opening_question_id",
+        columns = closed_columns(),
     );
     let inherited_json = serde_json::to_string(inherited_ids)?;
     let mut statement = connection.prepare_cached(&sql)?;
@@ -126,20 +127,17 @@ pub fn saved_exchange(
     inherited_ids: &[i64],
 ) -> Result<Option<ClosedExchange>> {
     let inherited = inherited_ids.contains(&exchange_id);
+    let columns = closed_columns();
     let sql = if inherited {
         format!(
-            "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
-                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                    owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
+            "SELECT {columns} FROM exchange AS owner
              JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
              LEFT JOIN question ON question.id = owner.opening_question_id
              WHERE owner.id = ?1"
         )
     } else {
         format!(
-            "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
-                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                    owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
+            "SELECT {columns} FROM exchange AS owner
              JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
              {VISIBLE_OPENINGS} AND owner.id = ?2"
         )
@@ -154,6 +152,18 @@ pub fn saved_exchange(
         return Ok(None);
     };
     Ok(Some(read_exchange(row)?))
+}
+
+/// Skip the child lookup when the parent recorded outcomes, even if every child failed.
+fn closed_columns() -> String {
+    format!(
+        "{OPENING_COLUMNS},
+         CASE WHEN saved.agent_completed_count IS NOT NULL THEN 1
+              ELSE {HAS_FINISHED_CHILD} END AS has_agents,
+         saved.*, owner.state AS exchange_outcome,
+         owner.baseline_checkpoint_id AS file_checkpoint_before_id,
+         owner.closing_checkpoint_id AS file_checkpoint_after_id"
+    )
 }
 
 fn read_exchange(row: &Row<'_>) -> Result<ClosedExchange> {
@@ -213,6 +223,7 @@ pub struct SavedAgentResult {
     pub model_id: String,
     pub service_tier: ServiceTier,
     pub state: ExchangeState,
+    pub diagnostic: Option<String>,
     pub elapsed_ms: Option<u64>,
     pub provider_changed_file_count: Option<u64>,
     pub tool_count: u64,
@@ -226,18 +237,27 @@ pub struct SavedAgentResult {
 
 pub fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<SavedAgentResult>> {
     let mut statement = connection.prepare_cached(
-        "SELECT child.id, child.session_id, child.state, session.name, subagent.profile,
+        "WITH ranked AS (
+             SELECT child.id, child.session_id, child.state, child.close_diagnostic,
+                    row_number() OVER (
+                        PARTITION BY child.session_id
+                        ORDER BY child.opened_at_ms DESC, child.id DESC
+                    ) AS run_rank
+             FROM exchange AS child
+             WHERE child.assigning_exchange_id = ?1 AND child.history_disposition = 0
+               AND child.retracted_at_ms IS NULL
+         )
+         SELECT child.id, child.session_id, child.state, child.close_diagnostic, session.name, subagent.profile,
                 subagent.model_id, subagent.service_tier, saved.exchange_elapsed_ms,
                 saved.file_provider_changed_count, saved.tool_count, saved.tool_success_count,
                 saved.tool_denial_count, saved.tool_duration_ms, saved.token_input_count,
                 saved.token_cached_input_count, saved.response_token_output_count,
                 saved.token_output_count, saved.estimated_model_active_ms
-         FROM exchange AS child JOIN session ON session.id = child.session_id
+         FROM ranked AS child JOIN session ON session.id = child.session_id
          JOIN subagent ON subagent.session_id = child.session_id
          LEFT JOIN exchange_summary AS saved ON saved.exchange_id = child.id
-         WHERE child.assigning_exchange_id = ?1 AND child.history_disposition = 0
-           AND child.retracted_at_ms IS NULL
-         ORDER BY child.opened_at_ms, child.id",
+         WHERE child.run_rank = 1
+         ORDER BY session.created_at_ms, session.id",
     )?;
     Ok(statement
         .query_map([exchange_id], |row| {
@@ -249,6 +269,7 @@ pub fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<Sav
                 model_id: row.get("model_id")?,
                 service_tier: row.get::<_, StateCode<ServiceTier>>("service_tier")?.0,
                 state: row.get::<_, StateCode<ExchangeState>>("state")?.0,
+                diagnostic: row.get("close_diagnostic")?,
                 elapsed_ms: row.get("exchange_elapsed_ms")?,
                 provider_changed_file_count: row.get("file_provider_changed_count")?,
                 tool_count: row.get::<_, Option<u64>>("tool_count")?.unwrap_or_default(),

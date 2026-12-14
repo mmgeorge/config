@@ -209,11 +209,132 @@ fn target(targets: Vec<SavedTranscriptTarget>, block: &str) -> Result<SavedTrans
     crate::error::bail!("missing target {block}")
 }
 
-/// Reading a tool must not hydrate the exchange bodies. The SQL guard makes hidden reads fail.
+#[test]
+fn saved_check_run_expands_under_its_category() -> Result<()> {
+    use crate::checks::CheckState;
+    let (_history, mut store) = saved_history()?;
+    let mut run = forge_exchange::test_support::check_run("lint-run", "session", "1", 1);
+    let mut command = forge_exchange::test_support::command_check("compiler");
+    command.state = CheckState::Running;
+    command.started_at_ms = Some(1);
+    run.commands.push(command);
+    run.state = CheckState::Running;
+    store.admit_live_check(&run, None)?;
+    run.commands[0].state = CheckState::Failed;
+    run.commands[0].completed_at_ms = Some(11);
+    run.state = CheckState::Failed;
+    run.completed_at_ms = Some(11);
+    store.finish_live_check(&run, false)?;
+    store.connection.execute(
+        "UPDATE exchange_summary SET check_has_detail=1, check_run_count=1,
+            check_definition_count=1 WHERE exchange_id=1",
+        [],
+    )?;
+    deny_event_replay(&store)?;
+    let width = WidthProfile::default();
+    let (_, mut targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    for id in ["1:results:checks", "1:results:category:typecheck"] {
+        let SavedTranscriptDetail::Ok {
+            target: children, ..
+        } = store.saved_transcript_detail("session", &width, SHOWN, target(targets, id)?)?
+        else {
+            crate::error::bail!("could not expand {id}");
+        };
+        targets = children;
+    }
+    let attempt = targets
+        .into_iter()
+        .find(|target| target.block_id.0.contains(":run:"))
+        .context("missing compiler run")?;
+    let SavedTranscriptDetail::Ok { block, .. } =
+        store.saved_transcript_detail("session", &width, SHOWN, attempt)?
+    else {
+        crate::error::bail!("could not expand the saved run");
+    };
+    assert!(
+        block
+            .iter()
+            .any(|row| row.text.rows().any(|line| line.contains("Output")))
+    );
+    Ok(())
+}
+
+/// A rendered heading alone cannot reveal a hidden child query when issuing a fold target.
+#[test]
+fn measured_agent_target_defers_child_details_until_expansion() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let connection = &store.connection;
+    connection.execute(
+        "UPDATE exchange_summary SET agent_completed_count = 1, agent_failed_count = 0,
+            agent_cancelled_count = 0, agent_interrupted_count = 0 WHERE exchange_id = 1",
+        [],
+    )?;
+    connection.flush_prepared_statement_cache();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "subagent" | "session_event",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let width = WidthProfile::default();
+    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    let agents = target(targets, "1:agents")?;
+
+    deny_event_replay(&store)?;
+    let SavedTranscriptDetail::Ok { block, .. } =
+        store.saved_transcript_detail("session", &width, SHOWN, agents)?
+    else {
+        crate::error::bail!("could not expand measured agents");
+    };
+    assert!(block.iter().any(|row| row.id.0 == "1:agents:5"));
+    Ok(())
+}
+
+/// A follow-up replaces its agent's result row while keeping the agent's original position.
+#[test]
+fn saved_agent_results_keep_only_the_latest_followup() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    store.connection.execute(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms,
+             opening_kind, assigning_exchange_id, history_disposition, retracted_at_ms)
+         VALUES (6, 'child', 3, 13, 15, 1, 1, 0, NULL)",
+        [],
+    )?;
+    store.connection.execute(
+        "INSERT INTO exchange_summary (
+             exchange_id, exchange_elapsed_ms, thinking_has_detail,
+             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
+             check_has_detail, check_run_count, check_definition_count,
+             check_definition_passed_count, check_case_count, check_case_passed_count,
+             timeline_has_notices
+         ) VALUES (6, 3200, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
+        [],
+    )?;
+    let width = WidthProfile::default();
+    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    let agents = target(targets, "1:agents")?;
+    let SavedTranscriptDetail::Ok { block, .. } =
+        store.saved_transcript_detail("session", &width, SHOWN, agents)?
+    else {
+        crate::error::bail!("could not expand saved agent results");
+    };
+    let ids = block
+        .iter()
+        .map(|row| row.id.0.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["1:agents", "1:agents:6"]);
+    assert!(block[1].text.wire_rows()[0].contains("#1 Research"));
+    Ok(())
+}
+
+/// Addressing a nested call must recover its ancestors without rereading their bodies.
+/// Only the storage fixture can deny those reads while opening the tool.
 #[test]
 fn tool_detail_skips_unrelated_prompt_response_and_notice_bodies() -> Result<()> {
     let (_history, store) = saved_history()?;
     let connection = &store.connection;
+    connection.execute("UPDATE exchange_text SET kind = 0 WHERE id = 3", [])?;
     let width = WidthProfile::default();
     let (saved, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
     assert!(
@@ -229,6 +350,48 @@ fn tool_detail_skips_unrelated_prompt_response_and_notice_bodies() -> Result<()>
     else {
         crate::error::bail!("could not expand the thought section");
     };
+    let commentary = target(children, "exchange-text:3")?;
+    let SavedTranscriptDetail::Ok {
+        block,
+        target: children,
+        ..
+    } = store.saved_transcript_detail("session", &width, SHOWN, commentary)?
+    else {
+        crate::error::bail!("could not expand the saved commentary");
+    };
+    let heading = block[0]
+        .metadata
+        .node
+        .as_ref()
+        .context("missing commentary node")?;
+    assert_eq!(heading.parent.as_ref(), Some(&FoldId("1:exchange".into())));
+    assert!(
+        block
+            .iter()
+            .any(|row| row.text.rows().any(|line| line.contains("Steer text")))
+    );
+    for child in ["steer:8", "history-tools:8"] {
+        let row = block
+            .iter()
+            .find(|row| row.id.0 == child)
+            .context("missing activity")?;
+        let node = row
+            .metadata
+            .node
+            .as_ref()
+            .context("missing activity node")?;
+        assert_eq!(node.parent.as_ref(), Some(&heading.id));
+        assert_eq!(
+            row.metadata.layout.as_ref().map(|layout| layout.indent),
+            Some(6)
+        );
+        if child == "history-tools:8" {
+            assert!(
+                !row.metadata.conceal.is_empty(),
+                "Tools shows its marker twice"
+            );
+        }
+    }
     let tool = target(children, "history-tools:8")?;
     connection.flush_prepared_statement_cache();
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {

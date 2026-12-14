@@ -1,4 +1,3 @@
-use forge_transcript::error::{Context, Result};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, Decoration, TargetRange, TextPosition, TextRange},
     identity::{BlockId, FoldId, TargetId},
@@ -9,8 +8,9 @@ use forge_buffer::{
 use forge_diff::patch::PatchStats;
 use forge_exchange::{ExchangeState, checks::CheckRun};
 use forge_provider_api::ServiceTier;
+use forge_transcript::error::{Context, Result};
 use forge_transcript::{
-    agent::{AgentModel, AgentResult},
+    agent::{AgentModel, AgentResult, aligned_agent_results, totals_label},
     checks::summary::check_summary,
     discussion::answer_thought,
     duration::{duration_label, tool_duration},
@@ -115,7 +115,7 @@ fn skill_heading_uses_shared_marker_layout() -> Result<()> {
             .as_ref()
             .unwrap()
             .text;
-        assert_eq!(marker, if wrapped { "▸" } else { "≡" });
+        assert_eq!(marker, "≡");
         assert!(block.text.row(0).unwrap().starts_with(marker));
     }
     Ok(())
@@ -169,7 +169,7 @@ fn speed_only_workspace_heading_marks_utf8_ranges_and_flattens_errors() {
 }
 
 #[test]
-fn saved_result_preserves_speed_and_file_labels_after_the_child_clock() {
+fn saved_result_preserves_speed_and_file_labels_after_the_child_clock() -> Result<()> {
     let measurements = HeadingMeasurements {
         elapsed_ms: Some(2_999),
         tools: Default::default(),
@@ -183,6 +183,7 @@ fn saved_result_preserves_speed_and_file_labels_after_the_child_clock() {
     let child = AgentResult {
         state: ExchangeState::Complete,
         name: "explorer",
+        number: 1,
         model: Some(AgentModel::Saved {
             model: "model",
             tier: ServiceTier::Ultrafast,
@@ -190,12 +191,94 @@ fn saved_result_preserves_speed_and_file_labels_after_the_child_clock() {
         changed_files: Some(1),
         error: None,
     };
+    let row = child.row(
+        &measurements,
+        HeadingDisplay::from_settings(Some(false), None),
+    );
+    let width = WidthProfile::default();
+    let labels = aligned_agent_results(&[row], forge_buffer::width::LayoutWidth::from(&width))?;
+    assert_eq!(labels, ["✓ 2s · #1 explorer · 󱐋 model · 1 file changed"]);
+    Ok(())
+}
+
+#[test]
+fn agent_result_rows_align_duration_number_and_tool_columns() -> Result<()> {
+    let width = WidthProfile::default();
+    let display = HeadingDisplay::from_settings(Some(false), None);
+    let measurements = |elapsed_ms, successful, total, tool_duration_ms| HeadingMeasurements {
+        elapsed_ms: Some(elapsed_ms),
+        tools: ToolTally {
+            successful,
+            denied: 0,
+            total,
+        },
+        tool_duration_ms: Some(tool_duration_ms),
+        usage: Default::default(),
+        output_tokens: None,
+        estimated_model_active_ms: 0,
+        context_before: None,
+        context_after: None,
+    };
+    let rows = [
+        AgentResult {
+            state: ExchangeState::Complete,
+            name: "code-writer-1",
+            number: 1,
+            model: Some(AgentModel::Saved {
+                model: "gpt-6-luna",
+                tier: ServiceTier::Fast,
+            }),
+            changed_files: Some(9),
+            error: None,
+        }
+        .row(&measurements(670_000, 58, 61, 27_000), display),
+        AgentResult {
+            state: ExchangeState::Complete,
+            name: "code-writer-10",
+            number: 10,
+            model: Some(AgentModel::Saved {
+                model: "gpt-6-luna",
+                tier: ServiceTier::Fast,
+            }),
+            changed_files: Some(5),
+            error: None,
+        }
+        .row(&measurements(37_000, 5, 5, 1_000), display),
+    ];
     assert_eq!(
-        child.label(
-            &measurements,
-            HeadingDisplay::from_settings(Some(false), None)
-        ),
-        "✓ Ran 2s · explorer · model · Ultrafast │ 1 file changed"
+        aligned_agent_results(&rows, forge_buffer::width::LayoutWidth::from(&width))?,
+        [
+            "✓ 11.1m ·  #1 code-writer · 󱐌 gpt-6-luna · 58/61 tools · 27s · 9 files changed",
+            "✓   37s · #10 code-writer · 󱐌 gpt-6-luna ·   5/5 tools ·  1s · 5 files changed",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn agent_totals_heading_uses_exchange_metrics_and_display_preferences() {
+    let totals = forge_exchange::agent::AgentTotals {
+        agent_completed_count: Some(16),
+        agent_failed_count: Some(0),
+        agent_cancelled_count: Some(0),
+        agent_interrupted_count: Some(0),
+        agent_elapsed_ms: Some(1_092_000),
+        agent_tool_count: Some(1_376),
+        agent_tool_success_count: Some(1_238),
+        agent_tool_denial_count: Some(11),
+        agent_tool_duration_ms: Some(564_000),
+        agent_token_input_count: Some(482_000),
+        agent_token_cached_input_count: Some(418_000),
+        agent_token_output_count: Some(96_000),
+        agent_file_changed_count: Some(84),
+    };
+    assert_eq!(
+        totals_label(&totals, 0, HeadingDisplay::from_settings(Some(true), None)),
+        "Agents · 16/16 completed · 18.2m │ 84 files changed │ 1238/1376 tools · 11 denied · 9.4m │ 482.0k (87% cached) → 96.0k"
+    );
+    assert_eq!(
+        totals_label(&totals, 2, HeadingDisplay::from_settings(Some(false), None)),
+        "Agents · 16 completed · 2 running · 18.2m │ 84 files changed │ 1238/1376 tools · 11 denied · 9.4m"
     );
 }
 
@@ -465,7 +548,8 @@ fn block(kind: NodeKind, lifecycle: NodeLifecycle) -> forge_transcript::error::R
 /// Settling used to clear the choice for Tools groups as it does for live commentary, so a
 /// group opened just before its calls finished folded again about a tenth of a second later.
 #[test]
-fn settling_keeps_an_opened_tools_group_open_and_clears_live_commentary() -> forge_transcript::error::Result<()> {
+fn settling_keeps_an_opened_tools_group_open_and_clears_live_commentary()
+-> forge_transcript::error::Result<()> {
     for (kind, kept) in [(NodeKind::ToolGroup, true), (NodeKind::Thought, false)] {
         let mut nodes = NodeMap::default();
         nodes.register(&block(kind, NodeLifecycle::Live)?)?;

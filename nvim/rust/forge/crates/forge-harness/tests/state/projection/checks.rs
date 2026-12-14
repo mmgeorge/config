@@ -1,5 +1,4 @@
 use super::{ProjectedEntry, project_at};
-use forge_harness::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::{
     identity::TargetId,
@@ -24,6 +23,7 @@ use forge_exchange::{
     timeline::TimelineOwner,
 };
 use forge_harness::buffer::identity::DisplayRegistry;
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     buffer::projection::{TranscriptAction, project},
     timeline::TimelineEntry,
@@ -106,7 +106,7 @@ const FIXTURE_NOW_MS: i64 = 1_800_000_000_000;
 #[test]
 fn summaries_count_definitions_cases_and_runs_independently() -> Result<()> {
     let mut run = retried_checks()?;
-    let text = rendered_text(&render_checks(&run)?);
+    let text = aligned_text(&render_checks(&run)?);
     assert!(
         text.contains("Checks · 700ms · 7 runs · 5/5 checks passed · 3/3 cases passed"),
         "{text}"
@@ -305,7 +305,11 @@ fn exchange_results_report_a_failed_run_that_started_no_check() -> Result<()> {
                 && row.contains("planned test resolution has not completed")),
         "{text}"
     );
-    assert!(text.contains("lint · Skipped"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("−") && line.contains("lint")),
+        "{text}"
+    );
     assert!(!text.contains("build"), "{text}");
     Ok(())
 }
@@ -314,11 +318,13 @@ fn exchange_results_report_a_failed_run_that_started_no_check() -> Result<()> {
 #[test]
 fn diagnostic_folds_keep_the_log_and_details_with_their_attempt() -> Result<()> {
     let projected = render_checks(&diagnostic_run()?)?;
-    let text = rendered_text(&projected);
+    let text = aligned_text(&projected);
     for expected in [
         "Builds · 20ms · 2 runs · 1/1 passed",
-        "Run 1 · Failed · 10ms · 3 errors · 1 warning",
-        "Run 2 · Passed · 10ms · 1 warning",
+        "✗ 10ms · #1 Compiler ·  3 ·  1 ·  1",
+        "✓ 10ms · #2 Compiler ·  1",
+        "Diagnostics · 5",
+        "Diagnostics · 1",
         "Errors · 3",
         "Warnings · 1",
         "7:3: wrong type [E0001]",
@@ -332,15 +338,11 @@ fn diagnostic_folds_keep_the_log_and_details_with_their_attempt() -> Result<()> 
     let blocks = &projected.entry.block;
     let index = |needle| index_of(blocks, needle);
     let build = index("Builds ·");
-    let first = index("Run 1 ·");
-    let second = index("Run 2 ·");
+    let first = index("#1 Compiler");
+    let second = index("#2 Compiler");
     assert_eq!(first, build + 1, "{text}");
     for (start, detail) in [(first, "wrong type"), (second, "retry warning")] {
-        assert!(blocks[start + 1].text.wire_rows()[0].contains("Log"));
-        assert_eq!(
-            blocks[start + 1].metadata.node.as_ref().unwrap().kind,
-            NodeKind::Tool
-        );
+        assert!(blocks[start + 1].text.wire_rows()[0].contains("Diagnostics"));
         let fold = &blocks[start].metadata.fold[0];
         assert!(fold.closed);
         let end = blocks
@@ -348,12 +350,19 @@ fn diagnostic_folds_keep_the_log_and_details_with_their_attempt() -> Result<()> 
             .position(|block| block.id == fold.end.block)
             .unwrap();
         assert!((start + 2..=end).contains(&index(detail)), "{text}");
+        let output = blocks[index(detail) + 1..=end]
+            .iter()
+            .find(|block| block.text.rows().any(|row| row.contains("Output")))
+            .context("missing output in the run that reported this diagnostic")?;
+        assert_eq!(output.metadata.node.as_ref().unwrap().kind, NodeKind::Tool);
+        assert_eq!(parent(output)?, &fold.id);
+        assert_eq!(parent(&blocks[start + 1])?, &fold.id);
         if start == first {
             assert!(end < second, "{text}");
         }
     }
     assert!(text.find("wrong type") < text.find("unused value"));
-    let info = containing(&projected, "Information · 1")?;
+    let info = containing(&projected, "Information")?;
     assert_eq!(
         info.metadata.node.as_ref().unwrap().default_display,
         NodeDisplay::Heading
@@ -361,35 +370,13 @@ fn diagnostic_folds_keep_the_log_and_details_with_their_attempt() -> Result<()> 
     Ok(())
 }
 
+/// Keep individual source actions after removing the bulk quickfix action.
 #[test]
-fn quickfix_only_includes_located_diagnostics_and_preserves_severity() -> Result<()> {
+fn diagnostic_source_targets_preserve_coordinates() -> Result<()> {
     let projected = render_checks(&diagnostic_run()?)?;
     assert!(projected.action.values().any(|action| matches!(action, TranscriptAction::File { path, line:7, column:Some(3) } if path == "src/main.rs")));
-    let quickfix = projected
-        .action
-        .values()
-        .find_map(|action| match action {
-            TranscriptAction::Quickfix { items, .. } => Some(items),
-            _ => None,
-        })
-        .expect("located diagnostics expose quickfix");
-    assert_eq!(
-        quickfix.len(),
-        2,
-        "unlocated diagnostics must not enter quickfix"
-    );
-    assert_eq!(quickfix[0].line, None);
-    assert_eq!(quickfix[1].line, Some(7));
-    assert_eq!(quickfix[1].column, Some(3));
-    assert_eq!(quickfix[1].message, "wrong type [E0001]");
-    assert_eq!(
-        quickfix[1].severity,
-        forge_harness::checks::adapter::events::Severity::Error
-    );
-    assert!(
-        rendered_text(&projected)
-            .contains("Load diagnostics into quickfix · 2 located diagnostics")
-    );
+    assert!(projected.action.values().any(|action| matches!(action, TranscriptAction::File { path, line:1, column:None } if path == "src/main.rs")));
+    assert!(!rendered_text(&projected).contains("quickfix"));
     Ok(())
 }
 
@@ -649,7 +636,7 @@ fn failed_cases_show_their_location_and_sort_before_passed_cases() -> Result<()>
         heading.metadata.node.as_ref().unwrap().display,
         NodeDisplay::Heading
     );
-    let run = containing(&projected, "Run 1 · Tests")?;
+    let run = containing(&projected, "#1 Tests")?;
     assert_eq!(
         run.text
             .wire_rows()
@@ -657,7 +644,7 @@ fn failed_cases_show_their_location_and_sort_before_passed_cases() -> Result<()>
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" "),
-        "Run 1 · Tests · Failed · 10ms · 1 passed · 2 failed · 1 not run · 1 not found"
+        "✗ 10ms · #1 Tests · 1 passed · 2 failed · 1 not run · 1 not found"
     );
     let text = rendered_text(&projected);
     for expected in [
@@ -767,8 +754,8 @@ fn runner_failure_stays_outside_the_previous_run_fold() -> Result<()> {
     let retried = render_checks(&run)?;
     let blocks = &retried.entry.block;
     let position = |needle| index_of(blocks, needle);
-    let first = position("Run 1 · Tests");
-    let second = position("Run 2 · Tests · Failed · 10ms · no cases reported");
+    let first = position("#1 Tests");
+    let second = position("✗ 10ms · #2 Tests · no cases reported");
     let first_end = &blocks[first].metadata.fold[0].end.block;
     let first_end = blocks
         .iter()
@@ -779,7 +766,7 @@ fn runner_failure_stays_outside_the_previous_run_fold() -> Result<()> {
         position("Runner failure · runner could not start"),
         second + 1
     );
-    assert!(blocks[second + 2].text.wire_rows()[0].contains("Log"));
+    assert!(blocks[second + 2].text.wire_rows()[0].contains("Output"));
     Ok(())
 }
 
@@ -884,6 +871,15 @@ fn render_in(run: &CheckRun, registry: &mut DisplayRegistry) -> Result<Projected
     )
 }
 
+/// Compare labels independently of padding calculated from other visible columns.
+fn aligned_text(projected: &ProjectedEntry) -> String {
+    rendered_text(projected)
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn rendered_text(projected: &ProjectedEntry) -> String {
     projected
         .entry
@@ -929,22 +925,25 @@ fn parent(block: &BufferBlock) -> Result<&forge_buffer::identity::FoldId> {
 }
 
 #[test]
-fn categories_preserve_file_groups_repeated_runs_and_original_outcomes() -> Result<()> {
+fn categories_align_repeated_runs_and_preserve_file_scopes_and_outcomes() -> Result<()> {
     let projected = render_checks(&categorized_run()?)?;
-    let text = rendered_text(&projected);
+    let text = aligned_text(&projected);
     for expected in [
         "5 runs · 3/4 checks passed",
         "Lint",
         "Builds",
-        "src/main.rs · 1 passed · 1 failed · 300ms",
-        "Run 1 · Passed · 100ms",
-        "Run 2 · Failed · 200ms",
-        "Formatting · 300ms · 2 runs · 0/1 passed",
+        "✓ 100ms · #1 format check · src/main.rs",
+        "✗ 200ms · #2 format check · src/main.rs",
+        "Format · 300ms · 2 runs · 0/1 passed",
         "Tests · 300ms · 1 run · 1/1 checks passed",
     ] {
         assert!(text.contains(expected), "{text}");
     }
-    assert!(!text.contains("format check"), "{text}");
+    let offset = |needle| -> Result<usize> {
+        let row = containing(&projected, needle)?.text.wire_rows()[0];
+        row.find('#').context("missing run number")
+    };
+    assert_eq!(offset("#1 format check")?, offset("#1 lint check")?);
     for category in ["format", "lint", "test", "build"] {
         let block = by_id(&projected, &format!("run:category:{category}"))?;
         let node = block
@@ -991,19 +990,25 @@ fn skipped_retries_do_not_replace_the_last_executed_outcome() -> Result<()> {
 }
 
 #[test]
-fn file_groups_omit_duration_when_an_attempt_is_unfinished() -> Result<()> {
+fn unfinished_attempt_omits_its_duration_without_hiding_earlier_runs() -> Result<()> {
     let mut failed_run = categorized_run()?;
     failed_run.commands[0].state = CheckState::Failed;
     failed_run.commands[1].completed_at_ms = None;
     let failed_projection = render_checks(&failed_run)?;
-    let heading = failed_projection
-        .entry
-        .block
-        .iter()
-        .flat_map(|block| block.text.wire_rows())
-        .find(|row| row.contains("src/main.rs · 0 passed · 2 failed"))
-        .expect("failed file group omitted its outcome counts");
-    assert_eq!(heading.trim(), "src/main.rs · 0 passed · 2 failed");
+    let text = aligned_text(&failed_projection);
+    assert!(
+        text.contains("✗ 100ms · #1 format check · src/main.rs"),
+        "{text}"
+    );
+    let retry = text
+        .lines()
+        .find(|row| row.contains("#2 format check"))
+        .context("missing retry")?;
+    assert!(
+        retry.contains('✗') && retry.contains("src/main.rs"),
+        "{retry}"
+    );
+    assert!(!retry.contains("ms"), "{retry}");
     Ok(())
 }
 

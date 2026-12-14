@@ -1743,8 +1743,6 @@ function M.open_timeline_entry()
       end)
     elseif action.kind == "file" then
       require("forge.views.harness.source_actions").open_file(state.session.workspace, action)
-    elseif action.kind == "quickfix" then
-      require("forge.views.harness.source_actions").quickfix(state.session.workspace, action)
     elseif action.kind == "plan" then
       local session_id, generation = state.session.id, client.host_get_generation()
       rpc.session.plan_get(session_id, { plan_id = action.plan_id, revision = action.revision }, function(plan, failure)

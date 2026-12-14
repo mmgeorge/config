@@ -442,7 +442,7 @@ impl<'profile> TranscriptRenderer<'profile> {
         });
     }
 
-    /// Assigns a fold affordance while preserving tool dots and diff hunk labels.
+    /// Preserve read icons, tool dots and diff hunk labels on expandable rows.
     pub fn fold_marker(block: &mut BufferBlock) {
         let layout = block.metadata.layout.get_or_insert(ContentLayout {
             indent: 2,
@@ -453,6 +453,13 @@ impl<'profile> TranscriptRenderer<'profile> {
     }
 
     pub fn fold_layout_marker(text: &forge_buffer::text::BufferText, layout: &mut ContentLayout) {
+        if layout
+            .marker
+            .as_ref()
+            .is_some_and(|marker| marker.text == "≡")
+        {
+            return;
+        }
         let mut heading = text
             .row_fragments(0)
             .into_iter()
@@ -694,7 +701,9 @@ fn tool_heading(
 ) -> Result<String> {
     let normalized = tool_display_title(kind, title, shell);
     let duration = tool_duration(elapsed_ms);
-    let full = if kind == "check" {
+    let full = if kind == "check" && elapsed_ms.is_none() {
+        format!("▸ {normalized}")
+    } else if kind == "check" {
         format!("▸ {normalized} · {}", duration.trim())
     } else if kind == "command" && elapsed_ms.is_none() {
         format!("• Shell {} {normalized}", duration.trim())

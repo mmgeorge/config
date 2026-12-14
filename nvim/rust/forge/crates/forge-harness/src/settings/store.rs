@@ -320,7 +320,7 @@ pub struct PortableSettings {
     /// Shows token counts and throughput in Thinking and Thought headings, enabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_token_usage: Option<bool>,
-    /// Shows `ctx before → after` context growth in exchange headings, disabled by default.
+    /// Shows context growth as `before → after` in exchange headings, disabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_context_growth: Option<bool>,
     /// Shows top-level transcript gutter guides, enabled by default.

@@ -86,7 +86,9 @@ exchanges indexed for its selected run.
 
 Updates validate source identities, ranges, and revisions before publication. `forge.cooperative` prepares large updates in slices of about four milliseconds or 1024 work units, keeping the committed frame visible and cursor movement available. Each resume checks the document owner, host generation, buffer validity, and changedtick. A completed update then publishes text, metadata, node ranges, and view restoration in one non-yielding callback.
 
-`forge.infra.render_loop` arms one timer for the earliest active animation deadline. Its scheduled callback samples the monotonic clock once, skips missed frames and checks each subscription again before drawing it. Status marks, generation progress, Git status, the MCP picker and progress notifications share this wake. The last cancellation closes the timer. Host responses and input still publish directly when ready.
+`forge.infra.render_loop` arms one timer for the earliest active animation deadline. Its scheduled callback samples the monotonic clock once, skips missed frames and checks each subscription again before drawing it. Status marks, generation progress, the live commentary dot, Git status, the MCP picker and progress notifications share this wake. The last cancellation closes the timer. Host responses and input still publish directly when ready.
+
+Each attached transcript window animates the live commentary marker while its block is present. The timer samples a two-second white-to-gray cycle and invalidates only the marker row when its shade changes. The window cancels its subscription when the answer replaces the commentary or the window detaches.
 
 Harness schedules one geometry pass for a burst of window resize events. Each transcript view compares its current width profile with the last successful open or resize. While a request is outstanding the presentation keeps the latest desired profile per view and compares again on completion. A failed resize remains eligible for retry. Composer edits that change height still reposition status immediately.
 

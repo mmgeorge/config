@@ -1,11 +1,27 @@
 pub mod rows;
+
+use forge_checks::results::Severity;
+
+const SEVERITIES: [(Severity, &str, &str); 4] = [
+    (Severity::Error, "", "Errors"),
+    (Severity::Warning, "", "Warnings"),
+    (Severity::Info, "", "Information"),
+    (Severity::Hint, "󰌵", "Hints"),
+];
+
+fn diagnostic_count(count: usize) -> String {
+    let mut digits = count.to_string();
+    for offset in (3..digits.len()).step_by(3).rev() {
+        digits.insert(digits.len() - offset, ',');
+    }
+    digits
+}
 pub mod summary;
 
 use std::collections::BTreeMap;
 
 use crate::error::Result;
 use forge_checks::{CheckCategory, CheckState};
-use serde::Serialize;
 
 use crate::duration::duration_label;
 
@@ -80,7 +96,7 @@ pub fn category_key(category: CheckCategory) -> &'static str {
 /// Get the display label for a check group.
 pub fn category_label(category: CheckCategory) -> &'static str {
     match category {
-        CheckCategory::Format => "Formatting",
+        CheckCategory::Format => "Format",
         CheckCategory::Lint => "Lint",
         CheckCategory::TypeCheck => "Type checking",
         CheckCategory::Test => "Tests",
@@ -117,16 +133,6 @@ pub fn check_count_label(
     summary
 }
 
-/// Preserve diagnostic locations and severity for the editor's quickfix list.
-#[derive(Clone, Debug, Serialize)]
-pub struct QuickfixItem {
-    pub path: String,
-    pub line: Option<usize>,
-    pub column: Option<usize>,
-    pub message: String,
-    pub severity: forge_checks::results::Severity,
-}
-
 /// Describe an editor action owned by a rendered diagnostic or format row.
 pub enum CheckAction {
     /// Navigate to a one-based file location.
@@ -134,11 +140,6 @@ pub enum CheckAction {
         path: String,
         line: usize,
         column: Option<usize>,
-    },
-    /// Load all located diagnostics into the editor quickfix list.
-    Quickfix {
-        title: String,
-        items: Vec<QuickfixItem>,
     },
 }
 
@@ -152,11 +153,23 @@ pub trait CheckRows {
 
     fn item_key(check: &str, item: &str) -> serde_json::Result<String>;
 
+    /// Measure text in the active editor's display cells.
+    fn display_cells(&self, text: &str) -> usize {
+        forge_buffer::width::WidthProfile::default()
+            .cells(text, 0)
+            .unwrap_or(text.len())
+    }
+
     /// Attach a case or command to the document's live identity and tool-output registry.
     fn check_leaf(&mut self, leaf: &summary::CheckLeaf<'_>, label: &str) -> Result<()>;
 
     /// Place one row with its optional editor action.
     fn check_row(&mut self, id: &str, text: &str, action: Option<CheckAction>) -> Result<()>;
+
+    /// Place a run heading with its typed state so the owner can color its outcome marker.
+    fn check_run_heading(&mut self, id: &str, text: &str, _state: CheckState) -> Result<()> {
+        self.check_row(id, text, None)
+    }
 
     /// Begin a nested group at the requested indentation.
     fn begin_group(&mut self, indent: usize) -> Self::Group;
@@ -168,54 +181,31 @@ pub trait CheckRows {
     fn check_diagnostics(
         &mut self,
         command_id: &str,
-        title: &str,
         result: &forge_checks::results::DiagnosticResult,
         parent: &str,
     ) -> Result<()> {
-        use forge_checks::results::{Severity, TargetStatus};
+        use forge_checks::results::TargetStatus;
         let prefix = format!(
             "{parent}:diagnostics:{}",
             Self::source_key(command_id.as_bytes())
         );
-        let items: Vec<_> = result
-            .diagnostics
+        let total = result.diagnostics.len() + result.truncated.values().copied().sum::<usize>();
+        let diagnostics_id = format!("{prefix}:all");
+        self.check_row(&diagnostics_id, &format!("Diagnostics · {total}"), None)?;
+        let diagnostics_group = self.begin_group(2);
+        let label_width = SEVERITIES
             .iter()
-            .filter_map(|diagnostic| {
-                diagnostic.path.as_ref().map(|path| QuickfixItem {
-                    path: path.clone(),
-                    line: diagnostic.range.map(|range| {
-                        usize::try_from(range.start().line()).expect("source line fits usize")
-                    }),
-                    column: diagnostic.range.map(|range| {
-                        usize::try_from(range.start().column()).expect("source column fits usize")
-                    }),
-                    message: diagnostic.code.as_ref().map_or_else(
-                        || diagnostic.message.clone(),
-                        |code| format!("{} [{code}]", diagnostic.message),
-                    ),
-                    severity: diagnostic.severity,
-                })
+            .filter(|(severity, _, _)| {
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|entry| entry.severity == *severity)
+                    || result.truncated.get(severity).copied().unwrap_or_default() > 0
             })
-            .collect();
-        if !items.is_empty() {
-            self.check_row(
-                &format!("{prefix}:quickfix"),
-                &format!(
-                    "Load diagnostics into quickfix · {} located diagnostics",
-                    items.len()
-                ),
-                Some(CheckAction::Quickfix {
-                    title: title.to_owned(),
-                    items,
-                }),
-            )?;
-        }
-        for (severity, label, collapsed) in [
-            (Severity::Error, "Errors", false),
-            (Severity::Warning, "Warnings", false),
-            (Severity::Info, "Information", true),
-            (Severity::Hint, "Hints", true),
-        ] {
+            .map(|(_, _, label)| self.display_cells(label))
+            .max()
+            .unwrap_or_default();
+        for (severity, icon, label) in SEVERITIES {
             let mut files =
                 BTreeMap::<Option<&str>, Vec<(usize, &forge_checks::results::Diagnostic)>>::new();
             for (index, diagnostic) in result
@@ -235,7 +225,12 @@ pub trait CheckRows {
             }
             let id = format!("{prefix}:{severity:?}");
             let count = files.values().map(Vec::len).sum::<usize>() + omitted;
-            self.check_row(&id, &format!("{label} · {count}"), None)?;
+            let padding = " ".repeat(label_width.saturating_sub(self.display_cells(label)));
+            self.check_row(
+                &id,
+                &format!("{icon} {label}{padding} · {}", diagnostic_count(count)),
+                None,
+            )?;
             let section = self.begin_group(2);
             for (path, diagnostics) in files {
                 let file_id = format!(
@@ -281,7 +276,7 @@ pub trait CheckRows {
                     None,
                 )?;
             }
-            self.finish_group(section, &id, collapsed);
+            self.finish_group(section, &id, true);
         }
         for (index, target) in result.targets.iter().enumerate().filter(|(_, target)| {
             target
@@ -333,6 +328,7 @@ pub trait CheckRows {
                 None,
             )?;
         }
+        self.finish_group(diagnostics_group, &diagnostics_id, false);
         Ok(())
     }
 

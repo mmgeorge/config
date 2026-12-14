@@ -19,7 +19,41 @@ pub(super) struct ExchangeLayout<'exchange> {
     pub steering: Vec<&'exchange ExchangeNode>,
 }
 
+/// Providers can stream prose before identifying it as commentary or the answer.
+pub(super) fn is_unclassified_stream(message: &crate::turn::Message) -> bool {
+    message.kind().is_assistant_prose()
+        && message.delivery() == MessageDelivery::Unknown
+        && message.state() == crate::turn::MessageState::Streaming
+}
+
 impl<'exchange> ExchangeLayout<'exchange> {
+    /// Move the latest authored commentary and its owned activity into the response slot.
+    pub(super) fn take_progress(
+        &mut self,
+        section: ConversationSection<'exchange>,
+    ) -> Vec<crate::exchange::EntryPart<'exchange>> {
+        use super::projection::{ActivityPart, commentary_sections};
+        use crate::exchange::EntryPart;
+
+        let content = &mut self.thinking;
+        let Some(start) = content.part.iter().rposition(|part| match part {
+            EntryPart::Commentary(index) => content.commentary[*index].message.is_some(),
+            EntryPart::Event(nodes) => matches!(nodes.as_slice(), [node] if section.exchange.message_for_node(node).is_some_and(is_unclassified_stream)),
+        }) else {
+            return Vec::new();
+        };
+        if matches!(content.part[start], EntryPart::Event(_)) {
+            return vec![content.part.remove(start)];
+        }
+        let parts = content.part[start..]
+            .iter()
+            .map(|part| ActivityPart::resident(content, part));
+        let end = commentary_sections(parts)
+            .first()
+            .map_or(start, |span| start + span.end());
+        content.part.drain(start..=end).collect()
+    }
+
     /// Places review admission first, generated results before the outer response, and an
     /// execution's completion or failure after it. An execution transition recorded after the
     /// response's turn ended, such as a revision the user accepted between two turns, is not a

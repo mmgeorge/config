@@ -1493,7 +1493,10 @@ impl Exchange {
     }
 
     /// Append the reserved task identity without allocating a second child exchange.
-    pub fn append_agent_task(&mut self, task: &crate::agent::AgentTask) -> crate::error::Result<bool> {
+    pub fn append_agent_task(
+        &mut self,
+        task: &crate::agent::AgentTask,
+    ) -> crate::error::Result<bool> {
         crate::error::ensure!(
             task.session_id == self.session_id && task.parent_exchange_id == self.id,
             "child admission crosses causal ownership"
@@ -1880,10 +1883,11 @@ impl Exchange {
         }
         let mut edits = Vec::new();
         for change in changes {
-            let result: crate::error::Result<bool> = self.commit_host_file_change(change, |_, edit| {
-                edits.push(edit);
-                Ok(())
-            });
+            let result: crate::error::Result<bool> =
+                self.commit_host_file_change(change, |_, edit| {
+                    edits.push(edit);
+                    Ok(())
+                });
             if !matches!(result, Ok(true)) {
                 for edit in edits.into_iter().rev() {
                     self.restore_host_file_record(edit);
@@ -2894,7 +2898,12 @@ impl Exchange {
         &mut self,
         waiting: &std::collections::BTreeSet<String>,
         now_ms: i64,
-        commit: impl FnOnce(&Self, super::ExchangeClock, &[String], usize) -> crate::error::Result<(), E>,
+        commit: impl FnOnce(
+            &Self,
+            super::ExchangeClock,
+            &[String],
+            usize,
+        ) -> crate::error::Result<(), E>,
     ) -> crate::error::Result<bool, E> {
         let previous = self
             .metrics
@@ -3862,6 +3871,20 @@ impl Exchange {
         Some((&turn.provider().scope, message.submission_id()?))
     }
 
+    // Saved steering retains this report ID even though hydration rebuilds its content as user text.
+    fn is_child_result_input(&self, prompt: &ExchangeInput) -> bool {
+        let Some(child_exchange_id) = prompt.id.strip_prefix("child-report:") else {
+            return false;
+        };
+        self.node_list.iter().any(|node| {
+            matches!(
+                node,
+                ExchangeNode::AgentReference { agent }
+                    if agent.child_exchange_id == child_exchange_id
+            )
+        })
+    }
+
     /// Report whether the transcript shows this node at its exchange position.
     ///
     /// Ordinary steering awaiting confirmation belongs to status. Typed question responses
@@ -3870,6 +3893,7 @@ impl Exchange {
     /// in history without appearing as answers in the transcript.
     pub fn displays_node(&self, node: &ExchangeNode) -> bool {
         match node {
+            ExchangeNode::ExchangeInput { prompt } if self.is_child_result_input(prompt) => false,
             ExchangeNode::ExchangeInput { prompt }
                 if matches!(
                     &prompt.intent,
@@ -4032,9 +4056,9 @@ impl Exchange {
         id: &str,
         submission: forge_provider_api::SubmissionId,
     ) -> crate::error::Result<()> {
-        let position = self
-            .input_handle(id)
-            .ok_or_else(|| crate::error::rejected!("restarted steer missing from originating exchange"))?;
+        let position = self.input_handle(id).ok_or_else(|| {
+            crate::error::rejected!("restarted steer missing from originating exchange")
+        })?;
         let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
             unreachable!("position matched an input node");
         };

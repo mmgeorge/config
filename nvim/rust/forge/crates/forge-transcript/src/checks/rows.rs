@@ -4,12 +4,12 @@ use super::{
     summary::{CheckLeaf, LeafResult, check_leaves, check_summary, summarize_checks},
 };
 use crate::duration::duration_label;
+use crate::error::Result;
 use crate::{
     identity::DisplayId,
     tool::ToolOutputView,
     transcript::{ToolHeading, TranscriptRenderer},
 };
-use crate::error::Result;
 use forge_buffer::{
     block::BufferBlock,
     identity::{BlockId, TargetId},
@@ -18,17 +18,157 @@ use forge_checks::{
     CheckCategory, CheckState,
     adapter_result::AdapterResult,
     discovery::{TestItem, TestItemId},
-    results::{CaseStatus, Severity},
+    results::CaseStatus,
 };
-use forge_exchange::checks::{CheckEventKind, CheckRun, CommandCheck};
+use forge_exchange::checks::{CheckEventKind, CheckRun};
 use std::collections::BTreeMap;
 
-/// Identify the command for a quickfix list without retaining its execution context.
-fn diagnostic_title(command: &CommandCheck) -> &str {
-    command
+struct RunColumns {
+    category: usize,
+    duration: usize,
+    number: usize,
+    name: usize,
+}
+
+const CATEGORIES: [CheckCategory; 6] = [
+    CheckCategory::TypeCheck,
+    CheckCategory::Test,
+    CheckCategory::Format,
+    CheckCategory::Lint,
+    CheckCategory::Build,
+    CheckCategory::Custom,
+];
+
+fn pad_right(rows: &impl CheckRows, text: &str, cells: usize) -> String {
+    format!(
+        "{text}{}",
+        " ".repeat(cells.saturating_sub(rows.display_cells(text)))
+    )
+}
+
+fn pad_left(rows: &impl CheckRows, text: &str, cells: usize) -> String {
+    format!(
+        "{}{text}",
+        " ".repeat(cells.saturating_sub(rows.display_cells(text)))
+    )
+}
+
+fn run_numbers(run: &CheckRun) -> BTreeMap<String, usize> {
+    let mut definitions = BTreeMap::<&str, usize>::new();
+    let mut numbers = BTreeMap::new();
+    for check in &run.commands {
+        let category = check
+            .context
+            .as_ref()
+            .map_or(CheckCategory::TypeCheck, |context| context.category);
+        if !CATEGORIES.contains(&category)
+            || check.state == CheckState::Pending
+            || (check.state == CheckState::Skipped && !check.selected)
+        {
+            continue;
+        }
+        let definition = check
+            .context
+            .as_ref()
+            .map_or(check.command.as_str(), |context| {
+                context.definition_id.as_str()
+            });
+        let number = definitions.entry(definition).or_default();
+        *number += 1;
+        numbers.insert(check.id.clone(), *number);
+    }
+    numbers
+}
+
+fn run_columns<R: CheckRows>(
+    rows: &R,
+    run: &CheckRun,
+    now_ms: i64,
+    numbers: &BTreeMap<String, usize>,
+) -> RunColumns {
+    let mut max_category = 0;
+    let mut max_duration = 0;
+    let mut max_number = 1;
+    let mut max_name = 0;
+    for check in &run.commands {
+        let Some(number) = numbers.get(&check.id) else {
+            continue;
+        };
+        let (category, name) = check.context.as_ref().map_or(
+            (CheckCategory::TypeCheck, check.command.as_str()),
+            |context| (context.category, context.name.as_str()),
+        );
+        max_category = max_category.max(rows.display_cells(category_label(category)));
+        if let Some(elapsed) = check.elapsed_ms(now_ms) {
+            max_duration = max_duration.max(rows.display_cells(&duration_label(elapsed)));
+        }
+        max_name = max_name.max(rows.display_cells(name));
+        max_number = max_number.max(rows.display_cells(&number.to_string()));
+    }
+    RunColumns {
+        category: max_category,
+        duration: max_duration,
+        number: max_number,
+        name: max_name,
+    }
+}
+
+fn run_heading<R: CheckRows>(
+    rows: &R,
+    leaf: &CheckLeaf<'_>,
+    number: usize,
+    now_ms: i64,
+    columns: &RunColumns,
+) -> String {
+    let check = leaf.check;
+    let name = check
         .context
         .as_ref()
-        .map_or(&command.command, |context| &context.name)
+        .map_or(check.command.as_str(), |context| context.name.as_str())
+        .replace(['\r', '\n'], " ");
+    let scope = if leaf.scope != name {
+        format!(" · {}", leaf.scope.replace(['\r', '\n'], " "))
+    } else {
+        String::new()
+    };
+    let duration = leaf
+        .elapsed_ms(now_ms)
+        .map_or_else(String::new, duration_label);
+    let mut heading = format!(
+        "{} {} · {} {}{}",
+        state_icon(leaf.state()),
+        pad_left(rows, &duration, columns.duration),
+        pad_left(rows, &format!("#{number}"), columns.number + 1),
+        pad_right(rows, &name, columns.name),
+        scope,
+    );
+    if let Some(AdapterResult::Diagnostics(result)) = &check.result {
+        for (severity, icon, _) in super::SEVERITIES {
+            let count = result
+                .diagnostics
+                .iter()
+                .filter(|entry| entry.severity == severity)
+                .count()
+                + result.truncated.get(&severity).copied().unwrap_or_default();
+            if count > 0 {
+                heading.push_str(&format!(" · {icon} {}", super::diagnostic_count(count)));
+            }
+        }
+    }
+    heading.trim_end().to_owned()
+}
+
+fn state_icon(state: CheckState) -> &'static str {
+    match state {
+        CheckState::Pending => "○",
+        CheckState::Running => "⠋",
+        CheckState::Passed => "✓",
+        CheckState::Failed | CheckState::ConfigurationError | CheckState::ExecutionError => "✗",
+        CheckState::Blocked | CheckState::Interrupted | CheckState::Stale | CheckState::Stopped => {
+            "!"
+        }
+        CheckState::Skipped => "−",
+    }
 }
 
 /// Render the run heading, including a saved configuration event when present.
@@ -54,152 +194,86 @@ pub fn heading(run: &CheckRun) -> String {
 
 /// Place each category and its command details in the enclosing check section.
 pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Result<()> {
-    for category in [
-        CheckCategory::TypeCheck,
-        CheckCategory::Test,
-        CheckCategory::Format,
-        CheckCategory::Lint,
-        CheckCategory::Build,
-        CheckCategory::Custom,
-    ] {
-        let leaves = check_leaves(run, category);
-        if leaves.is_empty() {
+    let numbers = run_numbers(run);
+    let columns = run_columns(rows, run, now_ms, &numbers);
+    let mut categories = Vec::new();
+    let mut elapsed_width = 0;
+    let mut runs_width = 0;
+    for category in CATEGORIES {
+        let commands = run.commands.iter().filter(|command| {
+            command
+                .context
+                .as_ref()
+                .map_or(CheckCategory::TypeCheck, |context| context.category)
+                == category
+        });
+        if !commands
+            .clone()
+            .any(|command| numbers.contains_key(&command.id))
+        {
             continue;
         }
+        let elapsed = duration_label(
+            commands
+                .clone()
+                .filter_map(|command| command.elapsed_ms(now_ms))
+                .fold(0, u64::saturating_add),
+        );
+        let labels = if category == CheckCategory::Test {
+            SummaryLabels::Latest
+        } else {
+            SummaryLabels::Compact
+        };
+        let summary = summarize_checks(commands, labels).unwrap_or_else(|| "not started".into());
+        elapsed_width = elapsed_width.max(rows.display_cells(&elapsed));
+        if let Some((runs, _)) = summary.split_once(" · ") {
+            runs_width = runs_width.max(rows.display_cells(runs));
+        }
+        categories.push((category, elapsed, summary));
+    }
+    for (category, elapsed, summary) in categories {
+        let leaves = check_leaves(run, category);
         let category_id = format!("{}:category:{}", run.id, category_key(category));
-        let duration = run
-            .commands
-            .iter()
-            .filter(|check| {
-                check
-                    .context
-                    .as_ref()
-                    .map_or(CheckCategory::TypeCheck, |context| context.category)
-                    == category
-            })
-            .filter_map(|check| check.elapsed_ms(now_ms))
-            .fold(0, u64::saturating_add);
+        let summary = match summary.split_once(" · ") {
+            Some((runs, rest)) => format!("{} · {rest}", pad_right(rows, runs, runs_width)),
+            None => summary,
+        };
         rows.check_row(
             &category_id,
             &format!(
-                "{} · {} · {}",
-                category_label(category),
-                duration_label(duration),
-                summarize_checks(
-                    run.commands.iter().filter(|command| {
-                        command
-                            .context
-                            .as_ref()
-                            .map_or(CheckCategory::TypeCheck, |context| context.category)
-                            == category
-                    }),
-                    if category == CheckCategory::Test {
-                        SummaryLabels::Latest
-                    } else {
-                        SummaryLabels::Compact
-                    },
-                )
-                // Only selected checks that never started reach this fallback.
-                .unwrap_or_else(|| "not started".into())
+                "{} · {} · {summary}",
+                pad_right(rows, category_label(category), columns.category),
+                pad_left(rows, &elapsed, elapsed_width),
             ),
             None,
         )?;
         let section = rows.begin_group(2);
-        if category == CheckCategory::Build {
-            build_runs(rows, now_ms, &leaves, &category_id)?;
-            rows.finish_group(section, &category_id, true);
-            continue;
-        }
         if category == CheckCategory::Test {
-            test_runs(rows, now_ms, &leaves, &category_id)?;
+            test_runs(rows, now_ms, &leaves, &category_id, &columns, &numbers)?;
             rows.finish_group(section, &category_id, true);
             continue;
         }
-        for command in &run.commands {
-            if command
-                .context
-                .as_ref()
-                .is_some_and(|context| context.category == category)
-            {
-                match &command.result {
-                    Some(AdapterResult::Diagnostics(result)) => {
-                        rows.check_diagnostics(
-                            &command.id,
-                            diagnostic_title(command),
-                            result,
-                            &category_id,
-                        )?;
-                    }
-                    Some(AdapterResult::Format(result)) => {
-                        rows.check_format(&command.id, result, &category_id)?;
-                    }
-                    Some(AdapterResult::Tests(_)) | None => {}
+        for leaf in &leaves {
+            let check = leaf.check;
+            let run_number = numbers.get(&check.id).copied().unwrap_or(1);
+            let run_id = format!("{category_id}:run:{}", R::source_key(check.id.as_bytes()));
+            rows.check_run_heading(
+                &run_id,
+                &run_heading(rows, leaf, run_number, now_ms, &columns),
+                leaf.state(),
+            )?;
+            let run_section = rows.begin_group(2);
+            match &check.result {
+                Some(AdapterResult::Diagnostics(result)) => {
+                    rows.check_diagnostics(&check.id, result, &run_id)?;
                 }
+                Some(AdapterResult::Format(result)) => {
+                    rows.check_format(&check.id, result, &run_id)?;
+                }
+                Some(AdapterResult::Tests(_)) | None => {}
             }
-        }
-        {
-            let group_id = &category_id;
-            let mut scopes = BTreeMap::<String, Vec<CheckLeaf<'_>>>::new();
-            for leaf in leaves {
-                scopes.entry(leaf.scope.clone()).or_default().push(leaf);
-            }
-            for (scope, leaves) in scopes {
-                let scope_id = format!("{group_id}:{}", R::source_key(scope.as_bytes()));
-                if leaves.len() == 1 && leaves[0].name.is_none() {
-                    rows.check_leaf(&leaves[0], &scope)?;
-                    continue;
-                }
-                let outcomes =
-                    CheckRun::summarize_states(leaves.iter().map(CheckLeaf::state), None);
-                let elapsed = leaves.iter().try_fold(0_u64, |total, leaf| {
-                    Some(total.saturating_add(leaf.elapsed_ms(now_ms)?))
-                });
-                let duration = elapsed
-                    .map(|elapsed| format!(" · {}", duration_label(elapsed)))
-                    .unwrap_or_default();
-                rows.check_row(&scope_id, &format!("{scope} · {outcomes}{duration}"), None)?;
-                let scope_section = rows.begin_group(2);
-                let mut names = BTreeMap::<(String, String), Vec<&CheckLeaf<'_>>>::new();
-                for leaf in &leaves {
-                    names
-                        .entry((
-                            leaf.name.clone().unwrap_or_default(),
-                            leaf.identity().unwrap_or_default().to_owned(),
-                        ))
-                        .or_default()
-                        .push(leaf);
-                }
-                for ((name, _), attempts) in names {
-                    if attempts.len() == 1 {
-                        let label = if name.is_empty() {
-                            attempts[0]
-                                .check
-                                .context
-                                .as_ref()
-                                .map_or("Check", |context| context.name.as_str())
-                        } else {
-                            &name
-                        };
-                        rows.check_leaf(attempts[0], label)?;
-                    } else {
-                        let named_section = if name.is_empty() {
-                            None
-                        } else {
-                            let id = format!("{scope_id}:{}", R::source_key(name.as_bytes()));
-                            rows.check_row(&id, &name, None)?;
-                            Some((rows.begin_group(2), id))
-                        };
-                        for (index, leaf) in attempts.iter().enumerate() {
-                            let label = format!("Run {}", index + 1);
-                            rows.check_leaf(leaf, &label)?;
-                        }
-                        if let Some((section, id)) = named_section {
-                            rows.finish_group(section, &id, false);
-                        }
-                    }
-                }
-                rows.finish_group(scope_section, &scope_id, false);
-            }
+            rows.check_leaf(leaf, "Output")?;
+            rows.finish_group(run_section, &run_id, true);
         }
         rows.finish_group(section, &category_id, true);
     }
@@ -208,86 +282,17 @@ pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Re
 }
 
 /// Keep a build's log and parsed results under the execution that produced them.
-fn build_runs<R: CheckRows>(
-    rows: &mut R,
-    now_ms: i64,
-    leaves: &[CheckLeaf<'_>],
-    category_id: &str,
-) -> Result<()> {
-    let show_scope = leaves.windows(2).any(|pair| {
-        pair[0].scope != pair[1].scope
-            || pair[0]
-                .check
-                .context
-                .as_ref()
-                .map(|context| &context.definition_id)
-                != pair[1]
-                    .check
-                    .context
-                    .as_ref()
-                    .map(|context| &context.definition_id)
-    });
-    for (index, leaf) in leaves.iter().enumerate() {
-        let check = leaf.check;
-        let id = format!("{category_id}:run:{}", R::source_key(check.id.as_bytes()));
-        let mut title = format!("Run {}", index + 1);
-        if show_scope {
-            let name = check
-                .context
-                .as_ref()
-                .map_or(&check.command, |context| &context.name);
-            title.push_str(&format!(" · {}", name.replace(['\r', '\n'], " ")));
-            if leaf.scope != *name {
-                title.push_str(&format!(" · {}", leaf.scope.replace(['\r', '\n'], " ")));
-            }
-        }
-        title.push_str(&format!(" · {}", leaf.status_label()));
-        if let Some(elapsed) = leaf.elapsed_ms(now_ms) {
-            title.push_str(&format!(" · {}", duration_label(elapsed)));
-        }
-        let diagnostics = match &check.result {
-            Some(AdapterResult::Diagnostics(result)) => Some(result),
-            _ => None,
-        };
-        if let Some(result) = diagnostics {
-            for (severity, label) in [(Severity::Error, "error"), (Severity::Warning, "warning")] {
-                let count = result
-                    .diagnostics
-                    .iter()
-                    .filter(|item| item.severity == severity)
-                    .count()
-                    + result.truncated.get(&severity).copied().unwrap_or_default();
-                if count > 0 {
-                    let plural = if count == 1 { "" } else { "s" };
-                    title.push_str(&format!(" · {count} {label}{plural}"));
-                }
-            }
-        }
-        rows.check_row(&id, &title, None)?;
-        let section = rows.begin_group(2);
-        rows.check_leaf(leaf, "Log")?;
-        if let Some(result) = diagnostics {
-            rows.check_diagnostics(&check.id, diagnostic_title(check), result, &id)?;
-        }
-        rows.finish_group(section, &id, true);
-    }
-    Ok(())
-}
-
 fn test_runs<R: CheckRows>(
     rows: &mut R,
     now_ms: i64,
     leaves: &[CheckLeaf<'_>],
     category_id: &str,
+    columns: &RunColumns,
+    numbers: &BTreeMap<String, usize>,
 ) -> Result<()> {
-    let mut run_number = 0;
     for attempts in leaves.chunk_by(|left, right| left.check.id == right.check.id) {
         let check = attempts[0].check;
         let id = format!("{category_id}:run:{}", R::source_key(check.id.as_bytes()));
-        let name = check
-            .context
-            .as_ref()
-            .map_or(&check.command, |context| &context.name);
         let log = CheckLeaf {
             check,
 
@@ -296,20 +301,8 @@ fn test_runs<R: CheckRows>(
             scope: attempts[0].scope.clone(),
             name: None,
         };
-        let mut title = if check.state == CheckState::Skipped {
-            "Not started".into()
-        } else {
-            run_number += 1;
-            format!("Run {run_number}")
-        };
-        title.push_str(&format!(
-            " · {} · {}",
-            name.replace(['\r', '\n'], " "),
-            log.status_label()
-        ));
-        if let Some(elapsed) = log.elapsed_ms(now_ms) {
-            title.push_str(&format!(" · {}", duration_label(elapsed)));
-        }
+        let run_number = numbers.get(&check.id).copied().unwrap_or(1);
+        let mut title = run_heading(rows, &log, run_number, now_ms, columns);
         let mut counts = [0; 5];
         let (passed, failed): (Vec<_>, Vec<_>) = attempts
             .iter()
@@ -340,7 +333,7 @@ fn test_runs<R: CheckRows>(
                 title.push_str(&format!(" · {count} {label}"));
             }
         }
-        rows.check_row(&id, &title, None)?;
+        rows.check_run_heading(&id, &title, log.state())?;
         let section = rows.begin_group(2);
         let runner_failure = check
             .result
@@ -378,7 +371,7 @@ fn test_runs<R: CheckRows>(
                 rows.finish_group(cases_section, &group, closed);
             }
         }
-        rows.check_leaf(&log, "Log")?;
+        rows.check_leaf(&log, "Output")?;
         rows.finish_group(section, &id, true);
     }
     Ok(())
@@ -500,7 +493,8 @@ impl TranscriptRenderer<'_> {
                 matches!(context.category, CheckCategory::Build | CheckCategory::Test)
             });
         let label = label.replace(['\r', '\n'], " ");
-        let title = if command_log {
+        let output_row = label == "Output";
+        let title = if output_row || command_log {
             label
         } else {
             format!("{label} · {}", leaf.status_label())
@@ -556,7 +550,11 @@ impl TranscriptRenderer<'_> {
             ToolHeading {
                 shell: None,
                 kind: "check",
-                elapsed_ms: if command_log { None } else { elapsed },
+                elapsed_ms: if output_row || command_log {
+                    None
+                } else {
+                    elapsed
+                },
                 state: heading.state(),
                 title: &title,
                 expanded,

@@ -70,9 +70,55 @@ impl HistoryConnection {
         let _bootstrap = super::state::bootstrap_lock(&directory, "harness")
             .map_err(DatabaseError::Initialization)?;
         let mut connection = connection_open(&path, OpenFlags::default())?;
+        if super::schema::migration_required(&connection).map_err(DatabaseError::Initialization)? {
+            drop(connection);
+            drop(_bootstrap);
+            drop(lease);
+            return Self::open_after_migration(root, attach);
+        }
         super::schema::initialize_current(&mut connection)
             .map_err(DatabaseError::Initialization)?;
         attach(&connection, root).map_err(DatabaseError::Initialization)?;
+        Ok(Self {
+            connection,
+            _lease: lease,
+        })
+    }
+
+    fn open_after_migration(
+        root: &Path,
+        attach: fn(&Connection, &Path) -> crate::Result<()>,
+    ) -> Result<Self, DatabaseError> {
+        let mut migration = super::state::IdleVersion::try_open(root, super::state::VERSION)
+            .map_err(DatabaseError::Initialization)?
+            .ok_or_else(|| {
+                DatabaseError::Initialization(crate::StorageError::InvalidState(
+                    "Cannot migrate Forge history while another host uses this state version"
+                        .into(),
+                ))
+            })?;
+        if !migration
+            .hold_admission()
+            .map_err(DatabaseError::Initialization)?
+        {
+            return Err(DatabaseError::Initialization(
+                crate::StorageError::InvalidState(
+                    "Cannot migrate Forge history while another host is opening this state version"
+                        .into(),
+                ),
+            ));
+        }
+        let directory = migration.directory().to_owned();
+        let _bootstrap = super::state::bootstrap_lock(&directory, "harness")
+            .map_err(DatabaseError::Initialization)?;
+        let mut connection = connection_open(&super::state::database(root), OpenFlags::default())?;
+        super::schema::migrate_current(&mut connection).map_err(DatabaseError::Initialization)?;
+        super::schema::initialize_current(&mut connection)
+            .map_err(DatabaseError::Initialization)?;
+        attach(&connection, root).map_err(DatabaseError::Initialization)?;
+        let lease = migration
+            .into_state_lease()
+            .map_err(DatabaseError::Initialization)?;
         Ok(Self {
             connection,
             _lease: lease,

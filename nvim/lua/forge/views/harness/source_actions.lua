@@ -1,21 +1,12 @@
 local notifications = require("forge.infra.notifications")
 
 local M = {}
-local severity_types = { error = "E", warning = "W", info = "I", hint = "I" }
 local windows = vim.fn.has("win32") == 1
 
 ---@class ForgeHarnessSourceAction
 ---@field path string Absolute or workspace-relative source file.
 ---@field line? number One-based line, when known.
 ---@field column? number One-based UTF-8 byte column, when known.
-
----@class ForgeHarnessQuickfixItem: ForgeHarnessSourceAction
----@field message string
----@field severity 'error'|'warning'|'info'|'hint'
-
----@class ForgeHarnessQuickfixAction
----@field title string
----@field items ForgeHarnessQuickfixItem[]
 
 ---@param workspace string
 ---@param path string
@@ -132,30 +123,6 @@ function M.open_file(workspace, action)
     column = column - 1
   end
   vim.api.nvim_win_set_cursor(0, { line, column })
-end
-
----Load the selected result's located diagnostics into a new quickfix list.
----@param workspace string
----@param action ForgeHarnessQuickfixAction
-function M.quickfix(workspace, action)
-  local items = {}
-  for _, item in ipairs(action.items) do
-    items[#items + 1] = {
-      filename = source_path(workspace, item.path),
-      lnum = type(item.line) == "number" and item.line or 0,
-      col = type(item.column) == "number" and item.column or 0,
-      text = item.message,
-      type = severity_types[item.severity],
-    }
-  end
-  if #items == 0 then return end
-  local updated, failure = pcall(vim.fn.setqflist, {}, " ", { title = action.title, items = items })
-  if not updated or failure ~= 0 then
-    notifications.error(updated and "Could not load check diagnostics into quickfix" or failure, "ForgeHarness")
-    return
-  end
-  local opened, open_error = pcall(vim.api.nvim_cmd, { cmd = "copen" }, {})
-  if not opened then notifications.error(open_error, "ForgeHarness") end
 end
 
 return M

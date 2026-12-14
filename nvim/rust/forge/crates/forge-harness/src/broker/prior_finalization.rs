@@ -235,6 +235,7 @@ impl HarnessBroker {
         events: &mut Vec<SessionEvent>,
     ) -> Result<PriorFinalizationAction> {
         self.require_settled_resident_descendants(&state.exchange)?;
+        self.prepare_agent_totals(&mut state.exchange)?;
         let now_ms = self.clock.now_ms();
         let task_close = self.task_owns_question_gate(&state.exchange)?;
         {

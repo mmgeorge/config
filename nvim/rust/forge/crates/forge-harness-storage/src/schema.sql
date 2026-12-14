@@ -178,6 +178,19 @@ CREATE TABLE "exchange_summary" (
     context_before INTEGER CHECK(context_before IS NULL OR (typeof(context_before) = 'integer' AND context_before >= 0)),
     context_after INTEGER CHECK(context_after IS NULL OR (typeof(context_after) = 'integer' AND context_after >= 0)),
     context_compacted INTEGER CHECK(context_compacted IS NULL OR (typeof(context_compacted) = 'integer' AND context_compacted >= 0)),
+    agent_completed_count INTEGER,
+    agent_failed_count INTEGER,
+    agent_cancelled_count INTEGER,
+    agent_interrupted_count INTEGER,
+    agent_elapsed_ms INTEGER,
+    agent_tool_count INTEGER,
+    agent_tool_success_count INTEGER,
+    agent_tool_denial_count INTEGER,
+    agent_tool_duration_ms INTEGER,
+    agent_token_input_count INTEGER,
+    agent_token_cached_input_count INTEGER,
+    agent_token_output_count INTEGER,
+    agent_file_changed_count INTEGER,
     CHECK((response_stream_id IS NULL) = (response_text_end_byte IS NULL) AND
           (response_stream_id IS NULL) = (response_at_ms IS NULL))
 );

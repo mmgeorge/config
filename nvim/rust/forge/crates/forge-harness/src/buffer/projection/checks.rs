@@ -7,8 +7,18 @@ use forge_transcript::checks::{
 impl CheckRows for TimelineRenderer<'_> {
     type Group = Section;
 
+    fn display_cells(&self, text: &str) -> usize {
+        self.content_width()
+            .cells(text, 0)
+            .unwrap_or_else(|_| text.chars().count())
+    }
+
     /// Renders one execution with compact status and lazily expanded diagnostics.
-    fn check_leaf(&mut self, leaf: &CheckLeaf<'_>, label: &str) -> forge_transcript::error::Result<()> {
+    fn check_leaf(
+        &mut self,
+        leaf: &CheckLeaf<'_>,
+        label: &str,
+    ) -> forge_transcript::error::Result<()> {
         let check = leaf.check;
         let call_id = match leaf.result {
             LeafResult::Case(case) => self.display.test_case(&check.id, &case.id),
@@ -67,7 +77,12 @@ impl CheckRows for TimelineRenderer<'_> {
         crate::plan::digest(source)
     }
 
-    fn check_row(&mut self, id: &str, text: &str, action: Option<CheckAction>) -> forge_transcript::error::Result<()> {
+    fn check_row(
+        &mut self,
+        id: &str,
+        text: &str,
+        action: Option<CheckAction>,
+    ) -> forge_transcript::error::Result<()> {
         self.literal(
             id,
             text,
@@ -75,11 +90,53 @@ impl CheckRows for TimelineRenderer<'_> {
                 CheckAction::File { path, line, column } => {
                     TranscriptAction::File { path, line, column }
                 }
-                CheckAction::Quickfix { title, items } => {
-                    TranscriptAction::Quickfix { title, items }
-                }
             }),
-        ).map_err(Into::into)
+        )?;
+        if id.contains(":run:")
+            && (!id.contains(":diagnostics:")
+                || matches!(
+                    id.rsplit(':').next(),
+                    Some("Error" | "Warning" | "Info" | "Hint")
+                ))
+        {
+            let block = self.block.last_mut().expect("literal created a block");
+            let mut markers = Vec::new();
+            for (row, line) in block.text.wire_rows().into_iter().enumerate() {
+                for (column, marker) in line.char_indices() {
+                    let capture = match marker {
+                        '✓' => "DiagnosticOk",
+                        '✗' | '' => "DiagnosticError",
+                        '' => "DiagnosticWarn",
+                        '' => "DiagnosticInfo",
+                        '󰌵' => "DiagnosticHint",
+                        _ => continue,
+                    };
+                    let after = column + marker.len_utf8();
+                    let count = line[after..]
+                        .trim_start_matches(' ')
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default();
+                    let end = if !matches!(marker, '✓' | '✗')
+                        && count.starts_with(|ch: char| ch.is_ascii_digit())
+                    {
+                        line[after..].find(count).unwrap_or_default() + after + count.len()
+                    } else {
+                        after
+                    };
+                    markers.push(Decoration {
+                        range: TextRange {
+                            start: TextPosition { row, column },
+                            end: TextPosition { row, column: end },
+                        },
+                        capture: capture.into(),
+                        priority: 120,
+                    });
+                }
+            }
+            block.metadata.decoration.extend(markers);
+        }
+        Ok(())
     }
 
     fn begin_group(&mut self, indent: usize) -> Self::Group {

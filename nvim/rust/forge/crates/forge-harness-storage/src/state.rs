@@ -4,8 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Context, Result};
 use crate::ensure;
+use crate::{Context, Result};
 
 /// Disposable-state contract shared by databases, journals, plans, and captured files.
 pub use forge_exchange::state::VERSION;
@@ -117,6 +117,7 @@ pub struct IdleVersion {
     directory: PathBuf,
     _lease: File,
     admission: File,
+    admission_held: bool,
 }
 
 impl IdleVersion {
@@ -170,7 +171,25 @@ impl IdleVersion {
             directory,
             _lease: lease,
             admission,
+            admission_held: false,
         }))
+    }
+
+    /// Try to keep new storage admission closed while an exclusive maintenance operation commits.
+    ///
+    /// Return `false` when another opener or maintenance operation currently holds admission.
+    pub fn hold_admission(&mut self) -> Result<bool> {
+        if self.admission_held {
+            return Ok(true);
+        }
+        match self.admission.try_lock() {
+            Ok(()) => {
+                self.admission_held = true;
+                Ok(true)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(error) => Err(error).context("hold state admission during migration"),
+        }
     }
 
     /// Locate files within the version protected by this lease.
@@ -178,8 +197,41 @@ impl IdleVersion {
         &self.directory
     }
 
+    /// Downgrade exclusive maintenance ownership to a shared runtime lease.
+    ///
+    /// Require the admission lock from `hold_admission` and retain it while changing version lock
+    /// modes, so cleanup and new storage opens cannot enter between migration and runtime.
+    pub fn into_state_lease(self) -> Result<StateLease> {
+        let Self {
+            directory,
+            _lease,
+            admission,
+            admission_held,
+        } = self;
+        ensure!(
+            admission_held,
+            "state admission must stay closed during migration handoff"
+        );
+        _lease
+            .unlock()
+            .context("release exclusive Forge state lease after migration")?;
+        _lease
+            .try_lock_shared()
+            .context("retain Forge state lease after migration")?;
+        admission
+            .unlock()
+            .context("release state admission after migration")?;
+        Ok(StateLease {
+            directory,
+            _file: std::sync::Arc::new(_lease),
+        })
+    }
+
     /// Check for waiting admission without waiting under the exclusive version lease.
     pub fn admission_available(&self) -> Result<bool> {
+        if self.admission_held {
+            return Ok(false);
+        }
         match self.admission.try_lock() {
             Ok(()) => {
                 self.admission

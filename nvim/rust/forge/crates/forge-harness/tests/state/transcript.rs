@@ -370,6 +370,56 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
 }
 
 #[test]
+fn tools_after_a_steer_stay_under_the_preceding_commentary() -> Result<()> {
+    use forge_buffer::node::NodeKind;
+    use forge_harness::error::Context;
+    use forge_provider_api::{AgentMessageRole, ItemStart, ToolStatus};
+
+    let (mut exchange, address) = steering_turn()?;
+    exchange.observe_event(
+        &test_support::message(
+            &address,
+            "progress",
+            Some(AgentMessageRole::Commentary),
+            "Reading files",
+        ),
+        1,
+    )?;
+    exchange.append_input(
+        forge_harness::exchange::InputIntent::user_text("Check the notes too".into()),
+        "Check the notes too".into(),
+        2,
+    )?;
+    let start = ItemStart::CommandExecution(forge_provider_api::ToolDescriptor {
+        semantics: Default::default(),
+        name: "command".into(),
+        title: "Read notes".into(),
+        arguments: forge_provider_api::InspectableArguments::empty(),
+    });
+    let updates =
+        test_support::tool_updates(&start, ToolStatus::Succeeded, None, Default::default());
+    test_support::tool(&mut exchange, &address, "read", start, updates, 3)?;
+    let projected = project_exchange_at(&exchange, 4)?;
+    let mut nodes = projected
+        .entry
+        .block
+        .iter()
+        .filter_map(|block| block.metadata.node.as_ref());
+    let commentary = nodes
+        .find(|node| node.kind == NodeKind::Thought)
+        .context("missing commentary")?;
+    let steer = nodes
+        .find(|node| node.kind == NodeKind::Message)
+        .context("missing steer")?;
+    let tools = nodes
+        .find(|node| node.kind == NodeKind::ToolGroup)
+        .context("missing tools")?;
+    assert_eq!(steer.parent.as_ref(), Some(&commentary.id));
+    assert_eq!(tools.parent.as_ref(), Some(&commentary.id));
+    Ok(())
+}
+
+#[test]
 fn consumed_steering_uses_prompt_styling() -> Result<()> {
     use forge_harness::error::Context;
     let (mut exchange, _) = steering_turn()?;

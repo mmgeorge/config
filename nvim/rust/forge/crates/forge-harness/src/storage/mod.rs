@@ -297,7 +297,7 @@ impl SqliteStore {
         }
         Ok(owner)
     }
-    /// Open current history, replacing an incompatible database without migrating sessions.
+    /// Open writable history, migrating the supported prior revision under the exclusive state lease.
     #[expect(
         clippy::disallowed_methods,
         reason = "the session store owns the admitted database handle for its lifetime"

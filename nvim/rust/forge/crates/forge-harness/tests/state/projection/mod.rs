@@ -5,9 +5,9 @@ mod document;
 mod record;
 mod review;
 
-use forge_harness::error::Result;
 use forge_buffer::width::WidthProfile;
 use forge_exchange::turn::test_support::ObserveEvent;
+use forge_harness::error::Result;
 use forge_harness::{
     buffer::projection::{ProjectedEntry, ProjectionSource, TranscriptAction, project},
     exchange::Exchange,
@@ -67,9 +67,66 @@ fn instruction_reads_render_paths_and_preserve_navigation() -> forge_harness::er
     Ok(())
 }
 
+/// Preserve a user's identical text while suppressing a managed child report.
+#[test]
+fn child_result_inputs_are_hidden_by_their_report_identity() -> Result<()> {
+    use forge_harness::exchange::{ExchangeNode, InputConsumption, InputIntent};
+    for restored in [false, true] {
+        let mut exchange = forge_exchange::test_support::running_exchange("child-report");
+        let address = forge_exchange::turn::test_support::address(&exchange, "turn");
+        exchange.start_turn(address.clone(), 0)?;
+        exchange.append_delegation("worker", "spawn", "writer", 1)?;
+        let Some(ExchangeNode::AgentReference { agent }) = exchange.node_list.last() else {
+            panic!("missing child delegation")
+        };
+        let report = forge_exchange::agent::AgentTask::report_id(&agent.child_exchange_id);
+        for (ordinal, id) in [(2, report), (3, "user-authored".to_owned())] {
+            let text = "Child results".to_owned();
+            if restored {
+                exchange.restore_retained_steering(
+                    ordinal,
+                    id,
+                    text,
+                    InputConsumption::Consumed,
+                    ordinal,
+                    None,
+                );
+            } else {
+                exchange.append_dispatched_input(
+                    &address.scope,
+                    Some(id),
+                    None,
+                    InputIntent::user_text(text.clone()),
+                    text,
+                    ordinal,
+                )?;
+            }
+        }
+        let projected = project_exchange_at(&exchange, 4)?;
+        assert!(
+            projected
+                .prompt
+                .iter()
+                .any(|id| id.0 == "user-authored:prompt")
+        );
+        assert_eq!(
+            projected
+                .entry
+                .block
+                .iter()
+                .flat_map(|block| block.text.rows())
+                .filter(|row| row.contains("Child results"))
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
 /// Record each delegation as one static event and summarize only finished children.
 #[test]
-fn delegations_render_spawn_events_and_summarize_finished_children() -> forge_harness::error::Result<()> {
+fn delegations_render_spawn_events_and_summarize_finished_children()
+-> forge_harness::error::Result<()> {
     use forge_harness::exchange::ExchangeOutcome;
     let entry = delegating_exchange(
         &["explorer-done", "explorer-running", "explorer-cancelled"],
@@ -92,14 +149,25 @@ fn delegations_render_spawn_events_and_summarize_finished_children() -> forge_ha
             "{rows:#?}"
         );
     }
-    assert!(rows.contains(&"Agents"), "{rows:#?}");
     assert!(
         rows.iter()
-            .any(|row| row.starts_with("✓ Ran ") && row.ends_with(" · explorer-done"))
+            .any(|row| row.starts_with("Agents · 1 completed · 1 cancelled · 1 running")),
+        "{rows:#?}"
+    );
+    assert!(
+        projected
+            .entry
+            .block
+            .iter()
+            .any(|block| block.id.0.ends_with(":agents") && block.metadata.fold[0].closed)
     );
     assert!(
         rows.iter()
-            .any(|row| row.starts_with("✗ Cancelled ") && row.ends_with(" · explorer-cancelled"))
+            .any(|row| row.starts_with("✓ ") && row.contains("#1 explorer-done"))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("✗ ") && row.contains("#3 explorer-cancelled"))
     );
     assert!(
         !rows
@@ -111,7 +179,10 @@ fn delegations_render_spawn_events_and_summarize_finished_children() -> forge_ha
         .iter()
         .position(|row| *row == "◇ Spawned explorer-done")
         .unwrap();
-    let summary = rows.iter().position(|row| *row == "Agents").unwrap();
+    let summary = rows
+        .iter()
+        .position(|row| row.starts_with("Agents ·"))
+        .unwrap();
     assert!(spawn < summary, "spawn events precede the exchange summary");
     let opened = projected
         .action
@@ -187,14 +258,22 @@ fn agents_summary_names_a_child_run_twice_once() -> forge_harness::error::Result
         .flat_map(|block| block.text.wire_rows())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    assert!(rows.iter().any(|row| *row == "Agents"), "{rows:#?}");
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("Agents · 1/1 completed")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.starts_with("◇ Resumed explorer")),
+        "{rows:#?}"
+    );
     let leaves = rows
         .iter()
-        .filter(|row| row.starts_with("✓ Ran "))
+        .filter(|row| row.starts_with("✓ "))
         .collect::<Vec<_>>();
     assert_eq!(leaves.len(), 1, "{rows:#?}");
     assert!(
-        leaves[0].starts_with("✓ Ran 4s · explorer · gpt-6-luna + │ 2/3 tools"),
+        leaves[0].starts_with("✓ 4s · #1 explorer · 󱐌 gpt-6-luna · 2/3 tools"),
         "{rows:#?}"
     );
     Ok(())
@@ -246,7 +325,7 @@ fn agent_summary_retains_finished_children_across_restart_and_stop() -> Result<(
     let settled = frame(&entry, 5_600);
     assert_eq!(
         leaf_names(&settled),
-        ["explorer-1", "explorer-2", "explorer-3", "explorer-4"],
+        ["#1 explorer", "#2 explorer", "#3 explorer", "#4 explorer"],
         "{settled:#?}"
     );
     frames.push(("the stop settled", settled));
@@ -403,7 +482,8 @@ fn delegating_exchange(
 }
 
 #[test]
-fn only_settled_replies_to_a_selection_offer_suggestion_actions() -> forge_harness::error::Result<()> {
+fn only_settled_replies_to_a_selection_offer_suggestion_actions() -> forge_harness::error::Result<()>
+{
     let prompt = "Improve this\n\n```lua a.lua#L1-L3\none\ntwo\nthree\n```";
     let projected = project_exchange_at(&suggestion_exchange(prompt, true)?, 3)?;
     assert_eq!(suggestion_actions(&projected), 1);

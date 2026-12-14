@@ -79,6 +79,32 @@ local function add_boundary(session, record)
     finish.row + (finish.column > 0 and 1 or 0), -1)
 end
 
+---@param view table
+local function stop_progress(view)
+  if view.stop_progress then view.stop_progress() end
+  view.stop_progress, view.progress_capture = nil, nil
+end
+
+---@param window integer
+---@param view table
+local function update_progress(window, view)
+  local session = view.session
+  if not session.progress_marker then return stop_progress(view) end
+  if view.stop_progress then return end
+  local highlights = require("forge.infra.highlights")
+  view.stop_progress = require("forge.infra.render_loop").every(50, function(now)
+    local id = session.progress_marker
+    if not id or not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= session.buffer then
+      return stop_progress(view)
+    end
+    local capture = highlights.progress_marker(now)
+    if session.applying or capture == view.progress_capture or not session.sequence.node[id] then return end
+    view.progress_capture = capture
+    local _, row = session.sequence:position(id)
+    vim.api.nvim__redraw({ win = window, range = { row, row + 1 }, valid = false, flush = false })
+  end)
+end
+
 ---@param session table
 ---@param prepared table
 ---@param replace_all boolean
@@ -86,7 +112,16 @@ function M.update(session, prepared, replace_all)
   if replace_all or not session.fold then session.fold = { record = {}, owner = {}, endpoint = {}, wide_heading = {} } end
   local state, affected = session.fold, {}
   local retained = {}
+  local previous = session.progress_marker
+  if replace_all or previous and (prepared.retired[previous] or prepared.changed[previous]) then
+    session.progress_marker = nil
+  end
   for owner in pairs(prepared.changed) do
+    local layout = prepared.block[owner].metadata.layout
+    local marker = layout and layout.marker
+    if marker and marker ~= vim.NIL and marker.capture == "ForgeHarnessProgress" then
+      session.progress_marker = owner
+    end
     for _, fold in ipairs(prepared.block[owner].metadata.fold or {}) do
       local previous = state.record[fold.id]
       if prepared.retain_folds and previous and previous.owner == owner and vim.deep_equal(previous.fold, fold) then
@@ -159,6 +194,11 @@ function M.update(session, prepared, replace_all)
     end
   end
   state.changed = affected
+  if previous ~= session.progress_marker then
+    for window, view in pairs(window_state) do
+      if view.session == session then update_progress(window, view) end
+    end
+  end
   if not session.fragment then sessions[session.buffer] = session end
 end
 
@@ -246,7 +286,11 @@ function M.sign()
   local layout = node.entry.metadata.layout
   if location.position.row == 0 and screen_row == 0 and layout and layout.indent == 2 then
     local marker = require("forge.content_layout").marker(node.entry)
-    if marker then return "%#" .. (selected and "Visual" or marker.capture) .. "#" .. marker.text .. " %*" end
+    if marker then
+      local view = window_state[window]
+      local progress = node.id == session.progress_marker and view and view.progress_capture
+      return "%#" .. (selected and "Visual" or progress or marker.capture) .. "#" .. marker.text .. " %*"
+    end
   end
   if not guides_enabled(buffer) then return blank end
   local capture = guide_capture(session, node.entry)
@@ -350,11 +394,14 @@ end
 
 function M.attach(session, window)
   M.register(session)
-  if window_state[window] and window_state[window].session == session then return end
+  if window_state[window] and window_state[window].session == session then
+    return update_progress(window, window_state[window])
+  end
   M.release(window)
   local saved = { session = session }
   for _, name in ipairs({ "foldmethod", "foldenable", "foldcolumn" }) do saved[name] = vim.wo[window][name] end
   window_state[window] = saved
+  update_progress(window, saved)
   local options = vim.wo[window][0]
   options.foldenable = false
   options.foldmethod = "manual"
@@ -364,6 +411,7 @@ end
 function M.release(window)
   local saved = window_state[window]
   if not saved then return end
+  stop_progress(saved)
   window_state[window] = nil
   if vim.api.nvim_win_is_valid(window) then
     for _, name in ipairs({ "foldmethod", "foldenable", "foldcolumn" }) do vim.wo[window][0][name] = saved[name] end

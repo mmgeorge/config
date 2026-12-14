@@ -19,6 +19,251 @@ fn markers(connection: &HistoryConnection) -> Result<(u32, u32)> {
     ))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "create an exact prior-revision schema in disposable history"
+)]
+fn prior_revision(root: &Path) -> Result<Connection> {
+    forge_harness_storage::layout::prepare(root)?;
+    std::fs::create_dir_all(state::directory(root))?;
+    let mut schema = String::new();
+    let mut removed = 0;
+    for line in include_str!("../../src/schema.sql").split_inclusive('\n') {
+        if line.trim().starts_with("agent_") && line.trim().ends_with(" INTEGER,") {
+            removed += 1;
+        } else {
+            schema.push_str(line);
+        }
+    }
+    assert_eq!(removed, 13);
+    let connection = Connection::open(state::database(root))?;
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute_batch(&schema)?;
+    transaction.commit()?;
+    connection.pragma_update(None, "application_id", 0x464f5247_i64)?;
+    connection.pragma_update(None, "user_version", REVISION - 1)?;
+    Ok(connection)
+}
+
+fn insert_migration_facts(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
+                              deleted, created_at_ms, updated_at_ms)
+         VALUES ('migration-session', '.', 'migration', 0, 'mock', '{}', 0, 0, 0);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (420, 'migration-session', 0, 10, 0);
+         INSERT INTO exchange_summary (
+             exchange_id, thinking_has_detail, tool_count, tool_success_count,
+             tool_failure_count, tool_denial_count, check_has_detail, check_run_count,
+             check_definition_count, check_definition_passed_count, check_case_count,
+             check_case_passed_count, timeline_has_notices, exchange_elapsed_ms
+         ) VALUES (420, 1, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 9876);",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn writable_open_migrates_agent_summary_columns_in_place() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let current = prior_revision(root)?;
+    insert_migration_facts(&current)?;
+    drop(current);
+
+    let migrated = open(root)?;
+    assert_eq!(
+        migrated.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        REVISION
+    );
+    assert_eq!(
+        migrated.query_row(
+            "SELECT id FROM exchange WHERE session_id = 'migration-session'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        420
+    );
+    assert_eq!(
+        migrated.query_row(
+            "SELECT exchange_elapsed_ms FROM exchange_summary WHERE exchange_id = 420",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        9876
+    );
+    let table_count: u32 = migrated.query_row(
+        "SELECT count(*) FROM sqlite_schema
+         WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(table_count, 28);
+    let agent_columns: Vec<(String, String, u32, Option<String>)> = {
+        let mut statement = migrated.prepare("PRAGMA table_info(exchange_summary)")?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let agent_columns = agent_columns
+        .into_iter()
+        .filter(|(name, _, _, _)| name.starts_with("agent_"))
+        .collect::<Vec<_>>();
+    assert_eq!(agent_columns.len(), 13);
+    assert!(
+        agent_columns
+            .iter()
+            .all(|(_, kind, not_null, default)| kind == "INTEGER"
+                && *not_null == 0
+                && default.is_none())
+    );
+    assert_eq!(
+        migrated.query_row(
+            "SELECT count(*) FROM exchange_summary
+             WHERE exchange_id = 420 AND agent_completed_count IS NULL
+               AND agent_file_changed_count IS NULL",
+            [],
+            |row| row.get::<_, u32>(0),
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_agent_summary_migration_rolls_back_schema_and_revision() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let current = prior_revision(root)?;
+    current.pragma_update(None, "foreign_keys", false)?;
+    current.execute_batch(
+        "INSERT INTO exchange_summary (
+             exchange_id, thinking_has_detail, tool_count, tool_success_count,
+             tool_failure_count, tool_denial_count, check_has_detail, check_run_count,
+             check_definition_count, check_definition_passed_count, check_case_count,
+             check_case_passed_count, timeline_has_notices
+         ) VALUES (420, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
+    )?;
+    drop(current);
+    let database_path = state::database(root);
+
+    let error = open(root)
+        .err()
+        .context("migration admitted invalid foreign key data")?;
+    assert!(
+        error.to_string().contains("foreign key violations"),
+        "{error}"
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "inspect the rolled-back schema without triggering another migration"
+    )]
+    let after = Connection::open(database_path)?;
+    assert_eq!(
+        after.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        REVISION - 1
+    );
+    assert_eq!(
+        after.query_row(
+            "SELECT count(*) FROM pragma_table_info('exchange_summary')
+             WHERE name GLOB 'agent_*'",
+            [],
+            |row| row.get::<_, u32>(0),
+        )?,
+        0
+    );
+    assert_eq!(
+        after.query_row(
+            "SELECT count(*) FROM exchange_summary WHERE exchange_id = 420",
+            [],
+            |row| row.get::<_, u32>(0),
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn migration_refuses_invalid_history_and_live_owners_without_writes() -> Result<()> {
+    for invalid_schema in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let current = prior_revision(root)?;
+        insert_migration_facts(&current)?;
+        if invalid_schema {
+            current.execute_batch("DROP TABLE thread")?;
+        }
+        drop(current);
+
+        let database_path = state::database(root);
+        let before = std::fs::read(&database_path)?;
+        if invalid_schema {
+            let error = open(root)
+                .err()
+                .context("invalid v118 history was admitted")?;
+            assert!(
+                error.to_string().contains("Required table thread"),
+                "{error}"
+            );
+        } else {
+            let owner = state::StateLease::open(root)?;
+            let error = open(root)
+                .err()
+                .context("migration proceeded while another state owner held its lease")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("another host uses this state version"),
+                "{error}"
+            );
+            drop(owner);
+        }
+        assert_eq!(std::fs::read(&database_path)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_open_rejects_supported_migration_input_without_writes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let current = prior_revision(root)?;
+    insert_migration_facts(&current)?;
+    drop(current);
+
+    let database_path = state::database(root);
+    let before = std::fs::read(&database_path)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "exercise read-only admission against disposable prior-revision history"
+    )]
+    let error = HistoryConnection::read_only(root)
+        .err()
+        .context("read-only open accepted an older schema")?;
+    assert!(error.to_string().contains("schema version"), "{error}");
+    assert_eq!(std::fs::read(&database_path)?, before);
+    Ok(())
+}
+
+#[test]
+fn current_build_rejects_newer_schema_without_rewriting_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let current = open(root)?;
+    current.pragma_update(None, "user_version", REVISION + 1)?;
+    drop(current);
+
+    let database_path = state::database(root);
+    let before = std::fs::read(&database_path)?;
+    let error = open(root)
+        .err()
+        .context("newer history schema was admitted by an older build")?;
+    assert!(error.to_string().contains("newer Forge build"), "{error}");
+    assert_eq!(std::fs::read(&database_path)?, before);
+    Ok(())
+}
+
 /// The schema validator compares whole definitions, so one changed column exercises every table.
 #[test]
 fn matching_revision_rejects_missing_and_incompatible_objects_without_repair() -> Result<()> {

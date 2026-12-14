@@ -43,7 +43,7 @@ local spinner = require("forge.render.spinner")
 local hint = require("forge.views.harness.status_hint")
 local command_line_redraw = require("forge.infra.command_line_redraw")
 local minimum_height = 2
-local maximum_height = 12
+local maximum_height = 16
 
 ---@param options HarnessStatusOptions
 ---@return HarnessStatusView

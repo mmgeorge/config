@@ -196,7 +196,7 @@ async fn waiting_question_shows_the_answer_before_native_completion() -> Result<
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("answer & source.txt"), "Points policy")?;
     let mut test = Test::new().state(root.into()).await?;
-    let document = open_transcript(&test).await?;
+    let transcript = super::super::projection::Transcript::open(&test, Default::default()).await?;
     test.provider()
         .turn([
             ask(true),
@@ -224,7 +224,13 @@ async fn waiting_question_shows_the_answer_before_native_completion() -> Result<
     };
     assert_eq!(text.matches("answer &amp; source.txt").count(), 1, "{text}");
     test.client.wait(&test.session, "after-answer").await?;
-    let snapshot = transcript_snapshot(&test, &document)
+    transcript
+        .expand(&transcript.snapshot().await?, 1, |node| {
+            node.kind == forge_buffer::node::NodeKind::Exchange
+        })
+        .await?;
+    let snapshot = transcript
+        .snapshot()
         .await?
         .block
         .iter()

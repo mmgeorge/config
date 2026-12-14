@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod activity_groups;
 mod history;
 mod permission;
 mod persistence;

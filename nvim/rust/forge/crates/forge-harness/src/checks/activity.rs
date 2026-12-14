@@ -127,14 +127,22 @@ fn command_activity<'command, Context: 'command>(
                                 Selector::Case(CaseAddress::InFile { .. }) => {
                                     format!("{} · case · 1", context.name)
                                 }
-                                Selector::All
-                                | Selector::Package { .. }
-                                | Selector::Filter { .. } => context.label(),
+                                Selector::Filter { .. } => context.name.clone(),
+                                Selector::All | Selector::Package { .. } => context.label(),
                             }
                         }
                         _ => context.label(),
                     },
                 ),
+                filter: context.and_then(|context| {
+                    let super::CheckSelection::Explicit { invocation } = &context.selection else {
+                        return None;
+                    };
+                    let Selector::Filter { filter } = &invocation.select else {
+                        return None;
+                    };
+                    Some(filter.clone())
+                }),
                 selection: context.and_then(|context| {
                     let super::CheckSelection::Tests { tests } = &context.selection else {
                         return None;
@@ -237,8 +245,11 @@ impl From<CheckActivity> for CheckStatus {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 /// One selected command within the current check run.
 pub struct CheckCommandActivity {
-    /// Configured check name with selector label, or normalized command text.
+    /// Configured check name with a non-filter selector label, or normalized command text.
     pub title: String,
+    /// Explicit filter selector, displayed separately so status can clip it first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
     /// Count of explicitly selected items when several were requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,

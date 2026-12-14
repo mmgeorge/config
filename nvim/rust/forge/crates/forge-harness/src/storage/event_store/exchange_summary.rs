@@ -19,6 +19,9 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
     let outcome = ExchangeOutcome::try_from(exchange.state())?;
     let mut summary = record::CompletedExchangeSummary::new(id, outcome);
     measure(&mut summary, exchange)?;
+    if let Some(totals) = &exchange.metrics.agent_totals {
+        summary.agent_totals.clone_from(totals);
+    }
     super::context_growth::write_resident(connection, exchange)?;
     let context = &exchange.metrics.context;
     (summary.context_before, summary.context_after) = exchange.context_endpoints();

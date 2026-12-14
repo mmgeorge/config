@@ -4,6 +4,16 @@
 
 local M = {}
 
+local progress_steps = 20
+
+---Fade the live commentary marker from white to gray and back in two seconds.
+---@param now integer Monotonic milliseconds
+---@return string
+function M.progress_marker(now)
+  local brightness = (1 + math.cos(math.pi * now / 1000)) / 2
+  return "ForgeHarnessProgress" .. math.floor(brightness * progress_steps + 0.5)
+end
+
 function M.setup()
   local palette = require("theme.palette")
 
@@ -102,7 +112,14 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeHarnessYoloIndicator", { fg = palette.red, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessUltrafast", { link = "ForgeHarnessYoloIndicator" })
   vim.api.nvim_set_hl(0, "ForgeHarnessCommentary", { italic = true })
+  for step = 0, progress_steps do
+    local gray = 128 + math.floor(127 * step / progress_steps)
+    vim.api.nvim_set_hl(0, "ForgeHarnessProgress" .. step, { fg = gray * 0x010101 })
+  end
+  vim.api.nvim_set_hl(0, "ForgeHarnessProgress", { link = M.progress_marker(0) })
   vim.api.nvim_set_hl(0, "ForgeHarnessAgentThought", { link = "ForgeHarnessCommentary" })
+  vim.api.nvim_set_hl(0, "ForgeStatusError", { link = "DiagnosticError" })
+  vim.api.nvim_set_hl(0, "ForgeStatusWarning", { link = "DiagnosticWarn" })
   vim.api.nvim_set_hl(0, "ForgeHarnessCommand", { fg = palette.salmon, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessOption", { fg = palette.red })
   vim.api.nvim_set_hl(0, "ForgePickerSelected", { fg = palette.light_blue, bold = true })

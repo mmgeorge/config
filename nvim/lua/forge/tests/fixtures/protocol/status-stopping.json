@@ -6,8 +6,8 @@
       "id": "status",
       "text": [
         "Stopped",
-        "├ ⠋ 2s · code-explorer-5 · gpt-6-luna +",
-        "└ ⠋ 2s · code-explorer-6 · gpt-6-luna +"
+        "└ code-explorer · 󱐌 gpt-6-luna",
+        "    ◐  #5 2s · 0/0    ◐  #6 2s · 0/0"
       ],
       "metadata": {
         "status": {
@@ -21,11 +21,11 @@
           {
             "range": {
               "start": {
-                "row": 1,
+                "row": 2,
                 "column": 4
               },
               "end": {
-                "row": 1,
+                "row": 2,
                 "column": 7
               }
             },
@@ -36,11 +36,11 @@
             "range": {
               "start": {
                 "row": 2,
-                "column": 4
+                "column": 25
               },
               "end": {
                 "row": 2,
-                "column": 7
+                "column": 28
               }
             },
             "capture": "ForgeTimelineStatusSpinner",

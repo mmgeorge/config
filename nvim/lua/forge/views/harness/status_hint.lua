@@ -45,6 +45,14 @@ local function place_thought(content, row, prefix, text, available, range, decor
   end
 end
 
+local function highlight_thought(content, row, column, text, capture)
+  if text == "" then return end
+  local finish = column + #text
+  content.highlights[#content.highlights + 1] = {
+    row = row, column = column, end_column = finish, capture = capture, priority = 105,
+  }
+end
+
 ---Compose complete status text without mutating the native snapshot.
 ---@param snapshot table
 ---@param context HarnessStatusContext
@@ -174,15 +182,8 @@ function M.compose(snapshot, context, commands, width)
       local row = rendered_rows[index]
       if row then
         local column = thought.start.column + column_shift[row]
-        local head = content.lines[row + 1]:sub(1, column)
-        local available = (width or vim.o.columns) - vim.fn.strdisplaywidth(head)
-        if available <= vim.fn.strdisplaywidth("…") then
-          content.lines[row + 1] = head:gsub(" · $", "")
-        else
-          content.lines[row + 1] = head
-          local text = block.text[index]:sub(thought.start.column + 1, thought["end"].column)
-          place_thought(content, row, "", text, available, thought, metadata.decoration, "ForgeHarnessAgentThought")
-        end
+        local text = block.text[index]:sub(thought.start.column + 1, thought["end"].column)
+        highlight_thought(content, row, column, text, "ForgeHarnessAgentThought")
       end
     end
     for _, decoration in ipairs(metadata.decoration or {}) do
@@ -193,11 +194,29 @@ function M.compose(snapshot, context, commands, width)
           content.spinners[#content.spinners + 1] = { row = rendered_row, column = column }
         end
       end
-      for row = decoration.range.start.row, decoration.range["end"].row - 1 do
-        local rendered_row = decoration.capture ~= "ForgeHarnessAgentThought" and rendered_rows[row + 1]
-        if rendered_row then
-          for _, highlight in ipairs(content.highlights) do
-            if highlight.row == rendered_row and highlight.column == nil then highlight.capture = decoration.capture break end
+      local first, last = decoration.range.start, decoration.range["end"]
+      if decoration.capture ~= "ForgeTimelineStatusSpinner"
+        and decoration.capture ~= "ForgeHarnessAgentThought" then
+        if first.row == last.row and last.column > first.column then
+          local rendered_row = rendered_rows[first.row + 1]
+          if rendered_row then
+            content.highlights[#content.highlights + 1] = {
+              row = rendered_row, column = first.column + column_shift[rendered_row],
+              end_column = last.column + column_shift[rendered_row], capture = decoration.capture,
+              priority = decoration.priority or 100,
+            }
+          end
+        else
+          for row = first.row, last.row - 1 do
+            local rendered_row = rendered_rows[row + 1]
+            if rendered_row then
+              for _, highlight in ipairs(content.highlights) do
+                if highlight.row == rendered_row and highlight.column == nil then
+                  highlight.capture = decoration.capture
+                  break
+                end
+              end
+            end
           end
         end
       end

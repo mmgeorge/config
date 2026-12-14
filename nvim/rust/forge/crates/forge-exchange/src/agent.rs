@@ -3,6 +3,161 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Persisted display totals for the latest finished child exchange of each agent.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentTotals {
+    /// Number of child exchanges completed successfully.
+    pub agent_completed_count: Option<u64>,
+    /// Number of child exchanges that failed.
+    pub agent_failed_count: Option<u64>,
+    /// Number of child exchanges cancelled by a user or parent.
+    pub agent_cancelled_count: Option<u64>,
+    /// Number of child exchanges interrupted.
+    pub agent_interrupted_count: Option<u64>,
+    /// Wall-clock span from the earliest start to the latest finish.
+    pub agent_elapsed_ms: Option<u64>,
+    /// Total tool calls across the child exchanges.
+    pub agent_tool_count: Option<u64>,
+    /// Successful tool calls across the child exchanges.
+    pub agent_tool_success_count: Option<u64>,
+    /// Denied tool calls across the child exchanges.
+    pub agent_tool_denial_count: Option<u64>,
+    /// Combined occupied time of child tools.
+    pub agent_tool_duration_ms: Option<u64>,
+    /// Input tokens across the child exchanges.
+    pub agent_token_input_count: Option<u64>,
+    /// Cached input tokens across the child exchanges.
+    pub agent_token_cached_input_count: Option<u64>,
+    /// Output tokens across the child exchanges.
+    pub agent_token_output_count: Option<u64>,
+    /// Distinct workspace paths changed across the child exchanges.
+    pub agent_file_changed_count: Option<u64>,
+}
+
+impl AgentTotals {
+    /// Calculate display totals from the latest finished child exchanges selected by the caller.
+    ///
+    /// Empty input leaves all fields absent. A field remains absent when any selected exchange
+    /// lacks that measurement or when summing it overflows.
+    pub fn from_exchanges<'a>(exchanges: impl IntoIterator<Item = &'a crate::Exchange>) -> Self {
+        let mut totals = Self::default();
+        let mut any_exchange = false;
+        let mut completed_count = 0_u64;
+        let mut failed_count = 0_u64;
+        let mut cancelled_count = 0_u64;
+        let mut interrupted_count = 0_u64;
+        let mut earliest_start = None::<i64>;
+        let mut latest_finish = None::<i64>;
+        let mut elapsed_complete = true;
+        let mut tool_count = OptionSum::default();
+        let mut tool_success_count = OptionSum::default();
+        let mut tool_denial_count = OptionSum::default();
+        let mut tool_duration_ms = OptionSum::default();
+        let mut token_input_count = OptionSum::default();
+        let mut token_cached_input_count = OptionSum::default();
+        let mut token_output_count = OptionSum::default();
+        let mut changes = crate::change::ProviderChangeIndex::default();
+
+        for exchange in exchanges {
+            any_exchange = true;
+            match exchange.state() {
+                crate::ExchangeState::Complete => completed_count += 1,
+                crate::ExchangeState::Failed => failed_count += 1,
+                crate::ExchangeState::Cancelled => cancelled_count += 1,
+                crate::ExchangeState::Interrupted => interrupted_count += 1,
+                crate::ExchangeState::Queued
+                | crate::ExchangeState::Running
+                | crate::ExchangeState::Finalizing => {}
+            }
+
+            // Finishing pauses the clock, so use the first turn's durable start.
+            if let Some(started_at_ms) = exchange
+                .turn
+                .first()
+                .map(|turn| turn.started_at_ms())
+                .or_else(|| exchange.execution_started_at_ms())
+            {
+                earliest_start = Some(
+                    earliest_start.map_or(started_at_ms, |earliest| earliest.min(started_at_ms)),
+                );
+            } else {
+                elapsed_complete = false;
+            }
+            if let Some(completed_at_ms) = exchange.completed_at_ms() {
+                latest_finish = Some(
+                    latest_finish.map_or(completed_at_ms, |latest| latest.max(completed_at_ms)),
+                );
+            } else {
+                elapsed_complete = false;
+            }
+
+            tool_count.add(u64::try_from(exchange.tool_counter.total).ok());
+            tool_success_count.add(u64::try_from(exchange.tool_counter.completed).ok());
+            tool_denial_count.add(u64::try_from(exchange.tool_counter.denied).ok());
+            let display_at_ms = exchange.completed_at_ms().unwrap_or(exchange.created_at_ms);
+            let tool_duration = if exchange.tool_counter.total == 0 {
+                Some(0)
+            } else {
+                exchange.tool_duration(display_at_ms)
+            };
+            tool_duration_ms.add(tool_duration);
+            let usage = exchange.usage();
+            token_input_count.add(usage.input);
+            token_cached_input_count.add(usage.cached_input);
+            token_output_count.add(usage.output);
+
+            changes.record(exchange);
+        }
+
+        if !any_exchange {
+            return totals;
+        }
+
+        totals.agent_completed_count = Some(completed_count);
+        totals.agent_failed_count = Some(failed_count);
+        totals.agent_cancelled_count = Some(cancelled_count);
+        totals.agent_interrupted_count = Some(interrupted_count);
+        totals.agent_elapsed_ms = match (elapsed_complete, earliest_start, latest_finish) {
+            (true, Some(start), Some(finish)) => {
+                u64::try_from(finish.saturating_sub(start).max(0)).ok()
+            }
+            _ => None,
+        };
+        totals.agent_tool_count = tool_count.finish();
+        totals.agent_tool_success_count = tool_success_count.finish();
+        totals.agent_tool_denial_count = tool_denial_count.finish();
+        totals.agent_tool_duration_ms = tool_duration_ms.finish();
+        totals.agent_token_input_count = token_input_count.finish();
+        totals.agent_token_cached_input_count = token_cached_input_count.finish();
+        totals.agent_token_output_count = token_output_count.finish();
+        totals.agent_file_changed_count =
+            u64::try_from(crate::change::workspace_paths(changes.paths().iter().cloned()).count())
+                .ok();
+        totals
+    }
+}
+
+struct OptionSum(Option<u64>);
+
+impl Default for OptionSum {
+    fn default() -> Self {
+        Self(Some(0))
+    }
+}
+
+impl OptionSum {
+    fn add(&mut self, value: Option<u64>) {
+        self.0 = self
+            .0
+            .zip(value)
+            .and_then(|(total, value)| total.checked_add(value));
+    }
+
+    fn finish(self) -> Option<u64> {
+        self.0
+    }
+}
+
 /// Identify the built-in prompt to prepare for each assignment of a saved child.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]

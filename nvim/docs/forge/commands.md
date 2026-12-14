@@ -109,6 +109,8 @@ inspection, fork, or resume in this host. Running v115 hosts can keep using
 their own state. `:ForgeHistoryClear` skips versions with active owners.
 Persistent preferences and permissions stay outside the versioned store.
 
+The first writable open upgrades revision 118 of v116 history in place. Close other hosts using that directory before upgrading. Existing sessions and IDs stay intact. Older builds cannot open the upgraded database.
+
 Antigravity uses the bundled ACP server in Antigravity CLI 1.5.13 or newer. Install the CLI on your search path and sign in with `agy acp --login`. The first start with the bundled adapter opens a fresh history for all providers and loads existing persistent preferences. Older hosts can finish with their original history version.
 
 Remove any `harness.providers.antigravity.command` override that launches `agy_acp_server` to use the bundled default. If Neovim cannot find `agy` on its search path, set that override to the absolute path to `agy` followed by `acp` and `--process-per-session`, as separate command entries.
@@ -927,11 +929,13 @@ Completion folds the group again.
 The group duration counts overlapping calls once and excludes gaps between calls.
 Individual rows show each call's duration, so their sum can exceed the group duration.
 
-Loaded skills appear as `≡ Skill · name`, aligned with commentary rather than nested beneath its tool group; opening a skill entry opens its instruction file.
+Open a skill or instruction row to visit its source. Consecutive skill reads, instruction loads, or agent assignments each fold into a group. Skill and instruction groups keep the `≡` icon when collapsed and expanded. Expand the group to select an individual row.
 
 The live check status shows test progress as counts, including for a single test. Test names and IDs appear in check details.
 
-Child agents appear in three places. Each spawn adds a `◇ Spawned name · provider · model` row to the thought that started it. While a child runs, the status area shows its elapsed time, name, model, tool counts, tool time, and newest reasoning summary when available. Middle dots separate the fields. The status area aligns the **Agents** heading with **Working** and uses the same compact branches for checks and pending questions. Once children finish, an **Agents** summary beside **Checks** lists each finished child's outcome and elapsed time first, followed by its name, model, and metrics. Enter on a spawn row or a summary row opens that child's own transcript, also while running children keep changing the transcript.
+Select an assignment in the Thought fold to visit the child's transcript. Forge shows a single running agent on one status line. Multiple agents share headings by profile, model, and speed, with up to two previews per row. The status area grows to 16 rows. On narrow windows, Forge shortens the previews first.
+
+When a child finishes, the **Agents** fold starts closed. Its heading summarizes the latest assignment per agent, including the elapsed span, tool totals, optional token usage, and distinct changed files when available. Older exchanges may show a plain **Agents** heading. Expand the fold to see individual outcomes. Enter opens the selected child's transcript. Automatic child reports no longer appear as user messages.
 
 A child's transcript names the child in its winbar: the child's own provider, model, and thinking level, then its name, since its profile can choose them independently of the session. A child's edits belong to the exchange that started it, which shows them under its own **Edits**, so a child's transcript shows no Edits row.
 
@@ -987,7 +991,13 @@ one. Question answers and clarifications still start separate branches.
 
 Each exchange also displays **Edits** and a separate **Checks** summary outside
 its Thought fold. The Checks summary shows elapsed time, run count, passed checks,
-and passed test cases, and stays folded until expanded. The Edits summary
+and passed test cases, and stays folded until expanded. Expand a category to see
+numbered runs. Each run groups its diagnostics by severity and keeps its own
+**Output**. Open a diagnostic with a file location to jump to the source.
+During a check, Forge shortens long filters so the status and diagnostic counts
+fit on one line.
+
+The Edits summary
 compares the saved starting and final checkpoints,
 including captured formatter, command, child-agent, and external edits. Its file counts,
 line counts, hunks, and raw-diff action all use that saved comparison. Opening a file
@@ -1275,9 +1285,9 @@ defaults to on. Changes from the timeline apply there immediately, and Forge
 uses the saved choice when opening a session.
 
 Turn **Context growth** on under **System** → **Display** in `/config` to add
-`ctx before → after` to every exchange heading, after the token section. It
+`before → after` to every exchange heading, after the token section. It
 shows the context size when the exchange's first turn started and after its last
-turn, such as `ctx 42.1k → 58.7k`. The section is absent until both values are
+turn, such as `42.1k → 58.7k`. The section is absent until both values are
 known, and compacted tokens never appear in it. The setting is global and
 defaults to off, independent of **Token usage**.
 
@@ -1345,12 +1355,15 @@ tool output stays behind each tool's own expansion control while its exchange
 is resident. In a standalone output window, press `E` to export its snapshot to
 a temporary file. Closing the output window removes the file.
 Expand a failed Copilot tool to see the error it reported, even when it returned no other output.
-The latest active commentary stays unfolded to expose that count. The
+**Thinking** stays closed unless you open it. Below **Checks**, a dot fades
+between white and gray beside the latest commentary. Expand **Tools** or
+**Edits** underneath it to inspect that update. The first visible answer text
+replaces the update and returns its activity to **Thinking**. The
 "Considering initial steps" group can appear once before the first commentary.
 Tool activity after check-result deliveries joins the preceding commentary.
-Earlier commentary folds when its
-activity settles, and exchange completion collapses the activity. You can reopen
-completed commentary explicitly.
+Earlier commentary folds when its activity settles. After a reply finishes or
+you reopen a saved session, expand **Thought** and then the commentary to see
+its tool groups. A steer between groups stays in place under the same commentary.
 Shell-backed tool headings show the underlying command rather than the shell tool
 wrapper, both while running and after completion. Expanding the call retains its
 full arguments. Native tools such as `rg` keep their structured call headings.

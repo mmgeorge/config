@@ -2,8 +2,11 @@ use super::{
     projection::{Transcript, text},
     settled,
 };
+use forge_buffer::{
+    node::{NodeDisplay, NodeKind},
+    patch::BufferSnapshot,
+};
 use forge_harness::error::{Context, Result};
-use forge_buffer::{node::NodeKind, patch::BufferSnapshot};
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::input::SessionStatus;
@@ -24,6 +27,124 @@ use forge_test::provider::step::{
 use serde::Serialize;
 
 #[tokio::test]
+async fn latest_commentary_gives_way_to_the_streaming_answer() -> Result<()> {
+    let mut test = Test::new().await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
+        )
+        .await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let path = test.state.path().join("notes.txt");
+    test.provider()
+        .turn([
+            commentary("First update"),
+            barrier("first"),
+            commentary("Editing the notes"),
+            read_file(&path),
+            forge_test::provider::step::write_file(&path, "new notes"),
+            barrier("editing"),
+            response("Here are the notes"),
+            barrier("answered"),
+        ])
+        .await?;
+    let submission = test.submit("Update notes").await?;
+    test.client.wait(&test.session, "first").await?;
+    loop {
+        let frame = transcript.snapshot().await?;
+        if let Some(first) = frame
+            .block
+            .iter()
+            .find(|block| block.text.rows().any(|row| row.contains("First update")))
+        {
+            let marker = first
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref())
+                .context("missing progress marker")?;
+            assert_eq!(marker.capture, "ForgeHarnessProgress");
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    test.client.release(&test.session, "first").await?;
+    test.client.wait(&test.session, "editing").await?;
+    let live = loop {
+        let frame = transcript.snapshot().await?;
+        if text(&frame).contains("Edits · 1 operation") {
+            break frame;
+        }
+        tokio::task::yield_now().await;
+    };
+    let visible = text(&live);
+    assert!(!visible.contains("First update"), "{visible}");
+    let mut nodes = live
+        .block
+        .iter()
+        .filter_map(|block| block.metadata.node.as_ref());
+    let thinking = nodes
+        .find(|node| node.kind == NodeKind::Exchange)
+        .context("missing Thinking")?;
+    assert_eq!(thinking.display, NodeDisplay::Heading);
+    let progress = live
+        .block
+        .iter()
+        .find(|block| {
+            block
+                .text
+                .rows()
+                .any(|row| row.contains("Editing the notes"))
+        })
+        .context("missing latest commentary")?;
+    let layout = progress
+        .metadata
+        .layout
+        .as_ref()
+        .context("missing progress layout")?;
+    assert_eq!(layout.indent, 2);
+    assert_eq!(layout.marker.as_ref().unwrap().text, "●");
+    assert_eq!(
+        layout.marker.as_ref().unwrap().capture,
+        "ForgeHarnessProgress"
+    );
+    let owner = progress.metadata.node.as_ref().unwrap();
+    assert!(owner.parent.is_none());
+    for kind in [NodeKind::ToolGroup, NodeKind::Changes] {
+        let group = nodes
+            .find(|node| node.kind == kind && node.parent.as_ref() == Some(&owner.id))
+            .context("missing activity group")?;
+        assert_eq!(group.display, NodeDisplay::Heading);
+    }
+    test.client.release(&test.session, "editing").await?;
+    test.client.wait(&test.session, "answered").await?;
+    loop {
+        let frame = transcript.snapshot().await?;
+        let visible = text(&frame);
+        if visible.contains("Here are the notes") {
+            assert!(
+                !visible.contains("Editing the notes") && !visible.contains("Edits · 1 operation"),
+                "{visible}"
+            );
+            transcript
+                .expand(&frame, 1, |node| node.kind == NodeKind::Exchange)
+                .await?;
+            let expanded = text(&transcript.snapshot().await?);
+            assert!(
+                expanded.contains("First update") && expanded.contains("Editing the notes"),
+                "{expanded}"
+            );
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    test.client.release(&test.session, "answered").await?;
+    test.settled(&submission).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
 async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Result<()> {
     let mut test = Test::new().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
@@ -41,7 +162,7 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
     };
     assert_no_private_thought(&live);
     transcript
-        .expand(&live, |node| node.kind == NodeKind::Exchange)
+        .expand(&live, 1, |node| node.kind == NodeKind::Exchange)
         .await?;
     test.client
         .release(&test.session, "after-live-thought")
@@ -50,14 +171,14 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         test.settled(&submission).await?.state(),
         ExchangeState::Complete
     );
-    assert_saved_thought(&transcript.snapshot().await?);
+    assert_saved_thought(&transcript, 2).await?;
     transcript.reopen().await?;
     transcript
-        .expand(&transcript.snapshot().await?, |node| {
+        .expand(&transcript.snapshot().await?, 3, |node| {
             node.kind == NodeKind::Exchange
         })
         .await?;
-    assert_saved_thought(&transcript.snapshot().await?);
+    assert_saved_thought(&transcript, 4).await?;
     assert!(test.store.list_agent_task(&test.session)?.is_empty());
     let state = test.client.state(&test.session).await?;
     assert!(state.observed_agents.is_empty());
@@ -109,9 +230,33 @@ fn assert_no_private_thought(frame: &BufferSnapshot) {
     }
 }
 
-fn assert_saved_thought(frame: &BufferSnapshot) {
-    assert_no_private_thought(frame);
-    let saved = text(frame);
+async fn assert_saved_thought(transcript: &Transcript, sequence: u64) -> Result<()> {
+    let frame = transcript.snapshot().await?;
+    let commentary = frame
+        .block
+        .iter()
+        .find(|block| {
+            block
+                .text
+                .rows()
+                .any(|row| row.contains("Visible progress update"))
+        })
+        .and_then(|block| block.metadata.node.as_ref())
+        .context("settled commentary lost its activity fold")?;
+    assert_eq!(commentary.kind, NodeKind::Thought);
+    transcript
+        .expand(&frame, sequence, |node| node.id == commentary.id)
+        .await?;
+    let expanded = transcript.snapshot().await?;
+    let tools = expanded
+        .block
+        .iter()
+        .filter_map(|block| block.metadata.node.as_ref())
+        .find(|node| node.kind == NodeKind::ToolGroup)
+        .context("missing tools under expanded commentary")?;
+    assert_eq!(tools.parent.as_ref(), Some(&commentary.id));
+    assert_no_private_thought(&expanded);
+    let saved = text(&expanded);
     for expected in [
         "Review the result",
         "Visible progress update",
@@ -121,6 +266,7 @@ fn assert_saved_thought(frame: &BufferSnapshot) {
     ] {
         assert!(saved.contains(expected), "transcript lost {expected}");
     }
+    Ok(())
 }
 
 #[tokio::test]
@@ -403,8 +549,19 @@ async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
         .context("spawn assignment missing")?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let agents = format!("{}:agents", parent.id);
+    let collapsed = transcript.snapshot().await?;
+    let heading = collapsed
+        .block
+        .iter()
+        .filter_map(|block| block.metadata.node.as_ref())
+        .find(|node| node.id.0 == agents)
+        .context("missing saved agent heading")?;
+    assert_eq!(heading.display, NodeDisplay::Heading);
+    assert_eq!(heading.loaded_rows, 0);
+    let saved = text(&collapsed);
+    assert!(saved.contains("Agents · 1/1 completed"), "{saved}");
     transcript
-        .expand(&transcript.snapshot().await?, |node| node.id.0 == agents)
+        .expand(&collapsed, 1, |node| node.id.0 == agents)
         .await?;
     let main = transcript.snapshot().await?;
     let action = transcript

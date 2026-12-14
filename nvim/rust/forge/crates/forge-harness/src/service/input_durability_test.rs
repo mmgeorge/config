@@ -1475,6 +1475,27 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         if started {
             let mut presentation = presentation.lock().expect("transcript lock");
             presentation.flush_document()?;
+            let thinking = presentation
+                .snapshot(&document)?
+                .block
+                .into_iter()
+                .filter_map(|block| block.metadata.node)
+                .find(|node| node.id.0 == format!("{}:exchange", original.id))
+                .context("live Thinking heading")?;
+            assert_eq!(thinking.display, forge_buffer::node::NodeDisplay::Heading);
+            presentation.dispatch(crate::buffer::session::PresentationRequest::Node {
+                request: crate::buffer::NodeRequest {
+                    document: document.clone(),
+                    view: ViewId("check-response-view".into()),
+                    sequence: 1,
+                    node: thinking.id.0,
+                    generation: thinking.generation,
+                    action: crate::buffer::NodeAction::SetExpansion { expanded: true },
+                    rows: 64,
+                    width: WidthProfile::default(),
+                },
+            })?;
+            presentation.flush_document()?;
             break presentation.snapshot(&document)?;
         }
         drop(broker);
