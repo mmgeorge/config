@@ -874,7 +874,9 @@ impl OpenSession {
         for entry in entries {
             self.replace_indexed_entry(entry)?;
         }
-        self.view.apply_projection().map_err(crate::HarnessError::from)
+        self.view
+            .apply_projection()
+            .map_err(crate::HarnessError::from)
     }
 
     fn recent_response_window(&self, timeline: &TimelineStream) -> Vec<String> {
@@ -2684,6 +2686,7 @@ impl SessionPresentation {
                 &width,
                 now_ms,
                 ProjectionOptions {
+                    steering_output: &HashMap::new(),
                     excerpts: &Default::default(),
                     leading_separator: visible_entry,
                     heading_display: self.heading_display,
@@ -2759,8 +2762,6 @@ impl SessionPresentation {
         presentation.sections.nodes.tool = tool;
         presentation.entry = entry;
         let sections_created_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let snapshot = presentation.sections.document.snapshot()?;
-        let snapshot_created_ms = started.elapsed().as_secs_f64() * 1000.0;
         let syntax_pending = !syntax.is_empty();
         let mut open = OpenSession {
             diff: diff_view::TimelineDiffStore::default(),
@@ -2791,6 +2792,9 @@ impl SessionPresentation {
             &mut open.status,
         )?;
         open.refresh_staging(&self.timeline)?;
+        flush_open_document(&mut open, &self.timeline, &self.session_id, now_ms)?;
+        let snapshot = open.view.sections.document.snapshot()?;
+        let snapshot_created_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.activity_due_ms = activity_label_due(&open, self.timeline.ticking_entries(), now_ms);
         let opened = PresentationOpen {
             can_interrupt_steering: Self::can_interrupt_steering(
@@ -3164,7 +3168,12 @@ impl SessionPresentation {
         } else if open.status.id() == document {
             Ok(open.status.snapshot())
         } else {
-            self.document(document)?.view.sections.document.snapshot().map_err(crate::HarnessError::from)
+            self.document(document)?
+                .view
+                .sections
+                .document
+                .snapshot()
+                .map_err(crate::HarnessError::from)
         }
     }
 
@@ -3250,7 +3259,9 @@ impl SessionPresentation {
         previous: bool,
     ) -> Result<forge_session_view::presentation::PromptNavigation> {
         let open = self.validate_input(&input)?;
-        open.view.navigate_prompt(input, previous).map_err(crate::HarnessError::from)
+        open.view
+            .navigate_prompt(input, previous)
+            .map_err(crate::HarnessError::from)
     }
     pub fn begin_submission(
         &mut self,
@@ -3260,7 +3271,9 @@ impl SessionPresentation {
     ) -> Result<()> {
         ensure!(!text.trim().is_empty(), "prompt requires nonempty text");
         let open = OpenSession::document_mut(&mut self.open, document)?;
-        open.view.begin_submission(token).map_err(crate::HarnessError::from)
+        open.view
+            .begin_submission(token)
+            .map_err(crate::HarnessError::from)
     }
 
     pub fn complete_submission(
@@ -3272,7 +3285,9 @@ impl SessionPresentation {
         let Some(open) = self.open.as_mut() else {
             return Ok(None);
         };
-        open.view.complete_submission(document, token, admitted).map_err(crate::HarnessError::from)
+        open.view
+            .complete_submission(document, token, admitted)
+            .map_err(crate::HarnessError::from)
     }
 
     pub fn retract_submission(
@@ -3283,7 +3298,9 @@ impl SessionPresentation {
         let Some(open) = self.open.as_mut() else {
             return Ok(None);
         };
-        open.view.retract_submission(document, token).map_err(crate::HarnessError::from)
+        open.view
+            .retract_submission(document, token)
+            .map_err(crate::HarnessError::from)
     }
 
     pub fn close(&mut self, document: &DocumentId) -> Result<()> {
@@ -3317,7 +3334,8 @@ impl SessionPresentation {
             .output
             .get_mut(document)
             .context("unknown tool output document")?
-            .export().map_err(crate::HarnessError::from)
+            .export()
+            .map_err(crate::HarnessError::from)
     }
 
     fn document(&self, document: &DocumentId) -> Result<&OpenSession> {
@@ -3605,7 +3623,8 @@ pub(crate) fn preview_snapshot(
     )?;
     super::sections::SectionProjection::new(&mut source, document)?
         .document
-        .snapshot().map_err(crate::HarnessError::from)
+        .snapshot()
+        .map_err(crate::HarnessError::from)
 }
 
 /// Render a longer saved message through the indexed text renderer.
@@ -4414,6 +4433,7 @@ fn reflow(
             &width,
             now_ms,
             ProjectionOptions {
+                steering_output: &open.staging.steering_output,
                 excerpts: &open.excerpts,
                 leading_separator: visible_entry,
                 heading_display,
@@ -4905,6 +4925,7 @@ fn apply_projection<'operation>(
                 &width,
                 now_ms,
                 ProjectionOptions {
+                    steering_output: &open.staging.steering_output,
                     excerpts: &open.excerpts,
                     leading_separator: index > 0
                         || indexed_root
@@ -5569,7 +5590,7 @@ fn append_first_reply(
     else {
         return Ok(None);
     };
-    let role = super::layout::output_role(response);
+    let role = super::layout::output_role(section, node, response);
     let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
@@ -5623,6 +5644,10 @@ fn append_first_reply(
     }
     entry.response_tail = None;
     entry.activity_tail = None;
+    if let Some(heading) = entry.activity.exchange.get_mut(section_id.as_ref()) {
+        heading.output = Some(block_id.to_owned());
+        heading.next_order += 1;
+    }
     let unsettled = open.unsettled_exchange.contains(&exchange.id);
     if unsettled && matches!(role, super::projection::MarkdownRole::Response) {
         entry.response.push(id.clone());
@@ -6627,6 +6652,9 @@ fn flush_open_document(
     session_id: &str,
     now_ms: i64,
 ) -> Result<()> {
+    if open.agent_scope.is_none() {
+        open.staging.sync_steering(timeline, &mut open.view)?;
+    }
     open.view.flush()?;
     if open.status_refresh_pending {
         let status = open
@@ -6953,6 +6981,7 @@ mod tests {
                 &width,
                 55,
                 ProjectionOptions {
+                    steering_output: &HashMap::new(),
                     excerpts: &Default::default(),
                     leading_separator: false,
                     heading_display: HeadingDisplay::default(),
@@ -7619,6 +7648,7 @@ mod tests {
             &WidthProfile::default(),
             3_000,
             ProjectionOptions {
+                steering_output: &HashMap::new(),
                 excerpts: &Default::default(),
                 leading_separator: false,
                 heading_display: HeadingDisplay::default(),

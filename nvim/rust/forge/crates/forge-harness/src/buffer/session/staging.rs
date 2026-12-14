@@ -3,10 +3,14 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
 use forge_buffer::block::BufferBlock;
+use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
+use forge_session_view::presentation::OpenPresentation;
 use forge_session_view::staging::{StagingRow, render};
 
+use crate::buffer::projection::ActivityHeadings;
 use crate::buffer::status::{STAGING_BLOCK, StatusDocument};
+use crate::buffer::transcript::TranscriptRenderer;
 use crate::exchange::command::AdmittedPrompt;
 use crate::exchange::{Exchange, ExchangeInput};
 use crate::input::{
@@ -26,6 +30,9 @@ pub(super) struct Staging {
     input_owner_count: HashMap<String, usize>,
     waiting_by_exchange: HashMap<String, Vec<WaitingInput>>,
     steering_order: HashMap<String, usize>,
+    /// Assistant item visible when each pending steer first appeared.
+    pub(super) steering_output: HashMap<String, Option<String>>,
+    withdrawn: HashSet<BlockId>,
     retired: HashSet<String>,
     indexed_visibility_changed: bool,
 }
@@ -61,6 +68,111 @@ impl From<&ExchangeInput> for WaitingInput {
 }
 
 impl Staging {
+    /// Show pending user input beside the output it followed, even before native acceptance.
+    /// Keep status independent so a new message can retire a preview without confirming delivery.
+    pub(super) fn sync_steering(
+        &mut self,
+        timeline: &TimelineStream,
+        view: &mut OpenPresentation<ActivityHeadings>,
+    ) -> Result<()> {
+        if self.steering_order.is_empty()
+            && self.steering_output.is_empty()
+            && self.withdrawn.is_empty()
+        {
+            return Ok(());
+        }
+        let Some(exchange) = timeline.latest_root_exchange().filter(|exchange| {
+            crate::buffer::layout::streams_output(crate::exchange::ConversationSection::whole(
+                exchange,
+            ))
+        }) else {
+            self.steering_output.clear();
+            self.withdrawn.clear();
+            return Ok(());
+        };
+        let owner = &exchange.id;
+        let Some(entry) = view.entry.get_mut(owner) else {
+            return Ok(());
+        };
+        let Some(heading) = entry.activity.exchange.get_mut(owner) else {
+            return Ok(());
+        };
+        let removed = std::mem::take(&mut self.withdrawn);
+        let mut additions = Vec::new();
+        for (id, order) in &self.steering_order {
+            let output = self
+                .steering_output
+                .entry(id.clone())
+                .or_insert_with(|| heading.output.clone());
+            let block = BlockId(format!("{id}:prompt"));
+            if *output != heading.output || view.transcript.document.block(&block).is_some() {
+                continue;
+            }
+            let text = if let Some(input) = exchange.input_node(id) {
+                if !exchange.input_waits_in_status(input) {
+                    continue;
+                }
+                &input.text
+            } else if let Some(input) = self
+                .pending
+                .iter()
+                .flat_map(|pending| &pending.steering)
+                .find(|row| row.id.as_ref() == Some(id) && !row.failed && !row.question_reply)
+            {
+                &input.text
+            } else {
+                continue;
+            };
+            additions.push((*order, block, text));
+        }
+        if additions.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        additions.sort_unstable_by_key(|(order, _, _)| *order);
+        if !removed.is_empty() {
+            let blocks = view
+                .transcript
+                .source_entry(owner)?
+                .block
+                .into_iter()
+                .filter(|block| !removed.contains(&block.id))
+                .cloned()
+                .collect::<Vec<_>>();
+            view.transcript
+                .replace_entries(vec![super::TranscriptEntry {
+                    id: owner.clone(),
+                    block: blocks,
+                }])?;
+        }
+        let width = view.transcript.views.profile().unwrap_or(&view.last_width);
+        let renderer = TranscriptRenderer::new(width)?;
+        let mut changes = Vec::new();
+        for (_, id, text) in additions {
+            let mut block = renderer.unconfirmed_prompt_with_access(
+                id,
+                text,
+                exchange.turn.last().and_then(|turn| turn.access_label()),
+            )?;
+            block.metadata.transcript_exchange = Some(owner.clone());
+            if let Some(node) = &mut block.metadata.node {
+                node.order = heading.next_order;
+                heading.next_order += 1;
+                block.metadata.content_node = Some(node.id.clone());
+            }
+            TranscriptRenderer::resolve_marker(&mut block)?;
+            crate::buffer::message::prepare(&mut block, width)?;
+            changes.push(super::TranscriptChange::AppendBlock {
+                owner: owner.clone(),
+                block: Box::new(block),
+            });
+        }
+        view.transcript.tool_layout(changes)?;
+        view.transcript.combine_section_changes();
+        entry.response_tail = None;
+        view.apply_projection()?;
+        Ok(())
+    }
+
     pub(super) fn new(timeline: &TimelineStream) -> Self {
         let mut staging = Self::default();
         for entry in timeline.entry_list() {
@@ -270,7 +382,18 @@ impl Staging {
         if self.pending == pending {
             return Ok(());
         }
-        self.steering_order = self.publish(pending.as_ref(), timeline, width, status)?;
+        let order = self.publish(pending.as_ref(), timeline, width, status)?;
+        // Only withdrawals need an explicit removal. Confirmation replaces the entry
+        // with the canonical prompt in the same timeline update.
+        for id in self.steering_order.keys() {
+            if !order.contains_key(id)
+                && !self.input_owner_count.contains_key(id)
+                && self.steering_output.remove(id).is_some()
+            {
+                self.withdrawn.insert(BlockId(format!("{id}:prompt")));
+            }
+        }
+        self.steering_order = order;
         if let Some(pending) = &pending {
             let ids: HashSet<&str> = pending.input_ids().collect();
             self.retired.retain(|id| ids.contains(id.as_str()));

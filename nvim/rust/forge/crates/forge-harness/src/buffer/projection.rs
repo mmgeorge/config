@@ -525,6 +525,7 @@ pub(crate) fn retained_row_action(entry: &mut ProjectedEntry, action: Transcript
 }
 
 struct TimelineRenderer<'profile> {
+    steering_output: &'profile HashMap<String, Option<String>>,
     excerpts: &'profile super::source_excerpt::ExcerptCache,
     workspace_error: Option<String>,
     display: super::identity::DisplayProjection<'profile>,
@@ -846,6 +847,7 @@ pub fn project<'source>(
         width,
         now_ms,
         ProjectionOptions {
+            steering_output: &HashMap::new(),
             excerpts: &Default::default(),
             leading_separator,
             heading_display: HeadingDisplay::default(),
@@ -1224,6 +1226,8 @@ pub(super) fn activity_heading_with_child(
 }
 
 pub(super) struct ProjectionOptions<'a> {
+    /// Output shown at submission for steers in the current exchange.
+    pub steering_output: &'a HashMap<String, Option<String>>,
     pub excerpts: &'a super::source_excerpt::ExcerptCache,
     pub leading_separator: bool,
     pub heading_display: HeadingDisplay,
@@ -1239,6 +1243,7 @@ pub(super) fn project_with_options(
     display: &mut crate::buffer::identity::DisplayRegistry,
 ) -> Result<ProjectedEntry> {
     let mut projection = TimelineRenderer {
+        steering_output: options.steering_output,
         excerpts: options.excerpts,
         workspace_error: None,
         display: display.project(entry.id()),
@@ -1336,6 +1341,16 @@ pub(super) fn project_with_options(
         .collect();
     super::nodes::link(&mut blocks);
     let exchange = entry.exchange();
+    if let Some(heading) =
+        exchange.and_then(|exchange| projection.exchange_headings.get_mut(&exchange.id))
+    {
+        heading.next_order = blocks
+            .iter()
+            .rev()
+            .filter_map(|block| block.metadata.node.as_ref())
+            .find(|node| node.parent.is_none())
+            .map_or(0, |node| node.order + 1);
+    }
     if let Some(exchange) = exchange
         && let Some(opening) = blocks
             .iter_mut()
@@ -2127,8 +2142,7 @@ impl<'profile> TimelineRenderer<'profile> {
         if depth == 0 && self.leading_separator {
             self.literal(&format!("{id}:separator"), "", None)?;
         }
-        let mut layout = super::layout::ExchangeLayout::new(section, depth)?;
-        let activity = layout.output_activity();
+        let mut layout = super::layout::ExchangeLayout::new(section, depth, self.steering_output)?;
         self.content_nodes(
             section,
             agents,
@@ -2185,7 +2199,8 @@ impl<'profile> TimelineRenderer<'profile> {
         // A task notice whose exchange settled with nothing beneath it stands alone: a heading
         // there would summarize no work, as a goal paused before its first answer shows.
         if !(agents.is_empty() && interaction.is_settled_output_free_task_notice()) {
-            let fold = self.begin_exchange_activity(section)?;
+            let fold =
+                self.begin_exchange_activity(section, layout.output.map(|(node, _)| node.id()))?;
             self.content(
                 section,
                 agents,
@@ -2236,18 +2251,11 @@ impl<'profile> TimelineRenderer<'profile> {
             Some(&layout.questions),
         )?;
         let response_position = self.block.len();
-        if !activity.is_empty() {
-            layout.thinking.part = activity;
-            self.content(
-                section,
-                agents,
-                depth,
-                &layout.thinking,
-                Some(&layout.questions),
-            )?;
-            mark_progress(&mut self.block[response_position])?;
-        } else if let Some((node, response)) = layout.output {
-            if response.delivery() == crate::turn::MessageDelivery::Final
+        let grouped = matches!(layout.live.first(), Some(crate::exchange::EntryPart::Commentary(index))
+            if layout.output.is_some_and(|(node, _)| layout.thinking.commentary[*index].id == node.id()));
+        if !grouped && let Some((node, response)) = layout.output {
+            let role = super::layout::output_role(section, node, response);
+            if role == MarkdownRole::Response
                 && response.state() != crate::turn::MessageState::Streaming
             {
                 self.suggestion_target = forge_markdown::suggestion::SuggestionTarget::resolve(
@@ -2256,13 +2264,28 @@ impl<'profile> TimelineRenderer<'profile> {
                 )
                 .map(Arc::new);
             }
-            let rendered = self.markdown(
-                node.id(),
-                response.text(),
-                super::layout::output_role(response),
-            );
+            let rendered = self.markdown(node.id(), response.text(), role);
             self.suggestion_target = None;
             rendered?;
+            if role == MarkdownRole::Commentary
+                && depth == 0
+                && super::layout::streams_output(section)
+            {
+                mark_progress(&mut self.block[response_position])?;
+            }
+        }
+        if !layout.live.is_empty() {
+            layout.thinking.part = layout.live;
+            self.content(
+                section,
+                agents,
+                depth,
+                &layout.thinking,
+                Some(&layout.questions),
+            )?;
+            if grouped {
+                mark_progress(&mut self.block[response_position])?;
+            }
         }
         // An execution's completion or failure concludes the exchange, so it follows the response.
         self.content_nodes(
@@ -2312,9 +2335,14 @@ impl<'profile> TimelineRenderer<'profile> {
         Ok(())
     }
 
-    fn begin_exchange_activity(&mut self, section: ConversationSection<'_>) -> Result<Section> {
+    fn begin_exchange_activity(
+        &mut self,
+        section: ConversationSection<'_>,
+        output: Option<&str>,
+    ) -> Result<Section> {
         let id = section.id();
-        let facts = ExchangeHeading::for_section(section);
+        let mut facts = ExchangeHeading::for_section(section);
+        facts.output = output.map(str::to_owned);
         let heading = facts.render(
             ExchangeHeadingFrame::for_section(section, &id),
             self.now_ms,
@@ -3946,6 +3974,10 @@ pub(super) struct FileChangeTail {
 }
 
 pub(super) struct ExchangeHeading {
+    /// Visible assistant item that subsequent pending prompts follow.
+    pub(super) output: Option<String>,
+    /// Next top-level sibling in the resident entry.
+    pub(super) next_order: usize,
     activity: &'static str,
     compaction: Option<(i64, Option<i64>)>,
     changes: forge_diff::patch::PatchStats,
@@ -3984,6 +4016,8 @@ impl ExchangeHeading {
     fn for_section(section: ConversationSection<'_>) -> Self {
         let (activity, compaction) = exchange_activity_kind(section);
         Self {
+            output: None,
+            next_order: 0,
             activity,
             compaction,
             changes: crate::exchange::ProviderChangeIndex::workspace_stats(section),
@@ -4395,6 +4429,7 @@ pub(crate) mod tests {
                     &WidthProfile::default(),
                     6_000,
                     super::ProjectionOptions {
+                        steering_output: &HashMap::new(),
                         excerpts: &Default::default(),
                         leading_separator: false,
                         heading_display: display,

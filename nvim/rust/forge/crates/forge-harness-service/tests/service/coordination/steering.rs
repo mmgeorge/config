@@ -26,7 +26,7 @@ async fn steering_reports_keep_one_consumed_input_in_the_original_exchange() -> 
     ] {
         let providers = crate::MockProvider::default();
         let started = Arc::new(tokio::sync::Semaphore::new(0));
-        let native = steering_provider(report, started.clone());
+        let native = steering_provider(report, started.clone(), None);
         providers.session(crate::with_models(native)?);
         let mut test = Test::new().provider(providers).await?;
         test.client
@@ -59,9 +59,59 @@ async fn steering_reports_keep_one_consumed_input_in_the_original_exchange() -> 
     Ok(())
 }
 
+/// A late consumption report must not repeat a steer under a newer message.
+#[tokio::test]
+async fn live_activity_keeps_a_late_steering_echo_in_thinking() -> Result<()> {
+    use crate::projection::{Transcript, text};
+    use forge_buffer::node::NodeKind;
+
+    let providers = crate::MockProvider::default();
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let advance = Arc::new(tokio::sync::Semaphore::new(0));
+    let native = steering_provider(
+        ConsumptionReport::AfterAnswer,
+        started.clone(),
+        Some(advance.clone()),
+    );
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let opening = test.submit("Explain").await?;
+    started.acquire().await?.forget();
+    let prompt = "prefer the short form";
+    test.client.submit(&test.session, "steer", prompt).await?;
+    let revision = transcript.snapshot().await?.revision;
+    transcript.sync(revision).await?;
+    assert!(text(&transcript.snapshot().await?).contains(prompt));
+    advance.add_permits(1);
+    while text(&transcript.sync(revision).await?.status).contains(prompt) {
+        tokio::task::yield_now().await;
+    }
+    let frame = transcript.snapshot().await?;
+    assert!(
+        text(&frame).contains("Original answer") && !text(&frame).contains(prompt),
+        "{}",
+        text(&frame)
+    );
+    transcript
+        .expand(&frame, 1, |node| node.kind == NodeKind::Exchange)
+        .await?;
+    assert_eq!(
+        text(&transcript.snapshot().await?).matches(prompt).count(),
+        1
+    );
+    advance.add_permits(1);
+    assert_eq!(
+        test.settled(&opening).await?.state(),
+        ExchangeState::Complete
+    );
+    test.shutdown().await
+}
+
 fn steering_provider(
     report: ConsumptionReport,
     started: Arc<tokio::sync::Semaphore>,
+    advance: Option<Arc<tokio::sync::Semaphore>>,
 ) -> Arc<EventFixtureProvider> {
     let descriptor = descriptor();
     let release = Arc::new(tokio::sync::Semaphore::new(0));
@@ -106,6 +156,7 @@ fn steering_provider(
             steered.clone(),
         );
         move |request, sink, start, _cancellation| {
+            let advance = advance.clone();
             let (started, release, echo_now, echo_sent, steered) = (
                 started.clone(),
                 release.clone(),
@@ -126,6 +177,9 @@ fn steering_provider(
                     echo_sent.add_permits(1);
                 }
                 wait_gate(&release).await?;
+                if let Some(gate) = &advance {
+                    wait_gate(gate).await?;
+                }
                 let covered = steered.lock().unwrap().clone().expect("steered input");
                 if report == ConsumptionReport::AfterAnswer {
                     for event in message(
@@ -144,6 +198,9 @@ fn steering_provider(
                     for event in echo(&address, "echo", &covered) {
                         sink.send_wait(activity(event)?).await?;
                     }
+                }
+                if let Some(gate) = &advance {
+                    wait_gate(gate).await?;
                 }
                 for event in message(
                     &address,

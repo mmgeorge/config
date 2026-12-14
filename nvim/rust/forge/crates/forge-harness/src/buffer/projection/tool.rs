@@ -53,6 +53,7 @@ pub(in crate::buffer) fn tool_append_blocks(
     let excerpts = crate::buffer::source_excerpt::ExcerptCache::default();
     let profile = heading_width(width, previous);
     let mut renderer = TimelineRenderer {
+        steering_output: &HashMap::new(),
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(owner.to_owned()),
@@ -154,6 +155,7 @@ pub(in crate::buffer) fn first_tool_group(
     }
     let excerpts = crate::buffer::source_excerpt::ExcerptCache::default();
     let mut renderer = TimelineRenderer {
+        steering_output: &HashMap::new(),
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(owner.to_owned()),
@@ -183,7 +185,7 @@ pub(in crate::buffer) fn first_tool_group(
             if !content.take_checks(section.turns().into_iter()).is_empty() {
                 return Ok(None);
             }
-            let fold = renderer.begin_exchange_activity(section)?;
+            let fold = renderer.begin_exchange_activity(section, None)?;
             renderer.content(section, &HashMap::new(), 0, &content, None)?;
             renderer.finish_exchange_activity(section, fold);
             renderer.offset_layout(0, indent.saturating_sub(2) / 2);

@@ -26,6 +26,62 @@ use forge_test::provider::step::{
 };
 use serde::Serialize;
 
+/// Keep submitted steers visible in order while the provider has yet to acknowledge either.
+#[tokio::test]
+async fn live_activity_shows_steers_until_the_next_message() -> Result<()> {
+    let mut test = Test::new().await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    test.provider().hold_steer().await?;
+    test.provider()
+        .turn([
+            commentary("Reading files"),
+            barrier("reading"),
+            commentary("Writing notes"),
+            barrier("writing"),
+        ])
+        .await?;
+    let opening = test.submit("Review").await?;
+    test.client.wait(&test.session, "reading").await?;
+    while !text(&transcript.snapshot().await?).contains("Reading files") {
+        tokio::task::yield_now().await;
+    }
+    for (id, prompt) in [("first", "Which files?"), ("second", "Why?")] {
+        test.client.submit(&test.session, id, prompt).await?;
+        let frame = transcript.snapshot().await?;
+        let sync = transcript.sync(frame.revision).await?;
+        assert!(
+            text(&sync.status).contains(prompt),
+            "{}",
+            text(&sync.status)
+        );
+        let visible = text(&transcript.snapshot().await?);
+        assert_eq!(visible.matches(prompt).count(), 1, "{visible}");
+        let (_, after) = visible
+            .split_once("Reading files")
+            .context("lost commentary")?;
+        assert!(
+            after.starts_with("\n● Which files?") && after.ends_with(prompt),
+            "{visible}"
+        );
+    }
+    test.client.release(&test.session, "reading").await?;
+    test.client.wait(&test.session, "writing").await?;
+    while !text(&transcript.snapshot().await?).contains("Writing notes") {
+        tokio::task::yield_now().await;
+    }
+    let frame = transcript.snapshot().await?;
+    transcript.sync(frame.revision).await?;
+    let visible = text(&transcript.snapshot().await?);
+    assert!(visible.contains("Writing notes"), "{visible}");
+    assert!(
+        !visible.contains("Which files?") && !visible.contains("Why?"),
+        "{visible}"
+    );
+    test.client.stop(&test.session, "stop").await?;
+    test.settled(&opening).await?;
+    test.shutdown().await
+}
+
 #[tokio::test]
 async fn latest_commentary_gives_way_to_the_streaming_answer() -> Result<()> {
     let mut test = Test::new().await?;

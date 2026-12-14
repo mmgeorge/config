@@ -894,8 +894,8 @@ read its output.
 Long prompts and responses fold to a preview of up to three display lines.
 Each exchange shows one answer. Earlier answers within that exchange appear as
 commentary, and an empty reply leaves the latest answer visible.
-When the agent replies while waiting for checks it requested, Forge shows that
-reply inside Thought. You can steer while the provider is still in a turn.
+When the agent replies while waiting for checks it requested, Forge treats that
+reply as commentary. You can steer while the provider is still in a turn.
 Once the agent has the complete results, its next answer can appear below
 Thought. Check results and the turns they trigger stay in the same exchange.
 A queued prompt starts its own exchange after that work finishes.
@@ -1362,10 +1362,13 @@ is resident. In a standalone output window, press `E` to export its snapshot to
 a temporary file. Closing the output window removes the file.
 Expand a failed Copilot tool to see the error it reported, even when it returned no other output.
 **Thinking** stays closed unless you open it. The latest assistant message
-streams below **Checks** as soon as it has visible text. Each new message
-replaces the previous one, which remains available in **Thinking**. A pulsing
-dot marks commentary. Expand **Tools** or **Edits** underneath it to inspect
-that update. Reopening a canceled exchange with no completed answer leaves
+streams below **Checks** as soon as it has visible text. A pulsing dot marks
+commentary. Expand **Tools** or **Edits** underneath it to inspect that update.
+Instruction loads, skill reads and your steers also appear here as they arrive.
+If you send several steers, each gets its own prompt row. The next assistant
+message replaces this whole group when its first visible text arrives. Expand
+**Thinking** to see earlier activity and confirmed steers.
+Reopening a canceled exchange with no completed answer leaves
 the output area empty. The
 "Considering initial steps" group can appear once before the first commentary.
 Tool activity after check-result deliveries joins the preceding commentary.
@@ -1646,18 +1649,17 @@ remove the entry there.
 Pending steering appears above queued follow-ups in the status split, under
 **Steering active turn**, from the moment you send it. Pending steers keep their
 order even if the provider acknowledges them out of order. Each message stays
-there until the provider reports that it joined the running turn. Forge moves
-it into the transcript in the same redraw, before the output that used it.
-If the exchange ends
-without that report, for example after an interruption, the message appears in the
-transcript as the original message. If Harness restarts the exchange, it carries that
-steering in the replacement request without adding a second row. Stopping the
-exchange does not start a replacement. Once the exchange settles and its heading folds,
-a steered message stays visible directly below that heading. An unsent message still waiting to steer moves to the paused queue. Explicitly
+there until the provider reports that it joined the running turn. The live
+transcript shows your text immediately. A new assistant message clears the
+preview even if delivery is still pending in the status split.
+If the exchange ends without that report, Forge shows the unconfirmed message
+directly below the folded heading. If Harness restarts the exchange, it carries
+the steer in the replacement request without adding a second row. Stopping the
+exchange does not start a replacement. An unsent steer moves to the paused queue. Explicitly
 queued messages remain visible while execution is paused or idle. Sending a prompt
 clears the composer immediately. The prompt appears in the transcript as soon as
 the local host admits it into an exchange, while the provider may still be starting.
-For Antigravity, Forge moves a steer into the transcript on the steer request's own
+For Antigravity, Forge confirms a steer on the steer request's own
 non-cancelled reply. ACP v1 has no separate live report that Forge can match to the steer.
 The lower prompt buffer contains only the draft being edited.
 The prompt grows with visual wrapped rows up to its configured maximum height.

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use forge_harness::error::Result;
 use forge_buffer::width::WidthProfile;
 use forge_exchange::{
     test_support::running_exchange,
     turn::test_support::{self, ObserveEvent},
 };
+use forge_harness::error::Result;
 use forge_harness::{
     buffer::projection::{ProjectedEntry, ProjectionSource, project},
     exchange::Exchange,
@@ -369,6 +369,64 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
     Ok(())
 }
 
+/// Keep trailing events beside the current message and return them to Thinking together.
+#[test]
+fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()> {
+    use forge_provider_api::{AgentMessageRole, InstructionRead, TurnEvent};
+
+    let (mut exchange, address) = steering_turn()?;
+    for (item, role) in [
+        ("update", AgentMessageRole::Commentary),
+        ("answer", AgentMessageRole::Response),
+    ] {
+        exchange.observe_event(&test_support::message(&address, item, Some(role), item), 1)?;
+        for file in ["one", "two"] {
+            let read = TurnEvent::InstructionRead(InstructionRead {
+                path: format!("/{item}/{file}/AGENTS.md"),
+                file_name: "AGENTS.md".into(),
+            });
+            exchange.observe_event(&test_support::turn_event(&address, read), 2)?;
+        }
+        let text = format!("Explain {item}");
+        exchange.append_input(
+            forge_harness::exchange::InputIntent::user_text(text.clone()),
+            text,
+            3,
+        )?;
+        let projected = project_exchange_at(&exchange, 4)?;
+        let top = projected
+            .entry
+            .block
+            .iter()
+            .filter(|block| {
+                block
+                    .metadata
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.parent.is_none())
+            })
+            .flat_map(|block| block.text.rows())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            top.ends_with(&format!(
+                "{item}\n≡ Loaded 2 instructions\n● Explain {item}"
+            )),
+            "{top}"
+        );
+        if role == AgentMessageRole::Response {
+            assert!(!top.contains("Explain update"), "{top}");
+            assert_eq!(
+                transcript_text(&projected)
+                    .matches("Explain update")
+                    .count(),
+                1
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn tools_after_a_steer_stay_under_the_preceding_commentary() -> Result<()> {
     use forge_buffer::node::NodeKind;
@@ -541,16 +599,21 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
     let updates =
         test_support::tool_updates(&start, ToolStatus::Succeeded, None, Default::default());
     test_support::tool(&mut exchange, &address, "read", start, updates, 2)?;
-    let thought_display = |exchange: &Exchange| -> forge_harness::error::Result<forge_buffer::node::NodeDisplay> {
-        project_exchange_at(exchange, 3)?
-            .entry
-            .block
-            .iter()
-            .filter_map(|block| block.metadata.node.as_ref())
-            .find(|node| node.kind == forge_buffer::node::NodeKind::Thought)
-            .map(|node| node.default_display)
-            .ok_or_else(|| forge_harness::HarnessError::Rejected("the commentary has no thought node".to_owned()))
-    };
+    let thought_display =
+        |exchange: &Exchange| -> forge_harness::error::Result<forge_buffer::node::NodeDisplay> {
+            project_exchange_at(exchange, 3)?
+                .entry
+                .block
+                .iter()
+                .filter_map(|block| block.metadata.node.as_ref())
+                .find(|node| node.kind == forge_buffer::node::NodeKind::Thought)
+                .map(|node| node.default_display)
+                .ok_or_else(|| {
+                    forge_harness::HarnessError::Rejected(
+                        "the commentary has no thought node".to_owned(),
+                    )
+                })
+        };
     assert_eq!(
         thought_display(&exchange)?,
         forge_buffer::node::NodeDisplay::Full
