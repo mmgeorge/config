@@ -8,7 +8,7 @@ use forge_git::{
         set_head_branch, set_identity, set_reference, set_symbolic_reference, write_commit,
         write_index_tree,
     },
-    worktree::{self, Base, Checkout, Create},
+    worktree::{self, Base, Checkout, CopyPaths, Create},
     writer::GitWriteService,
 };
 
@@ -76,6 +76,20 @@ impl Fixture {
         }
     }
 
+    fn copy_request(&self, paths: &[&str]) -> CopyPaths {
+        let path = self.root.join("team/topic");
+        add_detached_worktree(&self.bare, &path, self.remote);
+        CopyPaths {
+            root: self.root.clone(),
+            checkout: Checkout {
+                path,
+                branch: None,
+                commit: self.remote.to_string(),
+            },
+            copy_paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        }
+    }
+
     async fn verify(&self, checkout: Checkout) -> Result<Checkout> {
         worktree::verify(
             &self.store,
@@ -86,6 +100,128 @@ impl Fixture {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn copy_paths_preserve_file_times_and_skip_unlisted_missing_and_existing_paths() -> Result<()>
+{
+    let fixture = Fixture::new()?;
+    let request =
+        fixture.copy_request(&["Cargo.lock", "target/debug/build", "missing", "existing"]);
+    let output = request.checkout.path.clone();
+    let build = fixture.source.join("target/debug/build");
+    fs::create_dir_all(build.join("one/artifacts"))?;
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    fs::File::create(build.join("one/artifacts/.stamp"))?.set_modified(modified)?;
+    fs::write(build.join("two"), "compiled")?;
+    fs::write(fixture.source.join("target/debug/incremental"), "omit")?;
+    fs::write(fixture.source.join("Cargo.lock"), "dependencies")?;
+    fs::write(fixture.source.join("existing"), "original")?;
+    fs::write(output.join("existing"), "keep")?;
+    request.run(&fixture.store, &fixture.writer).await?;
+    assert_eq!(fs::read(output.join("Cargo.lock"))?, b"dependencies");
+    assert_eq!(fs::read(output.join("existing"))?, b"keep");
+    assert!(!output.join("missing").exists());
+    assert!(!output.join("target/debug/incremental").exists());
+    let copied = output.join("target/debug/build");
+    assert_eq!(
+        fs::metadata(copied.join("one/artifacts/.stamp"))?.modified()?,
+        modified
+    );
+    fs::write(copied.join("two"), "changed")?;
+    assert_eq!(fs::read(build.join("two"))?, b"compiled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_paths_use_master_when_main_is_not_checked_out() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let request = fixture.copy_request(&["Cargo.lock"]);
+    set_reference(&fixture.bare, "refs/heads/master", fixture.main);
+    set_head_branch(&fixture.source, "master");
+    fs::write(fixture.source.join("Cargo.lock"), "master")?;
+    let checkout = request.run(&fixture.store, &fixture.writer).await?;
+    assert_eq!(fs::read(checkout.path.join("Cargo.lock"))?, b"master");
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_paths_skip_an_unavailable_main_and_master() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let request = fixture.copy_request(&["Cargo.lock"]);
+    set_reference(&fixture.bare, "refs/heads/topic", fixture.main);
+    set_head_branch(&fixture.source, "topic");
+    fs::write(fixture.source.join("Cargo.lock"), "other checkout")?;
+    let checkout = request.run(&fixture.store, &fixture.writer).await?;
+    assert!(!checkout.path.join("Cargo.lock").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_paths_never_follow_source_or_destination_links() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let request = fixture.copy_request(&["target/build"]);
+    let external = tempfile::tempdir()?;
+    let target = fixture.source.join("target");
+    std::os::unix::fs::symlink(external.path(), &target)?;
+    assert!(
+        request
+            .clone()
+            .run(&fixture.store, &fixture.writer)
+            .await
+            .is_err()
+    );
+    fs::remove_file(&target)?;
+    fs::create_dir(&target)?;
+    fs::write(target.join("build"), "compiled")?;
+    std::os::unix::fs::symlink(external.path(), request.checkout.path.join("target"))?;
+    assert!(request.run(&fixture.store, &fixture.writer).await.is_err());
+    assert!(!external.path().join("build").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_paths_reject_escapes_and_stale_destinations_before_copying() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut request = fixture.copy_request(&["Cargo.lock"]);
+    fs::write(fixture.source.join("Cargo.lock"), "private")?;
+    for path in ["../escape", "/absolute", ".git/config", "a/../b"] {
+        let mut invalid = request.clone();
+        invalid.copy_paths.push(path.into());
+        assert!(invalid.run(&fixture.store, &fixture.writer).await.is_err());
+    }
+    request.checkout.commit = fixture.main.to_string();
+    let output = request.checkout.path.clone();
+    assert!(request.run(&fixture.store, &fixture.writer).await.is_err());
+    assert!(!output.join("Cargo.lock").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_copy_discards_staging_and_retry_keeps_completed_paths() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let request = fixture.copy_request(&["Cargo.lock", "build"]);
+    let output = request.checkout.path.clone();
+    fs::write(fixture.source.join("Cargo.lock"), "first")?;
+    fs::create_dir(fixture.source.join("build"))?;
+    fs::write(fixture.source.join("build/ok"), "compiled")?;
+    let blocked = fixture.source.join("build/.git");
+    fs::write(&blocked, "nested repository")?;
+    assert!(
+        request
+            .clone()
+            .run(&fixture.store, &fixture.writer)
+            .await
+            .is_err()
+    );
+    assert!(!output.join("build").exists());
+    fs::remove_file(blocked)?;
+    fs::write(fixture.source.join("Cargo.lock"), "second")?;
+    request.run(&fixture.store, &fixture.writer).await?;
+    assert_eq!(fs::read(output.join("Cargo.lock"))?, b"first");
+    assert_eq!(fs::read(output.join("build/ok"))?, b"compiled");
+    Ok(())
 }
 
 #[tokio::test]

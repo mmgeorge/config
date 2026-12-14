@@ -288,6 +288,12 @@ require("forge").setup({
       ["D:/code/ferrous"] = {
         default_branch = "main",
         branch_prefix = "mmgeorge/",
+        copy_paths = {
+          "Cargo.lock",
+          "target/debug/build",
+          "target/x86_64-pc-windows-msvc/debug/build",
+          ".bin/mcp",
+        },
         setup = { "python", "~/Developer/tools/setup-ferrous.py" },
         layout = {
           { title = "main", panes = { { direction = "Bottom", size = 0.25 } } },
@@ -303,6 +309,20 @@ require("forge").setup({
 `refs/remotes/origin/main`. If a configured name is missing or ambiguous,
 choose a base explicitly. Without `branch_prefix`, the prompt uses the same
 repository prefix as `bc`.
+
+`copy_paths` is optional. **Forge copies nothing by default.** After Git
+creates the checkout, `wn` copies the listed files and directories to the
+same relative paths before running `setup`. The source is the registered
+`main` checkout, falling back to `master`, regardless of your selected base.
+If neither is checked out, Forge skips copying. It also skips missing sources
+and existing destinations. `wo` never copies files.
+
+Use literal checkout-relative paths. Forge rejects traversal, Git metadata
+and links. It copies directory entries in parallel and preserves file
+modification times. Avoid building in the source checkout during the copy.
+Each path appears only after its copy finishes. On failure, retry to copy
+the remaining paths without recreating the branch. To see elapsed time,
+look for `worktree.copy.complete` in `:ForgeStartupLog`.
 
 `layout` describes tabs for a newly opened workspace. The first tab runs
 Neovim. Extra tabs and splits start `cmd.exe` on Windows or `/bin/sh` on

@@ -318,6 +318,19 @@ The [Git backend](../../../rust/forge/crates/forge-git/src/worktree.rs) derives 
 | `base` | Object with `reference` and `commit` strings | Required |
 | `branch` | `String` | Required |
 
+## repository.status.context / StatusContextRequest / worktree_copy
+
+Send the creation result and the literal paths from trusted editor configuration.
+The [copy operation](../../../rust/forge/crates/forge-git/src/worktree/copy.rs)
+selects the source from the same repository's live registrations.
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"worktree_copy"` | Required discriminator |
+| `root` | `PathBuf` | Required |
+| `checkout` | Object with `path`, `commit` and optional `branch` strings | Required |
+| `copy_paths` | Array of checkout-relative path strings | Required |
+
 ## repository.status.context / StatusContextRequest / worktree_verify
 
 Send the selected checkout from the list or creation response.

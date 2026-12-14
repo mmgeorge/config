@@ -2447,14 +2447,17 @@ local function linked_status_worktree()
 end
 
 -- requires-forge-host
-T["worktree commands preserve the original editor without Nushell or setup"] = function()
+T["worktree commands copy selected paths and preserve the editor without Nushell or setup scripts"] = function()
   local root = linked_status_worktree()
+  vim.fn.writefile({ "locked" }, root .. "/main/Cargo.lock")
+  vim.fn.writefile({ "local" }, root .. "/main/other")
   local started = dofile("nvim/lua/forge/tests/support/host.lua").start({ config = true })
   local previous_path = vim.env.PATH
   MiniTest.finally(function() vim.env.PATH = previous_path end)
   vim.env.PATH = vim.fs.dirname(vim.fn.exepath("git"))
   eq(vim.fn.executable("nu"), 0)
   require("forge").setup({ harness = { config_dir = started.config }, about_auto_generate = false,
+    worktree = { repositories = { [root] = { copy_paths = { "Cargo.lock" } } } },
     pr_lookup_mode = "mock-delay" })
   local opened = {}
   stub(package.loaded, "forge.views.status.worktree_terminal", {
@@ -2485,12 +2488,16 @@ T["worktree commands preserve the original editor without Nushell or setup"] = f
   eq(footer[1][1]:find("team/topic", 1, true) ~= nil, true)
   keymap.invoke("<CR>")
   wait_until(function() return #opened == 1 end, "new checkout did not open", guard)
+  eq(vim.fn.readfile(root .. "/team/topic/Cargo.lock"), { "locked" })
+  eq(vim.fn.filereadable(root .. "/team/topic/other"), 0)
+  vim.fn.delete(root .. "/team/topic/Cargo.lock")
   keymap.invoke("wo")
   wait_until(picker.is_open, "no checkout picker", guard)
   keymap.invoke("<Down>")
   keymap.invoke("<CR>")
   wait_until(function() return #opened == 2 end, "checkout did not reopen", guard)
   eq(opened, { root .. "/team/topic", root .. "/team/topic" })
+  eq(vim.fn.filereadable(root .. "/team/topic/Cargo.lock"), 0)
   eq(buffer.text(original), "unsaved edit")
   eq(vim.bo[original].modified, true)
   eq(vim.fn.getcwd(), directory)

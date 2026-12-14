@@ -17,6 +17,10 @@ use crate::{
     writer::{GitWriteAction, GitWriteService, TargetCompletion},
 };
 
+mod copy;
+
+pub use copy::CopyPaths;
+
 /// Choices captured for a Status worktree picker.
 #[derive(Debug, Serialize)]
 pub struct WorktreeList {
@@ -75,32 +79,14 @@ impl Create {
     /// A failure after Git starts can leave a branch or checkout on disk.
     /// Inspect the destination before retrying.
     pub async fn run(self, store: &RepositoryStore, writer: &GitWriteService) -> Result<Checkout> {
-        let repository = store
-            .open(self.workspace.clone())
-            .await?
-            .context("source repository disappeared")?;
-        let action = GitWriteAction::CreateWorktree(Box::new(self.clone()));
-        let intent = writer.reserve(repository, action)?;
-        let outcome = writer.submit(intent)?.finish().await?;
-        writer.acknowledge(outcome.operation);
-        if let Some(failure) = outcome.failures.first() {
-            return Err(GitError::external(
-                format!("create worktree {}", self.root.join(&self.branch).display()),
-                failure.clone(),
-            ));
-        }
-        let target = outcome
-            .target
-            .first()
-            .context("missing worktree write result")?;
-        ensure!(
-            target.completion == TargetCompletion::Completed,
-            "{}",
-            target
-                .diagnostic
-                .as_deref()
-                .unwrap_or("worktree creation failed")
-        );
+        write(
+            store,
+            writer,
+            &self.workspace,
+            GitWriteAction::CreateWorktree(Box::new(self.clone())),
+            || format!("create worktree {}", self.root.join(&self.branch).display()),
+        )
+        .await?;
 
         // Git can run checkout hooks. Reopen the result before authorizing any setup.
         let checkout = Checkout {
@@ -408,6 +394,38 @@ pub async fn verify(
         })?
         .finish()
         .await
+}
+
+async fn write(
+    store: &RepositoryStore,
+    writer: &GitWriteService,
+    workspace: &Path,
+    action: GitWriteAction,
+    diagnostic: impl FnOnce() -> String,
+) -> Result<()> {
+    let repository = store
+        .open(workspace.to_owned())
+        .await?
+        .context("worktree repository disappeared")?;
+    let intent = writer.reserve(repository, action)?;
+    let outcome = writer.submit(intent)?.finish().await?;
+    writer.acknowledge(outcome.operation);
+    if let Some(failure) = outcome.failures.first() {
+        return Err(GitError::external(diagnostic(), failure.clone()));
+    }
+    let target = outcome
+        .target
+        .first()
+        .context("missing worktree write result")?;
+    ensure!(
+        target.completion == TargetCompletion::Completed,
+        "{}",
+        target
+            .diagnostic
+            .as_deref()
+            .unwrap_or("worktree write failed")
+    );
+    Ok(())
 }
 
 fn is_branch(reference: &[u8]) -> bool {

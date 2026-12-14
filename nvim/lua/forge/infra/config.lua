@@ -36,6 +36,7 @@
 ---@class ForgeWorktreeConfig
 ---@field default_branch? string Base branch name or full ref to preselect.
 ---@field branch_prefix? string Initial text for a new worktree branch.
+---@field copy_paths? string[] Literal relative files and directories to copy before setup.
 ---@field setup? string[] Program and arguments to run in a newly created checkout.
 ---@field layout? ForgeWorktreeTab[] Tabs for new workspaces. The first holds Neovim.
 
@@ -491,6 +492,23 @@ local function validate_worktree(worktree)
       local value = repository[name]
       if value ~= nil and (type(value) ~= "string" or value:find("%c")) then
         error(("worktree %s for %s must be a single line of text"):format(name, root))
+      end
+    end
+    if repository.copy_paths ~= nil then
+      if type(repository.copy_paths) ~= "table" or not vim.islist(repository.copy_paths) then
+        error("worktree copy_paths for " .. root .. " must be a list of relative paths")
+      end
+      for index, path in ipairs(repository.copy_paths) do
+        if type(path) ~= "string" or path:find("%z") or path:match("^%a:") then
+          error("invalid worktree copy_paths entry for " .. root)
+        end
+        path = path:gsub("\\", "/")
+        for _, component in ipairs(vim.split(path, "/", { plain = true })) do
+          if component == "" or component == "." or component == ".." or component:lower() == ".git" then
+            error("expected a checkout-relative path outside .git in copy_paths for " .. root .. ": " .. path)
+          end
+        end
+        repository.copy_paths[index] = path
       end
     end
     if repository.layout ~= nil then

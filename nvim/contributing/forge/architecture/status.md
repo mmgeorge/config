@@ -96,8 +96,11 @@ Only the branch name determines the relative path. Closing either prompt
 before submission has no Git or terminal effect.
 
 The [Git backend](git-repositories.md#linked-checkouts) owns repository identity,
-creation and verification. Lua matches the canonical root to trusted
-`worktree.repositories` options and starts setup directly with `vim.system`.
+creation, copying and verification. Lua matches the canonical root to trusted
+`worktree.repositories` options. When `copy_paths` has entries, Lua requests
+`worktree_copy` after creation and records its duration as `worktree.copy.complete`.
+Only after copying succeeds or is skipped does Lua run optional setup with
+`vim.system`. A copy retry resumes at the copy step.
 The checkout's project settings may supply the ordinary branch prefix only.
 A failed setup retains the checkout. Retry verifies it before rerunning setup,
 and successful setup verifies it again before launch. Opening an existing

@@ -83,16 +83,22 @@ local function progress(path, message)
   end
 end
 
+local function retry(repository, checkout, phase, diagnostic, resume)
+  notifications.error(("%s failed in %s\n%s"):format(phase, checkout.path, diagnostic), "ForgeStatus")
+  require("forge.infra.confirm").open({ "Retry " .. phase:lower() .. " in this worktree?", vim.fn.strtrans(checkout.path) },
+    function() verify(repository, checkout, function(_, current) resume(current) end) end,
+    nil, { title = "ForgeStatus" })
+end
+
 ---@param repository ForgeWorktreeList
 ---@param checkout ForgeCheckout
----@param command string[]
+---@param command? string[]
 local function setup(repository, checkout, command)
+  if not command then open(repository.root, checkout) return end
   local finish = progress(checkout.path, "Setting up ")
   local function failed(diagnostic)
-    notifications.error(("Setup failed in %s\n%s\n%s"):format(checkout.path, vim.inspect(command), diagnostic), "ForgeStatus")
-    require("forge.infra.confirm").open({ "Retry setup in this worktree?", vim.fn.strtrans(checkout.path) }, function()
-      verify(repository, checkout, function(_, current) setup(repository, current, command) end)
-    end, nil, { title = "ForgeStatus" })
+    retry(repository, checkout, "Setup", vim.inspect(command) .. "\n" .. diagnostic,
+      function(current) setup(repository, current, command) end)
   end
   local program = command[1]
   if program:match("^%.%.?[/\\]") then program = vim.fs.joinpath(checkout.path, program) end
@@ -130,7 +136,35 @@ local function available()
   return true
 end
 
-local function create(repository, base, branch, command)
+---@param repository ForgeWorktreeList
+---@param checkout ForgeCheckout
+---@param settings ForgeWorktreeConfig
+local function prepare(repository, checkout, settings)
+  local command = settings.setup and vim.tbl_map(expand_home, settings.setup)
+  if not settings.copy_paths or #settings.copy_paths == 0 then
+    setup(repository, checkout, command)
+    return
+  end
+  local finish = progress(checkout.path, "Copying files into ")
+  local started = vim.uv.hrtime()
+  rpc.repository_status_context({
+    operation = "worktree_copy", root = repository.root, checkout = checkout, copy_paths = settings.copy_paths,
+  }, function(current, failure)
+    finish()
+    require("forge.startup_log").write("worktree.copy.complete", {
+      elapsed_ms = math.floor((vim.uv.hrtime() - started) / 1e6), paths = #settings.copy_paths, ok = current ~= nil,
+    })
+    if not current then
+      retry(repository, checkout, "Copy", failure or "Missing worktree copy result",
+        function(verified) prepare(repository, verified, settings) end)
+      return
+    end
+    ---@cast current ForgeCheckout
+    setup(repository, current, command)
+  end)
+end
+
+local function create(repository, base, branch, settings)
   local finish = progress(vim.fs.joinpath(repository.root, branch), "Creating ")
   rpc.repository_status_context({
     operation = "worktree_create", workspace = repository.source, root = repository.root,
@@ -139,7 +173,7 @@ local function create(repository, base, branch, command)
     finish()
     if not checkout then notifications.error(failure or "Missing Git worktree result", "ForgeStatus") return end
     ---@cast checkout ForgeCheckout
-    if command then setup(repository, checkout, command) else open(repository.root, checkout) end
+    prepare(repository, checkout, settings)
   end)
 end
 
@@ -169,7 +203,7 @@ local function choose_base(repository, prefix, window, alive)
         terminal.preflight(function(failure)
           if failure then notifications.error(failure, "ForgeStatus") return end
           if alive() then
-            create(repository, result.option.value, branch, settings.setup and vim.tbl_map(expand_home, settings.setup))
+            create(repository, result.option.value, branch, settings)
           end
         end)
       end, repository.root)

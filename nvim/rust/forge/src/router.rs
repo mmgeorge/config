@@ -392,6 +392,7 @@ enum StatusContextRequest {
         workspace: PathBuf,
     },
     WorktreeCreate(worktree::Create),
+    WorktreeCopy(worktree::CopyPaths),
     WorktreeVerify {
         workspace: PathBuf,
         root: PathBuf,
@@ -755,6 +756,11 @@ impl HostRouter {
                         request.id,
                         create
                             .run(&self.host.repositories, &self.host.writes.writer)
+                            .await?,
+                    )?,
+                    StatusContextRequest::WorktreeCopy(copy) => Response::success(
+                        request.id,
+                        copy.run(&self.host.repositories, &self.host.writes.writer)
                             .await?,
                     )?,
                     StatusContextRequest::WorktreeVerify {

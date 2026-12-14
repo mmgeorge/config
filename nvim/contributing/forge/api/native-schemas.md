@@ -595,6 +595,7 @@ enum StatusContextRequest {
         workspace: PathBuf,
     },
     WorktreeCreate(worktree::Create),
+    WorktreeCopy(worktree::CopyPaths),
     WorktreeVerify {
         workspace: PathBuf,
         root: PathBuf,

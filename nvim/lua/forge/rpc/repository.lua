@@ -299,6 +299,7 @@ local M = {}
 ---@alias ForgeRepoContextRequest
 ---| {operation:"worktree_list", workspace:string}
 ---| {operation:"worktree_create", workspace:string, root:string, source:string, base:ForgeWorktreeBase, branch:string}
+---| {operation:"worktree_copy", root:string, checkout:ForgeCheckout, copy_paths:string[]}
 ---| {operation:"worktree_verify", workspace:string, root:string, source:string, checkout:ForgeCheckout}
 ---| {operation:"action", input:ForgeRepoStatusInput}
 ---| {operation:"issues", input:ForgeRepoStatusInput, text:string}

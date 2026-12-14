@@ -192,6 +192,8 @@ Wire version 67 adds the control request `session.active.stop`. The request enve
 names the target session. The response reports its ID as `stopped` and the
 retired owner's `runtime_epoch` after cleanup releases the lease.
 
+Wire version 81 adds `worktree_copy` for optional file copies before checkout setup.
+
 Wire version 80 adds worktree listing, creation and verification to
 [`repository.status.context`](../api/repository.md#repositorystatuscontext).
 

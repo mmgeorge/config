@@ -62,6 +62,17 @@ The host verifies the resulting registration before returning it to
 [Status](status.md#linked-worktrees). Git hooks and setup can leave files on
 failure, so the workflow reports errors without attempting destructive rollback.
 
+`worktree::CopyPaths` reserves the destination through the Git writer and
+checks its registration and HEAD before copying. The live worktree list
+selects a different checkout of `main` or `master`. The native copy accepts
+only relative paths and rejects links and Git metadata. For each configured
+directory, `gix::parallel` distributes immediate entries among workers up to
+the available parallelism. Workers walk their subtrees independently and
+use native file copies that preserve modification times. A temporary directory
+beside the destination holds each path until publication by rename. A failure
+drops the temporary directory, and a retry skips previously published paths.
+The host verifies the destination again before returning it to Lua.
+
 ## Revision completion
 
 `RepositoryState::refresh_revisions` enumerates local and remote branches and keeps the complete list. Two equal enumerations fence detected ref changes, and a failed refresh keeps the accepted snapshot. `repository.revision.list` returns that snapshot in pages of at most 128 KiB, and later pages read the same snapshot without re-enumerating.

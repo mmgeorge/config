@@ -78,6 +78,7 @@ enum GroupPatchDirection {
 
 enum SingleWrite<'action> {
     CreateWorktree(&'action crate::worktree::Create),
+    CopyWorktreePaths(&'action crate::worktree::CopyPaths),
     Stash(&'action crate::stash::StashWrite),
     DiscardStaged(&'action PatchTarget),
     DiscardCombined {
@@ -115,6 +116,7 @@ impl SingleWrite<'_> {
             Self::UpdateRepositoryConfig { .. } => Some(RepositoryPath::project_config()),
             Self::CreateBranch { .. }
             | Self::CreateWorktree(_)
+            | Self::CopyWorktreePaths(_)
             | Self::Stash(_)
             | Self::Commit { .. }
             | Self::CommitWithEditor { .. }
@@ -205,6 +207,8 @@ pub struct PatchTarget {
 pub enum GitWriteAction {
     /// Create a new branch and linked checkout without switching the source worktree.
     CreateWorktree(Box<crate::worktree::Create>),
+    /// Copy configured files under the destination worktree's mutation reservation.
+    CopyWorktreePaths(Box<crate::worktree::CopyPaths>),
     /// A stash operation with explicit source and stack identities.
     Stash(Box<crate::stash::StashWrite>),
     Batch {
@@ -796,6 +800,7 @@ impl GitWriteAction {
             Self::DiscardCombined { .. } => "discard_combined",
             Self::CreateBranch { .. } => "create_branch",
             Self::CreateWorktree(_) => "create_worktree",
+            Self::CopyWorktreePaths(_) => "copy_worktree_paths",
             Self::Commit { .. } => "commit",
             Self::CommitWithEditor { amend: true, .. } => "amend",
             Self::CommitWithEditor { .. } => "commit_editor",
@@ -847,6 +852,7 @@ impl GitWriteAction {
         while let Some(action) = pending.pop() {
             let single = match action {
                 Self::CreateWorktree(create) => SingleWrite::CreateWorktree(create),
+                Self::CopyWorktreePaths(copy) => SingleWrite::CopyWorktreePaths(copy),
                 Self::Stash(action) => SingleWrite::Stash(action),
                 Self::Batch { action } => {
                     pending.extend(action.iter().rev());
@@ -1056,6 +1062,7 @@ impl GitWriteAction {
                 .sum(),
             Self::CreateBranch { name } => name.capacity(),
             Self::CreateWorktree(create) => create.retained_bytes(),
+            Self::CopyWorktreePaths(copy) => copy.retained_bytes(),
             Self::Stash(action) => action.retained_bytes(),
             Self::PublishBranch {
                 name,
@@ -1629,7 +1636,7 @@ fn run_patch_group(
 fn run_single_write(
     intent: &WriteExecution<'_>,
     action: &SingleWrite<'_>,
-    check: &mut dyn FnMut() -> Result<()>,
+    check: &mut (impl Fn() -> Result<()> + Sync),
 ) -> Result<std::process::Output> {
     check()?;
     let mut command = git_command(&intent.repository)?;
@@ -1673,6 +1680,10 @@ fn run_single_write(
                 .args(["worktree", "add", "--no-track", "-b", &create.branch, "--"])
                 .arg(create.root.join(&create.branch))
                 .arg(&create.base.commit);
+        }
+        SingleWrite::CopyWorktreePaths(copy) => {
+            copy.execute(&intent.repository.identity, check)?;
+            return Ok(completed_without_command());
         }
         SingleWrite::Commit { message } => {
             command

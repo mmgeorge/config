@@ -147,8 +147,58 @@ T["retry verifies the same checkout before repeating only setup"] = function()
   eq(#flow.host.requests, 4)
 end
 
-T["opening a detached checkout verifies the path and never runs setup"] = function()
-  local flow = fixture({ setup = { "python" } })
+T["only the configured copy paths run between Git creation and setup"] = function()
+  local flow = fixture({ copy_paths = { "Cargo.lock", "target/debug/build" }, setup = { "python" } })
+  flow.create():reply(flow.checkout)
+  local copy = flow.host:take(method)
+  eq(copy.spec.params, {
+    operation = "worktree_copy", root = flow.repository.root, checkout = flow.checkout,
+    copy_paths = { "Cargo.lock", "target/debug/build" },
+  })
+  eq(#flow.processes + #flow.launches, 0)
+  copy:reply(flow.checkout)
+  eq(flow.processes[1].options.cwd, flow.checkout.path)
+  flow.processes[1].done({ code = 0, signal = 0 })
+  flow.host:take(method):reply(flow.checkout)
+  eq(#flow.launches, 1)
+end
+
+T["a copy failure can retry without repeating creation"] = function()
+  local flow = fixture({ copy_paths = { ".bin/mcp" } })
+  flow.create():reply(flow.checkout)
+  local copy = flow.host:take(method)
+  copy:fail("locked file")
+  eq(#flow.launches, 0)
+  eq(flow.errors[1].message:find("locked file", 1, true) ~= nil, true)
+  flow.retry()
+  local verify = flow.host:take(method)
+  eq(verify.spec.params.operation, "worktree_verify")
+  verify:reply(flow.checkout)
+  local retry = flow.host:take(method)
+  eq(retry.spec.params, copy.spec.params)
+  retry:reply(flow.checkout)
+  eq(#flow.launches, 1)
+end
+
+T["without configured paths creation opens directly even when the project requests copies"] = function()
+  local flow = fixture()
+  flow.info.copy_paths = { "target" }
+  flow.create():reply(flow.checkout)
+  eq(#flow.host.requests, 2)
+  eq(#flow.launches, 1)
+end
+
+T["rejects unsafe copy paths before starting creation"] = function()
+  local config = require("forge.infra.config")
+  for _, path in ipairs({ "../outside", ".git/config", "dir/../escape", "C:\\outside", "/absolute", "" }) do
+    local options = vim.deepcopy(config.defaults)
+    options.worktree.repositories["~/project"] = { copy_paths = { path } }
+    MiniTest.expect.error(function() config.setup(options) end, "copy_paths")
+  end
+end
+
+T["opening a detached checkout verifies the path and skips copying and setup"] = function()
+  local flow = fixture({ copy_paths = { "build" }, setup = { "python" } })
   local recording = mock_client.recording("status-worktrees.json")
   flow.repository.checkouts = recording.checkouts
   local page = flow.list("open")
@@ -157,6 +207,7 @@ T["opening a detached checkout verifies the path and never runs setup"] = functi
   eq(page.option_list[2].label, "[detached]  " .. detached.path)
   flow.select(2)
   local verify = flow.host:take(method)
+  eq(verify.spec.params.operation, "worktree_verify")
   eq(verify.spec.params.checkout, detached)
   eq(#flow.launches, 0)
   verify:reply(detached)
