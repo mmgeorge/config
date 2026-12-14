@@ -276,7 +276,7 @@ local M = {}
 
 ---@alias ForgeRepoStatusResult
 ---| ForgeStatusAnchorSnapshot
----| {side:"old"|"new", ranges:integer[][]}
+---| {side:"old"|"new", unchanged:boolean, ranges:(integer[]|userdata)[]}
 ---| ForgeRepoStatusSnapshot
 ---| ForgeRepoStatusDelta
 ---| ForgeRepoFileCount[]

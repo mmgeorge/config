@@ -601,12 +601,14 @@ function M.demand(state)
     local window = vim.fn.win_findbuf(state.replica.buffer)[1]
     if window then state.diff_questions.sync(window, function() M.demand(state) end) end
   end
-  if not state.active or state.navigation or state.request_active or state.pending or state.scheduled or state.replica.status ~= "Applied" then return end
+  if not state.active or state.navigation or state.request_active or state.replacement
+    or state.pending or state.scheduled or state.replica.status ~= "Applied" then return end
   state.scheduled = true
   vim.schedule(function()
     state.scheduled = false
     if not host_current(state) then return end
-    if not state.active or state.navigation or state.request_active or state.pending or state.replica.status ~= "Applied" then return end
+    if not state.active or state.navigation or state.request_active or state.replacement
+      or state.pending or state.replica.status ~= "Applied" then return end
     prune_commits(state)
     if state.request_active then return end
     local demand = visible_demand(state)

@@ -28,6 +28,31 @@ T["acquire_accepts_a_cache_directory_created_by_another_process"] = function()
   eq(vim.fn.readfile(assert(lease).path), { "executable" })
 end
 
+T["a sharing conflict during publication can clear before the image is pinned"] = function()
+  local root = temp.directory("cache")
+  local source = root .. "/source.exe"
+  vim.fn.writefile({ "executable" }, source)
+  local cache = require("rust_sidecar.executable_cache")
+  local image = require("rust_sidecar.windows_image")
+  local deferred = {}
+  stub(vim, "defer_fn", function(callback) deferred[#deferred + 1] = callback end)
+  for _, hit in ipairs({ false, true }) do
+    local attempts, lease, failure = 0, nil, nil
+    stub(image, "pin", function()
+      attempts = attempts + 1
+      if attempts == 1 then return nil, "image is being published", 32 end
+      return function() end
+    end)
+    cache.acquire(source, root, "fixture.exe", function(value, err) lease, failure = value, err end)
+    wait_until(function() return lease or failure or #deferred > 0 end, "cache publication did not finish")
+    eq(failure, nil)
+    eq(lease, nil)
+    table.remove(deferred, 1)()
+    eq({ attempts, lease.cache_hit }, { 2, hit })
+    deferred = {}
+  end
+end
+
 T["sidecar_cache"] = function()
   local leases = {}
   MiniTest.finally(function()

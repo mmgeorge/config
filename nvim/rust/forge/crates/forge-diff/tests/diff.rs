@@ -1,3 +1,4 @@
+use forge_diff::line_mapping::LineMapping;
 use forge_diff::raw::{PatchError, RawDiff, compute_hunks, patch_body};
 use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
@@ -5,6 +6,32 @@ fn pair(old: &[u8], new: &[u8], representation: Representation) -> SourcePair {
     SourcePair {
         old: SourceVersion::new(old.to_vec(), representation).unwrap(),
         new: SourceVersion::new(new.to_vec(), representation).unwrap(),
+    }
+}
+
+#[test]
+fn discussion_ranges_follow_survivors_across_independent_edits_to_both_edges() {
+    let original = "before\nα\nβ\nafter\n";
+    for prefix in ["", "before\n", "before\ninserted\n", "rewritten\n"] {
+        for suffix in ["", "\nafter", "\nadded\nafter", "\nrewritten"] {
+            for middle in ["", "inside\n"] {
+                let text = format!("{prefix}α\n{middle}β{suffix}");
+                let first = prefix.lines().count() as u64 + 1;
+                let last = first + 1 + middle.lines().count() as u64;
+                for version in [text.clone(), text.replace('\n', "\r\n") + "\r\n"] {
+                    let mapping = LineMapping::new(original, &version);
+                    for range in [[2, 2], [2, 3], [3, 3]] {
+                        let start = if range[0] == 2 { first } else { last };
+                        let end = if range[1] == 2 { first } else { last };
+                        assert_eq!(
+                            mapping.translate(range),
+                            Some([start, end]),
+                            "{version:?} {range:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

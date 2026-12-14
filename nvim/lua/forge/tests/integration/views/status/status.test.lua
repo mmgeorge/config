@@ -741,27 +741,390 @@ T["a discussion follows its line when adjacent additions change the hunk"] = fun
   eq(visible(), initial + 1)
 end
 
-T["restored Ask and Request Changes share a snapshot mapping after a hunk rewrite"] = function()
-  local host, rpc = mock_client.new(), require("forge.rpc")
-  local replica, questions, workspace = discussion_status(host)
-  replace_rows(replica, { "above", "replacement", "below" }, 2, "changed:new:0")
-  local blob = string.rep("a", 40)
-  local snapshot = { blob = blob, side = "new", line_range = { 1, 1 } }
+local function restored_pair(host, questions, workspace, ask_snapshot, change_snapshot)
+  local rpc = require("forge.rpc")
+  local snapshot = mock_client.recording("status-discussion-snapshot.json")
+  snapshot.line_range = { 1, 1 }
   local links = mock_client.recording("standalone-thread-link.json")
-  links[1].source_anchor.line_range = { 1, 1 }
-  links[1].source_anchor.snapshot = snapshot
+  links[1].source_anchor.snapshot = ask_snapshot or snapshot
   host:respond(rpc.thread_list, links)
   host:respond(rpc.status_change_list, { {
     session_id = "origin", input_id = "request", prompt = "Fix it", source = {
-      path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc", snapshot = snapshot,
+      path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc",
+      snapshot = change_snapshot or snapshot,
     },
   } })
   host:defer(rpc.repository_status_document)
   questions.sync(vim.api.nvim_get_current_win())
-  local ready = false
-  vim.schedule(function() ready = true end)
-  wait_until(function() return ready end, "mapping was not dispatched")
-  local request = host:take(rpc.repository_status_document)
+  return links[1].fork_session_id
+end
+
+local function next_mapping(host)
+  local request = host:take(require("forge.rpc").repository_status_document)
+  eq(request.spec.params.operation, "map_discussion")
+  return request
+end
+
+T["file folds hide both discussions during placement and restore them only on reopen"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local id = restored_pair(host, questions, workspace)
+  local request = next_mapping(host)
+  local view = require("forge.buffer")
+  assert(view.set_expansion(replica, "file:1", false))
+  request:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq(replica.status_cards.threads, {})
+  assert(view.set_expansion(replica, "file:1", true))
+  eq(type(replica.status_cards.threads[id]), "table")
+  eq(type(replica.status_cards.threads.request), "table")
+  assert(view.set_expansion(replica, "file:1", false))
+  eq(replica.status_cards.threads, {})
+end
+
+local function attached_text(replica, id)
+  local cards = replica.status_cards
+  local thread = cards.threads[id]
+  if not thread then return nil end
+  local row = cards.rows[thread.header].source
+  return vim.api.nvim_buf_get_lines(replica.buffer, row, row + 1, false)[1]
+end
+
+T["an unmappable range does not shift the remaining results in the batch"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  replace_rows(replica, { "first", "second" }, 2)
+  local missing = mock_client.recording("status-discussion-snapshot.json")
+  missing.line_range = { 9, 10 }
+  local id = restored_pair(host, questions, workspace, missing)
+  next_mapping(host):reply({ side = "new", unchanged = false, ranges = { vim.NIL, { 2, 2 } } })
+  eq(attached_text(replica, id), nil)
+  eq(attached_text(replica, "request"), "second")
+end
+
+T["old and new sides at the same line stay separate when replies arrive in reverse order"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local delivery = fixture.body(replica.document, { "removed" })
+  delivery.snapshot.revision = 2
+  delivery.snapshot.block[1].metadata.source_anchor = { owner = "old", before = { start = 0, ["end"] = 1 } }
+  local added = fixture.metadata("added", 1)
+  added.source_anchor = { owner = "new", after = { start = 0, ["end"] = 1 } }
+  delivery.snapshot.block[2] = { id = "added", text = { "inserted" }, metadata = added }
+  eq(require("forge.status_render").apply_body(replica, delivery).kind, "Applied")
+  local old = { blob = string.rep("b", 40), side = "old", line_range = { 1, 1 } }
+  local id = restored_pair(host, questions, workspace, old)
+  local first, second = next_mapping(host), next_mapping(host)
+  for _, request in ipairs({ second, first }) do
+    local side = request.spec.params.source.side
+    request:reply({ side = side, unchanged = true, ranges = { { 1, 1 } } })
+  end
+  eq({ attached_text(replica, id), attached_text(replica, "request") }, { "removed", "inserted" })
+end
+
+T["an expanded Ask answer arriving inside a closed file waits for reopen"] = function()
+  local host, rpc = mock_client.new(), require("forge.rpc")
+  local replica, questions, workspace = discussion_status(host)
+  host:defer(rpc.thread_exchange_list)
+  local id = restored_pair(host, questions, workspace)
+  next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_cursor(window, { replica.status_cards.threads[id].header + 1, 0 })
+  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  local read = host:take(rpc.thread_exchange_list)
+  local view = require("forge.buffer")
+  assert(view.set_expansion(replica, "file:1", false))
+  read:reply({ { exchange_id = "1", prompt = "Why?", response = "Delayed answer" } })
+  eq(replica.status_cards.threads, {})
+  eq(buffer.find_row(replica.buffer, "Delayed answer"), nil)
+  assert(view.set_expansion(replica, "file:1", true))
+  eq(type(buffer.find_row(replica.buffer, "Delayed answer")), "number")
+  eq(attached_text(replica, "request"), "new content")
+end
+
+T["leaving and returning to HEAD rejects the earlier mapping even on the same file handle"] = function()
+  local host, rpc = mock_client.new(), require("forge.rpc")
+  local replica, questions, workspace = discussion_status(host)
+  replace_rows(replica, { "added", "original" }, 2)
+  local id = restored_pair(host, questions, workspace)
+  local old = next_mapping(host)
+  replica.inventory.head.object = "other"
+  host:respond(rpc.thread_list, {})
+  host:respond(rpc.status_change_list, {})
+  questions.sync(vim.api.nvim_get_current_win())
+  eq(replica.status_cards.threads, {})
+  replica.inventory.head.object = "abc"
+  restored_pair(host, questions, workspace)
+  next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
+  old:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq({ attached_text(replica, id), attached_text(replica, "request") }, { "original", "original" })
+end
+
+T["an unchanged snapshot waits for its own line instead of moving to another visible line"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local delivery = fixture.body(replica.document, { "different line" })
+  delivery.snapshot.revision = 2
+  delivery.snapshot.block[1].metadata.source_anchor = { owner = "later", after = { start = 5, ["end"] = 6 } }
+  eq(require("forge.status_render").apply_body(replica, delivery).kind, "Applied")
+  restored_pair(host, questions, workspace)
+  local request = next_mapping(host)
+  eq(replica.status_cards.threads, {})
+  request:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq(replica.status_cards.threads, {})
+  replace_rows(replica, { "new content", "different line" }, 3)
+  eq(type(replica.status_cards.threads.request), "table")
+end
+
+T["restored discussions appear when their initially closed file opens"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local view = require("forge.buffer")
+  assert(view.set_expansion(replica, "file:1", false))
+  local id = restored_pair(host, questions, workspace)
+  next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq(replica.status_cards.threads, {})
+  assert(view.set_expansion(replica, "file:1", true))
+  eq(type(replica.status_cards.threads[id]), "table")
+  eq(type(replica.status_cards.threads.request), "table")
+end
+
+T["a mapped range beyond a partial page waits for its source without a second comparison"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local delivery = fixture.body(replica.document, { "above" }, { more = true })
+  delivery.snapshot.revision = 2
+  delivery.snapshot.block[1].metadata.source_anchor = { owner = "partial", after = { start = 0, ["end"] = 1 } }
+  eq(require("forge.status_render").apply_body(replica, delivery).kind, "Applied")
+  restored_pair(host, questions, workspace)
+  next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
+  eq(replica.status_cards.threads, {})
+  replace_rows(replica, { "above", "new content", "below" }, 3)
+  eq(buffer.find_row(replica.buffer, "below") - buffer.find_row(replica.buffer, "new content"), 3)
+end
+
+local function discussion_update(replica, generation)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local file = fixture.file()
+  file.generation = generation
+  local body = fixture.body(replica.document, { "above", "new content", "below" })
+  body.generation, body.snapshot.document = generation, "body:1:" .. generation
+  body.snapshot.block[1].metadata.source_anchor = { owner = "new", after = { start = 0, ["end"] = 3 } }
+  return { document = replica.document, phase = "settled", body = { body },
+    delta = { document = replica.document, base = replica.revision, next = replica.revision + 1,
+      file = { file }, section = {}, removed = {} } }
+end
+
+T["two selections sharing a checkpoint translate independently and return to their original ranges"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  replace_rows(replica, { "added", "first", "middle", "last" }, 2)
+  local snapshot = mock_client.recording("status-discussion-snapshot.json")
+  snapshot.line_range = { 2, 3 }
+  local id = restored_pair(host, questions, workspace, nil, snapshot)
+  local request = next_mapping(host)
+  eq(request.spec.params.ranges, { { 1, 1 }, { 2, 3 } })
+  request:reply({ side = "new", unchanged = false, ranges = { { 2, 2 }, { 3, 4 } } })
+  eq({ attached_text(replica, id), attached_text(replica, "request") }, { "first", "last" })
+  local reverted = discussion_update(replica, 2)
+  reverted.body[1].snapshot.block[1].text = { "first", "middle", "last" }
+  eq(require("forge.status_render").apply_update(replica, reverted).kind, "Applied")
+  local retry = next_mapping(host)
+  eq(retry.spec.params.ranges, { { 1, 1 }, { 2, 3 } })
+  retry:reply({ side = "new", unchanged = true, ranges = { { 1, 1 }, { 2, 3 } } })
+  eq({ attached_text(replica, id), attached_text(replica, "request") }, { "first", "last" })
+end
+
+T["a replacement keeps the old cards until the new source and placement publish together"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local id = restored_pair(host, questions, workspace)
+  next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  local original = replica.status_cards.threads[id].header
+  local update = discussion_update(replica, 2)
+  local state = { replica = replica, document = replica.document, diff_questions = questions }
+  require("forge.views.status.replacement").prepare(state, update.delta, update.body, error, error, function()
+    local result = require("forge.status_render").apply_update(replica, update)
+    eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+  end)
+  local placement = next_mapping(host)
+  eq(replica.status_cards.threads[id].header, original)
+  eq(buffer.find_row(replica.buffer, "above"), nil)
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "new content")), 2 })
+  placement:reply(mock_client.recording("status-discussion-placement.json"))
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "new content", 3 })
+  eq(buffer.find_row(replica.buffer, "below") - buffer.find_row(replica.buffer, "new content"), 3)
+end
+
+T["a refresh keeps visible discussions until the replacement page reaches their line"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local id = restored_pair(host, questions, workspace)
+  next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  local update = discussion_update(replica, 2)
+  local full = vim.deepcopy(update.body[1])
+  local page = update.body[1]
+  page.more, page.snapshot.block[1].text = true, { "above" }
+  page.snapshot.block[1].metadata.source_anchor.after["end"] = 1
+  page.snapshot.block[1].metadata.target[1].range["end"].row = 1
+  local state = { replica = replica, document = replica.document, diff_questions = questions }
+  local receive
+  require("forge.views.status.replacement").prepare(state, update.delta, update.body, function(params, callback)
+    eq(params.operation, "demand")
+    receive = callback
+  end, function() return { sequence = 0, id = "view" } end, function()
+    local result = require("forge.status_render").apply_update(replica, update)
+    eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+  end)
+  next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
+  eq(type(replica.status_cards.threads[id]), "table")
+  eq(buffer.find_row(replica.buffer, "above"), nil)
+  receive(full)
+  eq(buffer.find_row(replica.buffer, "below") - buffer.find_row(replica.buffer, "new content"), 3)
+end
+
+T["a file leaving and returning to the diff under a new handle ignores the old mapping"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local id = restored_pair(host, questions, workspace)
+  local previous = next_mapping(host)
+  local render = require("forge.status_render")
+  local snapshot = vim.deepcopy(replica.inventory)
+  snapshot.revision, snapshot.file, snapshot.section = 1, {}, {}
+  eq(render.apply_snapshot(replica, snapshot).kind, "Applied")
+  eq(replica.status_cards.threads, {})
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local restored = fixture.snapshot(replica.document, { revision = 2, context = snapshot.context })
+  restored.file[1].id, restored.section[1].file = 2, { 2 }
+  eq(render.apply_snapshot(replica, restored).kind, "Applied")
+  local body = fixture.body(replica.document, { "inserted", "survivor" })
+  body.file, body.snapshot.document = 2, "body:2:1"
+  body.snapshot.block[1].metadata.source_anchor = { owner = "restored", after = { start = 0, ["end"] = 2 } }
+  eq(render.apply_body(replica, body, true).kind, "Applied")
+  local current = next_mapping(host)
+  eq(current.spec.params.source.file, 2)
+  previous:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq(replica.status_cards.threads, {})
+  current:reply(mock_client.recording("status-discussion-placement.json"))
+  eq({ attached_text(replica, id), attached_text(replica, "request") }, { "survivor", "survivor" })
+end
+
+T["an old placement arriving last cannot move cards in a replacement generation"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  restored_pair(host, questions, workspace)
+  local old = next_mapping(host)
+  local result = require("forge.status_render").apply_update(replica, discussion_update(replica, 2))
+  eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+  next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
+  old:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq(buffer.find_row(replica.buffer, "below") - buffer.find_row(replica.buffer, "new content"), 3)
+end
+
+T["a failed comparison can retry on the same generation after a fold"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local warnings = notify.capture({ notifications = true })
+  restored_pair(host, questions, workspace)
+  next_mapping(host):fail("Mapping unavailable")
+  eq(#warnings, 1)
+  local view = require("forge.buffer")
+  assert(view.set_expansion(replica, "file:1", false))
+  assert(view.set_expansion(replica, "file:1", true))
+  next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq(type(replica.status_cards.threads.request), "table")
+end
+
+local function staged_pair()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local file = fixture.file("source.txt", 2)
+  file.section = "staged"
+  local staged = fixture.body(replica.document, { "index text" }, { block = "index" })
+  staged.file, staged.snapshot.document = 2, "body:2:1"
+  staged.snapshot.block[1].metadata.source_anchor = { owner = "index", after = { start = 0, ["end"] = 1 } }
+  replica.projection.choice["file:2"] = false
+  local applied = require("forge.status_render").apply_update(replica, {
+    document = replica.document, phase = "settled", body = { staged },
+    delta = { document = replica.document, base = 0, next = 1, removed = {}, file = { file },
+      section = { { kind = "unstaged", file = { 1 } }, { kind = "staged", file = { 2 } } } },
+  })
+  eq(applied.kind, "Applied", { fail_reason = applied.diagnostic })
+  local id = restored_pair(host, questions, workspace)
+  local first, second = next_mapping(host), next_mapping(host)
+  if first.spec.params.source.file == 2 then first, second = second, first end
+  return replica, id, first, second, staged
+end
+
+T["an identical staged copy owns both cards even when its fold is closed"] = function()
+  local replica, id, first, second = staged_pair()
+  first:reply({ side = "new", unchanged = false, ranges = { { 1, 1 } } })
+  eq(replica.status_cards.threads, {})
+  second:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq(replica.status_cards.threads[id].header, buffer.find_row(replica.buffer, "index text"))
+  assert(require("forge.buffer").set_expansion(replica, "file:2", false))
+  eq(replica.status_cards.threads, {})
+end
+
+T["an unchanged staged anchor cannot jump to the worktree when its line is filtered out"] = function()
+  local replica, id, working, index, staged = staged_pair()
+  index:reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
+  eq(replica.status_cards.threads[id].header, buffer.find_row(replica.buffer, "index text"))
+  working:reply({ side = "new", unchanged = false, ranges = { { 1, 1 } } })
+  eq(replica.status_cards.threads[id].header, buffer.find_row(replica.buffer, "index text"))
+  local filtered = vim.deepcopy(staged)
+  filtered.snapshot.revision = 2
+  filtered.snapshot.block[1].text = { "later index line" }
+  filtered.snapshot.block[1].metadata.source_anchor.after = { start = 5, ["end"] = 6 }
+  local render = require("forge.status_render")
+  eq(render.apply_body(replica, filtered).kind, "Applied")
+  eq(replica.status_cards.threads, {})
+  staged.snapshot.revision = 3
+  eq(render.apply_body(replica, staged).kind, "Applied")
+  eq(replica.status_cards.threads[id].header, buffer.find_row(replica.buffer, "index text"))
+  eq(type(replica.status_cards.threads.request), "table")
+end
+
+T["closing a preceding hunk shifts the card with its source and closing its own hunk hides it"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local delivery = fixture.body(replica.document, {})
+  delivery.snapshot.revision = 2
+  for i, text in ipairs({ "first hunk", "preceding", "second hunk", "new content", "tail" }) do
+    local metadata = fixture.metadata(nil, 1)
+    if i == 1 or i == 3 then
+      metadata.fold = { { id = text, start = { row = 0, column = 0 }, closed = false,
+        ["end"] = { block = "test:" .. (i + 1), position = { row = 1, column = 0 } } } }
+    else
+      local line = i == 5 and 2 or i / 2 - 1
+      metadata.source_anchor = { owner = "text", after = { start = line, ["end"] = line + 1 } }
+    end
+    delivery.snapshot.block[i] = { id = "test:" .. i, text = { text }, metadata = metadata }
+  end
+  local result = require("forge.status_render").apply_body(replica, delivery)
+  eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+  local id = restored_pair(host, questions, workspace)
+  next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
+  local view = require("forge.buffer")
+  assert(view.set_expansion(replica, "first hunk", false))
+  eq(replica.status_cards.threads[id].header, buffer.find_row(replica.buffer, "new content"))
+  assert(view.set_expansion(replica, "second hunk", false))
+  eq(replica.status_cards.threads, {})
+  assert(view.set_expansion(replica, "second hunk", true))
+  eq(buffer.find_row(replica.buffer, "tail") - buffer.find_row(replica.buffer, "new content"), 3)
+end
+
+T["restored Ask and Request Changes share a snapshot mapping after a hunk rewrite"] = function()
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  replace_rows(replica, { "above", "replacement", "below" }, 2, "changed:new:0")
+  restored_pair(host, questions, workspace)
+  local blob = string.rep("a", 40)
+  local request = next_mapping(host)
   local params = request.spec.params
   eq({ params.operation, params.source.side, params.blob, params.ranges },
     { "map_discussion", "new", blob, { { 1, 1 } } })
@@ -813,7 +1176,10 @@ end
 T["an expanded change request follows its active exchange through live and saved answers"] = function()
   local host, rpc = mock_client.new(), require("forge.rpc")
   local replica, questions, workspace = discussion_status(host)
-  local source = { path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc" }
+  local snapshot = mock_client.recording("status-discussion-snapshot.json")
+  snapshot.line_range = { 1, 1 }
+  local source = { path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc", snapshot = snapshot }
+  host:defer(rpc.repository_status_document)
   local change = { session_id = "origin", input_id = "request", prompt = "Fix it", source = source }
   host:respond(rpc.thread_list, {})
   host:respond(rpc.status_change_list, { change })
@@ -821,6 +1187,7 @@ T["an expanded change request follows its active exchange through live and saved
   host:defer(rpc.thread_status_get)
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
+  next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
   local comments = require("forge.draft_comments")
   comments.toggle_thread_fold(replica.buffer, window)
@@ -839,7 +1206,15 @@ T["an expanded change request follows its active exchange through live and saved
   host:take(rpc.thread_status_get):reply({ exchange_id = "41", block = block, response = reply })
   eq(buffer.find_row(replica.buffer, reply.text), nil)
   host:publish("document_changed", { status = { kind = "working" } }, "origin")
-  host:take(rpc.thread_status_get):reply({ exchange_id = "42", block = block, response = reply })
+  local stream = host:take(rpc.thread_status_get)
+  local view = require("forge.buffer")
+  assert(view.set_expansion(replica, "file:1", false))
+  eq(require("forge.status_render").apply_update(replica, discussion_update(replica, 2)).kind, "Applied")
+  stream:reply({ exchange_id = "42", block = block, response = reply })
+  next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
+  eq(buffer.find_row(replica.buffer, reply.text), nil)
+  assert(view.set_expansion(replica, "file:1", true))
+  eq(attached_text(replica, "request"), "new content")
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, block.text[1])), 0 })
   eq(comments.message_at_cursor(window).target, "summary")
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, reply.text)), 0 })

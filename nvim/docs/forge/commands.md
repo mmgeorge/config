@@ -326,8 +326,10 @@ thought when enabled, as in `Working · 2s · 1/2 tools · Thinking through the 
 An interrupted exchange
 without an answer keeps its prompt and shows **Interrupted**. Ask and Request
 Changes follow the selected lines through edits, staging and unstaging while
-the worktree stays on the same commit. If the selection disappears, the card
-moves to the closest visible source line. If the file leaves the diff or the
+the worktree stays on the same commit. Folding a file or hunk hides its
+cards. Reopening it shows them at the same source lines. If an edit removes
+the selection, the card follows the nearest surviving line.
+If the file leaves the diff or the
 base commit changes, the discussion remains available in Harness history.
 Forge keeps the reviewed file in its private checkpoint store. Threads on
 identical content share one copy.

@@ -115,6 +115,7 @@ end
 ---@field excerpt string[]
 ---@field responses? table<string, ForgeInlineThreadExchange[]>
 ---@field matched? boolean
+---@field placement_file? integer
 ---@field original_text? string
 ---@field display_range? integer[]
 ---@field display_line? integer Zero-based fallback from the resolved anchor.
@@ -164,10 +165,12 @@ end
 
 -- File handles and hunk blocks change when a diff moves between index sides. Resolve
 -- the original row in the new source using both its text and its side coordinates.
+local function path_matches(record, anchor)
+  return record.path == anchor.path or record.origin == anchor.path or record.path == anchor.origin
+end
+
 local function file_matches(model, anchor)
-  local record = model.record
-  return (record.path == anchor.path or record.origin == anchor.path or record.path == anchor.origin)
-    and (model.owner and model.owner.oid) == anchor.commit
+  return path_matches(model.record, anchor) and (model.owner and model.owner.oid) == anchor.commit
 end
 
 local function relocate(replica, anchor)
@@ -284,6 +287,7 @@ function M.attach(replica)
   ---@field close fun()
   ---@field archive_at_cursor fun(window: integer): boolean
   ---@field demand fun(done: table<integer|string, boolean>): integer|string?
+  ---@field prepare fun(files: ForgeStatusFileRecord[], completed: table<integer, boolean>, ready: fun(targets: table))
   ---@field sync fun(window: integer, ready: fun())
   local owner = {}
   local present_discussion
@@ -300,52 +304,105 @@ function M.attach(replica)
   local scope_key, host_generation
   local current_scope
   local pending_change = {}
-  local indexed_files, indexed_revision, indexed_rows
+  local indexed_rows = setmetatable({}, { __mode = "k" })
 
   local function matches_scope(scope)
     return vim.deep_equal(scope, live_scope(replica))
   end
 
-  local mapped, reset_mapping = anchors.attach(replica, function(scope)
+  local mapping = anchors.attach(replica, function(scope)
     return not closed and matches_scope(scope)
   end, function() if state then comments.redraw(state) end end)
+
+  function owner.prepare(files, completed, ready)
+    local remaining = 1
+    local function finish()
+      remaining = remaining - 1
+      if remaining ~= 0 then return end
+      local targets = {}
+      for _, card in threads.each() do
+        local file = card.placement_file
+        local thread = replica.status_cards and replica.status_cards.threads[card.annotation.id]
+        if thread and completed[file] and matches_scope(card.anchor.scope) then
+          local placement = mapping.prepared(file, card.anchor)
+          if placement and placement.range then
+            local target = targets[file] or {}
+            targets[file] = target
+            target[placement.side] = math.max(target[placement.side] or 0, placement.range[2])
+          end
+        end
+      end
+      ready(targets)
+    end
+    for _, record in ipairs(files) do
+      local previous = replica.file[record.id]
+      if completed[record.id] and (not previous or previous.record.generation ~= record.generation) then
+        local selections = {}
+        for _, card in threads.each() do
+          local anchor = card.anchor
+          if anchor.snapshot and anchor.snapshot.line_range and matches_scope(anchor.scope)
+            and path_matches(record, anchor) then
+            selections[#selections + 1] = anchor
+          end
+        end
+        if #selections > 0 then
+          remaining = remaining + 1
+          mapping.prepare(record, selections, finish)
+        end
+      end
+    end
+    finish()
+  end
+
+  local function candidate_for(model, card)
+    local anchor = card.anchor
+    if anchor.fingerprint:match("^file:") then
+      return { block = "file:" .. tostring(model.record.id), offset = 0, rank = 1, distance = 0, exact = true }
+    end
+    local placement = mapping.resolve(model, anchor)
+    if placement == false then return nil, true end
+    local body = model.body
+    local index = indexed_rows[body]
+    if not index or index.revision ~= body.revision or index.more ~= model.more then
+      index = { revision = body.revision, more = model.more, rows = anchors.rows(model), matches = {} }
+      indexed_rows[body] = index
+    end
+    local cached = index.matches[anchor]
+    if cached and cached.placement == placement then return cached.candidate end
+    local candidate = anchors.nearest(index.rows, anchor, placement, card.original_text or anchor.text, model.more)
+    if placement then index.matches[anchor] = { placement = placement, candidate = candidate } end
+    return candidate
+  end
 
   local function locate_card(card)
     local anchor = card.anchor
     if anchor.scope and not matches_scope(anchor.scope) then return end
     if not anchor.scope then return relocate(replica, anchor) end
-    if indexed_files ~= replica.file or indexed_revision ~= replica.publication_revision then
-      indexed_files, indexed_revision, indexed_rows = replica.file, replica.publication_revision, {}
-    end
-    local best
+    local best, waiting
     for file, model in pairs(replica.file) do
       if not model.owner and file_matches(model, anchor) and model.body then
-        if anchor.fingerprint:match("^file:") then
-          local row = projected_row(replica, "file:" .. tostring(file), 0)
-          if row and (not best or model.record.section == anchor.section) then best = { row = row, exact = true } end
-        else
-          if not indexed_rows[file] then
-            indexed_rows[file] = anchors.rows(model, function(block, offset)
-              return projected_row(replica, block, offset)
-            end)
-          end
-          local location = mapped(file, model, anchor)
-          local candidate = anchors.nearest(indexed_rows[file], anchor, location, card.original_text or anchor.text)
-          if candidate then
-            candidate.preferred = model.record.section == anchor.section or not anchor.section and model.record.section == "unstaged"
-            if not best or candidate.rank > best.rank or candidate.rank == best.rank
-              and (candidate.distance < best.distance or candidate.distance == best.distance and candidate.preferred) then
-              best = candidate
-            end
+        local candidate, pending = candidate_for(model, card)
+        waiting = waiting or pending
+        if candidate then
+          candidate.file = file
+          candidate.preference = file == card.placement_file and 3 or model.record.section == anchor.section and 2
+            or model.record.section == "unstaged" and 1 or 0
+          if not best or candidate.rank > best.rank or candidate.rank == best.rank
+            and (candidate.distance < best.distance or candidate.distance == best.distance
+              and candidate.preference > best.preference) then
+            best = candidate
           end
         end
       end
     end
-    if best then
-      if best.exact and not card.original_text then card.original_text = best.text end
-      card.display_line, card.display_range = best.line, best.range
-      return best.row, best.exact or best.distance == 0 and best.range ~= nil
-    end
+    if not best or waiting and best.file ~= card.placement_file and not best.unchanged then return end
+    if best.exact and not card.original_text then card.original_text = best.text end
+    card.placement_file = best.file
+    card.display_line, card.display_range = best.line, best.range
+    if not best.block then return nil, false end
+    -- Resolve the chosen source against this paint, even for a fold-only change.
+    -- A hidden source stays attached and cannot borrow another file's screen row.
+    return projected_row(replica, best.block, best.offset), best.exact or best.at_target and best.range ~= nil
   end
 
   local function present_change(card, change, nested)
@@ -415,6 +472,7 @@ function M.attach(replica)
       if retained then buffer_view.restore(replica, retained) end
     end
     local function render_folded(snapshot)
+      mapping.retire_files()
       for index = #source, 1, -1 do source[index] = nil end
       for _, block in ipairs(snapshot.block) do
         for offset, text in ipairs(block.text) do
@@ -598,7 +656,7 @@ function M.attach(replica)
     for _, card in threads.each() do
       watch_discussion(card, true)
     end
-    reset_mapping()
+    mapping.reset()
     scope_key, host_generation = key, generation
     current_scope = scope
     if state then comments.redraw(state) end
@@ -698,7 +756,10 @@ function M.attach(replica)
       end
       return function(done)
         anchors.capture(replica, anchor, function(failure)
-          if not failure then destination.snapshot = anchor.snapshot end
+          if not failure then
+            destination.snapshot = anchor.snapshot
+            if not closed and matches_scope(anchor.scope) then mapping.remember(anchor) end
+          end
           done(failure)
         end)
       end

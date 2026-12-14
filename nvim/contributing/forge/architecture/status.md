@@ -160,10 +160,19 @@ blobs and keep their original side and one-based range in the saved anchor.
 Forge retains these objects indefinitely, including after a base change.
 
 As bodies arrive, `views/status/discussion_anchor.lua` batches ranges by
-snapshot, side and current file generation. The host compares each original
-file directly with the displayed version. Unique moves follow the text.
-Deleted ranges follow the next line or the preceding line at EOF. Status
-places a card on the closest visible source row without opening folds.
+snapshot, side and current file generation. The host returns the original
+coordinates for identical bytes and diffs changed files against the opening
+snapshot. Unique moves follow the text. Deleted ranges follow the next line
+or the preceding line at EOF. An identical copy takes precedence when the
+same path appears in both staged and unstaged sections.
+
+Status caches source block IDs and offsets by body revision. Each paint maps
+those addresses through the current folds. A fold can hide a card without
+changing its attachment. Only changed files with complete bodies allow a
+nearest-line fallback. Replacement preparation keeps the old view readable
+while the host maps the new generation and loads pages through displayed
+discussion ranges. A stale reply cannot update the current generation.
+Failed comparisons can retry on a subsequent redraw.
 A missing file or changed base hides the card until that comparison returns.
 Older anchors use hunk fingerprints and available line numbers as hints.
 

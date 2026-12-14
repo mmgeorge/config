@@ -117,7 +117,9 @@ An empty side falls back to its counterpart.
 
 Supply the same `source` for the current comparison, the saved `blob` and
 `ranges` as pairs of one-based inclusive line numbers. The host returns
-`side` and translated `ranges` in input order with null for unmappable ranges.
+`side`, `unchanged` and translated `ranges` in input order with null for
+unmappable ranges. When the selected side matches the saved bytes exactly,
+`unchanged` is true and valid ranges keep their original coordinates.
 Both operations reject stale file generations and base commits.
 
 ## repository.status.document / StatusRequest / open

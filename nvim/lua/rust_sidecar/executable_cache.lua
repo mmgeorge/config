@@ -49,40 +49,43 @@ function M.acquire(source, root, executable, callback)
   local directory = vim.fs.joinpath(cache_root, key)
   local path = vim.fs.joinpath(directory, executable)
   local lookup_ms = (vim.uv.hrtime() - started) / 1e6
-  local function deliver(hit, copy_ms)
-    local pin_started = vim.uv.hrtime()
+  -- Another editor can be finishing a rename of the same cached image.
+  -- Retry only sharing violations and keep the shared read pin mandatory.
+  local delays = { 10, 20, 40, 80, 160 }
+  local function deliver(waiter, hit, copy_ms, pin_started, attempt)
     local release, failure, code = require("rust_sidecar.windows_image").pin(path)
-    local pin_ms = (vim.uv.hrtime() - pin_started) / 1e6
     if not release then
-      if code == 2 or code == 3 then vim.schedule(function() M.acquire(source, root, executable, callback) end)
-      else callback(nil, failure) end
+      if code == 32 and delays[attempt] then
+        vim.defer_fn(function()
+          deliver(waiter, hit, copy_ms, pin_started, attempt + 1)
+        end, delays[attempt])
+      elseif code == 2 or code == 3 then
+        vim.schedule(function() M.acquire(source, root, executable, waiter.callback) end)
+      else
+        waiter.callback(nil, failure)
+      end
       return
     end
-    callback({ path = path, release = release, cache_hit = hit, cache_key = key,
-      source_path = source, file_bytes = stat.size, copy_ms = copy_ms, pin_ms = pin_ms, lookup_ms = lookup_ms,
-      acquire_ms = (vim.uv.hrtime() - started) / 1e6 })
-    vim.defer_fn(function() prune(cache_root, source, executable) end, 1000)
+    waiter.callback({ path = path, release = release, cache_hit = hit, cache_key = key,
+      source_path = source, file_bytes = stat.size, copy_ms = copy_ms,
+      pin_ms = (vim.uv.hrtime() - pin_started) / 1e6, lookup_ms = lookup_ms,
+      acquire_ms = (vim.uv.hrtime() - waiter.started) / 1e6 })
   end
+  local waiter = { callback = callback, started = started }
   local cached = vim.uv.fs_stat(path)
-  if cached and cached.type == "file" and cached.size == stat.size then deliver(true, 0) return end
-  if pending[path] then pending[path][#pending[path] + 1] = { callback = callback, started = started } return end
-  pending[path] = { { callback = callback, started = started } }
+  if cached and cached.type == "file" and cached.size == stat.size then
+    deliver(waiter, true, 0, vim.uv.hrtime(), 1)
+    vim.defer_fn(function() prune(cache_root, source, executable) end, 1000)
+    return
+  end
+  if pending[path] then pending[path][#pending[path] + 1] = waiter return end
+  pending[path] = { waiter }
   local function finish(failure, copy_ms)
     local callbacks = pending[path]
     pending[path] = nil
-    for _, waiter in ipairs(callbacks) do
-      if failure then waiter.callback(nil, failure)
-      else
-        local pin_started = vim.uv.hrtime()
-        local release, pin_error, code = require("rust_sidecar.windows_image").pin(path)
-        local pin_ms = (vim.uv.hrtime() - pin_started) / 1e6
-        if not release and (code == 2 or code == 3) then
-          vim.schedule(function() M.acquire(source, root, executable, waiter.callback) end)
-        elseif not release then waiter.callback(nil, pin_error)
-        else waiter.callback({ path = path, release = release, cache_hit = false, cache_key = key,
-          source_path = source, file_bytes = stat.size, copy_ms = copy_ms, pin_ms = pin_ms, lookup_ms = lookup_ms,
-          acquire_ms = (vim.uv.hrtime() - waiter.started) / 1e6 }) end
-      end
+    for _, waiting in ipairs(callbacks) do
+      if failure then waiting.callback(nil, failure)
+      else deliver(waiting, false, copy_ms, vim.uv.hrtime(), 1) end
     end
     vim.defer_fn(function() prune(cache_root, source, executable) end, 1000)
   end

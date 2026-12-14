@@ -33,6 +33,7 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 ---@field count_display? {width: integer, count: string[][]?, chunks: string[][]}
 ---@field count_retry_epoch? integer Last refresh at which this file's count read was discarded.
 ---@field body? ForgeBufferFragment
+---@field more? boolean Further source pages remain in this generation.
 ---@field recovering? boolean
 ---@field owner? ForgeStatusCommitComparison
 ---@field comparison_ordinal? integer Offset in a history document's file inventory.
@@ -338,6 +339,7 @@ local function prepare(session, snapshot, checkpoint, totals, candidates)
       and compact_header(value, display_path, session.width, header_text(value, display_path, session.width))
       or file_header(value, body, nil, display_path, session.width)
     file[value.id] = { record = value, display_path = display_path, width = session.width, header = header, body = body, ordinal = index,
+      more = body and previous.more,
       count = previous and previous.record.generation == value.generation and previous.count or nil,
       count_retry_epoch = previous and previous.record.generation == value.generation and previous.count_retry_epoch or nil,
       recovering = previous and previous.record.generation == value.generation and previous.recovering or nil }
@@ -822,7 +824,8 @@ function M.candidate(session, delivery, value, previous)
       buffer.apply_fragment_patch(body, delivery.patch, buffer.prepare_fragment_patch(body, delivery.patch))
     end
   end
-  return { record = value, body = body, count = previous and previous.record.generation == value.generation and previous.count or nil }
+  return { record = value, body = body, more = delivery.more == true,
+    count = previous and previous.record.generation == value.generation and previous.count or nil }
 end
 
 ---@param session ForgeStatusReplica
@@ -1118,7 +1121,7 @@ local function apply_body(session, delivery, expanded)
       local prepared = buffer.prepare_fragment_patch(body, delivery.patch)
       buffer.apply_fragment_patch(body, delivery.patch, prepared)
     else return { kind = "Applied" } end
-    model = vim.tbl_extend("force", {}, model, { body = body })
+    model = vim.tbl_extend("force", {}, model, { body = body, more = delivery.more == true })
     local record = optional(delivery.file_record)
     if record then
       assert(record.id == model.record.id and record.generation == model.record.generation

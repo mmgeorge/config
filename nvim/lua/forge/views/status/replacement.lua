@@ -59,6 +59,22 @@ local function obsolete_files(session, change)
   return obsolete
 end
 
+-- A replacement can cover the viewport before it covers a previously
+-- displayed discussion. Follow only the pages needed to reach its coordinates.
+local function awaiting_source(target, delivery)
+  if not target or not delivery.more then return false end
+  local snapshot = delivery.snapshot ~= vim.NIL and delivery.snapshot
+  local patch = delivery.patch ~= vim.NIL and delivery.patch
+  for _, block in ipairs(snapshot and snapshot.block or patch and patch.metadata_edit or {}) do
+    local source = block.metadata.source_anchor
+    if type(source) == "table" then
+      if target.old and type(source.before) == "table" and source.before["end"] >= target.old then target.old = nil end
+      if target.new and type(source.after) == "table" and source.after["end"] >= target.new then target.new = nil end
+    end
+  end
+  return next(target) ~= nil
+end
+
 ---@param state ForgeNativeStatus
 ---@param change table
 ---@param deliveries table[]
@@ -68,12 +84,34 @@ end
 function M.prepare(state, change, deliveries, request, view_for, publish)
   local session, base = state.replica, state.replica.revision
   local completed, candidates = {}, {}
-  local obsolete
-  for _, delivery in ipairs(deliveries) do completed[delivery.file] = true end
+  local obsolete, targets
+  local delivery_index = {}
+  for index, delivery in ipairs(deliveries) do
+    completed[delivery.file], delivery_index[delivery.file] = true, index
+  end
   local function next_file()
     if session.revision ~= base then return publish() end
     local window, file, needed = visible(session, change.file, completed)
-    if not window then return publish(next(candidates) and candidates or nil) end
+    if not window then
+      local prepared = next(candidates) and candidates or nil
+      if targets or not state.diff_questions or not next(completed) then return publish(prepared) end
+      local pending = { obsolete = obsolete or obsolete_files(session, change) }
+      state.replacement = pending
+      return state.diff_questions.prepare(change.file, completed, function(placements)
+        if state.replacement ~= pending or state.active == false then return end
+        state.replacement = nil
+        if session.revision ~= base then return publish() end
+        targets = placements
+        local more = false
+        for index, delivery in ipairs(deliveries) do
+          if awaiting_source(targets[delivery.file], delivery) then
+            completed[delivery.file], delivery_index[delivery.file] = nil, index
+            more = true
+          end
+        end
+        if more then next_file() else publish(prepared) end
+      end)
+    end
     local view = view_for(window)
     obsolete = obsolete or obsolete_files(session, change)
     local pending = { obsolete = obsolete }
@@ -87,7 +125,7 @@ function M.prepare(state, change, deliveries, request, view_for, publish)
         local ok, candidate = pcall(render.candidate, session, delivery, file)
         if ok then
           candidates[file.id] = candidate
-          deliveries[#deliveries + 1] = delivery
+          deliveries[delivery_index[file.id] or #deliveries + 1] = delivery
         else session.notice(candidate) end
       end
       next_file()
@@ -109,7 +147,7 @@ function M.prepare(state, change, deliveries, request, view_for, publish)
           if snapshot then
             for _, block in ipairs(snapshot.block) do count = count + #block.text end
           end
-          if count < needed then return demand() end
+          if awaiting_source(targets and targets[file.id], delivery) or count < needed then return demand() end
         end
         if snapshot then return finish(delivery) end
         if patch or delivery.state and delivery.state.state == "ready" then
