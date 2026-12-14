@@ -95,7 +95,11 @@ shows the preview while Harness debounces and applies the selection.
 Status captures the selected anchor and any active Harness chat when `A`
 opens the discussion composer. The first send reserves a read-only discussion
 session and delivers the original diff excerpt once. Without a chat, the
-discussion starts fresh on the configured provider. Follow-ups go to the same
+shared prompt reads the workspace model catalog and previews the selection
+from the same settings rules as `/new`. The prompt uses the timeline model
+display, provider picker and jumplist. A provider choice applies at
+`thread.open`. Explicit model changes travel with the queued input.
+Follow-ups go to the same
 discussion regardless of the currently active session. `C` captures the editor's
 in-memory active session when opening the change-request composer. From a
 discussion card, it includes the discussion through the selected message. When

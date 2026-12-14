@@ -59,6 +59,62 @@ function M.adjacent(entries, selection, direction)
   if inherited_index then return entries[inherited_index + direction] or entries[inherited_index] end
 end
 
+---Resolve one effort key against the provider list, including speed and context.
+---@return ForgeModelJump? destination
+---@return ForgeModelJump? source
+function M.step(model_list, entries, selected, direction, capability, resolved_model)
+  local model = model_options.find(model_list, selected.model == "default" and resolved_model or selected.model)
+  if not model then return end
+  local current = model_options.thinking(model, selected.effort)
+  local context = model_options.context_id(model, selected.context_window)
+  local target = M.adjacent(entries, {
+    model = model.id, effort = current, service_tier = selected.service_tier, context_window = context,
+  }, direction)
+  local destination = model
+  local effort
+  if target then
+    local target_model = model_options.find(model_list, target.model)
+    if not target_model or (target.effort ~= "default" and not vim.tbl_contains(target_model.reasoning or {}, target.effort)) then
+      notifications.error(("Unavailable jumplist entry: %s %s"):format(target.model, target.effort), "Harness effort")
+      return
+    end
+    destination = target_model
+    effort = target.effort
+  else
+    effort = model_options.step_thinking(model, current, direction)
+  end
+  local tier = target and target.service_tier or selected.service_tier
+  local target_context = target and target.context_window
+  if target_context and not vim.tbl_contains(model_options.context_ids(destination), target_context) then
+    notifications.error(("Model %s no longer supports context %s"):format(destination.id, target_context), "Harness context")
+    return
+  end
+  local destination_context = target_context or model_options.context_id(destination, selected.context_window)
+  if not effort or destination.id == model.id and effort == current and tier == selected.service_tier
+    and destination_context == context then return end
+  if target and not vim.tbl_contains(model_options.speeds(destination, capability), tier) then
+    notifications.error(("Model %s no longer supports %s speed"):format(destination.id, tier), "Harness speed")
+    return
+  end
+  return { model = destination.id, effort = effort, service_tier = tier, context_window = destination_context },
+    { model = model.id, effort = current, service_tier = selected.service_tier, context_window = context }
+end
+
+---Build only the settings changed since the first keypress.
+---@param base ForgeModelJump
+---@param destination ForgeModelJump
+function M.change(base, destination)
+  local change = { effort = destination.effort }
+  if destination.model ~= base.model or destination.service_tier ~= base.service_tier then
+    change.service_tier = destination.service_tier
+  end
+  if destination.model ~= base.model then change.model = destination.model end
+  if change.model or destination.context_window ~= base.context_window then
+    change.context_window = destination.context_window or vim.NIL
+  end
+  return change
+end
+
 --- Edit the provider preference through the session's model catalog.
 ---@param options ForgeModelJumplistOptions
 function M.open(options)

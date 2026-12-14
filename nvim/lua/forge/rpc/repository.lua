@@ -314,7 +314,7 @@ local M = {}
 ---@field effort? string
 ---@field service_tier? string
 
----@alias ForgeRepoThreadRequest {fork_session_id:string, source_label:string, reservation:{scope:ForgeRepoThreadScope, anchor:ForgeRepoThreadAnchor, opening_input_id:string}}
+---@alias ForgeRepoThreadRequest {fork_session_id:string, provider?:string, source_label:string, reservation:{scope:ForgeRepoThreadScope, anchor:ForgeRepoThreadAnchor, opening_input_id:string}}
 ---@alias ForgeRepoThreadOpened {fork_session_id:string}
 ---@alias ForgeRepoExchangeRequest {include_handoff?:boolean}
 ---@alias ForgeRepoThreadStatusRequest {width:ForgeGithubWidthProfile}

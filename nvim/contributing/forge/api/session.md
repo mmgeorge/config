@@ -762,9 +762,19 @@ List persisted sessions according to the requested selection.
 Accepts optional `scope` (`"repo"` by default or `"all"`) and optional `workspace` (path string, defaulting to the initialized workspace). Unknown scopes fail. The service canonicalizes the workspace and returns an array of [HarnessSession](runtime-schemas.md#harnesssession) records with an additional boolean `active`, excluding background conversations. `active` indicates a loaded controller in the current Forge host, including sessions whose editor views are hidden; it does not indicate ongoing execution or ownership in another host. This flag is computed for each list request and is not persisted. An empty array is valid. Shared initialization suffices and no existing session, provider invocation, or lease acquisition is required. Listing and previewing saved history do not activate its controller.
 
 Each list row also carries `artifact_count`, the number of available plan artifacts,
-and `pinned`, the saved pin membership for that session.
+and the saved `pinned` and `archived` flags. Both scopes include archived
+sessions. The picker selects which group to display.
 `last_activity_at_ms` is the Unix timestamp in milliseconds of the latest
 exchange closure, or of session creation if no exchange has closed.
+
+## `session.archive.set`
+
+Send `session_id` and the boolean `archived` in the parameters. Omit the
+session ID from the envelope. The host accepts saved conversations and inline
+discussions with a confirmed opening. It returns the saved `archived` flag
+without loading the controller or stopping a turn. Restoring a session makes
+its agent-only cards visible again. Use [thread.archive](#threadarchive)
+to stop and archive directly from a card.
 
 ## `session.pin.set`
 
@@ -1420,7 +1430,9 @@ The host uses `source_label` to name a newly created discussion.
 If the origin has a usable committed checkpoint, the host waits for the native
 fork and reports any fork failure. Without a checkpoint, the discussion starts
 fresh on the origin's provider. Without an origin, it starts fresh on the
-configured provider. On success the host returns `{ "fork_session_id": "…" }`.
+configured provider. A standalone opening can supply `provider` to choose a
+selectable provider. A retry must agree with the saved provider if supplied.
+On success the host returns `{ "fork_session_id": "…" }`.
 Retry with the same envelope and reservation to reuse the session. Submit prompts to it
 through the ordinary input queue.
 
@@ -1431,6 +1443,8 @@ the parameter object. Each link contains `fork_session_id`, `opening_input_id`,
 the typed `source_anchor`, the discussion's `read_only` state, and its model
 settings. Links with an origin also contain `origin_session_id` and `origin_name`. The read spans
 standalone and chat-originated discussions and needs no session lease.
+It omits archived discussions. Saved model settings include `context_window`,
+`model_label` and `resolved_model` when available.
 When Forge has the original selected line range, `source_anchor.line_range`
 contains the two one-based endpoints for display.
 
@@ -1459,9 +1473,21 @@ contains `exchange_id` and the rendered `block` with text and decorations, or
 null when no live status is available. The host reads its in-memory presentation
 and uses the same renderer as the session status split.
 
+## `thread.archive`
+
+Address the session that owns the card in the envelope. Send
+`{ "kind": "discussion" }` for a confirmed agent-only discussion or
+`{ "kind": "change_request", "input_id": "…" }` for a Status request
+addressed to that conversation. The host validates the saved opening,
+rejects walkthroughs and stops the captured foreground through ordinary Stop.
+For change requests only the matching opening input qualifies for Stop.
+The host returns `{ "archived": true }` after saving the session archive
+preference. The history and thread links remain available after unarchiving.
+
 ## `status.change.list`
 
 Read queued and admitted change requests for the supplied Status comparison.
+The result omits requests when the recipient or linked discussion is archived.
 Each request includes its originating `session_id`, `input_id`, displayed
 `prompt`, and captured `source` anchor. An admitted request also has its
 `exchange_id` and `stream_id` for timeline navigation. The read spans

@@ -2816,7 +2816,7 @@ impl HarnessBroker {
                                 .is_some_and(|value| value.plan_compact),
                             approval_timeout: Default::default(),
                             tool_timeout: Default::default(),
-                            context_window: None,
+                            context_window: selection.context_window,
                             service_tier: selection.service_tier,
                             access: preference
                                 .as_ref()
@@ -2837,11 +2837,6 @@ impl HarnessBroker {
                             auto_compaction: Default::default(),
                             last_compaction_turn: None,
                         };
-                        let model_setting = preference
-                            .as_ref()
-                            .and_then(|preference| preference.model_setting.get(&session.model));
-                        session.context_window =
-                            model_setting.and_then(|setting| setting.context_window.clone());
                         session.acquire_lease(&request.client_id)?;
                         session
                     }

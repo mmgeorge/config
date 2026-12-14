@@ -25,7 +25,9 @@ use super::transcript::TranscriptRenderer;
 
 mod checks;
 mod compaction;
-use forge_transcript::agent::{AgentModel, AgentResult, agent_reference_label, observed_heading_text};
+use forge_transcript::agent::{
+    AgentModel, AgentResult, agent_reference_label, observed_heading_text,
+};
 use forge_transcript::event::session_event_text;
 pub(crate) use forge_transcript::event::turn_stop_notice;
 use forge_transcript::heading;
@@ -1473,7 +1475,8 @@ impl<'profile> TimelineRenderer<'profile> {
     ) -> Result<()> {
         let text = agent_reference_label(
             run.map_or("agent", |run| run.label()),
-            run.and_then(|run| run.selection.as_ref()).map(AgentModel::Live),
+            run.and_then(|run| run.selection.as_ref())
+                .map(AgentModel::Live),
             resumed,
         );
         self.literal(

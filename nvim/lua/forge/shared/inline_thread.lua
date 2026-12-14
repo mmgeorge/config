@@ -22,8 +22,11 @@ local M = {}
 ---@field workspace? string
 ---@field read_only? boolean
 ---@field model? string
+---@field model_label? string
+---@field resolved_model? string
 ---@field effort? string
 ---@field service_tier? string
+---@field context_window? string
 
 ---@class ForgeInlineThread
 ---@field link ForgeInlineThreadLink
@@ -50,6 +53,7 @@ local M = {}
 ---@field session_id string
 ---@field exchange_id string
 ---@field stream_id string
+---@field target? "prompt"|"summary" Exchange row for a prompt or live activity. Answers use their stream.
 
 ---Open the exact saved transcript message under the cursor, when one exists.
 ---@param window integer
@@ -250,19 +254,19 @@ end
 function M.present(annotation, exchanges, session_id, walkthrough)
   local replies = {}
   annotation.message = nil
-  local function address(exchange, stream)
+  local function address(exchange, stream, target)
     if type(stream) == "string" and stream ~= "" then
-      return { session_id = session_id, exchange_id = exchange.exchange_id, stream_id = stream }
+      return { session_id = session_id, exchange_id = exchange.exchange_id, stream_id = stream, target = target }
     end
   end
   for index, exchange in ipairs(exchanges) do
     if type(exchange.prompt) == "string" then
       if index == 1 and not walkthrough then
         annotation.body = exchange.prompt
-        annotation.message = address(exchange, exchange.prompt_stream_id)
+        annotation.message = address(exchange, exchange.prompt_stream_id, "prompt")
       else
         replies[#replies + 1] = { heading = "Question", body_lines = vim.split(exchange.prompt, "\n", { plain = true }),
-          message = address(exchange, exchange.prompt_stream_id) }
+          message = address(exchange, exchange.prompt_stream_id, "prompt") }
       end
     end
     if type(exchange.response) == "string" then
@@ -272,17 +276,20 @@ function M.present(annotation, exchanges, session_id, walkthrough)
       end
       replies[#replies + 1] = { heading = "Answer", body_lines = vim.split(exchange.response, "\n", { plain = true }),
         message = address(exchange, exchange.response_stream_id), suggestion = suggestion }
-    elseif exchange.interrupted then
-      replies[#replies + 1] = { heading = "Discussion", status = { { text = "Interrupted", group = "ForgeStatusHint" } } }
-    elseif type(exchange.diagnostic) == "string" then
-      replies[#replies + 1] = { heading = "Discussion", body_lines = { exchange.diagnostic }, literal = true }
-    elseif exchange.progress then
-      replies[#replies + 1] = { heading = "Discussion", body_lines = exchange.progress.text,
-        literal = true, preview = { generation = 0, block = exchange.progress } }
-    elseif type(exchange.active_state) == "string" then
-      replies[#replies + 1] = { heading = "Discussion", status = {
-        { text = exchange.active_state == "queued" and "Queued" or "Working", group = "ForgeStatusHint" },
-      } }
+    elseif exchange.interrupted or type(exchange.diagnostic) == "string" or exchange.progress or exchange.active_state then
+      local reply = { heading = "Discussion", message = address(exchange, exchange.prompt_stream_id, "summary") }
+      if exchange.interrupted then
+        reply.status = { { text = "Interrupted", group = "ForgeStatusHint" } }
+      elseif type(exchange.diagnostic) == "string" then
+        reply.body_lines, reply.literal = { exchange.diagnostic }, true
+      elseif exchange.progress then
+        reply.body_lines, reply.literal = exchange.progress.text, true
+        reply.preview = { generation = 0, block = exchange.progress }
+      else
+        local label = exchange.active_state == "queued" and "Queued" or "Working"
+        reply.status = { { text = label, group = "ForgeStatusHint" } }
+      end
+      replies[#replies + 1] = reply
     end
   end
   annotation.replies = replies
@@ -312,7 +319,8 @@ end
 ---@param draft ForgePromptDraft
 ---@param done fun(failure: string?, sent?: ForgePromptDraft)
 ---@param selection? ForgePromptModelSelection
-function M.send(thread, draft, done, selection)
+---@param provider? string
+function M.send(thread, draft, done, selection, provider)
   if thread.sending then return end
   local link, source = thread.link, thread.source
   thread.sending = true
@@ -330,13 +338,16 @@ function M.send(thread, draft, done, selection)
           thread.opened = true
           local config = params.action.message.config
           if config then
+            if config.model ~= link.model then link.model_label, link.resolved_model = nil, nil end
             link.model, link.effort, link.service_tier = config.model, config.effort, config.service_tier
+            link.context_window = type(config.context_window) == "string" and config.context_window or nil
           end
         end
         finish(failure, params.action.message.authored)
       end)
   end
   rpc.thread_open(link.origin_session_id, {
+    provider = provider,
     fork_session_id = link.fork_session_id, source_label = source.session_name or source.label,
     reservation = { scope = source.scope, anchor = link.source_anchor, opening_input_id = link.opening_input_id },
   }, function(result, failure)
@@ -344,6 +355,7 @@ function M.send(thread, draft, done, selection)
       finish(failure or "Harness returned a different discussion fork")
       return
     end
+    if provider then link.provider = provider end
     if thread.uncertain then submit(thread.uncertain) return end
     input_rpc.get(link.fork_session_id,
       function(queue, queue_failure)

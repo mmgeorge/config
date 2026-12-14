@@ -198,11 +198,14 @@ function M.attach(options)
     local status
     if (options.discussion or editor.provider) and prompt.current(editor) then
       local selected = prompt.selection(editor)
-      local initial = catalog and catalog.initial_model
-      if initial and initial.model == selected.model and initial.model_label then
-        selected = vim.tbl_extend("force", selected, { model_label = initial.model_label })
+      if options.discussion or options.kind == "main" then
+        local link = options.discussion and options.discussion.link
+        local active = link and link.model and link or state and state.session or catalog and catalog.initial_model or selected
+        local models = catalog and catalog.models or state and state.model_provider == active.provider and state.model_list
+        status = model_status.segments(model_status.selection(active, selected, models))
+      else
+        status = M.status(state, selected, catalog and catalog.models)
       end
-      status = M.status(state, selected, catalog and catalog.models)
     end
     local chunks = border_title(options.title, vim.api.nvim_win_get_width(window), status)
     if vim.deep_equal(header, chunks) then return end
@@ -214,9 +217,12 @@ function M.attach(options)
     local link = options.discussion.link
     local settings = link.model and link or session
     editor = prompt.attach(buffer, { kind = "discussion", window = window, parent = options.parent,
+      standalone = not options.discussion.opened and not link.origin_session_id,
+      resolved_model = settings and settings.resolved_model,
       provider = link.provider or session and session.provider,
       workspace = link.workspace or session and session.workspace or options.discussion.source.scope.workspace,
-      selection = settings and { model = settings.model, effort = settings.effort, service_tier = settings.service_tier },
+      selection = settings and { model = settings.model, effort = settings.effort, service_tier = settings.service_tier,
+        context_window = settings.context_window },
       is_current = options.is_current, resize = options.resize, on_settings_changed = render })
     if not session and (not link.origin_session_id or link.provider) then
       local current = prompt.capture_owner(editor)

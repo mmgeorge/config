@@ -1,11 +1,12 @@
 use super::*;
 use forge_harness::protocol::configuration::{PermissionChange, SetPermission};
 use forge_harness::protocol::session::{
-    DeleteSession, ForkSession, ForkTurn, ListForkTurns, ResumeSession,
+    ArchiveSession, DeleteSession, ForkSession, ForkTurn, ListForkTurns, NewSessionRequest,
+    ResumeSession,
 };
 use forge_harness::protocol::thread::{
-    ArchiveThread, GetThreadStatus, ListStatusChanges, ListThreadExchanges, ListThreads, OpenThread,
-    Reservation, SourceAnchor, SourceScope,
+    ArchiveThread, GetThreadStatus, ListStatusChanges, ListThreadExchanges, ListThreads,
+    OpenThread, Reservation, SourceAnchor, SourceScope,
 };
 use forge_harness::session::{ProviderForkState, SessionPurpose, WriteScope};
 use forge_harness::{
@@ -152,6 +153,7 @@ async fn selected_fork_prefix_survives_undo_and_limits_future_choices() -> Resul
 
 fn discussion(root: &tempfile::TempDir) -> OpenThread {
     OpenThread {
+        provider: None,
         fork_session_id: "ad47f254-77da-4fce-b629-c9f89ad8b859".parse().unwrap(),
         source_label: "Standalone discussion".into(),
         reservation: Reservation {
@@ -167,6 +169,45 @@ fn discussion(root: &tempfile::TempDir) -> OpenThread {
             opening_input_id: "standalone-opening".into(),
         },
     }
+}
+
+#[tokio::test]
+async fn standalone_provider_matches_new_chat_and_cannot_change_on_retry() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    providers.record_turns("claude", "alternate-model")?;
+    let mut test = Test::new().provider(providers).await?;
+    let mut opening = discussion(&test.state);
+    opening.provider = Some("claude".into());
+    let id = test
+        .client
+        .rpc(None, opening.clone())
+        .await?
+        .fork_session_id;
+    let saved = test
+        .store
+        .load_session(&id)?
+        .context("missing discussion")?;
+    let new = test
+        .client
+        .rpc(
+            None,
+            NewSessionRequest {
+                provider: opening.provider.clone(),
+                ..NewSessionRequest::default()
+            },
+        )
+        .await?
+        .session;
+    assert_eq!(saved.provider, "claude");
+    assert_eq!(saved.provider, new.provider);
+    assert_eq!(saved.model, new.model);
+    assert_eq!(saved.effort, new.effort);
+    assert_eq!(saved.service_tier, new.service_tier);
+    assert_eq!(saved.context_window, new.context_window);
+    opening.provider = Some("copilot".into());
+    let error = test.client.rpc(None, opening).await.unwrap_err();
+    assert!(format!("{error:#}").contains("conflicts with the existing"));
+    test.shutdown().await
 }
 
 #[tokio::test]
@@ -319,6 +360,36 @@ async fn discussion_status_tracks_the_live_followup_and_hides_context_by_default
     test.client.release(id, &followup).await?;
     settled(&test.store, id, 2).await?;
     test.client.release(&test.session, &hold).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn session_picker_can_restore_an_archived_discussion() -> Result<()> {
+    let InlineDiscussion {
+        mut test,
+        hold,
+        id,
+        scope,
+    } = inline_discussion().await?;
+    test.client.release(&test.session, &hold).await?;
+    test.client
+        .rpc(Some(&id), ArchiveThread::Discussion {})
+        .await?;
+    for archived in [false, true] {
+        let saved = test
+            .client
+            .rpc(
+                None,
+                ArchiveSession {
+                    session_id: id.clone(),
+                    archived,
+                },
+            )
+            .await?;
+        assert_eq!(saved.archived, archived);
+        let links = test.client.rpc(None, ListThreads(scope.clone())).await?;
+        assert_eq!(links.is_empty(), archived);
+    }
     test.shutdown().await
 }
 

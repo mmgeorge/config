@@ -19,11 +19,12 @@ end
 
 ---Edit saved defaults without creating, resuming, or registering a Harness session.
 ---@param host table
-function M.open(host)
+---@param source? {workspace: string, provider?: string, on_model_change: fun()}
+function M.open(host, source)
   sequence = sequence + 1
   local revision = sequence
-  local provider = config.options.harness.provider
-  local workspace = vim.fn.getcwd()
+  local provider = source and source.provider or config.options.harness.provider
+  local workspace = source and source.workspace or vim.fn.getcwd()
   local function current()
     return revision == sequence and vim.api.nvim_win_is_valid(host.control_win)
       and vim.api.nvim_win_get_tabpage(host.control_win) == vim.api.nvim_get_current_tabpage()
@@ -96,6 +97,7 @@ function M.open(host)
               if params.ask_model then selected.ask_model = vim.deepcopy(params.ask_model) end
               state.session = selected
               sync()
+              if source and patch.provider_settings then source.on_model_change() end
             end
             completed(save_failure == nil)
           end)

@@ -548,6 +548,96 @@ T["standalone diff discussion displays provider settings without starting a sess
   host:expect_no_request(require("forge.rpc").thread_open)
 end
 
+T["standalone discussion uses provider defaults when the host omits the workspace preview"] = function()
+  local _, editor, request, title = standalone_discussion()
+  request:reply({ selected_provider = "mock", provider = { model = "first", effort = "low" },
+    model_catalog = { models = { { id = "first", label = "First" } } } })
+  eq(vim.endswith(title(), "First low ─"), true)
+  eq(editor.target.selection_changed, nil)
+end
+
+T["discussion effort keys follow the Harness jumplist and typed commands update the draft"] = function()
+  local host, editor, request, title = standalone_discussion()
+  local rpc = require("forge.rpc")
+  local prompt = require("forge.shared.prompt")
+  local first = { model = "first", effort = "low", service_tier = "default" }
+  local second = { model = "second", effort = "high", service_tier = "fast", context_window = "large" }
+  local models = {
+    { id = "first", label = "First", reasoning = { "low", "high" } },
+    { id = "second", label = "Second", reasoning = { "low", "high" },
+      service_tiers = { "fast" }, context_window = { { id = "small" }, { id = "large" } } },
+  }
+  request:reply({ selected_provider = "mock", model_catalog = { initial_model = first, models = models,
+    capability = { model_selection = true, effort_selection = true, fast_mode = true } } })
+  host:respond(rpc.provider_model_jumplist_get, { first, second })
+  keymap.invoke("<M-.>", { buffer = editor.buffer })
+  eq(prompt.selection(editor), second)
+  eq(vim.endswith(title(), "Second high ─"), true)
+  keymap.invoke("<M-.>", { buffer = editor.buffer })
+  eq(prompt.selection(editor), second)
+  keymap.invoke("<M-,>", { buffer = editor.buffer })
+  eq(prompt.selection(editor).model, "first")
+  local function command(line)
+    eq(prompt.supports_command(editor, line), true)
+    vim.api.nvim_set_current_line(line)
+    eq(prompt.dispatch_command(editor), true)
+    eq(vim.api.nvim_get_current_line(), "")
+  end
+  command("/model Second high")
+  command("/effort low")
+  command("/fast")
+  eq(vim.endswith(title(), "Second low ─"), true)
+  eq(prompt.selection(editor).service_tier, "fast")
+  host:expect_no_request(rpc.thread_open)
+end
+
+T["standalone config refreshes the draft without targeting a chat"] = function()
+  local host, editor, request, title = standalone_discussion()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.views.picker"), "present_from_prompt", function(_, show) show() end)
+  local source
+  stub(require("forge.views.harness.global_settings"), "open", function(_, target) source = target end)
+  request:reply({ selected_provider = "mock", model_catalog = { models = {}, initial_model = {
+    model = "first", effort = "high", service_tier = "default",
+  } } })
+  vim.api.nvim_set_current_line("/config")
+  keymap.invoke("<CR>", { buffer = editor.buffer })
+  eq(source.provider, "mock")
+  eq(source.workspace, request.spec.params.workspace)
+  source.on_model_change()
+  host:take(require("forge.rpc").settings_get):reply({ selected_provider = "mock", model_catalog = {
+    models = { { id = "second", label = "Second", is_default = true } },
+    initial_model = { model = "default", effort = "low", service_tier = "default" },
+  } })
+  eq(vim.endswith(title(), "Second low ─"), true)
+end
+
+T["standalone provider choice owns the catalog and the first send"] = function()
+  local host, editor, request, title = standalone_discussion()
+  local rpc = require("forge.rpc")
+  local picker = require("forge.views.picker")
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
+  stub(picker, "present_from_prompt", function(_, show) show() end)
+  local choices
+  stub(picker, "open", function(spec) choices = spec end)
+  vim.api.nvim_set_current_line("/provider")
+  eq(require("forge.shared.prompt").dispatch_command(editor), true)
+  eq(choices.page_list[1].title, "Select Harness")
+  choices.on_confirm({ option = { value = "fixture_beta" } })
+  local next_catalog = host:take(rpc.settings_get)
+  eq(next_catalog.spec.params.provider, "fixture_beta")
+  next_catalog:reply({ selected_provider = "fixture_beta", model_catalog = {
+    initial_model = { model = "second", effort = "high", service_tier = "default" },
+    models = { { id = "second", label = "Second" } },
+  } })
+  request:reply({ selected_provider = "mock", model_catalog = { models = {} } })
+  eq(vim.endswith(title(), "Second high ─"), true)
+  vim.api.nvim_set_current_line("Explain this change")
+  keymap.invoke("<C-s>", { buffer = editor.buffer })
+  eq(host:take(rpc.thread_open).spec.params.provider, "fixture_beta")
+end
+
 T["a delayed discussion catalog labels an explicit model without overriding it"] = function()
   local _, editor, request, title = standalone_discussion()
   local prompt = require("forge.shared.prompt")

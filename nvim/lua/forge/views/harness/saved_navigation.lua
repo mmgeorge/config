@@ -50,7 +50,8 @@ end
 ---@param block_id string
 ---@return integer?
 local function message_row(transcript, block_id)
-  if not transcript.sequence.node[block_id] then return end
+  local node = transcript.sequence.node[block_id]
+  if not node or node.entry.row_count == 0 then return end
   local _, row = transcript.sequence:position(block_id)
   return replica.physical_row(transcript, row) + 1
 end
@@ -126,7 +127,12 @@ function M.open_message(address, source_window)
   local function focus_row(window, row)
     vim.api.nvim_set_current_win(window)
     vim.api.nvim_win_set_cursor(window, { row, 0 })
-    vim.cmd("normal! zv")
+    vim.cmd("normal! zvzz")
+  end
+  local exchange_block = address.target and address.exchange_id .. ":" .. address.target
+  local function target_row(transcript, block_id)
+    -- A queued exchange may have an opening but no activity heading yet.
+    return exchange_block and message_row(transcript, exchange_block) or message_row(transcript, block_id)
   end
   local missing = "The discussion message is missing from the timeline"
   local function show_live(state, block_id)
@@ -141,17 +147,20 @@ function M.open_message(address, source_window)
     local function show()
       local opened = get_destination()
       if not opened then return end
-      local row = message_row(presentation.transcript, block_id)
+      local row = target_row(presentation.transcript, block_id)
       if row then focus_row(opened.window, row) else failed(missing) end
+    end
+    if presentation.ready and presentation.timeline_key == "main"
+      and target_row(presentation.transcript, block_id) then
+      show()
+      return
     end
     presentation.when_rendered(function(rendered)
       if not rendered then return end
       vim.schedule(function()
         if not get_destination() then return end
-        if message_row(presentation.transcript, block_id) then
+        if presentation.timeline_key == "main" and target_row(presentation.transcript, block_id) then
           show()
-        elseif presentation.timeline_key == "main" then
-          presentation.sync(show)
         else
           presentation.select_agent(nil, function(failure, superseded)
             if not failure and not superseded and get_destination() then presentation.sync(show) end
@@ -165,7 +174,7 @@ function M.open_message(address, source_window)
     if type(block_id) ~= "string" then failed(missing) return end
     local function show(view, failure)
       if failure or not view then failed(failure or "Could not open the saved transcript") return end
-      local row = message_row(view.transcript, block_id)
+      local row = target_row(view.transcript, block_id)
       if not row then
         if not view.destination then saved_transcript.release(view) end
         failed(missing)
@@ -192,6 +201,12 @@ function M.open_message(address, source_window)
   local live = session.harness_by_id[address.session_id]
   local destination = live_destination(live)
   local function resolve_message(done)
+    -- Live openings and activity headings have stable exchange identities even
+    -- before the saved transcript has a response stream.
+    if exchange_block then
+      done(address.exchange_id .. ":prompt")
+      return
+    end
     rpc.session.transcript_get(address.session_id, {
       width = require("forge.width").capture(source_window), focus = focus,
     }, function(result, failure)

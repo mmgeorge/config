@@ -30,6 +30,9 @@ impl RpcRequest for ArchiveThread {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenThread {
+    /// Select the provider for a new standalone discussion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub fork_session_id: uuid::Uuid,
     pub source_label: String,
     pub reservation: Reservation,

@@ -3,7 +3,8 @@
 use super::*;
 use crate::exchange::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
-    CommandOutcome, CommandRequest, CommandResult, ExecuteCommandError, InputControl, StopForeground,
+    CommandOutcome, CommandRequest, CommandResult, ExecuteCommandError, InputControl,
+    StopForeground,
 };
 
 /// Recognize supported root cancellation aliases at the transport boundary.

@@ -246,6 +246,12 @@ pub struct ThreadLink {
     effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_model: Option<String>,
 }
 
 /// Carries the display messages of one saved exchange and their timeline identities.
@@ -512,7 +518,10 @@ pub fn thread_list(
                     json_extract(child.settings, '$.applied.model'),
                     json_extract(child.settings, '$.applied.effort'),
                     json_extract(child.settings, '$.applied.service_tier'),
-                    json_extract(child.settings, '$.applied.access.write_access') = 'off'
+                    json_extract(child.settings, '$.applied.access.write_access') = 'off',
+                    json_extract(child.settings, '$.applied.context_window'),
+                    json_extract(child.settings, '$.applied.model_label'),
+                    json_extract(child.settings, '$.applied.resolved_model')
              FROM thread JOIN session AS child ON child.id = thread.fork_session_id
              LEFT JOIN session AS parent ON parent.id = child.parent_id
              WHERE thread.source_kind = ?1 AND thread.source_scope = ?2 AND child.deleted = 0
@@ -552,6 +561,9 @@ pub fn thread_list(
             effort: row.get(8)?,
             service_tier: row.get(9)?,
             read_only: row.get(10)?,
+            context_window: row.get(11)?,
+            model_label: row.get(12)?,
+            resolved_model: row.get(13)?,
         });
     }
     Ok(links)

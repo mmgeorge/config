@@ -115,7 +115,7 @@ Read resolved settings and the available catalogs/layers.
 - **Context:** Shared service with explicit evaluation context.
 - **Input:** `workspace`: optional path string, used only without explicit session context and defaulting to the initialized workspace. With a session, its workspace and session layer are used. Returns the settings snapshot plus `catalog`, `layers` (`global`, `workspace`, `session`), and `application` status.
 - **Result and effects:** Returns effective settings, catalogs, layer settings, and application status.
-- **Defaults queries:** Optional `provider` selects provider-local defaults and is returned as `selected_provider`. Without a session, `include_models: true` also returns `model_catalog: { models, capability }`, queried with workspace context only. This does not create or resume a session. Use `layers.global` to edit global defaults without copying workspace overrides into them.
+- **Defaults queries** use the optional `provider` to select provider-local defaults and return it as `selected_provider`. Without a session, `include_models: true` returns `model_catalog: { models, capability, initial_model }`. The preview uses the new session's model, thinking level, speed and optional label and context window for this workspace. Discovery creates no session. Use `layers.global` to edit global defaults without copying workspace overrides into them.
 - **Boundary:** Global, workspace, and session layers are distinct.
 - **Inspected source:** [`nvim/rust/forge/crates/forge-harness/src/service.rs`](../../../rust/forge/crates/forge-harness/src/service/shared.rs).
 

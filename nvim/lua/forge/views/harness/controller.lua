@@ -341,29 +341,10 @@ local function set_composer_text(buf, text, attachments, placement)
 end
 
 ---@param state ForgeHarnessPresentationState
----@return string text
----@return string tier
 local function root_model_status(state)
-  local active_session = assert(state.session)
-  local configured_model = active_session.model or config.options.harness.model
-  local confirmed_model = type(active_session.resolved_model) == "string" and active_session.resolved_model or nil
-  local model_catalog = state.model_provider == active_session.provider and state.model_list or nil
-  local displayed_model = confirmed_model or configured_model
-  local saved_label = displayed_model == active_session.model and type(active_session.model_label) == "string"
-    and active_session.model_label or nil
-  local selected = selected_settings(state)
-  if selected.model ~= configured_model then displayed_model, saved_label = selected.model, nil end
-  -- The thinking field names the level the provider uses, the name the model picker gives it.
-  local thinking_model = selected.model == "default" and configured_model == "default" and confirmed_model or selected.model
-  local description = require("forge.render.harness.model_status").describe(
-    model_catalog, displayed_model, selected.effort, saved_label, thinking_model)
-  local tier = selected.service_tier
-  -- Selected values that differ from the applied ones and wait for existing work carry the marker;
-  -- an idle change shows its value at once, while the host validates and applies it.
-  local waiting = selected.waiting and (selected.model ~= configured_model
-    or selected.effort ~= applied_setting(state, "effort")
-    or tier ~= applied_setting(state, "service_tier"))
-  return description .. (waiting and "*" or ""), tier
+  local active = assert(state.session)
+  local catalog = state.model_provider == active.provider and state.model_list or nil
+  return require("forge.render.harness.model_status").selection(active, selected_settings(state), catalog)
 end
 
 ---Format the session's selected model, including pending effort changes.
@@ -3152,52 +3133,17 @@ function M.change_effort(direction, state)
   end
   local function step(model_list, entries)
     if not current_session() then return end
-    local selected = selected_settings(state)
-    local model = options.find(model_list, selected.model == "default" and state.session.resolved_model or selected.model)
-    if not model then return end
-    local current = options.thinking(model, selected.effort)
-    local context = options.context_id(model, selected.context_window)
-    local target = jumplist.adjacent(entries, {
-      model = model.id, effort = current, service_tier = selected.service_tier, context_window = context,
-    }, direction)
-    local destination = model
-    local effort
-    if target then
-      local target_model = options.find(model_list, target.model)
-      if not target_model or (target.effort ~= "default" and not vim.tbl_contains(target_model.reasoning or {}, target.effort)) then
-        notifications.error(("Unavailable jumplist entry: %s %s"):format(target.model, target.effort), "Harness effort")
-        return
-      end
-      destination = target_model
-      effort = target.effort
-    else
-      effort = options.step_thinking(model, current, direction)
-    end
-    local tier = target and target.service_tier or selected.service_tier
-    local target_context = target and target.context_window
-    if target_context and not vim.tbl_contains(options.context_ids(destination), target_context) then
-      notifications.error(("Model %s no longer supports context %s"):format(destination.id, target_context), "Harness context")
-      return
-    end
-    local destination_context = target_context or options.context_id(destination, selected.context_window)
-    if not effort or destination.id == model.id and effort == current and tier == selected.service_tier
-      and destination_context == context then return end
+    local destination, source = jumplist.step(model_list, entries, selected_settings(state), direction,
+      state.capability or {}, state.session.resolved_model)
+    if not destination or not source then return end
     local previous = state.effort_preview
     if previous and (previous.session_id ~= session_id or previous.provider ~= provider
         or previous.generation ~= generation or previous.runtime_epoch ~= runtime_epoch) then previous = nil end
-    local base = previous and previous.base or { model = model.id, effort = current, context_window = context }
-    local base_tier = previous and previous.base_tier or selected.service_tier
-    if target and not vim.tbl_contains(options.speeds(destination, state.capability or {}), tier) then
-      notifications.error(("Model %s no longer supports %s speed"):format(destination.id, tier), "Harness speed")
-      return
-    end
-    local change = { effort = effort }
-    if destination.id ~= base.model or tier ~= base_tier then change.service_tier = tier end
-    if destination.id ~= base.model then
-      change.model = destination.id
-    end
-    if change.model or destination_context ~= base.context_window then change.context_window = destination_context or vim.NIL end
-    local preview = { change = change, base = base, base_tier = base_tier,
+    local base = previous and previous.base or source
+    local base_tier = base.service_tier
+    local effort, tier = destination.effort, destination.service_tier
+    local change = jumplist.change(base, destination)
+    local preview = { change = change, base = base,
       session_id = session_id, provider = provider, generation = generation, runtime_epoch = runtime_epoch }
     state.effort_preview = (change.model or effort ~= base.effort or tier ~= base_tier or change.context_window) and preview or nil
     M.with_state(state, M.refresh_winbar)
@@ -3351,14 +3297,14 @@ function M.select_model(on_confirm)
     if not is_current() then return end
     loading = false
     local state = harness_state()
+    local selected = M.prompt_selection(state)
     model_picker.open({
       host = picker_host(state),
       model_list = model_list,
       provider = provider,
-      capability = state.capability, current_speed = selected_setting(state, "service_tier"),
+      capability = state.capability, current_speed = selected.service_tier,
       is_current = is_current,
-      current_model = selected_setting(state, "model") == "default" and state.session.resolved_model
-        or selected_setting(state, "model"),
+      current_model = selected.model, selection = selected,
       on_confirm = on_confirm,
     })
   end
@@ -3467,6 +3413,23 @@ function M.open_instruction_picker()
   })
 end
 
+---Use the same provider choices for a live chat and an unsent standalone prompt.
+function M.choose_provider(host, current, choose)
+  local option_list = {}
+  local provider_map = client.provider_map()
+  for _, provider in ipairs(require("forge.views.harness.model_options").providers()) do
+    local provider_config = provider_map[provider]
+    option_list[#option_list + 1] = {
+      id = provider,
+      label = provider_config.label,
+      detail = (provider_config.detail or provider_config.label) .. (provider == current and " (current)" or ""),
+      value = provider,
+    }
+  end
+  table.sort(option_list, function(left, right) return left.label < right.label end)
+  open_choice_picker(nil, "Select Harness", nil, option_list, choose, { host = host })
+end
+
 function M.select_provider()
   local state = harness_state()
   local harness = require("forge.views.harness")
@@ -3483,19 +3446,7 @@ function M.select_provider()
     return session.harness == state and state.session and state.session.id == source_session_id
   end
   local current = state.session and state.session.provider or config.options.harness.provider
-  local option_list = {}
-  local provider_map = client.provider_map()
-  for _, provider in ipairs(require("forge.views.harness.model_options").providers()) do
-    local provider_config = provider_map[provider]
-    option_list[#option_list + 1] = {
-      id = provider,
-      label = provider_config.label,
-      detail = (provider_config.detail or provider_config.label) .. (provider == current and " (current)" or ""),
-      value = provider,
-    }
-  end
-  table.sort(option_list, function(left, right) return left.label < right.label end)
-  open_choice_picker(state, "Select Harness", nil, option_list,
+  M.choose_provider(picker_host(state), current,
     function(provider)
       if provider == current or not current_source() then return end
       local function destination_picker()

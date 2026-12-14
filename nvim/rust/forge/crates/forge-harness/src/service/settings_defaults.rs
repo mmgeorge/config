@@ -76,6 +76,7 @@ pub(super) async fn catalog(
     registry: &SessionControllerRegistry,
     provider: &str,
     workspace: &str,
+    initial_model: crate::settings::InitialModel,
 ) -> Result<ModelCatalog> {
     let adapter = workspace_adapter(registry, provider)?;
     let mut capability = adapter.descriptor().capability.clone();
@@ -91,13 +92,6 @@ pub(super) async fn catalog(
     let models = result??;
     cleanup??;
     capability.effort_selection &= models.iter().any(|model| !model.reasoning.is_empty());
-    let root = Path::new(&registry.initialize.data_root);
-    let initial_model = crate::settings::SettingsStore::read_only(root)?.initial_model(
-        workspace,
-        provider,
-        registry.initialize.model.clone(),
-        registry.initialize.effort.clone(),
-    )?;
     Ok(ModelCatalog {
         models,
         capability,

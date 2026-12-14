@@ -107,7 +107,7 @@ function M.open(target, question, save, harness, options)
           and sent and sent.text == draft.text and vim.deep_equal(sent.attachments, draft.attachments) then
           popup.close(win, vim.api.nvim_get_current_win() == win)
         end
-      end, selection)
+      end, selection, model.editor.target.selected_provider)
       return
     end
     if vim.trim(draft.text) == "" and #draft.attachments == 0 then popup.close(win) return end
@@ -150,7 +150,10 @@ function M.open(target, question, save, harness, options)
     vim.keymap.set({ "n", "i" }, key, function() finish(true) end, { buffer = buf,
       desc = discussion and "Send discussion prompt and close" or confirm_label })
   end
-  if not discussion then
+  if discussion then
+    vim.keymap.set("n", "<CR>", function() prompt.dispatch_command(model.editor) end,
+      { buffer = buf, desc = "Run a discussion prompt command" })
+  else
     vim.keymap.set("n", "<CR>", function() finish(options.plain == true or options.session_model == true) end, { buffer = buf,
       desc = (options.plain or options.session_model) and confirm_label or "Keep draft in plan review" })
   end

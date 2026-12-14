@@ -3637,7 +3637,7 @@ state.session = source_session
 state.pending_steer = { { prompt = 'pending' } }
 assert(not harness.provider_switch_available())
 end
-local function session_tabs()
+local function session_tabs(transcript_blocks)
   require("forge.infra.config").setup({})
   require("forge.infra.highlights").setup()
 
@@ -3727,7 +3727,9 @@ local function session_tabs()
       -- The host reports a deleted session's documents with its generic request failure code.
       vim.schedule(function() request:fail("session not found", { code = "request_failed" }) end)
     elseif params.operation == "open" then
-      reply(request, { transcript = document_snapshot(params.document, session_id .. " transcript"),
+      local transcript = document_snapshot(params.document, session_id .. " transcript")
+      if transcript_blocks then transcript.block = vim.deepcopy(transcript_blocks) end
+      reply(request, { transcript = transcript,
         status = document_snapshot(params.document .. ":status", "Waiting") })
     elseif params.operation == "background_terminals" then
       reply(request, { supported = false })
@@ -3780,6 +3782,38 @@ local function session_tabs()
     termination = termination,
     controller = controller, session = session, picker = picker, host = host,
   }
+end
+
+T["discussion jumps focus the exact prompt and its working heading on resume and reuse"] = function()
+  local function block(id, text)
+    return { id = id, text = { text }, metadata = { target = {}, decoration = {}, editable_region = {},
+      transcript_exchange = id:match("^%d+") } }
+  end
+  local tabs = session_tabs({
+    block("10:prompt", "Same question"), block("10:summary", "Thought 2s"),
+    block("11:prompt", "Same question"), block("11:summary", "Working 2s"), block("11:tool", "Running"),
+  })
+  local source = vim.api.nvim_get_current_win()
+  local rpc = require("forge.rpc")
+  local card = {}
+  require("forge.shared.inline_thread").present(card, {
+    { exchange_id = "10", prompt = "Same question", prompt_stream_id = "a" },
+    { exchange_id = "11", prompt = "Same question", prompt_stream_id = "b", active_state = "running" },
+  }, "thread")
+  local function jump(message, row)
+    vim.api.nvim_set_current_win(source)
+    require("forge.views.harness.saved_navigation").open_message(assert(message), source)
+    wait_until(function()
+      local state = tabs.session.harness_by_id.thread
+      return state and vim.api.nvim_get_current_win() == state.transcript_win
+    end, "thread navigation did not focus the transcript")
+    tabs.failures:assert_none()
+    eq(vim.api.nvim_win_get_cursor(0)[1], row)
+  end
+  jump(card.replies[1].message, 3)
+  jump(card.replies[2].message, 4)
+  jump(card.message, 1)
+  tabs.host:expect_no_request(rpc.session.transcript_get)
 end
 
 T["session_picker_tabs"] = function()

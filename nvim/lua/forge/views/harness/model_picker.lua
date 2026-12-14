@@ -128,6 +128,7 @@ end
 ---@field provider string
 ---@field current_model? string
 ---@field current_speed? string
+---@field selection? ForgePromptModelSelection
 ---@field capability? table Provider capabilities used to filter advertised service tiers.
 ---@field hide_context? boolean
 ---@field is_current? fun(): boolean
@@ -140,6 +141,14 @@ end
 ---@param pinned_id_set table<string, boolean>
 local function show(options, owner, pinned_id_set)
   local source_model_list = vim.deepcopy(options.model_list)
+  local selected = options.selection
+  if selected then
+    local model = model_options.find(source_model_list, selected.model)
+    if model then
+      model.selected_reasoning = model_options.thinking(model, selected.effort)
+      model.selected_context_window = selected.context_window
+    end
+  end
   if options.hide_context then
     for _, model in ipairs(source_model_list) do
       model.context_window, model.observed_context_token_limit = nil, nil

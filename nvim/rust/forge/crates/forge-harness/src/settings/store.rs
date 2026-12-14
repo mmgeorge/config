@@ -561,6 +561,8 @@ pub struct InitialModel {
     pub model_label: Option<String>,
     pub effort: String,
     pub service_tier: crate::provider::ServiceTier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<String>,
 }
 
 impl InitialModel {
@@ -576,16 +578,16 @@ impl InitialModel {
                 model_label: None,
                 effort,
                 service_tier: Default::default(),
+                context_window: None,
             };
         };
+        let setting = saved.model_setting.get(&saved.model);
         Self {
             model: saved.model.clone(),
-            model_label: saved
-                .model_setting
-                .get(&saved.model)
-                .and_then(|setting| setting.label.clone()),
+            model_label: setting.and_then(|setting| setting.label.clone()),
             effort: saved.effort.clone(),
             service_tier: saved.service_tier,
+            context_window: setting.and_then(|setting| setting.context_window.clone()),
         }
     }
 
@@ -603,6 +605,9 @@ impl InitialModel {
         }
         if let Some(tier) = defaults.service_tier {
             self.service_tier = tier.context("saved service tier cannot be null")?;
+        }
+        if let Some(window) = &defaults.context_window {
+            self.context_window.clone_from(window);
         }
         Ok(())
     }
@@ -660,6 +665,7 @@ impl SettingsSnapshot {
             model_label: session.model_label.clone(),
             effort: session.effort.clone(),
             service_tier: session.service_tier,
+            context_window: session.context_window.clone(),
         };
         selection.apply(defaults)?;
         if matches!(defaults.model, Some(Some(_))) {
@@ -667,9 +673,7 @@ impl SettingsSnapshot {
         }
         session.effort = selection.effort;
         session.service_tier = selection.service_tier;
-        if let Some(window) = &defaults.context_window {
-            session.context_window.clone_from(window);
-        }
+        session.context_window = selection.context_window;
         if let Some(executor) = defaults.plan_executor.clone() {
             session.plan_executor = executor.context("saved plan executor cannot be null")?;
         }
@@ -1048,13 +1052,13 @@ impl SettingsStore {
         &self,
         workspace: &str,
         provider: &str,
+        settings: &SettingsSnapshot,
         model: String,
         effort: String,
     ) -> Result<InitialModel> {
         let saved =
             crate::storage::preferences::load_preference(&self.connection, workspace, provider)?;
         let mut selection = InitialModel::inherit(model, effort, saved.as_ref());
-        let settings = self.get(workspace, "", provider)?;
         if let Some(defaults) = settings.applicable_defaults(saved.as_ref()) {
             selection.apply(defaults)?;
         }

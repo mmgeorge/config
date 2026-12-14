@@ -251,7 +251,7 @@ diff. Saved new files appear under **Unstaged changes**.
 | `z n` | Name a new active stash |
 | `z a` | Apply the stash under the cursor and keep it |
 | `zp` | Pop the stash under the cursor |
-| `J` | Confirm and drop the stash under the cursor or the highlighted stash headings |
+| `J` | Archive an agent thread, or confirm and drop the selected stashes on stash headings |
 | `j` | Use Discard to drop the stash under the cursor or a selection of stash headings after confirmation |
 | `z u` | Move a file, hunk, or Visual selection from an unfolded stash into the checkout |
 
@@ -271,7 +271,8 @@ a discussion. The first `Ctrl-S` sends the question and its captured
 diff excerpt to a discussion linked to the chat that was active when the
 composer opened. The discussion forks that chat's latest usable checkpoint
 or starts with fresh context on the same provider if there is none. Without an
-active chat, it starts a standalone discussion on the configured provider.
+active chat, it uses the same workspace settings as `/new`. Use `/provider`
+to choose another provider before sending the first message.
 `Ctrl-S` closes the composer after Harness accepts the prompt. If sending fails,
 the draft stays open. Press `A` again to continue the discussion or `Esc` to
 dismiss a draft. Press `C` on a diff
@@ -279,6 +280,13 @@ selection to queue a request for changes under the `/active` session's permissio
 On a discussion card, `C` uses the `/active` session if one is selected. Otherwise,
 sending enables workspace writes in the discussion's own session and queues the
 request there without changing its approval mode.
+
+Press `J` anywhere on an agent-only card, including a folded heading or reply,
+to stop its active turn and archive its session. This works in Status, Plan
+Review and PR Review. Archiving a question leaves the originating chat alone.
+On a standalone change request, `J` archives the receiving chat and stops only
+the turn for that request. Other cards from the archived session disappear too.
+Use `/sessions`, then `Ctrl-A` and `A`, to restore the session and its cards.
 
 Restored discussions start collapsed. Press `Tab` on a card to load its
 questions and answers, or `A` to continue the discussion. Select text in a card
@@ -368,7 +376,7 @@ Review drafts stay local until you submit. Nothing reaches GitHub while you writ
 | Key | Where | Action |
 | --- | --- | --- |
 | `C` | Review | Open the composer on the selected diff rows, a saved draft card, or a published thread. Saving stores the comment or reply as a draft. |
-| `J` | Review | Delete the saved draft card under the cursor. Published comments are not affected. |
+| `J` | Review | Archive an agent-only thread or delete the selected review draft. Walkthroughs and published comments stay in place. |
 | `<C-s>`, `:w` | Review | Save the review summary locally. |
 | `<C-s>`, `J` | Overview | Save or delete your published GitHub comment. PR title, description, and reviewers stay editable. |
 | Reply action | Overview | Switch to Review and open the composer at the published thread. |
@@ -1170,7 +1178,8 @@ within their own section, including in search results. The **Active** and
 **Inactive** headings align with **Activity**.
 Press `A` to archive a session. `Ctrl-A` switches between unarchived sessions and
 **Select Session · Archived** in either scope. Press `A` in the archived view to
-unarchive a session. Archive membership only affects this picker.
+unarchive a session. Archived sessions keep their history and their agent-only
+cards stay hidden in comparison views until you unarchive them.
 A list taller than the picker scrolls with the highlighted row, and the
 picker's bottom border then reads, for example, `Rows 1–7 of 16`, as every Forge picker
 does when its rows do not fit. The picker highlights the current session when it appears in the list.
@@ -1859,12 +1868,17 @@ reports the main model's context window, the Main threshold offers only values b
 A Background settings failure disables only the Background rows.
 Inline discussion composers opened with `A` show **Read-only** on the left
 when writes are off and the selected model and thinking level on the right.
-The thread header identifies the source. Use the model and thinking shortcuts in
-the composer, or type `/model` on its own line. `/fast` and `/ultrafast` toggle
-supported speeds for the discussion. The first send copies the originating
+The thread header identifies the source. Use `/model`, `/effort`, or `/skills`
+in the composer. You can also type a choice, such as `/effort high`.
+`M-,` and `M-.` follow the provider jumplist, including its speed and context
+settings. `/fast` and `/ultrafast` toggle supported speeds for the discussion.
+The first send copies the originating
 conversation through its latest usable committed checkpoint, or starts fresh on
 the same provider if there is no usable checkpoint. Without an originating
-chat, the first send opens a fresh conversation on the configured provider.
+chat, the composer starts with the workspace settings for `/new`. Use
+`/provider` before the first send to choose another provider. In a new
+standalone prompt, `/config` edits global defaults for that provider. Replies and
+forks keep the provider that owns their conversation.
 Sent discussions appear in `/sessions` under names based on where they started,
 whether or not Forge copied a conversation. Status uses `diff@parquet.ts:2-3`.
 Plan Review uses names such as `plan@overview:4-6`, `plan@flow:12-15`, and

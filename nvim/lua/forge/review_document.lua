@@ -1987,7 +1987,7 @@ function M.open(options)
           if not M.save_comment(state, "save") then M.save(state) end
         end,
         delete = function()
-          if state.discussion_cards and state.discussion_cards.archive_at_cursor(state.window) then return end
+          if state.discussion_cards and state.discussion_cards.archive_at_cursor(vim.api.nvim_get_current_win()) then return end
           if state.mode == "batched" then M.delete_draft(state) else M.save_comment(state, "delete") end
         end,
         viewed = function(visual) M.set_viewed_active(state, true, visual) end,

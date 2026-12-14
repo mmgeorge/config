@@ -258,11 +258,18 @@ pub(super) async fn dispatch(
                         )
                     };
                 let store = crate::storage::HistoryReader::current(&root)?;
+                let eligible = match store.load_session(&session_id)? {
+                    Some(session) if !session.background => match session.purpose {
+                        crate::session::SessionPurpose::Conversation => true,
+                        crate::session::SessionPurpose::InlineDiscussion => {
+                            method == RuntimeMethod::SessionArchiveSet
+                                && store.thread_has_opening(&session_id)?
+                        }
+                    },
+                    _ => false,
+                };
                 ensure!(
-                    store.load_session(&session_id)?.is_some_and(|session| {
-                        !session.background
-                            && session.purpose == crate::session::SessionPurpose::Conversation
-                    }),
+                    eligible,
                     "session to {operation} does not exist or is not a conversation"
                 );
                 preference.set(&root, &session_id, included)?;
@@ -313,6 +320,39 @@ async fn archive_thread(
     Ok(SessionArchive { archived: true })
 }
 
+impl InitializeRequest {
+    fn model_defaults(&self, provider: &str) -> (String, String) {
+        if provider == self.provider.kind.as_str() {
+            (self.model.clone(), self.effort.clone())
+        } else {
+            ("default".into(), "default".into())
+        }
+    }
+}
+
+/// Apply the same provider and model defaults to fresh chats and standalone discussions.
+fn new_session_request(
+    registry: &SessionControllerRegistry,
+    provider: Option<&str>,
+    workspace: Option<&str>,
+) -> Result<InitializeRequest> {
+    let mut initialize = registry.initialize.clone();
+    initialize.session_id = None;
+    if let Some(workspace) = workspace {
+        initialize.workspace = workspace.to_owned();
+    }
+    if let Some(provider) = provider {
+        let launch = registry.runtime.provider_launch(provider)?;
+        ensure!(
+            registry.runtime.providers.resolve(&launch.kind)?.selectable,
+            "provider is not selectable"
+        );
+        (initialize.model, initialize.effort) = initialize.model_defaults(launch.kind.as_str());
+        initialize.provider = launch;
+    }
+    Ok(initialize)
+}
+
 /// Reserve a discussion or reopen the owner of the matching persisted reservation.
 async fn open_thread(
     registry: Arc<SessionControllerRegistry>,
@@ -321,6 +361,10 @@ async fn open_thread(
     message_sink: &MessageSender,
 ) -> Result<()> {
     let opening: OpenThread = request.decode_params()?;
+    ensure!(
+        origin_session_id.is_none() || opening.provider.is_none(),
+        "a discussion fork inherits its source provider"
+    );
     ensure!(
         !opening.source_label.trim().is_empty(),
         "missing discussion source label"
@@ -335,6 +379,10 @@ async fn open_thread(
         if let Some(child) = &existing {
             ensure!(
                 child.purpose == crate::session::SessionPurpose::InlineDiscussion
+                    && opening
+                        .provider
+                        .as_ref()
+                        .is_none_or(|provider| provider == &child.provider)
                     && store.thread_matches_reservation(
                         &fork_session_id,
                         origin_session_id.as_deref(),
@@ -371,7 +419,13 @@ async fn open_thread(
         drop(admission);
         gate.wait().await?;
     } else {
-        let initialize = registry.initialize.clone();
+        let workspace = match &opening.reservation.scope {
+            crate::protocol::thread::SourceScope::Status { workspace, .. } => {
+                Some(workspace.as_str())
+            }
+            _ => None,
+        };
+        let initialize = new_session_request(&registry, opening.provider.as_deref(), workspace)?;
         let runtime = Arc::clone(&registry.runtime);
         let broker = tokio::task::spawn_blocking(move || {
             HarnessBroker::initialize_inline_discussion(
@@ -531,8 +585,11 @@ async fn settings(
                 session_id.is_none(),
                 "defaults catalog does not accept a session"
             );
+            let (model, effort) = registry.initialize.model_defaults(provider);
+            let initial =
+                settings.initial_model(&workspace, provider, &value.settings, model, effort)?;
             value.model_catalog =
-                Some(settings_defaults::catalog(&registry, provider, &workspace).await?);
+                Some(settings_defaults::catalog(&registry, provider, &workspace, initial).await?);
         }
         if query.include_skills {
             ensure!(
@@ -1104,17 +1161,11 @@ pub(super) async fn create_session(
     let inherited = source
         .as_ref()
         .filter(|source| selected.is_none_or(|provider| provider == source.provider));
-    let launch = selected
-        .filter(|_| inherited.is_none())
-        .map(|provider| {
-            let launch = registry.runtime.provider_launch(provider)?;
-            ensure!(
-                registry.runtime.providers.resolve(&launch.kind)?.selectable,
-                "provider is not selectable"
-            );
-            Ok(launch)
-        })
-        .transpose()?;
+    let mut initialize = new_session_request(
+        &registry,
+        selected.filter(|_| inherited.is_none()),
+        workspace,
+    )?;
     // Validate before allocating a session or holding the source's idle permit.
     let provider = selected
         .or_else(|| source.as_ref().map(|source| source.provider.as_str()))
@@ -1138,18 +1189,6 @@ pub(super) async fn create_session(
         )
         .await;
     }
-    let mut initialize = registry.initialize.clone();
-    if let Some(workspace) = workspace {
-        initialize.workspace = workspace.to_owned();
-    }
-    if let Some(launch) = launch {
-        if launch.kind != initialize.provider.kind {
-            initialize.model = "default".into();
-            initialize.effort = "default".into();
-        }
-        initialize.provider = launch;
-    }
-    initialize.session_id = None;
     initialize.new_session_name = Some(params.name.unwrap_or_default());
     // Hold the source's idle permit through creation so no turn can start in between.
     let idle = match (&source, forking) {

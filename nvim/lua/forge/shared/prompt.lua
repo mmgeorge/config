@@ -44,6 +44,9 @@ local M = {}
 
 ---@class ForgeDiscussionPromptTarget: ForgePromptDestination
 ---@field kind "discussion"
+---@field standalone? boolean
+---@field selected_provider? string
+---@field resolved_model? string
 ---@field workspace? string
 ---@field provider? string
 ---@field selection? ForgePromptModelSelection
@@ -124,10 +127,11 @@ function M.capture_owner(editor)
   local active = state and state.session
   local session_id, provider = active and active.id, active and active.provider
   local runtime_epoch = state and state.runtime_epoch
+  local selected_provider = editor.target.selected_provider
   return function()
     local current = state and state.session
     return M.current(editor) and session_id == (current and current.id) and provider == (current and current.provider)
-      and runtime_epoch == (state and state.runtime_epoch)
+      and runtime_epoch == (state and state.runtime_epoch) and editor.target.selected_provider == selected_provider
   end
 end
 
@@ -223,15 +227,15 @@ function M.models(editor, callback)
     editor.model_waiters[#editor.model_waiters + 1] = callback
     return
   end
-  editor.model_waiters = { callback }
+  local waiting = { callback }
+  editor.model_waiters = waiting
   local current = M.capture_owner(editor)
   local function complete(models, failure)
-    local waiting = editor.model_waiters
-    editor.model_waiters = nil
+    if editor.model_waiters == waiting then editor.model_waiters = nil end
     for _, deliver in ipairs(waiting) do deliver(models, failure) end
   end
   local function receive(result, failure)
-    if not current() then complete({}) return end
+    if not current() or editor.model_waiters ~= waiting then complete({}) return end
     if failure then complete(nil, failure) return end
     local catalog = result and (result.model_catalog or result)
     if type(catalog) ~= "table" or type(catalog.models) ~= "table" then
@@ -242,12 +246,11 @@ function M.models(editor, callback)
       target.provider = target.provider or result.selected_provider
       -- The catalog previews a fresh session. A saved thread or a user choice owns its own settings.
       if not target.selection and not target.selection_changed then
-        local initial = catalog.initial_model
-        if not initial then
-          complete(nil, "The provider catalog is missing its initial model")
-          return
-        end
-        target.selection = { model = initial.model, effort = initial.effort, service_tier = initial.service_tier }
+        local initial = catalog.initial_model or result.provider or {}
+        target.selection = vim.tbl_extend("force", M.selection(editor), {
+          model = initial.model, effort = initial.effort, service_tier = initial.service_tier,
+          context_window = initial.context_window,
+        })
       end
     elseif target.kind == "profile" and result.selected_provider then
       target.provider = target.provider or result.selected_provider
@@ -381,16 +384,14 @@ local function select_model(editor)
     if not vim.api.nvim_win_is_valid(window) then return end
     local state = target.session
     local selected = M.selection(editor)
-    local options = require("forge.views.harness.model_options")
-    local model = options.find(models, selected.model)
-    if model then model.selected_reasoning = options.thinking(model, selected.effort) end
     M.open_picker(editor, function()
       require("forge.views.harness.model_picker").open({
         host = { window_list = { target.parent or window }, control_win = window },
         model_list = models,
         provider = target.provider or (state and state.session and state.session.provider),
         capability = M.capability(editor), current_model = selected.model, current_speed = selected.service_tier,
-        is_current = current, hide_context = target.kind ~= "main",
+        is_current = current, hide_context = target.kind ~= "main" and target.kind ~= "discussion",
+        selection = selected,
         on_confirm = function(selection)
           if current() then M.configure(editor, selection) end
         end,
@@ -406,6 +407,22 @@ local function change_effort(editor, direction)
     return
   end
   with_models(editor, function(models)
+    if target.kind == "discussion" and target.provider then
+      local jumplist = require("forge.views.harness.model_jumplist")
+      local current = M.capture_owner(editor)
+      begin_configuration(editor)
+      jumplist.load(target.provider, function(entries, failure)
+        if current() and failure then
+          notifications.error(failure, "Harness effort")
+        elseif current() then
+          local destination, source = jumplist.step(models, entries, M.selection(editor), direction,
+            M.capability(editor), target.resolved_model)
+          if destination and source then M.configure(editor, jumplist.change(source, destination)) end
+        end
+        settled(editor, failure ~= nil or not current())
+      end)
+      return
+    end
     local selected = M.selection(editor)
     local options = require("forge.views.harness.model_options")
     local model = options.find(models, selected.model)
@@ -432,6 +449,30 @@ function M.delete_path_or_character()
   vim.cmd.normal({ args = { '"' .. vim.v.register .. vim.v.count1 .. "x" }, bang = true })
 end
 
+---Refresh a draft after a change to its provider or the provider's defaults.
+local function refresh_defaults(editor)
+  local target = editor.target
+  if not target.selection_changed then target.selection = nil end
+  editor.model_catalog, editor.skill_catalog, editor.model_waiters = nil, nil, nil
+  if target.on_settings_changed then target.on_settings_changed() end
+  with_models(editor, function() end)
+end
+
+local function select_provider(editor)
+  local target = editor.target
+  local window = target.window or vim.fn.bufwinid(editor.buffer)
+  local current = M.capture_owner(editor)
+  M.open_picker(editor, function()
+    controller().choose_provider({ window_list = { target.parent or window }, control_win = window },
+      target.provider or require("forge.infra.config").options.harness.provider, function(provider)
+        if not current() or provider == target.provider then return end
+        target.selected_provider, target.provider = provider, provider
+        target.selection_changed = nil
+        refresh_defaults(editor)
+      end)
+  end)
+end
+
 local function register_controls(editor)
   local set, target = editor.commands, editor.target
   if not commands.action(set, "model") then
@@ -442,7 +483,20 @@ local function register_controls(editor)
   commands.register(set, "effort_up", function() change_effort(editor, 1) end)
   commands.register(set, "delete_completed_path", M.delete_path_or_character)
   commands.register(set, "help", function() keymaps.show_view_help("harness", set, "Forge prompt") end)
-  if target.kind == "profile" or target.child_id then
+  if target.kind == "discussion" and target.standalone then
+    commands.register(set, "provider", function() select_provider(editor) end)
+    commands.register(set, "config", function()
+      local current = M.capture_owner(editor)
+      M.open_picker(editor, function()
+        require("forge.views.harness.global_settings").open({
+          window_list = { target.window }, control_win = target.window,
+        }, { workspace = M.workspace(editor), provider = target.provider, on_model_change = function()
+          if current() then refresh_defaults(editor) end
+        end })
+      end)
+    end)
+  end
+  if target.kind == "profile" or target.child_id or target.kind == "discussion" then
     commands.register(set, "skills", function() open_profile_skills(editor) end)
   end
   if not (target.session and target.session.session) or target.composer then return end
@@ -517,6 +571,7 @@ end
 ---@param label string
 function M.supports_command(editor, label)
   if editor.target.composer then return true end
+  label = label:match("^(/model)%s") or label:match("^(/effort)%s") or label
   for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do
     if spec.prompt_slash == label and commands.action(editor.commands, spec.id) then return true end
   end
@@ -557,6 +612,7 @@ function M.dispatch_command(editor, parsed)
         if selection and selection.model ~= selected.model then
           selection.effort = selection.effort or "default"
           selection.service_tier = "default"
+          if editor.target.kind == "discussion" then selection.context_window = vim.NIL end
         end
       else
         local reasoning = options.reasoning_choices(options.find(models, selected.model))

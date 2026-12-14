@@ -1,4 +1,6 @@
-use forge_exchange::input::{InputDraft, InputIntent, InputMessage, InputPurpose, UserInputContent};
+use forge_exchange::input::{
+    InputDraft, InputIntent, InputMessage, InputPurpose, UserInputContent,
+};
 use forge_harness_storage::Result;
 use forge_harness_storage::preferences::SessionListPreference;
 use forge_harness_storage::thread::{SourceScope, status_change_list, validate_thread_archive};
