@@ -121,11 +121,7 @@ impl TryFrom<BTreeMap<String, Check>> for CheckConfig {
                     auto: check.trigger.auto,
                     area: action.directory.clone(),
                     trigger,
-                    scope: if category == CheckCategory::Test {
-                        CheckScope::Tests
-                    } else {
-                        CheckScope::Paths
-                    },
+                    scope: adapter.scope(category),
                     directory: action.directory,
                     runner: CheckRunner::Adapter(adapter),
                     depends_on: action.after,

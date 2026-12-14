@@ -300,11 +300,6 @@ impl CheckConfig {
             );
             definition.trigger.validate()?;
             ensure!(
-                definition.scope.supports(definition.category),
-                "{}: scope is incompatible with its check category",
-                definition.id
-            );
-            ensure!(
                 !definition.id.is_empty()
                     && definition
                         .id
@@ -344,6 +339,11 @@ impl CheckConfig {
                     crate::CheckError::from(error).context(message)
                 })?;
             }
+            ensure!(
+                definition.scope.supports(definition.category),
+                "{}: scope is incompatible with its check category",
+                definition.id
+            );
         }
         self.order()?;
         Ok(())

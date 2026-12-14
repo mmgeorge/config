@@ -254,6 +254,17 @@ pub enum AdapterConfig {
 }
 
 impl AdapterConfig {
+    /// Live checks and reloaded plan snapshots must derive the same scope.
+    pub(crate) fn scope(&self, category: CheckCategory) -> crate::CheckScope {
+        use crate::CheckScope;
+        match self {
+            Self::RustBuild(_) | Self::RustCheck(_) | Self::RustClippy(_) => CheckScope::All,
+            Self::RustNextest(_) | Self::Vitest => CheckScope::Tests,
+            Self::Script(_) if category == CheckCategory::Test => CheckScope::Tests,
+            Self::Script(_) | Self::RustFormat(_) => CheckScope::Paths,
+        }
+    }
+
     /// Reject unsupported categories and malformed options without allocating a runner.
     pub fn validate(&self, category: CheckCategory) -> Result<(), AdapterError> {
         match self {

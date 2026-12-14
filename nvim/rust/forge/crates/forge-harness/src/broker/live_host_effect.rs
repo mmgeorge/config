@@ -61,6 +61,26 @@ pub(crate) struct LiveHostState {
 }
 
 impl LiveHostState {
+    /// Only definite validation failures can release a submission for another attempt.
+    fn submission_failed(
+        owner: &mut Option<Self>,
+        error: crate::HarnessError,
+    ) -> Result<ForegroundAction> {
+        let reason = match error.kind() {
+            crate::HarnessError::ResolutionTimeout(timeout) => timeout.to_string(),
+            crate::HarnessError::PlanChecksChanged => error.to_string(),
+            _ => return Err(error),
+        };
+        let live = owner
+            .take()
+            .context("rejected plan submission has no owner")?;
+        live.batch.reject();
+        if let Some(reply) = live.reply {
+            let _ = reply.send(Ok(crate::provider::LiveHostCommit::PlanRejected(reason)));
+        }
+        Ok(ForegroundAction::Wait)
+    }
+
     /// Resolve the current callback from its committed evidence when the foreground fails.
     pub(super) fn fail_observer(&mut self) {
         if let Some(reply) = self.reply.take() {
@@ -263,20 +283,12 @@ impl HarnessBroker {
         else {
             crate::error::bail!("live host effect lost its foreground");
         };
-        if result
-            .as_ref()
-            .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::ResolutionTimeout(_)))
-        {
-            let mut live = transaction
-                .live_host
-                .take()
-                .context("expired plan submission has no owner")?;
-            live.batch.reject();
-            if let Some(reply) = live.reply.take() {
-                let _ = reply.send(Ok(crate::provider::LiveHostCommit::ResolutionTimedOut));
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                return LiveHostState::submission_failed(&mut transaction.live_host, error);
             }
-            return Ok(ForegroundAction::Wait);
-        }
+        };
         let live = transaction
             .live_host
             .as_mut()
@@ -293,7 +305,7 @@ impl HarnessBroker {
                 .context("live plan submission has no plan")?,
             &permit,
             live.entry.as_ref(),
-            result?,
+            result,
         )?;
         live.committed = true;
         live.permit = None;
@@ -432,5 +444,93 @@ impl HarnessBroker {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{PlanFileStore, PlanSubmissionSource, WorkspaceDesign};
+    use crate::provider::session_execution::{HostEffectId, HostEffectKind};
+    use crate::provider::{HostEffectBatch, InvocationScope, LiveHostCommit, ThreadOwner};
+
+    // Provider calls cannot pause between sealing the draft and the broker's second check.
+    #[tokio::test]
+    async fn changed_checks_reject_only_the_pending_submission() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        crate::checks::configure_fixture(root);
+        let files = PlanFileStore::new(root.join("storage"), root)?;
+        let plan = files
+            .prepare_entry("session", "Draft".into(), None, 1)?
+            .record;
+        let directory = files.authoring_directory("session", &plan.id);
+        std::fs::write(
+            directory.join("docs/overview.md"),
+            "# Draft\nKeep this draft.\n",
+        )?;
+        let original = files.read_working_document("session", &plan.id)?;
+        let mut draft = files.authoring_import("session", &original)?;
+        let design = draft.design.take().context("missing design")?;
+        let prepare = |snapshot| {
+            files.prepare_submission(
+                "session",
+                &plan.id,
+                1,
+                original.version,
+                &original,
+                PlanSubmissionSource::AuthoringSnapshot(snapshot),
+            )
+        };
+        draft.design = Some(design.validated(root, &draft.title).await?.into_design());
+        let snapshot = files.authoring_snapshot_save("session", &draft)?;
+        let helpers = root.join(".forge/checks");
+        std::fs::create_dir_all(&helpers)?;
+        std::fs::write(helpers.join("check.nu"), "# changed helper")?;
+        let error = prepare(snapshot.clone())
+            .err()
+            .context("accepted stale checks")?;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let batch = HostEffectBatch::new(
+            1,
+            ProviderCompletion {
+                plan_submit: Some(crate::provider::PlanSubmitRequest {
+                    plan_id: plan.id.clone(),
+                    expected_version: original.version,
+                    authoring_snapshot: Some(snapshot),
+                    reason: None,
+                    resolution_remaining: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let mut owner = Some(LiveHostState {
+            scope: InvocationScope::new(ThreadOwner::root("session"), "turn"),
+            batch: batch.clone(),
+            reply: Some(reply),
+            committed: false,
+            approved_revision: None,
+            plan: Some(plan.clone()),
+            permit: None,
+            entry: None,
+            id: HostEffectId {
+                batch_revision: 1,
+                kind: HostEffectKind::PlanSubmit,
+                ordinal: 0,
+            },
+        });
+        assert!(matches!(
+            LiveHostState::submission_failed(&mut owner, error)?,
+            ForegroundAction::Wait
+        ));
+        assert!(
+            matches!(response.await??, LiveHostCommit::PlanRejected(reason) if reason.contains("checks changed"))
+        );
+        assert!(owner.is_none());
+        assert!(HostEffectBatch::active_completion(&[batch]).is_none());
+        draft.design = Some(design.validated(root, &draft.title).await?.into_design());
+        let retry = prepare(files.authoring_snapshot_save("session", &draft)?)?;
+        files.commit_prepared_submission(retry)?;
+        Ok(())
     }
 }

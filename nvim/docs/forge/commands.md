@@ -2141,6 +2141,8 @@ New plans start with an empty `docs/overview.md`. Submission requires only non-w
 Submission checks statement syntax and indentation, including branch and loop structure, and
 reports every violation in one response, each with the callable, the behavior block line, and the
 rejected text. Drafts can remain incomplete while edited. If a captured repository file changed, the planning agent receives the refreshed baseline diff and can revise or resubmit the same draft. Forge reports body-only edits even when the declarations are identical. The next successful submission creates the review revision.
+
+If project checks or their helpers change during submission, Forge keeps the draft editable and asks the planning agent to resubmit it with the current checks.
 Modified functions use `Change` for elided pseudocode diffs. The review colors rows marked
 `-` as removed, rows marked `+` as added, and shared lines as context. A leading `...`
 marks earlier omitted statements. A hunk at the start of the function begins directly

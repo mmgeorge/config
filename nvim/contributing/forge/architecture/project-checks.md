@@ -161,6 +161,10 @@ original order, substituting only the effective task preferences for automatic
 selection and scope. The comparison also checks helper digests, authored
 definitions, and task ownership.
 
+Live definitions and saved snapshots derive scope from the same adapter rule.
+Cargo build, check and Clippy use the configured targets by default. Test
+adapters select tests, while Rust formatting and other script adapters use paths.
+
 The agent tool and the plan checks artifact both admit `checks::explicit::Invocation`.
 The editor catalog keeps every saved definition. Agent discovery and
 effective snapshots omit definitions excluded by the workspace preference, so

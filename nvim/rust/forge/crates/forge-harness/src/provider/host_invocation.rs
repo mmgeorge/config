@@ -552,10 +552,8 @@ impl HostInvocation {
                             format!("Approved revision {revision}. End this turn.\n{warnings}")
                         };
                     }
-                    super::LiveHostCommit::ResolutionTimedOut => {
-                        return Ok(ToolReply::failed(
-                            crate::plan::resolution_deadline::ResolutionTimeout.to_string(),
-                        ));
+                    super::LiveHostCommit::PlanRejected(reason) => {
+                        return Ok(ToolReply::failed(reason));
                     }
                 }
             }

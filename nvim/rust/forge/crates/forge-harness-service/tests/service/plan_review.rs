@@ -34,6 +34,27 @@ async fn submit_plan_for(
 }
 
 #[tokio::test]
+async fn plan_submission_preserves_cargo_check_scopes() -> Result<()> {
+    use forge_checks::explicit::{Builtin, Definition};
+
+    let state = forge_test::TestState::new()?;
+    let mut document = forge_checks::config::read_document(state.path())?;
+    document.checks = forge_checks::config::SavedChecks::List(vec![
+        Definition::for_builtin("build", Builtin::RustBuild)?,
+        Definition::for_builtin("lint", Builtin::RustClippy)?,
+        Definition::for_builtin("typecheck", Builtin::RustCheck)?,
+    ]);
+    std::fs::create_dir_all(state.path().join(".forge"))?;
+    std::fs::write(
+        state.path().join(forge_checks::config::CHECK_CONFIG_PATH),
+        serde_json::to_vec(&document)?,
+    )?;
+    let mut test = forge_test::Test::new().state(state).await?;
+    submit_plan(&mut test).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
 async fn refused_review_commands_leave_the_submitted_revision_intact() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let plan = submit_plan(&mut test).await?;

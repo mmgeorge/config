@@ -925,7 +925,7 @@ impl PlanFileStore {
             let configuration = crate::checks::load_effective(&self.workspace, &self.root)?;
             crate::error::ensure!(
                 design.check_configuration.as_ref() == Some(&configuration),
-                "configured checks changed during planning submission; submit the current draft again"
+                crate::HarnessError::PlanChecksChanged
             );
             let report = design
                 .parsed()?
@@ -975,7 +975,7 @@ impl PlanFileStore {
                         .check_configuration
                         .as_ref()
                         .is_none_or(|captured| captured == &configuration),
-                "configured checks changed during planning submission; submit the current draft again"
+                crate::HarnessError::PlanChecksChanged
             );
             design.check_configuration = Some(configuration);
             let fingerprint = forge_plan::declaration::fingerprint(design)?;

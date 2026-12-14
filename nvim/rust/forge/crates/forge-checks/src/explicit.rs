@@ -570,10 +570,8 @@ impl Definition {
             area: directory.clone(),
             trigger: super::CheckTrigger::AnyChange,
             scope: match &runner {
-                super::CheckRunner::Adapter(_) if self.category() == CheckCategory::Test => {
-                    super::CheckScope::Tests
-                }
-                _ => super::CheckScope::All,
+                super::CheckRunner::Adapter(adapter) => adapter.scope(self.category()),
+                super::CheckRunner::Command(_) => super::CheckScope::All,
             },
             directory,
             runner,

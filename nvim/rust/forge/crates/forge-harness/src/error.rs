@@ -29,6 +29,8 @@ pub enum HarnessError {
     Pool(#[from] forge_syntax::workers::PoolError),
     /// HEAD or the active branch changed while collecting generation inputs.
     ComparisonChanged,
+    /// Effective checks changed after the planner sealed its submission.
+    PlanChecksChanged,
     /// A child completed but its provider could not confirm collection.
     ChildShutdownUnconfirmed,
     /// The operation rejected its input or current state.
@@ -129,6 +131,9 @@ impl std::fmt::Display for HarnessError {
         }
         match self {
             Self::ComparisonChanged => formatter.write_str("repository changed during commit comparison"),
+            Self::PlanChecksChanged => formatter.write_str(
+                "Configured checks changed during planning submission. Submit the current draft again.",
+            ),
             Self::External(error) => std::fmt::Display::fmt(error, formatter),
             Self::ChannelClosed => formatter.write_str("channel closed"),
             Self::ChildShutdownUnconfirmed => formatter.write_str("Child provider shutdown failed"),

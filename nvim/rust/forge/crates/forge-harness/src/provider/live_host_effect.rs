@@ -30,7 +30,8 @@ pub(crate) enum LiveHostCommit {
     Committed,
     /// A validated plan revision was submitted and approved by the current task policy.
     PlanApproved(u32),
-    ResolutionTimedOut,
+    /// The broker rejected the submission before publishing a revision.
+    PlanRejected(String),
 }
 
 /// Apply bounded backpressure while the owner commits a callback's logical effects.

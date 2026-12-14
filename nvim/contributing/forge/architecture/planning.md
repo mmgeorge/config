@@ -51,7 +51,7 @@ Capture uses the declaration width from the active draft or accepted amendment r
 
 The tool and the broker share one minute of processing time for plan resolution. CPU-bound analysis runs on a read-only worker. Recursive lookups check the deadline as they traverse declarations, and the owner checks expiry before committing the result. Expiry leaves the draft editable and tells the agent to stop and report a Harness bug.
 
-Submission validates named checks without running test discovery.
+Submission validates named checks without running test discovery. The broker compares the sealed check definitions and helper digests with the effective configuration before publishing a review. If they changed, the broker discards the pending submission and returns a tool failure so the planner can validate the draft again in the same turn.
 
 Rust wildcard lookup tracks the unresolved leading name in its package, scope, and namespace. When another wildcard leads back to that lookup with as many or more path segments still to resolve, the resolver stops that branch. Other branches can still provide a definition. Missing evidence in an incomplete package produces an unverified reference.
 
