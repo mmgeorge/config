@@ -112,6 +112,8 @@ pub const NO_AUTOMATIC_CHECKS: &str = "No automatic checks ran";
 pub enum SummaryLabels {
     Compact,
     Latest,
+    /// Test category totals count individual cases across runs.
+    Tests,
 }
 
 /// Format command and case totals for the selected group.
@@ -121,12 +123,12 @@ pub fn check_count_label(
     (cases_passed, cases): (u64, u64),
     labels: SummaryLabels,
 ) -> String {
-    let qualifier = match labels {
-        SummaryLabels::Compact => "passed",
-        SummaryLabels::Latest => "checks passed",
-    };
     let noun = if runs == 1 { "run" } else { "runs" };
-    let mut summary = format!("{runs} {noun} · {passed}/{definitions} {qualifier}");
+    let mut summary = match labels {
+        SummaryLabels::Compact => format!("{runs} {noun} · {passed}/{definitions} passed"),
+        SummaryLabels::Latest => format!("{runs} {noun} · {passed}/{definitions} checks passed"),
+        SummaryLabels::Tests => format!("{runs} {noun}"),
+    };
     if cases > 0 {
         summary.push_str(&format!(" · {cases_passed}/{cases} cases passed"));
     }
@@ -166,10 +168,8 @@ pub trait CheckRows {
     /// Place one row with its optional editor action.
     fn check_row(&mut self, id: &str, text: &str, action: Option<CheckAction>) -> Result<()>;
 
-    /// Place a run heading with its typed state so the owner can color its outcome marker.
-    fn check_run_heading(&mut self, id: &str, text: &str, _state: CheckState) -> Result<()> {
-        self.check_row(id, text, None)
-    }
+    /// Place a run heading with its outcome and case highlights.
+    fn check_run_heading(&mut self, id: &str, heading: crate::heading::HeadingText) -> Result<()>;
 
     /// Begin a nested group at the requested indentation.
     fn begin_group(&mut self, indent: usize) -> Self::Group;

@@ -100,11 +100,11 @@ impl From<forge_exchange::ToolCounter> for ToolTally {
     }
 }
 
-/// Unwrapped heading and file highlights in UTF-8 byte offsets.
+/// Unwrapped heading and highlights in UTF-8 byte offsets.
 pub struct HeadingText {
     /// Complete heading including lifecycle and measurements.
     pub text: String,
-    /// File count highlights before wrapping.
+    /// Highlight ranges before wrapping.
     pub spans: Vec<(Range<usize>, &'static str)>,
 }
 
@@ -116,19 +116,21 @@ impl HeadingText {
         id: BlockId,
         finished: bool,
     ) -> Result<BufferBlock> {
-        let Self {
-            text,
-            spans: count_spans,
-        } = self;
-        let mut block = activity_heading_block(width, id, &text, finished)?;
-        if !count_spans.is_empty() {
+        let mut block = activity_heading_block(width, id, &self.text, finished)?;
+        self.decorate(&mut block, width);
+        Ok(block)
+    }
+
+    /// Map source spans onto a heading wrapped with the standard continuation indent.
+    pub fn decorate(&self, block: &mut BufferBlock, width: LayoutWidth<'_>) {
+        if !self.spans.is_empty() {
             // Plain wrapping retains source bytes and inserts only the continuation indentation.
             let continuation_indent = 2.min(width.columns() - 1);
             let mut offset = 0;
             for (row, text) in block.text.wire_rows().iter().enumerate() {
                 let indent = if row == 0 { 0 } else { continuation_indent };
                 let end = offset + text.len() - indent;
-                for (range, capture) in &count_spans {
+                for (range, capture) in &self.spans {
                     let start = offset.max(range.start);
                     let finish = end.min(range.end);
                     if start < finish {
@@ -151,7 +153,6 @@ impl HeadingText {
                 offset = end;
             }
         }
-        Ok(block)
     }
 }
 

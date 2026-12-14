@@ -991,9 +991,13 @@ one. Question answers and clarifications still start separate branches.
 
 Each exchange also displays **Edits** and a separate **Checks** summary outside
 its Thought fold. The Checks summary shows elapsed time, run count, passed checks,
-and passed test cases, and stays folded until expanded. Expand a category to see
-numbered runs. Each run groups its diagnostics by severity and keeps its own
-**Output**. Open a diagnostic with a file location to jump to the source.
+and passed test cases, and stays folded until expanded. The **Tests** row shows
+elapsed time, run count and case totals when available. Expand a category to see
+numbered runs. A passing run's ✓ uses the green of added lines, and a failed
+run's ✗ uses the red of deleted lines. If a selected case is missing, the run
+shows the count in red, such as **1 not found**. Each run groups its diagnostics
+by severity and keeps its own **Output**. Open a diagnostic with a file location
+to jump to the source.
 During a check, Forge shortens long filters so the status and diagnostic counts
 fit on one line.
 

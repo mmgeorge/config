@@ -17,7 +17,12 @@ tool totals in `CommentAnswerActivity`. The transcript renderer styles the first
 sentence of the thought and marks its byte range. The broker records usage and
 publishes the answer with those display facts.
 
-The check owner captures `CheckRunFacts` before rendering. The renderer consumes
+The check owner captures `CheckRunFacts` before rendering. The Checks heading
+counts definitions and cases. The Tests category shows runs and case totals.
+`forge-transcript` measures run columns within each category and marks the
+outcome and missing-case count on the unwrapped heading. Harness uses the same
+span mapping as the line-change counts to color each wrapped row.
+The renderer consumes
 the diagnostic and format results from `forge-checks` and sends file targets
 and nested rows to the owning document. It never runs a check
 or reads the history database. The session view owns open document state

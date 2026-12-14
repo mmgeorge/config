@@ -5,6 +5,7 @@ use super::{
 };
 use crate::duration::duration_label;
 use crate::error::Result;
+use crate::heading::HeadingText;
 use crate::{
     identity::DisplayId,
     tool::ToolOutputView,
@@ -20,11 +21,10 @@ use forge_checks::{
     discovery::{TestItem, TestItemId},
     results::CaseStatus,
 };
-use forge_exchange::checks::{CheckEventKind, CheckRun};
+use forge_exchange::checks::{CheckEventKind, CheckRun, CommandCheck};
 use std::collections::BTreeMap;
 
 struct RunColumns {
-    category: usize,
     duration: usize,
     number: usize,
     name: usize,
@@ -80,25 +80,23 @@ fn run_numbers(run: &CheckRun) -> BTreeMap<String, usize> {
     numbers
 }
 
-fn run_columns<R: CheckRows>(
+fn run_columns<'run, R: CheckRows>(
     rows: &R,
-    run: &CheckRun,
+    commands: impl Iterator<Item = &'run CommandCheck>,
     now_ms: i64,
     numbers: &BTreeMap<String, usize>,
 ) -> RunColumns {
-    let mut max_category = 0;
     let mut max_duration = 0;
     let mut max_number = 1;
     let mut max_name = 0;
-    for check in &run.commands {
+    for check in commands {
         let Some(number) = numbers.get(&check.id) else {
             continue;
         };
-        let (category, name) = check.context.as_ref().map_or(
-            (CheckCategory::TypeCheck, check.command.as_str()),
-            |context| (context.category, context.name.as_str()),
-        );
-        max_category = max_category.max(rows.display_cells(category_label(category)));
+        let name = check
+            .context
+            .as_ref()
+            .map_or(check.command.as_str(), |context| context.name.as_str());
         if let Some(elapsed) = check.elapsed_ms(now_ms) {
             max_duration = max_duration.max(rows.display_cells(&duration_label(elapsed)));
         }
@@ -106,7 +104,6 @@ fn run_columns<R: CheckRows>(
         max_number = max_number.max(rows.display_cells(&number.to_string()));
     }
     RunColumns {
-        category: max_category,
         duration: max_duration,
         number: max_number,
         name: max_name,
@@ -119,7 +116,7 @@ fn run_heading<R: CheckRows>(
     number: usize,
     now_ms: i64,
     columns: &RunColumns,
-) -> String {
+) -> HeadingText {
     let check = leaf.check;
     let name = check
         .context
@@ -134,9 +131,14 @@ fn run_heading<R: CheckRows>(
     let duration = leaf
         .elapsed_ms(now_ms)
         .map_or_else(String::new, duration_label);
+    let (icon, capture) = state_icon(leaf.state());
+    let spans = capture
+        .into_iter()
+        .map(|capture| (0..icon.len(), capture))
+        .collect();
     let mut heading = format!(
         "{} {} · {} {}{}",
-        state_icon(leaf.state()),
+        icon,
         pad_left(rows, &duration, columns.duration),
         pad_left(rows, &format!("#{number}"), columns.number + 1),
         pad_right(rows, &name, columns.name),
@@ -155,19 +157,24 @@ fn run_heading<R: CheckRows>(
             }
         }
     }
-    heading.trim_end().to_owned()
+    HeadingText {
+        text: heading.trim_end().to_owned(),
+        spans,
+    }
 }
 
-fn state_icon(state: CheckState) -> &'static str {
+fn state_icon(state: CheckState) -> (&'static str, Option<&'static str>) {
     match state {
-        CheckState::Pending => "○",
-        CheckState::Running => "⠋",
-        CheckState::Passed => "✓",
-        CheckState::Failed | CheckState::ConfigurationError | CheckState::ExecutionError => "✗",
-        CheckState::Blocked | CheckState::Interrupted | CheckState::Stale | CheckState::Stopped => {
-            "!"
+        CheckState::Pending => ("○", None),
+        CheckState::Running => ("⠋", None),
+        CheckState::Passed => ("✓", Some("ForgeAddRange")),
+        CheckState::Failed | CheckState::ConfigurationError | CheckState::ExecutionError => {
+            ("✗", Some("ForgeDeleteRange"))
         }
-        CheckState::Skipped => "−",
+        CheckState::Blocked | CheckState::Interrupted | CheckState::Stale | CheckState::Stopped => {
+            ("!", None)
+        }
+        CheckState::Skipped => ("−", None),
     }
 }
 
@@ -195,7 +202,7 @@ pub fn heading(run: &CheckRun) -> String {
 /// Place each category and its command details in the enclosing check section.
 pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Result<()> {
     let numbers = run_numbers(run);
-    let columns = run_columns(rows, run, now_ms, &numbers);
+    let mut category_width = 0;
     let mut categories = Vec::new();
     let mut elapsed_width = 0;
     let mut runs_width = 0;
@@ -213,6 +220,9 @@ pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Re
         {
             continue;
         }
+        // A millisecond label in another category must not widen this group's times.
+        let columns = run_columns(rows, commands.clone(), now_ms, &numbers);
+        category_width = category_width.max(rows.display_cells(category_label(category)));
         let elapsed = duration_label(
             commands
                 .clone()
@@ -220,7 +230,7 @@ pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Re
                 .fold(0, u64::saturating_add),
         );
         let labels = if category == CheckCategory::Test {
-            SummaryLabels::Latest
+            SummaryLabels::Tests
         } else {
             SummaryLabels::Compact
         };
@@ -229,9 +239,9 @@ pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Re
         if let Some((runs, _)) = summary.split_once(" · ") {
             runs_width = runs_width.max(rows.display_cells(runs));
         }
-        categories.push((category, elapsed, summary));
+        categories.push((category, elapsed, summary, columns));
     }
-    for (category, elapsed, summary) in categories {
+    for (category, elapsed, summary, columns) in categories {
         let leaves = check_leaves(run, category);
         let category_id = format!("{}:category:{}", run.id, category_key(category));
         let summary = match summary.split_once(" · ") {
@@ -242,7 +252,7 @@ pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Re
             &category_id,
             &format!(
                 "{} · {} · {summary}",
-                pad_right(rows, category_label(category), columns.category),
+                pad_right(rows, category_label(category), category_width),
                 pad_left(rows, &elapsed, elapsed_width),
             ),
             None,
@@ -259,8 +269,7 @@ pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Re
             let run_id = format!("{category_id}:run:{}", R::source_key(check.id.as_bytes()));
             rows.check_run_heading(
                 &run_id,
-                &run_heading(rows, leaf, run_number, now_ms, &columns),
-                leaf.state(),
+                run_heading(rows, leaf, run_number, now_ms, &columns),
             )?;
             let run_section = rows.begin_group(2);
             match &check.result {
@@ -321,19 +330,29 @@ fn test_runs<R: CheckRows>(
                 Some(leaf.clone())
             })
             .partition(|leaf| matches!(leaf.state(), CheckState::Passed | CheckState::Skipped));
-        if counts[..3].iter().sum::<usize>() == 0 {
-            title.push_str(" · no cases reported");
+        let [passed_count, failed_count, skipped, pending, missing] = counts;
+        if passed_count + failed_count + skipped == 0 && missing == 0 {
+            title.text.push_str(" · no cases reported");
         }
-        for (count, label) in
-            counts
-                .into_iter()
-                .zip(["passed", "failed", "skipped", "not run", "not found"])
-        {
+        for (count, label) in [
+            (passed_count, "passed"),
+            (failed_count, "failed"),
+            (skipped, "skipped"),
+            (pending, "not run"),
+        ] {
             if count > 0 {
-                title.push_str(&format!(" · {count} {label}"));
+                title.text.push_str(&format!(" · {count} {label}"));
             }
         }
-        rows.check_run_heading(&id, &title, log.state())?;
+        if missing > 0 {
+            title.text.push_str(" · ");
+            let start = title.text.len();
+            title.text.push_str(&format!("{missing} not found"));
+            title
+                .spans
+                .push((start..title.text.len(), "ForgeDeleteRange"));
+        }
+        rows.check_run_heading(&id, title)?;
         let section = rows.begin_group(2);
         let runner_failure = check
             .result

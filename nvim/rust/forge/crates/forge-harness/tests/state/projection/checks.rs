@@ -112,7 +112,8 @@ fn summaries_count_definitions_cases_and_runs_independently() -> Result<()> {
         "{text}"
     );
     assert!(
-        text.contains("Tests · 200ms · 2 runs · 1/1 checks passed · 3/3 cases passed"),
+        text.lines()
+            .any(|row| row.ends_with("Tests · 200ms · 2 runs · 3/3 cases passed")),
         "{text}"
     );
     assert!(
@@ -129,6 +130,11 @@ fn summaries_count_definitions_cases_and_runs_independently() -> Result<()> {
     assert_eq!(
         check_summary(&run),
         "7 runs · 4/5 checks passed · 2/3 cases passed"
+    );
+    assert!(
+        aligned_text(&render_checks(&run)?)
+            .lines()
+            .any(|row| { row.ends_with("Tests · 200ms · 2 runs · 2/3 cases passed") })
     );
     Ok(())
 }
@@ -340,6 +346,25 @@ fn diagnostic_folds_keep_the_log_and_details_with_their_attempt() -> Result<()> 
     let build = index("Builds ·");
     let first = index("#1 Compiler");
     let second = index("#2 Compiler");
+    for (index, marker, capture) in [
+        (first, "✗", "ForgeDeleteRange"),
+        (second, "✓", "ForgeAddRange"),
+        (first, " 3", "DiagnosticError"),
+    ] {
+        let block = &blocks[index];
+        assert!(
+            block.metadata.decoration.iter().any(|span| {
+                let range = &span.range;
+                span.capture == capture
+                    && block
+                        .text
+                        .row(range.start.row)
+                        .and_then(|line| line.get(range.start.column..range.end.column))
+                        == Some(marker)
+            }),
+            "missing {capture} on {marker}"
+        );
+    }
     assert_eq!(first, build + 1, "{text}");
     for (start, detail) in [(first, "wrong type"), (second, "retry warning")] {
         assert!(blocks[start + 1].text.wire_rows()[0].contains("Diagnostics"));
@@ -741,6 +766,45 @@ fn missing_case_output_explains_that_only_live_runs_retain_it() -> Result<()> {
     Ok(())
 }
 
+/// A missing selection explains the failure even when no test case ran.
+#[test]
+fn missing_selection_highlights_the_count_instead_of_reporting_an_empty_run() -> Result<()> {
+    let mut run = adapter_run()?;
+    let Some(AdapterResult::Tests(result)) = &mut run.commands[0].result else {
+        panic!("test results missing")
+    };
+    result.cases.clear();
+    result.items.clear();
+    let projected = render_checks(&run)?;
+    let block = containing(&projected, "#1 Tests")?;
+    let title = block.text.row(0).context("test heading")?;
+    assert_eq!(title, "✗ 10ms · #1 Tests · 1 not found");
+    let highlights = block
+        .metadata
+        .decoration
+        .iter()
+        .filter(|span| span.capture == "ForgeDeleteRange")
+        .map(|span| &title[span.range.start.column..span.range.end.column])
+        .collect::<Vec<_>>();
+    assert_eq!(highlights, ["✗", "1 not found"]);
+    Ok(())
+}
+
+/// Millisecond durations in other categories must not pad a short test run.
+#[test]
+fn run_durations_align_within_their_category() -> Result<()> {
+    let mut run = retried_checks()?;
+    for (index, duration) in [(1, 7_000), (5, 14_000)] {
+        let command = &mut run.commands[index];
+        command.completed_at_ms = command.started_at_ms.map(|start| start + duration);
+    }
+    let projected = render_checks(&run)?;
+    let text = rendered_text(&projected);
+    assert!(text.contains("✗  7s · #1 tests"), "{text}");
+    assert!(text.contains("✓ 14s · #2 tests"), "{text}");
+    Ok(())
+}
+
 #[test]
 fn runner_failure_stays_outside_the_previous_run_fold() -> Result<()> {
     let mut run = adapter_run()?;
@@ -935,10 +999,14 @@ fn categories_align_repeated_runs_and_preserve_file_scopes_and_outcomes() -> Res
         "✓ 100ms · #1 format check · src/main.rs",
         "✗ 200ms · #2 format check · src/main.rs",
         "Format · 300ms · 2 runs · 0/1 passed",
-        "Tests · 300ms · 1 run · 1/1 checks passed",
     ] {
         assert!(text.contains(expected), "{text}");
     }
+    assert!(
+        text.lines()
+            .any(|row| row.ends_with("Tests · 300ms · 1 run")),
+        "{text}"
+    );
     let offset = |needle| -> Result<usize> {
         let row = containing(&projected, needle)?.text.wire_rows()[0];
         row.find('#').context("missing run number")

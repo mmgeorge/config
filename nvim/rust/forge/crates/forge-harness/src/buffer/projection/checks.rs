@@ -77,6 +77,20 @@ impl CheckRows for TimelineRenderer<'_> {
         crate::plan::digest(source)
     }
 
+    fn check_run_heading(
+        &mut self,
+        id: &str,
+        heading: forge_transcript::heading::HeadingText,
+    ) -> forge_transcript::error::Result<()> {
+        let width = self.content_width();
+        self.check_row(id, &heading.text, None)?;
+        heading.decorate(
+            self.block.last_mut().expect("check row has a heading"),
+            width,
+        );
+        Ok(())
+    }
+
     fn check_row(
         &mut self,
         id: &str,
@@ -104,8 +118,7 @@ impl CheckRows for TimelineRenderer<'_> {
             for (row, line) in block.text.wire_rows().into_iter().enumerate() {
                 for (column, marker) in line.char_indices() {
                     let capture = match marker {
-                        '✓' => "DiagnosticOk",
-                        '✗' | '' => "DiagnosticError",
+                        '' => "DiagnosticError",
                         '' => "DiagnosticWarn",
                         '' => "DiagnosticInfo",
                         '󰌵' => "DiagnosticHint",
@@ -117,9 +130,7 @@ impl CheckRows for TimelineRenderer<'_> {
                         .split_whitespace()
                         .next()
                         .unwrap_or_default();
-                    let end = if !matches!(marker, '✓' | '✗')
-                        && count.starts_with(|ch: char| ch.is_ascii_digit())
-                    {
+                    let end = if count.starts_with(|ch: char| ch.is_ascii_digit()) {
                         line[after..].find(count).unwrap_or_default() + after + count.len()
                     } else {
                         after
