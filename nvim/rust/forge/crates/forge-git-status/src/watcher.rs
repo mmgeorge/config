@@ -10,7 +10,12 @@ use std::{
 
 use forge_git::RepositoryIdentity;
 use gix::bstr::ByteSlice;
-use notify::{RecursiveMode::NonRecursive, Watcher};
+use notify::{
+    EventKind,
+    RecursiveMode::{self, NonRecursive, Recursive},
+    Watcher, WatcherKind,
+    event::{CreateKind, RemoveKind},
+};
 use tokio::sync::watch;
 
 use crate::error::{Context, Result};
@@ -117,20 +122,28 @@ fn observe(
             let _ = events.send(Input::Change(event));
         }
     })?;
-    let mut directories = HashSet::new();
+    let mut registrations = HashMap::new();
     let mut rules = Rules::open(identity)?;
-    rules.install(&mut watcher, &mut directories)?;
+    rules.install(&mut watcher, &mut registrations)?;
     // Cover writes between the opening scan and installation of the last watch.
     sender.send_replace(None);
     while let Ok(Input::Change(first)) = input.recv() {
         let deadline = Instant::now() + Duration::from_millis(150);
         let mut paths = HashSet::new();
+        let mut folders = HashSet::new();
         let mut rescan = false;
         let mut event = first;
         loop {
             match event {
                 Ok(change) => {
                     rescan |= change.need_rescan() || change.paths.is_empty();
+                    if matches!(
+                        change.kind,
+                        EventKind::Create(CreateKind::Folder)
+                            | EventKind::Remove(RemoveKind::Folder)
+                    ) {
+                        folders.extend(change.paths.iter().cloned());
+                    }
                     paths.extend(change.paths);
                 }
                 Err(_) => rescan = true,
@@ -147,11 +160,11 @@ fn observe(
         let change = if rescan {
             Change::Rebuild
         } else {
-            rules.classify(&directories, paths)?
+            rules.classify(&registrations, paths, &folders)?
         };
         if change == Change::Rebuild {
             rules = Rules::open(identity)?;
-            rules.install(&mut watcher, &mut directories)?;
+            rules.install(&mut watcher, &mut registrations)?;
         }
         if change != Change::Ignore {
             sender.send_replace(None);
@@ -220,29 +233,19 @@ impl<'a> Rules<'a> {
         if !directory {
             return Ok(false);
         }
-        let mut prefix = bytes.to_vec();
-        prefix.push(b'/');
-        Ok(self.index.prefixed_entries(prefix.as_bstr()).is_some())
+        Ok(self.has_tracked_descendants(bytes.to_vec()))
     }
 
-    fn directories(&self) -> WatchResult<HashSet<PathBuf>> {
-        let mut excludes = self.excludes()?;
-        let mut result = HashSet::new();
-        let mut queue = vec![self.root.to_owned()];
-        while let Some(parent) = queue.pop() {
-            for path in subdirectories(&parent)? {
-                if path.ends_with(".git") {
-                    continue;
-                }
-                if self.included(&mut excludes, &path, true)? {
-                    queue.push(path);
-                }
-            }
-            result.insert(parent);
-        }
+    fn has_tracked_descendants(&self, mut prefix: Vec<u8>) -> bool {
+        prefix.push(b'/');
+        self.index.prefixed_entries(prefix.as_bstr()).is_some()
+    }
+
+    fn watch_paths(&self, backend: WatcherKind) -> WatchResult<HashMap<PathBuf, RecursiveMode>> {
+        let mut result = HashMap::new();
         let common = &self.identity.common_directory;
-        result.insert(self.identity.git_directory.clone());
-        result.insert(common.clone());
+        result.insert(self.identity.git_directory.clone(), NonRecursive);
+        result.insert(common.clone(), NonRecursive);
         for parent in [
             self.identity.index.parent(),
             self.global.as_deref().and_then(Path::parent),
@@ -251,20 +254,43 @@ impl<'a> Rules<'a> {
         .flatten()
         {
             if parent.is_dir() {
-                result.insert(parent.to_owned());
+                result.insert(parent.to_owned(), NonRecursive);
             }
         }
         let info = common.join("info");
         if info.is_dir() {
-            result.insert(info);
+            result.insert(info, NonRecursive);
         }
-        queue.push(common.join("refs"));
+
+        let refs = common.join("refs");
+        if backend == WatcherKind::Fsevent {
+            // FSEvents covers descendants from one registration but limits the
+            // number of paths in a stream.
+            result.retain(|path, _| !path.starts_with(self.root));
+            if !refs.starts_with(self.root) && refs.is_dir() {
+                result.insert(refs, Recursive);
+            }
+            result.insert(self.root.to_owned(), Recursive);
+            return Ok(result);
+        }
+
+        let mut excludes = self.excludes()?;
+        let mut queue = vec![self.root.to_owned()];
+        while let Some(parent) = queue.pop() {
+            for path in subdirectories(&parent)? {
+                if !path.ends_with(".git") && self.included(&mut excludes, &path, true)? {
+                    queue.push(path);
+                }
+            }
+            result.insert(parent, NonRecursive);
+        }
+        queue.push(refs);
         while let Some(parent) = queue.pop() {
             if !parent.is_dir() {
                 continue;
             }
             queue.extend(subdirectories(&parent)?);
-            result.insert(parent);
+            result.insert(parent, NonRecursive);
         }
         Ok(result)
     }
@@ -272,16 +298,23 @@ impl<'a> Rules<'a> {
     fn install(
         &self,
         watcher: &mut notify::RecommendedWatcher,
-        previous: &mut HashSet<PathBuf>,
+        previous: &mut HashMap<PathBuf, RecursiveMode>,
     ) -> WatchResult<()> {
-        let mut next = self.directories()?;
+        let mut next = self.watch_paths(notify::RecommendedWatcher::kind())?;
+        if next == *previous {
+            return Ok(());
+        }
         let mut vanished = Vec::new();
         let mut batch = watcher.paths_mut();
-        for path in previous.difference(&next) {
-            let _ = batch.remove(path);
+        for (path, mode) in &*previous {
+            if next.get(path) != Some(mode) {
+                let _ = batch.remove(path);
+            }
         }
-        for path in next.difference(previous) {
-            if let Err(error) = batch.add(path, NonRecursive) {
+        for (path, &mode) in &next {
+            if previous.get(path) != Some(&mode)
+                && let Err(error) = batch.add(path, mode)
+            {
                 if path.exists() {
                     return Err(error.into());
                 }
@@ -298,24 +331,53 @@ impl<'a> Rules<'a> {
 
     fn classify(
         &self,
-        directories: &HashSet<PathBuf>,
+        registrations: &HashMap<PathBuf, RecursiveMode>,
         paths: HashSet<PathBuf>,
+        folders: &HashSet<PathBuf>,
     ) -> WatchResult<Change> {
         let mut excludes = self.excludes()?;
         let mut result = Change::Ignore;
+        let recursive = registrations.get(self.root) == Some(&Recursive);
         for path in paths {
             let git = self.git_change(&path);
             if let Some(change) = git {
                 result = result.max(change);
-            } else if path.starts_with(self.root) && path != self.root {
-                if path.ends_with(".gitignore") || directories.contains(&path) && !path.is_dir() {
+            } else if let Ok(relative) = path.strip_prefix(self.root)
+                && !relative.as_os_str().is_empty()
+            {
+                if relative.parent().is_some_and(|parent| {
+                    parent
+                        .components()
+                        .any(|component| component.as_os_str() == ".git")
+                }) {
+                    continue;
+                }
+                if path.ends_with(".gitignore") {
+                    let parent = path.parent().expect("worktree file has a parent");
+                    if parent == self.root || self.included(&mut excludes, parent, true)? {
+                        return Ok(Change::Rebuild);
+                    }
+                    continue;
+                }
+                if !recursive && registrations.contains_key(&path) {
+                    if path.is_dir() {
+                        continue;
+                    }
                     return Ok(Change::Rebuild);
                 }
-                let directory = path
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_dir());
-                if !directories.contains(&path) && self.included(&mut excludes, &path, directory)? {
-                    result = result.max(if directory {
+                let directory = match path.symlink_metadata() {
+                    Ok(metadata) => metadata.is_dir(),
+                    Err(_) => {
+                        // A rename can report an old path without its original type.
+                        folders.contains(&path)
+                            || recursive
+                                && self.has_tracked_descendants(
+                                    gix::path::try_into_bstr(relative)?.to_vec(),
+                                )
+                    }
+                };
+                if self.included(&mut excludes, &path, directory)? {
+                    result = result.max(if directory && !recursive {
                         Change::Rebuild
                     } else {
                         Change::Refresh
@@ -374,7 +436,36 @@ fn subdirectories(parent: &Path) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_git::test_support::{init_repository, set_config, stage};
+    use forge_git::test_support::{
+        add_detached_worktree, commit_index, init_repository, set_config, set_identity, stage,
+    };
+
+    // A small checkout works even with the wrong registrations. Check the path
+    // budget directly rather than creating enough directories to break FSEvents.
+    #[test]
+    fn status_watch_fsevents_bounds_linked_worktree_registrations() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        fs::create_dir(&main).unwrap();
+        init_repository(&main);
+        set_identity(&main);
+        let linked = temp.path().join("linked");
+        add_detached_worktree(&main, &linked, commit_index(&main, "initial"));
+        let identity = forge_git::discover_identity(&linked).unwrap().unwrap();
+        let root = identity.worktree_root.as_ref().unwrap();
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        let refs = identity.common_directory.join("refs");
+        fs::create_dir_all(refs.join("heads/topic")).unwrap();
+        let paths = Rules::open(&identity)
+            .unwrap()
+            .watch_paths(WatcherKind::Fsevent)
+            .unwrap();
+        assert_eq!(paths.get(root), Some(&Recursive));
+        assert_eq!(paths.get(&identity.git_directory), Some(&NonRecursive));
+        assert_eq!(paths.get(&refs), Some(&Recursive));
+        assert!(!paths.contains_key(&root.join("src")));
+        assert!(!paths.contains_key(&refs.join("heads")));
+    }
 
     #[test]
     fn status_watch_prunes_git_excludes_and_preserves_tracked_paths() {
@@ -408,10 +499,14 @@ mod tests {
         fs::write(root.join("src/.gitignore"), "cache/\n").unwrap();
         fs::write(root.join(".git/info/exclude"), "private/\n").unwrap();
         let rules = Rules::open(&identity).unwrap();
-        let directories = rules.directories().unwrap();
+        let directories = rules.watch_paths(WatcherKind::Inotify).unwrap();
         let change = |path: &str| {
             rules
-                .classify(&directories, HashSet::from([root.join(path)]))
+                .classify(
+                    &directories,
+                    HashSet::from([root.join(path)]),
+                    &HashSet::new(),
+                )
                 .unwrap()
         };
         for path in [
@@ -422,10 +517,10 @@ mod tests {
             "private",
             ".git/objects",
         ] {
-            assert!(!directories.contains(&root.join(path)), "{path}");
+            assert!(!directories.contains_key(&root.join(path)), "{path}");
             assert_eq!(change(path), Change::Ignore, "{path}");
         }
-        assert!(directories.contains(&root.join("kept/sub")));
+        assert!(directories.contains_key(&root.join("kept/sub")));
         assert_eq!(change("kept/sub/file"), Change::Refresh);
         assert_eq!(change("kept/sub/untracked"), Change::Ignore);
         assert_eq!(change("ignored.log"), Change::Ignore);
@@ -438,16 +533,44 @@ mod tests {
         assert!(
             Rules::open(&identity)
                 .unwrap()
-                .directories()
+                .watch_paths(WatcherKind::Inotify)
                 .unwrap()
-                .contains(&root.join("src/cache"))
+                .contains_key(&root.join("src/cache"))
         );
+    }
+
+    // The native API may coalesce ignored events with relevant ones. Check the
+    // decisions for individual paths without depending on that timing.
+    #[test]
+    fn status_watch_fsevents_filters_ignored_paths_after_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        init_repository(temp.path());
+        let identity = forge_git::discover_identity(temp.path()).unwrap().unwrap();
+        let root = identity.worktree_root.as_ref().unwrap();
+        fs::create_dir(root.join("kept")).unwrap();
+        fs::write(root.join("kept/file"), "tracked").unwrap();
+        stage(root, &["kept/file"]);
+        fs::write(root.join(".gitignore"), "target/\nkept/\nkept\n").unwrap();
+        let rules = Rules::open(&identity).unwrap();
+        let registrations = rules.watch_paths(WatcherKind::Fsevent).unwrap();
+        let classify = |path: &str, folders: &[&str]| {
+            let folders = folders.iter().map(|name| root.join(name)).collect();
+            rules
+                .classify(&registrations, HashSet::from([root.join(path)]), &folders)
+                .unwrap()
+        };
+        assert_eq!(classify("target/.gitignore", &[]), Change::Ignore);
+        assert_eq!(classify("target", &["target"]), Change::Ignore);
+        assert_eq!(classify("kept/file", &[]), Change::Refresh);
+        fs::remove_dir_all(root.join("kept")).unwrap();
+        assert_eq!(classify("kept", &[]), Change::Refresh);
     }
 
     #[tokio::test]
     async fn status_watch_shares_a_worktree_and_releases_the_last_subscription() {
         let (directory, service, _, _) = crate::tests::fixture().await;
         let root = directory.path().to_owned();
+        fs::create_dir_all(root.join("src/nested")).unwrap();
         let mut subscriptions = Vec::new();
         for name in ["first", "second"] {
             let id = forge_buffer::identity::DocumentId(name.into());
@@ -469,7 +592,11 @@ mod tests {
         let [(first, mut left, one), (second, mut right, two)] =
             subscriptions.try_into().ok().unwrap();
         assert!(Weak::ptr_eq(&one, &two));
-        fs::write(root.join("outside.txt"), "created outside Neovim").unwrap();
+        fs::write(
+            root.join("src/nested/outside.txt"),
+            "created outside Neovim",
+        )
+        .unwrap();
         assert_eq!(left.recv().await, Some(None));
         assert_eq!(right.recv().await, Some(None));
         assert!(service.refresh(&first).await.unwrap().is_some());

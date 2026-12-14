@@ -1,7 +1,7 @@
 mod context;
 mod worktree;
 
-use std::{sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 
 use forge_buffer::{
     block::{GapDirection, GapExpansion, TextPosition},
@@ -13,7 +13,8 @@ use forge_git::{store::RepositoryStore, writer::GitWriteService};
 use forge_syntax::syntax::SourceAnalysis;
 
 use forge_git::test_support::{
-    head_commit, init_repository, lfs_pointer, set_config, set_identity, stage, stage_and_commit,
+    add_detached_worktree, head_commit, init_repository, lfs_pointer, set_config, set_identity,
+    stage, stage_and_commit,
 };
 
 use forge_git_status::protocol::{StatusFile, StatusStatistics};
@@ -77,6 +78,29 @@ async fn fixture() -> (
         Arc::clone(&writer),
     );
     (directory, service, store, writer)
+}
+
+#[tokio::test]
+async fn status_watch_reports_external_linked_worktree_index_changes() {
+    let (temp, service, _, _) = fixture().await;
+    let linked = temp.path().join("linked");
+    add_detached_worktree(temp.path(), &linked, head_commit(temp.path()));
+    fs::write(linked.join("new.txt"), "new\n").unwrap();
+    let document = DocumentId("linked-watch".into());
+    service
+        .open(document.clone(), linked.clone())
+        .await
+        .unwrap();
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    service
+        .watch_worktree(&document, move |error| {
+            std::future::ready(send.send(error).is_ok())
+        })
+        .await
+        .unwrap();
+    assert_eq!(receive.recv().await, Some(None));
+    stage(&linked, &["new.txt"]);
+    assert_eq!(receive.recv().await, Some(None));
 }
 
 /// Publish only the selected path when moving it into a populated section.

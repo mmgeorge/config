@@ -255,15 +255,18 @@ animation clock replaces only the spinner glyph with an overlay on the owning
 row. This leaves the buffer text, sidebar projection and expanded diffs intact.
 The next context publication clears the overlays before replacing the rows.
 
-Open Status documents share a Rust filesystem watcher per worktree. The
-watcher registers individual directories, pruning ignored trees with Git's
-exclude stack and retaining ancestors of tracked paths. It also monitors
-the worktree index and HEAD, common refs and repository ignore files.
-The last document to close releases the watcher. Immutable comparisons
-have no subscription.
+Open Status documents share a Rust filesystem watcher per worktree. On macOS,
+FSEvents watches the worktree root recursively and adds only the registrations
+needed for Git metadata and ignore files outside that tree. Its path count does
+not grow with the number of worktree directories or refs. Other backends
+register individual directories and prune ignored trees unless they contain
+tracked paths. The last document to close releases the watcher. Immutable
+comparisons have no subscription.
 
-The host groups filesystem events into 150 ms batches and publishes
-`status.changed` to each affected document. An initial notification covers
+The host groups filesystem events into 150 ms batches. It checks Git ignore
+rules and the index before publishing `status.changed` to affected documents.
+If the backend reports dropped events or requests a rescan, the host requests
+a refresh without relying on the reported paths. An initial notification covers
 changes made while registration ran. Lua routes notifications through its
 existing request queue and keeps one pending refresh during an active one.
 Only refresh results advance the document. A watcher failure leaves manual

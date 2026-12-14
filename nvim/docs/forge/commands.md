@@ -213,9 +213,10 @@ changes take priority over staged changes. If no exact row is available, Status
 opens normally or keeps its previous position.
 
 Status refreshes automatically when another program edits the worktree,
-stages files, or changes the current branch. Git ignore rules keep untracked
-build output out of the watch. Tracked files still trigger updates even if
-they match an ignore rule. Press `R` for an immediate refresh.
+stages files, or changes the current branch. Status uses Git ignore rules to
+filter changes to untracked files, including build output. Tracked files still
+trigger updates even if they match an ignore rule. Press `R` for an immediate
+refresh.
 
 When Status refreshes or you return to its tab, it keeps the same source line
 or discussion message on the same screen row where possible. If an edit removes
