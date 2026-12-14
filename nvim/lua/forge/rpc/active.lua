@@ -192,6 +192,7 @@ local M = {}
 ---@field show_token_usage? boolean
 ---@field show_context_growth? boolean
 ---@field show_transcript_guides? boolean
+---@field show_exchange_timestamps? boolean
 ---@field plan_executor_enabled? boolean
 ---@field plan_executor_model? string
 ---@field plan_executor_effort? string

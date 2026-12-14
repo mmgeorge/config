@@ -107,6 +107,7 @@ pub fn replace(
     }
     crate::layout::materialize(block)?;
     block.metadata.node = previous.metadata.node.clone();
+    block.metadata.exchange_opened_at_ms = previous.metadata.exchange_opened_at_ms;
     block
         .metadata
         .transcript_exchange
@@ -631,6 +632,7 @@ pub fn project(
             prompt_input_id: metadata.prompt_input_id.clone(),
             change_scope: metadata.change_scope.clone(),
             transcript_exchange: metadata.transcript_exchange.clone(),
+            exchange_opened_at_ms: metadata.exchange_opened_at_ms,
             diff_question_anchor: metadata.diff_question_anchor.clone(),
             diff_question_file: metadata.diff_question_file.clone(),
             source_anchor: metadata.source_anchor.clone(),

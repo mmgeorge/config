@@ -381,7 +381,7 @@ links in submission order, without exchange answers.
 
 Read the explicit session's committed transcript at the supplied `width`.
 The response carries a flattened [BufferSnapshot](repository-schemas.md#buffersnapshot),
-the saved `session`, the effective `show_transcript_guides` setting, and a
+the saved `session`, the effective `show_transcript_guides` and `show_exchange_timestamps` settings, and a
 `target` array of saved detail addresses. The host captures these rows in one
 history snapshot. An existing session can return an empty block array.
 

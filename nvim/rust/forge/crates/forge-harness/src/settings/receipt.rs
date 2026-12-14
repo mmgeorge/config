@@ -135,6 +135,7 @@ submitted_layer! {
     show_token_usage: bool,
     show_context_growth: bool,
     show_transcript_guides: bool,
+    show_exchange_timestamps: bool,
     skill: BTreeMap<String, bool>,
     mcp: BTreeMap<String, bool>,
 }

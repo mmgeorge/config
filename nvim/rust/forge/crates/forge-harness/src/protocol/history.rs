@@ -57,6 +57,7 @@ pub struct TranscriptResponse {
     pub snapshot: BufferSnapshot,
     pub session: crate::session::HarnessSession,
     pub show_transcript_guides: bool,
+    pub show_exchange_timestamps: bool,
     pub target: Vec<SavedTranscriptTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus_block: Option<BlockId>,

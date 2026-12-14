@@ -103,6 +103,10 @@ function HarnessSnapshot.apply(state, result)
   state.show_token_usage = result.show_token_usage ~= false
   state.show_context_growth = result.show_context_growth == true
   state.show_transcript_guides = result.show_transcript_guides ~= false
+  state.show_exchange_timestamps = result.show_exchange_timestamps ~= false
+  if state.presentation and state.presentation.transcript then
+    require("forge.timestamps").set_visible(state.presentation.transcript, state.show_exchange_timestamps)
+  end
   local buffer = state.transcript_buf
   if buffer and vim.api.nvim_buf_is_valid(buffer)
     and (vim.b[buffer].forge_transcript_guides ~= false) ~= state.show_transcript_guides then

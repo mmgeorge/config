@@ -53,7 +53,9 @@ local function show(preview)
   local content_height = vim.api.nvim_win_text_height(preview.window, { max_height = height + 1 }).all
   if content_height <= height then
     vim.api.nvim_win_call(preview.window, function()
-      vim.fn.winrestview({ lnum = 1, col = 0, curswant = 0, topline = 1, topfill = 0, skipcol = 0 })
+      local first = preview.replica.sequence:count() > 0 and preview.replica.sequence:at(0)
+      local fill = preview.replica.show_exchange_timestamps and first and first.entry.metadata.exchange_opened_at_ms and 1 or 0
+      vim.fn.winrestview({ lnum = 1, col = 0, curswant = 0, topline = 1, topfill = fill, skipcol = 0 })
     end)
   else
     layout.position_tail(preview.buffer, preview.window)
@@ -119,6 +121,7 @@ local function apply_pending(preview)
     local render_started = timing and perf.now()
     preview.visible_height = pending.visible_height
     vim.b[preview.buffer].forge_transcript_guides = pending.snapshot.show_transcript_guides
+    require("forge.timestamps").set_visible(preview.replica, pending.snapshot.show_exchange_timestamps ~= false)
     if show(preview) and timing then
       local finished = perf.now()
       perf.event("harness", "session.preview.shown", { request_id = timing.request_id, session_id = timing.session_id,

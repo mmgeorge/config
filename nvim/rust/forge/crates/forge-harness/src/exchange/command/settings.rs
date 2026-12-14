@@ -90,6 +90,12 @@ impl ConfigureSession {
         self
     }
 
+    /// Control exchange timestamp visibility.
+    pub fn show_exchange_timestamps(mut self, enabled: bool) -> Self {
+        self.fields.show_exchange_timestamps = Some(enabled);
+        self
+    }
+
     /// Validate the complete patch before allowing it to enter the owner's queue.
     pub(crate) fn into_patch(self) -> crate::error::Result<(Option<String>, SessionConfigurationPatch)> {
         Ok((self.operation_id, self.fields.try_into()?))
@@ -155,6 +161,7 @@ impl SessionConfigurationPatch {
             show_token_usage: _,
             show_context_growth: _,
             show_transcript_guides: _,
+            show_exchange_timestamps: _,
             plan_executor_enabled,
             plan_executor_model,
             plan_executor_effort,
@@ -248,6 +255,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             show_token_usage,
             show_context_growth,
             show_transcript_guides,
+            show_exchange_timestamps,
             plan_executor_enabled,
             plan_executor_model,
             plan_executor_effort,
@@ -277,6 +285,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && show_token_usage.is_none()
             && show_context_growth.is_none()
             && show_transcript_guides.is_none()
+            && show_exchange_timestamps.is_none()
             && plan_executor_enabled.is_none()
             && plan_executor_model.is_none()
             && plan_executor_effort.is_none()
@@ -547,6 +556,11 @@ pub(crate) struct SettingsFields {
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
+    pub(crate) show_exchange_timestamps: Option<bool>,
+    #[serde(
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) plan_executor_enabled: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
@@ -610,6 +624,9 @@ impl SettingsFields {
         self.show_transcript_guides = desired
             .show_transcript_guides
             .or(self.show_transcript_guides);
+        self.show_exchange_timestamps = desired
+            .show_exchange_timestamps
+            .or(self.show_exchange_timestamps);
     }
 }
 

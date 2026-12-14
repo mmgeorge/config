@@ -61,6 +61,7 @@ local configuration_field_description = {
   ["token-usage"] = "Show input, cached input, output, and speed in Thinking and Thought headings.",
   ["context-growth"] = "Show the context size before and after each exchange in Thinking and Thought headings.",
   ["transcript-guides"] = "Show gutter guides beside top-level transcript entries.",
+  ["exchange-timestamps"] = "Show when each exchange started above its prompt.",
   ["logging"] = "Select None, Error, Warn, Info, or Trace. Info records major operations without verbose instrumentation.",
 }
 
@@ -434,6 +435,7 @@ function M.open(state, host, resume_state, defaults)
     active.show_token_usage = state.show_token_usage ~= false
     active.show_context_growth = state.show_context_growth == true
     active.show_transcript_guides = state.show_transcript_guides ~= false
+    active.show_exchange_timestamps = state.show_exchange_timestamps ~= false
     local configuration_revision = 0
     local cli = active.provider_label or active.provider
     local build_spec
@@ -483,6 +485,7 @@ function M.open(state, host, resume_state, defaults)
         active.show_token_usage = state.show_token_usage ~= false
         active.show_context_growth = state.show_context_growth == true
         active.show_transcript_guides = state.show_transcript_guides ~= false
+        active.show_exchange_timestamps = state.show_exchange_timestamps ~= false
         -- The response can precede the session publication, so state.session may still hold an
         -- older value. An applied configuration committed exactly the requested fields; access
         -- alone is resolved against provider capability and is shown as the saved preference.
@@ -656,6 +659,8 @@ function M.open(state, host, resume_state, defaults)
         configure({ show_context_growth = not active.show_context_growth })
       elseif id == "transcript-guides" then
         configure({ show_transcript_guides = not active.show_transcript_guides })
+      elseif id == "exchange-timestamps" then
+        configure({ show_exchange_timestamps = not active.show_exchange_timestamps })
       elseif id == "logging" then
         return_state = picker.capture_state()
         select_log_level(session_id, status, host, reopen)
@@ -944,6 +949,9 @@ function M.open(state, host, resume_state, defaults)
             }),
             row("system", "transcript-guides", "Display", "Transcript guides", {
               field("transcript-guides", "toggle", active.show_transcript_guides ~= false, "Enabled"),
+            }),
+            row("system", "exchange-timestamps", "Display", "Exchange timestamps", {
+              field("exchange-timestamps", "toggle", active.show_exchange_timestamps ~= false, "Enabled"),
             }),
             row("system", "logging", "Debug", "Logging", {
               field("logging", "action", status.level, "Level"),

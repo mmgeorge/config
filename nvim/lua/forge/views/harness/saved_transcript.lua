@@ -21,6 +21,7 @@ local session_open = require("forge.views.harness.session_open")
 ---@field block table[]
 ---@field target ForgeSavedTranscriptTarget[]
 ---@field show_transcript_guides boolean
+---@field show_exchange_timestamps boolean
 ---@field focus_block? string
 
 ---@class ForgeSavedTranscriptView
@@ -93,6 +94,7 @@ end
 function M.prepare(result, current, done)
   local document = "harness:saved:" .. result.session.id .. ":" .. tostring(vim.uv.hrtime())
   local transcript = replica.open(document, {
+    show_exchange_timestamps = result.show_exchange_timestamps,
     filetype = "ForgeHarness", source_projected = true, preserve_view = true, preserve_topline = true,
   })
   layout.configure_transcript_buffer(transcript.buffer)
@@ -122,6 +124,7 @@ function M.replace(view, result, current, done)
       view.session = result.session
       view.details = require("forge.views.harness.saved_transcript_details").new(view, result, M.render)
       vim.b[view.transcript.buffer].forge_transcript_guides = result.show_transcript_guides
+      require("forge.timestamps").set_visible(view.transcript, result.show_exchange_timestamps ~= false)
       require("forge.views.harness.tabline").refresh()
     end
     done(failure)

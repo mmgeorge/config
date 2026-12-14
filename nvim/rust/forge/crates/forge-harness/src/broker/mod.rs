@@ -233,6 +233,7 @@ pub struct BrokerSnapshot {
     pub show_context_growth: Option<bool>,
     /// Effective visibility of top-level transcript gutter guides.
     pub show_transcript_guides: bool,
+    pub show_exchange_timestamps: bool,
     pub check_editing: bool,
     /// Indicates whether reported tui-test commands are automatically approved.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -306,6 +307,7 @@ pub struct SessionPreview {
     #[serde(flatten)]
     pub transcript: forge_buffer::patch::BufferSnapshot,
     pub show_transcript_guides: bool,
+    pub show_exchange_timestamps: bool,
 }
 
 impl forge_protocol::RpcRequest for SessionPreviewRequest {
@@ -341,9 +343,9 @@ impl SessionPreviewRequest {
         Ok(SessionPreview {
             transcript,
             show_transcript_guides: settings.desired.show_transcript_guides.unwrap_or(true),
+            show_exchange_timestamps: settings.desired.show_exchange_timestamps.unwrap_or(true),
         })
     }
-
 }
 
 /// Represents the durable owner and question state presented by the Harness question UI.

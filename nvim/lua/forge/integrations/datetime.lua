@@ -93,6 +93,25 @@ function M.calendar_day_delta(epoch, now)
   return math.floor((os.difftime(now_midnight, then_midnight) / 86400) + 0.5)
 end
 
+---Format an exchange opening in the reader's local calendar.
+---@param opened_ms integer
+---@param now integer
+---@return string
+function M.exchange_time(opened_ms, now)
+  local epoch = math.floor(opened_ms / 1000)
+  local age = now - epoch
+  if age < 60 then return "Just now" end
+  if age < 3600 then return M.ago(math.floor(age / 60), "minute") end
+  local days = M.calendar_day_delta(epoch, now)
+  if days == 0 then return M.ago(math.floor(age / 3600), "hour") end
+  local time = tostring(os.date("%I:%M %p", epoch)):gsub("^0", "")
+  if days == 1 then return "Yesterday at " .. time end
+  if days < 7 then return os.date("%A", epoch) .. " at " .. time end
+  local format = os.date("%Y", epoch) == os.date("%Y", now) and "%b %d" or "%b %d, %Y"
+  local date = tostring(os.date(format, epoch)):gsub(" 0(%d)", " %1", 1)
+  return date .. " at " .. time
+end
+
 ---@param value any
 ---@param opts? { yesterday?: boolean }
 ---@return string

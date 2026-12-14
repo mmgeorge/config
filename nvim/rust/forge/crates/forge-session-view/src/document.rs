@@ -844,6 +844,7 @@ impl TranscriptDocument {
                 .metadata
                 .transcript_exchange
                 .clone_from(&previous.metadata.transcript_exchange);
+            block.metadata.exchange_opened_at_ms = previous.metadata.exchange_opened_at_ms;
         }
         Ok(self.document.replace_block(block)?)
     }

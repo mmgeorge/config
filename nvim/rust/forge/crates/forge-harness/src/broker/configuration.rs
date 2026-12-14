@@ -1324,6 +1324,7 @@ impl HarnessBroker {
             || candidate.params.approval_timeout.is_some()
             || candidate.params.tool_timeout.is_some()
             || candidate.params.show_transcript_guides.is_some()
+            || candidate.params.show_exchange_timestamps.is_some()
             || candidate.subagent_limit.is_some()
         {
             crate::settings::SettingScope::Session
@@ -1395,6 +1396,10 @@ impl HarnessBroker {
             }
             if let Some(enabled) = candidate.params.show_transcript_guides {
                 portable.show_transcript_guides = Some(enabled);
+                changed = true;
+            }
+            if let Some(enabled) = candidate.params.show_exchange_timestamps {
+                portable.show_exchange_timestamps = Some(enabled);
                 changed = true;
             }
         }

@@ -405,6 +405,9 @@ function M.attach(session, window)
   for _, name in ipairs({ "foldmethod", "foldenable", "foldcolumn" }) do saved[name] = vim.wo[window][name] end
   window_state[window] = saved
   update_progress(window, saved)
+  if session.show_exchange_timestamps and session.timestamps and session.sequence:count() > 0 and session.timestamps[session.sequence:at(0).id] then
+    require("forge.timestamps").show_first(window)
+  end
   local options = vim.wo[window][0]
   options.foldenable = false
   options.foldmethod = "manual"

@@ -235,6 +235,9 @@ pub struct BlockMetadata {
     /// Top-level exchange whose transcript contains this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_exchange: Option<String>,
+    /// Unix milliseconds on the opening block only, for the editor's local time label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_opened_at_ms: Option<i64>,
     /// Identity of a changed diff row, independent of display and index placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_question_anchor: Option<String>,

@@ -33,6 +33,7 @@ The configuration object accepts the fields below. Omitted fields retain their c
 | `plan_compact` | Boolean. Enabling requires native compaction support. |
 | `subagent_tools`, `lsp_tools`, `session_tools`, `status_thoughts` | Boolean feature selections. Tool-registry changes can clean up provider execution. |
 | `show_transcript_guides` | Boolean session display override, on by default. Changes the transcript gutter without restarting the provider. |
+| `show_exchange_timestamps` | Boolean session display override, on by default. Shows the local start time above each exchange without restarting the provider. |
 | `session_policy` | Boolean. True chooses the session settings layer for directly persisted configuration. Auto-compaction changes also use that layer. Other direct portable settings use the global layer. |
 
 Portable settings use record format 2. Records from other formats remain hidden without migration; provider-specific model settings use separate storage. Automatic plan acceptance belongs to the active task and is controlled by `/plan accept on/off`, not portable settings.

@@ -326,6 +326,9 @@ pub struct PortableSettings {
     /// Shows top-level transcript gutter guides, enabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_transcript_guides: Option<bool>,
+    /// Shows exchange timestamps, enabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_exchange_timestamps: Option<bool>,
     #[serde(default)]
     /// Records selection by source identity, independent of provider display names.
     pub skill: BTreeMap<String, bool>,
@@ -398,6 +401,11 @@ impl PortableSettings {
                 "show_transcript_guides",
                 self.show_transcript_guides.is_some()
                     && self.show_transcript_guides != previous.show_transcript_guides,
+            ),
+            (
+                "show_exchange_timestamps",
+                self.show_exchange_timestamps.is_some()
+                    && self.show_exchange_timestamps != previous.show_exchange_timestamps,
             ),
             ("skill", self.skill != previous.skill),
             ("mcp", self.mcp != previous.mcp),
@@ -473,6 +481,9 @@ impl PortableSettings {
         }
         if overriding.show_transcript_guides.is_some() {
             self.show_transcript_guides = overriding.show_transcript_guides;
+        }
+        if overriding.show_exchange_timestamps.is_some() {
+            self.show_exchange_timestamps = overriding.show_exchange_timestamps;
         }
         if overriding.approval_timeout.is_some() {
             self.approval_timeout = overriding.approval_timeout;

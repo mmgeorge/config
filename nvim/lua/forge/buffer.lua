@@ -106,6 +106,7 @@ local function validate_metadata(entry, read_row, region_seen, validate_boundary
   local source_anchor = entry.metadata.source_anchor
   local exchange = entry.metadata.transcript_exchange
   if exchange and exchange ~= vim.NIL then identity(exchange) end
+  if entry.metadata.exchange_opened_at_ms then counter(entry.metadata.exchange_opened_at_ms) end
   if source_anchor and source_anchor ~= vim.NIL then
     identity(source_anchor.owner)
     local located = false
@@ -198,7 +199,7 @@ end
 --- after preparation. after_commit runs after view restoration. Both callbacks run without yielding
 --- inside the same publication and must not schedule work.
 ---@param document string
----@param options? {buffer?: integer, physical?: boolean, generated?: boolean, source_projected?: boolean, expected_changedtick?: integer, filetype?: string, preserve_view?: boolean, preserve_topline?: boolean, retain_removed_position?: boolean, before_commit?: fun(), after_commit?: fun(), editable?: table, recover?: fun(), notice?: fun(message: string)}
+---@param options? {buffer?: integer, physical?: boolean, generated?: boolean, source_projected?: boolean, expected_changedtick?: integer, filetype?: string, preserve_view?: boolean, preserve_topline?: boolean, show_exchange_timestamps?: boolean, retain_removed_position?: boolean, before_commit?: fun(), after_commit?: fun(), editable?: table, recover?: fun(), notice?: fun(message: string)}
 function M.open(document, options)
   options = options or {}
   identity(document)
@@ -226,6 +227,7 @@ function M.open(document, options)
     physical = physical, generated = generated, previous_native = previous_native,
     preserve_view = options.preserve_view == true,
     preserve_topline = options.preserve_topline == true,
+    show_exchange_timestamps = options.show_exchange_timestamps ~= false,
     retain_removed_position = options.retain_removed_position == true,
     before_commit = options.before_commit,
     after_commit = options.after_commit,
@@ -463,6 +465,19 @@ function M.preflight(session, patch, options)
     released_region = released_region, region_owner = region_owner }
 end
 
+local function install_layout(session, id, entry, row, locate)
+  local marks = require("forge.content_layout").install(session.buffer, session.namespace,
+    row, entry, locate, session.materialized_prefix)
+  if session.timestamps then session.timestamps[id] = nil end
+  local opened = entry.metadata.exchange_opened_at_ms
+  if not opened then return marks end
+  if locate then row = locate(row) end
+  if not row then return marks end
+  local timestamps = require("forge.timestamps")
+  marks[#marks + 1] = timestamps.install(session, id, row, opened)
+  return marks
+end
+
 local function install_metadata(session, prepared, replace_all)
   local physical_row = prepared.source_projected and session.physical_row or nil
   local layout_row = prepared.source_projected and session.source_layout_row or physical_row
@@ -471,6 +486,7 @@ local function install_metadata(session, prepared, replace_all)
     vim.api.nvim_buf_clear_namespace(session.buffer, session.namespace, 0, -1)
     session.marks = {}
     session.layout_marks = {}
+    if session.timestamps then session.timestamps = {} end
     session.sentinel = vim.api.nvim_buf_set_extmark(session.buffer, session.namespace, 0, 0, {})
   end
   for _, set in ipairs({ prepared.changed, prepared.retired }) do
@@ -480,14 +496,14 @@ local function install_metadata(session, prepared, replace_all)
         vim.api.nvim_buf_del_extmark(session.buffer, session.namespace, handle)
       end
       session.marks[id] = nil
+      if session.timestamps then session.timestamps[id] = nil end
       if session.layout_marks then session.layout_marks[id] = nil end
     end
   end
   for id in pairs(prepared.changed) do
       local entry, mark = prepared.block[id], {}
       local start_row = prepared.position[id]
-      local layout_marks = require("forge.content_layout").install(session.buffer, session.namespace,
-        start_row, entry, layout_row, session.materialized_prefix)
+      local layout_marks = install_layout(session, id, entry, start_row, layout_row)
       session.layout_marks = session.layout_marks or {}
       session.layout_marks[id] = layout_marks
       vim.list_extend(mark, layout_marks)
@@ -555,7 +571,7 @@ function M.refresh_source_layout(session, locate)
       end
     end
     local _, start = session.sequence:position(node.id)
-    local marks = require("forge.content_layout").install(session.buffer, session.namespace, start, node.entry, locate, session.materialized_prefix)
+    local marks = install_layout(session, node.id, node.entry, start, locate)
     session.layout_marks[node.id] = marks
     vim.list_extend(retained, marks)
     session.marks[node.id] = retained
@@ -731,6 +747,7 @@ local function commit_patch(session, patch)
       decorations.attach(session)
       checkpoint("decorations")
       buffer_view.restore(session, retained_view)
+      if session.show_first_timestamp then require("forge.timestamps").after_commit(session) end
       if session.after_commit then session.after_commit() end
       checkpoint("view_restore")
     end)
@@ -861,6 +878,7 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
     ok, prepared.failure = pcall(function()
       decorations.attach(session)
       buffer_view.restore(session, retained_view)
+      if session.show_first_timestamp then require("forge.timestamps").after_commit(session) end
       if session.after_commit then session.after_commit() end
     end)
     if not ok then return M.fail_apply(session, prepared.failure) end
@@ -941,6 +959,7 @@ end
 
 local function release(session, preserve_buffer)
   if session.status == "Closed" then return end
+  if session.stop_timestamps then session.stop_timestamps() end
   session.status = "Closed"
   if session.lifecycle_autocmd then
     pcall(vim.api.nvim_del_autocmd, session.lifecycle_autocmd)

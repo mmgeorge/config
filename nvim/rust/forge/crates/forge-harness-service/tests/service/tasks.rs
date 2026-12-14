@@ -161,6 +161,16 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         tokio::task::yield_now().await;
     };
     assert_no_private_thought(&live);
+    let opening_times = |frame: &BufferSnapshot| {
+        frame
+            .block
+            .iter()
+            .filter_map(|block| block.metadata.exchange_opened_at_ms)
+            .collect::<Vec<_>>()
+    };
+    let opened = opening_times(&live);
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0] > 0);
     transcript
         .expand(&live, 1, |node| node.kind == NodeKind::Exchange)
         .await?;
@@ -172,7 +182,9 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         ExchangeState::Complete
     );
     assert_saved_thought(&transcript, 2).await?;
+    assert_eq!(opening_times(&transcript.snapshot().await?), opened);
     transcript.reopen().await?;
+    assert_eq!(opening_times(&transcript.snapshot().await?), opened);
     transcript
         .expand(&transcript.snapshot().await?, 3, |node| {
             node.kind == NodeKind::Exchange

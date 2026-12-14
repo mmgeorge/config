@@ -1350,6 +1350,12 @@ provider reports it. Codex MCP
 schema estimates appear on the server row with a blank Share. Antigravity
 lists the selections Forge applied to the conversation.
 
+**Exchange timestamps** under `/config` → **System** → **Display** is on by default.
+It shows the start time above each exchange in muted text. Recent labels
+such as **Just now**, **1 minute ago** and **2 hours ago** update every minute.
+Older exchanges show the local time with **Yesterday**, the weekday or a date.
+The year appears for dates outside the current year.
+
 Live tool groups show a folded count heading until you expand them. Individual
 tool output stays behind each tool's own expansion control while its exchange
 is resident. In a standalone output window, press `E` to export its snapshot to
@@ -1942,7 +1948,7 @@ Both timeout settings show one value, such as `10m`. Enter opens an
 inline editor: Up/Down adjust the duration, Enter saves, and Esc cancels. Values
 step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
 The endpoints do not wrap.
-**System** contains Thoughts, Token usage, Context growth, and Transcript guides under Display and Logging under Debug.
+**System** contains Thoughts, Token usage, Context growth, Transcript guides, and Exchange timestamps under Display and Logging under Debug.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default. It records rate-limited slow UI and queue-edit diagnostics
 locally in `stdpath("cache")/forge/harness-perf.log`. Trace enables detailed

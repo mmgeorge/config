@@ -296,6 +296,7 @@ function M.open(options, callback)
   end
   local transfer_timing
   owner.transcript = replica.open(identity, { buffer = options.transcript_buffer, generated = true, preserve_view = true, preserve_topline = true, source_projected = true,
+    show_exchange_timestamps = options.show_exchange_timestamps,
     expected_changedtick = transcript_tick, filetype = "ForgeHarness", notice = notice,
     before_commit = function()
       if transfer_timing and not transfer_timing.commit then transfer_timing.commit = perf.now() end

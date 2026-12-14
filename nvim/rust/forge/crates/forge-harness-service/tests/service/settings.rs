@@ -249,7 +249,8 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
             ConfigureSession::default()
                 .access(access)
                 .subagent_limit(24)?
-                .show_transcript_guides(false),
+                .show_transcript_guides(false)
+                .show_exchange_timestamps(false),
         )
         .await?;
     let changed = client
@@ -270,6 +271,7 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     assert_eq!(current.session.approval_timeout, timeout);
     assert_eq!(current.subagent_limit, 24);
     assert!(!current.show_transcript_guides);
+    assert!(!current.show_exchange_timestamps);
     let saved = client
         .rpc(session, GetSettings::default())
         .await?
@@ -280,12 +282,15 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
         Some(NonZeroUsize::try_from(24usize)?.into())
     );
     assert_eq!(layers.session.show_transcript_guides, Some(false));
+    assert_eq!(layers.session.show_exchange_timestamps, Some(false));
     assert_eq!(layers.session.approval_timeout, Some(timeout));
     assert!(layers.global.subagent_limit.is_none());
     assert!(layers.global.show_transcript_guides.is_none());
+    assert!(layers.global.show_exchange_timestamps.is_none());
     assert!(layers.global.approval_timeout.is_none());
     let sibling = client.rpc(session, NewSessionRequest::default()).await?;
     assert!(sibling.show_transcript_guides);
+    assert!(sibling.show_exchange_timestamps);
     assert_eq!(sibling.subagent_limit, 8);
     let sibling_id = sibling.session.id.as_str();
     let other = client

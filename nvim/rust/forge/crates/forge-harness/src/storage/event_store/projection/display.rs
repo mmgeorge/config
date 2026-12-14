@@ -1340,6 +1340,7 @@ fn render_exchange_with_sections(
     let id = exchange.id().to_string();
     let renderer = TranscriptRenderer::new(width)?;
     let mut entry = render_opening(connection, width, &renderer, exchange, &id, text_read)?;
+    entry.entry.block[0].metadata.exchange_opened_at_ms = Some(exchange.opened_at_ms);
     entry.entry.id.clone_from(&id);
     let thought_expanded = sections.thought.is_some();
     entry.retain_rows([render_thought(

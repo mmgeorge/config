@@ -633,6 +633,7 @@ local function render()
       and (opening_epoch == nil or state.runtime_epoch == opening_epoch)
   end
   state.presentation = require("forge.views.harness.presentation").open({
+    show_exchange_timestamps = state.show_exchange_timestamps,
     startup_trace = state.startup_trace,
     capability = function() return state.capability end,
     runtime_epoch = function() return state.runtime_epoch end,

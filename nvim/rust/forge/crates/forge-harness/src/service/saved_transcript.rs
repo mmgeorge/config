@@ -99,6 +99,10 @@ impl SessionHistory<'_> {
                                     .desired
                                     .show_transcript_guides
                                     .unwrap_or(true),
+                                show_exchange_timestamps: settings
+                                    .desired
+                                    .show_exchange_timestamps
+                                    .unwrap_or(true),
                                 target,
                                 focus_block,
                             },

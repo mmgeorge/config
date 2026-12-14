@@ -2128,6 +2128,77 @@ T["transcript_screen_rows_stay_stable_through_content_and_status_shrinkage"] = f
   eq(grown.focused, true)
 end
 
+T["exchange_timestamp_ages_above_the_prompt_without_editing_it"] = function()
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local opened = os.time({ year = 2025, month = 12, day = 8, hour = 14, min = 30 })
+  local now, tick, stopped = opened
+  stub(require("forge.integrations.datetime"), "now", function() return now end)
+  stub(require("forge.infra.render_loop"), "every", function(interval, callback)
+    eq(interval, 60000)
+    tick = callback
+    return function() stopped = true end
+  end)
+  require("forge.infra.highlights").setup()
+  local replica = require("forge.buffer")
+  local transcript = replica.open("timestamps", {
+    filetype = "ForgeHarness", source_projected = true, preserve_view = true, preserve_topline = true,
+  })
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, transcript.buffer)
+  require("forge.input").open(transcript, window, { fold_markers = true })
+  local prompt = { id = "1:prompt", text = { "Review" }, metadata = {
+    target = {}, decoration = {}, editable_region = {}, transcript_exchange = "1",
+    exchange_opened_at_ms = opened * 1000, layout = { indent = 2, marker = { text = "●", capture = "ForgeHarnessPrompt" } },
+  } }
+  eq(replica.apply_snapshot(transcript, {
+    document = transcript.document, revision = 0, block = { prompt },
+  }).kind, "Applied")
+  local function label(seconds)
+    now = opened + seconds
+    tick()
+    vim.cmd("redraw!")
+    local row = vim.fn.screenpos(window, 1, 1).row - 2
+    local muted = vim.api.nvim_get_hl(0, { name = "ForgeHarnessTimestamp", link = false }).fg
+    eq(vim.api.nvim__inspect_cell(1, row, 0)[2].foreground, muted)
+    local cells = {}
+    for column = 0, 31 do cells[#cells + 1] = vim.api.nvim__inspect_cell(1, row, column)[1] end
+    return vim.trim(table.concat(cells))
+  end
+  eq(label(0), "Just now")
+  local state = { session = { id = "timestamps" }, transcript_buf = transcript.buffer,
+    presentation = { transcript = transcript } }
+  local function toggle(enabled)
+    assert(require("forge.views.harness.snapshot").apply(state, {
+      session = state.session, show_exchange_timestamps = enabled,
+    }))
+    vim.cmd("redraw!")
+  end
+  toggle(false)
+  eq(stopped, true)
+  eq(vim.fn.screenpos(window, 1, 1).row, vim.api.nvim_win_get_position(window)[1] + 1)
+  stopped = false
+  toggle(true)
+  eq(label(0), "Just now")
+  eq(label(60), "1 minute ago")
+  eq(label(3600), "1 hour ago")
+  eq(label(86400), "Yesterday at 2:30 PM")
+  eq(label(2 * 86400), "Monday at 2:30 PM")
+  eq(label(7 * 86400), "Dec 8 at 2:30 PM")
+  eq(label(31 * 86400), "Dec 8, 2025 at 2:30 PM")
+  eq(vim.api.nvim_buf_line_count(transcript.buffer), 1)
+  local next_prompt = vim.deepcopy(prompt)
+  next_prompt.id, next_prompt.metadata.transcript_exchange = "2:prompt", "2"
+  next_prompt.metadata.exchange_opened_at_ms = now * 1000
+  eq(replica.apply_snapshot(transcript, {
+    document = transcript.document, revision = 1, block = { prompt, next_prompt },
+  }).kind, "Applied")
+  eq(label(31 * 86400 + 60), "Dec 8, 2025 at 2:30 PM")
+  local second = vim.fn.screenpos(window, 2, 1).row - 2
+  eq(vim.api.nvim__inspect_cell(1, second, 0)[1], "1")
+  replica.close(transcript)
+  eq(stopped, true)
+end
+
 T["only_the_commentary_marker_pulses_until_the_answer_arrives"] = function()
   vim.api.nvim__inspect_cell(1, 0, 0)
   local draw, stopped

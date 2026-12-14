@@ -120,6 +120,8 @@ unfinished body in history. Reasoning summaries supply the live status preview.
 
 The open Main transcript keeps the reader's explicit fold expansions when a resident exchange settles. Live and saved Thought use the same commentary boundaries and fold builder. The builder assigns the final fold IDs before linking children, so the editor can follow the parent chain from each activity row to the exchange guide. Task outcome notices appear beneath the activity fold and final response.
 
+The first content block of each exchange carries `exchange_opened_at_ms`. Live projection takes this from the exchange creation time. Saved projection uses the opening record already loaded for the page. Neovim formats the timestamp in local time, so reopening a session preserves the original start time.
+
 Thought merges saved tool calls, skill and instruction reads, commentary and earlier answers, steers, and compactions in display order. A saved tool shows its identity, outcome, and structured file changes in its original position. Raw output is available from the live session owner.
 
 Steering rows take their prompt color from the turn that accepted them. The live exchange carries that turn's access label with the input, and saved Thought reads it through the steer row's turn reference.

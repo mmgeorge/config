@@ -59,6 +59,7 @@ function Reveal:publish(document, views, reset, handoff)
   local prompt_row, response_row
   local complete_response = true
   local exchange, settled, live
+  local prompt_fill = 0
   local finish, newest = exchange_range(document.sequence, self)
   for index = finish, 0, -1 do
     local block = document.sequence:at(index)
@@ -76,6 +77,7 @@ function Reveal:publish(document, views, reset, handoff)
         live = node.lifecycle == "live"
       elseif exchange and marker and marker ~= vim.NIL and marker.capture == "ForgeHarnessPrompt" then
         local _, row = document.sequence:position(block.id)
+        if document.show_exchange_timestamps and not prompt_row and metadata.exchange_opened_at_ms then prompt_fill = 1 end
         prompt_row = prompt_row or row
         break
       elseif not exchange and not prompt_row and marker and marker ~= vim.NIL
@@ -152,7 +154,7 @@ function Reveal:publish(document, views, reset, handoff)
             local margin = math.min(scrolloff, math.floor((height - 1) / 2))
             if margin > 0 then vim.cmd("normal! " .. margin .. "gj") end
             local view = vim.fn.winsaveview()
-            view.topline, view.skipcol, view.topfill, view.leftcol = first_row + 1, 0, 0, 0
+            view.topline, view.skipcol, view.topfill, view.leftcol = first_row + 1, 0, prompt_fill, 0
             vim.fn.winrestview(view)
           end)
         end

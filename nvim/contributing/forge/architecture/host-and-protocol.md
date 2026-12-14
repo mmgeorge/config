@@ -192,6 +192,8 @@ Wire version 67 adds the control request `session.active.stop`. The request enve
 names the target session. The response reports its ID as `stopped` and the
 retired owner's `runtime_epoch` after cleanup releases the lease.
 
+Wire version 79 adds the `show_exchange_timestamps` display setting to configuration, session snapshots and saved transcript views. The opening block carries `exchange_opened_at_ms` independently of visibility so the editor can toggle timestamps without reloading history.
+
 Wire version 78 adds `session.active.terminate` with the same session address
 and response as `session.active.stop`. It forces collection of the selected
 session and its managed children. Both requests bypass ordinary owner admission

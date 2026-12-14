@@ -1336,6 +1336,13 @@ pub(super) fn project_with_options(
         .collect();
     super::nodes::link(&mut blocks);
     let exchange = entry.exchange();
+    if let Some(exchange) = exchange
+        && let Some(opening) = blocks
+            .iter_mut()
+            .find(|block| !block.id.0.ends_with(":separator"))
+    {
+        opening.metadata.exchange_opened_at_ms = Some(exchange.created_at_ms);
+    }
     let response_tail = projection.response_tail.and_then(|section_id| {
         let exchange = exchange?;
         let turn_id = exchange.turn.last().map(|turn| turn.id().to_owned());
