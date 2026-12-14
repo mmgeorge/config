@@ -15,6 +15,7 @@ local M = {}
 ---@class ForgeRowLayout
 ---@field column integer
 ---@field width integer
+---@field diff? boolean
 ---@field insertion ForgePrefixInsertion[]
 ---@field continuation {column: integer, text: string, capture: string}[]
 
@@ -115,8 +116,10 @@ function M.prepare(entry, read_row)
       end
       local width = 0
       for _, chunk in ipairs(insertion.chunk) do
-        if not insertion.overlay and (chunk.text == "+" or chunk.text == "~" or chunk.text == "-")
-          and (chunk.capture == "ForgeAddLineNr" or chunk.capture == "ForgeModifyLineNr" or chunk.capture == "ForgeDeleteLineNr") then
+        local changed = chunk.capture == "ForgeAddLineNr" or chunk.capture == "ForgeModifyLineNr"
+          or chunk.capture == "ForgeDeleteLineNr"
+        if changed or chunk.capture == "ForgeContextLineNr" then row_layout.diff = true end
+        if changed and not insertion.overlay and (chunk.text == "+" or chunk.text == "~" or chunk.text == "-") then
           row_layout.continuation[#row_layout.continuation + 1] = {
             column = start + width, text = chunk.text, capture = chunk.capture,
           }
@@ -183,7 +186,8 @@ function M.install(buffer, namespace, start_row, entry, physical_row, materializ
         local overlay = insertion.overlay or materialized and column == 0
         marks[#marks + 1] = vim.api.nvim_buf_set_extmark(buffer, namespace,
           target_row, column, {
-          virt_text = chunks, virt_text_pos = overlay and "overlay" or "inline", hl_mode = "combine", priority = insertion.priority,
+          virt_text = chunks, virt_text_pos = overlay and "overlay" or "inline",
+          hl_mode = row_layout.diff and "replace" or "combine", priority = insertion.priority,
           right_gravity = true, strict = true,
         })
       end

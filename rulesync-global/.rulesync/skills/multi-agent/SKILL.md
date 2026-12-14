@@ -12,6 +12,8 @@ targets:
 
 Keep the next dependency local. Delegate a bounded outcome when you can advance separate work while the child runs. Use the tools and enabled profiles advertised in the current permissions.
 
+Use no more than 4 agents at a time unless requested otherwise.
+
 ## Choose the stage
 
 Identify the next observable result, its prerequisites and the permitted check that will prove it. Complete prerequisite checks before spawning. Checks cannot start while delegated agents are active, and active checks hold new launches. Respect the user's limits on validation and report missing evidence.

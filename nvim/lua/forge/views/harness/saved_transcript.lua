@@ -43,6 +43,7 @@ local session_open = require("forge.views.harness.session_open")
 ---@field closed? boolean
 ---@field retired? boolean
 ---@field provider_usage_panel? ForgeProviderUsagePanel
+---@field selection? {start: fun(), close: fun()}
 
 ---@type table<integer, ForgeSavedTranscriptView>
 local view_by_tab = {}
@@ -183,6 +184,7 @@ local function commands(view, retry)
   command_set.register(set, "open_timeline", function() view.details.activate() end)
   command_set.register(set, "toggle_activity", function() view.details.activate() end)
   command_set.register(set, "collapse_saved", function() view.details.collapse() end)
+  command_set.register(set, "visual_line_with_gutter", assert(view.selection).start)
   command_set.register(set, "previous_prompt", function() navigate_prompt(view, true) end)
   command_set.register(set, "next_prompt", function() navigate_prompt(view, false) end)
   command_set.register(set, "timeline_back", function()
@@ -222,6 +224,7 @@ function M.attach(view, window, retry)
   vim.api.nvim_win_set_buf(window, buffer)
   layout.configure_transcript_window(window)
   view.input = layout.open_transcript_view(view.transcript, window)
+  view.selection = require("forge.document_commands").attach_selection(view.transcript, { normalize = false })
   view.commands = commands(view, retry)
   keymaps.setup_view_keymaps(buffer, "harness", view.commands)
   local hint = keymaps.view_hint_entries("harness", view.commands, view, "saved_status")[1]
@@ -290,6 +293,7 @@ function M.release(view, preserve_buffer)
       vim.wo[view.destination.window].winbar = view.previous_winbar or ""
     end
   end
+  if view.selection then view.selection.close() end
   if view.input then input.close(view.input) end
   view.details.invalidate()
   replica.close(view.transcript, { preserve_buffer = preserve_buffer })

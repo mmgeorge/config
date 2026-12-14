@@ -1,6 +1,5 @@
 mod messages;
 
-use forge_session_view::error::{Context, Result};
 use forge_buffer::{
     block::{
         BlockAnchor, BlockMetadata, BufferBlock, ContentLayout, Decoration, FoldRange, Gutter,
@@ -13,6 +12,7 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_markdown::suggestion::SuggestionTarget;
+use forge_session_view::error::{Context, Result};
 use forge_session_view::{
     diff_view::{diff_indent, nest_branch, replace_tree},
     document::{DiffSubtreeEdit, TranscriptChange, TranscriptDocument, TranscriptEntry},
@@ -94,13 +94,18 @@ fn only_successful_input_advances_the_addressed_view() -> Result<()> {
     input.view = ViewId("second".into());
     view.register(input.view.clone());
     assert!(
-        view.status_action::<(), _>(&input.view, input.sequence, || Err(forge_session_view::SessionViewError::Rejected("missing target".into())))
+        view.status_action::<(), _>(&input.view, input.sequence, || Err(
+            forge_session_view::SessionViewError::Rejected("missing target".into())
+        ))
         .is_err()
     );
     view.validate_input(&input, activation)?;
     assert!(
-        view.status_action(&input.view, input.sequence, || Ok::<_, forge_session_view::SessionViewError>(()))
-            .is_err()
+        view.status_action(&input.view, input.sequence, || Ok::<
+            _,
+            forge_session_view::SessionViewError,
+        >(()))
+        .is_err()
     );
     view.close_view(&input.view)?;
     input.sequence = InputSequence(2);
@@ -157,10 +162,11 @@ fn live_entries_shift_later_edits_and_release_replaced_history() -> Result<()> {
     Ok(())
 }
 
-fn projected_entries(entries: Vec<TranscriptEntry>) -> Result<(TranscriptDocument, SectionProjection)> {
-    let mut source = TranscriptDocument::initialize(
-        DocumentId("source".into()), "session".into(), 0, entries,
-    )?;
+fn projected_entries(
+    entries: Vec<TranscriptEntry>,
+) -> Result<(TranscriptDocument, SectionProjection)> {
+    let mut source =
+        TranscriptDocument::initialize(DocumentId("source".into()), "session".into(), 0, entries)?;
     let view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
     Ok((source, view))
 }
@@ -391,18 +397,8 @@ fn heading_fold(id: &str, end: &str) -> FoldRange {
     }
 }
 
-/// Saved diff rows carry no transcript nesting, so the splice places them one level under
-/// the heading they replace the body of, wherever that heading sits.
-#[test]
-fn replacement_rows_nest_under_their_heading() -> Result<()> {
-    let mut heading = laid_out_block("changes", "▸ Changed 1 file +1 -0", Some(4))?;
-    heading.metadata.fold.push(heading_fold("changes", "changes:body"));
-    let mut block = vec![
-        heading,
-        laid_out_block("changes:body", "Created notes/wave.txt +1 -0", Some(6))?,
-        laid_out_block("following", "● Next row", Some(2))?,
-    ];
-    let mut source = laid_out_block("changes:shared:file:0:source", "wave", Some(4))?;
+fn added_line(id: &str, text: &str, indent: Option<usize>) -> Result<BufferBlock> {
+    let mut source = laid_out_block(id, text, indent)?;
     source.metadata.gutter.push(Gutter {
         placement: GutterPlacement::Inline,
         position: TextPosition { row: 0, column: 0 },
@@ -412,6 +408,38 @@ fn replacement_rows_nest_under_their_heading() -> Result<()> {
         }],
         priority: 100,
     });
+    Ok(source)
+}
+
+#[test]
+fn top_level_edits_start_at_the_guide_edge() -> Result<()> {
+    let heading = laid_out_block("edits", "Edits 1 file +1 -0", Some(2))?;
+    let rows = vec![
+        laid_out_block("file", "Modified wave.txt +1 -0", None)?,
+        laid_out_block("hunk", "@@ -1,1 +1,2 @@", None)?,
+        added_line("source", "    wave", None)?,
+    ];
+    let rows = nest_branch(&TargetId("edits".into()), rows, diff_indent(&heading))?;
+    assert_eq!(rows[0].text.row(0), Some("Modified wave.txt +1 -0"));
+    assert_eq!(rows[1].text.row(0), Some("@@ -1,1 +1,2 @@"));
+    assert_eq!(rows[2].metadata.gutter[0].position.column, 0);
+    assert_eq!(rows[2].text.row(0), Some("          wave"));
+    Ok(())
+}
+
+#[test]
+fn replacement_rows_preserve_relative_indent_and_source_ranges() -> Result<()> {
+    let mut heading = laid_out_block("changes", "▸ Changed 1 file +1 -0", Some(4))?;
+    heading
+        .metadata
+        .fold
+        .push(heading_fold("changes", "changes:body"));
+    let mut block = vec![
+        heading,
+        laid_out_block("changes:body", "Created notes/wave.txt +1 -0", Some(6))?,
+        laid_out_block("following", "● Next row", Some(2))?,
+    ];
+    let mut source = added_line("changes:shared:file:0:source", "wave", Some(4))?;
     source.metadata.visible_decoration.push(Decoration {
         range: TextRange {
             start: TextPosition { row: 0, column: 0 },
@@ -444,25 +472,22 @@ fn replacement_rows_nest_under_their_heading() -> Result<()> {
         indent,
         [
             ("changes", Some(4)),
-            ("changes:shared:file:0", Some(6)),
-            ("changes:shared:file:0:source", Some(8)),
+            ("changes:shared:file:0", Some(4)),
+            ("changes:shared:file:0:source", Some(6)),
             ("changes:shared:boundary", None),
             ("following", Some(2)),
         ]
     );
-    assert_eq!(
-        block[1].text.row(0),
-        Some("    Created notes/wave.txt +1 -0")
-    );
+    assert_eq!(block[1].text.row(0), Some("  Created notes/wave.txt +1 -0"));
     let source = &block[2];
-    assert_eq!(source.text.row(0), Some("            wave"));
-    assert_eq!(source.metadata.gutter[0].position.column, 6);
+    assert_eq!(source.text.row(0), Some("          wave"));
+    assert_eq!(source.metadata.gutter[0].position.column, 4);
     assert_eq!(
         source.metadata.gutter[0].placement,
         GutterPlacement::Overlay
     );
     let emphasis = &source.metadata.visible_decoration[0].range;
-    assert_eq!((emphasis.start.column, emphasis.end.column), (12, 16));
+    assert_eq!((emphasis.start.column, emphasis.end.column), (10, 14));
     Ok(())
 }
 

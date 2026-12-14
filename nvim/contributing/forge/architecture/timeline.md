@@ -832,6 +832,12 @@ session's editable plan workspace relative to `<session>`. Live tool rows and
 saved diff expansion use the same label rule. Fold identities, file actions,
 and raw patches use the original paths.
 
+The transcript status column already reserves two cells for its guide.
+`forge_session_view::diff_view::nest_branch` subtracts those cells before
+adding the heading's indentation to the file, hunk and source rows.
+`materialize_diff` then reserves space for the gutter and moves source
+ranges with the text, preserving the diff's own indentation on wrapped lines.
+
 ## Check results
 
 The indexed transcript renders the confirmed final reply outside the Thought

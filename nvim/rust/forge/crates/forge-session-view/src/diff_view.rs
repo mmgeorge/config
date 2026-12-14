@@ -113,6 +113,7 @@ pub fn retained_branch(
     ))
 }
 
+/// Get the heading's content column, including the two transcript marker cells.
 pub fn diff_indent(heading: &BufferBlock) -> usize {
     heading
         .metadata
@@ -121,12 +122,16 @@ pub fn diff_indent(heading: &BufferBlock) -> usize {
         .map_or(UNNESTED_INDENT, |layout| layout.indent)
 }
 
+/// Align the diff with its heading while preserving indentation within the diff.
 pub fn nest_branch(
     id: &TargetId,
     mut block: Vec<BufferBlock>,
     nesting: usize,
 ) -> Result<Vec<BufferBlock>> {
-    // Inline diff rows inherit the transcript heading's node depth.
+    // Both layouts reserve the same marker cells in Neovim's status column.
+    let padding = nesting
+        .checked_sub(UNNESTED_INDENT)
+        .context("diff heading has no room for the transcript marker")?;
     for block in &mut block {
         block
             .metadata
@@ -136,7 +141,7 @@ pub fn nest_branch(
                 marker: None,
                 source_indent: 0,
             })
-            .indent += nesting;
+            .indent += padding;
         forge_transcript::layout::materialize_diff(block)?;
     }
     block.push(BufferBlock {

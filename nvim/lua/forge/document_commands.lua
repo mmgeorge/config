@@ -16,11 +16,13 @@ function M.visual_row_range(window)
   return math.min(anchor, cursor), math.max(anchor, cursor)
 end
 
-local function selected_rows(session)
+local function selected_rows(session, first, last)
   assert(session.status == "Applied" and not session.applying, "document changed during selection")
   assert(not require("forge.editable").suspend_generated_text(session.editable), "local edits require acknowledgement before copying gutters")
-  local anchor, cursor = vim.fn.getpos("v")[2], vim.api.nvim_win_get_cursor(0)[1]
-  local first, last = math.min(anchor, cursor), math.max(anchor, cursor)
+  if not first then
+    local anchor, cursor = vim.fn.getpos("v")[2], vim.api.nvim_win_get_cursor(0)[1]
+    first, last = math.min(anchor, cursor), math.max(anchor, cursor)
+  end
   local rows = vim.api.nvim_buf_get_lines(session.buffer, first - 1, last, true)
   for index, text in ipairs(rows) do
     local location = session.decoration_location and session.decoration_location(first + index - 2)
@@ -81,8 +83,57 @@ local function selected_rows(session)
   return rows
 end
 
+-- Only the first characterwise fragment can start partway through the source.
+local function source_rows(session, lines, first, column)
+  local rows, changed = {}, false
+  for index, text in ipairs(lines) do
+    local row = first + index - 1
+    local bounds, header = gutter.bounds(session, row)
+    if header then
+      changed = true
+    else
+      local padding = bounds and bounds.diff and gutter.padding(session, bounds) or 0
+      if padding > column then
+        text = text:sub(padding - column + 1)
+        changed = true
+      end
+      -- getregion expands the cursor's virtual offset on an empty endpoint into spaces.
+      if bounds and bounds.diff and (index == 1 or index == #lines) and text:match("^ +$")
+        and #vim.api.nvim_buf_get_lines(session.buffer, row - 1, row, false)[1] == padding then
+        text, changed = "", true
+      end
+      rows[#rows + 1] = text
+    end
+    column = 0
+  end
+  return rows, changed
+end
+
+local function yank_source(session, event)
+  if not event.visual or event.operator ~= "y" or session.status ~= "Applied"
+    or event.regtype ~= "v" and event.regtype ~= "V" then return end
+  local first = vim.api.nvim_buf_get_mark(session.buffer, "[")
+  local last = vim.api.nvim_buf_get_mark(session.buffer, "]")
+  local lines = event.regcontents
+  local register = event.regname == "" and '"' or event.regname:lower()
+  -- An uppercase register already contains the previous yank.
+  local start = event.regname:match("^[A-Z]$") and #lines - (last[1] - first[1]) or 1
+  if start < 1 then return end
+  local rows, changed
+  if session.gutter_selection and event.regtype == "V" then
+    rows, changed = selected_rows(session, first[1], last[1]), true
+  else
+    rows, changed = source_rows(session, start == 1 and lines or vim.list_slice(lines, start),
+      first[1], event.regtype == "v" and first[2] or 0)
+  end
+  if changed then
+    if start > 1 then rows = vim.list_extend(vim.list_slice(lines, 1, start - 1), rows) end
+    vim.fn.setreg(register, rows, event.regtype)
+  end
+end
+
 ---Read the active Visual region, including displayed gutters when selected with the gutter command.
----@param session? {gutter_selection?: {window: integer}}
+---@param session? table
 ---@return string[]
 function M.selection_lines(session)
   local mode = vim.fn.mode()
@@ -90,7 +141,13 @@ function M.selection_lines(session)
   if mode == "V" and gutter_selection and gutter_selection.window == vim.api.nvim_get_current_win() then
     return selected_rows(session)
   end
-  return vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = mode })
+  local anchor, cursor = vim.fn.getpos("v"), vim.fn.getpos(".")
+  local lines = vim.fn.getregion(anchor, cursor, { type = mode })
+  if not session or mode ~= "V" and mode ~= "v" then return lines end
+  local first = anchor[2] < cursor[2] or anchor[2] == cursor[2] and anchor[3] < cursor[3]
+  local start = first and anchor or cursor
+  local rows = source_rows(session, lines, start[2], mode == "v" and start[3] - 1 or 0)
+  return rows
 end
 
 --- Format selected content for a composer and leave a blank line for the response.
@@ -112,6 +169,12 @@ function M.attach_selection(session, options)
   local owner = { selection = false }
   local group = vim.api.nvim_create_augroup("ForgeGutterSelection" .. session.buffer, { clear = true })
   local prior_clipboard, clipboard_callback
+  local previous
+  local function normalize()
+    if vim.api.nvim_get_current_buf() ~= session.buffer then return end
+    gutter.normalize(session, owner.selection, previous, not normalize_gutter)
+    previous = vim.fn.line(".")
+  end
   local function clear_selection()
     if not owner.selection then return end
     owner.selection = false
@@ -125,15 +188,14 @@ function M.attach_selection(session, options)
       end
     end)
     prior_clipboard, clipboard_callback = nil, nil
-    if normalize_gutter then gutter.normalize(session, false) end
   end
   function owner.start()
     if owner.closed or session.status ~= "Applied" or session.applying then return end
     clear_selection()
     prior_clipboard = vim.fn.maparg("<Space>l", "x", false, true)
-    vim.cmd("normal! V")
     owner.selection = true
-    gutter.normalize(session, true)
+    vim.cmd("normal! V")
+    normalize()
     clipboard_callback = function()
       local ok, result = pcall(selected_rows, session)
       if not ok then vim.notify(result, vim.log.levels.ERROR) return end
@@ -144,20 +206,26 @@ function M.attach_selection(session, options)
     vim.keymap.set("x", "<Space>l", clipboard_callback,
       { buffer = session.buffer, silent = true, desc = "Copy selected source with gutters" })
   end
-  vim.api.nvim_create_autocmd("ModeChanged", { group = group, callback = function()
+  vim.api.nvim_create_autocmd("ModeChanged", { group = group, buffer = session.buffer, callback = function()
     local mode = vim.api.nvim_get_mode().mode
-    if mode ~= "v" and mode ~= "V" and mode ~= "\22" then clear_selection() end
+    if mode ~= "V" then clear_selection() end
+    normalize()
   end })
+  vim.api.nvim_create_autocmd("TextYankPost", { group = group, buffer = session.buffer,
+    callback = function() yank_source(session, vim.v.event) end })
   vim.api.nvim_create_autocmd({ "CursorMoved", "BufEnter", "WinEnter" }, {
-    group = group, buffer = session.buffer, callback = function()
-      if normalize_gutter or owner.selection then gutter.normalize(session, owner.selection) end
-    end,
+    group = group, buffer = session.buffer, callback = normalize,
   })
-  vim.api.nvim_create_autocmd("BufLeave", { group = group, buffer = session.buffer, callback = clear_selection })
+  local function leave()
+    clear_selection()
+    gutter.release_blank(session)
+    previous = nil
+  end
+  vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { group = group, buffer = session.buffer, callback = leave })
   function owner.close()
     if owner.closed then return end
     owner.closed = true
-    clear_selection()
+    leave()
     pcall(vim.api.nvim_del_augroup_by_id, group)
   end
   return owner

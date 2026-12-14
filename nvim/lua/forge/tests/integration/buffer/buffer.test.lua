@@ -182,6 +182,120 @@ T["document_host_generation"] = function()
     "closed status retained its document subscription")
 end
 
+local function diff_selection(overlay, header)
+  vim.o.columns, vim.o.lines = 64, 16
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local replica = require("forge.buffer")
+  local owner = replica.open("diff-selection")
+  local commands = require("forge.document_commands")
+  local selection = commands.attach_selection(owner, { normalize = not overlay })
+  MiniTest.finally(function()
+    pcall(keymap.feed, "<Esc>")
+    pcall(selection.close)
+    pcall(replica.close, owner)
+  end)
+  vim.api.nvim_set_current_buf(owner.buffer)
+  vim.wo.number, vim.wo.signcolumn, vim.wo.foldcolumn = false, "no", "0"
+  vim.wo.virtualedit = ""
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+  vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
+  vim.api.nvim_set_hl(0, "ForgeContextLineNr", { fg = 0x777777 })
+  vim.api.nvim_set_hl(0, "ForgeHunkHeader", { fg = 0xaaaaaa })
+  local lines = { "alpha", "", header or "@@ -1,2 +1,2 @@", "@@ source" }
+  local metadata = { target = {}, editable_region = {}, gutter = {}, decoration = {
+    { capture = "ForgeHunkHeader", priority = 100,
+      range = { start = { row = 2, column = 0 }, ["end"] = { row = 2, column = #lines[3] } } },
+  } }
+  for _, row in ipairs({ 0, 1, 3 }) do
+    metadata.gutter[#metadata.gutter + 1] = { placement = overlay and "overlay" or "inline",
+      priority = 100, position = { row = row, column = overlay and 2 or 0 },
+      chunk = { { text = "  1   ", capture = "ForgeContextLineNr" } } }
+    if overlay then lines[row + 1] = string.rep(" ", 8) .. lines[row + 1] end
+  end
+  eq(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
+    { id = "source", text = lines, metadata = metadata },
+  } }).kind, "Applied")
+  local function move(keys)
+    keymap.feed(keys)
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = owner.buffer })
+    vim.cmd("redraw!")
+  end
+  move("gg0")
+  return owner, selection, move
+end
+
+local function selected(row, column)
+  return vim.api.nvim__inspect_cell(1, row - 1, column - 1)[2].background == 0x123456
+end
+
+T["ordinary diff selection skips headers and gutter cells in both directions"] = function()
+  local owner, selection, move = diff_selection(false)
+  eq(vim.fn.wincol(), 7)
+  for _, mode in ipairs({ "V", "v" }) do
+    move(mode .. "j")
+    eq(vim.fn.wincol(), 7)
+    move("j")
+    eq(vim.fn.line("."), 4)
+    move("$")
+    eq({ selected(1, 3), selected(1, 7), selected(2, 3), selected(3, 1), selected(3, 20), selected(4, 3) },
+      { false, true, false, false, false, false })
+    eq(require("forge.document_commands").selection_lines(owner), { "alpha", "", "@@ source" })
+    move("k")
+    eq(vim.fn.line("."), 2)
+    eq(vim.fn.wincol(), 7)
+    move("<Esc>gg0")
+    eq(vim.wo.virtualedit, "")
+  end
+  selection.start()
+  move("2j")
+  eq({ vim.fn.line("."), selected(2, 3), selected(3, 1) }, { 3, true, true })
+  eq(require("forge.document_commands").selection_lines(owner), { "  1   alpha", "  1   ", "@@ -1,2 +1,2 @@" })
+  move("y")
+  eq(vim.fn.getreg('"', 1, true), { "  1   alpha", "  1   ", "@@ -1,2 +1,2 @@" })
+end
+
+T["timeline selections exclude physical padding and keep empty source rows"] = function()
+  local owner, _, move = diff_selection(true)
+  eq(vim.fn.wincol(), 9)
+  for _, mode in ipairs({ "v", "V" }) do
+    move(mode .. "j0")
+    eq(vim.fn.wincol(), 9)
+    move("2j$")
+    eq({ selected(2, 1), selected(2, 5), selected(3, 4), selected(4, 5) }, { false, false, false, false })
+    eq(require("forge.document_commands").selection_lines(owner), { "alpha", "", "@@ source" })
+    move("y")
+    eq(vim.fn.getreg('"', 1, true), { "alpha", "", "@@ source" })
+    move("gg0")
+  end
+end
+
+T["blank inline diff rows have a display cursor but no selected whitespace"] = function()
+  local owner, _, move = diff_selection(false)
+  move("j")
+  eq(vim.fn.wincol(), 7)
+  move("V")
+  eq(require("forge.document_commands").selection_lines(owner), { "" })
+  move("y")
+  eq(vim.fn.getreg('"', 1, true), { "" })
+  move("k0v")
+  move("j")
+  eq(require("forge.document_commands").selection_lines(owner), { "alpha", "" })
+  move("y")
+  eq(vim.fn.getreg('"', 1, true), { "alpha", "" })
+end
+
+T["wrapped saved hunk headings stay unselected across screen lines"] = function()
+  local header = "@@ -1,2 +1,2 @@ " .. string.rep("context ", 9)
+  local _, selection, move = diff_selection(false, header)
+  vim.wo.wrap, vim.wo.linebreak = true, true
+  move("V3j")
+  eq({ selected(3, 2), selected(4, 2) }, { false, false })
+  move("<Esc>gg")
+  selection.start()
+  move("3j")
+  eq({ selected(3, 2), selected(4, 2) }, { true, true })
+end
+
 T["visual_line_with_gutter_highlights_wrapped_diff_padding"] = function()
   vim.o.columns, vim.o.lines = 48, 16
   vim.api.nvim__inspect_cell(1, 0, 0)
@@ -241,7 +355,8 @@ T["visual_line_with_gutter_highlights_wrapped_diff_padding"] = function()
   MiniTest.expect.equality(backgrounds(), { added, added, added, added, added, added })
   keymap.feed("V")
   local native = backgrounds()
-  MiniTest.expect.equality({ native[2], native[3], native[4], native[6] }, { visual, visual, visual, added })
+  MiniTest.expect.equality({ native[1], native[2], native[3], native[4], native[6] }, { added, visual, visual, visual, added })
+  eq(selected(2, 6), false)
 end
 
 local function prefix_metadata(text, indent, source_indent)

@@ -14,6 +14,17 @@ Plan Review and PR Review fit file headings to the width of the owning view. The
 
 Removed rows use the old source's highlights. Added and context rows use the new source's highlights. The presenter preserves each capture's language and query priority and restores Tree-sitter's capture order after looking up a row. At equal priority, nested tokens can therefore supply their own foreground inside a highlighted declaration.
 
+### Editor selection
+
+Lua identifies diff gutters from the presenter's line-number captures and hunk
+headings from `ForgeHunkHeader`. A source line beginning with `@@` remains code.
+`forge.gutter` keeps the cursor on the source side of inline virtual text and
+physical padding, including on empty rows. Ordinary Visual motions skip hunk
+headings. The decoration provider keeps their colors and the gutter colors
+intact when a selection spans them. `forge.document_commands` removes headings
+and physical gutter padding from yanks and quotes. Its explicit gutter selection
+includes both, using the same layout to draw and copy them.
+
 ## Expansion and continuation
 
 The editor controller in `forge.shared.diff_view` keeps pending choices by

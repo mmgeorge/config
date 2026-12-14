@@ -1717,9 +1717,15 @@ draft and attachments. Inside a multiline draft, the arrows move between lines.
 timeline before navigating or toggling activity. Timeline row activation
 and gutter selection remain in the upper pane.
 
-In the timeline, press `W` to select whole lines from the left gutter, including
-markers and indentation. Extend the selection, then press `<Space>l` to copy the
-displayed lines and their gutters to the clipboard.
+In Forge diffs, characterwise and linewise Visual selections skip hunk headings
+and leave the line numbers and change markers unselected. Yanking preserves
+empty source lines and code indentation. Normal mode can still land on a hunk
+heading to fold it. In the timeline, expanded files and hunks start immediately
+after the guide, aligned with the Edits label.
+
+Press `W` to select whole lines including gutters and hunk headings. Extend the
+selection, then yank it or press `<Space>l` to copy the displayed lines to the
+clipboard. In the timeline this includes the guides and markers.
 
 To ask about part of the timeline, select it in Visual mode and press `A`.
 Harness appends the selection to your draft as a Markdown blockquote and enters
