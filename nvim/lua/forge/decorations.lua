@@ -9,7 +9,7 @@ local visual_window, visual_first, visual_last
 ---@param capture string
 ---@return boolean
 function M.full_width(capture)
-  return capture == "ForgeAddBg" or capture == "ForgeDeleteBg" or capture == "ForgeModifyBg"
+  return capture == "ForgeAddBg" or capture == "ForgeDeleteBg" or capture == "ForgeModifyBg" or capture == "ForgeDiffGap"
     or capture == "RenderMarkdownCode" or capture == "ForgeReviewCommentBox" or capture == "ForgeReviewCommentBoxHeader"
 end
 
@@ -169,6 +169,11 @@ vim.api.nvim_set_decoration_provider(namespace, {
     if not location or not node then return end
     local relative = location.position.row
     local in_selection = window == visual_window and row >= visual_first and row <= visual_last
+    local row_layout = node.entry.row_layout[relative]
+    if row_layout and row_layout.gap then
+      gutter.draw_gap(session, window, row, namespace, row_layout, in_selection)
+      return
+    end
     local visual_highlight = in_selection and vim.api.nvim_get_mode().mode == "V" and "Visual" or nil
     if relative == 0 and session.source_entry then
       local header = session.source_entry[node.id]
@@ -201,7 +206,6 @@ vim.api.nvim_set_decoration_provider(namespace, {
       end
     end
     local prefix = location.display_indent or 0
-    local row_layout = node.entry.row_layout[relative]
     local continuation = row_layout and row_layout.continuation
     local visual_start = visual_highlight and 0 or nil
     if visual_start and row_layout and row_layout.diff and not session.gutter_selection then
@@ -273,6 +277,7 @@ vim.api.nvim_set_decoration_provider(namespace, {
 ---@field visible_decoration? table
 ---@field source_highlight? table
 ---@field hunk_header? table<integer, boolean>
+---@field hunk_gap? table<integer, boolean>
 
 ---@param entry ForgeDecoratedEntry
 ---@param read_row? fun(row: integer): string
@@ -285,6 +290,17 @@ function M.prepare(entry, read_row)
   end
   require("forge.content_layout").prepare(entry, read_row)
   local background = {}
+  entry.hunk_gap = nil
+  for _, gap in ipairs(entry.metadata.gaps or {}) do
+    entry.hunk_gap = entry.hunk_gap or {}
+    entry.hunk_gap[gap.row] = true
+  end
+  for _, span in ipairs(entry.metadata.visible_decoration or {}) do
+    if span.capture == "ForgeHunkBoundary" then
+      entry.hunk_gap = entry.hunk_gap or {}
+      entry.hunk_gap[span.range.start.row] = true
+    end
+  end
   entry.hunk_header = nil
   for _, span in ipairs(entry.metadata.decoration or {}) do
     if span.capture == "ForgeHunkHeader" then

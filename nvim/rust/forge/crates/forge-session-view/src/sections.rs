@@ -1771,6 +1771,12 @@ fn prefix(source: &BufferBlock, budget: &PageQuota<&WidthProfile>) -> Result<Buf
                 .filter(|item| item.end.block == source.id && item.end.position <= end)
                 .cloned()
                 .collect(),
+            gaps: metadata
+                .gaps
+                .iter()
+                .filter(|gap| gap.row < rows.len())
+                .cloned()
+                .collect(),
             gutter: metadata
                 .gutter
                 .iter()

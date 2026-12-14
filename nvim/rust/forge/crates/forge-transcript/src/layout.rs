@@ -44,6 +44,11 @@ pub fn nest_retained(blocks: &mut [BufferBlock], indent: usize) -> Result<()> {
 
 /// Reserve transcript nesting and diff gutters as whitespace so soft wraps align with source.
 pub fn materialize_diff(block: &mut BufferBlock) -> Result<()> {
+    // Gap blocks have only virtual controls. Keep their nesting virtual too so
+    // the physical line stays empty and arrows never count as source bytes.
+    if !block.metadata.gaps.is_empty() && block.metadata.gaps.len() == block.text.row_count() {
+        return Ok(());
+    }
     let layout = block
         .metadata
         .layout

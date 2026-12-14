@@ -1,12 +1,15 @@
 //! Retained source presentations publish headings before demand-loaded implementation rows.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use forge_buffer::{
     ContractError,
     block::{
-        BlockAnchor, BlockMetadata, BufferBlock, DeferredSection, FoldRange, SourceAnchor,
-        TextPosition,
+        BlockAnchor, BlockMetadata, BufferBlock, DeferredSection, DiffGap, FoldRange, GapExpansion,
+        SourceAnchor, TextPosition,
     },
     identity::{BlockId, FoldId},
     text::BufferText,
@@ -16,10 +19,13 @@ use sha2::{Digest, Sha256};
 use crate::presentation::{
     DiffPresenter, HunkHeading, PresentationOptions, declaration_body_summary,
 };
+use crate::projection::{GapExtent, gap_block, number_width};
 use crate::source_view::{DeclarationSignature, SourceViewCursor};
 use crate::view::{DiffPresentation, DiffViewOptions};
 use forge_diff::cache::AnalysisHandle;
-use forge_diff::display::{ChunkLimits, DisplayHunk, DisplayRow, DisplayState};
+use forge_diff::display::{
+    ChunkLimits, DisplayGap, DisplayHunk, DisplayRow, DisplaySource, DisplayState,
+};
 use forge_diff::semantic_view::{SourceComparison, SourceDeclarationNode};
 use forge_diff::visibility::DiffVisibility;
 use forge_syntax::syntax::{HighlightedSource, SyntaxLanguage};
@@ -47,6 +53,7 @@ pub struct SourceDiffProjection {
     fallback: Option<SourcePage>,
     expanded: Arc<BTreeSet<String>>,
     expansion_quota: Arc<std::collections::BTreeMap<String, usize>>,
+    gaps: Arc<BTreeMap<String, GapExtent>>,
     semantic_prepared: bool,
     alternate: Option<SourceVisibilityCache>,
 }
@@ -55,6 +62,8 @@ pub struct SourceDiffProjection {
 #[derive(Clone, Default)]
 pub struct SourceExpansionState {
     declaration: Arc<std::collections::BTreeMap<String, usize>>,
+    source: Option<String>,
+    gaps: Arc<BTreeMap<String, GapExtent>>,
 }
 
 #[derive(Clone)]
@@ -68,6 +77,8 @@ struct SourceSection {
 struct SourcePage {
     cursor: SourceViewCursor,
     row: RetainedRows,
+    /// Keyed by the lower compact row. Expanded rows never advance this cursor.
+    gaps: Arc<BTreeMap<usize, DisplayGap>>,
     more: bool,
     demanded: bool,
 }
@@ -114,6 +125,7 @@ impl SourceDiffProjection {
             fallback: None,
             expanded: Default::default(),
             expansion_quota: Default::default(),
+            gaps: Default::default(),
             semantic_prepared: false,
             alternate: None,
         }
@@ -179,7 +191,8 @@ impl SourceDiffProjection {
                         None,
                         options.visibility,
                     )
-                    .map_err(|_| ContractError("filtered source cursor is inconsistent"))?,
+                    .map_err(|_| ContractError("filtered source cursor is inconsistent"))?
+                    .with_full_syntax([self.old_syntax.clone(), self.new_syntax.clone()]),
                 ));
             }
             if options.presentation == DiffPresentation::Semantic && !self.semantic_prepared {
@@ -306,6 +319,8 @@ impl SourceDiffProjection {
         }
         SourceExpansionState {
             declaration: Arc::new(declaration),
+            source: (!self.gaps.is_empty()).then(|| self.navigation_scope("")),
+            gaps: self.gaps.clone(),
         }
     }
 
@@ -313,6 +328,72 @@ impl SourceDiffProjection {
     pub fn restore_expansion(&mut self, state: SourceExpansionState) {
         self.expanded = Arc::new(state.declaration.keys().cloned().collect());
         self.expansion_quota = state.declaration;
+        self.gaps = if state
+            .source
+            .is_some_and(|source| source == self.navigation_scope(""))
+        {
+            state.gaps
+        } else {
+            Default::default()
+        };
+    }
+
+    /// Expand only a control present in the current, unfolded comparison.
+    /// Source rows, declaration quotas and page boundaries stay unchanged.
+    pub fn expand_gap(&mut self, request: &GapExpansion) -> Result<(), ContractError> {
+        let (gap, mut extent) = self
+            .active_pages()
+            .flat_map(|page| page.gaps.values().map(move |interval| (page, interval)))
+            .filter(|(_, interval)| interval.old_lines().len() > 1)
+            .map(|(page, interval)| self.control(page, interval))
+            .find(|(gap, _)| gap.id == request.id)
+            .ok_or(ContractError("diff gap is no longer visible"))?;
+        extent.expand(&gap, request)?;
+        Arc::make_mut(&mut self.gaps).insert(gap.id, extent);
+        Ok(())
+    }
+
+    fn active_pages(&self) -> impl Iterator<Item = &SourcePage> {
+        let full = self.options.presentation == DiffPresentation::Full;
+        self.full
+            .iter()
+            .filter(move |_| full)
+            .chain(
+                self.section[..self.published]
+                    .iter()
+                    .filter_map(move |section| {
+                        let signature = section.signature.as_ref()?;
+                        if full || !self.expanded.contains(&signature.identity) {
+                            return None;
+                        }
+                        section.page.as_ref()
+                    }),
+            )
+            .chain(self.fallback.iter().filter(move |_| !full))
+    }
+
+    fn control(&self, page: &SourcePage, interval: &DisplayGap) -> (DiffGap, GapExtent) {
+        let id = format!(
+            "{}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            self.navigation_scope(""),
+            self.options.visibility,
+            self.options.presentation,
+            page.cursor.declaration(),
+            interval.old_lines(),
+            interval.new_lines()
+        );
+        let extent = self.gaps.get(&id).copied().unwrap_or_default();
+        let remaining = interval.old_lines().len() - extent.up - extent.down;
+        (
+            DiffGap {
+                row: 0,
+                id,
+                remaining,
+                up: interval.up(),
+                down: interval.down(),
+            },
+            extent,
+        )
     }
 
     /// Read canonical Full groups without demanding source rows or semantic declarations.
@@ -683,6 +764,8 @@ impl SourceDiffProjection {
             page.row
                 .get(start - 1)
                 .is_some_and(|previous| row.group_index == previous.group_index)
+        }) || page.gaps.get(&start).is_some_and(|interval| {
+            interval.old_lines().len() == 1 || self.control(page, interval).1.down > 0
         });
         let mut blocks = self.render_page(prefix, page, start, None, &mut decorate)?;
         if continues {
@@ -703,13 +786,19 @@ impl SourceDiffProjection {
         let navigation_scope = self.navigation_scope(prefix);
         let mut block = Vec::new();
         let mut opening = None;
-        for (index, row) in (start..).zip(page.row.from(start)) {
+        let scope = owner.map_or(prefix, |owner| owner.0.as_str());
+        let mut append = |row: &DisplayRow, gap: Option<DiffGap>| -> Result<(), ContractError> {
             let group = page
                 .cursor
                 .group(row.group_index)
                 .ok_or(ContractError("source display group is missing"))?;
-            let scope = owner.map_or(prefix, |owner| owner.0.as_str());
-            if let Some(mut heading) = presenter.begin_hunk(
+            // A shared control lives outside both folds. Its lower context
+            // starts after the next heading, even once the bar disappears.
+            if gap.as_ref().is_some_and(|gap| gap.up && gap.down) {
+                if let Some(previous) = opening.take() {
+                    close_source_hunk(&mut block, previous);
+                }
+            } else if let Some(mut heading) = presenter.begin_hunk(
                 row.group_index,
                 BlockId(format!("{scope}:group:{}", row.group_index)),
                 group,
@@ -728,25 +817,34 @@ impl SourceDiffProjection {
                 opening = Some(block.len());
                 block.push(heading);
             }
-            let old = row
-                .old_coordinate()
-                .map_or_else(|| "none".into(), |coordinate| coordinate.line.to_string());
-            let new = row
-                .new_coordinate()
-                .map_or_else(|| "none".into(), |coordinate| coordinate.line.to_string());
-            let mut rendered = presenter.rows(
-                BlockId(if row.is_gap() {
-                    format!("{scope}:gap:{index}")
-                } else {
-                    format!("{prefix}:source:{old}:{new}")
-                }),
-                std::slice::from_ref(row),
-                group,
-                self.old_syntax.as_ref(),
-                self.new_syntax.as_ref(),
-            )?;
-            rendered.metadata.content_node = owner.cloned();
-            if !row.is_gap() {
+            let mut rendered = if let Some(gap) = gap {
+                let id = BlockId(format!("{scope}:gap:{}", gap.id));
+                let mut bar = gap_block(id, gap, number_width(group))?;
+                bar.metadata.layout = self.presentation.layout.clone();
+                if self.presentation.indent > 0 {
+                    bar.metadata.gutter[0].chunk.insert(
+                        0,
+                        forge_buffer::block::TextChunk {
+                            text: " ".repeat(self.presentation.indent),
+                            capture: "ForgeDiffGap".into(),
+                        },
+                    );
+                }
+                bar
+            } else {
+                let old = row
+                    .old_coordinate()
+                    .map_or_else(|| "none".into(), |coordinate| coordinate.line.to_string());
+                let new = row
+                    .new_coordinate()
+                    .map_or_else(|| "none".into(), |coordinate| coordinate.line.to_string());
+                let mut rendered = presenter.rows(
+                    BlockId(format!("{prefix}:source:{old}:{new}")),
+                    std::slice::from_ref(row),
+                    group,
+                    self.old_syntax.as_ref(),
+                    self.new_syntax.as_ref(),
+                )?;
                 rendered.metadata.source_anchor = Some(SourceAnchor {
                     owner: navigation_scope.clone(),
                     before: row
@@ -756,9 +854,40 @@ impl SourceDiffProjection {
                         .new_coordinate()
                         .map(|coordinate| coordinate.line..coordinate.line + 1),
                 });
-            }
+                rendered
+            };
+            rendered.metadata.content_node = owner.cloned();
             decorate(SourceDiffElement::Row(row), &mut rendered)?;
             block.push(rendered);
+            Ok(())
+        };
+        for (index, row) in (start..).zip(page.row.from(start)) {
+            if let Some(interval) = page.gaps.get(&index) {
+                let (gap, extent) = self.control(page, interval);
+                let single = interval.old_lines().len() == 1;
+                for context in interval
+                    .from_upper()
+                    .take(extent.down + usize::from(single))
+                {
+                    append(&context, None)?;
+                }
+                if !single && gap.remaining > 0 {
+                    let marker = DisplayRow {
+                        group_index: row.group_index,
+                        text: String::new(),
+                        source: DisplaySource::Gap,
+                        raw_id: None,
+                        emphasis: Vec::new(),
+                        emphasis_fallback: None,
+                    };
+                    append(&marker, Some(gap))?;
+                }
+                let upward: Vec<_> = interval.from_lower().take(extent.up).collect();
+                for context in upward.iter().rev() {
+                    append(context, None)?;
+                }
+            }
+            append(row, None)?;
         }
         if let Some(opening) = opening {
             close_source_hunk(&mut block, opening);
@@ -847,6 +976,7 @@ impl SourcePage {
         Self {
             cursor,
             row: Default::default(),
+            gaps: Default::default(),
             more: true,
             demanded: false,
         }
@@ -858,20 +988,38 @@ impl SourcePage {
         self.demanded = true;
         let chunk = self.cursor.next_rows(limits);
         self.more = chunk.state == DisplayState::More;
-        if !chunk.rows.is_empty() {
-            self.row.push(chunk.rows);
+        self.append(chunk.rows);
+    }
+
+    fn append(&mut self, mut rows: Vec<DisplayRow>) {
+        // An omission is not actionable until both neighboring rows arrive.
+        // Ignore generated markers, including ones at the end of a page.
+        rows.retain(|row| !row.is_gap());
+        let start = self.row.len();
+        let mut upper = start.checked_sub(1).and_then(|index| self.row.get(index));
+        for (index, lower) in rows.iter().enumerate() {
+            if let Some(previous) = upper
+                && (previous.group_index != lower.group_index
+                    || previous.raw_id.is_none()
+                    || lower.raw_id.is_none())
+                && let Some(gap) = self.cursor.gap_between(previous, lower)
+            {
+                Arc::make_mut(&mut self.gaps).insert(start + index, gap);
+            }
+            upper = Some(lower);
         }
+        self.row.push(rows);
     }
 
     fn retain_visible(&mut self, comparison: &SourceComparison, visibility: DiffVisibility) {
-        let mut retained = RetainedRows::default();
-        for (_, page) in &self.row.pages {
+        let retained = std::mem::take(&mut self.row);
+        self.gaps = Default::default();
+        for (_, page) in &retained.pages {
             let rows = page
                 .iter()
                 .filter(|row| comparison.visible_row(row, visibility));
-            retained.push(rows.cloned().collect());
+            self.append(rows.cloned().collect());
         }
-        self.row = retained;
     }
 }
 

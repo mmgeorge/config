@@ -572,10 +572,11 @@ pub fn thread_list(
 /// Read opening prompts and selected responses in one statement snapshot.
 pub fn thread_exchange_list(
     connection: &Connection,
-    fork_session_id: &str,
+    session_id: &str,
     active: Option<(&str, ExchangeState)>,
     include_handoff: bool,
     detached: bool,
+    change_input_id: Option<&str>,
 ) -> Result<Vec<ThreadExchange>> {
     // Keep the ordinary projection independent of the steer table.
     let steers = if include_handoff {
@@ -589,13 +590,25 @@ pub fn thread_exchange_list(
     } else {
         "'[]'"
     };
+    // A discussion owns the fork from its opening onward. A change request
+    // owns exactly one exchange, even if the receiving session is itself a fork.
+    let (opening, membership) = if change_input_id.is_some() {
+        ("opening.opening_input_id = ?5
+          AND CASE WHEN json_valid(opening.opening_generated_input_json)
+              THEN json_extract(opening.opening_generated_input_json, '$.kind') END = 'status_change'",
+         "entry.id = boundary.id")
+    } else {
+        (
+            "?5 IS NULL AND opening.opening_input_id =
+            (SELECT opening_input_id FROM thread WHERE fork_session_id = ?1)",
+            "(entry.opened_at_ms, entry.id) >= (boundary.opened_at_ms, boundary.id)",
+        )
+    };
     let query = format!(
         "WITH boundary AS (
                 SELECT opening.opened_at_ms, opening.id
-                FROM thread JOIN session ON session.id = thread.fork_session_id
-                JOIN exchange AS opening ON opening.session_id = session.id
-                    AND opening.opening_input_id = thread.opening_input_id
-                WHERE session.id = ?1 AND session.deleted = 0
+                FROM session JOIN exchange AS opening ON opening.session_id = session.id
+                WHERE session.id = ?1 AND session.deleted = 0 AND {opening}
                   AND opening.history_disposition = 0 AND opening.retracted_at_ms IS NULL
                 ORDER BY opening.opened_at_ms, opening.id LIMIT 1
              )
@@ -607,7 +620,7 @@ pub fn thread_exchange_list(
                     {steers}, entry.state, entry.close_intent_json,
                     coalesce(entry.close_cause = 'stopped', 0)
              FROM boundary JOIN exchange AS entry ON entry.session_id = ?1
-                AND (entry.opened_at_ms, entry.id) >= (boundary.opened_at_ms, boundary.id)
+                AND {membership}
              LEFT JOIN exchange_summary AS summary ON summary.exchange_id = entry.id
              LEFT JOIN prompt AS authored ON authored.id = entry.opening_prompt_id
                 AND authored.session_id = entry.session_id
@@ -623,10 +636,11 @@ pub fn thread_exchange_list(
     let exchanges = statement
         .query_map(
             params![
-                fork_session_id,
+                session_id,
                 active.map(|(id, _)| id),
                 include_handoff,
-                detached
+                detached,
+                change_input_id
             ],
             |row| {
                 let exchange_id = row.get::<_, i64>(0)?.to_string();
@@ -699,7 +713,7 @@ mod tests {
     #[test]
     fn thread_handoff_orders_steers_around_the_selected_response() -> Result<()> {
         let (connection, _) = reserved_threads()?;
-        let handoff = thread_exchange_list(&connection, "first", None, true, true)?;
+        let handoff = thread_exchange_list(&connection, "first", None, true, true, None)?;
         assert_eq!(handoff[0].steers.len(), 2);
         assert_eq!(handoff[0].steers[0].text, "Clarification");
         assert!(!handoff[0].steers[0].after_response);
@@ -724,7 +738,7 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].fork_session_id, "first");
         assert_eq!(links[0].origin_session_id.as_deref(), Some("origin"));
-        let exchanges = thread_exchange_list(&connection, "first", None, false, true)?;
+        let exchanges = thread_exchange_list(&connection, "first", None, false, true, None)?;
         assert_eq!(exchanges.len(), 3);
         assert_eq!(exchanges[0].prompt.as_deref(), Some("Question"));
         assert_eq!(exchanges[0].response_stream_id.as_deref(), Some("selected"));
@@ -739,6 +753,7 @@ mod tests {
             Some(("4", forge_exchange::ExchangeState::Running)),
             false,
             false,
+            None,
         )?;
         assert_eq!(active.len(), 3);
         assert_eq!(active[2].prompt.as_deref(), Some("In progress"));
@@ -747,7 +762,7 @@ mod tests {
             active[2].active_state,
             Some(forge_exchange::ExchangeState::Running)
         );
-        assert!(thread_exchange_list(&connection, "pending", None, false, true)?.is_empty());
+        assert!(thread_exchange_list(&connection, "pending", None, false, true, None)?.is_empty());
         Ok(())
     }
 

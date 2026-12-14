@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use forge_buffer::block::{BufferBlock, DiffGap, GapDirection, GapExpansion};
 use forge_diff::cache::AnalysisHandle;
 use forge_diff::display::{
     ChunkLimits, DisplayCursor, DisplayRow, DisplayState, RowKind, group_hunks,
@@ -275,6 +276,360 @@ async fn continuation_visits_only_appended_source_rows_and_preserves_folds() {
     assert_eq!(extents, [128, 256, 321]);
     assert_eq!((visited, baseline), (321, 705));
     assert!(page_bytes < baseline_bytes);
+}
+
+fn controls(blocks: &[BufferBlock]) -> Vec<DiffGap> {
+    blocks
+        .iter()
+        .flat_map(|block| block.metadata.gaps.iter().cloned())
+        .collect()
+}
+
+fn reveal(gap: &DiffGap, direction: GapDirection) -> GapExpansion {
+    GapExpansion {
+        id: gap.id.clone(),
+        remaining: gap.remaining,
+        direction,
+    }
+}
+
+#[tokio::test]
+async fn structural_gaps_follow_the_edit_on_either_source_and_keep_their_original_coordinates() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    let before = (1..22)
+        .map(|index| format!("    keep({index});\n"))
+        .collect::<String>();
+    let after = (1..8)
+        .map(|index| format!("    tail({index});\n"))
+        .collect::<String>();
+    let body = |edit: &str| format!("pub fn demo() {{\n{before}\n{edit}\n{after}}}\n");
+    let original = body("");
+    let changed = body("    inserted();\n");
+    for (old, new) in [(&original, &changed), (&changed, &original)] {
+        let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
+        let mut source =
+            SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+        source.demand(ChunkLimits::default()).unwrap();
+        let frame = source_frame(&source);
+        let gaps = controls(&frame);
+        assert_eq!(
+            gaps.iter()
+                .map(|gap| (gap.remaining, gap.up, gap.down))
+                .collect::<Vec<_>>(),
+            [(22, true, false), (8, false, true)]
+        );
+        assert!(
+            source
+                .expand_gap(&reveal(&gaps[0], GapDirection::Down))
+                .is_err()
+        );
+        assert_eq!(source_frame(&source), frame);
+        let press = reveal(&gaps[0], GapDirection::Up);
+        source.expand_gap(&press).unwrap();
+        assert!(source.expand_gap(&press).is_err());
+        let partial = source_frame(&source);
+        let first = partial
+            .iter()
+            .find(|block| !block.metadata.gaps.is_empty())
+            .unwrap();
+        assert_eq!(first.text.row(0), Some(""));
+        assert_eq!(first.metadata.gaps[0].id, gaps[0].id);
+        assert_eq!(first.metadata.gaps[0].remaining, 12);
+        assert!(first.metadata.source_anchor.is_none() && first.metadata.target.is_empty());
+        assert!(
+            partial
+                .iter()
+                .any(|block| block.text.row(0) == Some("    keep(13);"))
+        );
+        assert!(
+            partial
+                .iter()
+                .all(|block| block.text.row(0) != Some("    keep(12);"))
+        );
+        source
+            .expand_gap(&reveal(&gaps[1], GapDirection::Down))
+            .unwrap();
+        for remaining in [12, 2] {
+            let gap = controls(&source_frame(&source)).remove(0);
+            assert_eq!(gap.remaining, remaining);
+            source.expand_gap(&reveal(&gap, GapDirection::Up)).unwrap();
+        }
+        let frame = source_frame(&source);
+        assert!(controls(&frame).is_empty());
+        for (before, text) in [(true, old), (false, new)] {
+            let rows = frame
+                .iter()
+                .filter(|block| block.id.0.contains(":source:"))
+                .filter_map(|block| {
+                    let anchor = block.metadata.source_anchor.as_ref()?;
+                    let lines = if before {
+                        &anchor.before
+                    } else {
+                        &anchor.after
+                    };
+                    Some((lines.as_ref()?.start, block.text.row(0)?))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows, text.lines().enumerate().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_paired_line_is_visible_without_expansion() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    let old = "pub fn demo() {\n\n    old();\n\n}\n";
+    let new = old.replace("old", "new");
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, &new).await;
+    let mut source = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+    source.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&source);
+    assert!(controls(&frame).is_empty());
+    let empty = frame
+        .iter()
+        .filter(|block| block.text.row(0) == Some(""))
+        .filter_map(|block| block.metadata.source_anchor.as_ref()?.after.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(empty, [1..2, 3..4]);
+}
+
+#[tokio::test]
+async fn alternating_gap_expansion_preserves_hunks_and_appends_only_compact_pages() {
+    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    let middle = (1..=36)
+        .map(|index| format!("line {index}\r\n"))
+        .collect::<String>();
+    let old = format!("{middle}remove\r\n{}old\r\n", "later\r\n".repeat(11));
+    let new = format!("insert\r\n{middle}{}new\r\n", "later\r\n".repeat(11));
+    let (diff, _, _) = analysis(SyntaxLanguage::Rust, &old, &new).await;
+    let mut source = SourceDiffProjection::new(diff, None, None, Default::default());
+    let groups = source.full_groups().cloned().collect::<Vec<_>>();
+    assert_eq!(groups.len(), 3);
+    let one = ChunkLimits {
+        rows: 1,
+        ..Default::default()
+    };
+    source.demand(one).unwrap();
+    let mut frame = source_frame(&source);
+    assert!(controls(&frame).is_empty());
+    let start = source.append_start();
+    source.demand(one).unwrap();
+    let (overlap, append) = source.render_from("source", start, |_, _| Ok(())).unwrap();
+    assert_eq!(overlap, 0);
+    frame.extend(append);
+    assert_eq!(frame, source_frame(&source));
+    let id = controls(&frame)[0].id.clone();
+    for (remaining, direction) in [
+        (36, GapDirection::Down),
+        (26, GapDirection::Up),
+        (16, GapDirection::Down),
+        (6, GapDirection::Down),
+    ] {
+        let gap = controls(&frame).remove(0);
+        assert!(gap.up && gap.down);
+        assert_eq!(gap.id, id);
+        assert_eq!(gap.remaining, remaining);
+        source.expand_gap(&reveal(&gap, direction)).unwrap();
+        assert_eq!(source.append_start(), 2);
+        frame = source_frame(&source);
+    }
+    let mut context = Vec::new();
+    source
+        .render("source", |element, _| {
+            if let SourceDiffElement::Row(row) = element
+                && row.kind() == RowKind::Context
+            {
+                context.push((
+                    row.group_index,
+                    row.old_coordinate().unwrap().line,
+                    row.new_coordinate().unwrap().line,
+                    row.text.clone(),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        context,
+        (1..=36)
+            .map(|line| (
+                usize::from(line > 26),
+                line - 1,
+                line,
+                format!("line {line}")
+            ))
+            .collect::<Vec<_>>()
+    );
+    while source.more() {
+        let start = source.append_start();
+        source.demand(one).unwrap();
+        let (overlap, append) = source.render_from("source", start, |_, _| Ok(())).unwrap();
+        frame.truncate(frame.len() - overlap);
+        frame.extend(append);
+        assert_eq!(frame, source_frame(&source));
+    }
+    let gap = controls(&frame).remove(0);
+    assert_eq!(gap.remaining, 11);
+    source
+        .expand_gap(&reveal(&gap, GapDirection::Down))
+        .unwrap();
+    let last = controls(&source_frame(&source)).remove(0);
+    assert_eq!(last.remaining, 1);
+    source.expand_gap(&reveal(&last, GapDirection::Up)).unwrap();
+    assert!(controls(&source_frame(&source)).is_empty());
+    assert_eq!(groups, source.full_groups().cloned().collect::<Vec<_>>());
+}
+
+#[test]
+fn narrow_gap_controls_preserve_spacing_as_the_count_shrinks() {
+    use forge_buffer::identity::BlockId;
+    use forge_diff_view::projection::gap_block;
+    for (remaining, up, down, expected) in [
+        (19, true, true, "↑ 19 ↓"),
+        (9, true, true, "↑ 9 ↓"),
+        (10, true, false, "↑ 10"),
+        (1, false, true, "↓ 1"),
+    ] {
+        let gap = DiffGap {
+            row: 0,
+            id: "context".into(),
+            remaining,
+            up,
+            down,
+        };
+        let bar = gap_block(BlockId("bar".into()), gap, 4).unwrap();
+        let text = bar.metadata.gutter[0]
+            .chunk
+            .iter()
+            .map(|chunk| chunk.text.as_str())
+            .collect::<String>();
+        assert_eq!(text.trim(), expected);
+        assert_eq!(text.chars().count(), 8);
+    }
+}
+
+#[tokio::test]
+async fn declaration_gap_is_scoped_to_the_open_body_and_the_exact_comparison() {
+    use forge_diff::visibility::DiffVisibility;
+    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old = format!(
+        "pub fn demo() {{\n    first();\n{}    last();\n}}\n",
+        "    same();\n".repeat(20)
+    );
+    let new = old.replace("first", "upper").replace("last", "lower");
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
+    let mut full = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+    let limits = ChunkLimits::default();
+    full.demand(limits).unwrap();
+    let full_gap = controls(&source_frame(&full))
+        .into_iter()
+        .find(|gap| gap.up && gap.down)
+        .unwrap();
+    let mut semantic = full
+        .reconfigure(DiffViewOptions {
+            presentation: DiffPresentation::Semantic,
+            visibility: DiffVisibility::All,
+        })
+        .unwrap();
+    semantic.demand(limits).unwrap();
+    let mut identity = String::new();
+    semantic
+        .render("source", |element, _| {
+            if let SourceDiffElement::Declaration(signature) = element {
+                identity.clone_from(&signature.identity);
+            }
+            Ok(())
+        })
+        .unwrap();
+    semantic.declaration(&identity, true, limits).unwrap();
+    assert!(
+        semantic
+            .expand_gap(&reveal(&full_gap, GapDirection::Down))
+            .is_err()
+    );
+    let gap = controls(&source_frame(&semantic)).remove(0);
+    assert_eq!(gap.remaining, 20);
+    semantic
+        .expand_gap(&reveal(&gap, GapDirection::Up))
+        .unwrap();
+    let partial = source_frame(&semantic);
+    let gap = controls(&partial).remove(0);
+    assert_eq!(gap.remaining, 10);
+    semantic.declaration(&identity, false, limits).unwrap();
+    assert!(
+        semantic
+            .expand_gap(&reveal(&gap, GapDirection::Down))
+            .is_err()
+    );
+    semantic.declaration(&identity, true, limits).unwrap();
+    assert_eq!(source_frame(&semantic), partial);
+    semantic
+        .expand_gap(&reveal(&gap, GapDirection::Down))
+        .unwrap();
+    assert!(controls(&source_frame(&semantic)).is_empty());
+    let restored = semantic.reconfigure(DiffViewOptions::default()).unwrap();
+    assert_eq!(source_frame(&restored), source_frame(&full));
+    let (diff, before, after) =
+        analysis(SyntaxLanguage::Rust, &old, &new.replace("upper", "other")).await;
+    let mut successor = full.replace_source(diff, Some(before), Some(after));
+    successor.demand(limits).unwrap();
+    assert!(
+        successor
+            .expand_gap(&reveal(&full_gap, GapDirection::Down))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn full_gap_excludes_an_unrelated_declaration_between_edits() {
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    let old = format!(
+        "pub fn first() {{ old(); }}\n{}pub fn unrelated() {{}}\n{}pub fn last() {{ old(); }}\n",
+        "\n".repeat(14),
+        "\n".repeat(14)
+    );
+    let new = old.replace("old", "new");
+    let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
+    let mut full = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+    full.demand(ChunkLimits::default()).unwrap();
+    let frame = source_frame(&full);
+    assert!(controls(&frame).is_empty());
+}
+
+#[tokio::test]
+async fn public_gaps_do_not_bridge_filtered_edits_or_unchanged_private_bodies() {
+    use forge_diff::visibility::DiffVisibility;
+    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let old = format!(
+        "pub fn first() {{ old(); }}\n{}fn hidden() {{ secret(); }}\n{}pub fn last() {{ old(); }}\n",
+        "\n".repeat(14),
+        "\n".repeat(14)
+    );
+    for new in [
+        old.replace("old", "new"),
+        old.replace("old", "new").replace("secret", "private"),
+    ] {
+        let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
+        let mut public =
+            SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+                .reconfigure(DiffViewOptions {
+                    presentation: DiffPresentation::Full,
+                    visibility: DiffVisibility::Public,
+                })
+                .unwrap();
+        public.demand(ChunkLimits::default()).unwrap();
+        let frame = source_frame(&public);
+        assert_eq!(
+            frame
+                .iter()
+                .filter(|block| block.text.row(0).is_some_and(|row| row.contains("new();")))
+                .count(),
+            2
+        );
+        assert!(controls(&frame).is_empty());
+    }
 }
 
 fn source_frame(

@@ -172,6 +172,7 @@ local M = {}
 ---| {operation:"stash_open", parent:string, document:string, target:ForgeRepoStashTarget, side:"staged"|"unstaged"|"untracked", diff_view:ForgeGithubDiffViewOptions}
 ---| {operation:"stash_write", document:string, action:ForgeRepoStashAction}
 ---| {operation:"demand"|"source_section"|"open_target", input:ForgeRepoStatusInput}
+---| {operation:"expand_gap", input:ForgeRepoStatusInput, gap:{id:string, remaining:integer, direction:"up"|"down"}}
 ---| {operation:"diff_view", input:ForgeRepoStatusInput, related?:string[]}
 ---| {operation:"reveal_line", input:ForgeRepoStatusInput, filename:string, line:integer}
 ---| {operation:"input", input:ForgeRepoStatusInput, selection?:ForgeRepoSelection, accepted_via_event?:boolean}
@@ -242,6 +243,7 @@ local M = {}
 ---@field syntax_diagnostic? string
 
 ---@class ForgeRepoStatusUpdate
+---@field origin? {view: string, sequence: integer} Input that produced this document's accepted edit.
 ---@field document string
 ---@field delta ForgeRepoStatusDelta
 ---@field body ForgeRepoBody[]
@@ -316,9 +318,9 @@ local M = {}
 
 ---@alias ForgeRepoThreadRequest {fork_session_id:string, provider?:string, source_label:string, reservation:{scope:ForgeRepoThreadScope, anchor:ForgeRepoThreadAnchor, opening_input_id:string}}
 ---@alias ForgeRepoThreadOpened {fork_session_id:string}
----@alias ForgeRepoExchangeRequest {include_handoff?:boolean}
+---@alias ForgeRepoExchangeRequest {include_handoff?:boolean, change_input_id?:string}
 ---@alias ForgeRepoThreadStatusRequest {width:ForgeGithubWidthProfile}
----@alias ForgeRepoThreadStatus {exchange_id:string, block:ForgeGithubBufferBlock}
+---@alias ForgeRepoThreadStatus {exchange_id:string, block:ForgeGithubBufferBlock, response?:{stream_id:string, text:string}}
 
 ---@class ForgeRepoStatusChange
 ---@field session_id string

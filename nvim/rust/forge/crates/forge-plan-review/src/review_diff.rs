@@ -61,6 +61,7 @@ pub(super) struct FileDiff {
     pub new_path: Option<String>,
     /// Shared diff groups including structural context.
     pub hunk: Vec<ReviewHunk>,
+    pub gaps: std::collections::HashMap<(usize, usize), ReviewGap>,
     /// Matched callable ownership used by review-only modification styling.
     pub alignment: forge_diff::declaration_change::DeclarationAlignment,
 }
@@ -149,6 +150,7 @@ impl FileDiff {
             old_path: before.map(|_| path.into()),
             new_path: after.map(|_| destination.into()),
             hunk: Vec::new(),
+            gaps: Default::default(),
             alignment,
         };
         let old_context = before
@@ -195,6 +197,27 @@ impl FileDiff {
             }
             if chunk.state == DisplayState::Complete {
                 break;
+            }
+        }
+        for (index, hunk) in result.hunk.iter().enumerate() {
+            for (position, rows) in hunk.row.windows(3).enumerate() {
+                if rows[1].is_gap()
+                    && let Some(interval) = cursor.gap_between(&rows[0], &rows[2])
+                {
+                    result
+                        .gaps
+                        .insert((index, position + 1), ReviewGap::Pair(interval));
+                }
+            }
+            if let Some(next) = result.hunk.get(index + 1)
+                && let (Some(upper), Some(lower)) = (hunk.row.last(), next.row.first())
+                && let Some(interval) = cursor.gap_between(upper, lower)
+                && let Some(context) = &new_context
+                && context.contains(interval.new_lines())
+            {
+                result
+                    .gaps
+                    .insert((index, hunk.row.len()), ReviewGap::Pair(interval));
             }
         }
         for (side, source, context) in [
@@ -266,7 +289,25 @@ impl FileDiff {
         let mut rows = Vec::new();
         let mut previous = None;
         for line in selected {
-            if previous.is_some_and(|previous| line > previous + 1) {
+            if let Some(start) = previous
+                .map(|previous| previous + 1)
+                .filter(|&start| start < line)
+            {
+                let range = start..line;
+                if let Some(context) = context
+                    && context.contains(range.clone())
+                    && !range.clone().any(|line| displayed.contains(&line))
+                {
+                    self.gaps.insert(
+                        (self.hunk.len(), rows.len()),
+                        ReviewGap::Excerpt {
+                            side,
+                            range,
+                            down: requested.iter().any(|&row| row < start),
+                            up: requested.iter().any(|&row| row >= line),
+                        },
+                    );
+                }
                 rows.push(DisplayRow {
                     group_index: self.hunk.len(),
                     text: "...".into(),
@@ -302,6 +343,208 @@ impl FileDiff {
             row: rows,
             contextual,
         });
+    }
+}
+
+pub(super) enum ReviewGap {
+    Pair(forge_diff::display::DisplayGap),
+    Excerpt {
+        side: SourceSide,
+        range: std::ops::Range<usize>,
+        up: bool,
+        down: bool,
+    },
+}
+
+/// Extra rows have stable source addresses and consume no saved plan line.
+#[derive(Default)]
+pub(super) struct ExpandedRows {
+    pub extra: std::collections::HashMap<(usize, usize), String>,
+    pub control: std::collections::HashMap<(usize, usize), forge_buffer::block::DiffGap>,
+}
+
+impl FileDiff {
+    pub fn expand_context(
+        &mut self,
+        sides: &ReviewSides,
+        files: &super::review_files::ReviewFiles,
+        filter: DeclarationFilter,
+    ) -> Result<ExpandedRows> {
+        use forge_diff::display::DisplaySource;
+        let mut expanded = ExpandedRows::default();
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut controls = std::collections::HashMap::new();
+        let visible = |side, lines: std::ops::Range<usize>| -> Result<bool> {
+            let (Some(path), Some(source)) = (match side {
+                SourceSide::New => (self.new_path.as_deref(), sides.after.as_deref()),
+                SourceSide::Old => (self.old_path.as_deref(), sides.before.as_deref()),
+            }) else {
+                return Ok(false);
+            };
+            let visibility = super::calls::visibility(path, source, filter)?;
+            Ok(visibility
+                .rows
+                .get(lines)
+                .is_some_and(|rows| rows.iter().all(|&row| row)))
+        };
+        for (&(group, position), gap) in &self.gaps {
+            let (range, up, down, side) = match gap {
+                ReviewGap::Pair(pair) => {
+                    if !visible(SourceSide::Old, pair.old_lines())?
+                        || !visible(SourceSide::New, pair.new_lines())?
+                    {
+                        continue;
+                    }
+                    (pair.new_lines(), pair.up(), pair.down(), SourceSide::New)
+                }
+                ReviewGap::Excerpt {
+                    side,
+                    range,
+                    up,
+                    down,
+                } => {
+                    if !visible(*side, range.clone())? {
+                        continue;
+                    }
+                    (range.clone(), *up, *down, *side)
+                }
+            };
+            if !up && !down {
+                continue;
+            }
+            let path = self
+                .new_path
+                .as_ref()
+                .or(self.old_path.as_ref())
+                .expect("file path");
+            let id = format!(
+                "{}:{}:{group}:{side:?}:{}:{}",
+                super::digest(path.as_bytes()),
+                filter.index(),
+                range.start,
+                range.end
+            );
+            let extent = files.gaps.get(&id).copied().unwrap_or_default();
+            let single = range.len() == 1 && up && down;
+            let top = extent.down + usize::from(single);
+            let bottom = extent.up;
+            let remaining = range.len().saturating_sub(top + bottom);
+            let bridge = position == self.hunk[group].row.len();
+            let lower = if bridge {
+                (group + 1, 0)
+            } else {
+                (group, position + 1)
+            };
+            let mut add = |row: DisplayRow, upper: bool| {
+                let line = row
+                    .new_coordinate()
+                    .or_else(|| row.old_coordinate())
+                    .expect("source context")
+                    .line;
+                let entry = (
+                    if upper { (group, position) } else { lower },
+                    format!("context:{id}:{line}"),
+                    row,
+                );
+                if upper {
+                    before.push(entry);
+                } else {
+                    after.push(entry);
+                }
+            };
+            match gap {
+                ReviewGap::Pair(pair) => {
+                    for row in pair.from_upper().take(top) {
+                        add(row, true);
+                    }
+                    for row in pair.from_lower().take(bottom) {
+                        add(row, false);
+                    }
+                }
+                ReviewGap::Excerpt { .. } if top + bottom > 0 => {
+                    let source = match side {
+                        SourceSide::New => &sides.after,
+                        SourceSide::Old => &sides.before,
+                    };
+                    let lines = source
+                        .as_ref()
+                        .expect("visible side")
+                        .declaration
+                        .text
+                        .lines()
+                        .collect::<Vec<_>>();
+                    for line in (range.start..range.start + top)
+                        .chain((range.end - bottom..range.end).rev())
+                    {
+                        add(
+                            DisplayRow {
+                                group_index: group,
+                                text: lines[line].into(),
+                                source: DisplaySource::Context(SourceCoordinate {
+                                    side,
+                                    line,
+                                    byte_column: 0,
+                                }),
+                                raw_id: None,
+                                emphasis: Vec::new(),
+                                emphasis_fallback: None,
+                            },
+                            line < range.start + top,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            if !bridge || remaining > 0 {
+                controls.insert(
+                    (group, position),
+                    forge_buffer::block::DiffGap {
+                        row: 0,
+                        id,
+                        remaining,
+                        up,
+                        down,
+                    },
+                );
+            }
+        }
+        let mut inserted = std::collections::HashMap::<_, Vec<_>>::new();
+        for (key, suffix, row) in after.into_iter().rev().chain(before) {
+            inserted.entry(key).or_default().push((suffix, row));
+        }
+        for (group, hunk) in self.hunk.iter_mut().enumerate() {
+            let original = std::mem::take(&mut hunk.row);
+            let mut rows = original.into_iter();
+            for position in 0..=rows.len() {
+                let key = (group, position);
+                if let Some(context) = inserted.remove(&key) {
+                    for (suffix, row) in context {
+                        expanded.extra.insert((group, hunk.row.len()), suffix);
+                        hunk.row.push(row);
+                    }
+                }
+                let index = (group, hunk.row.len());
+                if let Some(control) = controls.remove(&key) {
+                    if rows.len() == 0 {
+                        expanded.extra.insert(index, format!("gap:{}", control.id));
+                        hunk.row.push(DisplayRow {
+                            group_index: group,
+                            text: String::new(),
+                            source: DisplaySource::Gap,
+                            raw_id: None,
+                            emphasis: Vec::new(),
+                            emphasis_fallback: None,
+                        });
+                    }
+                    expanded.control.insert(index, control);
+                }
+                if let Some(row) = rows.next() {
+                    hunk.row.push(row);
+                }
+            }
+        }
+        Ok(expanded)
     }
 }
 
@@ -346,6 +589,12 @@ impl DeclarationContext {
             offset.push(source.declaration.text.len());
         }
         Ok(Self { scope, offset })
+    }
+
+    fn contains(&self, range: std::ops::Range<usize>) -> bool {
+        self.scope
+            .iter()
+            .any(|&(_, end, heading)| heading < range.start && range.end <= end)
     }
 
     fn at(&self, row: usize) -> Option<HunkContext> {

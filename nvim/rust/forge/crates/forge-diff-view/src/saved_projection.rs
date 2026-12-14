@@ -55,6 +55,10 @@ pub struct SavedDiffProjection {
     options: DiffViewOptions,
 }
 
+/// Per-file display intent retained after releasing captured bytes and rendered blocks.
+#[derive(Clone, Default)]
+pub struct SavedExpansionState(BTreeMap<String, (SourceExpansionState, usize)>);
+
 #[derive(Clone)]
 struct SavedFileProjection {
     key: String,
@@ -357,16 +361,33 @@ impl SavedDiffProjection {
                 .expect("matched saved file");
             let file = Arc::make_mut(file);
             file.expanded = prior.expanded;
-            if let SavedFileContent::Source {
-                projection: Some(projection),
-                ..
-            } = prior.content.as_ref()
-            {
-                file.expansion = Some(projection.expansion_state());
-                file.restore_rows = projection.retained_source_rows();
-            } else {
-                file.expansion = prior.expansion.clone();
-                file.restore_rows = prior.restore_rows;
+            if let Some((expansion, rows)) = prior.source_expansion() {
+                file.expansion = Some(expansion);
+                file.restore_rows = rows;
+            }
+        }
+    }
+
+    /// Save source expansion choices while releasing an indexed timeline branch.
+    pub fn expansion_state(&self) -> SavedExpansionState {
+        SavedExpansionState(
+            self.file
+                .iter()
+                .filter_map(|file| {
+                    file.source_expansion()
+                        .map(|state| (file.key.clone(), state))
+                })
+                .collect(),
+        )
+    }
+
+    /// Defer restoring the indexed branch's context until each file reopens.
+    pub fn restore_expansion(&mut self, mut state: SavedExpansionState) {
+        for file in &mut self.file {
+            if let Some((expansion, rows)) = state.0.remove(&file.key) {
+                let file = Arc::make_mut(file);
+                file.expansion = Some(expansion);
+                file.restore_rows = rows;
             }
         }
     }
@@ -548,6 +569,33 @@ impl SavedDiffProjection {
             file.restore_rows = 0;
         }
         Ok(self)
+    }
+
+    /// Reveal context from the addressed file's captured source pair.
+    pub fn expand_gap(
+        &mut self,
+        file: &str,
+        request: &forge_buffer::block::GapExpansion,
+    ) -> Result<(), ContractError> {
+        let file = self
+            .file
+            .iter_mut()
+            .find(|entry| entry.key == file && entry.expanded)
+            .ok_or(ContractError("saved source file is no longer open"))?;
+        let file = Arc::make_mut(file);
+        let SavedFileContent::Source {
+            projection: Some(projection),
+            ..
+        } = Arc::make_mut(&mut file.content)
+        else {
+            return Err(ContractError(
+                "saved diff has no captured source for expansion",
+            ));
+        };
+        projection.expand_gap(request)?;
+        // Revealing context changes earlier rows without advancing the page cursor.
+        file.formatted = Default::default();
+        Ok(())
     }
 
     pub fn demand(&mut self, key: &str, limits: ChunkLimits) -> Result<(), ContractError> {
@@ -865,6 +913,15 @@ impl SavedDiffProjection {
                 }
             }
             for block in &mut frame.block[start..] {
+                if !block.metadata.gaps.is_empty() {
+                    frame.target.insert(
+                        TargetId(block.id.0.clone()),
+                        SavedDiffTarget {
+                            file: file.key.clone(),
+                            declaration: None,
+                        },
+                    );
+                }
                 if block.metadata.content_node.is_none() {
                     block.metadata.content_node = Some(identity.clone());
                 }
@@ -900,6 +957,23 @@ impl SavedDiffProjection {
 }
 
 impl SavedFileProjection {
+    fn source_expansion(&self) -> Option<(SourceExpansionState, usize)> {
+        if let SavedFileContent::Source {
+            projection: Some(projection),
+            ..
+        } = self.content.as_ref()
+        {
+            Some((
+                projection.expansion_state(),
+                projection.retained_source_rows(),
+            ))
+        } else {
+            self.expansion
+                .clone()
+                .map(|state| (state, self.restore_rows))
+        }
+    }
+
     /// Cloned candidates share only deterministic formatting of the same immutable evidence.
     /// A shorter extent or changed layout cannot reuse a later candidate's rows.
     fn append_source(

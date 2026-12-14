@@ -76,16 +76,26 @@ impl ReviewService {
                     | "lifecycle:draft"
                     | "lifecycle:open"
                     | "lifecycle:closed"
-            ),
+            ) || input.action.starts_with("source_gap:"),
             "unsupported review input action"
         );
         let owner = self.owner(&input.document)?;
         owner.validate_directory(&directory)?;
-        let mut target = owner
-            .document
-            .lock()
-            .expect("review document poisoned")
-            .capture_input(&input)?;
+        let (mut target, gap) = {
+            let mut document = owner.document.lock().expect("review document poisoned");
+            let target = document.capture_input(&input)?;
+            let gap = if matches!(target, ReviewTarget::SourceGap { .. }) {
+                let block = document
+                    .projection
+                    .as_ref()
+                    .and_then(|projection| projection.block(&input.block))
+                    .context("review gap disappeared")?;
+                Some(forge_diff_view::view::action::gap_request(&input, block)?)
+            } else {
+                None
+            };
+            (target, gap)
+        };
         if input.action == "open"
             && let ReviewTarget::FileDiff { path } | ReviewTarget::SourceSection { path, .. } =
                 &target
@@ -125,6 +135,18 @@ impl ReviewService {
                 let changed = self.change_diff_view(&input.document, action).await?;
                 delivery.patch = changed.patch;
                 delivery.diff_view = changed.options;
+            }
+            ReviewTarget::SourceGap { path, commit } => {
+                let change = super::file::FileViewChange::Gap(gap.context("missing gap input")?);
+                let patch = if let Some(commit) = commit {
+                    self.change_commit_source(&input.document, commit, path, change)
+                        .await?
+                } else {
+                    self.change_file_view(&input.document, path, change)
+                        .await?
+                        .patch
+                };
+                delivery.patch.extend(patch);
             }
             ReviewTarget::SourceSection { path, identity } => {
                 let result = self
@@ -458,6 +480,16 @@ impl ReviewDocument {
                 },
             });
         }
+        if input.action.starts_with("source_gap:") {
+            let target = self
+                .projection_target
+                .get(&forge_buffer::identity::TargetId(input.block.0.clone()))
+                .filter(|target| matches!(target, ReviewTarget::SourceGap { .. }))
+                .cloned()
+                .context("review gap owner is missing")?;
+            self.input.insert(input.view.clone(), input.sequence);
+            return Ok(target);
+        }
         if matches!(input.action.as_str(), "source_expand" | "source_collapse") {
             let owner = block
                 .metadata
@@ -573,6 +605,7 @@ impl ReviewDocument {
             | ReviewTarget::InlineComment { .. }
             | ReviewTarget::Lifecycle { .. }
             | ReviewTarget::DiffView { .. }
+            | ReviewTarget::SourceGap { .. }
             | ReviewTarget::SourceSection { .. }
             | ReviewTarget::CommitSource { .. }
             | ReviewTarget::Browser { .. } => {}

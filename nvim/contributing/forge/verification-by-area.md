@@ -15,8 +15,10 @@ On Windows, run `resolution::tests::` in `forge-shell` to check the names submit
 | Provider lifecycle | Exact selectors and package ownership below | `provider_smoke` |
 | Input and queues | `runtime::queue::`, `input::`, `workflows::delivery::` in `forge-harness-service` | `harness::composer_submit_and_stop_keep_keypress_order`, `harness::stop_restores_drafts_and_attachments_before_newer_typing` |
 | Foreground execution | `owners::stop::`, `cancellation::`, `tasks::` in `forge-harness-service` | `harness::work_after_stop_reuses_the_status_split_without_moving_focus` |
-| Status diff discussions | None | `status::diff_discussion_keeps_a_failed_draft_and_closes_after_success`, `status::saved_diff_discussion_loads_messages_only_on_expansion` |
-| Status line staging | `--test selection partial_line` in `forge-diff` | `plan_review` case `visual S and U prefer selected body rows over their file heading` covers selection in Plan Review |
+| Status diff discussions | `status_request_follows_only_its_exchange_in_the_active_session` in `forge-harness-service` | `status` covers composer placement and captions, deferred reads, queued changes, live answers and handoffs |
+| Status stage and unstage | `displayed_group_selects_the_same_edits_from_each_row` and `visual_selection_leaves_other_group_members_in_place` in `forge-git-status` | `status` covers line, group, file, split and delayed update positioning |
+| Omitted diff context | Run the `gap` filter and `expanding_context_preserves_displayed_hunk_stage_and_unstage` in `forge-git-status` | `buffer`, `status` and `harness` cover window focus, selection, copying, repeated presses and stale responses |
+| Status refresh and inline cards | `changed_file_refresh_retires_old_body_before_reloading` in `forge-git-status` | `status` covers source deletion, screen offsets, shared attachments and returning to hidden views |
 | Status stashes | `stash::tests::` in `forge-git` | None |
 | Agent LSP tools | In `forge-tools`, run `every_semantic_tool_accepts_lua_selection` and `rename_tools_accept_lua_project_selection`. In `forge-harness`, run `tools::lsp::render::tests::workspace_listing_uses_paths_and_language_keys` | `--suite lsp` covers project selection, diagnostic refresh, and buffer attachment after rename |
 | Background generation | `compaction` and `commit_message::` in `forge` | `status::manual_commit_draft_survives_a_shared_about_response` |

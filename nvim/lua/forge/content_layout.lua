@@ -16,6 +16,7 @@ local M = {}
 ---@field column integer
 ---@field width integer
 ---@field diff? boolean
+---@field gap? ForgeDiffGap
 ---@field insertion ForgePrefixInsertion[]
 ---@field continuation {column: integer, text: string, capture: string}[]
 
@@ -31,6 +32,7 @@ local M = {}
 ---@field marker_highlight? string
 ---@field transcript_exchange? string
 ---@field gutter? table[]
+---@field gaps? ForgeDiffGap[]
 ---@field source_overlay? table[]
 ---@field decoration? table[]
 ---@field visible_decoration? table[]
@@ -102,6 +104,10 @@ function M.prepare(entry, read_row)
     if #chunks > 0 then
       append(gutter.position.row, gutter.position.column, chunks, gutter.priority, gutter.placement == "overlay" or nil)
     end
+  end
+  for _, gap in ipairs(entry.metadata.gaps or {}) do
+    local layout = entry.row_layout[gap.row]
+    if layout then layout.gap = gap end
   end
   for row, row_layout in pairs(entry.row_layout) do
     local preceding_width = 0

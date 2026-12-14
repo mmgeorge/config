@@ -115,6 +115,13 @@ Forge uses the same `RenderMarkdown*` highlight groups as render-markdown.nvim f
 
 The writer captures every attached window's cursor and viewport immediately before that commit and restores them in the same commit, so movement during preparation is included, and no snapshot crosses an asynchronous boundary. In Visual or Select mode it also captures the anchor and restores both endpoints with their type and direction, clamping each independently, so a replacement cannot extend a selection into appended rows. A replica with `preserve_topline` retains the top row's source identity separately from the cursor. Harness uses it so removing progress below the top row does not move an unchanged prompt down with the cursor.
 
+For a composite publication, `buffer_view.transaction` encloses the physical
+patch, logical row adoption and card rendering. Only the outer writer restores
+the windows. A view policy can resolve a cursor and an independent screen
+anchor against the committed layout. The shared writer compensates for row
+displacement and measures the remaining display offset after wrapping and
+virtual lines. [Status](status.md#refresh) supplies this policy for live diffs.
+
 The replica's `before_commit` callback runs at that same boundary. Harness uses it to save outgoing timeline views.
 
 Harness applies presentation-level navigation after the transcript and status
@@ -229,6 +236,12 @@ Mixed native documents never receive the editor-wide syntax highlighter, Otter, 
 Status keeps file bodies separately from visible rows. If a generation change discards a body delivery, the renderer requests a full body snapshot before accepting a patch whose base is missing.
 
 ## Conventions
+
+A diff gap occupies an empty physical row. Each entry in `metadata.gaps`
+has a unique block-relative row and ID, a positive remaining count and
+at least one direction. Nesting and slicing move the row with its gutter.
+The decoration provider draws the band per window. Ordinary selections
+skip it, while explicit gutter selection copies the displayed control once.
 
 The shared picker owns its modal buffer, mappings, input overlays, and cleanup.
 The Usage picker shares that lifecycle and stops its reset countdown timer on disposal.

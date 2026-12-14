@@ -174,6 +174,13 @@ pub enum StatusLocation {
     },
 }
 
+/// Identify the editor input that first published a predicted change.
+#[derive(Clone, Debug, Serialize)]
+pub struct StatusOrigin {
+    pub view: ViewId,
+    pub sequence: InputSequence,
+}
+
 impl StatusInput {
     pub fn validate(&self) -> std::result::Result<(), StatusInputError> {
         self.document.validate()?;

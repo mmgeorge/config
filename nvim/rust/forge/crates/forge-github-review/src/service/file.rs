@@ -145,6 +145,7 @@ impl ReviewRows {
 pub(super) enum FileViewChange {
     Continuation,
     Declaration { identity: String, expanded: bool },
+    Gap(forge_buffer::block::GapExpansion),
     Options(forge_diff_view::view::DiffViewOptions),
 }
 
@@ -164,6 +165,14 @@ pub(super) async fn prepare_file_view(
                 FileViewChange::Continuation => {
                     ensure!(file.summary.more, "review file has no continuation");
                     project_next(&mut file)?;
+                }
+                FileViewChange::Gap(request) => {
+                    let projection = file
+                        .source_projection
+                        .as_mut()
+                        .context("source projection is missing")?;
+                    Arc::make_mut(projection).expand_gap(&request)?;
+                    project_current(&mut file)?;
                 }
                 FileViewChange::Declaration { identity, expanded } => {
                     let projection = file
@@ -808,6 +817,17 @@ fn project_rows(file: &mut RetainedFile, start: usize) -> Result<()> {
     let changes = forge_diff_view::presentation::file_review::RawChangeIndex::new(&file.diff);
     let mut scopes = std::collections::HashMap::new();
     let (overlap, mut block) = projection.render_from(&prefix, start, |element, block| {
+        if !block.metadata.gaps.is_empty() {
+            // Keep the owner address internal. The empty row has no comment or viewed target.
+            target.insert(
+                TargetId(block.id.0.clone()),
+                super::thread_projection::ReviewTarget::SourceGap {
+                    path: path.clone(),
+                    commit: file.commit.clone(),
+                },
+            );
+            return Ok(());
+        }
         if file.commit.is_none() {
             use forge_buffer::change::{ChangeScope, ChangeTarget};
             scopes.insert(

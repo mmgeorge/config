@@ -6,6 +6,7 @@
 ---@field metadata table
 ---@field row_layout? table<integer, ForgeRowLayout>
 ---@field hunk_header? table<integer, boolean>
+---@field hunk_gap? table<integer, boolean>
 
 ---@class ForgeSequenceNode
 ---@field id string

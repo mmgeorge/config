@@ -1,10 +1,11 @@
 use forge_buffer::block::{
-    BlockAnchor, BlockMetadata, BufferBlock, Decoration, FoldRange, TargetRange, TextPosition,
-    TextRange,
+    BlockAnchor, BlockMetadata, BufferBlock, Decoration, DiffGap, FoldRange, Gutter,
+    GutterPlacement, TargetRange, TextChunk, TextPosition, TextRange,
 };
 use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, FoldId, TargetId};
 use forge_buffer::patch::{apply_reference, apply_snapshot_reference};
+use forge_buffer::region::{EmbeddedRegion, project_children};
 use forge_buffer::sequence::SequenceEdit;
 use forge_buffer::text::BufferText;
 
@@ -13,6 +14,97 @@ fn block(id: usize, rows: &[&str]) -> BufferBlock {
         id: BlockId(format!("block-{id}")),
         text: BufferText::from_rows(rows).unwrap(),
         metadata: BlockMetadata::default(),
+    }
+}
+
+fn gap(id: &str, up: bool, down: bool) -> BufferBlock {
+    let mut control = block(1, &[""]);
+    control.metadata.gaps.push(DiffGap {
+        id: id.into(),
+        row: 0,
+        remaining: 19,
+        up,
+        down,
+    });
+    let chunk = |text: &str, capture: &str| TextChunk {
+        text: text.into(),
+        capture: capture.into(),
+    };
+    let mut chunks = vec![
+        chunk(if up { "↑ " } else { "↓ " }, "ForgeDiffGapArrow"),
+        chunk("19", "ForgeDiffGapCount"),
+    ];
+    if up && down {
+        chunks.push(chunk(" ↓", "ForgeDiffGapArrow"));
+    }
+    control.metadata.gutter.push(Gutter {
+        placement: GutterPlacement::Inline,
+        position: TextPosition { row: 0, column: 0 },
+        chunk: chunks,
+        priority: 100,
+    });
+    control
+}
+
+#[test]
+fn embedded_diff_gaps_follow_their_gutters() -> Result<(), forge_buffer::ContractError> {
+    let mut region = EmbeddedRegion::default();
+    region.append(block(0, &["alpha", ""]), 0, "");
+    region.append(gap("pair:up", true, false), 0, "");
+    region.append(block(2, &["..."]), 0, "");
+    region.append(gap("pair:both", true, true), 0, "");
+    region.append(block(3, &["beta"]), 0, "");
+    region.append(gap("pair:down", false, true), 0, "");
+    let (rows, metadata) = region.into_parts();
+    let mut embedded = BufferBlock {
+        id: BlockId("source".into()),
+        text: BufferText::from_rows(rows)?,
+        metadata,
+    };
+    embedded.validate()?;
+    forge_test_support::protocol::assert_matches_recording("buffer-diff-gaps.json", &embedded);
+    embedded.metadata.fold.push(FoldRange {
+        id: FoldId("child".into()),
+        start: TextPosition { row: 0, column: 0 },
+        end: BlockAnchor {
+            block: embedded.id.clone(),
+            position: TextPosition { row: 3, column: 0 },
+        },
+        heading_marker: true,
+        heading_start: None,
+        collapsed_suffix: None,
+        closed: true,
+        collapse_children: false,
+        expand_children: false,
+    });
+    project_children(&mut embedded, |_| None)?;
+    embedded.validate()?;
+    assert_eq!(embedded.metadata.gaps[0].id, "pair:both");
+    assert_eq!(embedded.metadata.gaps[0].row, 2);
+    assert_eq!(embedded.metadata.gutter[1].position.row, 4);
+    Ok(())
+}
+
+#[test]
+fn invalid_diff_gaps_cannot_own_a_control_row() {
+    let mut source = gap("first", true, true);
+    source.text = BufferText::from_rows(["", ""]).unwrap();
+    let mut second = source.metadata.gaps[0].clone();
+    for (id, row, remaining, up) in [
+        ("other", 0, 5, true),
+        ("first", 1, 5, true),
+        ("other", 2, 5, true),
+        ("other", 1, 0, true),
+        ("other", 1, 5, false),
+    ] {
+        second.id = id.into();
+        second.row = row;
+        second.remaining = remaining;
+        second.up = up;
+        second.down = false;
+        source.metadata.gaps.push(second.clone());
+        assert!(source.validate().is_err());
+        source.metadata.gaps.pop();
     }
 }
 

@@ -37,6 +37,15 @@ local function before_or_equal(left, right)
 end
 
 local function validate_metadata(entry, read_row, region_seen, validate_boundary)
+  if entry.metadata.gaps then
+    local seen = {}
+    for _, gap in ipairs(array(entry.metadata.gaps)) do
+      assert(counter(gap.row) < entry.row_count and counter(gap.remaining) > 0, "invalid diff gap extent")
+      assert(type(gap.up) == "boolean" and type(gap.down) == "boolean" and (gap.up or gap.down), "invalid diff gap direction")
+      assert(not seen[identity(gap.id)] and not seen[gap.row], "duplicate diff gap")
+      seen[gap.id], seen[gap.row] = true, true
+    end
+  end
   local status = entry.metadata.status
   if status and status ~= vim.NIL then
     assert(type(status) == "table" and counter(status.row) < entry.row_count, "status requires a physical row")

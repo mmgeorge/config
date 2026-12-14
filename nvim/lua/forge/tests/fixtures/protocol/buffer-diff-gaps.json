@@ -1,0 +1,100 @@
+{
+  "id": "source",
+  "text": [
+    "alpha",
+    "",
+    "",
+    "...",
+    "",
+    "beta",
+    ""
+  ],
+  "metadata": {
+    "target": [],
+    "decoration": [],
+    "editable_region": [],
+    "gaps": [
+      {
+        "id": "pair:up",
+        "row": 2,
+        "remaining": 19,
+        "up": true,
+        "down": false
+      },
+      {
+        "id": "pair:both",
+        "row": 4,
+        "remaining": 19,
+        "up": true,
+        "down": true
+      },
+      {
+        "id": "pair:down",
+        "row": 6,
+        "remaining": 19,
+        "up": false,
+        "down": true
+      }
+    ],
+    "gutter": [
+      {
+        "placement": "inline",
+        "priority": 100,
+        "position": {
+          "row": 2,
+          "column": 0
+        },
+        "chunk": [
+          {
+            "text": "↑ ",
+            "capture": "ForgeDiffGapArrow"
+          },
+          {
+            "text": "19",
+            "capture": "ForgeDiffGapCount"
+          }
+        ]
+      },
+      {
+        "placement": "inline",
+        "priority": 100,
+        "position": {
+          "row": 4,
+          "column": 0
+        },
+        "chunk": [
+          {
+            "text": "↑ ",
+            "capture": "ForgeDiffGapArrow"
+          },
+          {
+            "text": "19",
+            "capture": "ForgeDiffGapCount"
+          },
+          {
+            "text": " ↓",
+            "capture": "ForgeDiffGapArrow"
+          }
+        ]
+      },
+      {
+        "placement": "inline",
+        "priority": 100,
+        "position": {
+          "row": 6,
+          "column": 0
+        },
+        "chunk": [
+          {
+            "text": "↓ ",
+            "capture": "ForgeDiffGapArrow"
+          },
+          {
+            "text": "19",
+            "capture": "ForgeDiffGapCount"
+          }
+        ]
+      }
+    ]
+  }
+}

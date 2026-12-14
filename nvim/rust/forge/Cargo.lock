@@ -1096,6 +1096,7 @@ dependencies = [
 name = "forge-buffer"
 version = "0.1.0"
 dependencies = [
+ "forge-test-support",
  "serde",
  "serde_json",
  "tokio",

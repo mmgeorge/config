@@ -84,12 +84,14 @@ local function selected_rows(session, first, last)
 end
 
 -- Only the first characterwise fragment can start partway through the source.
-local function source_rows(session, lines, first, column)
+local function source_rows(session, lines, first, column, gaps_only)
   local rows, changed = {}, false
   for index, text in ipairs(lines) do
     local row = first + index - 1
     local bounds, header = gutter.bounds(session, row)
-    if header then
+    if gaps_only and not (bounds and bounds.gap) then
+      rows[#rows + 1] = text
+    elseif header then
       changed = true
     else
       local padding = bounds and bounds.diff and gutter.padding(session, bounds) or 0
@@ -110,8 +112,7 @@ local function source_rows(session, lines, first, column)
 end
 
 local function yank_source(session, event)
-  if not event.visual or event.operator ~= "y" or session.status ~= "Applied"
-    or event.regtype ~= "v" and event.regtype ~= "V" then return end
+  if event.operator ~= "y" or session.status ~= "Applied" then return end
   local first = vim.api.nvim_buf_get_mark(session.buffer, "[")
   local last = vim.api.nvim_buf_get_mark(session.buffer, "]")
   local lines = event.regcontents
@@ -124,7 +125,7 @@ local function yank_source(session, event)
     rows, changed = selected_rows(session, first[1], last[1]), true
   else
     rows, changed = source_rows(session, start == 1 and lines or vim.list_slice(lines, start),
-      first[1], event.regtype == "v" and first[2] or 0)
+      first[1], event.regtype == "v" and first[2] or 0, not event.visual or event.regtype:sub(1, 1) == "\22")
   end
   if changed then
     if start > 1 then rows = vim.list_extend(vim.list_slice(lines, 1, start - 1), rows) end
@@ -143,10 +144,10 @@ function M.selection_lines(session)
   end
   local anchor, cursor = vim.fn.getpos("v"), vim.fn.getpos(".")
   local lines = vim.fn.getregion(anchor, cursor, { type = mode })
-  if not session or mode ~= "V" and mode ~= "v" then return lines end
+  if not session or mode ~= "V" and mode ~= "v" and mode ~= "\22" then return lines end
   local first = anchor[2] < cursor[2] or anchor[2] == cursor[2] and anchor[3] < cursor[3]
   local start = first and anchor or cursor
-  local rows = source_rows(session, lines, start[2], mode == "v" and start[3] - 1 or 0)
+  local rows = source_rows(session, lines, start[2], mode == "v" and start[3] - 1 or 0, mode == "\22")
   return rows
 end
 
@@ -170,10 +171,22 @@ function M.attach_selection(session, options)
   local group = vim.api.nvim_create_augroup("ForgeGutterSelection" .. session.buffer, { clear = true })
   local prior_clipboard, clipboard_callback
   local previous
+  local focused = {}
   local function normalize()
     if vim.api.nvim_get_current_buf() ~= session.buffer then return end
-    gutter.normalize(session, owner.selection, previous, not normalize_gutter)
+    local row = gutter.normalize(session, owner.selection, previous, not normalize_gutter)
     previous = vim.fn.line(".")
+    if session.status ~= "Applied" or session.applying then return end
+    local window = vim.api.nvim_get_current_win()
+    -- Moving the cursor alone need not invalidate screen rows in windows
+    -- without cursorline. Refresh only the bars gaining or losing focus.
+    local prior = focused[window]
+    if prior == row then return end
+    focused[window] = row
+    if prior and prior < vim.api.nvim_buf_line_count(session.buffer) then
+      vim.api.nvim__redraw({ win = window, range = { prior, prior + 1 }, valid = false, flush = false })
+    end
+    if row then vim.api.nvim__redraw({ win = window, range = { row, row + 1 }, valid = false, flush = false }) end
   end
   local function clear_selection()
     if not owner.selection then return end
@@ -258,6 +271,37 @@ function M.attach(session, options)
   }, options.handler or {})
   local owner = { binding = {}, mapping = {}, window = {} }
   local group = vim.api.nvim_create_augroup("ForgeDocumentCommands" .. session.buffer, { clear = true })
+  local function resolve_gap(id, gap_id)
+    if owner.closed or session.status ~= "Applied" or session.applying then return end
+    local relative
+    if not id then
+      local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+      -- A draft annotation can resolve to its preceding source for navigation.
+      -- Only rows actually rendered by the source may activate a gap.
+      local location = session.decoration_location and session.decoration_location(row)
+        or not session.decoration_location and buffer.locate(session, row, 0)
+      if not location then return end
+      id, relative = location.block, location.position.row
+    end
+    local node = session.sequence.node[id]
+    if not node then return end
+    local metadata = node.entry.metadata
+    if gap_id then
+      for _, gap in ipairs(metadata.gaps or {}) do
+        if gap.id == gap_id then relative = gap.row break end
+      end
+    end
+    if relative then return { id = id, metadata = metadata }, relative end
+  end
+  local keys = options.keymaps
+  local gap_open
+  if options.expand_gap then
+    gap_open = keymaps.gap_open_key("status", "open", keys)
+    if not handler.open and gap_open then
+      keys = vim.tbl_extend("force", keys or {}, { open = gap_open })
+      handler.open = function() end
+    end
+  end
   local selection = M.attach_selection(session, { normalize = normalize_gutter })
   handler.visual_line_with_gutter = handler.visual_line_with_gutter or selection.start
   handler.help = handler.help or function()
@@ -270,6 +314,9 @@ function M.attach(session, options)
         if spec.id ~= "close" and spec.id ~= "help"
           and (session.status ~= "Applied" or session.applying) then return end
         local mode = vim.api.nvim_get_mode().mode
+        if options.expand_gap and mode == "n" and (spec.id == "toggle" or spec.id == "open" and key == gap_open)
+          and not (options.editable and options.editable())
+          and require("forge.shared.diff_view").gap(session.buffer, spec.id, resolve_gap, options.expand_gap) then return end
         if spec.id == "open" and mode == "n" and key and (key == "." or vim.keycode(key) == vim.keycode("<CR>"))
           and require("forge.shared.inline_thread").jump(vim.api.nvim_get_current_win()) then return end
         handler[spec.id](mode == "v" or mode == "V" or mode == "\22")
@@ -277,7 +324,7 @@ function M.attach(session, options)
     end
   end
   local bindings = keymaps.bind_commands(session.buffer, "status", specs.specs, callbacks,
-    { view = options.view, keymaps = options.keymaps, pass_key = true })
+    { view = options.view, keymaps = keys, pass_key = true })
   owner.binding, owner.mapping = bindings.binding, bindings.mapping
   function owner.sync_editing()
     if not options.editable or owner.closed then return end

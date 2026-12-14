@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{
-    block::{TargetRange, TextPosition, TextRange},
+    block::{GapExpansion, TargetRange, TextPosition, TextRange},
     document::BufferDocument,
     identity::{BlockId, DocumentId, DocumentRevision, TargetId},
 };
@@ -58,6 +58,7 @@ struct PreparedSource {
     group: HashMap<usize, DisplayGroupTarget>,
     source: HashMap<BlockId, Vec<Option<SourceCoordinate>>>,
     changed_row: HashMap<BlockId, (RawHunkId, SourceCoordinate)>,
+    row_group: HashMap<BlockId, TargetId>,
     retained: usize,
     append: bool,
 }
@@ -75,6 +76,7 @@ pub(crate) enum SourceViewChange {
         rows: usize,
     },
     Demand,
+    Gap(GapExpansion),
     Declaration {
         identity: String,
         expanded: bool,
@@ -140,12 +142,16 @@ impl StatusService {
             let result = {
                 let mut document = related.lock().await;
                 if document.repository.identity.worktree != repository {
-                    Err(crate::error::rejected!("linked diff belongs to another worktree"))
+                    Err(crate::error::rejected!(
+                        "linked diff belongs to another worktree"
+                    ))
                 } else {
                     document
                         .diff_view
                         .request_options(request.options)
-                        .map_err(|error| crate::StatusError::external("apply linked diff controls", error))
+                        .map_err(|error| {
+                            crate::StatusError::external("apply linked diff controls", error)
+                        })
                 }
             };
             match result {
@@ -246,6 +252,7 @@ impl StatusService {
                         current.revision = next[index];
                         remember(current, version);
                         update.push(StatusUpdate {
+                            origin: None,
                             document: current.id.clone(),
                             published_at: Instant::now(),
                             delta,
@@ -269,6 +276,60 @@ impl StatusService {
             let _ = sender.send(result);
         });
         receiver.await.context("status diff control task ended")?
+    }
+
+    /// Expand a control in the addressed body without resolving a Git action.
+    pub async fn expand_gap(&self, input: StatusInput, gap: GapExpansion) -> Result<BodyDelivery> {
+        let crate::StatusLocation::Body {
+            file,
+            block,
+            position,
+            ..
+        } = &input.location
+        else {
+            crate::error::bail!("expected a source gap in a file body");
+        };
+        let owner = self.get(&input.document)?;
+        let work = {
+            let mut document = owner.lock().await;
+            ensure!(
+                input.action == "expand_gap"
+                    && crate::service::resolve_position(&document, &input)?.is_none(),
+                "expected a source gap without a Git target"
+            );
+            let target = crate::protocol::file_target(*file);
+            let file = document
+                .file
+                .get(&target)
+                .context("source file disappeared")?;
+            let row = file
+                .body
+                .as_ref()
+                .and_then(|body| body.block(block))
+                .context("source gap disappeared")?;
+            ensure!(
+                row.metadata.gaps.iter().any(|control| {
+                    control.row == position.row
+                        && control.id == gap.id
+                        && control.remaining == gap.remaining
+                }),
+                "source gap changed"
+            );
+            let work = SourcePreparation::capture(&document, target, file)?;
+            ensure!(work.projection.is_some(), "source gap projection expired");
+            document.input.insert(input.view, input.sequence);
+            work
+        };
+        let prepared = self
+            .prepare_source_view(&input.document, work, SourceViewChange::Gap(gap))
+            .await?;
+        let mut document = owner.lock().await;
+        document._admission.check()?;
+        ensure!(
+            document.revision == input.revision && prepared.current(&document),
+            "source gap expansion was superseded"
+        );
+        Ok(prepared.adopt(&mut document))
     }
 
     /// Resolve expansion from the captured native declaration target.
@@ -487,6 +548,7 @@ impl SourcePreparation {
             SourceViewChange::Declaration { identity, expanded } => {
                 projection.declaration(&identity, expanded, limits)?
             }
+            SourceViewChange::Gap(gap) => projection.expand_gap(&gap)?,
         }
         while projection.options().presentation == DiffPresentation::Full
             && projection.retained_source_rows() < restored_rows
@@ -518,6 +580,7 @@ impl SourcePreparation {
         }
         let mut source = HashMap::new();
         let mut changed_row = HashMap::new();
+        let mut row_group = HashMap::new();
         let mut group = Vec::new();
         let mut group_action = None;
         let mut declaration = HashMap::new();
@@ -615,11 +678,20 @@ impl SourcePreparation {
                 }
                 SourceDiffElement::Row(row) => {
                     if row.is_gap() {
+                        // Only a passive omission can stand in for the display heading.
+                        if block.metadata.gaps.is_empty()
+                            && let Some(heading) = &group_action
+                        {
+                            row_group.insert(block.id.clone(), TargetId::clone(heading));
+                        }
                         return Ok(());
                     }
                     let coordinate = row.new_coordinate().or(row.old_coordinate());
                     if let Some((identity, coordinate)) = row.raw_id.zip(coordinate) {
                         changed_row.insert(block.id.clone(), (identity, coordinate));
+                        if let Some(heading) = &group_action {
+                            row_group.insert(block.id.clone(), TargetId::clone(heading));
+                        }
                     }
                     (
                         row.raw_id
@@ -745,6 +817,12 @@ impl SourcePreparation {
                         + block.metadata.fold.len())
                         * 192
                     + block.metadata.gutter.len() * 128
+                    + block
+                        .metadata
+                        .gaps
+                        .iter()
+                        .map(|gap| std::mem::size_of_val(gap) + gap.id.len())
+                        .sum::<usize>()
                     + BLOCK_OVERHEAD
             })
             .sum::<usize>();
@@ -784,7 +862,8 @@ impl SourcePreparation {
             group: projected_group,
             source,
             changed_row,
-            retained: retained.saturating_sub(overlap * BLOCK_OVERHEAD),
+            retained: retained.saturating_sub(overlap * BLOCK_OVERHEAD) + row_group.len() * 128,
+            row_group,
             append: start > 0,
         })
     }
@@ -824,6 +903,7 @@ impl PreparedSource {
             document.retained_bytes += self.retained;
             file.source_row.extend(self.source);
             Arc::make_mut(&mut file.changed_row).extend(self.changed_row);
+            Arc::make_mut(&mut file.row_group).extend(self.row_group);
             file.group.extend(self.group);
         } else {
             document.retained_bytes =
@@ -831,6 +911,7 @@ impl PreparedSource {
             file.retained_bytes = self.retained;
             file.source_row = self.source;
             file.changed_row = Arc::new(self.changed_row);
+            file.row_group = Arc::new(self.row_group);
             file.group = self.group;
         }
         if let crate::document::SourceProjection::Loaded { complete, .. } = &mut file.projection {

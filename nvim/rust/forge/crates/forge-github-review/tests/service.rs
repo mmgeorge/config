@@ -679,6 +679,131 @@ async fn diff_transitions(
 }
 
 #[tokio::test]
+async fn expanding_review_context_keeps_comment_addresses_and_does_not_write() {
+    use forge_buffer::{
+        block::TextPosition,
+        identity::{InputSequence, ViewId},
+        input::DocumentInput,
+    };
+    use forge_github::review_api::ReviewPage;
+    let remote = remote();
+    let directory = remote.recovery.path().to_path_buf();
+    forge_git::test_support::init_repository(&directory);
+    let middle = (0..42)
+        .map(|line| format!("line {line}\n"))
+        .collect::<String>();
+    let base = commit_file(
+        &directory,
+        "source.rs",
+        format!("old\n{middle}end\n").as_bytes(),
+        "before",
+    );
+    let head = commit_file(
+        &directory,
+        "source.rs",
+        format!("new\n{middle}last\n").as_bytes(),
+        "after",
+    );
+    let blob = forge_git::test_support::resolve_revision(&directory, "HEAD:source.rs").to_string();
+    remote.section_page.lock().unwrap().extend([
+        ReviewPage {
+            records: vec![overview(
+                "Review",
+                &base,
+                &head,
+                Some("owner/repo"),
+                Some("open"),
+                None,
+            )],
+            next_cursor: None,
+            complete: true,
+        },
+        ReviewPage {
+            records: vec![changed_file("source.rs", &blob, None, None, Some(2))],
+            next_cursor: None,
+            complete: true,
+        },
+    ]);
+    let service = analysis_service(&remote);
+    let document = open_files(&service, &remote).await;
+    let view = ViewId("review-gap".into());
+    service
+        .view(&document, view.clone(), Default::default())
+        .await
+        .unwrap();
+    service
+        .read_file(&document, directory.clone(), "source.rs".into())
+        .await
+        .unwrap();
+    let before = review_frame(&service, &document).await;
+    let bar = before
+        .snapshot
+        .block
+        .iter()
+        .find(|block| !block.metadata.gaps.is_empty())
+        .expect("shared context");
+    assert!(bar.metadata.target.is_empty() && bar.metadata.change_scope.is_none());
+    let gap = &bar.metadata.gaps[0];
+    let request = DocumentInput {
+        document: document.clone(),
+        view,
+        revision: before.snapshot.revision,
+        sequence: InputSequence(1),
+        action: format!("source_gap:up:{}:{}", gap.remaining, gap.id),
+        block: bar.id.clone(),
+        position: TextPosition { row: 0, column: 0 },
+        target: None,
+    };
+    let result = service
+        .act(request.clone(), directory.clone())
+        .await
+        .unwrap();
+    assert!(result.effect.is_none());
+    assert_eq!(result.patch.len(), 1);
+    let after = review_frame(&service, &document).await;
+    let retained = after
+        .snapshot
+        .block
+        .iter()
+        .find(|block| block.id == bar.id)
+        .unwrap();
+    assert_eq!(retained.metadata.gaps[0].remaining + 10, gap.remaining);
+    for (id, anchor) in before.inline_anchor {
+        assert_eq!(after.inline_anchor.get(&id), Some(&anchor));
+    }
+    assert!(service.act(request, directory).await.is_err());
+    let (combined, changes) = changed_lines(&service, &document).await;
+    assert!(
+        combined
+            .snapshot
+            .block
+            .iter()
+            .any(|block| block.id == bar.id)
+    );
+    service
+        .set_viewed(
+            &document,
+            forge_github_review::service::ReviewSelection::Blocks {
+                revision: combined.snapshot.revision,
+                selected_blocks: vec![changes[0].clone()],
+                visual: false,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let split = review_frame(&service, &document).await;
+    assert!(
+        split
+            .snapshot
+            .block
+            .iter()
+            .all(|block| block.metadata.gaps.is_empty())
+    );
+    assert!(remote.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() {
     use forge_buffer::{
         identity::{InputSequence, ViewId},

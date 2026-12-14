@@ -33,6 +33,7 @@ enum SavedChange {
     Options(DiffViewOptions),
     Demand(Option<String>),
     Section(SavedDiffTarget, bool),
+    Gap(String, forge_buffer::block::GapExpansion),
 }
 
 enum SavedOpening {
@@ -272,6 +273,16 @@ impl SourceDocumentService {
                         })?;
                     (Some(request), SavedChange::Options(request.options))
                 }
+                action if action.starts_with("source_gap:") => {
+                    let gap = forge_diff_view::view::action::gap_request(&input, block)?;
+                    let file = saved
+                        .target
+                        .get(&TargetId(block.id.0.clone()))
+                        .context("saved gap owner is missing")?
+                        .file
+                        .clone();
+                    (None, SavedChange::Gap(file, gap))
+                }
                 "source_expand" | "source_collapse" => (
                     None,
                     SavedChange::Section(
@@ -416,20 +427,23 @@ async fn prepare_saved(
 ) -> Result<PreparedSaved> {
     let key = match &change {
         SavedChange::Open => model.next_file().map(str::to_owned),
-        SavedChange::Options(_) | SavedChange::Section(_, false) => None,
+        SavedChange::Options(_) | SavedChange::Section(_, false) | SavedChange::Gap(..) => None,
         SavedChange::Demand(key) => key.clone().or_else(|| model.next_file().map(str::to_owned)),
         SavedChange::Section(target, true) => Some(target.file.clone()),
     };
     let file = match &change {
         SavedChange::Open | SavedChange::Options(_) => None,
         SavedChange::Section(target, _) => Some(target.file.clone()),
+        SavedChange::Gap(file, _) => Some(file.clone()),
         SavedChange::Demand(_) => key.clone(),
     };
     let prepared_source = match &key {
         Some(key) => model
             .analyze_file(key, &diff, &syntax, WorkPriority::Foreground)
             .await
-            .map_err(|failure| crate::error::rejected!("saved source analysis failed: {failure:?}"))?,
+            .map_err(|failure| {
+                crate::error::rejected!("saved source analysis failed: {failure:?}")
+            })?,
         None => None,
     };
     saved_worker(diff.analysis_pool(), 512 * 1024, move || {
@@ -445,6 +459,7 @@ async fn prepare_saved(
                 }
             }
             SavedChange::Section(target, expanded) => model.section(&target, expanded, limits)?,
+            SavedChange::Gap(file, gap) => model.expand_gap(&file, &gap)?,
         }
         let frame = match &file {
             Some(key) => model.render_file("saved", key)?,

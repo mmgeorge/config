@@ -364,10 +364,9 @@ impl PlanReviewStore {
         syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
     ) -> Result<WalkthroughDelivery> {
         let (index, file, digest, deferred) = {
-            let mut store = self
-                .document
-                .lock()
-                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+            let mut store = self.document.lock().map_err(|_| {
+                crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+            })?;
             let (review, admission) = store
                 .get_mut(&input.document)
                 .context("plan review document is closed")?;
@@ -409,10 +408,9 @@ impl PlanReviewStore {
         } else {
             FileDelivery::default()
         };
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (review, admission) = store
             .get_mut(&input.document)
             .context("plan review document is closed")?;
@@ -450,10 +448,9 @@ impl PlanReviewStore {
         syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
     ) -> Result<FileDelivery> {
         let sides = {
-            let store = self
-                .document
-                .lock()
-                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+            let store = self.document.lock().map_err(|_| {
+                crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+            })?;
             let (document, admission) = store.get(id).context("plan review document is closed")?;
             admission.check()?;
             ensure!(
@@ -529,10 +526,9 @@ impl PlanReviewStore {
                 handles.push(((path, side.to_owned()), handle));
             }
         }
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -558,10 +554,9 @@ impl PlanReviewStore {
     pub fn reuse_symbols(&self, source: &mut PlanReviewSource) -> Result<()> {
         let digest = source.saved_digest.clone();
         if let Some(files) = source.files.as_mut() {
-            let mut recent = self
-                .recent_symbols
-                .lock()
-                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan symbol cache lock poisoned"))?;
+            let mut recent = self.recent_symbols.lock().map_err(|_| {
+                crate::error::PlanReviewError::Poisoned("plan symbol cache lock poisoned")
+            })?;
             match recent.as_ref() {
                 Some((previous, symbols)) if previous == &digest => files.symbols = symbols.clone(),
                 _ => *recent = Some((digest, files.symbols.clone())),
@@ -576,10 +571,9 @@ impl PlanReviewStore {
         digest: &str,
         annotation: Vec<ReviewAnnotation>,
     ) -> Result<()> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -588,10 +582,9 @@ impl PlanReviewStore {
     }
 
     pub fn submission(&self, input: DocumentInput) -> Result<ReviewSubmission> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get_mut(&input.document)
             .context("plan review document is closed")?;
@@ -608,10 +601,9 @@ impl PlanReviewStore {
         mut document: ReadOnlyPlanReview,
         admission: DocumentAdmission,
     ) -> Result<ReviewDelivery> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         admission.check()?;
         let source_edit = document.source_edit();
         let opened = ReviewDelivery(Delivery::OpenedReview(Box::new(OpenedReview {
@@ -635,10 +627,9 @@ impl PlanReviewStore {
         id: &DocumentId,
         source: &mut super::review_source::EditableReviewSource,
     ) -> Result<u64> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -653,10 +644,9 @@ impl PlanReviewStore {
         source: super::review_source::EditableReviewSource,
         expected_version: u64,
     ) -> Result<ReviewDelivery> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -669,14 +659,10 @@ impl PlanReviewStore {
     }
 
     /// Prepare only the saved proposal and baseline declaration indexes.
-    pub async fn prepare_declaration_jump(
-        &self,
-        input: &DocumentInput,
-    ) -> Result<()> {
-        let store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+    pub async fn prepare_declaration_jump(&self, input: &DocumentInput) -> Result<()> {
+        let store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get(&input.document)
             .context("plan review document is closed")?;
@@ -717,7 +703,9 @@ impl PlanReviewStore {
                 .source
                 .resolver
                 .set(Mutex::new((proposed, baseline)))
-                .map_err(|_| crate::error::rejected!("declaration resolver was already initialized"))?;
+                .map_err(|_| {
+                    crate::error::rejected!("declaration resolver was already initialized")
+                })?;
         }
         Ok(())
     }
@@ -729,10 +717,9 @@ impl PlanReviewStore {
         source: &super::WorkspaceDefinition,
         target: &super::DefinitionLocation,
     ) -> Result<ReviewDelivery> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get_mut(&input.document)
             .context("plan review document is closed")?;
@@ -854,10 +841,9 @@ impl PlanReviewStore {
         input: DocumentInput,
         selected_blocks: Option<&[BlockId]>,
     ) -> Result<ReviewDelivery> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get_mut(&input.document)
             .context("plan review document is closed")?;
@@ -939,6 +925,10 @@ impl PlanReviewStore {
             document.validate_input(&input)?;
             return document.toggle_visibility(toggle);
         }
+        if action.starts_with("source_gap:") {
+            document.validate_input(&input)?;
+            return document.expand_gap(&input);
+        }
         if action == "toggle_declaration" {
             document.validate_input(&input)?;
             return document.toggle_declaration(&input.block);
@@ -960,10 +950,9 @@ impl PlanReviewStore {
         view: ViewId,
         width: Option<WidthProfile>,
     ) -> Result<ReviewDelivery> {
-        let mut store = self
-            .document
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
+        let mut store = self.document.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+        })?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -975,7 +964,9 @@ impl PlanReviewStore {
         self.admission.cancel(id);
         self.document
             .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?
+            .map_err(|_| {
+                crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+            })?
             .remove(id);
         self.admission.wait_closed(id).await;
         Ok(())
@@ -985,7 +976,9 @@ impl PlanReviewStore {
         self.admission.cancel_all();
         self.document
             .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?
+            .map_err(|_| {
+                crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
+            })?
             .clear();
         Ok(())
     }
@@ -1193,10 +1186,7 @@ impl EditablePlanReview<'_> {
         Ok(document.source.document.version)
     }
 
-    fn update(
-        self,
-        source: super::review_source::EditableReviewSource,
-    ) -> Result<ReviewDelivery> {
+    fn update(self, source: super::review_source::EditableReviewSource) -> Result<ReviewDelivery> {
         let document = self.0;
         let mut source = source.into_source();
         source.viewed_files = source.read_viewed_files()?;
@@ -1399,8 +1389,7 @@ impl EditablePlanReview<'_> {
                 },
                 row,
                 column,
-            )
-            ?;
+            )?;
             if let super::PlanReviewTarget::Declaration { line, .. } = &mut selected_anchor.target {
                 *line = position.line;
             }
@@ -1535,8 +1524,7 @@ impl EditablePlanReview<'_> {
                                     },
                                     row,
                                     column,
-                                )
-                                ?;
+                                )?;
                             if let super::PlanReviewTarget::Declaration { line, .. } =
                                 &mut selected.target
                             {
@@ -1642,10 +1630,9 @@ impl ReadOnlyPlanReview {
         column: usize,
     ) -> Result<ReviewDelivery> {
         let baseline = matches!(&anchor.target, super::PlanReviewTarget::Declaration { side, .. } | super::PlanReviewTarget::Call { side, .. } if side == "baseline");
-        let mut reference = self
-            .reference
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned"))?;
+        let mut reference = self.reference.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned")
+        })?;
         let index = match reference.entry(baseline) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1685,8 +1672,7 @@ impl ReadOnlyPlanReview {
                 },
                 row,
                 column,
-            )
-            ?;
+            )?;
             if let super::PlanReviewTarget::Declaration { line, .. } = &mut selected_anchor.target {
                 *line = position.line;
             }
@@ -1712,10 +1698,9 @@ impl ReadOnlyPlanReview {
                 ReviewAction::Message("No references in this plan snapshot.".into()),
             ))));
         }
-        let mut context = self
-            .reference_context
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan reference context cache lock poisoned"))?;
+        let mut context = self.reference_context.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("plan reference context cache lock poisoned")
+        })?;
         let context = match context.entry(baseline) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
@@ -1738,7 +1723,9 @@ impl ReadOnlyPlanReview {
         let reference = self
             .reference
             .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned"))?
+            .map_err(|_| {
+                crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned")
+            })?
             .values()
             .flat_map(|index| &index.occurrence)
             .find(|reference| reference.id == id)
@@ -2212,10 +2199,9 @@ impl ReadOnlyPlanReview {
         } = &anchor.target
         {
             let baseline = side == "baseline";
-            let mut reference = self
-                .reference
-                .lock()
-                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned"))?;
+            let mut reference = self.reference.lock().map_err(|_| {
+                crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned")
+            })?;
             let index = match reference.entry(baseline) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -2241,9 +2227,9 @@ impl ReadOnlyPlanReview {
                 .resolver
                 .get()
                 .context("declaration resolver is unavailable")?;
-            let mut resolver = resolver
-                .lock()
-                .map_err(|_| crate::error::PlanReviewError::Poisoned("declaration resolver lock poisoned"))?;
+            let mut resolver = resolver.lock().map_err(|_| {
+                crate::error::PlanReviewError::Poisoned("declaration resolver lock poisoned")
+            })?;
             let resolver = if side == "baseline" {
                 &mut resolver.1
             } else {
@@ -2288,16 +2274,15 @@ impl ReadOnlyPlanReview {
             },
             row,
             column,
-        )
-        ?;
+        )?;
         let resolver = self
             .source
             .resolver
             .get()
             .context("declaration resolver is unavailable")?;
-        let mut resolver = resolver
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("declaration resolver lock poisoned"))?;
+        let mut resolver = resolver.lock().map_err(|_| {
+            crate::error::PlanReviewError::Poisoned("declaration resolver lock poisoned")
+        })?;
         Ok(if side == "baseline" {
             resolver.1.at(path, position.line, position.column)
         } else {
@@ -2366,8 +2351,7 @@ impl ReadOnlyPlanReview {
                     },
                     row,
                     column,
-                )
-                ?;
+                )?;
                 if super::workspace_definition::map_position(path, saved, &baseline.text, position)?
                     .is_none()
                 {
@@ -2596,8 +2580,7 @@ impl ReadOnlyPlanReview {
                     },
                 ))));
             };
-            let presentation = forge_syntax::syntax::DeclarationOverview::present(&relative, text)
-                ?;
+            let presentation = forge_syntax::syntax::DeclarationOverview::present(&relative, text)?;
             let display_position = forge_syntax::syntax::DeclarationOverview::display_position(
                 &relative,
                 text,
@@ -2605,8 +2588,7 @@ impl ReadOnlyPlanReview {
                     line: destination.line,
                     column: destination.column,
                 },
-            )
-            ?;
+            )?;
             let row_anchor = presentation.source[(display_position.line - 1) as usize];
             for block in self
                 .document
@@ -3272,6 +3254,57 @@ impl ReadOnlyPlanReview {
         ))))
     }
 
+    fn expand_gap(&mut self, input: &DocumentInput) -> Result<ReviewDelivery> {
+        let block = self
+            .document
+            .block(&input.block)
+            .context("missing plan gap")?;
+        let request = forge_diff_view::view::action::gap_request(input, block)?;
+        let gap = &block.metadata.gaps[0];
+        let files = self
+            .source
+            .files
+            .as_mut()
+            .context("plan source is unavailable")?;
+        let previous = files.gaps.get(&request.id).copied();
+        let mut extent = previous.unwrap_or_default();
+        extent.expand(gap, &request)?;
+        files.gaps.insert(request.id.clone(), extent);
+        self.retain_annotation_revision();
+        let projection = super::review_projection::project(
+            &self.source,
+            &self.width,
+            &[],
+            &self.annotation_revision,
+            None,
+        )
+        .and_then(|(blocks, targets)| {
+            let patch = self
+                .document
+                .splice(0..self.document.block_count(), blocks)?;
+            Ok((patch, targets))
+        });
+        if projection.is_err() {
+            let gaps = &mut self.source.files.as_mut().expect("plan source").gaps;
+            if let Some(previous) = previous {
+                gaps.insert(request.id, previous);
+            } else {
+                gaps.remove(&request.id);
+            }
+        }
+        let (patch, targets) = projection?;
+        self.target = targets;
+        self.focused_annotation = None;
+        Ok(ReviewDelivery(Delivery::ReviewPatch(Box::new(
+            ReviewPatch {
+                patch,
+                source_edit: self.source_edit(),
+                annotation: self.annotation.annotation().to_vec(),
+                jump: None,
+            },
+        ))))
+    }
+
     fn toggle_declaration(
         &mut self,
         owner: &forge_buffer::identity::BlockId,
@@ -3385,6 +3418,81 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn plan_gap_reveals_captured_fields_without_renumbering_the_next_declaration() -> Result<()> {
+        let mut plan = forge_plan::test_fixture("plan", "Expand a declaration");
+        let fields = (0..42)
+            .map(|i| format!("    pub field_{i}: usize,\n"))
+            .collect::<String>();
+        let original = format!("pub struct Record {{\n{fields}}}\n\npub fn save();\n");
+        let changed = original
+            .replace("field_21:", "renamed:")
+            .replace("save()", "write()");
+        let path = "record.rs";
+        let mut design = forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from(
+            [(path.into(), changed)],
+        ))?;
+        design.baseline.insert(
+            path.into(),
+            forge_plan::DeclarationFile::new(path, original, "before".into(), &[])?,
+        );
+        design.parsed_mut()?.source_fingerprint = design.source_fingerprint()?;
+        plan.design = Some(design);
+        let mut source = crate::fixture::source(plan)?;
+        source.filter = forge_syntax::syntax::DeclarationFilter::ALL;
+        let file = format!("plan:design:file:{}", forge_plan::digest(path.as_bytes()));
+        source.files = Some(crate::review_files::ReviewFiles::new(
+            source.document.design.as_ref().unwrap(),
+            &source.rendered,
+            &BTreeSet::from([file]),
+        )?);
+        let id = DocumentId("gap-plan".into());
+        let view = ViewId("view".into());
+        let review = ReadOnlyPlanReview::new(
+            id.clone(),
+            view.clone(),
+            source,
+            WidthProfile::default(),
+            None,
+        )?;
+        let initial = review.snapshot();
+        let bar = initial
+            .block
+            .iter()
+            .find(|block| block.metadata.gaps.first().is_some_and(|gap| gap.up))
+            .expect("preceding gap");
+        let gap = &bar.metadata.gaps[0];
+        let input = DocumentInput {
+            document: id.clone(),
+            view,
+            revision: initial.revision,
+            sequence: InputSequence(1),
+            action: format!("source_gap:up:{}:{}", gap.remaining, gap.id),
+            block: bar.id.clone(),
+            position: TextPosition { row: 0, column: 0 },
+            target: None,
+        };
+        let line = |review: &ReadOnlyPlanReview| {
+            review
+                .target
+                .values()
+                .find(|anchor| anchor.label.contains("write"))
+                .unwrap()
+                .line
+        };
+        let original_line = line(&review);
+        let store = PlanReviewStore::default();
+        store.insert(review, store.admit(id.clone())?)?;
+        store.action(input.clone(), None)?;
+        assert!(store.action(input, None).is_err());
+        let documents = store.document.lock().unwrap();
+        let updated = &documents[&id].0;
+        assert_eq!(line(updated), original_line);
+        let retained = updated.document.block(&bar.id).unwrap();
+        assert_eq!(retained.metadata.gaps[0].remaining + 10, gap.remaining);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() -> Result<()> {

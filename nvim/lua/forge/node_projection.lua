@@ -215,6 +215,13 @@ local function project(owner)
         end
       end
       metadata.gutter, metadata.fold = {}, item.fold
+      if entry.metadata.gaps then
+        metadata.gaps = {}
+        for _, gap in ipairs(entry.metadata.gaps) do
+          local row = mapped_row(spans, gap.row)
+          if row then metadata.gaps[#metadata.gaps + 1] = vim.tbl_extend("force", gap, { row = row }) end
+        end
+      end
       for _, gutter in ipairs(entry.metadata.gutter or {}) do
         local target = mapped_row(spans, gutter.position.row)
         if target then

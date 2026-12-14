@@ -26,7 +26,8 @@ impl SqliteStore {
     }
     /// Check whether the fork has a confirmed opening queued or in visible history.
     pub(crate) fn thread_has_opening(&self, fork_session_id: &str) -> Result<bool> {
-        thread::thread_has_opening(&self.connection, fork_session_id).map_err(crate::HarnessError::from)
+        thread::thread_has_opening(&self.connection, fork_session_id)
+            .map_err(crate::HarnessError::from)
     }
     /// Check that a retried opening addresses the original fork reservation.
     pub(crate) fn thread_matches_reservation(
@@ -40,26 +41,30 @@ impl SqliteStore {
             fork_session_id,
             origin_session_id,
             reservation,
-        ).map_err(crate::HarnessError::from)
+        )
+        .map_err(crate::HarnessError::from)
     }
     /// List admitted discussion openings in one comparison across originating sessions.
     pub(crate) fn thread_list(&self, scope: SourceScope) -> Result<Vec<ThreadLink>> {
-        thread::thread_list(&self.connection, &self.data_root, scope).map_err(crate::HarnessError::from)
+        thread::thread_list(&self.connection, &self.data_root, scope)
+            .map_err(crate::HarnessError::from)
     }
     /// Read opening prompts and selected responses in one statement snapshot.
     pub(crate) fn thread_exchange_list(
         &self,
-        fork_session_id: &str,
+        session_id: &str,
         active: Option<(&str, ExchangeState)>,
-        include_handoff: bool,
+        request: crate::protocol::thread::ListThreadExchanges,
     ) -> Result<Vec<ThreadExchange>> {
-        let detached = active.is_none() && !self.session_owner_live(fork_session_id)?;
+        let detached = active.is_none() && !self.session_owner_live(session_id)?;
         thread::thread_exchange_list(
             &self.connection,
-            fork_session_id,
+            session_id,
             active,
-            include_handoff,
+            request.include_handoff,
             detached,
-        ).map_err(crate::HarnessError::from)
+            request.change_input_id.as_deref(),
+        )
+        .map_err(crate::HarnessError::from)
     }
 }

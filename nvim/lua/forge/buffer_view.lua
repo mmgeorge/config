@@ -46,6 +46,7 @@ end
 ---@field block? string
 ---@field row integer Offset inside the retained block.
 ---@field original_row integer Zero-based native cursor row before the update.
+---@field gap? {block: string, id: string, remaining: integer}
 ---@field physical? boolean Keep the editor row when the block leaves its section.
 ---@field column integer Zero-based byte column.
 ---@field source_column? boolean Column is canonical and requires projection on restore.
@@ -82,8 +83,17 @@ local function capture_position(session, cursor, retained, viewport)
     end
     local projection_offset = source and session.physical_row
       and original_row - session.physical_row(canonical_row) or nil
+    local gap
+    if not viewport and (projection_offset or 0) == 0 and node.entry.metadata.gaps then
+      for _, control in ipairs(node.entry.metadata.gaps) do
+        if control.row == offset and control.down then
+          gap = { block = node.id, id = control.id, remaining = control.remaining }
+          break
+        end
+      end
+    end
     if displaced or (not survives and session.retain_removed_position) then
-      return { physical = true, row = 0, original_row = original_row, column = cursor[2], source_anchor = source_anchor }
+      return { physical = true, row = 0, original_row = original_row, column = cursor[2], source_anchor = source_anchor, gap = gap }
     elseif not survives then
       projection_offset = nil
       block, offset = nil, 0
@@ -119,6 +129,7 @@ local function capture_position(session, cursor, retained, viewport)
     end
     return {
       block = block, row = offset, original_row = original_row,
+      gap = gap,
       source_anchor = source_anchor,
       markdown_anchor = survives and markdown.capture(node.entry.metadata.markdown_segment, offset,
         source and source.position.column or cursor[2], viewport) or nil,
@@ -135,14 +146,18 @@ end
 ---@class ForgeRetainedView: ForgeRetainedPosition
 ---@field window integer
 ---@field view table Native winsaveview state.
+---@field placement? table Logical position held for this publication.
 ---@field top? ForgeRetainedPosition Top row retained independently of the cursor.
 ---@field selection? {mode: string, anchor: ForgeRetainedPosition}
 
 ---@param session table Native buffer replica.
 ---@param retained fun(id: string): boolean, boolean? Returns whether the identity survives and whether it moved out of its section.
+---@param cache? table Shared policy context for this publication.
 ---@return ForgeRetainedView[]
-function M.capture(session, retained)
-  if not session.preserve_view then return {} end
+function M.capture(session, retained, cache)
+  if not session.preserve_view or session.view_transaction then return {} end
+  local policy = session.position_policy
+  cache = cache or policy and policy.prepare(session)
   local result = {}
   local active_window, mode = vim.api.nvim_get_current_win(), vim.fn.mode(1)
   local selecting = mode == "v" or mode == "V" or mode == "\22"
@@ -162,9 +177,77 @@ function M.capture(session, retained)
       anchor.column_offset = position[4]
       saved.selection = { mode = mode, anchor = anchor }
     end
+    if cache then
+      saved.placement = policy.capture(session, saved, cache)
+    end
     result[#result + 1] = saved
   end
   return result
+end
+
+---Keep nested patch and card writers inside the same synchronous window commit.
+---@param session table
+---@param commit fun(): table
+---@param change? table Input to the view's position policy.
+---@return table
+function M.transaction(session, commit, change)
+  if session.view_transaction or not session.position_policy then return commit() end
+  local cache = session.position_policy.prepare(session, change)
+  if not cache then return commit() end
+  local views = M.capture(session, function() return true end, cache)
+  session.view_transaction = true
+  local ok, result = pcall(commit)
+  session.view_transaction = nil
+  if not ok then error(result, 0) end
+  if result.kind == "Applied" and (result.edits ~= 0 or result.metadata_edits ~= 0) then
+    M.restore(session, views)
+  end
+  return result
+end
+
+---Get the window-relative display row, including wrapped and virtual lines.
+---@param window integer
+---@param row integer Zero based.
+---@param column integer
+---@return integer?
+function M.screen_row(window, row, column)
+  if vim.api.nvim_win_get_tabpage(window) ~= vim.api.nvim_get_current_tabpage() then return end
+  local point = vim.fn.screenpos(window, row + 1, column + 1)
+  if point.row > 0 then
+    return point.row - M.screen_top(window)
+  end
+end
+
+---@param window integer
+---@return integer
+function M.screen_top(window)
+  return vim.fn.win_screenpos(window)[1] + (vim.wo[window].winbar == "" and 0 or 1)
+end
+
+---Correct the remaining display-height difference without visiting the anchor.
+---@param window integer
+---@param view table
+---@param anchor table
+function M.place(window, view, anchor)
+  view.topline = math.min(view.lnum, math.max(1, view.topline + anchor.row - anchor.original))
+  if not vim.deep_equal(view, vim.fn.winsaveview()) then vim.fn.winrestview(view) end
+  if not anchor.screen then return end
+  local actual = M.screen_row(window, anchor.row, anchor.column or 0)
+  if not actual or actual == anchor.screen then return end
+  local delta = actual - anchor.screen
+  local keys = delta > 0 and "\5" or "\25"
+  local best, distance = vim.fn.winsaveview(), math.abs(delta)
+  for _ = 1, vim.api.nvim_win_get_height(window) do
+    vim.cmd.normal({ args = { keys }, bang = true, mods = { keepjumps = true } })
+    local next_row = M.screen_row(window, anchor.row, anchor.column or 0)
+    if not next_row or vim.fn.line(".") ~= view.lnum or vim.fn.col(".") ~= view.col + 1
+      or math.abs(next_row - anchor.screen) >= distance then
+      vim.fn.winrestview(best)
+      break
+    end
+    if next_row == anchor.screen then break end
+    best, distance = vim.fn.winsaveview(), math.abs(next_row - anchor.screen)
+  end
 end
 
 ---@param session table Native buffer replica after publication.
@@ -233,6 +316,21 @@ local function resolve_position(session, saved, allow_eol)
   return row, column, row_count
 end
 
+-- Follow the advancing bar without scrolling the newly revealed rows off the top.
+local function advancing_gap(session, saved)
+  local gap = saved.gap
+  if not gap or saved.selection then return end
+  local node = session.sequence.node[gap.block]
+  if not node then return end
+  for _, control in ipairs(node.entry.metadata.gaps or {}) do
+    if control.id == gap.id and control.remaining < gap.remaining then
+      local _, start = session.sequence:position(node.id)
+      local row = require("forge.buffer").physical_row(session, start + control.row)
+      if row > saved.original_row then return row end
+    end
+  end
+end
+
 ---@param session table Native buffer replica after publication.
 ---@param retained ForgeRetainedView[]
 function M.restore(session, retained)
@@ -240,15 +338,33 @@ function M.restore(session, retained)
   for _, saved in ipairs(retained) do
     if vim.api.nvim_win_is_valid(saved.window) and vim.api.nvim_win_get_buf(saved.window) == session.buffer then
       vim.api.nvim_win_call(saved.window, function()
+        local gap_row = advancing_gap(session, saved)
+        if gap_row then
+          vim.fn.winrestview(vim.tbl_extend("force", saved.view, { lnum = gap_row + 1 }))
+          return
+        end
         local mode = vim.fn.mode(1)
         local selection = saved.selection
         local selecting = selection ~= nil and active_window == saved.window and mode == selection.mode
         local allow_eol = (active_window == saved.window and mode:match("^[iR]") ~= nil)
           or (selecting and vim.o.selection == "exclusive")
-        local row, column, row_count = resolve_position(session, saved, allow_eol)
+        local placement = saved.placement and session.position_policy.resolve(session, saved.placement, selecting)
+        local row, column, row_count
+        if placement then
+          row, column = placement.row, placement.column
+          if placement.cancel and selecting then
+            vim.cmd.normal({ args = { "\27" }, bang = true })
+            selecting = false
+          end
+        else
+          row, column, row_count = resolve_position(session, saved, allow_eol)
+        end
         local select_mode = selecting and (mode == "s" or mode == "S" or mode == "\19")
         if selection and selecting then
           local anchor_row, anchor_column = resolve_position(session, selection.anchor, allow_eol)
+          if placement and placement.selection then
+            anchor_row, anchor_column = placement.selection.row, placement.selection.column
+          end
           local offset = anchor_column == selection.anchor.column and selection.anchor.column_offset or 0
           if select_mode then vim.cmd.normal({ args = { "\7" }, bang = true }) end
           -- Swap endpoints to restore the live Visual anchor without leaving Visual mode.
@@ -259,6 +375,13 @@ function M.restore(session, retained)
         local view = vim.deepcopy(saved.view)
         view.lnum, view.col = row + 1, column
         if column ~= saved.column then view.coladd = 0 end
+        if placement then
+          view.coladd = placement.offset or 0
+          if view.coladd > 0 and active_window == saved.window then require("forge.gutter").hold_blank(session) end
+          M.place(saved.window, view, placement.anchor)
+          if select_mode then vim.cmd.normal({ args = { "\7" }, bang = true }) end
+          return
+        end
         view.topline = math.max(1, math.min(row_count,
           saved.view.topline + row - saved.original_row))
         if saved.top then

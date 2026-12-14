@@ -211,18 +211,30 @@ When invoked from a saved file on a changed line, it opens the matching diff row
 and keeps it as close as possible to the original row on the screen. Unstaged
 changes take priority over staged changes. If no exact row is available, Status
 opens normally or keeps its previous position.
-When you return to an existing Status tab after the diff changes, Status keeps
-your file expanded and returns to the same diff row where possible. If that row
-is gone, it uses the nearest row in the same file. If the file no longer appears
-in Status, it uses the nearest remaining file heading.
+When Status refreshes or you return to its tab, it keeps the same source line
+or discussion message on the same screen row where possible. If an edit removes
+the line, Status keeps the preceding row still and moves to the replacement or
+the next surviving line. When a discussion disappears, the cursor returns to
+its source. If the source disappeared too, the same line and file rules apply.
 Press `?` to see commands sorted by key sequence.
 
 Expand a file with `<Tab>`, select diff lines in Visual mode, and press `S` to
 stage them or `U` to unstage them. Each selected added or deleted row counts as a
 whole line. Select both sides of a replacement to move both changes. Context
 rows and hidden fold contents carry no line edits. In Normal mode, `S` and `U`
-act on the hunk or file under the cursor. `I` ignores whole files in Forge,
+on a changed row act on the displayed hunk under its `@@` heading, including
+nearby edits grouped together. An arrow in the gutter expands context and
+has no staging target. A Visual selection skips it. Use `VS` or `VU` on a changed
+line to move just that line.
+On a file heading the commands act on the whole file. `I` ignores whole files in Forge,
 including when invoked from a Visual selection.
+
+Continue reviewing the original section after staging or unstaging. A line
+selection advances to the following source line, even if you selected upward.
+Removing a hunk or file advances to the next heading of that kind, falling
+back to the previous one at the end. When the section empties, the cursor
+lands on the other change section. Moving while an update is pending takes
+priority over automatic advancement.
 
 Use `S` on **Unstaged changes** or `U` on **Staged changes** for a whole
 section. An unfiltered section can use Git's worktree-root operation when
@@ -282,6 +294,12 @@ selection to queue a request for changes under the `/active` session's permissio
 On a discussion card, `C` uses the `/active` session if one is selected. Otherwise,
 sending enables workspace writes in the discussion's own session and queues the
 request there without changing its approval mode.
+
+Both composers show the selected file and line range, for example
+`Ask · source.rs:12-14` or `Request Changes · source.rs:12-14`. A single
+line shows `source.rs:12`. The title omits directories and session names.
+An expanded change request shows its queue state, live progress and answer
+in place. Other turns in the receiving chat stay in its timeline.
 
 Press `J` anywhere on an agent-only card, including a folded heading or reply,
 to stop its active turn and archive its session. This works in Status, Plan
@@ -446,6 +464,25 @@ The controls apply to the owning document across its windows.
 Configure these keys through `keymaps.diff.toggle_visibility` and
 `keymaps.diff.toggle_presentation`. Harness binds them in the transcript, leaving
 the composer available for editing.
+
+### Reveal unchanged lines
+
+A dark band shows how many unchanged lines remain hidden. Move onto the
+band in Normal mode and use the open or toggle command. Each press reveals
+up to ten more lines. The band disappears when the count reaches zero.
+
+| Gutter | Enter (open) | Tab (toggle) |
+| --- | --- | --- |
+| `↑ 22` | Show the ten lines just below the band | Same |
+| `↓ 8` | Show all eight lines just above the band | Same |
+| `↑ 36 ↓` | Extend the upper hunk downward | Extend the lower hunk upward |
+
+Both ends share the count. The original hunk headings and changes stay
+separate. Switching between Full and Semantic keeps their expansion choices
+separate. Saved diffs use captured source only. A passive omission without
+arrows cannot expand.
+
+### Declaration visibility and presentation
 
 Semantic presentation shows declaration signatures. A `~` marker also identifies
 body-only edits when the signature remains unchanged. A collapsed body shows its
@@ -1738,14 +1775,16 @@ timeline before navigating or toggling activity. Timeline row activation
 and gutter selection remain in the upper pane.
 
 In Forge diffs, characterwise and linewise Visual selections skip hunk headings
-and leave the line numbers and change markers unselected. Yanking preserves
-empty source lines and code indentation. Normal mode can still land on a hunk
-heading to fold it. In the timeline, expanded files and hunks start immediately
-after the guide, aligned with the Edits label.
+and context controls. Line numbers and change markers stay
+unselected. Yanking preserves empty source lines and code indentation.
+Normal mode can still land on a hunk heading to fold it. In the timeline,
+expanded files and hunks start immediately after the guide, aligned with
+the Edits label.
 
-Press `W` to select whole lines including gutters and hunk headings. Extend the
-selection, then yank it or press `<Space>l` to copy the displayed lines to the
-clipboard. In the timeline this includes the guides and markers.
+Press `W` to select whole lines including gutters, hunk headings and context
+controls. Extend the selection, then yank it or press `<Space>l` to
+copy the displayed lines to the clipboard. In the timeline this includes
+the guides and markers.
 
 To ask about part of the timeline, select it in Visual mode and press `A`.
 Harness appends the selection to your draft as a Markdown blockquote and enters
@@ -2120,7 +2159,7 @@ changes share their enclosing `impl` context. Distant changes appear in separate
 groups without repeating that `impl` header. Explicit reference navigation can
 reveal nearby context around a declaration outside the displayed changes.
 Regular diffs and PlanReview render enclosing declarations as syntax-highlighted
-source lines. An indented `...` marks omitted source between visible regions.
+source lines. Use the gutter arrows to reveal captured context within a declaration.
 New functions and methods contain an `Algorithm` block in academic pseudocode.
 Algorithm and Change blocks highlight control keywords, operators, literals, and identifiers.
 PlanReview displays Change additions and removals in the standard diff gutter.

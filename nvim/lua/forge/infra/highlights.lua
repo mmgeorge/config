@@ -155,6 +155,10 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeHarnessToolInterrupted", { fg = palette.gray })
   vim.api.nvim_set_hl(0, "ForgeStatusPR", { fg = "#d4d4d4" })
   vim.api.nvim_set_hl(0, "ForgeStatusFetching", { fg = "#9ca3af", italic = true })
+  vim.api.nvim_set_hl(0, "ForgeDiffGap", { bg = "#101010" })
+  vim.api.nvim_set_hl(0, "ForgeDiffGapFocus", { bg = "#1C1C1C" })
+  vim.api.nvim_set_hl(0, "ForgeDiffGapArrow", { fg = "#7D8590" })
+  vim.api.nvim_set_hl(0, "ForgeDiffGapCount", { fg = "#606060" })
   vim.api.nvim_set_hl(0, "ForgeHunkContext", {
     fg = header_fg,
     underline = true,

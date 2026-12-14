@@ -519,6 +519,10 @@ enum StatusRequest {
     Demand {
         input: forge_git_status::StatusInput,
     },
+    ExpandGap {
+        input: forge_git_status::StatusInput,
+        gap: forge_buffer::block::GapExpansion,
+    },
     OpenTarget {
         input: forge_git_status::StatusInput,
     },

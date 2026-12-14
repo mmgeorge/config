@@ -6,7 +6,8 @@ local blank_cursor
 ---@param session table
 ---@param row integer One-based buffer row.
 ---@return ForgeRowLayout?
----@return boolean? hunk_header
+---@return boolean? excluded Presentation row skipped by ordinary selections.
+---@return boolean? omitted
 function M.bounds(session, row)
   local location = session.decoration_location and session.decoration_location(row - 1)
   if session.decoration_location and not location then return nil end
@@ -14,8 +15,9 @@ function M.bounds(session, row)
   if not node then return nil end
   local _, start = session.sequence:position(node.id)
   local relative = location and location.position.row or row - 1 - start
+  local omitted = node.entry.hunk_gap and node.entry.hunk_gap[relative]
   return node.entry.row_layout and node.entry.row_layout[relative],
-    node.entry.hunk_header and node.entry.hunk_header[relative]
+    omitted or node.entry.hunk_header and node.entry.hunk_header[relative], omitted
 end
 
 ---Byte offset of the source when the gutter covers real padding.
@@ -54,10 +56,22 @@ function M.release_blank(session)
   end
 end
 
+---Keep the content cell of a blank inline diff row reachable until the next key.
+---@param session table
+function M.hold_blank(session)
+  local window = vim.api.nvim_get_current_win()
+  if blank_cursor and blank_cursor.window == window and blank_cursor.session == session then return end
+  if blank_cursor then M.release_blank(blank_cursor.session) end
+  blank_cursor = { session = session, window = window, virtualedit = vim.wo[window].virtualedit }
+  vim.on_key(function() M.release_blank(session) end, blank_keys)
+  vim.wo[window].virtualedit = "all"
+end
+
 ---@param session table
 ---@param selection boolean Whether the explicit gutter selection is active.
 ---@param previous? integer Previous one-based cursor row in the current window.
 ---@param diff_only? boolean Leave non-diff prefixes alone in mixed documents.
+---@return integer? gap_row Zero-based focused control row.
 function M.normalize(session, selection, previous, diff_only)
   if session.status ~= "Applied" or session.applying or session.editable.suspended
     or vim.api.nvim_get_current_buf() ~= session.buffer then return end
@@ -71,8 +85,13 @@ function M.normalize(session, selection, previous, diff_only)
     session.gutter_selection = { window = vim.api.nvim_get_current_win(),
       first = math.min(anchor, position[2]), last = math.max(anchor, position[2]) }
   end
-  local bounds, header = M.bounds(session, position[2])
-  if header and visual and not selection then
+  local bounds, excluded, omitted = M.bounds(session, position[2])
+  if excluded and visual and not selection then
+    -- Starting Visual on an omission must not silently select the next edit.
+    if omitted and vim.fn.line("v") == position[2] then
+      if bounds and bounds.gap then return position[2] - 1 end
+      return
+    end
     local step = previous and previous > position[2] and -1 or 1
     local target = adjacent_row(session, position[2], step) or adjacent_row(session, position[2], -step)
     if not target then return end
@@ -80,6 +99,7 @@ function M.normalize(session, selection, previous, diff_only)
     position = vim.fn.getcurpos()
     bounds = M.bounds(session, target)
   end
+  if bounds and bounds.gap then return position[2] - 1 end
   if not bounds or (not selection and not bounds.diff and (diff_only or visual)) then return end
   local text = vim.api.nvim_buf_get_lines(session.buffer, position[2] - 1, position[2], true)[1]
   local column, offset = position[3] - 1, position[4]
@@ -91,10 +111,7 @@ function M.normalize(session, selection, previous, diff_only)
   elseif #text <= bounds.column or column <= bounds.column then
     column, offset = bounds.column, bounds.width
     if bounds.diff and #text <= bounds.column then
-      local window = vim.api.nvim_get_current_win()
-      blank_cursor = { session = session, window = window, virtualedit = vim.wo[window].virtualedit }
-      vim.on_key(function() M.release_blank(session) end, blank_keys)
-      vim.wo[window].virtualedit = "all"
+      M.hold_blank(session)
     end
   elseif column >= #text then
     column, offset = #text - 1, 0
@@ -113,6 +130,39 @@ function M.normalize(session, selection, previous, diff_only)
     vim.fn.setpos(".", { 0, position[2], column + 1, offset })
     if window then vim.wo[window].virtualedit = virtualedit end
   end
+end
+
+---Paint the control per window. Native linewise Visual also colors empty
+---columns after the gutter, so cover those cells when crossing the bar.
+---@param session table
+---@param window integer
+---@param row integer
+---@param namespace integer
+---@param layout ForgeRowLayout
+---@param selected boolean
+function M.draw_gap(session, window, row, namespace, layout, selected)
+  local explicit = selected and session.gutter_selection and session.gutter_selection.window == window
+  local focused = vim.api.nvim_win_get_cursor(window)[1] == row + 1
+  local background = explicit and "Visual" or focused and "ForgeDiffGapFocus" or "ForgeDiffGap"
+  local chunks, column = {}, 0
+  local function pad(count)
+    if count > 0 then chunks[#chunks + 1] = { string.rep(" ", count), background } end
+  end
+  for _, insertion in ipairs(layout.insertion) do
+    pad(insertion.position.column - column)
+    column = math.max(column, insertion.position.column) + insertion.width
+    for _, chunk in ipairs(insertion.chunk) do
+      local group = explicit and background or { chunk.capture, background }
+      chunks[#chunks + 1] = { chunk.text, group }
+    end
+  end
+  -- Empty physical rows have no cells beyond the gutter for an ephemeral
+  -- line highlight to cover. Paint through the right edge in this window.
+  pad(vim.api.nvim_win_get_width(window) - column)
+  vim.api.nvim_buf_set_extmark(session.buffer, namespace, row, 0, {
+    virt_text = chunks, virt_text_win_col = 0, line_hl_group = background,
+    hl_mode = "replace", priority = 65534, ephemeral = true,
+  })
 end
 
 local function cover_header(buffer, namespace, row, column, chunks)
@@ -142,7 +192,11 @@ end
 ---@param prefix integer
 function M.exclude(session, row, namespace, entry, relative, prefix)
   local bounds = entry.row_layout[relative]
-  if entry.hunk_header and entry.hunk_header[relative] then
+  if entry.hunk_gap and entry.hunk_gap[relative] then
+    local text = vim.api.nvim_buf_get_lines(session.buffer, row, row + 1, false)[1]
+    local start = math.max(prefix, bounds and M.padding(session, bounds) or 0)
+    cover_header(session.buffer, namespace, row, start, { { text:sub(start + 1), "ForgeHunkBoundary" } })
+  elseif entry.hunk_header and entry.hunk_header[relative] then
     local text = vim.api.nvim_buf_get_lines(session.buffer, row, row + 1, false)[1]
     local chunks, column = {}, prefix
     for _, span in ipairs(entry.metadata.decoration) do

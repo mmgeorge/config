@@ -48,6 +48,35 @@ T["replaying_a_row_append_preserves_cursor_and_extmark"] = function()
   eq(vim.api.nvim_buf_get_extmark_by_id(bufnr, namespace, mark, {}), { 0, 0 })
 end
 
+T["saved diff opens a captured gap through the revisioned source document"] = function()
+  local rpc = require("forge.rpc")
+  local source = require("forge.source_document")
+  local host = mock_client.new()
+  local initial = mock_client.recording("saved-diff-controls.json").initial
+  local gap = mock_client.recording("timeline-gap.json")
+  local block = initial.snapshot.block[1]
+  block.text = { "" }
+  block.metadata.gaps = { gap }
+  block.metadata.gutter = { { position = { row = 0, column = 0 }, placement = "inline", priority = 100,
+    chunk = { { text = "↑ ", capture = "ForgeDiffGapArrow" }, { text = "22", capture = "ForgeDiffGapCount" } } } }
+  host:handle(rpc.active.document, function(request)
+    initial.snapshot.document = request.spec.params.document
+    request:reply(initial)
+  end)
+  host:handle(rpc.repository_source_document, function(request)
+    if request.spec.params.operation ~= "demand" then request:reply({}) end
+  end)
+  local state = source.open_harness_diff({ session_id = "gap-fixture", input = {} })
+  MiniTest.finally(function() pcall(source.close, state) end)
+  wait_until(function() return vim.api.nvim_get_current_buf() == state.replica.buffer end, "saved diff did not open")
+  keymap.feed("<CR>")
+  local request = host:take(rpc.repository_source_document)
+  local input = request.spec.params.input
+  eq({ input.action, input.block, input.revision, input.position }, {
+    "source_gap:up:22:timeline:gap", block.id, initial.snapshot.revision, { row = 0, column = 0 } })
+  request:reply({ more = false, patch = vim.NIL })
+end
+
 T["saved_diff_controls_preserve_each_split_cursor_during_delivery"] = function()
   vim.o.columns = 160
   local rpc = require("forge.rpc")
@@ -182,7 +211,7 @@ T["document_host_generation"] = function()
     "closed status retained its document subscription")
 end
 
-local function diff_selection(overlay, header)
+local function diff_selection(overlay, header, omitted)
   vim.o.columns, vim.o.lines = 64, 16
   vim.api.nvim__inspect_cell(1, 0, 0)
   local replica = require("forge.buffer")
@@ -206,7 +235,13 @@ local function diff_selection(overlay, header)
     { capture = "ForgeHunkHeader", priority = 100,
       range = { start = { row = 2, column = 0 }, ["end"] = { row = 2, column = #lines[3] } } },
   } }
-  for _, row in ipairs({ 0, 1, 3 }) do
+  if omitted then
+    lines[3], lines[4] = "    ...", "..."
+    metadata.decoration = {}
+    metadata.visible_decoration = { { capture = "ForgeHunkBoundary", priority = 100,
+      range = { start = { row = 2, column = 0 }, ["end"] = { row = 2, column = #lines[3] } } } }
+  end
+  for _, row in ipairs(omitted and { 0, 1, 2, 3 } or { 0, 1, 3 }) do
     metadata.gutter[#metadata.gutter + 1] = { placement = overlay and "overlay" or "inline",
       priority = 100, position = { row = row, column = overlay and 2 or 0 },
       chunk = { { text = "  1   ", capture = "ForgeContextLineNr" } } }
@@ -226,6 +261,141 @@ end
 
 local function selected(row, column)
   return vim.api.nvim__inspect_cell(1, row - 1, column - 1)[2].background == 0x123456
+end
+
+local function gap_document(keys)
+  vim.o.columns, vim.o.lines = 90, 24
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  require("forge.infra.highlights").setup()
+  local replica = require("forge.buffer")
+  local owner = replica.open("diff-gaps")
+  local commands, requests, ordinary = nil, {}, {}
+  MiniTest.finally(function()
+    pcall(keymap.feed, "<Esc>")
+    if commands then pcall(commands.close) end
+    pcall(replica.close, owner)
+  end)
+  vim.api.nvim_set_current_buf(owner.buffer)
+  vim.wo.number, vim.wo.signcolumn, vim.wo.foldcolumn = false, "no", "0"
+  local source = mock_client.recording("buffer-diff-gaps.json")
+  local revision = 0
+  local function publish()
+    revision = revision + 1
+    eq(replica.apply_snapshot(owner, { document = owner.document, revision = revision, block = { source } }).kind, "Applied")
+  end
+  publish()
+  commands = require("forge.document_commands").attach(owner, {
+    view = "diff", winbar = false, keymaps = keys,
+    handler = {
+      open = function() ordinary[#ordinary + 1] = "open" end,
+      toggle = function() ordinary[#ordinary + 1] = "toggle" end,
+    },
+    expand_gap = function(request, block, done)
+      requests[#requests + 1] = { request = request, block = block.id, done = done }
+    end,
+  })
+  return owner, source, requests, ordinary, publish
+end
+
+T["gap keys prefer opposite edges and preserve other open bindings"] = function()
+  local _, _, requests, ordinary = gap_document()
+  for index, expected in ipairs({ { "up", "up" }, { "down", "up" }, { "down", "down" } }) do
+    vim.api.nvim_win_set_cursor(0, { index * 2 + 1, 0 })
+    for key, binding in ipairs({ "<CR>", "<Tab>" }) do
+      keymap.feed(binding)
+      local sent = requests[(index - 1) * 2 + key]
+      eq({ sent.block, sent.request.remaining, sent.request.direction }, { "source", 19, expected[key] })
+      sent.done(false)
+    end
+  end
+  keymap.feed("o.gg<CR><Tab>")
+  eq(ordinary, { "open", "open", "open", "toggle" })
+end
+
+T["gap repeats follow the same interval through publication and stop on removal"] = function()
+  local _, source, requests, _, publish = gap_document({ open = "gO", toggle = "gt" })
+  keymap.feed("5GgOgtgO")
+  eq(#requests, 1)
+  eq(requests[1].request, { id = "pair:both", remaining = 19, direction = "down" })
+  source.metadata.gaps[2].remaining = 9
+  source.metadata.gutter[2].chunk[2].text = "9"
+  publish()
+  keymap.feed("7G")
+  requests[1].done(true)
+  requests[1].done(true)
+  eq(#requests, 2)
+  eq(requests[2].request, { id = "pair:both", remaining = 9, direction = "up" })
+  table.remove(source.metadata.gaps, 2)
+  table.remove(source.metadata.gutter, 2)
+  source.text[5] = "revealed"
+  publish()
+  requests[2].done(true)
+  eq(#requests, 2)
+  eq(vim.fn.line("."), 7)
+end
+
+T["failed gap expansion drops queued repeats without swallowing a retry"] = function()
+  local _, _, requests = gap_document()
+  keymap.feed("5G<Tab><CR>")
+  requests[1].done(false)
+  eq(#requests, 1)
+  keymap.feed("<Tab>")
+  eq(requests[2].request, requests[1].request)
+  requests[2].done(false)
+end
+
+T["a replacement comparison cannot receive queued presses from the previous interval"] = function()
+  local _, source, requests, _, publish = gap_document()
+  keymap.feed("5G<CR><Tab>")
+  source.metadata.gaps[2].id = "replacement"
+  source.metadata.gaps[2].remaining = 9
+  source.metadata.gutter[2].chunk[2].text = "9"
+  publish()
+  requests[1].done(true)
+  eq(#requests, 1)
+end
+
+T["ordinary selection and yanks omit bars while W keeps each control once"] = function()
+  local owner = gap_document()
+  local commands = require("forge.document_commands")
+  keymap.feed("ggV5j")
+  vim.cmd("redraw!")
+  eq(commands.selection_lines(owner), { "alpha", "", "...", "beta" })
+  eq(vim.api.nvim__inspect_cell(1, 4, 20)[2].background, 0x101010)
+  keymap.feed("y")
+  eq(vim.fn.getreg('"', 1, true), { "alpha", "", "...", "beta" })
+  keymap.feed("ggW6j")
+  eq(commands.selection_lines(owner), { "alpha", "", "↑ 19", "...", "↑ 19 ↓", "beta", "↓ 19" })
+end
+
+T["gap colors and focus follow each window and retain single arrow spacing"] = function()
+  local _, source, _, _, publish = gap_document()
+  local first = vim.api.nvim_get_current_win()
+  keymap.feed("5G")
+  vim.cmd("vsplit")
+  local second = vim.api.nvim_get_current_win()
+  keymap.feed("gg")
+  local function cell(window, column)
+    local origin = vim.api.nvim_win_get_position(window)
+    return vim.api.nvim__inspect_cell(1, origin[1] + 4, origin[2] + column)
+  end
+  local function label(length)
+    local origin = vim.api.nvim_win_get_position(first)
+    local text = {}
+    for column = 1, length do text[column] = vim.fn.screenstring(origin[1] + 5, origin[2] + column) end
+    return table.concat(text)
+  end
+  vim.cmd("redraw!")
+  eq(label(6), "↑ 19 ↓")
+  eq(cell(first, 0)[2].foreground, 0x7D8590)
+  eq(cell(first, 2)[2].foreground, 0x606060)
+  eq(cell(first, 27)[2].background, 0x1C1C1C)
+  eq(cell(second, 27)[2].background, 0x101010)
+  source.metadata.gaps[2].remaining = 9
+  source.metadata.gutter[2].chunk[2].text = "9"
+  publish()
+  vim.cmd("redraw!")
+  eq(label(5), "↑ 9 ↓")
 end
 
 T["ordinary diff selection skips headers and gutter cells in both directions"] = function()
@@ -252,6 +422,31 @@ T["ordinary diff selection skips headers and gutter cells in both directions"] =
   eq(require("forge.document_commands").selection_lines(owner), { "  1   alpha", "  1   ", "@@ -1,2 +1,2 @@" })
   move("y")
   eq(vim.fn.getreg('"', 1, true), { "  1   alpha", "  1   ", "@@ -1,2 +1,2 @@" })
+end
+
+T["ordinary Visual skips omitted context but keeps a literal ellipsis in source"] = function()
+  local owner, selection, move = diff_selection(false, nil, true)
+  for _, mode in ipairs({ "v", "V" }) do
+    move(mode .. "2j")
+    eq(vim.fn.line("."), 4)
+    move("$")
+    eq({ selected(3, 2), selected(3, 11), selected(4, 7) }, { false, false, true })
+    eq(require("forge.document_commands").selection_lines(owner), { "alpha", "", "..." })
+    move("k")
+    eq(vim.fn.line("."), 2)
+    move("<Esc>gg0")
+  end
+  selection.start()
+  move("2j")
+  eq({ vim.fn.line("."), selected(3, 11) }, { 3, true })
+  eq(require("forge.document_commands").selection_lines(owner)[3], "  1       ...")
+end
+
+T["timeline omitted context leaves both padding and dots unselected"] = function()
+  local owner, _, move = diff_selection(true, nil, true)
+  move("V3j")
+  eq({ selected(3, 1), selected(3, 6), selected(3, 13), selected(4, 9) }, { false, false, false, true })
+  eq(require("forge.document_commands").selection_lines(owner), { "alpha", "", "..." })
 end
 
 T["timeline selections exclude physical padding and keep empty source rows"] = function()

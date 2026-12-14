@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::transcript::TranscriptRenderer;
 use crate::error::{Context, Result};
+use crate::transcript::TranscriptRenderer;
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Conceal, Decoration, FoldRange, TargetRange,
     TextPosition, TextRange,
@@ -677,6 +677,12 @@ pub fn project(
                 .collect(),
             editable_region: metadata.editable_region.clone(),
             fold,
+            gaps: metadata
+                .gaps
+                .iter()
+                .filter(|gap| end.is_none_or(|end| gap.row < end.row))
+                .cloned()
+                .collect(),
             gutter: metadata
                 .gutter
                 .iter()

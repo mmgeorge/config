@@ -37,6 +37,21 @@ function M.view_keys_for(group, command_id, overrides)
   return { key }
 end
 
+---Only the configured Enter binding or its replacement opens diff context.
+---Other open aliases retain their navigation behavior.
+---@param group string
+---@param command string
+---@param overrides? table
+---@return string?
+function M.gap_open_key(group, command, overrides)
+  local replacement
+  for _, key in ipairs(M.view_keys_for(group, command, overrides)) do
+    if vim.keycode(key) == vim.keycode("<CR>") then return key end
+    if not replacement and key ~= "." and key ~= "o" then replacement = key end
+  end
+  return replacement
+end
+
 ---@class ForgeCommandBinding
 ---@field spec ForgeStatusCommandSpec
 ---@field keys string[]
@@ -111,12 +126,15 @@ function M.setup_view_keymaps(buf, group, command_set, context)
     local action, spec = command_set.action_by_id[command_id], spec_by_id[command_id]
     if action and spec and (action.bind_while_disabled or not action.enabled or action.enabled(context)) then
       specs[#specs + 1] = spec
-      handlers[command_id] = function()
-        require("forge.shared.view_command_set").dispatch(command_set, command_id, context)
+      local primary = spec.gap_open and M.gap_open_key(group, command_id, context.keymaps)
+      handlers[command_id] = function(key)
+        local event = context
+        if primary then event = vim.tbl_extend("force", context, { primary = key == primary }) end
+        require("forge.shared.view_command_set").dispatch(command_set, command_id, event)
       end
     end
   end
-  M.bind_commands(buf, group, specs, handlers, { keymaps = context.keymaps })
+  M.bind_commands(buf, group, specs, handlers, { keymaps = context.keymaps, pass_key = true })
 end
 
 ---Render the shared Forge command hints, preserving help and close in narrow windows.

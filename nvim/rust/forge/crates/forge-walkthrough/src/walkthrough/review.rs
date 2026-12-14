@@ -163,7 +163,7 @@ impl WalkthroughService {
         diff: &Arc<DiffEngine>,
     ) -> Result<ReviewDelivery> {
         let owner = self.get(parent)?;
-        let (request, identity, operation) = {
+        let (request, identity, operation, gap) = {
             let mut document = owner.lock().expect("walkthrough document");
             document.admission.check()?;
             let annotation = document
@@ -190,6 +190,15 @@ impl WalkthroughService {
                 None
             };
             let operation = review.operation.clone();
+            let gap = if input.action.starts_with("source_gap:") {
+                let block = annotation
+                    .buffer
+                    .block(&input.block)
+                    .context("missing walkthrough gap")?;
+                Some(forge_diff_view::view::action::gap_request(&input, block)?)
+            } else {
+                None
+            };
             let request = match input.action.as_str() {
                 "toggle_visibility" | "toggle_presentation" => Some(
                     annotation
@@ -206,10 +215,11 @@ impl WalkthroughService {
                     None
                 }
                 "demand" => None,
+                _ if gap.is_some() => None,
                 _ => crate::error::bail!("unsupported Walkthrough review input"),
             };
             annotation.input.insert(input.view.clone(), input.sequence);
-            (request, identity, operation)
+            (request, identity, operation, gap)
         };
         let pool = diff.analysis_pool();
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -250,11 +260,10 @@ impl WalkthroughService {
                     .iter()
                     .map(|block| block.text.byte_count())
                     .sum();
-                let permit = pool
-                    .reserve(
-                        WorkPriority::Foreground,
-                        forge_syntax::workers::WorkBudget::new(bytes, None),
-                    )?;
+                let permit = pool.reserve(
+                    WorkPriority::Foreground,
+                    forge_syntax::workers::WorkBudget::new(bytes, None),
+                )?;
                 let ticket = permit.ticket();
                 let (prepared_sender, prepared_receiver) = tokio::sync::oneshot::channel();
                 let action = input.action.clone();
@@ -264,7 +273,9 @@ impl WalkthroughService {
                             let mut projection = projection.reconfigure(options)?;
                             use forge_diff_view::view::projection::PageCursor;
                             let limits = forge_diff_view::view::page_limits();
-                            if let Some(identity) = identity {
+                            if let Some(gap) = gap {
+                                projection.expand_gap(&gap)?;
+                            } else if let Some(identity) = identity {
                                 projection.declaration(
                                     &identity,
                                     action != "source_collapse",

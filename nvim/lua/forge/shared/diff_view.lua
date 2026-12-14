@@ -1,5 +1,91 @@
---- Coordinate cold file opens independently of the last published fold.
+---Coordinate comparison controls against the last published document.
 local M = {}
+
+---@class ForgeDiffGap
+---@field row integer
+---@field id string
+---@field remaining integer
+---@field up boolean
+---@field down boolean
+
+---@class ForgeGapExpansion
+---@field id string
+---@field remaining integer
+---@field direction 'up'|'down'
+
+---@class ForgeGapBlock
+---@field id string
+---@field metadata {gaps?: ForgeDiffGap[]}
+
+---Encode a source document action. The identity may itself contain colons.
+---@param request ForgeGapExpansion
+---@return string
+function M.gap_action(request)
+  return "source_gap:" .. request.direction .. ":" .. request.remaining .. ":" .. request.id
+end
+
+---@alias ForgeGapKey 'open'|'toggle'
+---@alias ForgeGapResolve fun(block_id?: string, gap_id?: string): ForgeGapBlock?, integer?
+---@alias ForgeGapSend fun(request: ForgeGapExpansion, block: ForgeGapBlock, done: fun(success: boolean))
+
+---@type table<integer, table<string, table>>
+local pending = setmetatable({}, { __mode = "v" })
+
+local function gap_at(block, row)
+  if not block then return end
+  for _, gap in ipairs(block.metadata.gaps or {}) do
+    if gap.row == row then return gap end
+  end
+end
+
+---Serialize expansion presses for the same document interval. Only a fresh
+---publication can supply the expected count for the next request.
+---@param buf integer
+---@param action ForgeGapKey
+---@param resolve ForgeGapResolve
+---@param send ForgeGapSend
+---@return boolean consumed
+function M.gap(buf, action, resolve, send)
+  if vim.api.nvim_get_mode().mode ~= "n" or vim.api.nvim_get_current_buf() ~= buf then return false end
+  local block, row = resolve()
+  local gap = gap_at(block, row)
+  if not gap or not block then return false end
+  local window = vim.api.nvim_get_current_win()
+  local queues = pending[buf] or {}
+  local key = block.id .. "\0" .. gap.id
+  local queue = queues[key]
+  if queue then
+    queue[#queue + 1] = { window = window, action = action, resolve = resolve, send = send }
+    return true
+  end
+  queue = {}
+  pending[buf], queues[key] = queues, queue
+  local function clear()
+    queues[key] = nil
+    if not next(queues) then pending[buf] = nil end
+  end
+  local function dispatch(command, current, control, publish)
+    local up = control.up and (command == "toggle" or not control.down)
+    local request = { id = control.id, remaining = control.remaining, direction = up and "up" or "down" }
+    local finished = false
+    publish(request, current, function(success)
+      if finished then return end
+      finished = true
+      local press = table.remove(queue, 1)
+      if not success or not press or not vim.api.nvim_win_is_valid(press.window)
+        or vim.api.nvim_win_get_buf(press.window) ~= buf then return clear() end
+      vim.api.nvim_win_call(press.window, function()
+        local updated, relative = press.resolve(current.id, request.id)
+        local remaining = gap_at(updated, relative)
+        if not updated or not remaining or updated.id ~= current.id or remaining.id ~= request.id
+          or remaining.remaining >= request.remaining then return clear() end
+        dispatch(press.action, updated, remaining, press.send)
+      end)
+    end)
+  end
+  dispatch(action, block, gap, send)
+  return true
+end
 
 ---@class ForgeDiffNode
 ---@field id string

@@ -139,6 +139,7 @@ pub(crate) struct SelectedSource {
     pub(crate) generation: u64,
     pub(crate) body_revision: Option<DocumentRevision>,
     pub(crate) block: HashMap<BlockId, Vec<TargetRange>>,
+    pub(crate) row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the captured body revision.
     pub(crate) changed_row: Arc<HashMap<BlockId, (RawHunkId, SourceCoordinate)>>,
     pub(crate) hunk: Arc<HashMap<RawHunkId, TargetId>>,
@@ -168,16 +169,15 @@ impl SelectedSource {
             {
                 Ok((analysis, old, new, diagnostic)) => {
                     if let Some(diagnostic) = diagnostic {
-                        crate::error::bail!("cannot classify a collapsed Public selection: {diagnostic}");
+                        crate::error::bail!(
+                            "cannot classify a collapsed Public selection: {diagnostic}"
+                        );
                     }
                     self.analysis = Some(analysis);
                     self.old_syntax = old;
                     self.new_syntax = new;
                 }
-                Err(error)
-                    if whole
-                        && error.source_unavailable() =>
-                {
+                Err(error) if whole && error.source_unavailable() => {
                     return Ok(());
                 }
                 Err(error) => return Err(error),
@@ -203,7 +203,9 @@ impl SelectedSource {
                             })
                             .await
                             .map_err(|error| {
-                                crate::error::rejected!("selected source classification failed: {error:?}")
+                                crate::error::rejected!(
+                                    "selected source classification failed: {error:?}"
+                                )
                             })?,
                     );
                 }
@@ -222,7 +224,9 @@ impl SelectedSource {
                 ),
             )
             .map_err(|error| {
-                crate::error::rejected!("selected source classification admission failed: {error:?}")
+                crate::error::rejected!(
+                    "selected source classification admission failed: {error:?}"
+                )
             })?;
         let ticket = permit.ticket();
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -268,6 +272,7 @@ impl SelectedSource {
                 })
                 .unwrap_or_default(),
             changed_row: Arc::clone(&file.changed_row),
+            row_group: Arc::clone(&file.row_group),
             hunk: Arc::clone(&file.hunk),
             group: file
                 .group

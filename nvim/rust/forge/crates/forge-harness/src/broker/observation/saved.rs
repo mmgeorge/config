@@ -114,7 +114,7 @@ pub(crate) fn read(
                 SavedReply::Answer(reads.exchange_answer(&input_id)?.map(Box::new))
             }
             SessionRead::ThreadExchanges(request) => SavedReply::ThreadExchanges(
-                store.thread_exchange_list(id, live_thread_exchange, request.include_handoff)?,
+                store.thread_exchange_list(id, live_thread_exchange, request)?,
             ),
             SessionRead::ExecutionReport { plan_id } => {
                 SavedReply::Plan(reads.execution_report(plan_id)?)

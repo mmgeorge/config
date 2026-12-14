@@ -137,12 +137,13 @@ local function apply_delivery(state, delivery)
   return true
 end
 
-local function dispatch_input(state, captured)
+local function dispatch_input(state, captured, done)
   state.pending = true
   request(state, { operation = "demand", input = captured }, function(delivery, request_failure)
     state.pending = false
-    if request_failure or not delivery then state.notice(request_failure or "Missing source delivery")
-    else apply_delivery(state, delivery) end
+    local applied = not request_failure and delivery and apply_delivery(state, delivery)
+    if request_failure or not delivery then state.notice(request_failure or "Missing source delivery") end
+    if done then done(applied == true and type(delivery.patch) == "table") end
     M.demand(state)
   end)
   return true
@@ -352,6 +353,13 @@ function M.open(options)
     if state.diff_view then
       state.commands = require("forge.document_commands").attach(state.replica, {
         view = "diff", title = state.title, diff_view = function() return state.diff_view end,
+        expand_gap = function(gap, block, done)
+          if state.pending or not state.active then done(false) return end
+          local captured, failure = input.capture(state.replica, view_for(state, vim.api.nvim_get_current_win()),
+            require("forge.shared.diff_view").gap_action(gap), { block = block.id, position = { row = 0, column = 0 } })
+          if not captured then state.notice(failure) done(false) return end
+          dispatch_input(state, captured, done)
+        end,
         changed = function(identity, closed) source_changed(state, identity, closed) end,
         handler = {
           close = function() M.close(state) end,

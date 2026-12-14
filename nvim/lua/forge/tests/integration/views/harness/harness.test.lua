@@ -169,7 +169,7 @@ T["work_after_stop_reuses_the_status_split_without_moving_focus"] = function()
   eq(vim.api.nvim_get_current_win(), composer)
 end
 
-T["navigation_during_transcript_refresh_survives_publication"] = function()
+local function timeline_scene()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   local with_status = dofile("nvim/lua/forge/tests/support/presentation_status.lua")
@@ -177,7 +177,7 @@ T["navigation_during_transcript_refresh_survives_publication"] = function()
     local operation = request.spec.params.operation
     if operation == "background_terminals" then
       request:reply({ supported = false })
-    elseif operation ~= "open" and operation ~= "sync" then
+    elseif operation ~= "open" and operation ~= "sync" and operation ~= "diff_input" then
       assert(operation == "open_view" or operation == "close_view" or operation == "resize" or operation == "close",
         "unexpected transcript operation " .. tostring(operation))
       request:reply({})
@@ -192,21 +192,61 @@ T["navigation_during_transcript_refresh_survives_publication"] = function()
     composer_buffer = composer, composer_window = input, is_alive = function() return true end, notice = error,
   }, function(_, failure) assert(not failure, failure) end)
   MiniTest.finally(function() pcall(owner.close) end)
+  local function take(operation)
+    local request = host:take(rpc.active.document)
+    eq(request.spec.params.operation, operation)
+    return request
+  end
+  return owner, window, input, take, reply
+end
+
+T["timeline_gap_keys_wait_for_the_published_remaining_count"] = function()
+  local owner, window, _, take, reply = timeline_scene()
+  local function snapshot(revision)
+    local gap = mock_client.recording("timeline-gap.json")
+    gap.remaining = gap.remaining - revision * 10
+    return { document = owner.document, revision = revision, block = {
+      { id = "context", text = { "" }, metadata = { target = {}, decoration = {}, editable_region = {},
+        gaps = { gap }, gutter = { { placement = "inline", position = { row = 0, column = 0 },
+          priority = 100, chunk = { { text = "↑ ", capture = "ForgeDiffGapArrow" },
+            { text = tostring(gap.remaining), capture = "ForgeDiffGapCount" } } } } } },
+      { id = "source", text = { "inserted();" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+    } }
+  end
+  reply(take("open"), { transcript = snapshot(0) })
+  wait_until(function() return owner.ready end, "transcript did not open")
+  local state = require("forge.session").harness
+  state.transcript_win, state.transcript_buf, state.presentation = window, owner.transcript.buffer, owner
+  require("forge.views.harness.controller").attach_transcript(state.transcript_buf)
+  vim.api.nvim_set_current_win(window)
+  vim.api.nvim_win_set_cursor(window, { 1, 0 })
+  keymap.feed(".<CR><Tab>")
+  for revision = 0, 1 do
+    local request = take("diff_input")
+    local captured = request.spec.params.input
+    eq({ captured.block, captured.action, captured.revision },
+      { "context", "source_gap:up:" .. (22 - revision * 10) .. ":timeline:gap", revision })
+    request:reply({})
+    reply(take("sync"), { snapshot = snapshot(revision + 1) })
+  end
+  wait_until(function() return owner.transcript.revision == 2 and not owner.applying end, "gap did not refresh")
+  eq(vim.api.nvim_win_get_cursor(window), { 1, 0 })
+end
+
+T["navigation_during_transcript_refresh_survives_publication"] = function()
+  local owner, window, input, take, reply = timeline_scene()
   local function snapshot(revision)
     return { document = owner.document, revision = revision, block = vim.tbl_map(function(row)
       return { id = "row:" .. row, text = { "response row " .. row },
         metadata = { target = {}, decoration = {}, editable_region = {} } }
     end, vim.fn.range(1, 60 + revision)) }
   end
-  local opened = host:take(rpc.active.document)
-  eq(opened.spec.params.operation, "open")
-  reply(opened, { transcript = snapshot(0) })
+  reply(take("open"), { transcript = snapshot(0) })
   wait_until(function() return owner.ready end, "transcript did not open")
   vim.api.nvim_set_current_win(window)
   vim.api.nvim_win_set_cursor(window, { 12, 4 })
   owner.sync()
-  local refreshed = host:take(rpc.active.document)
-  eq(refreshed.spec.params.operation, "sync")
+  local refreshed = take("sync")
   vim.api.nvim_win_set_cursor(window, { 15, 5 })
   vim.api.nvim_set_current_win(input)
   reply(refreshed, { snapshot = snapshot(1) })

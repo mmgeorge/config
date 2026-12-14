@@ -161,6 +161,19 @@ Select `operation = "reveal_line"` to look up an exact changed worktree row.
 | `filename` | `PathBuf` | Absolute worktree filename |
 | `line` | `usize` | Zero-based worktree line |
 
+## repository.status.document / StatusRequest / expand_gap
+
+Reveal up to ten unchanged lines and return a body delivery. The control
+must still belong to the addressed file generation and body revision.
+
+| Field | Type | Requirement |
+|---|---|---|
+| `operation` | `"expand_gap"` | Required discriminator |
+| `input` | [StatusInput](repository-schemas.md#statusinput) | Body location with action `expand_gap` and no target |
+| `gap.id` | string | Published interval ID |
+| `gap.direction` | `"up"` or `"down"` | Must be available on that control |
+| `gap.remaining` | positive integer | Expected count before expansion |
+
 ## repository.status.document / StatusRequest / open_target
 
 Select `operation = "open_target"`. The native declaration is in [StatusRequest](../../../rust/forge/src/router.rs).

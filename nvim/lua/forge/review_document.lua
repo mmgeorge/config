@@ -660,7 +660,7 @@ local function toggle_file(state, id, opening)
   return true
 end
 
-function M.activate(state, action, intent, location)
+function M.activate(state, action, intent, location, gap_done)
   if not state.active or not state.view or state.action_running then return false end
   action = action or (state.activation_pending and state.activation_pending.action) or "activate"
   if action == "open" and state.local_comment_view then
@@ -690,6 +690,7 @@ function M.activate(state, action, intent, location)
     if intent and not state.diff_controller:finish(intent) then return end
     if action_failure or type(delivery) ~= "table" or type(delivery.patch) ~= "table" then
       if action_failure == "review input revision is stale" then defer_projection(state) end
+      if gap_done then gap_done(false) end
       failed(state, action_failure or "Missing native review action delivery") settled(state) return
     end
     if intent and #delivery.patch > 0 then
@@ -698,7 +699,11 @@ function M.activate(state, action, intent, location)
         return { kind = state.snapshot_required and "Deferred" or "Applied" }
       end)
       if result.kind == "Failed" then return end
-    elseif not apply_patches(state, delivery.patch, delivery.inline_anchor) then return end
+    elseif not apply_patches(state, delivery.patch, delivery.inline_anchor) then
+      if gap_done then gap_done(false) end
+      return
+    end
+    if gap_done then gap_done(#delivery.patch > 0 and not state.snapshot_required) end
     if #delivery.patch > 0 and type(delivery.timing) == "table" then
       state.diff_redraw = { started = action_started, revision = delivery.patch[#delivery.patch].next,
         path = delivery.timing.path, commit = delivery.timing.commit }
@@ -1952,6 +1957,11 @@ function M.open(options)
       diff_view = function() return state.diff_view end,
       toggle_thread = function()
         return require("forge.draft_comments").toggle_thread_fold(state.replica.buffer, state.window)
+      end,
+      expand_gap = function(gap, block, done)
+        local location = { block = block.id, position = { row = 0, column = 0 } }
+        if state.activation_pending or not state.view_ready or state.rendering or state.resizing or state.refresh_pending
+          or not M.activate(state, diff_view.gap_action(gap), nil, location, done) then done(false) end
       end,
       before_toggle = function(id, opening) return toggle_file(state, id, opening) end,
       changed = function(identity, closed)

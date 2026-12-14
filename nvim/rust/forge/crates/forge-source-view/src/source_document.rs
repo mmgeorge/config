@@ -348,11 +348,12 @@ impl SourceDocumentService {
                 document.deliver()?;
             }
             Err(error) => {
-                document.state = if matches!(error.kind(), forge_git::GitError::SourceUnavailable(_)) {
-                    BodyState::Unavailable(format!("{error:#}"))
-                } else {
-                    BodyState::Failed(format!("{error:#}"))
-                }
+                document.state =
+                    if matches!(error.kind(), forge_git::GitError::SourceUnavailable(_)) {
+                        BodyState::Unavailable(format!("{error:#}"))
+                    } else {
+                        BodyState::Failed(format!("{error:#}"))
+                    }
             }
         }
         let output = SourceOpen {
@@ -389,7 +390,7 @@ impl SourceDocumentService {
                     | "toggle_presentation"
                     | "source_expand"
                     | "source_collapse"
-            ),
+            ) || input.action.starts_with("source_gap:"),
             "unsupported source document input"
         );
         let owner = self.get(&input.document)?;
@@ -397,7 +398,8 @@ impl SourceDocumentService {
             return self.saved_input(owner, input).await;
         }
         ensure!(
-            !matches!(input.action.as_str(), "source_expand" | "source_collapse"),
+            !matches!(input.action.as_str(), "source_expand" | "source_collapse")
+                && !input.action.starts_with("source_gap:"),
             "plain source has no semantic sections"
         );
         ensure!(

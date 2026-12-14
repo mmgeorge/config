@@ -1,7 +1,7 @@
 use forge_buffer::ContractError;
 use forge_buffer::block::{
-    BlockAnchor, BlockMetadata, BufferBlock, Decoration, FoldRange, Gutter, TextChunk,
-    TextPosition, TextRange,
+    BlockAnchor, BlockMetadata, BufferBlock, Decoration, DiffGap, FoldRange, GapDirection,
+    GapExpansion, Gutter, TextChunk, TextPosition, TextRange,
 };
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::text::BufferText;
@@ -11,6 +11,94 @@ use forge_diff::display::{DisplayHunk, DisplayRow, RowKind};
 use forge_syntax::syntax::{
     HighlightedSource, ParseRequest, SourceAnalysis, SyntaxCapture, SyntaxFamily, SyntaxLanguage,
 };
+
+/// Counts consumed from the two ends of one original interval.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GapExtent {
+    pub down: usize,
+    pub up: usize,
+}
+
+impl GapExtent {
+    /// Apply one press against the current published control.
+    pub fn expand(&mut self, gap: &DiffGap, request: &GapExpansion) -> Result<(), ContractError> {
+        if gap.id != request.id || gap.remaining == 0 || gap.remaining != request.remaining {
+            return Err(ContractError("diff gap is no longer current"));
+        }
+        let count = match request.direction {
+            GapDirection::Down if gap.down => &mut self.down,
+            GapDirection::Up if gap.up => &mut self.up,
+            GapDirection::Down | GapDirection::Up => {
+                return Err(ContractError("invalid diff gap direction"));
+            }
+        };
+        *count = count
+            .checked_add(gap.remaining.min(10))
+            .ok_or(ContractError("diff gap extent overflow"))?;
+        Ok(())
+    }
+}
+
+/// Width of the paired number columns, including their separator.
+pub fn number_width(group: &DisplayHunk) -> usize {
+    let (old, new) = number_widths(group);
+    old + 2 + new
+}
+
+/// Render one empty physical line. The arrow-count unit can borrow the
+/// separator and sign cells after the number columns in a narrow gutter.
+pub fn gap_block(id: BlockId, gap: DiffGap, width: usize) -> Result<BufferBlock, ContractError> {
+    if gap.row != 0 || gap.remaining == 0 || !(gap.up || gap.down) {
+        return Err(ContractError("invalid diff gap control"));
+    }
+    let count = gap.remaining.to_string();
+    let cells = count.len() + 2 * (usize::from(gap.up) + usize::from(gap.down));
+    let left = width.saturating_sub(cells) / 2;
+    let right = (width + 4).saturating_sub(cells + left);
+    let mut chunk = Vec::new();
+    let mut push = |text: String, capture: &str| {
+        if !text.is_empty() {
+            chunk.push(TextChunk {
+                text,
+                capture: capture.into(),
+            });
+        }
+    };
+    push(" ".repeat(left), "ForgeDiffGap");
+    if gap.up {
+        push("↑ ".into(), "ForgeDiffGapArrow");
+    } else {
+        push("↓ ".into(), "ForgeDiffGapArrow");
+    }
+    push(count, "ForgeDiffGapCount");
+    if gap.up && gap.down {
+        push(" ↓".into(), "ForgeDiffGapArrow");
+    }
+    push(" ".repeat(right), "ForgeDiffGap");
+    let start = TextPosition { row: 0, column: 0 };
+    Ok(BufferBlock {
+        id,
+        text: BufferText::from_rows([""])?,
+        metadata: BlockMetadata {
+            gaps: vec![gap],
+            gutter: vec![Gutter {
+                placement: Default::default(),
+                position: start,
+                chunk,
+                priority: 100,
+            }],
+            decoration: vec![Decoration {
+                range: TextRange {
+                    start,
+                    end: TextPosition { row: 1, column: 0 },
+                },
+                capture: "ForgeDiffGap".into(),
+                priority: 90,
+            }],
+            ..Default::default()
+        },
+    })
+}
 
 /// Offer syntax as an optional enhancement and retain the diagnostic on failure.
 pub async fn optional_syntax(
@@ -417,8 +505,7 @@ pub fn append_display_row(
         .map_or(String::new(), |coordinate| {
             (coordinate.line + 1).to_string()
         });
-    let old_width = group.old_lines.end.to_string().len().max(3);
-    let new_width = group.new_lines.end.to_string().len().max(3);
+    let (old_width, new_width) = number_widths(group);
     append_change_row(
         metadata,
         row,
@@ -500,6 +587,13 @@ pub fn append_display_row(
         });
     }
     Ok(())
+}
+
+fn number_widths(group: &DisplayHunk) -> (usize, usize) {
+    (
+        group.old_lines.end.to_string().len().max(3),
+        group.new_lines.end.to_string().len().max(3),
+    )
 }
 
 pub fn append_syntax_row(

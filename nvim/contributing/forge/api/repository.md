@@ -58,6 +58,11 @@ No provider, network request, mutation, or progress stream occurs. Missing repos
 
 Open or operate on a versioned source document.
 
+For a saved source comparison, `demand` accepts a revisioned
+`source_gap:<direction>:<remaining>:<id>` action at a published gap.
+The receiving file must have captured source. Plain text and patch-only
+documents cannot expand missing context.
+
 - **Context:** Repository resource; no session envelope.
 - **Input:** operation selects open, demand, snapshot, close_view, or close; open requires document, workspace, revision, and path.
 - **Result and effects:** Returns a source snapshot/delivery or a close result.
@@ -99,6 +104,9 @@ Target resolution checks the captured status identity and freshness. Unknown con
 ## `repository.status.document`
 
 Open or operate on a native repository-status document.
+
+Use [expand_gap](operation-schemas.md#repositorystatusdocument--statusrequest--expand_gap)
+to reveal context in a loaded file without issuing a repository write.
 
 - **Context:** Repository resource; no session envelope.
 - **Input:** Supply the fields for the selected operation, such as `open`, `demand`, or `reveal_line`.

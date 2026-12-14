@@ -103,6 +103,15 @@ struct SteeringAvailability {
 pub struct InlineThreadStatus {
     pub exchange_id: String,
     pub block: forge_buffer::block::BufferBlock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<InlineResponse>,
+}
+
+/// Current answer from the same resident exchange as the progress row.
+#[derive(Serialize, serde::Deserialize)]
+pub struct InlineResponse {
+    pub stream_id: String,
+    pub text: String,
 }
 
 struct OpenSession {
@@ -528,7 +537,7 @@ impl OpenSession {
         if let Some(previous) = self.view.entry.insert(id.clone(), entry) {
             for target in previous.target {
                 if !projected.action.contains_key(&target) {
-                    self.diff.root.remove(&target);
+                    self.diff.retire(&target);
                 }
                 self.action.remove(&target);
                 if !retained_syntax.contains(&target) {
@@ -701,7 +710,7 @@ impl OpenSession {
         self.view.sections.retire_entry(id);
         if let Some(previous) = self.view.entry.remove(id) {
             for target in previous.target.into_iter().chain(previous.syntax) {
-                self.diff.root.remove(&target);
+                self.diff.retire(&target);
                 self.action.remove(&target);
                 self.syntax.remove(&target);
                 self.syntax_done.remove(&target);
@@ -2538,6 +2547,10 @@ impl SessionPresentation {
         Ok(rendered.block.map(|block| InlineThreadStatus {
             exchange_id: exchange.id.clone(),
             block,
+            response: exchange.response().map(|(_, message)| InlineResponse {
+                stream_id: forge_harness_storage::message::entity::stream_id(message.id()),
+                text: message.text().to_owned(),
+            }),
         }))
     }
 
@@ -7068,6 +7081,67 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn timeline_gap_uses_captured_context_and_rejects_replay() -> Result<()> {
+            let leading = (1..22)
+                .map(|index| format!("    keep({index});\n"))
+                .collect::<String>();
+            let body = |edit: &str| format!("pub fn demo() {{\n{leading}\n{edit}\n}}\n");
+            let mut timeline = Timeline::with_sources(body(""), body("    inserted();\n")).await?;
+            timeline.expand(NodeKind::Changes).await?;
+            std::fs::write(
+                timeline.workspace.path().join("source.rs"),
+                "unrelated later worktree\n",
+            )?;
+            timeline.expand(NodeKind::File).await?;
+            let frame = timeline.frame()?;
+            let (block, gap) = frame
+                .block
+                .iter()
+                .find_map(|block| block.metadata.gaps.first().map(|gap| (block, gap)))
+                .context("missing captured context")?;
+            assert_eq!(block.text.row(gap.row), Some(""));
+            let mut recorded = gap.clone();
+            recorded.id = "timeline:gap".into();
+            forge_test_support::protocol::assert_matches_recording("timeline-gap.json", &recorded);
+            let input = DocumentInput {
+                document: frame.document.clone(),
+                revision: frame.revision,
+                view: timeline.view.clone(),
+                sequence: InputSequence(timeline.sequence + 1),
+                action: format!("source_gap:up:{}:{}", gap.remaining, gap.id),
+                block: block.id.clone(),
+                position: forge_buffer::block::TextPosition {
+                    row: gap.row,
+                    column: 0,
+                },
+                target: None,
+            };
+            let rendered = timeline
+                .apply(
+                    &frame,
+                    PresentationRequest::DiffInput {
+                        input: input.clone(),
+                    },
+                )
+                .await?;
+            assert!(rendered.contains("keep(13);") && !rendered.contains("keep(12);"));
+            assert!(
+                timeline
+                    .update(PresentationRequest::DiffInput { input })
+                    .await
+                    .is_err()
+            );
+            let current = timeline.frame()?;
+            let bar = current
+                .block
+                .iter()
+                .find(|row| row.id == block.id)
+                .context("gap moved")?;
+            assert_eq!(bar.metadata.gaps[0].remaining, 12);
+            Ok(())
+        }
+
+        #[tokio::test]
         async fn resized_timeline_keeps_the_committed_visibility_and_presentation() -> Result<()> {
             let mut timeline = Timeline::new().await?;
             timeline.expand(NodeKind::Changes).await?;
@@ -7158,25 +7232,29 @@ mod tests {
 
         impl Timeline {
             async fn new() -> Result<Self> {
+                Self::with_sources(BEFORE.to_owned(), AFTER.to_owned()).await
+            }
+
+            async fn with_sources(original: String, changed: String) -> Result<Self> {
                 let data = tempfile::tempdir()?;
                 let workspace = tempfile::tempdir()?;
                 let saved_workspace = workspace.path().to_owned();
                 let saved_data = data.path().to_owned();
-                let (before, after) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let (before, initial) = tokio::task::spawn_blocking(move || -> Result<_> {
                     forge_git::test_support::init_repository(&saved_workspace);
                     let mut store = SqliteStore::open(&saved_data)?;
                     let workspace = saved_workspace.to_string_lossy();
                     store.save_session(&crate::storage::test::session("session", &workspace))?;
-                    Ok((
-                        save(&mut store, &workspace, "before", BEFORE)?,
-                        save(&mut store, &workspace, "after", AFTER)?,
-                    ))
+                    let before = save(&mut store, &workspace, "before", &original)?;
+                    let after = save(&mut store, &workspace, "after", &changed)?;
+                    let initial = entry(&before, after, &original, &changed);
+                    Ok((before, initial))
                 })
                 .await??;
                 let document = DocumentId("timeline:semantic".into());
                 let view = ViewId("timeline:semantic:view".into());
                 let mut owner = SessionPresentation::new("session".into());
-                owner.initialize(vec![entry(&before, after, AFTER)])?;
+                owner.initialize(vec![initial])?;
                 owner.open(document.clone(), view.clone(), WidthProfile::default())?;
                 let diff = DiffEngine::new(Default::default(), 2);
                 Ok(Self {
@@ -7204,6 +7282,7 @@ mod tests {
                 self.presentation.lock().unwrap().reconcile(vec![entry(
                     &self.before,
                     id,
+                    BEFORE,
                     later,
                 )])?;
                 Ok(())
@@ -7366,7 +7445,7 @@ mod tests {
                 .join("\n")
         }
 
-        fn entry(before: &str, after: String, source: &str) -> TimelineEntry {
+        fn entry(before: &str, after: String, original: &str, source: &str) -> TimelineEntry {
             let mut entry = interaction_entry("semantic-inline");
             let TimelineEntry::Exchange { exchange, .. } = &mut entry else {
                 unreachable!()
@@ -7374,9 +7453,10 @@ mod tests {
             exchange.checkpoint_before = Some(before.into());
             exchange.checkpoint_after = Some(after);
             exchange.checkpoint_diff_text = Some(format!(
-                "--- a/source.rs\n+++ b/source.rs\n@@ -1,4 +1,{} @@\n{}{}",
+                "--- a/source.rs\n+++ b/source.rs\n@@ -1,{} +1,{} @@\n{}{}",
+                original.lines().count(),
                 source.lines().count(),
-                BEFORE
+                original
                     .lines()
                     .map(|row| format!("-{row}\n"))
                     .collect::<String>(),

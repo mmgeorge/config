@@ -275,6 +275,25 @@ impl ReviewProgress {
             }
             membership[index][usize::from(current)] = true;
         }
+        // A shared interval needs both edits in the same review section.
+        // Structural rows and comments between the edits cannot own it.
+        let mut lower = None;
+        for (index, block) in blocks.iter().enumerate().rev() {
+            if matches!(
+                block
+                    .metadata
+                    .change_scope
+                    .as_ref()
+                    .map(|scope| &scope.target),
+                Some(ChangeTarget::Line { .. })
+            ) {
+                lower = Some(membership[index]);
+            } else if block.metadata.gaps.iter().any(|gap| gap.up && gap.down)
+                && lower.is_some_and(|next| membership[index] != next)
+            {
+                membership[index] = [false; 2];
+            }
+        }
         let index: HashMap<_, _> = blocks
             .iter()
             .enumerate()

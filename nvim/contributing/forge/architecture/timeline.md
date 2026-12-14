@@ -748,6 +748,12 @@ captured lines against the live buffer before replacing anything.
 
 ## Node state and paging
 
+Diff context presses use the revisioned diff input path. Each press checks
+the owning node generation and published interval before preparation and
+again at publication. Indexed folds retain the counts revealed at each end
+while releasing the comparison bytes. Only matching saved evidence restores
+those counts. Unverified patches keep their original rows.
+
 The host lays out generated Markdown as physical buffer rows and publishes
 styles, actions, and authored byte maps with those rows. Link labels and wrapped
 table cells each have a visible byte range.

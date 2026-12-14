@@ -3828,7 +3828,11 @@ function M.command_set()
   command_set.register(set, "toggle_write", M.toggle_write)
   command_set.register(set, "previous_prompt", function() M.jump_prompt(-1) end)
   command_set.register(set, "next_prompt", function() M.jump_prompt(1) end)
-  command_set.register(set, "toggle_activity", M.toggle_activity)
+  command_set.register(set, "toggle_activity", function()
+    local presentation = harness_state().presentation
+    if presentation and presentation.expand_gap("toggle") then return end
+    M.toggle_activity()
+  end)
   command_set.register(set, "open_active", function()
     local state = harness_state()
     if vim.api.nvim_get_current_buf() == state.transcript_buf then
@@ -3857,7 +3861,11 @@ function M.command_set()
   command_set.register(set, "sessions", M.open_session_picker)
   command_set.register(set, "info", M.open_info_picker)
   command_set.register(set, "background", M.open_background_picker)
-  command_set.register(set, "open_timeline", M.open_timeline_entry)
+  command_set.register(set, "open_timeline", function(context)
+    local presentation = harness_state().presentation
+    if context and context.primary and presentation and presentation.expand_gap("open") then return end
+    M.open_timeline_entry()
+  end)
   command_set.register(set, "timeline_back", function()
     local jump = require("forge.infra.jump")
     if jump.back(vim.api.nvim_get_current_win()) then return end

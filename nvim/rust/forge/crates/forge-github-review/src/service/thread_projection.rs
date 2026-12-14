@@ -18,6 +18,10 @@ pub(crate) enum ReviewTarget {
     DiffView {
         action: forge_diff_view::view::DiffViewAction,
     },
+    SourceGap {
+        path: String,
+        commit: Option<String>,
+    },
     SourceSection {
         path: String,
         identity: String,

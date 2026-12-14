@@ -1456,7 +1456,7 @@ for their fields.
 
 ## `thread.exchange.list`
 
-Read the inline exchange projection for the fork in the envelope. An empty
+Read the inline exchange projection for the session in the envelope. An empty
 parameter object returns the displayed prompt and summary-selected response
 with their stream IDs and owning exchange ID. An active exchange can include
 its execution state. Pass `include_handoff: true` to also read the original
@@ -1465,16 +1465,23 @@ expansion uses only the summary projection and reads no turn or event rows.
 An exchange whose recovered outcome is interrupted or cancelled carries
 `interrupted: true`. The editor shows it when there is no saved answer.
 
+For a Status change request, pass `change_input_id` and address the session
+that received the input. This selects only the visible Status exchange
+opened by that input. A queued or missing input returns an empty list.
+Without this parameter the read starts at the discussion fork's opening.
+
 ## `thread.status.get`
 
-Render the resident Harness status for the unfinished exchange in the fork
+Render the resident Harness status for the unfinished exchange in the session
 named by the envelope. Supply the card's interior `width` profile. The result
 contains `exchange_id` and the rendered `block` with text and decorations, or
 null when no live status is available. The host reads its in-memory presentation
 and uses the same renderer as the session status split. In a discussion
 the working row includes successful and total tool counts and the current
 thought when enabled. Its decorations use UTF-8 byte offsets after clipping
-to the card width.
+to the card width. When an answer is available, `response` carries its
+current `text` and `stream_id`. Apply both status and answer only to a
+matching `exchange_id` in the addressed card.
 
 ## `thread.archive`
 

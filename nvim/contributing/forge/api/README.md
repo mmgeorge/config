@@ -167,7 +167,7 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `text.correct` | [text](text.md#textcorrect) | Session ID forbidden |
 | `text.initialize` | [text](text.md#textinitialize) | Session ID forbidden |
 | `thread.archive` | [session](session.md#threadarchive) | Required receiving session ID |
-| `thread.exchange.list` | [session](session.md#threadexchangelist) | Required discussion fork ID |
+| `thread.exchange.list` | [session](session.md#threadexchangelist) | Required discussion fork or receiving session ID |
 | `thread.list` | [session](session.md#threadlist) | Session ID forbidden |
 | `thread.open` | [session](session.md#threadopen) | Required originating session ID |
-| `thread.status.get` | [session](session.md#threadstatusget) | Required discussion fork ID |
+| `thread.status.get` | [session](session.md#threadstatusget) | Required discussion fork or receiving session ID |

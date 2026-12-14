@@ -160,6 +160,42 @@ pub enum GutterPlacement {
     Overlay,
 }
 
+/// Address an expandable interval of unchanged source in this block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffGap {
+    /// Zero-based row within the block.
+    pub row: usize,
+    /// Stable identity of the original interval in the comparison.
+    pub id: String,
+    /// Number of lines that remain hidden.
+    pub remaining: usize,
+    /// Allow context to grow upward from the lower edge.
+    pub up: bool,
+    /// Allow context to grow downward from the upper edge.
+    pub down: bool,
+}
+
+/// Request a batch of context from one end of a displayed gap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GapExpansion {
+    /// Identity from the displayed gap.
+    pub id: String,
+    /// Expected remaining count at dispatch.
+    pub remaining: usize,
+    /// Edge from which to reveal context.
+    pub direction: GapDirection,
+}
+
+/// Specify which way the visible code grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapDirection {
+    /// Grow upward from the lower edge.
+    Up,
+    /// Grow downward from the upper edge.
+    Down,
+}
+
 /// Positions a marker relative to a physical source row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gutter {
@@ -283,6 +319,9 @@ pub struct BlockMetadata {
     pub fold: Vec<FoldRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gutter: Vec<Gutter>,
+    /// Expandable source intervals indexed by their block-relative control row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<DiffGap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,6 +387,8 @@ impl BlockMetadata {
             + self.editable_region.capacity() * size_of::<EditableRegion>()
             + self.fold.capacity() * size_of::<FoldRange>()
             + self.gutter.capacity() * size_of::<Gutter>()
+            + self.gaps.capacity() * size_of::<DiffGap>()
+            + self.gaps.iter().map(|gap| gap.id.capacity()).sum::<usize>()
             + self
                 .target
                 .iter()
@@ -600,6 +641,20 @@ impl BufferBlock {
                 end: fold.start,
             }
             .validate(&self.text)?;
+        }
+        let mut gap_rows = std::collections::HashSet::new();
+        let mut gap_ids = std::collections::HashSet::new();
+        for gap in &self.metadata.gaps {
+            if gap.row >= self.text.row_count()
+                || gap.remaining == 0
+                || !(gap.up || gap.down)
+                || gap.id.is_empty()
+                || gap.id.chars().any(char::is_control)
+                || !gap_rows.insert(gap.row)
+                || !gap_ids.insert(&gap.id)
+            {
+                return Err(ContractError("invalid or duplicate diff gap"));
+            }
         }
         for gutter in &self.metadata.gutter {
             TextRange {

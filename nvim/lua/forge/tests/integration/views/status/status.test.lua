@@ -658,7 +658,7 @@ T["a closed discussion ignores a late model catalog"] = function()
   eq(editor.target.selection, nil)
 end
 
-local function discussion_status(host)
+local function discussion_status(host, path)
   host:defer(require("forge.rpc").markdown_preview)
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
@@ -678,7 +678,7 @@ local function discussion_status(host)
   end)
   vim.api.nvim_set_current_buf(replica.buffer)
   local snapshot = fixture.snapshot(replica.document, {
-    context = { workspace = origin.session.workspace, issues = {}, recent = {} },
+    path = path, context = { workspace = origin.session.workspace, issues = {}, recent = {} },
   })
   local applied = render.apply_snapshot(replica, snapshot)
   eq(applied.kind, "Applied", { fail_reason = applied.diagnostic })
@@ -689,6 +689,110 @@ local function discussion_status(host)
   eq(render.apply_body(replica, body).kind, "Applied")
   require("forge.buffer").set_expansion(replica, "file:1", true)
   return replica, questions, origin.session.workspace
+end
+
+local function replace_rows(replica, rows, revision, anchor)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local delivery = fixture.body(replica.document, rows)
+  delivery.snapshot.revision = revision
+  local block = delivery.snapshot.block[1]
+  block.metadata.source_anchor = { owner = "version" .. revision, after = { start = 0, ["end"] = #rows } }
+  block.metadata.diff_question_anchor = anchor
+  local result = require("forge.status_render").apply_body(replica, delivery)
+  eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+end
+
+T["refresh holds the predecessor still when three rows disappear around the cursor"] = function()
+  local replica = discussion_status(mock_client.new())
+  local prefix = vim.tbl_map(function(i) return "earlier " .. i end, vim.fn.range(1, 30))
+  local function lines(middle)
+    return vim.list_extend(vim.list_extend(vim.list_extend({}, prefix), middle), { "below", "later", "tail", "end" })
+  end
+  replace_rows(replica, lines({ "before", "target", "after" }), 2)
+  local target = assert(buffer.find_row(replica.buffer, "target"))
+  vim.fn.winrestview({ lnum = target, col = 2, topline = target - 8 })
+  local top = vim.fn.line("w0")
+  replace_rows(replica, lines({}), 3)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.line("w0") }, { "below", 3, top })
+end
+
+T["losing both a discussion and its source resumes at the following line"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local replica, questions = discussion_status(host)
+  replace_rows(replica, { "new content", "following", "tail", "end" }, 2, "raw:new:0")
+  host:respond(rpc.thread_list, mock_client.recording("standalone-thread-link.json"))
+  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Answer text" } })
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
+  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "Answer text")), 2 })
+  replace_rows(replica, { "following", "tail", "end" }, 3)
+  eq(vim.api.nvim_win_get_cursor(window), { assert(buffer.find_row(replica.buffer, "following")), 0 })
+end
+
+T["Ask and Request Changes show the same basename and selected lines"] = function()
+  local replica, questions = discussion_status(mock_client.new(), "nested/source.txt")
+  require("forge.session").harness.session.name = "Hidden destination"
+  replace_rows(replica, { "first", "second", "third" }, 2, "raw:new:0")
+  local window = vim.api.nvim_get_current_win()
+  local row = assert(buffer.find_row(replica.buffer, "first"))
+  for _, action in ipairs({ "ask", "request_changes" }) do
+    vim.api.nvim_win_set_cursor(window, { row, 0 })
+    vim.cmd("normal! Vj")
+    questions.open(true, action)
+    local editor = vim.api.nvim_get_current_win()
+    local config = vim.api.nvim_win_get_config(editor)
+    local heading = action == "ask" and "Ask" or "Request Changes"
+    eq(config.title[2][1], " " .. heading .. " · source.txt:1-2 ")
+    eq(config.bufpos[1], row)
+    vim.cmd("stopinsert")
+    vim.api.nvim_win_close(editor, true)
+  end
+end
+
+T["an expanded change request follows its active exchange through live and saved answers"] = function()
+  local host, rpc = mock_client.new(), require("forge.rpc")
+  local replica, questions, workspace = discussion_status(host)
+  local source = { path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc" }
+  local change = { session_id = "origin", input_id = "request", prompt = "Fix it", source = source }
+  host:respond(rpc.thread_list, {})
+  host:respond(rpc.status_change_list, { change })
+  host:defer(rpc.thread_exchange_list)
+  host:defer(rpc.thread_status_get)
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
+  local comments = require("forge.draft_comments")
+  comments.toggle_thread_fold(replica.buffer, window)
+  host:expect_no_request(rpc.thread_exchange_list)
+  change.exchange_id, change.stream_id = "42", "prompt"
+  host:respond(rpc.status_change_list, { change })
+  host:publish("activity_changed", {}, "origin")
+  local read = host:take(rpc.thread_exchange_list)
+  eq(read.spec.session_id, "origin")
+  eq(read.spec.params, { change_input_id = "request" })
+  local exchange = { exchange_id = "42", input_id = "request", prompt = "Fix it", prompt_stream_id = "prompt",
+    active_state = "running" }
+  read:reply({ exchange })
+  local block = mock_client.recording("discussion-progress.json")
+  local reply = mock_client.recording("discussion-response.json")
+  host:take(rpc.thread_status_get):reply({ exchange_id = "41", block = block, response = reply })
+  eq(buffer.find_row(replica.buffer, reply.text), nil)
+  host:publish("document_changed", { status = { kind = "working" } }, "origin")
+  host:take(rpc.thread_status_get):reply({ exchange_id = "42", block = block, response = reply })
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, block.text[1])), 0 })
+  eq(comments.message_at_cursor(window).target, "summary")
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, reply.text)), 0 })
+  eq(comments.message_at_cursor(window), { session_id = "origin", exchange_id = "42", stream_id = reply.stream_id })
+  host:publish("document_changed", { status = { kind = "idle" } }, "origin")
+  exchange.active_state, exchange.response_stream_id, exchange.response = nil, reply.stream_id, "Saved answer"
+  host:take(rpc.thread_exchange_list):reply({ exchange })
+  eq(buffer.find_row(replica.buffer, block.text[1]), nil)
+  eq(buffer.find_row(replica.buffer, reply.text), nil)
+  eq(vim.fn.line("."), buffer.find_row(replica.buffer, "Saved answer"))
 end
 
 T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
@@ -704,6 +808,7 @@ T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
   local composer = vim.api.nvim_get_current_buf()
   eq(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
   eq(vim.wo.winhighlight:find("FloatBorder:", 1, true), nil)
+  eq(vim.api.nvim_win_get_config(0).title[2][1], " Ask · source.txt:1 ")
   local session = require("forge.session")
   local other = session.new_harness_state()
   other.session = { id = "other", provider = "mock" }
@@ -767,7 +872,7 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
     { details = true })
   assert(vim.iter(header):any(function(mark)
     return vim.iter(mark[4].virt_text or {}):any(function(segment)
-      return segment[1]:find("Diff • source.txt:12-14", 1, true) ~= nil
+      return segment[1]:find("Ask • source.txt:12-14", 1, true) ~= nil
     end)
   end), "restored diff card omitted its saved line range")
   host:expect_no_request(rpc.thread_exchange_list)
@@ -848,6 +953,7 @@ T["archive from an answer targets its fork and waits for confirmation"] = functi
   archive():reply({ archived = true })
   eq(buffer.find_row(replica.buffer, "Answer text"), nil)
   eq(buffer.find_row(replica.buffer, "new content"), row - 1)
+  eq(vim.api.nvim_win_get_cursor(window), { row - 1, 0 })
   require("forge.shared.thread_view").archive_changed(links[1].fork_session_id, false)
   vim.api.nvim_win_set_cursor(window, { row, 0 })
   eq(require("forge.draft_comments").annotation_at_cursor(window).id, links[1].fork_session_id)
@@ -902,6 +1008,7 @@ T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_save
   host:take(rpc.thread_exchange_list):reply(exchanges)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "First answer")), 0 })
   questions.open(false, "request_changes")
+  eq(vim.api.nvim_win_get_config(0).title[2][1], " Request Changes · source.txt:1 ")
   local composer = vim.api.nvim_get_current_buf()
   eq(vim.bo[composer].filetype, "ForgeDiffQuestionInput")
   vim.cmd("stopinsert")
@@ -942,7 +1049,13 @@ T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_save
   host:take(rpc.status_change_list):reply({ change })
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, text)), 0 })
   eq(require("forge.draft_comments").message_at_cursor(window),
-    { session_id = "origin", exchange_id = "42", stream_id = "change" })
+    { session_id = "origin", exchange_id = "42", stream_id = "change", target = "prompt" })
+  local response = host:take(rpc.thread_exchange_list)
+  eq(response.spec.session_id, "origin")
+  eq(response.spec.params, { change_input_id = change.input_id })
+  response:reply({ { exchange_id = "42", prompt = text, prompt_stream_id = "change",
+    response = "Applied in the active session", response_stream_id = "result" } })
+  eq(type(buffer.find_row(replica.buffer, "Applied in the active session")), "number")
   eq(require("forge.session").active_session_id(), "origin")
 end
 
@@ -1792,6 +1905,626 @@ T["recent_commits"] = function()
   wait_until(function() return not state.request_active end, "Status close during comparison open did not settle")
   assert(closed[pending_document], "closing during comparison open leaked native document")
   assert(#notices == 0, notice_text())
+end
+
+local function review_body(document, generation, lines)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local body = fixture.body(document, {})
+  body.generation, body.snapshot.document = generation, "body:1:" .. generation
+  body.snapshot.block = {}
+  for i, text in ipairs(lines) do
+    local metadata = fixture.metadata("target:" .. i, 1)
+    metadata.source_anchor = { owner = "content:" .. generation, after = { start = i, ["end"] = i + 1 } }
+    if text == "    ..." then
+      metadata.target, metadata.source_anchor = {}, nil
+      metadata.visible_decoration = { { capture = "ForgeHunkBoundary", priority = 100,
+        range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #text } } } }
+    elseif text:sub(1, 2) == "@@" then
+      metadata.decoration = { { capture = "ForgeHunkHeader", priority = 120,
+        range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 2 } } } }
+    end
+    body.snapshot.block[i] = { id = "row:" .. generation .. ":" .. i, text = { text }, metadata = metadata }
+  end
+  return body
+end
+
+local function review_status(section, lines)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local host, rpc = mock_client.new(), require("forge.rpc")
+  local pending = {}
+  host:handle(rpc.repository_status_document, function(item)
+    local params = item.spec.params
+    if params.operation == "open" then
+      local snapshot = fixture.snapshot(params.document)
+      snapshot.section = { { kind = section, file = { 1, 2, 3, 4 } } }
+      for i, path in ipairs({ "A.txt", "B.txt", "C.txt", "D.txt" }) do
+        snapshot.file[i] = fixture.file(path, i)
+        snapshot.file[i].section = section
+      end
+      item:reply(snapshot)
+    elseif params.operation == "input" or params.operation == "refresh" or params.operation == "demand"
+      or params.operation == "expand_gap" then
+      pending[params.operation] = item
+    elseif params.operation == "stash_list" then item:reply({})
+    else item:reply(nil) end
+  end)
+  local status = require("forge.status")
+  local state = status.open()
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.ready and not state.request_active end, "status did not open")
+  if lines then
+    local result = require("forge.status_render").apply_body(state.replica, review_body(state.document, 1, lines), true)
+    eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+    state.done[1] = true
+  end
+  local function take(operation)
+    wait_until(function() return pending[operation] end, "missing " .. operation)
+    local item = pending[operation]
+    pending[operation] = nil
+    return item
+  end
+  local function go(text, column)
+    vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(state.replica.buffer, text)), column or 0 })
+  end
+  return state, take, go
+end
+
+local function accepted_edit(state, item, lines)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local file = fixture.file("A.txt", 1)
+  file.generation, file.section = 2, state.replica.file[1].record.section
+  local origin = mock_client.recording("status-origin.json")
+  origin.view, origin.sequence = item.spec.params.input.view, item.spec.params.input.sequence
+  return { document = state.document, phase = "accepted", operation_id = 17, origin = origin,
+    delta = { document = state.document, base = 0, next = 1, file = { file }, section = {}, removed = {}, pending = { 17 } },
+    body = { review_body(state.document, 2, lines) } }
+end
+
+T["Normal stage advances by displayed hunk once when the event precedes its reply"] = function()
+  local state, take, go = review_status("unstaged", { "@@ one", "first", "bridge", "second", "@@ two", "third" })
+  go("second", 2)
+  keymap.invoke("S")
+  local item = take("input")
+  local update = accepted_edit(state, item, { "@@ two", "third" })
+  require("forge.status").apply_update(state, update)
+  eq(vim.api.nvim_get_current_line(), "@@ two")
+  go("third", 2)
+  item:reply({ operation_id = 17, accepted_revision = 1, native_us = 1 })
+  wait_until(function() return not state.request_active end, "reply did not settle")
+  eq(vim.api.nvim_get_current_line(), "third")
+  eq(vim.fn.col("."), 3)
+end
+
+T["Visual stage skips surviving context in the source section"] = function()
+  local state, take, go = review_status("unstaged", { "@@ one", "two-a", "two-b", "two-c" })
+  go("two-b", 4)
+  vim.cmd("normal! V")
+  keymap.invoke("S", { mode = "x" })
+  local item = take("input")
+  local update = accepted_edit(state, item, { "@@ one", "two-a", "two-b", "two-c" })
+  update.body[1].snapshot.block[3].metadata.source_anchor.before = { start = 3, ["end"] = 4 }
+  item:reply({ operation_id = 17, update = update })
+  wait_until(function() return state.replica.revision == 1 end, "stage was not visible")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.mode() }, { "two-c", 5, "n" })
+end
+
+T["backward Visual unstage crosses two hunks and keeps the lower successor"] = function()
+  local state, take, go = review_status("staged", { "@@ two", "two-a", "two-b", "two-c", "@@ three", "three-a", "three-b" })
+  go("three-a", 2)
+  vim.cmd("normal! V")
+  go("two-b", 2)
+  keymap.invoke("U", { mode = "x" })
+  local item = take("input")
+  local update = accepted_edit(state, item, { "@@ two", "two-a", "@@ three", "three-b" })
+  item:reply({ operation_id = 17, update = update })
+  wait_until(function() return state.replica.revision == 1 end, "unstage was not visible")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "three-b", 3 })
+end
+
+T["refresh retains readable rows and respects movement before the new body arrives"] = function()
+  local state, take, go = review_status("unstaged", { "@@ one", "alpha", "beta", "gamma" })
+  go("beta", 2)
+  require("forge.status").refresh(state)
+  local file = vim.deepcopy(state.replica.file[1].record)
+  file.generation = 2
+  take("refresh"):reply({ document = state.document, base = 0, next = 1, file = { file }, section = {}, removed = {} })
+  local demand = take("demand")
+  eq(vim.api.nvim_get_current_line(), "beta")
+  go("gamma", 3)
+  demand:reply(review_body(state.document, 2, { "@@ one", "new", "gamma" }))
+  wait_until(function() return not state.refresh_active end, "replacement not published")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "gamma", 4 })
+end
+
+local function move_file(state, item, section, file, base)
+  local destination = section == "unstaged" and "staged" or "unstaged"
+  local record = dofile("nvim/lua/forge/tests/support/status_fixture.lua").file(state.replica.file[file].record.path, 10 + file)
+  record.section = destination
+  local source, moved = {}, {}
+  for _, group in ipairs(state.replica.inventory.section) do
+    for _, id in ipairs(group.file) do
+      if id ~= file then table.insert(group.kind == section and source or moved, id) end
+    end
+  end
+  table.insert(moved, record.id)
+  return { document = state.document, phase = "accepted", operation_id = base + 21,
+    origin = { view = item.spec.params.input.view, sequence = item.spec.params.input.sequence },
+    delta = { document = state.document, base = base, next = base + 1, removed = { file }, file = { record },
+      section = { { kind = section, file = source }, { kind = destination, file = moved } } }, body = {} }
+end
+
+T["successive collapsed stage commands advance once and stop on the remaining section"] = function()
+  local state, take, go = review_status("unstaged")
+  go("A.txt", 9)
+  for i, expected in ipairs({ "Modified B.txt", "Modified C.txt", "Modified D.txt", "Staged changes (4):" }) do
+    keymap.invoke("S")
+    local item = take("input")
+    local update = move_file(state, item, "unstaged", i, i - 1)
+    item:reply({ operation_id = update.operation_id, update = update })
+    wait_until(function() return state.replica.revision == i end, "stage did not advance")
+    eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { expected, i == 4 and 1 or 10 })
+  end
+end
+
+T["unstage keeps the source section still when a new section appears above"] = function()
+  local state, take, go = review_status("staged")
+  go("B.txt", 9)
+  local top = vim.fn.line(".") - 2
+  vim.fn.winrestview({ topline = top })
+  local before = vim.fn.winline()
+  keymap.invoke("U")
+  local item = take("input")
+  item:reply({ operation_id = 21, update = move_file(state, item, "staged", 2, 0) })
+  wait_until(function() return state.replica.revision == 1 end, "unstage did not advance")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.winline() }, { "Modified C.txt", 10, before })
+end
+
+T["staging the sole hunk moves to the next path independently of another split"] = function()
+  local state, take, go = review_status("unstaged", { "@@ only", "alpha", "beta", "gamma" })
+  local other = vim.api.nvim_get_current_win()
+  go("D.txt", 4)
+  vim.cmd("vsplit")
+  local active = vim.api.nvim_get_current_win()
+  go("beta", 2)
+  keymap.invoke("S")
+  local item = take("input")
+  item:reply({ operation_id = 21, update = move_file(state, item, "unstaged", 1, 0) })
+  wait_until(function() return state.replica.revision == 1 end, "file did not move")
+  eq(vim.api.nvim_get_current_win(), active)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "Modified B.txt", 10 })
+  eq(vim.api.nvim_win_get_cursor(other), { buffer.find_row(state.replica.buffer, "D.txt"), 4 })
+end
+
+T["unstaging the final hunk stays in its file at the previous heading"] = function()
+  local state, take, go = review_status("staged", { "@@ one", "first", "@@ two", "second" })
+  go("second", 1)
+  keymap.invoke("U")
+  local item = take("input")
+  item:reply({ operation_id = 17, update = accepted_edit(state, item, { "@@ one", "first" }) })
+  wait_until(function() return state.replica.revision == 1 end, "unstage did not advance")
+  eq(vim.api.nvim_get_current_line(), "@@ one")
+end
+
+T["passive insertion keeps the right repeated line under the cursor"] = function()
+  local replica = discussion_status(mock_client.new())
+  replace_rows(replica, { "prior", "return", "parse", "return", "finish" }, 2)
+  local row = assert(buffer.find_row(replica.buffer, "parse")) + 1
+  vim.api.nvim_win_set_cursor(0, { row, 3 })
+  replace_rows(replica, { "return", "prior", "return", "parse", "return", "finish" }, 3)
+  eq(vim.api.nvim_win_get_cursor(0), { row + 1, 3 })
+end
+
+T["Visual refresh clamps a deleted upper endpoint without including appended lines"] = function()
+  local replica = discussion_status(mock_client.new())
+  replace_rows(replica, { "one", "two", "three", "four", "end" }, 2)
+  local row = assert(buffer.find_row(replica.buffer, "two"))
+  vim.api.nvim_win_set_cursor(0, { row + 2, 1 })
+  vim.cmd("normal! V2k")
+  replace_rows(replica, { "one", "three", "four", "five", "end" }, 3)
+  eq({ vim.fn.mode(), vim.fn.line("."), vim.fn.line("v") }, { "V", row, row + 1 })
+  vim.cmd.normal({ args = { "\27" }, bang = true })
+end
+
+T["a replacement clamps its column and a blank successor stays outside its gutter"] = function()
+  local replica = discussion_status(mock_client.new())
+  replace_rows(replica, { "above", "very long line", "tail" }, 2)
+  local row = assert(buffer.find_row(replica.buffer, "very long line"))
+  vim.api.nvim_win_set_cursor(0, { row, 8 })
+  replace_rows(replica, { "above", "éa", "tail" }, 3)
+  eq(vim.api.nvim_win_get_cursor(0), { row, 2 })
+  replace_rows(replica, { "above", "target", "", "tail" }, 4)
+  vim.api.nvim_win_set_cursor(0, { row, 2 })
+  local delivery = review_body(replica.document, 1, { "above", "", "tail" })
+  delivery.snapshot.revision = 5
+  delivery.snapshot.block[2].metadata.gutter = { { placement = "inline", priority = 100,
+    position = { row = 0, column = 0 }, chunk = { { text = "  2  + ", capture = "ForgeAddLineNr" } } } }
+  eq(require("forge.status_render").apply_body(replica, delivery).kind, "Applied")
+  eq(vim.api.nvim_win_get_cursor(0), { row, 0 })
+  eq(vim.fn.getcurpos()[4], 7)
+  require("forge.gutter").release_blank(replica)
+end
+
+T["return to a hidden Status view resolves the source after its neighbors disappear"] = function()
+  local state, _, go = review_status("unstaged", { "@@ one", "above", "before", "target", "after", "below", "tail" })
+  go("target", 2)
+  vim.cmd("enew")
+  local delivery = review_body(state.document, 1, { "@@ one", "above", "below", "tail" })
+  delivery.snapshot.revision = 2
+  eq(require("forge.status_render").apply_body(state.replica, delivery).kind, "Applied")
+  vim.api.nvim_win_set_buf(0, state.replica.buffer)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "below", 3 })
+end
+
+T["a delayed unstage cannot steal a new reading position"] = function()
+  local state, take, go = review_status("staged", { "@@ one", "first", "@@ two", "second" })
+  go("second", 2)
+  keymap.invoke("U")
+  local item = take("input")
+  go("C.txt", 3)
+  item:reply({ operation_id = 17, update = accepted_edit(state, item, { "@@ one", "first" }) })
+  wait_until(function() return state.replica.revision == 1 end, "update did not arrive")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "Modified C.txt", 4 })
+end
+
+T["refresh after removing the last file uses the previous path without scrolling it down"] = function()
+  local state, take, go = review_status("unstaged")
+  go("D.txt", 9)
+  local row = vim.fn.winline()
+  keymap.invoke("S")
+  local item = take("input")
+  item:reply({ operation_id = 21, update = move_file(state, item, "unstaged", 4, 0) })
+  wait_until(function() return state.replica.revision == 1 end, "file was not moved")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.winline() }, { "Modified C.txt", row - 1 })
+end
+
+T["archiving one of two folded discussions returns to their shared source"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local replica, questions = discussion_status(host)
+  local links = mock_client.recording("standalone-thread-link.json")
+  links[2] = vim.deepcopy(links[1])
+  links[2].fork_session_id, links[2].opening_input_id = "other", "other-input"
+  host:respond(rpc.thread_list, links)
+  host:respond(rpc.status_change_list, {})
+  host:defer(rpc.thread_archive)
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  local row = assert(buffer.find_row(replica.buffer, "new content"))
+  vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
+  local comments = require("forge.draft_comments")
+  local removed = comments.annotation_at_cursor(window).id
+  eq(questions.archive_at_cursor(window), true)
+  host:take(rpc.thread_archive):reply({ archived = true })
+  eq(vim.api.nvim_win_get_cursor(window), { row, 0 })
+  vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
+  MiniTest.expect.no_equality(comments.annotation_at_cursor(window).id, removed)
+end
+
+T["a working row resolves to its answer even when an earlier reply grows"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local replica, questions = discussion_status(host)
+  local links = mock_client.recording("standalone-thread-link.json")
+  local id = links[1].fork_session_id
+  local progress = mock_client.recording("discussion-progress.json")
+  host:respond(rpc.thread_list, links)
+  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.thread_exchange_list, {
+    { exchange_id = "41", prompt = "Earlier", prompt_stream_id = "first" },
+    { exchange_id = "42", prompt = "Current", prompt_stream_id = "second", active_state = "running" },
+  })
+  host:respond(rpc.thread_status_get, { exchange_id = "42", block = progress })
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  local comments = require("forge.draft_comments")
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
+  comments.toggle_thread_fold(replica.buffer, window)
+  wait_until(function() return buffer.find_row(replica.buffer, progress.text[1]) end, "progress did not appear")
+  vim.api.nvim_win_set_cursor(window, { buffer.find_row(replica.buffer, progress.text[1]), 0 })
+  local function reply(exchange, stream, lines)
+    return { heading = "Answer", body_lines = lines, message = { session_id = id, exchange_id = exchange, stream_id = stream } }
+  end
+  comments.update(replica.buffer, { { id = id, replies = {
+    reply("41", "first-answer", { "Longer", "earlier", "answer" }),
+    reply("42", "second-answer", { "The answer" }),
+  } } })
+  eq(comments.message_at_cursor(window).stream_id, "second-answer")
+  eq(vim.fn.line("."), buffer.find_row(replica.buffer, "The answer"))
+end
+
+T["a passive window follows a uniquely attached answer into the other section"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local replica, questions = discussion_status(host)
+  local links = mock_client.recording("standalone-thread-link.json")
+  host:respond(rpc.thread_list, links)
+  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", prompt_stream_id = "prompt",
+    response = "Moving answer", response_stream_id = "response" } })
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
+  local comments = require("forge.draft_comments")
+  comments.toggle_thread_fold(replica.buffer, window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "Moving answer")), 2 })
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local file = fixture.file("source.txt", 2)
+  file.section = "staged"
+  local body = fixture.body(replica.document, { "new content" }, { block = "moved" })
+  body.file, body.snapshot.document = 2, "body:2:1"
+  body.snapshot.block[1].metadata.diff_question_anchor = "raw:new:0"
+  body.snapshot.block[1].metadata.source_anchor = { owner = "moved", after = { start = 0, ["end"] = 1 } }
+  replica.projection.choice["file:2"] = false
+  local applied = require("forge.status_render").apply_update(replica, {
+    document = replica.document, phase = "accepted", operation_id = 12, body = { body },
+    delta = { document = replica.document, base = 0, next = 1, removed = { 1 },
+      file = { file }, section = { { kind = "unstaged", file = {} }, { kind = "staged", file = { 2 } } } },
+  })
+  eq(applied.kind, "Applied", { fail_reason = applied.diagnostic })
+  eq(comments.message_at_cursor(window).stream_id, "response")
+  eq(vim.fn.col("."), 3)
+end
+
+T["a rejected prediction restores the file without dragging the reader back"] = function()
+  local state, take, go = review_status("unstaged")
+  go("B.txt", 9)
+  local file = vim.deepcopy(state.replica.file[2].record)
+  keymap.invoke("S")
+  local item = take("input")
+  item:reply({ operation_id = 21, update = move_file(state, item, "unstaged", 2, 0) })
+  wait_until(function() return state.replica.revision == 1 end, "missing prediction")
+  eq(vim.api.nvim_get_current_line(), "Modified C.txt")
+  local row = vim.fn.winline()
+  require("forge.status").apply_update(state, { document = state.document, phase = "failed", operation_id = 21,
+    delta = { document = state.document, base = 1, next = 2, removed = { 12 }, file = { file },
+      section = { { kind = "unstaged", file = { 1, 2, 3, 4 } }, { kind = "staged", file = {} } } }, body = {} })
+  eq(state.replica.revision, 2)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.winline() }, { "Modified C.txt", row })
+  eq(buffer.find_row(state.replica.buffer, "B.txt"), vim.fn.line(".") - 1)
+end
+
+T["a no-op leaves the cursor and viewport in place and consumes the command"] = function()
+  local state, take, go = review_status("unstaged")
+  go("B.txt", 11)
+  local before = vim.fn.winsaveview()
+  keymap.invoke("U")
+  take("input"):reply({ operation_id = 0, update = { document = state.document, operation_id = 0,
+    phase = "noop", body = {}, delta = { document = state.document, base = 0, next = 0,
+      section = {}, removed = {}, file = {} } } })
+  wait_until(function() return not state.request_active end, "no-op did not settle")
+  eq(vim.fn.winsaveview(), before)
+  eq(state.replica.advance, {})
+end
+
+T["a delayed body and its queued confirmation publish the accepted move once"] = function()
+  local state, take, go = review_status("unstaged", { "@@ one", "first", "second", "@@ two", "third" })
+  go("first", 3)
+  keymap.invoke("S")
+  local item = take("input")
+  local update = accepted_edit(state, item, { "@@ two", "third" })
+  local delivery = table.remove(update.body)
+  item:reply({ operation_id = 17, update = update })
+  local demand = take("demand")
+  eq(vim.api.nvim_get_current_line(), "first")
+  local status = require("forge.status")
+  status.apply_update(state, { document = state.document, phase = "settled", operation_id = 17,
+    delta = { document = state.document, base = 1, next = 2, file = {}, section = {}, removed = {} }, body = {} })
+  eq(state.replica.revision, 0)
+  demand:reply(delivery)
+  wait_until(function() return state.replica.revision == 2 end, "queued acceptance did not publish")
+  eq(vim.api.nvim_get_current_line(), "@@ two")
+  go("third", 2)
+  status.apply_update(state, update)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "third", 3 })
+end
+
+T["wrapping above a surviving line keeps its display row"] = function()
+  local replica = discussion_status(mock_client.new())
+  vim.wo.wrap = true
+  local rows = vim.tbl_map(function(i) return "prefix " .. i end, vim.fn.range(1, 20))
+  vim.list_extend(rows, { "short", "read here", "end" })
+  replace_rows(replica, rows, 2)
+  local target = assert(buffer.find_row(replica.buffer, "read here"))
+  vim.fn.winrestview({ lnum = target, col = 3, topline = target - 7 })
+  local screen = vim.fn.winline()
+  rows[21] = string.rep("x", vim.api.nvim_win_get_width(0) * 2 + 1)
+  replace_rows(replica, rows, 3)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col("."), vim.fn.winline() }, { "read here", 4, screen })
+end
+
+T["a Visual range crossing an expanded discussion sends only source coordinates"] = function()
+  local host, rpc = mock_client.new(), require("forge.rpc")
+  local replica, questions = discussion_status(host)
+  replace_rows(replica, { "new content", "following", "tail" }, 2, "raw:new:0")
+  host:respond(rpc.thread_list, mock_client.recording("standalone-thread-link.json"))
+  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Answer text" } })
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  local start = assert(buffer.find_row(replica.buffer, "new content"))
+  vim.api.nvim_win_set_cursor(window, { start + 1, 0 })
+  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  local answer = assert(buffer.find_row(replica.buffer, "Answer text"))
+  local last = assert(buffer.find_row(replica.buffer, "following"))
+  eq(start < answer and answer < last, true)
+  local selection = require("forge.status_render").selection(replica, start - 1, last - 1, "stage")
+  eq(vim.tbl_map(function(location) return location.position.row end, selection.target), { 0, 1 })
+end
+
+T["losing every selected row exits Visual mode at the gap"] = function()
+  local replica = discussion_status(mock_client.new())
+  replace_rows(replica, { "above", "first", "second", "below" }, 2)
+  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "first")), 1 })
+  vim.cmd("normal! Vj")
+  replace_rows(replica, { "above", "below" }, 3)
+  eq({ vim.fn.mode(), vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "n", "below", 2 })
+end
+
+local function gap_body(document, revision, down, up, direction)
+  local gap = mock_client.recording("status-gap.json")
+  gap.remaining = gap.remaining - down - up
+  if direction then gap.up, gap.down = direction == "up", direction == "down" end
+  local lines = { "@@ one", "upper" }
+  for index = 1, down do lines[#lines + 1] = "line " .. index end
+  if gap.remaining > 0 then lines[#lines + 1] = "" end
+  for index = 37 - up, 36 do lines[#lines + 1] = "line " .. index end
+  lines[#lines + 1] = "lower"
+  local delivery = review_body(document, 1, lines)
+  delivery.snapshot.revision = revision
+  for _, block in ipairs(delivery.snapshot.block) do
+    local text = block.text[1]
+    if text == "" then
+      block.id = "source-gap"
+      block.metadata = { target = {}, decoration = {}, editable_region = {}, gaps = { gap },
+        gutter = { { position = { row = 0, column = 0 }, priority = 100,
+          chunk = { { text = tostring(gap.remaining), capture = "ForgeDiffGapCount" } } } } }
+    else
+      block.id = "source:" .. text
+    end
+  end
+  return delivery
+end
+
+local function status_gap(direction)
+  local state, take = review_status("unstaged")
+  local delivery = gap_body(state.document, 1, 0, 0, direction)
+  eq(require("forge.status_render").apply_body(state.replica, delivery, true).kind, "Applied")
+  state.done[1] = true
+  local _, row = state.replica.sequence:position("source-gap")
+  vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+  return state, take
+end
+
+T["downward expansion keeps the upper edit in place and moves the bar down"] = function()
+  local state, take = status_gap("down")
+  vim.wo.scrolloff = 0
+  local initial = vim.fn.line(".")
+  vim.fn.winrestview({ topline = 1 })
+  vim.cmd.redraw()
+  local top = vim.fn.line("w0")
+  keymap.feed("<CR>")
+  take("expand_gap"):reply(gap_body(state.document, 2, 10, 0, "down"))
+  wait_until(function() return not state.request_active end, "downward expansion did not settle")
+  vim.cmd.redraw()
+  eq(vim.fn.line("."), initial + 10)
+  eq(vim.fn.line("w0"), top)
+end
+
+T["Enter and Tab on one gap revalidate in order and stop when it closes"] = function()
+  local state, take = status_gap()
+  local initial = vim.fn.line(".")
+  keymap.feed("<CR><Tab><CR><CR><Tab>")
+  for index, step in ipairs({ { "down", 10, 0 }, { "up", 10, 10 }, { "down", 20, 10 }, { "down", 26, 10 } }) do
+    local item = take("expand_gap")
+    local params = item.spec.params
+    eq(params.input.location, { kind = "body", file = 1, generation = 1, revision = index,
+      block = "source-gap", position = { row = 0, column = 0 } })
+    eq(params.gap, { id = "sample-gap", remaining = 36 - (index - 1) * 10, direction = step[1] })
+    eq(vim.fn.line("."), initial + ({ 0, 10, 10, 20 })[index])
+    item:reply(gap_body(state.document, index + 1, step[2], step[3]))
+  end
+  wait_until(function() return not state.request_active end, "context expansion did not settle")
+  eq(state.replica.sequence.node["source-gap"], nil)
+  eq(vim.api.nvim_get_current_line(), "line 21")
+end
+
+T["one-way controls use either key and discard queued presses on failure"] = function()
+  local notices = notify.capture()
+  for _, direction in ipairs({ "up", "down" }) do
+    local state, take = status_gap(direction)
+    local row = vim.fn.line(".")
+    for _, key in ipairs({ "<CR>", "<Tab>" }) do
+      keymap.feed(key .. key)
+      local item = take("expand_gap")
+      eq(item.spec.params.gap, { id = "sample-gap", remaining = 36, direction = direction })
+      item:fail("context unavailable")
+      wait_until(function() return not state.request_active end, "failed expansion replayed the next press")
+      eq({ vim.fn.line("."), state.replica.file[1].body.revision }, { row, 1 })
+      eq(notices:messages(), { "context unavailable" })
+      notices:clear()
+    end
+    require("forge.status").close(state)
+  end
+end
+
+T["a gap has no Git target and a range across it selects both source rows"] = function()
+  local state = status_gap()
+  local row = vim.fn.line(".")
+  keymap.feed("SU")
+  eq(state.request_active, false)
+  eq(state.replica.advance, {})
+  local selected = require("forge.status_render").selection(state.replica, row - 2, row, "stage")
+  eq(vim.tbl_map(function(entry) return entry.block end, selected.target), { "source:upper", "source:lower" })
+end
+
+T["a commit and stash with the same gap publish only to the addressed comparison"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local history = require("forge.status_history")
+  local render, nodes = require("forge.status_render"), require("forge.nodes")
+  local state, take = review_status("unstaged")
+  local replica = state.replica
+  local commit = string.rep("a", 40)
+  local stash = { key = "stash:1", message = "saved", target = { object = string.rep("b", 40), position = 0 } }
+  replica.stash = { stash }
+  local snapshot = fixture.snapshot(state.document, { context = { issues = {}, branch = "main",
+    recent = { { oid = commit, reference = "main", subject = "Earlier work" } } } })
+  local saved = history.stash_comparison_key(stash, "unstaged")
+  replica.commit[commit] = history.new(state.document, commit)
+  for _, side in ipairs(history.stash_sides()) do
+    local key = history.stash_comparison_key(stash, side)
+    local owner = history.new(state.document, key, stash.target, side)
+    replica.commit[key] = owner
+    owner.snapshot = { file = {} }
+  end
+  for _, key in ipairs({ commit, saved }) do
+    local owner = replica.commit[key]
+    owner.snapshot = fixture.snapshot(owner.document, { revision = 7 })
+  end
+  eq(render.apply_snapshot(replica, snapshot).kind, "Applied")
+  for _, key in ipairs({ commit, saved }) do
+    local owner = replica.commit[key]
+    state.done[history.file_key(owner, 1)] = true
+    eq(render.apply_body(replica, gap_body(owner.document, 1, 0, 0)).kind, "Applied")
+  end
+  for _, id in ipairs({ "status:context:recent", "status:context:recent:" .. commit, "status:stashes", stash.key }) do
+    assert(nodes.set_open(replica, 0, id, true))
+  end
+  for _, key in ipairs({ commit, saved }) do
+    local owner = replica.commit[key]
+    local file = history.file_key(owner, 1)
+    assert(nodes.set_open(replica, 0, "file:" .. file, true))
+    local _, row = replica.sequence:position(owner.prefix .. "source-gap")
+    vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+    keymap.feed("<CR>")
+    local request = take("expand_gap")
+    local input = request.spec.params.input
+    eq({ input.document, input.revision, input.location.file, input.location.block },
+      { owner.document, 7, 1, "source-gap" })
+    request:reply(gap_body(owner.document, 2, 10, 0))
+    wait_until(function() return replica.file[file].body.revision == 2 end, "comparison did not expand")
+    eq(vim.fn.line("."), row + 11)
+  end
+end
+
+T["omitted context advances as its hunk and cannot stage as a Visual line"] = function()
+  local state, take, go = review_status("unstaged", { "@@ one", "first", "    ...", "second", "@@ two", "third" })
+  go("    ...", 4)
+  local row = vim.fn.line(".")
+  vim.cmd("normal! V")
+  eq(vim.fn.line("."), row)
+  keymap.invoke("S", { mode = "x" })
+  eq(state.request_active, false)
+  eq(state.replica.advance, {})
+  keymap.feed("<Esc>")
+  local selected = require("forge.status_render").selection(state.replica, row - 2, row, "stage")
+  eq(vim.tbl_map(function(entry) return entry.block end, selected.target), { "row:1:2", "row:1:4" })
+  keymap.invoke("S")
+  local item = take("input")
+  eq(item.spec.params.input.location.block, "row:1:3")
+  eq(item.spec.params.selection, nil)
+  item:reply({ operation_id = 17, update = accepted_edit(state, item, { "@@ two", "third" }) })
+  wait_until(function() return state.replica.revision == 1 end, "omitted context stage did not publish")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "@@ two", 1 })
 end
 
 return T

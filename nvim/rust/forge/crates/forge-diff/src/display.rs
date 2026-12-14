@@ -9,7 +9,7 @@ use std::{
 use crate::cache::AnalysisHandle;
 use crate::intraline::{FallbackReason, IntralinePolicy, IntralineResult, compare_replacement};
 use crate::raw::{RawDiff, RawHunkId};
-use forge_syntax::source::{SourceCoordinate, SourceSide};
+use forge_syntax::source::{SourceCoordinate, SourceSide, SourceVersion};
 use forge_syntax::syntax::{HighlightedSource, HunkContext, SyntaxRange};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,6 +28,69 @@ impl DisplayHunk {
             old_lines,
             new_lines,
             raw_range: 0..0,
+        }
+    }
+}
+
+/// A verified unchanged run between two compact rows. Both coordinates count
+/// the same lines, so only one source slice is needed to read either end.
+#[derive(Clone, Debug)]
+pub struct DisplayGap {
+    old: Range<usize>,
+    new: Range<usize>,
+    bytes: Range<usize>,
+    source: SourceVersion,
+    upper: usize,
+    lower: usize,
+    up: bool,
+    down: bool,
+}
+
+impl DisplayGap {
+    pub fn old_lines(&self) -> Range<usize> {
+        self.old.clone()
+    }
+
+    pub fn new_lines(&self) -> Range<usize> {
+        self.new.clone()
+    }
+
+    pub fn up(&self) -> bool {
+        self.up
+    }
+
+    pub fn down(&self) -> bool {
+        self.down
+    }
+
+    /// Rows after the upper edit, nearest first.
+    pub fn from_upper(&self) -> impl Iterator<Item = DisplayRow> + '_ {
+        self.source.text()[self.bytes.clone()]
+            .lines()
+            .enumerate()
+            .map(|(index, text)| self.row(index, self.upper, text))
+    }
+
+    /// Rows before the lower edit, nearest first. Reverse the batch for display.
+    pub fn from_lower(&self) -> impl Iterator<Item = DisplayRow> + '_ {
+        self.source.text()[self.bytes.clone()]
+            .lines()
+            .rev()
+            .zip((0..self.old.len()).rev())
+            .map(|(text, index)| self.row(index, self.lower, text))
+    }
+
+    fn row(&self, index: usize, group_index: usize, text: &str) -> DisplayRow {
+        DisplayRow {
+            group_index,
+            text: text.to_owned(),
+            source: DisplaySource::Diff(RowCoordinates::Context {
+                old_line: self.old.start + index,
+                new_line: self.new.start + index,
+            }),
+            raw_id: None,
+            emphasis: Vec::new(),
+            emphasis_fallback: None,
         }
     }
 }
@@ -440,6 +503,100 @@ impl DisplayCursor {
     pub fn group(&self, index: usize) -> Option<&DisplayHunk> {
         self.group.get(index)
     }
+
+    /// Recover both sides of one-sided edits from their raw boundaries.
+    /// A hidden raw edit interrupts the run, even when its net line count is zero.
+    pub fn gap_between(&self, upper: &DisplayRow, lower: &DisplayRow) -> Option<DisplayGap> {
+        let first = self.group(upper.group_index)?;
+        let second = self.group(lower.group_index)?;
+        let hunks = self.diff.hunks();
+        let last_edit = &hunks[first.raw_range.end - 1];
+        let next_edit = &hunks[second.raw_range.start];
+        let (old_start, new_start, start) = self.boundary(upper, true)?;
+        let (old_end, new_end, end) = self.boundary(lower, false)?;
+        let old = old_start..old_end;
+        let new = new_start..new_end;
+        if old.is_empty() || old.len() != new.len() || start >= end {
+            return None;
+        }
+        let down = old.start >= last_edit.old_lines.end && new.start >= last_edit.new_lines.end;
+        let up = old.end <= next_edit.old_lines.start && new.end <= next_edit.new_lines.start;
+        if upper.group_index != lower.group_index {
+            if !(up && down && first.raw_range.end == second.raw_range.start) {
+                return None;
+            }
+        } else if !(up || down) {
+            return None;
+        }
+        let boundary = if down {
+            first.raw_range.end
+        } else {
+            first.raw_range.start
+        };
+        if boundary > 0
+            && (hunks[boundary - 1].old_lines.end > old.start
+                || hunks[boundary - 1].new_lines.end > new.start)
+            || hunks.get(boundary).is_some_and(|hunk| {
+                hunk.old_lines.start < old.end || hunk.new_lines.start < new.end
+            })
+        {
+            return None;
+        }
+        Some(DisplayGap {
+            old,
+            new,
+            bytes: start..end,
+            source: self.diff.source().old.clone(),
+            upper: upper.group_index,
+            lower: lower.group_index,
+            up,
+            down,
+        })
+    }
+
+    fn boundary(&self, row: &DisplayRow, after: bool) -> Option<(usize, usize, usize)> {
+        let group = self.group(row.group_index)?;
+        if let Some(identity) = row.raw_id {
+            let index = if after {
+                group.raw_range.end - 1
+            } else {
+                group.raw_range.start
+            };
+            let hunk = &self.diff.hunks()[index];
+            if hunk.id != identity {
+                return None;
+            }
+            return if after {
+                Some((hunk.old_lines.end, hunk.new_lines.end, hunk.old_bytes.end))
+            } else {
+                Some((
+                    hunk.old_lines.start,
+                    hunk.new_lines.start,
+                    hunk.old_bytes.start,
+                ))
+            };
+        }
+        let old = row.old_coordinate()?.line;
+        let new = row.new_coordinate()?.line;
+        let context = self.structural.get(row.group_index)?;
+        let anchor = context
+            .before
+            .iter()
+            .chain(&context.after)
+            .find(|candidate| {
+                candidate.coordinates
+                    == RowCoordinates::Context {
+                        old_line: old,
+                        new_line: new,
+                    }
+            })?;
+        Some(if after {
+            (old + 1, new + 1, anchor.advance_old)
+        } else {
+            (old, new, anchor.bytes.start)
+        })
+    }
+
     /// Groups nearby edits while omitting ordinary context outside each group.
     /// Structural context and unchanged rows between grouped edits remain visible.
     pub fn new(diff: AnalysisHandle, context: usize) -> Self {

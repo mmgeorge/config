@@ -182,6 +182,21 @@ function M.open_change(state)
     owner.review_toggle[action] = not owner.review_toggle[action]
     owner.flush_review()
   end
+  local function send_review(captured_review, done)
+    request(state, { operation = "review_input", document = state.document, input = captured_review }, function(delivery, failure)
+      local accepted = false
+      if failure then state.notice(failure)
+      elseif owner.active and delivery then
+        local applied = delivery.patch == vim.NIL or not delivery.patch or buffer.apply_patch(owner.annotation, delivery.patch)
+        if applied == true or type(applied) == "table" and applied.kind == "Applied" then
+          accepted = type(delivery.patch) == "table"
+          owner.diff_view = delivery.diff_view
+          if owner.annotation_commands then owner.annotation_commands.refresh() end
+        end
+      end
+      if done then done(accepted) end
+    end)
+  end
   function owner.flush_review()
     if not owner.active or not owner.annotation or owner.annotation.status ~= "Applied" or state.pending or #state.queue > 0 then return end
     local window = vim.api.nvim_get_current_win()
@@ -219,16 +234,7 @@ function M.open_change(state)
       captured_review.position = require("forge.node_projection").source_position(owner.annotation, location.block, location.position)
       captured_review.target = location.target
     end
-    request(state, { operation = "review_input", document = state.document, input = captured_review }, function(delivery, failure)
-      if failure then state.notice(failure)
-      elseif owner.active and delivery then
-        local applied = delivery.patch == vim.NIL or not delivery.patch or buffer.apply_patch(owner.annotation, delivery.patch)
-        if applied == true or type(applied) == "table" and applied.kind == "Applied" then
-          owner.diff_view = delivery.diff_view
-          if owner.annotation_commands then owner.annotation_commands.refresh() end
-        end
-      end
-    end)
+    send_review(captured_review)
   end
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, { group = owner.group, callback = function()
     if owner.annotation and vim.api.nvim_get_current_buf() == owner.annotation.buffer then owner.flush_review() end
@@ -270,6 +276,14 @@ function M.open_change(state)
       vim.bo[owner.annotation.buffer].readonly = true
       vim.api.nvim_buf_set_name(owner.annotation.buffer, owner.annotation_name)
       owner.annotation_commands = require("forge.document_commands").attach(owner.annotation, { view = "diff", title = "Walkthrough review",
+        expand_gap = function(gap, block, done)
+          local view = owner.annotation_view[vim.api.nvim_get_current_win()]
+          if not view or not owner.active then done(false) return end
+          local captured_review, failure = input.capture(owner.annotation, view, require("forge.shared.diff_view").gap_action(gap),
+            { block = block.id, position = { row = 0, column = 0 } })
+          if not captured_review then state.notice(failure) done(false) return end
+          send_review(captured_review, done)
+        end,
         diff_view = function() return owner.diff_view end,
         changed = function(identity, closed)
           if not identity then

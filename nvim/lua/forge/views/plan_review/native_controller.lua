@@ -473,7 +473,10 @@ end
 
 local function commands(review)
   local set = command_set.new()
-  command_set.register(set, "toggle", function() toggle_fold(review, function() action(review, "toggle_declaration") end) end)
+  command_set.register(set, "toggle", function()
+    if review.owner.expand_gap("toggle") then return end
+    toggle_fold(review, function() action(review, "toggle_declaration") end)
+  end)
   command_set.register(set, "browse_flow", review.owner.browse_flow)
   command_set.register(set, "visual_line_with_gutter", review.owner.gutter_selection.start)
   command_set.register(set, "delete_tests", function() delete_tests(review) end)
@@ -485,7 +488,10 @@ local function commands(review)
     "comment", "question", "delete", "toggle_visibility", "toggle_tests", "toggle_imports",
     "viewed", "unviewed", "walkthrough_next", "walkthrough_previous",
   }) do
-    command_set.register(set, name, function() action(review, name) end)
+    command_set.register(set, name, function(context)
+      if name == "open" and context and context.primary and review.owner.expand_gap("open") then return end
+      action(review, name)
+    end)
   end
   command_set.register(set, "save", function() if not review.plan.historical_revision then vim.cmd("write") end end)
   command_set.register(set, "accept", function()

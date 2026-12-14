@@ -402,7 +402,9 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
         .await;
     let mut session = session.reopen().await;
     let (snapshot, _) = session.open().await;
-    let thought = heading_node(&snapshot, NodeKind::Exchange, "Thought");
+    let exchange = heading_node(&snapshot, NodeKind::Exchange, "Thought");
+    let snapshot = session.change(exchange, NodeChange::Expand, 48).await;
+    let thought = heading_node(&snapshot, NodeKind::Thought, "Considering initial steps");
     let mut snapshot = session.change(thought, NodeChange::Expand, 48).await;
     let expected: Vec<u32> = (1..=65).collect();
     for (change, calls) in [

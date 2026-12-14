@@ -873,6 +873,29 @@ function M.attach(options, callback)
     end)
   end
 
+  function owner.expand_gap(action)
+    local function resolve(id)
+      if not owner.attached() or owner.replica.applying then return end
+      if id then
+        local node = owner.replica.sequence.node[id]
+        if node then return { id = id, metadata = node.entry.metadata }, 0 end
+        return
+      end
+      local row = owner.projection.line_meta_list[vim.api.nvim_win_get_cursor(0)[1]]
+      if row and row.block and row.position and row.metadata then
+        return { id = row.block, metadata = row.metadata }, row.position.row
+      end
+    end
+    return diff_view.gap(options.buffer, action, resolve, function(gap, block, done)
+      local function finish(result, failure)
+        if failure and options.notice then options.notice(failure) end
+        done(not failure and result ~= nil and type(result.patch) == "table")
+      end
+      if not owner.action(diff_view.gap_action(gap), finish, vim.api.nvim_get_current_win(), finish,
+        { block = block.id, position = { row = 0, column = 0 } }) then done(false) end
+    end)
+  end
+
   ---Sends one projection action. `receive` gets failures that stop the action before the request
   ---and the reply of a capture that is still current. When `settled` is given it instead gets
   ---every reply exactly once, current or stale, after any returned patch has been applied.
@@ -880,8 +903,9 @@ function M.attach(options, callback)
   ---@param receive fun(result: table?, failure: string?, captured: table?)
   ---@param window? integer
   ---@param settled? fun(result: table?, failure: string?)
+  ---@param location? table Address of a retained control for repeated input.
   ---@return boolean requested
-  function owner.action(action, receive, window, settled)
+  function owner.action(action, receive, window, settled, location)
     if not owner.attached() then return false end
     if action == "comment" or action == "question" then
       local captured, thread_context, diff_anchor, diff_range
@@ -1010,7 +1034,7 @@ function M.attach(options, callback)
       if options.notice then options.notice("Wait for the planned test deletion to finish") end
       return false
     end
-    if (visibility_action[action] or action == "toggle_declaration" or action == "jump_entity" or action == "open" or action:find("jump_symbol:", 1, true) == 1 or action:find("reveal_reference:", 1, true) == 1) and vim.bo[options.buffer].modified then
+    if (location or visibility_action[action] or action == "toggle_declaration" or action == "jump_entity" or action == "open" or action:find("jump_symbol:", 1, true) == 1 or action:find("reveal_reference:", 1, true) == 1) and vim.bo[options.buffer].modified then
       if options.notice then options.notice("Save plan annotations before changing the source projection") end
       return false
     end
@@ -1021,7 +1045,7 @@ function M.attach(options, callback)
       selected_blocks = require("forge.change_selection").review(owner.replica, view.window, true)
       if #selected_blocks == 0 then return false end
     end
-    local captured, failure = input.capture(owner.replica, view, action)
+    local captured, failure = input.capture(owner.replica, view, action, location)
     if not captured then receive(nil, failure) return false end
     local preview_started = action == "rename_entity" and perf.now() or nil
     if preview_started then perf.event("harness", "ui.plan.rename_preview", {

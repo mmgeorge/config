@@ -353,6 +353,7 @@ async fn discussion_status_tracks_the_live_followup_and_hides_context_by_default
             Some(id),
             ListThreadExchanges {
                 include_handoff: true,
+                ..Default::default()
             },
         )
         .await?;
@@ -455,6 +456,53 @@ fn status_change(test: &Test, discussion_session_id: Option<String>) -> ApplyInp
         }),
     });
     request
+}
+
+#[tokio::test]
+async fn status_request_follows_only_its_exchange_in_the_active_session() -> Result<()> {
+    let mut test = Test::new().await?;
+    test.chat("Earlier unrelated question").await?;
+    let hold = "active-change";
+    test.provider()
+        .turn([step::response("Updated the file."), step::barrier(hold)])
+        .await?;
+    let request = status_change(&test, None);
+    test.client.rpc(Some(&test.session), request).await?;
+    test.client.wait(&test.session, hold).await?;
+    let requested = || ListThreadExchanges {
+        change_input_id: Some("status-change".into()),
+        ..Default::default()
+    };
+    let rows = test.client.rpc(Some(&test.session), requested()).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].prompt.as_deref(), Some("Make the change."));
+    assert_eq!(rows[0].active_state, Some(ExchangeState::Running));
+    // The provider reaches its barrier before the owner consumes its observations.
+    let mut response = loop {
+        let status = test
+            .client
+            .rpc(Some(&test.session), GetThreadStatus::default())
+            .await?
+            .context("missing live request status")?;
+        assert_eq!(status.exchange_id, rows[0].exchange_id);
+        if let Some(response) = status.response {
+            break response;
+        }
+        tokio::task::yield_now().await;
+    };
+    let stream = std::mem::replace(&mut response.stream_id, "message:reply".into());
+    forge_test_support::protocol::assert_matches_recording("discussion-response.json", &response);
+    test.client.release(&test.session, hold).await?;
+    settled(&test.store, &test.session, 2).await?;
+    test.chat("Later unrelated question").await?;
+    let saved = test.client.rpc(Some(&test.session), requested()).await?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].exchange_id, rows[0].exchange_id);
+    assert!(saved[0].active_state.is_none());
+    let exchange = serde_json::to_value(&saved[0])?;
+    assert_eq!(exchange["response"], response.text);
+    assert_eq!(exchange["response_stream_id"], stream);
+    test.shutdown().await
 }
 
 #[tokio::test]

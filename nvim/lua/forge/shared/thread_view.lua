@@ -68,7 +68,9 @@ function M.attach(notice, present)
   function owner.stop(card)
     local subscription = active[card]
     active[card] = nil
-    if subscription and subscription.stop then subscription.stop() end
+    for _, reader in pairs(subscription or {}) do
+      if reader.stop then reader.stop() end
+    end
   end
 
   function owner.remove(id)
@@ -81,26 +83,53 @@ function M.attach(notice, present)
     end
   end
 
-  ---Keep one subscription across source moves and discard callbacks from retired placements.
+  ---Keep one reader per conversation or linked input while a card is expanded.
   function owner.observe(card, state, visible)
-    if not visible or closed or not card.annotation or not card.discussion then
+    if not visible or closed or not card.annotation then
       owner.stop(card)
       return
     end
-    local previous = active[card]
-    if previous and previous.state == state and previous.annotation == card.annotation then return end
-    owner.stop(card)
-    local subscription = { state = state, annotation = card.annotation }
-    active[card] = subscription
-    local stop = discussions.watch(card.discussion.link, function(exchanges, failure)
-      if active[card] ~= subscription or subscription.annotation ~= card.annotation then return end
-      if failure then notice(failure) return end
-      if not exchanges or vim.deep_equal(exchanges, card.exchanges) then return end
-      card.exchanges = exchanges
-      present(card)
-      comments.redraw(state)
-    end, function() return comments.thread_profile(state) end)
-    if active[card] == subscription then subscription.stop = stop else stop() end
+    local readers = active[card] or {}
+    active[card] = readers
+    local keep = {}
+    local function watch(session_id, input_id)
+      local key = input_id or card
+      keep[key] = true
+      local previous = readers[key]
+      if previous and previous.state == state and previous.annotation == card.annotation
+        and previous.session_id == session_id then return end
+      if previous and previous.stop then previous.stop() end
+      local reader = { state = state, annotation = card.annotation, session_id = session_id }
+      readers[key] = reader
+      local stop = discussions.watch(session_id, function(exchanges, failure)
+        if active[card] ~= readers or readers[key] ~= reader or reader.annotation ~= card.annotation then return end
+        if failure then notice(failure) return end
+        if not exchanges then return end
+        if input_id then
+          card.responses = card.responses or {}
+          if vim.deep_equal(exchanges, card.responses[input_id]) then return end
+          card.responses[input_id] = exchanges
+        else
+          if vim.deep_equal(exchanges, card.exchanges) then return end
+          card.exchanges = exchanges
+        end
+        present(card)
+        comments.redraw(state)
+      end, function() return comments.thread_profile(state) end, input_id)
+      if active[card] == readers and readers[key] == reader then reader.stop = stop else stop() end
+    end
+    local fork = card.discussion and card.discussion.link.fork_session_id
+    if fork then watch(fork) end
+    for _, change in ipairs(card.handoffs or { card.change }) do
+      if change.exchange_id and change.session_id ~= fork then watch(change.session_id, change.input_id) end
+    end
+    for key, reader in pairs(readers) do
+      if not keep[key] then
+        readers[key] = nil
+        if reader.stop then reader.stop() end
+        if card.responses then card.responses[key] = nil end
+      end
+    end
   end
 
   function owner.clear()

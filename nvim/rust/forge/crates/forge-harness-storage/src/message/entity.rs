@@ -1,6 +1,6 @@
 //! Persist message identity and finished text under the owning provider turn.
 
-use crate::{Result};
+use crate::Result;
 use crate::ensure;
 use forge_provider_api::{AgentMessageRole, ItemId, MessageClassification};
 use rusqlite::{Connection, params};
@@ -304,7 +304,8 @@ pub fn read_exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<Sa
     Ok(messages)
 }
 
-fn stream_id(item_id: &str) -> String {
+/// Stable transcript address shared by live and saved replies.
+pub fn stream_id(item_id: &str) -> String {
     format!("message:{item_id}")
 }
 

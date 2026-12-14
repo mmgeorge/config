@@ -146,11 +146,12 @@ local function keep_opening_context(snapshot, previous)
 end
 
 ---Refresh an expanded card. Live status ticks use the resident owner alone.
----@param link ForgeInlineThreadLink
+---@param session_id string
 ---@param publish fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
 ---@param width fun(): table? Capture the card's current interior width.
+---@param change_input_id? string Select just the change request in a shared session.
 ---@return fun() close
-function M.watch(link, publish, width)
+function M.watch(session_id, publish, width, change_input_id)
   local closed, reading, scheduled = false, false, false
   local history_pending, status_pending = true, false
   local exchanges, active_index, progress, timer, last_failure
@@ -172,7 +173,9 @@ function M.watch(link, publish, width)
     local view = vim.list_extend({}, exchanges)
     local current = active_index and view[active_index]
     if current and progress and progress.exchange_id == current.exchange_id then
-      view[active_index] = vim.tbl_extend("force", current, { progress = progress.block })
+      view[active_index] = vim.tbl_extend("force", current, { progress = progress.block,
+        response = progress.response and progress.response.text,
+        response_stream_id = progress.response and progress.response.stream_id })
     end
     publish(view)
   end
@@ -184,7 +187,8 @@ function M.watch(link, publish, width)
   refresh = function()
     if history_pending then
       history_pending, reading = false, true
-      M.read(link, function(snapshot, failure)
+      rpc.thread_exchange_list(session_id, { change_input_id = change_input_id,
+        include_handoff = needs_opening(exchanges) or nil }, function(snapshot, failure)
         reading = false
         if closed then return end
         if snapshot then
@@ -206,7 +210,7 @@ function M.watch(link, publish, width)
           emit()
         end
         finish(failure)
-      end, needs_opening(exchanges))
+      end)
       return
     end
     if not status_pending then return end
@@ -214,7 +218,7 @@ function M.watch(link, publish, width)
     local profile = active_index and width()
     if not profile then return end
     reading = true
-    rpc.thread_status_get(link.fork_session_id, { width = profile },
+    rpc.thread_status_get(session_id, { width = profile },
       function(status, failure)
       reading = false
       if closed then return end
@@ -226,8 +230,9 @@ function M.watch(link, publish, width)
       finish(failure)
     end)
   end
-  local unsubscribe = client.session_events_subscribe(function(event, payload, session_id)
-    if session_id ~= link.fork_session_id then return end
+  local unsubscribe = client.session_events_subscribe(function(event, payload, changed_session)
+    if changed_session ~= session_id then return end
+    if change_input_id and exchanges and exchanges[1] and not active_index then return end
     if event == "document_changed" and payload.status and active_index and payload.status.kind ~= "idle" then
       update_status()
     elseif event == "activity_changed" or event == "input_changed"
@@ -249,9 +254,10 @@ end
 ---Project the summary-selected prompt and answer pairs into an existing comment card.
 ---@param annotation ForgeDraftComment
 ---@param exchanges ForgeInlineThreadExchange[]
----@param session_id string Discussion fork.
+---@param session_id string Session that owns these exchanges.
 ---@param walkthrough? boolean Keep the generated opening message above all prompts.
-function M.present(annotation, exchanges, session_id, walkthrough)
+---@param headings? table<string, string> Prompt headings by opening input.
+function M.present(annotation, exchanges, session_id, walkthrough, headings)
   local replies = {}
   annotation.message = nil
   local function address(exchange, stream, target)
@@ -265,18 +271,13 @@ function M.present(annotation, exchanges, session_id, walkthrough)
         annotation.body = exchange.prompt
         annotation.message = address(exchange, exchange.prompt_stream_id, "prompt")
       else
-        replies[#replies + 1] = { heading = "Question", body_lines = vim.split(exchange.prompt, "\n", { plain = true }),
+        local heading = headings and headings[exchange.input_id] or "Question"
+        replies[#replies + 1] = { heading = heading, body_lines = vim.split(exchange.prompt, "\n", { plain = true }),
           message = address(exchange, exchange.prompt_stream_id, "prompt") }
       end
     end
-    if type(exchange.response) == "string" then
-      local suggestion
-      if M.has_suggestion(exchange.response) and type(exchange.prompt) == "string" then
-        suggestion = { request = exchange.prompt, opening = opening_context(exchanges) }
-      end
-      replies[#replies + 1] = { heading = "Answer", body_lines = vim.split(exchange.response, "\n", { plain = true }),
-        message = address(exchange, exchange.response_stream_id), suggestion = suggestion }
-    elseif exchange.interrupted or type(exchange.diagnostic) == "string" or exchange.progress or exchange.active_state then
+    local answered = type(exchange.response) == "string"
+    if exchange.progress or exchange.active_state or not answered and (exchange.interrupted or type(exchange.diagnostic) == "string") then
       local reply = { heading = "Discussion", message = address(exchange, exchange.prompt_stream_id, "summary") }
       if exchange.interrupted then
         reply.status = { { text = "Interrupted", group = "ForgeStatusHint" } }
@@ -290,6 +291,15 @@ function M.present(annotation, exchanges, session_id, walkthrough)
         reply.status = { { text = label, group = "ForgeStatusHint" } }
       end
       replies[#replies + 1] = reply
+    end
+    if answered then
+      local suggestion
+      if not exchange.active_state and M.has_suggestion(exchange.response) and type(exchange.prompt) == "string" then
+        suggestion = { request = exchange.prompt, opening = opening_context(exchanges) }
+      end
+      replies[#replies + 1] = { heading = "Answer", body_lines = vim.split(exchange.response, "\n", { plain = true }),
+        message = address(exchange, exchange.response_stream_id), suggestion = suggestion,
+        literal = exchange.active_state and true or nil }
     end
   end
   annotation.replies = replies

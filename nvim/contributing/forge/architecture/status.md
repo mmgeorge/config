@@ -38,12 +38,12 @@ to the captured screen row. A missing match leaves the cursor and folds alone.
 If the receiving view changes during the lookup, Lua can still install a
 valid body delivery but does not apply the navigation.
 
-On refresh, Status captures the displayed file and source row immediately before
-publishing an inventory that replaces them. If the file survives, Status lands
-on its heading while the replacement diff loads, then restores the matching or
-nearest displayed source row if the cursor is still on that heading. If the file
-disappears, Status uses the nearest surviving file heading instead. The reload
-carries only a logical target, not a cursor or viewport snapshot.
+Status keeps the visible expanded diff readable while `views/status/replacement.lua`
+requests its new generation. It checks the document, generation and body
+
+revision before admitting the replacement. A new publication samples every
+window after preparation, so moving to another file while waiting changes the
+position it preserves. Collapsed file moves need only the file records.
 
 For the first inventory, Lua writes every file heading as actual buffer text.
 It prepares context, history and section endpoints with the ordinary fold
@@ -84,7 +84,7 @@ Status lists files marked `filter=lfs` but does not inspect their contents. Coun
 
 Repository invalidation during content acquisition or cached-analysis validation leaves the body deferred, not failed. Its delivery requests another demand without publishing an error body, so Lua retains the pending expansion and retries while the file remains requested. An unchanged-source refresh preserves that retryable state. Non-transient read failures and unsupported sources remain terminal diagnostics rather than automatic retry loops.
 
-Display grouping merges adjacent hunks whose scopes are equal or nested and whose padded windows are at most six lines apart. Each group keeps the union of its raw hunk identities, so actions on bridge context stage exactly those edits. Omitted ranges render an `...` row with no source coordinate or mutation target.
+Display grouping merges adjacent hunks whose scopes are equal or nested and whose padded windows are at most six lines apart. Each group keeps the union of its raw hunk identities, so actions on bridge context stage exactly those edits. The `expand_gap` request carries a body location and a gap ID, direction and remaining count. Status validates the body generation and sequence, then publishes the prepared file body. A control has no Git or discussion target. Visual selections skip the control, and expanding context leaves the raw edits unchanged.
 
 ## Diff questions
 
@@ -114,6 +114,15 @@ they wait for their own exchange. Admission moves the link into the exchange's
 opening metadata in the same transaction. Status finds queued and admitted
 requests by worktree and base and attaches them to the matching anchor. Enter
 on an admitted request opens that exchange in the receiving session.
+
+Ask and Request Changes use the same source placement, basename and one-based
+range in their composers and cards. The full source path stays in the request
+context. An expanded card observes its discussion fork and each admitted
+handoff to another session. A request within the fork already appears in its
+conversation. Standalone changes use the same reader with `change_input_id`
+to isolate the receiving session's exchange. Folding or retiring the card
+stops its readers. The shared presenter matches live status and answer text
+by exchange ID, then replaces the live answer with the saved stream.
 
 Status queries discussion links by worktree and base when either changes. The
 shared comment projection starts restored cards collapsed and loads saved
@@ -152,6 +161,26 @@ leaving its fold closed.
 
 ## Refresh
 
+The Status position policy resolves the destination and the screen anchor
+separately. A surviving cursor line holds its screen position. For a deletion,
+the preceding survivor holds its position while the successor moves into the
+gap. A replacement receives the cursor at its first row. Visual and Select
+endpoints map independently and clamp toward the surviving selection.
+
+`views/status/row_map.lua` matches the old and new projected source runs
+within an affected file. Unchanged source identities, unique edit fingerprints
+and the unchanged side of an index edit partition the runs. A histogram diff
+matches the remaining text without gutters or cards. These matches can move a
+cursor only. Git uses the captured targets, and thread reattachment still
+requires an unambiguous match.
+
+The last painted cards retain their source row and message addresses until
+the new projection commits. A progress row follows the same exchange into
+its answer. A folded card uses its header. An archived card resolves to its
+source, even if another card shares the attachment. If the source is gone,
+the ordinary hunk and file fallback rules apply. Card-only updates translate
+source blocks directly through the physical row mapping.
+
 Cursor movement looks up file headings through the fold owner of each nearby block.
 It does not scan every file fold for each row in the viewport. In the ordinary folded
 view, the leading context and the trailing stash and history rows are independent
@@ -181,6 +210,24 @@ comparison. Counts are display data and never serve as a write precondition.
 Unknown counts stay distinct from zero.
 
 ## Mutations
+
+Normal stage and unstage validate the original target before resolving a
+changed block's owning display heading in the captured selection version.
+The heading supplies the raw zero-context hunk IDs in the same declaration
+scope. Visual commands still use the individual side and line coordinates.
+Discard and stash use their existing target units.
+
+Only the initiating document's accepted update carries `origin`, the input
+view and sequence. Lua registers the requested movement before dispatch.
+The first matching publication consumes it regardless of whether the event
+or the reply arrives first. Other splits preserve their own reading position.
+New user navigation supersedes a pending advance. Settlement, correction
+and later syntax projection follow passive refresh rules.
+
+For an edited span, keep the visible predecessor still and continue after
+the last affected line in original display order. A removed hunk or file
+uses the next sibling, then the previous one. The destination section
+receives focus only when the source section empties.
 
 Stage and unstage use one native mutation journal per worktree, shared by every open Status document. Admission returns an `accepted` `StatusDelta` before Git runs, holding one confirmed observation and an ordered predicted index. A second action resolves against that prediction. Closing a view never releases an admitted write.
 

@@ -10,6 +10,8 @@ pub(super) type ReviewSymbolCache = Arc<OnceLock<super::review_symbols::Narrativ
 pub struct ReviewFiles {
     pub files: Vec<FileHeading>,
     pub loaded: BTreeSet<String>,
+    /// Presentation only, scoped to this captured revision and visibility filter.
+    pub(super) gaps: HashMap<String, forge_diff_view::projection::GapExtent>,
     by_path: HashMap<String, usize>,
     pub(super) symbols: ReviewSymbolCache,
 }

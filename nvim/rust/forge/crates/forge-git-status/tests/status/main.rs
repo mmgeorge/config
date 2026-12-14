@@ -3,7 +3,7 @@ mod context;
 use std::{sync::Arc, time::Duration};
 
 use forge_buffer::{
-    block::TextPosition,
+    block::{GapDirection, GapExpansion, TextPosition},
     identity::{DocumentId, InputSequence, ViewId},
     patch::BufferSnapshot,
 };
@@ -34,8 +34,13 @@ async fn pending_write_returns_its_typed_worker_failure() {
     });
     let (_sender, receiver) = tokio::sync::watch::channel(Some(outcome));
 
-    let error = StatusOperationTicket::Pending(receiver).finish().await.unwrap_err();
-    assert!(matches!(error, forge_git_status::StatusError::WriteFailure { primary, secondary } if Arc::ptr_eq(&primary, &source) && secondary.is_empty()));
+    let error = StatusOperationTicket::Pending(receiver)
+        .finish()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, forge_git_status::StatusError::WriteFailure { primary, secondary } if Arc::ptr_eq(&primary, &source) && secondary.is_empty())
+    );
 }
 
 async fn fixture() -> (
@@ -641,6 +646,317 @@ fn rows(body: &BufferSnapshot) -> Vec<&str> {
         .collect()
 }
 
+/// Stage and unstage both raw additions from anywhere in their displayed group.
+#[tokio::test]
+async fn displayed_group_selects_the_same_edits_from_each_row() {
+    use forge_git::test_support::git;
+    let (directory, service, _, _) = fixture().await;
+    let path = directory.path();
+    let content = b"first\nold\nsecond\n";
+    std::fs::write(path.join("sample.txt"), content).unwrap();
+    let id = DocumentId("grouped".into());
+    service.open(id.clone(), path.to_owned()).await.unwrap();
+    let mut sequence = 0;
+    for index in [3, 1, 2, 0] {
+        for action in ["stage", "unstage"] {
+            let snapshot = service.snapshot(&id).await.unwrap();
+            let record = file(&snapshot, "sample.txt", None);
+            sequence += 1;
+            service
+                .demand(input(&snapshot, "sample.txt", sequence, "demand"))
+                .await
+                .unwrap();
+            let loaded = body(&service, &snapshot, record).await;
+            assert_eq!(rows(&loaded), ["@@ +2 -0", "first", "old", "second"]);
+            let location = body_location(record, &loaded, &loaded.block[index], 0);
+            sequence += 1;
+            let forge_git_status::StatusAction::Accepted(accepted, ticket) = service
+                .act(captured(&snapshot, location, sequence, action), None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected accepted group")
+            };
+            let origin = accepted.update.origin.as_ref().unwrap();
+            assert_eq!(origin.sequence, InputSequence(sequence));
+            if sequence == 2 {
+                forge_test_support::protocol::assert_matches_recording(
+                    "status-origin.json",
+                    origin,
+                );
+            }
+            ticket.finish().await.unwrap();
+            let expected: &[u8] = if action == "stage" { content } else { b"old\n" };
+            assert_eq!(
+                git(path, &["show", ":sample.txt"]),
+                expected,
+                "{action} from block {index}"
+            );
+        }
+    }
+}
+
+/// Gap controls carry no Git target. Expansion leaves each heading's raw edits intact.
+#[tokio::test]
+async fn expanding_context_preserves_displayed_hunk_stage_and_unstage() {
+    use forge_git::test_support::git;
+    let (directory, service, _, _) = fixture().await;
+    let path = directory.path();
+    let baseline = format!(
+        "pub fn sample() {{\n{}    old();\n}}\n{}pub fn other() {{ old(); }}\n",
+        "    keep();\n".repeat(12),
+        "\n".repeat(16)
+    );
+    let first = baseline.replacen("old()", "new()", 1);
+    std::fs::write(path.join("sample.rs"), &baseline).unwrap();
+    stage_and_commit(path, &["sample.rs"], "before omitted context");
+    std::fs::write(
+        path.join("sample.rs"),
+        first.replace("old()", "other_new()"),
+    )
+    .unwrap();
+    let id = DocumentId("omitted".into());
+    service.open(id.clone(), path.to_owned()).await.unwrap();
+    for (sequence, action, expected) in [(1, "stage", &first), (6, "unstage", &baseline)] {
+        let snapshot = service.snapshot(&id).await.unwrap();
+        let record = file(
+            &snapshot,
+            "sample.rs",
+            Some(if action == "stage" {
+                StatusSection::Unstaged
+            } else {
+                StatusSection::Staged
+            }),
+        );
+        service
+            .demand(captured(
+                &snapshot,
+                StatusLocation::File { id: record.id },
+                sequence,
+                "demand",
+            ))
+            .await
+            .unwrap();
+        let loaded = body(&service, &snapshot, record).await;
+        let gap = loaded
+            .block
+            .iter()
+            .find(|block| block.metadata.gaps.iter().any(|gap| gap.up && !gap.down))
+            .unwrap_or_else(|| panic!("missing omitted context in {:?}", rows(&loaded)));
+        assert!(gap.metadata.source_anchor.is_none() && gap.metadata.target.is_empty());
+        let location = body_location(record, &loaded, gap, 0);
+        let visual = forge_git_status::StatusSelection {
+            target: vec![location.clone()],
+        };
+        let rejected = service
+            .act(
+                captured(&snapshot, location.clone(), sequence + 1, action),
+                Some(visual),
+            )
+            .await
+            .err()
+            .expect("an omission cannot be selected as a line");
+        assert!(
+            rejected
+                .to_string()
+                .contains("selected row has no action target"),
+            "{rejected}"
+        );
+        assert!(
+            service
+                .act(
+                    captured(&snapshot, location.clone(), sequence + 2, action),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        let control = &gap.metadata.gaps[0];
+        service
+            .expand_gap(
+                captured(&snapshot, location, sequence + 3, "expand_gap"),
+                GapExpansion {
+                    id: control.id.clone(),
+                    remaining: control.remaining,
+                    direction: GapDirection::Up,
+                },
+            )
+            .await
+            .unwrap();
+        let expanded = body(&service, &snapshot, record).await;
+        assert!(rows(&expanded).len() > rows(&loaded).len());
+        let heading = expanded
+            .block
+            .iter()
+            .find(|block| block.text.row(0).is_some_and(|row| row.starts_with("@@")))
+            .unwrap();
+        let location = body_location(record, &expanded, heading, 0);
+        let forge_git_status::StatusAction::Accepted(_, ticket) = service
+            .act(captured(&snapshot, location, sequence + 4, action), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected accepted hunk after expanding context")
+        };
+        ticket.finish().await.unwrap();
+        assert_eq!(
+            git(path, &["show", ":sample.rs"]),
+            expected.as_bytes(),
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_gap_rejects_stale_requests_and_expands_from_both_ends() {
+    let (directory, service, _, _) = fixture().await;
+    let path = directory.path().join("sample.txt");
+    let context = (1..=36)
+        .map(|line| format!("line {line}\n"))
+        .collect::<String>();
+    std::fs::write(&path, format!("old top\n{context}old bottom\n")).unwrap();
+    stage_and_commit(directory.path(), &["sample.txt"], "before separated edits");
+    std::fs::write(path, format!("top\n{context}bottom\n")).unwrap();
+    let document = DocumentId("status-gap".into());
+    let snapshot = service
+        .open(document.clone(), directory.path().to_owned())
+        .await
+        .unwrap();
+    let record = file(&snapshot, "sample.txt", None);
+    service
+        .demand(input(&snapshot, "sample.txt", 1, "demand"))
+        .await
+        .unwrap();
+    for (sequence, direction, remaining) in [(2, GapDirection::Down, 36), (3, GapDirection::Up, 26)]
+    {
+        let loaded = body(&service, &snapshot, record).await;
+        let block = loaded
+            .block
+            .iter()
+            .find(|block| !block.metadata.gaps.is_empty())
+            .unwrap();
+        let control = &block.metadata.gaps[0];
+        assert_eq!(control.remaining, remaining);
+        if sequence == 2 {
+            let mut recorded = control.clone();
+            recorded.id = "sample-gap".into();
+            forge_test_support::protocol::assert_matches_recording("status-gap.json", &recorded);
+        }
+        let input = captured(
+            &snapshot,
+            body_location(record, &loaded, block, control.row),
+            sequence,
+            "expand_gap",
+        );
+        let gap = GapExpansion {
+            id: control.id.clone(),
+            remaining,
+            direction,
+        };
+        let mut replaced = input.clone();
+        if let StatusLocation::Body { generation, .. } = &mut replaced.location {
+            *generation += 1;
+        }
+        assert!(service.expand_gap(replaced, gap.clone()).await.is_err());
+        let mut stale = gap.clone();
+        stale.remaining += 1;
+        assert!(service.expand_gap(input.clone(), stale).await.is_err());
+        let delivery = service
+            .expand_gap(input.clone(), gap.clone())
+            .await
+            .unwrap();
+        assert_eq!(delivery.patch.unwrap().base, loaded.revision);
+        assert!(service.expand_gap(input, gap).await.is_err());
+    }
+    let expanded = body(&service, &snapshot, record).await;
+    let lines = rows(&expanded)
+        .into_iter()
+        .filter(|text| text.starts_with("line "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lines,
+        context
+            .lines()
+            .take(10)
+            .chain(context.lines().skip(26))
+            .collect::<Vec<_>>()
+    );
+    let bar = expanded
+        .block
+        .iter()
+        .find(|block| !block.metadata.gaps.is_empty())
+        .unwrap();
+    let control = &bar.metadata.gaps[0];
+    assert_eq!(control.remaining, 16);
+    let request = captured(
+        &snapshot,
+        body_location(record, &expanded, bar, control.row),
+        4,
+        "expand_gap",
+    );
+    assert!(service.close(&document));
+    assert!(
+        service
+            .expand_gap(
+                request,
+                GapExpansion {
+                    id: control.id.clone(),
+                    remaining: control.remaining,
+                    direction: GapDirection::Down,
+                }
+            )
+            .await
+            .is_err()
+    );
+}
+
+/// A visual line still addresses exactly one side of a grouped edit.
+#[tokio::test]
+async fn visual_selection_leaves_other_group_members_in_place() {
+    use forge_git::test_support::git;
+    use forge_git_status::StatusSelection;
+    let (directory, service, _, _) = fixture().await;
+    let path = directory.path();
+    std::fs::write(path.join("sample.txt"), b"first\nold\nsecond\n").unwrap();
+    let id = DocumentId("visual".into());
+    let snapshot = service.open(id.clone(), path.to_owned()).await.unwrap();
+    let other = service
+        .open(DocumentId("observer".into()), path.to_owned())
+        .await
+        .unwrap();
+    let mut events = service.subscribe_updates();
+    let loaded = service
+        .demand(input(&snapshot, "sample.txt", 1, "demand"))
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let location = body_location(&snapshot.file[0], &loaded, &loaded.block[3], 0);
+    let selection = StatusSelection {
+        target: vec![location.clone()],
+    };
+    let forge_git_status::StatusAction::Accepted(accepted, ticket) = service
+        .act(captured(&snapshot, location, 2, "stage"), Some(selection))
+        .await
+        .unwrap()
+    else {
+        panic!("expected accepted selection")
+    };
+    ticket.finish().await.unwrap();
+    assert_eq!(git(path, &["show", ":sample.txt"]), b"old\nsecond\n");
+    let mut observed = false;
+    while let Ok(event) = events.try_recv() {
+        if event.operation_id == accepted.operation_id {
+            assert_eq!(
+                event.origin.is_some(),
+                event.document == id && event.phase == "accepted"
+            );
+            observed |= event.document == other.document && event.phase == "accepted";
+        }
+    }
+    assert!(observed);
+}
+
 #[tokio::test]
 async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_rows() {
     let (directory, service, _, _) = fixture().await;
@@ -1007,6 +1323,29 @@ async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
     assert_eq!(
         service.snapshot(&snapshot.document).await.unwrap().revision,
         snapshot.revision
+    );
+    let location = body_location(
+        file(&snapshot, "added.txt", None),
+        &loaded,
+        loaded
+            .block
+            .iter()
+            .rev()
+            .find(|block| block.id.0.contains(":source:"))
+            .unwrap(),
+        0,
+    );
+    let forge_git_status::StatusAction::Accepted(_, ticket) = service
+        .act(captured(&snapshot, location, 9, "stage"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("last page lost its display group")
+    };
+    ticket.finish().await.unwrap();
+    assert_eq!(
+        forge_git::test_support::git(directory.path(), &["show", ":added.txt"]),
+        "line\n".repeat(1000).as_bytes()
     );
 }
 

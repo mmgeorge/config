@@ -7,12 +7,13 @@ use std::sync::Arc;
 use crate::presentation::RowChange;
 use forge_diff::cache::AnalysisHandle;
 use forge_diff::display::{
-    ChunkLimits, DisplayChunk, DisplayCursor, DisplayHunk, DisplayRow, DisplayState,
+    ChunkLimits, DisplayChunk, DisplayCursor, DisplayGap, DisplayHunk, DisplayRow, DisplayState,
 };
 use forge_diff::raw::{RawDiff, RawHunkId};
 use forge_diff::semantic_view::SourceComparison;
 use forge_diff::visibility::DiffVisibility;
 use forge_syntax::source::{SourceCoordinate, SourceError, SourceIdentity, SourceSide};
+use forge_syntax::syntax::{HighlightedSource, SyntaxFamily};
 
 /// Signature text and change evidence supplied to the common declaration renderer.
 pub struct DeclarationSignature {
@@ -32,6 +33,7 @@ pub struct DeclarationSignature {
 #[derive(Clone)]
 pub struct SourceViewCursor {
     cursor: DisplayCursor,
+    full_syntax: [Option<HighlightedSource>; 2],
     comparison: Option<Arc<SourceComparison>>,
     extent: Option<[Option<Range<usize>>; 2]>,
     declaration: Option<usize>,
@@ -60,8 +62,8 @@ impl SourceViewCursor {
     /// Preserve ordinary Full/All delivery without preparing semantic analysis.
     pub fn full(
         diff: AnalysisHandle,
-        old: Option<&forge_syntax::syntax::HighlightedSource>,
-        new: Option<&forge_syntax::syntax::HighlightedSource>,
+        old: Option<&HighlightedSource>,
+        new: Option<&HighlightedSource>,
     ) -> Self {
         let cursor = DisplayCursor::new(diff, 3);
         let cursor = if old.is_some() || new.is_some() {
@@ -71,6 +73,7 @@ impl SourceViewCursor {
         };
         Self {
             cursor,
+            full_syntax: [old.cloned(), new.cloned()],
             comparison: None,
             extent: None,
             declaration: None,
@@ -120,6 +123,7 @@ impl SourceViewCursor {
         };
         Ok(Self {
             cursor,
+            full_syntax: [None, None],
             comparison: Some(comparison),
             extent,
             declaration,
@@ -188,6 +192,74 @@ impl SourceViewCursor {
     /// Resolve the selected row's display group without changing its raw edit identities.
     pub fn group(&self, index: usize) -> Option<&DisplayHunk> {
         self.cursor.group(index)
+    }
+
+    pub(crate) fn with_full_syntax(mut self, syntax: [Option<HighlightedSource>; 2]) -> Self {
+        self.full_syntax = syntax;
+        self
+    }
+
+    /// Filter the original run as a unit. A hidden declaration is a boundary,
+    /// even when a subset of the omitted lines could be displayed.
+    pub(crate) fn gap_between(&self, upper: &DisplayRow, lower: &DisplayRow) -> Option<DisplayGap> {
+        let gap = self.cursor.gap_between(upper, lower)?;
+        // Full can skip semantic analysis. Use its existing context captures to
+        // distinguish an intervening declaration from a scope enclosing an edit.
+        for (syntax, lines) in self
+            .full_syntax
+            .iter()
+            .zip([gap.old_lines(), gap.new_lines()])
+        {
+            if let Some(source) = syntax
+                && source
+                    .captures_intersecting_rows(lines.start, lines.end)
+                    .any(|capture| {
+                        capture.family == SyntaxFamily::Context
+                            && capture.name.as_ref() == "scope"
+                            && capture.range.start.row >= lines.start
+                            && capture.range.end.row < lines.end
+                    })
+            {
+                return None;
+            }
+        }
+        if let Some(comparison) = &self.comparison {
+            let change = self.declaration.map(|index| &comparison.change[index]);
+            for (side, lines, owner) in [
+                (
+                    &comparison.before,
+                    gap.old_lines(),
+                    change.and_then(|change| change.before),
+                ),
+                (
+                    &comparison.after,
+                    gap.new_lines(),
+                    change.and_then(|change| change.after),
+                ),
+            ] {
+                if self.visibility == DiffVisibility::Public
+                    && side
+                        .public_rows
+                        .get(lines.clone())
+                        .is_some_and(|rows| rows.contains(&false))
+                {
+                    return None;
+                }
+                if (self.unclassified.is_some() || self.declaration.is_some())
+                    && side
+                        .row_owner
+                        .get(lines)
+                        .is_some_and(|rows| rows.iter().any(|&row| row != owner))
+                {
+                    return None;
+                }
+            }
+        }
+        Some(gap)
+    }
+
+    pub(crate) fn declaration(&self) -> Option<usize> {
+        self.declaration
     }
 
     fn includes(&self, row: &DisplayRow) -> bool {

@@ -64,6 +64,8 @@ pub struct StatusUpdate {
     pub body: Vec<BodyDelivery>,
     pub operation_id: u64,
     pub phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::protocol::StatusOrigin>,
     pub diagnostic: Vec<String>,
     pub elapsed_us: u128,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -455,7 +457,7 @@ impl SelectionVersion {
                         .map(|target| target.len() * 192)
                         .sum::<usize>()
                     + file.hunk.len() * 128
-                    + file.changed_row.len() * 128
+                    + (file.changed_row.len() + file.row_group.len()) * 128
                     + file
                         .group
                         .iter()
@@ -605,24 +607,54 @@ impl SelectionVersion {
                             .is_some_and(|current| *revision <= current),
                     "selected hunk body expired"
                 );
-                let actual = source
+                let targets = source
                     .block
                     .get(block)
-                    .context("selected hunk block expired")?
-                    .iter()
-                    .find(|target| contains(target, *position))
-                    .context("selected row has no action target")?;
+                    .context("selected hunk block expired")?;
+                let actual = if matches!(unit, SelectionUnit::DisplayedHunk)
+                    && targets.is_empty()
+                    && target.is_none()
+                    && position.row == 0
+                {
+                    source.row_group.get(block)
+                } else {
+                    targets
+                        .iter()
+                        .find(|target| contains(target, *position))
+                        .map(|target| &target.id)
+                }
+                .context("selected row has no action target")?;
                 ensure!(
-                    target.as_ref().is_none_or(|target| target == &actual.id),
+                    target.as_ref().is_none_or(|target| target == actual),
                     "selected hunk target differs from its row"
                 );
                 let (owner, raw, declaration) = self
                     .target
-                    .get(&actual.id)
+                    .get(actual)
                     .context("selected row is not a hunk")?;
                 ensure!(*owner == *file, "selected hunk belongs to another file");
                 match unit {
-                    SelectionUnit::Hunk => selected
+                    SelectionUnit::DisplayedHunk if source.changed_row.contains_key(block) => {
+                        let heading = source
+                            .row_group
+                            .get(block)
+                            .context("displayed hunk expired")?;
+                        let (parent, group, scope) = self
+                            .target
+                            .get(heading)
+                            .context("displayed hunk target expired")?;
+                        ensure!(
+                            parent == file
+                                && scope == declaration
+                                && raw.iter().all(|id| group.contains(id)),
+                            "selected row differs from its displayed hunk"
+                        );
+                        selected
+                            .entry(*file)
+                            .or_default()
+                            .include(group, scope.as_deref());
+                    }
+                    SelectionUnit::DisplayedHunk | SelectionUnit::Hunk => selected
                         .entry(*file)
                         .or_default()
                         .include(raw, declaration.as_deref()),
@@ -647,6 +679,7 @@ impl SelectionVersion {
 }
 
 enum SelectionUnit {
+    DisplayedHunk,
     Hunk,
     Line,
 }
@@ -1115,7 +1148,7 @@ impl StatusService {
                 version.select(&location, SelectionUnit::Line, &mut selected)?;
             }
         } else if ordered.is_none() {
-            version.select(&input.location, SelectionUnit::Hunk, &mut selected)?;
+            version.select(&input.location, SelectionUnit::DisplayedHunk, &mut selected)?;
         }
         // Collapsed whole-file actions need only a Git pathspec. Check attributes
         // when an action would capture, classify or reuse content for prediction.
@@ -1292,6 +1325,7 @@ impl StatusService {
                 body: Vec::new(),
                 operation_id: 0,
                 phase: "noop",
+                origin: None,
                 diagnostic: Vec::new(),
                 elapsed_us: started.elapsed().as_micros(),
                 resync: false,
@@ -1459,7 +1493,7 @@ impl StatusService {
                 &mut state,
                 &affected,
                 operation,
-                "accepted",
+                Some(&input),
                 Vec::new(),
                 started,
             )
@@ -1511,10 +1545,15 @@ impl StatusService {
         journal: &mut WorktreeJournal,
         affected: &HashSet<RepositoryPath>,
         operation: OperationId,
-        phase: &'static str,
+        input: Option<&StatusInput>,
         diagnostic: Vec<String>,
         started: Instant,
     ) -> Result<Vec<Arc<StatusUpdate>>> {
+        let phase = if input.is_some() {
+            "accepted"
+        } else {
+            "settled"
+        };
         let projection_started = Instant::now();
         let mut reconcile_us = 0;
         let repository = journal
@@ -1544,6 +1583,12 @@ impl StatusService {
             {
                 continue;
             }
+            let origin = input
+                .filter(|input| input.document == document.id)
+                .map(|input| crate::protocol::StatusOrigin {
+                    view: input.view.clone(),
+                    sequence: input.sequence,
+                });
             if phase == "accepted"
                 && let Some(pending) = journal.pending.back().filter(|p| p.whole_section)
                 && let Some(delta) = move_collapsed_section(&mut document, journal, pending, hash)?
@@ -1554,6 +1599,7 @@ impl StatusService {
                     body: Vec::new(),
                     operation_id: operation.value(),
                     phase,
+                    origin,
                     diagnostic: diagnostic.clone(),
                     elapsed_us: started.elapsed().as_micros(),
                     published_at: Instant::now(),
@@ -1772,7 +1818,9 @@ impl StatusService {
                         WorkPriority::Foreground,
                     )
                     .await
-                    .map_err(|error| crate::StatusError::external("compare optimistic Status diff", error))?;
+                    .map_err(|error| {
+                        crate::StatusError::external("compare optimistic Status diff", error)
+                    })?;
                 let (id, mut file) = entry.remove_entry();
                 let result = async {
                     let previous_view = file.source_view.take();
@@ -1900,6 +1948,7 @@ impl StatusService {
                 body: delivery,
                 operation_id: operation.value(),
                 phase,
+                origin,
                 diagnostic: diagnostic.clone(),
                 elapsed_us: started.elapsed().as_micros(),
                 published_at: Instant::now(),
@@ -1977,7 +2026,9 @@ impl StatusService {
                             WorkPriority::Visible,
                         )
                         .await
-                        .map_err(|error| crate::StatusError::external("compare Status context diff", error))?;
+                        .map_err(|error| {
+                            crate::StatusError::external("compare Status context diff", error)
+                        })?;
                     service
                         .adopt_context(
                             &document,
@@ -2004,6 +2055,7 @@ impl StatusService {
                         body: Vec::new(),
                         operation_id: 0,
                         phase: "context_failed",
+                        origin: None,
                         diagnostic: vec![format!("Hunk context update failed: {error:#}")],
                         elapsed_us: started.elapsed().as_micros(),
                         resync: true,
@@ -2105,6 +2157,7 @@ impl StatusService {
             body: vec![delivery],
             operation_id: 0,
             phase: "context",
+            origin: None,
             diagnostic,
             elapsed_us: started.elapsed().as_micros(),
             resync: false,
@@ -2209,14 +2262,17 @@ impl StatusService {
                     state.commits.remove(&operation);
                 }
                 Err(error) => {
-                    outcome.settlement_diagnostic = Some(match outcome.settlement_diagnostic.take() {
-                        Some(previous) => format!("{previous}; clear commit owner: {error:#}"),
-                        None => format!("clear commit owner: {error:#}"),
-                    });
-                    outcome.failures.push(Arc::new(forge_git::GitError::external(
-                        "clear Status commit owner",
-                        error,
-                    )));
+                    outcome.settlement_diagnostic =
+                        Some(match outcome.settlement_diagnostic.take() {
+                            Some(previous) => format!("{previous}; clear commit owner: {error:#}"),
+                            None => format!("clear commit owner: {error:#}"),
+                        });
+                    outcome
+                        .failures
+                        .push(Arc::new(forge_git::GitError::external(
+                            "clear Status commit owner",
+                            error,
+                        )));
                 }
             }
             sender.send_replace(Some(Arc::new(outcome)));
@@ -2273,7 +2329,12 @@ impl StatusService {
                 .filter_map(|target| target.diagnostic.clone())
                 .collect();
             diagnostic.extend(outcome.settlement_diagnostic.clone());
-            diagnostic.extend(outcome.failures.iter().map(|failure| format!("{failure:#}")));
+            diagnostic.extend(
+                outcome
+                    .failures
+                    .iter()
+                    .map(|failure| format!("{failure:#}")),
+            );
             let mut affected: HashSet<_> = targets
                 .iter()
                 .map(|target| target.observed.change.path.clone())
@@ -2303,10 +2364,12 @@ impl StatusService {
                             Err(error) => {
                                 let error = crate::StatusError::from(error);
                                 diagnostic.push(format!("apply completed Status edit: {error:#}"));
-                                outcome.failures.push(Arc::new(forge_git::GitError::external(
-                                    "apply completed Status edit",
-                                    error,
-                                )));
+                                outcome
+                                    .failures
+                                    .push(Arc::new(forge_git::GitError::external(
+                                        "apply completed Status edit",
+                                        error,
+                                    )));
                                 None
                             }
                         }
@@ -2347,10 +2410,12 @@ impl StatusService {
                         Err(error) => {
                             let error = crate::StatusError::from(error);
                             diagnostic.push(format!("prepare Status inverse edit: {error:#}"));
-                            outcome.failures.push(Arc::new(forge_git::GitError::external(
-                                "prepare Status inverse edit",
-                                error,
-                            )));
+                            outcome
+                                .failures
+                                .push(Arc::new(forge_git::GitError::external(
+                                    "prepare Status inverse edit",
+                                    error,
+                                )));
                         }
                     }
                 }
@@ -2410,7 +2475,8 @@ impl StatusService {
                             state.worktree_source.clear();
                         }
                         Err(error) => {
-                            diagnostic.push(format!("HEAD reconciliation requires refresh: {error:#}"));
+                            diagnostic
+                                .push(format!("HEAD reconciliation requires refresh: {error:#}"));
                             outcome.failures.push(Arc::new(error));
                         }
                     }
@@ -2477,7 +2543,7 @@ impl StatusService {
                     &mut state,
                     &affected,
                     operation,
-                    "settled",
+                    None,
                     diagnostic.clone(),
                     started,
                 )
@@ -2490,10 +2556,12 @@ impl StatusService {
                 result => {
                     if let Err(error) = result {
                         diagnostic.push(format!("Status reconciliation failed: {error:#}"));
-                        outcome.failures.push(Arc::new(forge_git::GitError::external(
-                            "reconcile Status projection",
-                            error,
-                        )));
+                        outcome
+                            .failures
+                            .push(Arc::new(forge_git::GitError::external(
+                                "reconcile Status projection",
+                                error,
+                            )));
                     }
                     let mut update = recovery_update(
                         &completed.document,
@@ -2705,6 +2773,7 @@ fn recovery_update(
         body: Vec::new(),
         operation_id,
         phase,
+        origin: None,
         diagnostic,
         elapsed_us: started.elapsed().as_micros(),
         resync: true,
@@ -2873,6 +2942,7 @@ fn reset_body(document: &mut StatusDocument, file: &mut FileTarget) -> Result<()
     file.group.clear();
     file.source_row.clear();
     file.changed_row = Arc::default();
+    file.row_group = Arc::default();
     file.projection = crate::document::SourceProjection::Deferred;
     file.notice_delivered = false;
     file.context_requested = false;

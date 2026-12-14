@@ -141,6 +141,12 @@ impl EmbeddedRegion {
                 gutter.position.column += prefix.len();
                 gutter
             }));
+        self.metadata
+            .gaps
+            .extend(block.metadata.gaps.into_iter().map(|mut gap| {
+                gap.row += start;
+                gap
+            }));
         self.text
             .extend(block.text.rows().map(|line| format!("{prefix}{line}")));
     }
@@ -217,6 +223,11 @@ pub fn project_children(
     metadata
         .gutter
         .retain_mut(|item| position(&mut item.position));
+    metadata.gaps.retain_mut(|gap| {
+        let visible = !hidden[gap.row];
+        gap.row = index[gap.row];
+        visible
+    });
     metadata.target.retain_mut(|item| range(&mut item.range));
     metadata
         .markdown_segment

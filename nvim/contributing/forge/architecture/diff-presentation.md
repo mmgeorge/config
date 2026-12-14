@@ -27,6 +27,31 @@ includes both, using the same layout to draw and copy them.
 
 ## Expansion and continuation
 
+`DisplayCursor::gap_between` checks the boundaries of an unchanged run
+against raw edits. The source projection checks visibility and declaration
+ownership, then records the interval alongside compact pages. Full view
+checks the existing syntax captures for an intervening declaration without
+requiring semantic analysis. A shared gap
+between groups sits before the lower heading. Rows revealed from its lower
+end follow that heading. Neither end advances the page cursor.
+
+`BlockMetadata.gaps` identifies each control by block-relative row, stable
+ID, remaining count and allowed directions. The gutter owns the label.
+Lua paints the full band per window and excludes it from ordinary selection.
+The open and toggle commands prefer down and up respectively. A second press
+waits for the first publication and resolves the same control again. Only
+the host advances the two revealed lengths, by at most ten lines per press.
+When a surviving bar moves down, the cursor follows it while the window
+keeps its previous top line as long as the cursor fits. This lets the new
+rows push the lower edit down. Upward expansion keeps its existing anchor.
+
+Revisioned document inputs use `source_gap:<direction>:<remaining>:<id>`.
+Status carries the same fields separately in `expand_gap`. Owners validate
+the request against the published row and retained source. Saved evidence
+without the source pair cannot expand. Plan Review uses its captured declaration
+side for reference excerpts and excludes revealed rows from saved annotation
+line numbers. Literal ellipses have no control metadata.
+
 The editor controller in `forge.shared.diff_view` keeps pending choices by
 heading and generation. A second Tab reverses the outstanding choice. The
 editor stages the latest choice with the body and restores the previous one

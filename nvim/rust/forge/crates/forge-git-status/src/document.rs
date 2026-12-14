@@ -1,5 +1,5 @@
-use crate::{BodyState, StatusSection, protocol::*};
 use crate::error::{Result, ensure};
+use crate::{BodyState, StatusSection, protocol::*};
 use forge_buffer::{
     admission::DocumentAdmission,
     block::{BlockMetadata, BufferBlock, Decoration, TargetRange, TextPosition, TextRange},
@@ -74,6 +74,8 @@ pub(crate) struct FileTarget {
     pub published_targets: Vec<TargetId>,
     pub group: HashMap<usize, DisplayGroupTarget>,
     pub source_row: HashMap<BlockId, Vec<Option<forge_syntax::source::SourceCoordinate>>>,
+    /// Owning display heading for changed lines and omitted context.
+    pub row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the published body.
     pub changed_row: Arc<HashMap<BlockId, (RawHunkId, forge_syntax::source::SourceCoordinate)>>,
     pub projection: SourceProjection,
@@ -643,6 +645,7 @@ pub(crate) fn inventory_for<'a>(
                     notice_delivered: false,
                     source_row: HashMap::new(),
                     changed_row: Arc::default(),
+                    row_group: Arc::default(),
                     projection: SourceProjection::Deferred,
                     source_view: None,
                     hunk: Arc::default(),

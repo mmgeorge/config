@@ -755,6 +755,50 @@ function M.open(options, callback)
     end, nil, function() owner.diff_inflight = false end)
   end
 
+  ---Expand one captured interval outside the option-toggle coalescer.
+  ---@param action ForgeGapKey
+  ---@return boolean consumed
+  function owner.expand_gap(action)
+    if not alive() or not owner.ready or owner.failure then return false end
+    local window = vim.api.nvim_get_current_win()
+    local transcript = owner.transcript
+    local function resolve(block_id, gap_id)
+      if not alive() or owner.transcript ~= transcript or owner.selecting then return end
+      if block_id then
+        local block = transcript.block[block_id]
+        for _, gap in ipairs(block and block.metadata.gaps or {}) do
+          if gap.id == gap_id then return { id = block_id, metadata = block.metadata }, gap.row end
+        end
+        return
+      end
+      local cursor = vim.api.nvim_win_get_cursor(window)
+      local location = replica.locate(transcript, cursor[1] - 1, cursor[2])
+      local block = location and transcript.block[location.block]
+      if block then return { id = location.block, metadata = block.metadata }, location.position.row end
+    end
+    local diff_view = require("forge.shared.diff_view")
+    return diff_view.gap(transcript.buffer, action, resolve, function(gap, block, done)
+      local view = view_for(window)
+      local _, row = resolve(block.id, gap.id)
+      if not view or not row then return done(false) end
+      local captured, failure = input.capture(transcript, view, diff_view.gap_action(gap),
+        { block = block.id, position = { row = row, column = 0 } })
+      if not captured then
+        done(false)
+        notice(failure)
+        return
+      end
+      request({ operation = "diff_input", input = captured }, function(_, problem)
+        if problem then
+          done(false)
+          notice(problem)
+          return
+        end
+        owner.sync(function() done(true) end)
+      end, nil, function() done(false) end)
+    end)
+  end
+
   function owner.toggle_diff(action)
     if action ~= "toggle_visibility" and action ~= "toggle_presentation" then return end
     owner.diff_toggle = owner.diff_toggle or {}

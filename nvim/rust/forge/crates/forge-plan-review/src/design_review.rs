@@ -942,6 +942,11 @@ fn rows(
             && steps.is_empty()
             && !explicitly_revealed
             && !file_visibility.visible(filter);
+        let expanded = if inspection && let Some(files) = files {
+            diff.expand_context(&sides, files, filter)?
+        } else {
+            Default::default()
+        };
         let super::review_diff::ReviewSides { before, after } = sides;
         let signature_replacements = if inspection {
             super::review_alignment::signature_replacements(
@@ -1075,8 +1080,30 @@ fn rows(
             )?);
             block[hunk_start].metadata.change_scope =
                 scope(diff.changes.group(&hunk.group.raw_ids));
-            for (row_index, row) in hunk.row.iter().enumerate() {
+            let mut canonical = 0;
+            for (position, row) in hunk.row.iter().enumerate() {
+                let key = (hunk_index, position);
+                let row_index = if let Some(suffix) = expanded.extra.get(&key) {
+                    contextual_block.insert(BlockId(format!("{hunk_id}:row:{suffix}")));
+                    suffix.clone()
+                } else {
+                    canonical += 1;
+                    (canonical - 1).to_string()
+                };
                 let id = BlockId(format!("{hunk_id}:row:{row_index}"));
+                if let Some(control) = expanded.control.get(&key) {
+                    if control.remaining == 0 {
+                        // Keep the original marker's saved line slot without publishing it.
+                        hidden.insert(id.clone());
+                    } else {
+                        block.push(forge_diff_view::projection::gap_block(
+                            id,
+                            control.clone(),
+                            forge_diff_view::projection::number_width(&hunk.group),
+                        )?);
+                        continue;
+                    }
+                }
                 let Some(coordinate) = row.new_coordinate().or_else(|| row.old_coordinate()) else {
                     let metadata = presenter
                         .rows(id, std::slice::from_ref(row), &hunk.group, None, None)?
@@ -2589,6 +2616,8 @@ fn is_spacing_row(block: &BufferBlock) -> bool {
     // Flows keep their source rows and use the existing spacing between serialized diagrams.
     let authored = id.starts_with("plan:metadata:") && !id.starts_with("plan:metadata:flows:");
     !authored
+        && block.metadata.gaps.is_empty()
+        && block.metadata.source_anchor.is_none()
         && !id.starts_with("plan:walkthrough:")
         && block.text.rows().all(|row| row.trim().is_empty())
 }
@@ -2667,7 +2696,15 @@ fn filtered_blocks(
                     if !retained[position] {
                         continue;
                     }
-                    if block[position]
+                    if !block[position].metadata.gaps.is_empty() {
+                        if !preceding {
+                            retained[position] = false;
+                        } else if !block[position].metadata.gaps[0].down
+                            || !block[position].metadata.gaps[0].up
+                        {
+                            pending = Some(position);
+                        }
+                    } else if block[position]
                         .metadata
                         .visible_decoration
                         .iter()
@@ -2932,7 +2969,8 @@ mod tests {
     use forge_plan::test_selection::PlanTestCase;
 
     #[test]
-    fn walkthrough_reunites_a_signature_with_its_detached_doc_comment() -> crate::error::Result<()> {
+    fn walkthrough_reunites_a_signature_with_its_detached_doc_comment() -> crate::error::Result<()>
+    {
         use forge_diff::display::{DisplayHunk, DisplayRow, DisplaySource};
         use forge_syntax::source::{SourceCoordinate, SourceSide};
 
@@ -2976,6 +3014,7 @@ mod tests {
                 contextual: false,
             };
         let mut diff = super::super::review_diff::FileDiff {
+            gaps: Default::default(),
             changes: Default::default(),
             old_path: None,
             new_path: Some(path.into()),
@@ -3067,8 +3106,8 @@ mod tests {
     }
 
     #[test]
-    fn file_headings_show_only_declaration_deltas_and_read_legacy_summaries() -> crate::error::Result<()>
-    {
+    fn file_headings_show_only_declaration_deltas_and_read_legacy_summaries()
+    -> crate::error::Result<()> {
         use forge_plan::DeclarationDesign;
         use forge_plan::design::{DeclarationDelta, PlanFileSummary};
         let mut plan = forge_plan::references::fixtures::scoring_plan();

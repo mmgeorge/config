@@ -75,7 +75,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field source_label fun(annotation: ForgeDraftComment): string
 ---@field editable_source? fun(row: integer): boolean
 ---@field baseline ForgeDraftCommentCapture[]
----@field before_render? fun(buf: integer, win: integer?)
+---@field before_render? fun(buf: integer, win: integer?): boolean? True when the owner restores each window after painting.
 ---@field after_render? fun(buf: integer, win: integer?, projection: ForgeDraftCommentProjection)
 ---@field guard? table
 ---@field guard_source boolean
@@ -116,7 +116,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field editable_source? fun(row: integer): boolean
 ---@field source_provider? fun(width: integer): ForgeDraftSourceRow[]
 ---@field source_message? table<integer, ForgeDraftComment> Read-only thread roots keyed by source line.
----@field before_render? fun(buf: integer, win: integer?)
+---@field before_render? fun(buf: integer, win: integer?): boolean? True when the owner restores each window after painting.
 ---@field after_render? fun(buf: integer, win: integer?, projection: ForgeDraftCommentProjection)
 ---@field guard_source? boolean
 ---@field folded_thread? table<string, boolean> Local fold choices keyed by root message ID.
@@ -990,12 +990,12 @@ local function render(state, target, mark_phase)
   if state.guard and state.guard.native then editable.applying(state.guard, true) end
   set_modifiable(state, true)
   local win = displayed_window(state)
-  if state.before_render then state.before_render(state.buf, win) end
+  local restores_view = state.before_render and state.before_render(state.buf, win)
   vim.api.nvim_buf_clear_namespace(state.buf, namespace, 0, -1)
   local width = thread_width(state.buf, win) - 1
   local projection = build_projection(state, width, win)
   if mark_phase then mark_phase("comment_layout_ms") end
-  apply_text(state, projection, mark_phase, target and target.preserve_window)
+  apply_text(state, projection, mark_phase, not restores_view and target and target.preserve_window)
   apply_marks(state, projection)
   if mark_phase then mark_phase("comment_buffer_ms") end
   if state.guard_source then

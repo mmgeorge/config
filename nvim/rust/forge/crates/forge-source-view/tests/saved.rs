@@ -1,4 +1,3 @@
-use forge_source_view::error::Result;
 use forge_buffer::block::TextPosition;
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
@@ -7,6 +6,7 @@ use forge_buffer::{
 };
 use forge_diff::{cache::CacheLimits, engine::DiffEngine};
 use forge_git::{RepositoryPath, store::RepositoryStore};
+use forge_source_view::error::Result;
 use forge_source_view::source_document::SourceDocumentService;
 use forge_syntax::{source::SourceVersion, syntax::SourceAnalysis};
 use std::sync::Arc;
@@ -30,6 +30,62 @@ fn control(frame: &BufferSnapshot, sequence: u64, action: &str) -> DocumentInput
         position: TextPosition { row: 0, column: 0 },
         target: None,
     }
+}
+
+#[tokio::test]
+async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
+    use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
+    use forge_syntax::source::{Representation, SourcePair};
+    let (service, _, _) = saved_documents();
+    let id = DocumentId("captured-gap".into());
+    let middle = (1..=36).map(|i| format!("row {i}\n")).collect::<String>();
+    let source = SavedDiffSource {
+        text: Arc::new("diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n@@ -38 +38 @@\n-end\n+last\n".into()),
+        file: vec![SavedFileSource {
+            old_path: Some("file.txt".into()), new_path: Some("file.txt".into()),
+            source: Ok(SourcePair {
+                old: SourceVersion::new(format!("old\n{middle}end\n").into_bytes(), Representation::Raw)?,
+                new: SourceVersion::new(format!("new\n{middle}last\n").into_bytes(), Representation::Raw)?,
+            }),
+        }],
+        diagnostic: None,
+    };
+    let initial = service
+        .open_saved_diff(id.clone(), "Snapshot".into(), source)
+        .await?
+        .snapshot;
+    let select = |frame: &BufferSnapshot, sequence, direction: &str, count| {
+        let block = frame
+            .block
+            .iter()
+            .find(|block| !block.metadata.gaps.is_empty())
+            .expect("captured interval");
+        let gap = &block.metadata.gaps[0];
+        assert_eq!(gap.remaining, count);
+        let mut request = control(
+            frame,
+            sequence,
+            &format!("source_gap:{direction}:{count}:{}", gap.id),
+        );
+        request.block = block.id.clone();
+        request
+    };
+    let first = select(&initial, 1, "down", 36);
+    assert!(service.demand(first.clone()).await?.patch.is_some());
+    let next = service.snapshot(&id).await?;
+    assert!(service.demand(first.clone()).await.is_err());
+    assert!(service.demand(select(&next, 1, "up", 26)).await.is_err());
+    let mut stale = first;
+    stale.revision = next.revision;
+    stale.sequence = InputSequence(2);
+    assert!(service.demand(stale).await.is_err());
+    assert_eq!(service.snapshot(&id).await?.block, next.block);
+    service.demand(select(&next, 3, "up", 26)).await?;
+    let frame = service.snapshot(&id).await?;
+    let last = select(&frame, 4, "down", 16);
+    assert!(service.close(&id));
+    assert!(service.demand(last).await.is_err());
+    Ok(())
 }
 
 #[tokio::test]

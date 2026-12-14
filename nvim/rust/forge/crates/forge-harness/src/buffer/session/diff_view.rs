@@ -14,13 +14,15 @@ use crate::buffer::{
     projection::SavedCheckpoint,
 };
 use forge_buffer::{
-    block::BufferBlock,
+    block::{BufferBlock, GapExpansion},
     identity::{BlockId, FoldId},
     node::NodeKind,
 };
 use forge_diff::{engine::DiffEngine, visibility::DiffVisibility};
 use forge_diff_view::{
-    saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
+    saved_projection::{
+        SavedDiffProjection, SavedDiffTarget, SavedExpansionState, SavedPatchPresentation,
+    },
     view::{
         DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewRequest, DiffViewState,
         controller::{ExpansionState, OpenIntent},
@@ -43,6 +45,7 @@ use forge_session_view::diff_view::{
 pub(super) struct TimelineDiffStore {
     pub view: DiffViewState,
     pub(super) root: BTreeMap<TargetId, RetainedDiff>,
+    folded: BTreeMap<TargetId, SavedExpansionState>,
     expansion: ExpansionState,
     operation: Arc<tokio::sync::Mutex<()>>,
 }
@@ -76,6 +79,7 @@ struct DiffWork {
     source: Arc<CapturedDiff>,
     model: Option<Arc<SavedDiffProjection>>,
     previous_model: Option<Arc<SavedDiffProjection>>,
+    folded: Option<SavedExpansionState>,
     target: Option<SavedDiffTarget>,
     edit_session: Option<String>,
 }
@@ -88,8 +92,55 @@ struct PreparedDiff {
 
 enum Transition {
     Control(DiffViewRequest),
+    Gap(Box<TimelineGap>),
     Node(Box<NodeRequest>, TargetId, Option<String>),
     Refresh,
+}
+
+struct TimelineGap {
+    root: TargetId,
+    generation: u64,
+    block: BlockId,
+    row: usize,
+    expansion: GapExpansion,
+}
+
+impl TimelineGap {
+    /// Reject a folded or replaced interval both before preparation and at publication.
+    fn validate(&self, open: &OpenSession) -> Result<()> {
+        let retained = open
+            .diff
+            .root
+            .get(&self.root)
+            .context("timeline diff retired")?;
+        ensure!(
+            open.view.sections.nodes.generation(&self.root.0) == Some(self.generation)
+                && open
+                    .action
+                    .get(&self.root)
+                    .is_some_and(|action| retained.source.matches(action))
+                && retained
+                    .target
+                    .contains_key(&TargetId(self.block.0.clone())),
+            "timeline comparison changed"
+        );
+        let block = open
+            .view
+            .sections
+            .document
+            .document
+            .block(&self.block)
+            .context("timeline gap is no longer visible")?;
+        ensure!(
+            block.metadata.gaps.iter().any(|gap| {
+                gap.row == self.row
+                    && gap.id == self.expansion.id
+                    && gap.remaining == self.expansion.remaining
+            }),
+            "timeline gap changed"
+        );
+        Ok(())
+    }
 }
 
 impl Default for TimelineDiffStore {
@@ -97,6 +148,7 @@ impl Default for TimelineDiffStore {
         Self {
             view: DiffViewState::new(DiffCapabilities::Source, DiffVisibility::All),
             root: BTreeMap::new(),
+            folded: BTreeMap::new(),
             expansion: ExpansionState::default(),
             operation: Arc::default(),
         }
@@ -166,6 +218,12 @@ impl CapturedDiff {
 }
 
 impl TimelineDiffStore {
+    /// Retire a comparison together with its folded display choices.
+    pub(super) fn retire(&mut self, target: &TargetId) {
+        self.root.remove(target);
+        self.folded.remove(target);
+    }
+
     /// Restore already rendered branches into a newly projected timeline entry.
     pub(super) fn overlay(
         &self,
@@ -222,10 +280,41 @@ pub(crate) async fn update(
     repositories: Arc<forge_git::store::RepositoryStore>,
 ) -> Result<Option<DiffUpdate>> {
     let (document, transition, operation) = {
-        let mut presentation = presentation
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
+        let mut presentation = presentation.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+        })?;
         match request {
+            PresentationRequest::DiffInput { input } if input.action.starts_with("source_gap:") => {
+                let open = presentation.validate_input(input)?;
+                let block = open
+                    .view
+                    .sections
+                    .document
+                    .document
+                    .block(&input.block)
+                    .context("timeline gap is no longer visible")?;
+                let expansion = forge_diff_view::view::action::gap_request(input, block)?;
+                let root =
+                    node_root(open, &input.block.0).context("timeline gap owner disappeared")?;
+                let gap = TimelineGap {
+                    generation: open
+                        .view
+                        .sections
+                        .nodes
+                        .generation(&root.0)
+                        .context("timeline diff retired")?,
+                    root,
+                    block: input.block.clone(),
+                    row: input.position.row,
+                    expansion,
+                };
+                gap.validate(open)?;
+                (
+                    input.document.clone(),
+                    Transition::Gap(Box::new(gap)),
+                    open.diff.operation.clone(),
+                )
+            }
             PresentationRequest::DiffInput { input } => {
                 let open = presentation.validate_input(input)?;
                 let action = match input.action.as_str() {
@@ -234,7 +323,9 @@ pub(crate) async fn update(
                     _ => crate::error::bail!("unsupported timeline diff control"),
                 };
                 let request = open.diff.view.request(action).map_err(|failure| {
-                    crate::error::HarnessError::Rejected(format!("timeline diff control failed: {failure:?}"))
+                    crate::error::HarnessError::Rejected(format!(
+                        "timeline diff control failed: {failure:?}"
+                    ))
                 })?;
                 (
                     input.document.clone(),
@@ -338,9 +429,9 @@ pub(crate) async fn update(
         let _operation = operation.lock().await;
         let result = async {
             let (options, source) = {
-                let mut presentation = presentation
-                    .lock()
-                    .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
+                let mut presentation = presentation.lock().map_err(|_| {
+                    crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+                })?;
                 let session_id = presentation.session_id.clone();
                 let open = OpenSession::document_mut(&mut presentation.open, &document)?;
                 let options = match &transition {
@@ -367,6 +458,14 @@ pub(crate) async fn update(
                         );
                         open.diff.view.committed()
                     }
+                    Transition::Gap(gap) => {
+                        ensure!(
+                            Arc::ptr_eq(&operation, &open.diff.operation),
+                            "timeline document replaced"
+                        );
+                        gap.validate(open)?;
+                        open.diff.view.committed()
+                    }
                     Transition::Refresh => open.diff.view.committed(),
                 };
                 let source = open
@@ -383,6 +482,7 @@ pub(crate) async fn update(
                                 retained.is_some()
                                     || open.view.sections.expansion(&id.0) == Some(true)
                             }
+                            Transition::Gap(gap) => &gap.root == id,
                             Transition::Node(_, root, _) => root == id,
                             Transition::Refresh => previous.is_some() && retained.is_none(),
                         };
@@ -398,10 +498,14 @@ pub(crate) async fn update(
                                 |retained| Arc::clone(&retained.source),
                             ),
                             model: retained.map(|retained| Arc::clone(&retained.model)),
+                            folded: open.diff.folded.get(id).cloned(),
                             previous_model: previous
                                 .filter(|_| retained.is_none())
                                 .map(|previous| Arc::clone(&previous.model)),
                             target: match (&transition, retained) {
+                                (Transition::Gap(gap), Some(retained)) => {
+                                    retained.target.get(&TargetId(gap.block.0.clone())).cloned()
+                                }
                                 (Transition::Node(request, _, _), Some(retained)) => retained
                                     .target
                                     .get(&TargetId(request.node.clone()))
@@ -429,10 +533,17 @@ pub(crate) async fn update(
                     .await?,
                 );
             }
-            let mut presentation = presentation
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
+            let mut presentation = presentation.lock().map_err(|_| {
+                crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+            })?;
             let open = OpenSession::document_mut(&mut presentation.open, &document)?;
+            if let Transition::Gap(gap) = &transition {
+                ensure!(
+                    Arc::ptr_eq(&operation, &open.diff.operation),
+                    "timeline document replaced"
+                );
+                gap.validate(open)?;
+            }
             if let Transition::Control(request) = &transition
                 && open.diff.view.requested() != *request
             {
@@ -501,7 +612,10 @@ pub(crate) async fn update(
                 open.view.failure = Some(diagnostic.clone());
                 return Err(super::super::TranscriptProjectionFailure::new(diagnostic).into());
             }
-            open.diff.root.extend(retained_roots);
+            for (id, retained) in retained_roots {
+                open.diff.folded.remove(&id);
+                open.diff.root.insert(id, retained);
+            }
             let extending = matches!(
                 &transition,
                 Transition::Node(request, _, _) if matches!(request.action, NodeAction::LoadMore)
@@ -576,7 +690,7 @@ pub(crate) async fn update(
                     )?;
                     open.view.apply_projection()?;
                 }
-                Transition::Refresh => {}
+                Transition::Gap(_) | Transition::Refresh => {}
             }
             Ok(DiffUpdate::Changed {
                 diff_view: open.diff.view.committed(),
@@ -627,6 +741,7 @@ async fn prepare_diff(
         source,
         model,
         previous_model,
+        folded,
         target,
         edit_session,
     } = work;
@@ -649,6 +764,8 @@ async fn prepare_diff(
                 model.collapse_files();
                 if let Some(previous) = previous_model {
                     model.inherit_expansion(&previous);
+                } else if let Some(state) = folded {
+                    model.restore_expansion(state);
                 }
                 Ok(Arc::new(model))
             };
@@ -707,6 +824,17 @@ async fn prepare_diff(
             }
         }
     };
+    let gap = match transition {
+        Transition::Gap(gap) => Some((
+            target
+                .as_ref()
+                .context("timeline gap file disappeared")?
+                .file
+                .clone(),
+            gap.expansion.clone(),
+        )),
+        _ => None,
+    };
     let (target, expanded) = match transition {
         Transition::Node(request, _, path) => {
             let target = target.or_else(|| {
@@ -722,7 +850,7 @@ async fn prepare_diff(
                 !matches!(request.action, NodeAction::SetExpansion { expanded: false }),
             )
         }
-        Transition::Control(_) | Transition::Refresh => (None, false),
+        Transition::Control(_) | Transition::Gap(_) | Transition::Refresh => (None, false),
     };
     let restore_files = if restoring {
         model
@@ -740,8 +868,7 @@ async fn prepare_diff(
     for key in restore_files.iter().chain(requested) {
         if let Some(prepared) = model
             .analyze_file(key, diff, syntax, WorkPriority::Visible)
-            .await
-        ?
+            .await?
         {
             analysis.push(prepared);
         }
@@ -762,6 +889,9 @@ async fn prepare_diff(
         }
         if let Some(target) = target {
             model.section(&target, expanded, limits)?;
+        }
+        if let Some((file, request)) = gap {
+            model.expand_gap(&file, &request)?;
         }
         Ok(model)
     })
@@ -885,7 +1015,11 @@ fn release_indexed_root(
         open.view
             .sections
             .replace_diff_branches(&mut open.view.transcript, changes)?;
-        open.diff.root.remove(root);
+        if let Some(retained) = open.diff.root.remove(root) {
+            open.diff
+                .folded
+                .insert(root.clone(), retained.model.expansion_state());
+        }
     }
     open.view.sections.set(
         &mut open.view.transcript,
@@ -898,7 +1032,9 @@ fn release_indexed_root(
             page: Some((request.rows, request.width.clone())),
         },
     )?;
-    open.view.apply_projection().map_err(crate::HarnessError::from)
+    open.view
+        .apply_projection()
+        .map_err(crate::HarnessError::from)
 }
 
 pub(super) fn captured_file_action(
@@ -914,9 +1050,7 @@ async fn worker<Value: Send + 'static>(
     bytes: usize,
     operation: impl FnOnce() -> Result<Value> + Send + 'static,
 ) -> Result<Value> {
-    let permit = pool
-        .reserve(WorkPriority::Visible, WorkBudget::new(bytes, None))
-        ?;
+    let permit = pool.reserve(WorkPriority::Visible, WorkBudget::new(bytes, None))?;
     let ticket = permit.ticket();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     permit.submit(move |_| {

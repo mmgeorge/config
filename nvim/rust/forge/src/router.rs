@@ -1,8 +1,8 @@
 use std::{path::PathBuf, sync::Arc};
 
+use crate::error::{Context, Result, ensure};
 use crate::rpc::{HostInitialize, InitializeSession, RevisionPage, RevisionRequest};
 use crate::runtime::repository_write::receipt;
-use crate::error::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_buffer::edit::RegionEdit;
 use forge_buffer::identity::DocumentId;
@@ -325,6 +325,10 @@ enum StatusRequest {
     SourceSection {
         input: forge_git_status::StatusInput,
     },
+    ExpandGap {
+        input: forge_git_status::StatusInput,
+        gap: forge_buffer::block::GapExpansion,
+    },
     OpenTarget {
         input: forge_git_status::StatusInput,
     },
@@ -618,10 +622,12 @@ impl HostRouter {
         sink: &MessageSender,
     ) -> Result<()> {
         {
-            let mut subscription = self
-                .status_events
-                .lock()
-                .map_err(|_| crate::HostError::LockPoisoned { owner: "Forge status subscription" })?;
+            let mut subscription =
+                self.status_events
+                    .lock()
+                    .map_err(|_| crate::HostError::LockPoisoned {
+                        owner: "Forge status subscription",
+                    })?;
             match &*subscription {
                 StatusSubscription::Idle { delivery_timing } => {
                     let updates = self.host.status.subscribe_updates();
@@ -885,9 +891,12 @@ impl HostRouter {
                         let path = path
                             .map(|path| {
                                 forge_git::identity::RepositoryPath::new(
-                                    STANDARD
-                                        .decode(path)
-                                        .map_err(|error| forge_git::GitError::external("comparison path is not valid base64", error))?,
+                                    STANDARD.decode(path).map_err(|error| {
+                                        forge_git::GitError::external(
+                                            "comparison path is not valid base64",
+                                            error,
+                                        )
+                                    })?,
                                 )
                             })
                             .transpose()?;
@@ -974,6 +983,10 @@ impl HostRouter {
                     StatusRequest::SourceSection { input } => Response::success(
                         request.id,
                         self.host.status.source_section(input).await?,
+                    )?,
+                    StatusRequest::ExpandGap { input, gap } => Response::success(
+                        request.id,
+                        self.host.status.expand_gap(input, gap).await?,
                     )?,
                     StatusRequest::OpenTarget { input } => {
                         Response::success(request.id, self.host.status.open_target(input).await?)?
@@ -1495,7 +1508,9 @@ impl HostRouter {
                 let opened_session = if services_only {
                     None
                 } else {
-                    response.decode_result::<OpenedSession>()?.map(|snapshot| snapshot.session.id)
+                    response
+                        .decode_result::<OpenedSession>()?
+                        .map(|snapshot| snapshot.session.id)
                 };
                 sink.send_response(response).await?;
                 if !reopening
@@ -1592,10 +1607,12 @@ impl HostRouter {
     pub(crate) fn finish_status_subscription(
         &self,
     ) -> Result<Option<tokio::task::JoinHandle<Result<()>>>> {
-        let mut subscription = self
-            .status_events
-            .lock()
-            .map_err(|_| crate::HostError::LockPoisoned { owner: "Forge status subscription" })?;
+        let mut subscription =
+            self.status_events
+                .lock()
+                .map_err(|_| crate::HostError::LockPoisoned {
+                    owner: "Forge status subscription",
+                })?;
         match std::mem::replace(&mut *subscription, StatusSubscription::Closed) {
             StatusSubscription::Active { stop, task } => {
                 // Preserve task collection when it completed before the stop signal.
@@ -1638,10 +1655,12 @@ impl HostRouter {
                 "Status exit log must be an absolute path"
             );
         }
-        let mut subscription = self
-            .status_events
-            .lock()
-            .map_err(|_| crate::HostError::LockPoisoned { owner: "Forge status subscription" })?;
+        let mut subscription =
+            self.status_events
+                .lock()
+                .map_err(|_| crate::HostError::LockPoisoned {
+                    owner: "Forge status subscription",
+                })?;
         let StatusSubscription::Idle { delivery_timing } = &mut *subscription else {
             crate::error::bail!("Status subscription already started");
         };

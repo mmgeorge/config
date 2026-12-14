@@ -150,6 +150,19 @@ fn patch_only_edit_round_trips_an_unavailable_semantic_view() {
         SavedDiffProjection::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
     let file = model.next_file().unwrap().to_owned();
     model.demand(&file, ChunkLimits::default()).unwrap();
+    let frame = model.render("edit").unwrap();
+    assert!(
+        frame
+            .block
+            .iter()
+            .all(|block| block.metadata.gaps.is_empty())
+    );
+    let invalid = forge_buffer::block::GapExpansion {
+        id: "missing".into(),
+        remaining: 29,
+        direction: forge_buffer::block::GapDirection::Up,
+    };
+    assert!(model.expand_gap(&file, &invalid).is_err());
     let formatted = rows(&model);
     assert!(formatted.contains("@@ -40 +50 @@\n    \"enabled\": true\n    \"enabled\": false"));
     model = model

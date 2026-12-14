@@ -18,6 +18,11 @@ Title and body edits are optional fields of the same route. Omitted fields stay 
 
 ## Review documents
 
+PR and commit gap controls address their retained file through the document's
+internal target map. The published control has no comment or viewed target.
+Splitting the bounding edits between Viewed and Unviewed removes their shared
+control. Expanding the remaining controls only updates the local projection.
+
 `forge-github-review` owns PR drafts, comments, threads, diffs and review submission. Its `ReviewService` holds at most 64 open PR documents and admits at most 32 asynchronous jobs, using the `GithubService` queue for every remote operation. Each `ReviewDocument` owns a `forge_buffer::edit::EditStore` of accepted field text and saved baselines. A region edit carries document, region, revision, and sequence identities, and a stale edit leaves the field unchanged. Document identities include a service UUID, so a request from an old host cannot reach a replacement host's document.
 
 Typing sends no request. `<C-s>` or `:w` captures the exact native field text as an immutable save, including CR characters and trailing empty rows. Confirmation advances only the submitted baseline, so text typed after the capture stays dirty. An unknown outcome holds later publication until `github.review.document.reconcile` reads remote truth, and a failed observation keeps the capture and offers retry through `gR`. Lua runs one active publication and keeps at most one queued explicit action.
