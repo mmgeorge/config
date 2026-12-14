@@ -173,6 +173,7 @@ struct OrderedThoughtRow<'question> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ThoughtRowKind {
+    Steer,
     Tool,
     Commentary,
     Boundary,
@@ -643,6 +644,7 @@ fn render_expanded_sections(
             )?;
             let kind = match &row.activity {
                 Activity::Tool(_) => ThoughtRowKind::Tool,
+                Activity::Steer(_) => ThoughtRowKind::Steer,
                 Activity::Text(text) => match text.kind {
                     activity::TextKind::Commentary => ThoughtRowKind::Commentary,
                     activity::TextKind::EarlierAnswer => ThoughtRowKind::Boundary,
@@ -849,7 +851,11 @@ fn render_activity(
         ThoughtRowKind::Commentary => ActivityPart::Commentary {
             has_activity: false,
         },
-        ThoughtRowKind::Tool => ActivityPart::Tools,
+        ThoughtRowKind::Tool
+        | ThoughtRowKind::Steer
+        | ThoughtRowKind::Group(ContentGroupKind::Instructions | ContentGroupKind::Skills) => {
+            ActivityPart::Activity
+        }
         ThoughtRowKind::Boundary => ActivityPart::Boundary,
         _ => ActivityPart::Event,
     }));

@@ -200,6 +200,68 @@ local function timeline_scene()
   return owner, window, input, take, reply
 end
 
+T["the first steer and its withdrawal publish with their matching transcript"] = function()
+  local owner, _, _, take, reply = timeline_scene()
+  local function snapshot(revision, preview)
+    local function row(id, text)
+      return { id = id, text = { text }, metadata = { target = {}, decoration = {}, editable_region = {} } }
+    end
+    local blocks = { row("commentary", "Reading files") }
+    local status = {}
+    if preview then
+      blocks[2] = row("steer:prompt", "Check the notes")
+      status[1] = row("harness:staging", "Check the notes")
+    end
+    return { document = owner.document, revision = revision, block = blocks },
+      { document = owner.document .. ":status", revision = revision, block = status }
+  end
+  reply(take("open"), { transcript = snapshot(0, false) })
+  wait_until(function() return owner.ready end, "transcript did not open")
+  local observed = {}
+  local publish = owner.status_view.publish
+  stub(owner.status_view, "publish", function(view, status)
+    observed[#observed + 1] = { status.revision, owner.transcript.revision }
+    publish(view, status)
+  end)
+  for revision = 1, 2 do
+    owner.sync()
+    local transcript, status = snapshot(revision, revision == 1)
+    reply(take("sync"), { snapshot = transcript, status = status })
+    wait_until(function() return not owner.syncing end, "steering update did not finish")
+  end
+  eq(observed, { { 1, 1 }, { 2, 2 } })
+end
+
+T["completed response anchors to the visible commentary steer and skips a pending preview"] = function()
+  local owner, window, input, take, reply = timeline_scene()
+  local function row(id, capture, kind, parent)
+    return { id = id, text = { id }, metadata = {
+      target = {}, decoration = {}, editable_region = {},
+      layout = { indent = parent and 4 or 2, marker = { text = "●", capture = capture } },
+      node = { id = id, kind = kind, parent = parent, display = "full", default_display = "full",
+        lifecycle = "settled", generation = 1, content_revision = 1, loaded_rows = 1, loaded_bytes = #id,
+        order = 0, more = false },
+    } }
+  end
+  reply(take("open"), { transcript = { document = owner.document, revision = 0, block = {} } })
+  wait_until(function() return owner.ready end, "transcript did not open")
+  vim.api.nvim_set_current_win(input)
+  local answer = row("answer", "ForgeHarnessResponse", "message")
+  answer.text = vim.fn["repeat"]({ "answer" }, vim.api.nvim_win_get_height(window) + 1)
+  owner.sync()
+  reply(take("sync"), { snapshot = { document = owner.document, revision = 1, block = {
+    row("original", "ForgeHarnessPrompt", "message"),
+    row("thinking", "ForgeHarnessThinking", "exchange"),
+    row("reading", "ForgeHarnessProgress", "thought"),
+    row("confirmed", "ForgeHarnessPrompt", "message", "reading"),
+    row("pending", "ForgeHarnessUnconfirmedPrompt", "message", "reading"),
+    answer,
+  } } })
+  wait_until(function() return not owner.syncing end, "response did not publish")
+  eq(vim.api.nvim_win_call(window, function() return vim.fn.winsaveview().topline end), 4)
+  eq(vim.api.nvim_get_current_win(), input)
+end
+
 T["timeline_gap_keys_wait_for_the_published_remaining_count"] = function()
   local owner, window, _, take, reply = timeline_scene()
   local function snapshot(revision)

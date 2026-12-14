@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::error::Result;
+use super::{TranscriptChange, TranscriptEntry};
+use crate::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
@@ -130,23 +131,19 @@ impl Staging {
         }
         additions.sort_unstable_by_key(|(order, _, _)| *order);
         if !removed.is_empty() {
-            let blocks = view
-                .transcript
-                .source_entry(owner)?
-                .block
-                .into_iter()
-                .filter(|block| !removed.contains(&block.id))
-                .cloned()
-                .collect::<Vec<_>>();
-            view.transcript
-                .replace_entries(vec![super::TranscriptEntry {
-                    id: owner.clone(),
-                    block: blocks,
-                }])?;
+            withdraw_previews(&mut view.transcript, owner, &removed)?;
         }
+        let document = &view.transcript.document;
+        let commentary = heading
+            .output
+            .as_ref()
+            .and_then(|output| document.block(&BlockId(output.clone())))
+            .filter(|block| super::is_progress(block));
         let width = view.transcript.views.profile().unwrap_or(&view.last_width);
-        let renderer = TranscriptRenderer::new(width)?;
-        let mut changes = Vec::new();
+        let mut previews = Vec::new();
+        let indent = if commentary.is_some() { 2 } else { 0 };
+        let renderer =
+            TranscriptRenderer::new(forge_buffer::width::LayoutWidth::from(width).inset(indent))?;
         for (_, id, text) in additions {
             let mut block = renderer.unconfirmed_prompt_with_access(
                 id,
@@ -154,17 +151,30 @@ impl Staging {
                 exchange.turn.last().and_then(|turn| turn.access_label()),
             )?;
             block.metadata.transcript_exchange = Some(owner.clone());
-            if let Some(node) = &mut block.metadata.node {
-                node.order = heading.next_order;
-                heading.next_order += 1;
-                block.metadata.content_node = Some(node.id.clone());
+            if commentary.is_some() {
+                crate::buffer::layout::nest_retained(std::slice::from_mut(&mut block), 2)?;
             }
             TranscriptRenderer::resolve_marker(&mut block)?;
             crate::buffer::message::prepare(&mut block, width)?;
-            changes.push(super::TranscriptChange::AppendBlock {
-                owner: owner.clone(),
-                block: Box::new(block),
-            });
+            previews.push(block);
+        }
+        let mut changes = Vec::new();
+        if let Some(parent) = commentary
+            && !previews.is_empty()
+        {
+            changes.push(append_previews(document, owner, parent, previews)?);
+        } else {
+            for mut block in previews {
+                if let Some(node) = &mut block.metadata.node {
+                    node.order = heading.next_order;
+                    heading.next_order += 1;
+                    block.metadata.content_node = Some(node.id.clone());
+                }
+                changes.push(TranscriptChange::AppendBlock {
+                    owner: owner.clone(),
+                    block: Box::new(block),
+                });
+            }
         }
         view.transcript.tool_layout(changes)?;
         view.transcript.combine_section_changes();
@@ -683,6 +693,104 @@ impl PresentedInput {
             failure_notice: error.map(str::to_owned),
             question_reply,
         }
+    }
+}
+
+/// A withdrawal can remove the last child or the entire body of a live fold.
+fn withdraw_previews(
+    transcript: &mut super::TranscriptDocument,
+    owner: &str,
+    removed: &HashSet<BlockId>,
+) -> Result<()> {
+    let mut blocks = transcript
+        .source_entry(owner)?
+        .block
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    if let Some(index) = blocks.iter().rposition(|block| {
+        super::is_progress(block)
+            && block
+                .metadata
+                .fold
+                .iter()
+                .any(|fold| removed.contains(&fold.end.block))
+    }) {
+        let (before, children) = blocks.split_at_mut(index + 1);
+        let parent = &mut before[index];
+        let end = children
+            .iter()
+            .rposition(|child| removed.contains(&child.id))
+            .and_then(|position| {
+                children[..position]
+                    .iter()
+                    .rfind(|child| !removed.contains(&child.id))
+            });
+        crate::buffer::projection::preview_fold(parent, end)?;
+    }
+    blocks.retain(|block| !removed.contains(&block.id));
+    crate::buffer::nodes::link(&mut blocks);
+    transcript.replace_entries(vec![TranscriptEntry {
+        id: owner.to_owned(),
+        block: blocks,
+    }])?;
+    Ok(())
+}
+
+/// Extend an existing commentary branch or promote the bare message to a fold.
+fn append_previews(
+    document: &forge_buffer::document::BufferDocument,
+    owner: &str,
+    parent: &BufferBlock,
+    mut previews: Vec<BufferBlock>,
+) -> Result<TranscriptChange> {
+    let node = parent
+        .metadata
+        .node
+        .as_ref()
+        .context("missing commentary node")?;
+    if let Some(fold) = parent.metadata.fold.iter().find(|fold| fold.id == node.id) {
+        let start = document
+            .block_index(&parent.id)
+            .context("missing commentary")?;
+        let end = document
+            .block_index(&fold.end.block)
+            .context("missing commentary tail")?;
+        let order = document
+            .blocks(document.revision(), start + 1..end + 1)?
+            .filter_map(|block| block.metadata.node.as_ref())
+            .filter(|child| child.parent.as_ref() == Some(&node.id))
+            .count();
+        for (offset, preview) in previews.iter_mut().enumerate() {
+            if let Some(child) = &mut preview.metadata.node {
+                child.parent = Some(node.id.clone());
+                child.order = order + offset;
+                preview.metadata.content_node = Some(child.id.clone());
+            }
+        }
+        Ok(TranscriptChange::AppendFoldChild {
+            owner: owner.to_owned(),
+            anchor: fold.end.block.clone(),
+            parent: vec![parent.id.clone()],
+            block: previews,
+        })
+    } else {
+        let mut first = parent.clone();
+        crate::buffer::projection::preview_fold(&mut first, previews.last())?;
+        previews.insert(0, first);
+        crate::buffer::nodes::link(&mut previews);
+        previews[0]
+            .metadata
+            .node
+            .as_mut()
+            .expect("live commentary")
+            .order = node.order;
+        Ok(TranscriptChange::ReplaceFoldLeaf {
+            owner: owner.to_owned(),
+            anchor: parent.id.clone(),
+            parent: Vec::new(),
+            block: previews,
+        })
     }
 }
 

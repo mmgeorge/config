@@ -163,6 +163,29 @@ fn expanded_history_interleaves_steers_and_refreshes_revised_rows() -> Result<()
     Ok(())
 }
 
+/// The indexed reader must keep the trailing steer under commentary without a later tool.
+#[test]
+fn saved_commentary_owns_its_trailing_steer() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    store.connection.execute_batch(
+        "UPDATE exchange_text SET kind = 0, turn_id = 11, display_at_ms = 14 WHERE id = 3;
+         UPDATE steer SET display_at_ms = 15 WHERE id = 9;",
+    )?;
+    let entry = expanded(&store, "session")?.context("missing saved exchange")?;
+    let node = |label: &str| {
+        entry
+            .entry
+            .block
+            .iter()
+            .find(|block| block.text.rows().any(|row| row.contains(label)))
+            .and_then(|block| block.metadata.node.as_ref())
+    };
+    let commentary = node("earlier answer").context("missing saved commentary")?;
+    let steer = node("Steer later").context("missing saved steer")?;
+    assert_eq!(steer.parent.as_ref(), Some(&commentary.id));
+    Ok(())
+}
+
 /// A saved action must retain its original address even after the live plan advances.
 #[test]
 fn expanded_history_preserves_local_action_targets() -> Result<()> {

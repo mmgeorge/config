@@ -1435,8 +1435,9 @@ Expand a failed Copilot tool to see the error it reported, even when it returned
 **Thinking** stays closed unless you open it. The latest assistant message
 streams below **Checks** as soon as it has visible text. A pulsing dot marks
 commentary. Expand **Tools** or **Edits** underneath it to inspect that update.
-Instruction loads, skill reads and your steers also appear here as they arrive.
-If you send several steers, each gets its own prompt row. The next assistant
+Instruction loads, skill reads and your steers appear under the current
+commentary as they arrive. Each pending steer also appears in the status
+area until the provider reads it. The next assistant
 message replaces this whole group when its first visible text arrives. Expand
 **Thinking** to see earlier activity and confirmed steers.
 Reopening a canceled exchange with no completed answer leaves

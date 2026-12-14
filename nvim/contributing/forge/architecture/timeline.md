@@ -651,15 +651,15 @@ When root collection pauses the clock, the timeline updates the existing
 entry's clock and cleanup state by address. The transcript refreshes its
 heading in place when the paused clock leaves the fold layout unchanged.
 
-An exchange owns an ordered `ExchangeEntry` list of commentary, steering, responses, and typed event references. Commentary owns its tool records, reported file changes, and completed check runs. `ExchangeLayout::new` exposes unconfirmed input below the settled heading because it has no confirmed position in the provider's activity. A confirmed steer starts a new tool group. The commentary fold includes the steer and subsequent groups through the last activity it owns. A question or new commentary starts a separate branch. Events after the last group stay visible as siblings. The projection emits one "Considering initial steps" heading for activity before the first commentary and omits groups whose visible activity is empty.
+An exchange owns an ordered `ExchangeEntry` list of commentary, steering, responses, and typed event references. Commentary owns its tool records, reported file changes, completed check runs, instruction and skill reads, and steers. `ExchangeLayout::new` exposes unconfirmed input below the settled heading because it has no confirmed position in the provider's activity. A confirmed steer starts a new tool group. Live and saved commentary folds extend through the last owned activity, even when a read or steer ends the group. A question or new commentary starts a separate branch. The projection emits one "Considering initial steps" heading for activity before the first commentary and omits groups whose visible activity is empty.
 
 The transcript omits assistant responses whose message state is `Interrupted`, while durable history retains their text and outcome. `Exchange::displays_node` applies this rule to live rendering and reopened documents. Each exchange indexes a reference to its latest eligible response. The reference can point to a streaming message as soon as visible text arrives. Earlier answers appear as commentary, and ordinary check continuations retain the previous response until a newer one qualifies. Committing a restart clears the selected response and retires answers through the replaced turn. Completed answers from those turns remain in the activity fold. The restart-pause writer records that retirement with the saved messages, and closing the exchange writes the current selection to the summary. When the selected answer changes, the timeline updates both messages' placement. Codex abandons a draft it was streaming when a steer arrives and never records it in the conversation, so that draft ends `Interrupted` and leaves the transcript when the steer is delivered, not when the turn settles: Codex reports the steer as a new `userMessage` item and stops streaming the draft without completing it, so `CodexNormalization::abandon_streaming_drafts` finishes every open agent message of that turn as `Interrupted` on the steer's `item/started` and ignores late deltas for those items; Claude Code finishes the draft before it reads the steer, so the draft stays as commentary. The rule reads the message's role, so the role must be settled when the turn ends: Codex and Copilot carry the phase from the item's start, and Claude Code and ACP, which classify late, mark the last pending prose as the response at every turn end, interrupted or not ([Messages](providers.md#messages)). A turn the host settles receives no such event. Stop uses the provider's native interrupt and commits the exchange as `Cancelled` when it settles. Failure finalization settles turns whose terminal event cleanup dropped, and recovery settles the turns of a host that exited. `Turn::finish` therefore applies the adapters' rule to prose still streaming without a role when it settles a running turn: the last such message becomes the response, earlier ones become commentary, and all of them end `Interrupted`. Prose the adapter completed or classified keeps what the adapter reported, and the adapter's own late classification of the same message is an accepted replay. Before this rule the interrupted reply of a stopped Claude Code or Antigravity turn kept no role and stayed under the `Cancelled` heading, cut off mid-word, while Codex and Copilot replies left the transcript. Interrupted commentary and reasoning stay in the transcript.
 
 Thinking defaults to closed. The live output appears after Checks.
 `ExchangeLayout` splits the running root at the latest visible assistant message.
 The live portion includes the activity that follows it up to a separate branch,
-including trailing reads and steers beyond the last tool group. The commentary
-fold still ends at its last activity, so trailing rows align with the message.
+including trailing reads and steers beyond the last tool group. These rows
+nest under commentary and remain siblings after a standalone response.
 The same builder uses the original node identities inside and outside Thinking.
 Tools and Edits default to closed. Neovim cycles the progress dot between white
 and gray on the shared render loop. The next message replaces the entire live
@@ -1044,8 +1044,10 @@ steer there while the exchange is open and the provider has yet to confirm
 consumption. This covers the gap after Ctrl-I when the interrupted invocation
 can no longer echo and the replacement has yet to start.
 
-At document flush, `Staging` appends pending steers to the running root in
-submission order. Each preview uses the input's prompt ID and the unconfirmed
+At document flush, `Staging` appends pending steers in submission order. The
+first preview can open a commentary fold, and later previews extend it.
+With no current commentary the preview stays at the root. Each preview
+uses the input's prompt ID and the unconfirmed
 marker so response navigation waits for consumption. The open view remembers
 which assistant message each preview followed. On confirmation, the exchange
 supplies the prompt with the same ID. A late echo stays inside Thinking if
@@ -1057,11 +1059,12 @@ from the returned drafts. Rust reports interrupt availability with the document.
 Steers already claimed by a replacement stay visible in status while the
 replacement starts. The hint reflects steers still available to claim.
 
-Lua validates each status snapshot in a hidden buffer. When a sync changes
-previously visible staging, the split keeps its old rows and interrupt hint
-through transcript preparation. The editor commits the matching transcript
-revision, status, hint and split geometry in one callback before revealing
-the response. Unrelated labels can still advance during a large reflow.
+Lua validates each status snapshot in a hidden buffer. The split keeps its
+previous rows and interrupt hint through transcript preparation, including
+when the first steer arrives. After preparing the first patch or snapshot,
+the editor commits the remaining patches, status, hint and split geometry
+without yielding before revealing the response. Status-only updates publish
+as soon as their snapshot is ready.
 If either document fails to apply, the editor requests both snapshots by
 opening the same document and view again. The host reuses the live owner.
 

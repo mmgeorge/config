@@ -408,13 +408,34 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
             .flat_map(|block| block.text.rows())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            top.ends_with(&format!(
-                "{item}\n≡ Loaded 2 instructions\n● Explain {item}"
-            )),
-            "{top}"
-        );
-        if role == AgentMessageRole::Response {
+        if role == AgentMessageRole::Commentary {
+            let owner = projected
+                .entry
+                .block
+                .iter()
+                .find(|block| block.text.rows().any(|row| row.contains(item)))
+                .and_then(|block| block.metadata.node.as_ref())
+                .unwrap();
+            for label in ["Loaded 2 instructions", "Explain update"] {
+                let row = projected
+                    .entry
+                    .block
+                    .iter()
+                    .find(|block| block.text.rows().any(|row| row.contains(label)))
+                    .unwrap();
+                assert_eq!(
+                    row.metadata.node.as_ref().unwrap().parent.as_ref(),
+                    Some(&owner.id)
+                );
+                assert_eq!(row.metadata.layout.as_ref().unwrap().indent, 4);
+            }
+        } else {
+            assert!(
+                top.ends_with(&format!(
+                    "{item}\n≡ Loaded 2 instructions\n● Explain {item}"
+                )),
+                "{top}"
+            );
             assert!(!top.contains("Explain update"), "{top}");
             assert_eq!(
                 transcript_text(&projected)

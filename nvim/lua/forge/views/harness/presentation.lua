@@ -13,13 +13,6 @@ local exchange_preview_namespace = vim.api.nvim_create_namespace("forge.harness.
 ---@field show fun(exchange_id: string?, height: integer)
 ---@field close fun()
 
----Only a change to previously visible staging can withdraw a row from the split.
-local function staging(snapshot)
-  for _, block in ipairs(snapshot and snapshot.block or {}) do
-    if block.id == "harness:staging" then return block end
-  end
-end
-
 -- A displayed transcript synchronizes on every wake: the host's output window already paces
 -- streamed text, and one request in flight absorbs the wakes that arrive during it. A timer here
 -- only added latency, and on Windows a sub-tick delay rounds up to a whole 15.6 ms tick.
@@ -364,6 +357,8 @@ function M.open(options, callback)
       return
     end
     owner.applying = true
+    owner.status_view:prepare(opened.status, guard(function(prepared)
+    if not prepared then reject_open("Harness status could not be adopted") return end
     replica.apply_async(owner.transcript, opened.transcript, alive, guard(function(transcript)
     if startup then startup.mark("document.apply.end", { result = transcript.kind }) end
     owner.applying = false
@@ -373,8 +368,7 @@ function M.open(options, callback)
       return
     end
     owner.can_interrupt_steering = opened.can_interrupt_steering == true
-    owner.status_view:apply(opened.status, guard(function(applied)
-    if not applied then reject_open("Harness status could not be adopted") return end
+    owner.status_view:publish(opened.status)
     owner.ready = true
     owner.status_view:schedule_refresh(opened.activity_due_in_ms)
     response_reveal:publish(owner.transcript, owner.views, true)
@@ -698,19 +692,12 @@ function M.open(options, callback)
           complete()
           return
         end
-        -- A label or an unchanged staging block can draw during transcript preparation.
-        -- A withdrawn row belongs to the final revision of this sync. Keep the old status
-        -- and hint live until the transcript commit, including across cooperative yields.
-        local previous = staging(owner.status_view.snapshot)
-        local transfer = recovering or (previous and (hint_changed or not vim.deep_equal(previous, staging(result.status))))
-        if not transfer then publish_status() end
-        if transfer and sync_started then transfer_timing = {} end
+        -- A sync carries one status snapshot for the final transcript revision. Prepare
+        -- the first edit cooperatively, then commit the rest before the next redraw.
+        if sync_started and owner.status_view.snapshot.revision ~= result.status.revision then transfer_timing = {} end
         local update = snapshot or patches[1]
-        if not snapshot and not transfer and #patches > 1 then update = { patch = patches } end
         replica.apply_async(owner.transcript, update, alive, guard(function(applied)
-          -- Only the final revision has matching status. A catch-up containing a transfer
-          -- must not redraw between its first visible edit and that final revision.
-          if transfer and not snapshot then
+          if not snapshot then
             for index = 2, #patches do
               if applied.kind ~= "Applied" then break end
               applied = replica.apply_patch(owner.transcript, patches[index])
@@ -719,7 +706,7 @@ function M.open(options, callback)
           local timing = transfer_timing
           transfer_timing = nil
           if applied.kind ~= "Applied" then recover() return end
-          if transfer then publish_status() end
+          publish_status()
           if timing and timing.commit then
             local finished = perf.now()
             perf.event("harness", "ui.staging_commit", {

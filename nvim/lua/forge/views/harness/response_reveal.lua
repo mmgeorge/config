@@ -48,6 +48,13 @@ local function exchange_range(sequence, reveal)
   return sequence:count() - 1, nil
 end
 
+local function follows_output(document, parent)
+  if not parent or parent == vim.NIL then return true end
+  local block = document.block[document.node_owner[parent] or parent]
+  local node = block and block.metadata.node
+  return node and node ~= vim.NIL and node.kind == "thought" and (not node.parent or node.parent == vim.NIL)
+end
+
 ---Follow live progress from the composer and reveal completed exchanges outside transcript focus.
 ---@param document table Committed native transcript replica.
 ---@param views table<integer, table> Attached transcript windows.
@@ -69,8 +76,13 @@ function Reveal:publish(document, views, reset, handoff)
     -- content owner gives its parent even when the block has no node of its own.
     local parent = metadata.content_node
     if node then parent = node.parent end
-    if not parent or parent == vim.NIL then
-      local marker = metadata.layout and metadata.layout ~= vim.NIL and metadata.layout.marker
+    local marker = metadata.layout and metadata.layout ~= vim.NIL and metadata.layout.marker
+    if not exchange and not prompt_row and marker and marker ~= vim.NIL
+      and marker.capture == "ForgeHarnessPrompt" and follows_output(document, parent) then
+      -- A visible steer can be a child of live commentary. Ignore pending previews.
+      local _, row = document.sequence:position(block.id)
+      prompt_row = row
+    elseif not parent or parent == vim.NIL then
       if node and node.kind == "exchange" then
         if exchange then break end
         exchange, settled = node.id, node.lifecycle == "settled"
@@ -80,12 +92,6 @@ function Reveal:publish(document, views, reset, handoff)
         if document.show_exchange_timestamps and not prompt_row and metadata.exchange_opened_at_ms then prompt_fill = 1 end
         prompt_row = prompt_row or row
         break
-      elseif not exchange and not prompt_row and marker and marker ~= vim.NIL
-        and marker.capture == "ForgeHarnessPrompt" then
-        -- Steering consumed mid-exchange starts the reply the reader is waiting for, so the
-        -- newest steering row, not the exchange's original prompt, anchors the reveal.
-        local _, row = document.sequence:position(block.id)
-        prompt_row = row
       elseif not exchange and not prompt_row and marker and marker ~= vim.NIL
         and marker.capture == "ForgeHarnessResponse" and (not node or node.kind == "message") then
         local _, row = document.sequence:position(block.id)

@@ -566,7 +566,7 @@ pub(crate) const INITIAL_COMMENTARY: &str = "Considering initial steps";
 
 pub(crate) enum ActivityPart {
     Commentary { has_activity: bool },
-    Tools,
+    Activity,
     Event,
     Boundary,
 }
@@ -585,7 +585,7 @@ impl ActivityPart {
                         has_activity: thought.has_activity(),
                     }
                 } else {
-                    Self::Tools
+                    Self::Activity
                 }
             }
             EntryPart::Event(nodes)
@@ -601,13 +601,27 @@ impl ActivityPart {
             {
                 Self::Boundary
             }
+            EntryPart::Event(nodes)
+                if nodes.iter().any(|node| match node {
+                    ExchangeNode::InstructionRead { .. } | ExchangeNode::SkillRead { .. } => true,
+                    ExchangeNode::ExchangeInput { prompt } => matches!(
+                        prompt.intent,
+                        InputIntent::User {
+                            content: crate::input::UserInputContent::UserText { .. }
+                        }
+                    ),
+                    _ => false,
+                }) =>
+            {
+                Self::Activity
+            }
             EntryPart::Event(_) => Self::Event,
         }
     }
 }
 
 /// Steers split tool groups but keep the last commentary as their owner.
-/// Stop each fold at its last activity so trailing events stay independent.
+/// Reads and steers belong to the commentary even before another tool starts.
 pub(crate) fn commentary_sections(
     parts: impl Iterator<Item = ActivityPart>,
 ) -> Vec<std::ops::RangeInclusive<usize>> {
@@ -625,7 +639,7 @@ pub(crate) fn commentary_sections(
                     last_activity = has_activity.then_some(index);
                 }
             }
-            ActivityPart::Tools => last_activity = Some(index),
+            ActivityPart::Activity => last_activity = Some(index),
             ActivityPart::Event => {}
         }
     }
@@ -2694,28 +2708,30 @@ impl<'profile> TimelineRenderer<'profile> {
                         .peek()
                         .is_some_and(|span| *span.start() == position)
                     {
-                        active = Some((self.begin_section(2), &thought.id));
+                        active = Some((self.begin_section(2), &thought.id, false));
+                    }
+                    if let Some((_, _, live)) = &mut active {
+                        *live = thought.tools.live || thought.writes.live;
                     }
                     self.commentary_activity(section, thought)?;
-                    if sections.next_if(|span| *span.end() == position).is_some()
-                        && let Some((fold, id)) = active.take()
-                    {
-                        let live = thought.tools.live || thought.writes.live;
-                        if live
-                            && let Some(heading) =
-                                self.exchange_headings.get_mut(section.id().as_ref())
-                        {
-                            heading.clock_sensitive_fold = true;
-                        }
-                        let node = self.finish_section(fold, id, !live);
-                        node.kind = NodeKind::Thought;
-                        node.lifecycle = if live {
-                            NodeLifecycle::Live
-                        } else {
-                            NodeLifecycle::Settled
-                        };
-                    }
                 }
+            }
+            if sections.next_if(|span| *span.end() == position).is_some()
+                && let Some((fold, id, live)) = active.take()
+            {
+                self.content_nodes(section, agents, depth, &pending, questions)?;
+                pending.clear();
+                if live && let Some(heading) = self.exchange_headings.get_mut(section.id().as_ref())
+                {
+                    heading.clock_sensitive_fold = true;
+                }
+                let node = self.finish_section(fold, id, !live);
+                node.kind = NodeKind::Thought;
+                node.lifecycle = if live {
+                    NodeLifecycle::Live
+                } else {
+                    NodeLifecycle::Settled
+                };
             }
         }
         self.content_nodes(section, agents, depth, &pending, questions)
@@ -3787,6 +3803,23 @@ pub(crate) fn activity_literal(
     let mut block = renderer.literal(id, text, 2)?;
     TranscriptRenderer::heading_marker(&mut block, "Normal");
     Ok(block)
+}
+
+/// Keep a preview inside the live commentary even when it is the first or last child.
+pub(super) fn preview_fold(heading: &mut BufferBlock, last: Option<&BufferBlock>) -> Result<()> {
+    let id = heading.id.0.clone();
+    heading.metadata.fold.retain(|fold| fold.id.0 != id);
+    if let Some(last) = last {
+        fold_heading(
+            heading,
+            &id,
+            false,
+            NodeKind::Thought,
+            Some(block_end(last)),
+        );
+        mark_progress(heading)?;
+    }
+    Ok(())
 }
 
 pub(super) fn mark_progress(block: &mut BufferBlock) -> Result<()> {
