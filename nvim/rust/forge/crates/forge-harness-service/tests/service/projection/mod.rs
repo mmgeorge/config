@@ -15,6 +15,105 @@ use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestProm
 use forge_test::provider::step::barrier;
 pub(super) use transcript::{Transcript, text};
 
+/// A role reported for an earlier message must never pin the live output.
+#[tokio::test]
+async fn newest_prose_replaces_an_earlier_answer_before_classification() -> Result<()> {
+    use forge_test::provider::step::{commentary, read_file, response};
+    let mut test = forge_test::Test::new().await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let observed = |label: &str| TestPromptStep::Todos {
+        todos: vec![Todo {
+            text: label.into(),
+            status: TodoStatus::Completed,
+        }],
+    };
+    test.provider()
+        .turn([
+            response("Earlier answer"),
+            commentary("Checking again"),
+            read_file("notes.txt"),
+            observed("Read notes"),
+            barrier("read"),
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "next".into(),
+                text: "New".into(),
+            },
+            TestPromptStep::MessageDelta {
+                item: "next".into(),
+                text: " text".into(),
+            },
+            observed("Draft arrived"),
+            barrier("draft"),
+            TestPromptStep::MessageCompletion {
+                item: "next".into(),
+                content: TestMessageContent::Response,
+            },
+        ])
+        .await?;
+    let submission = test.submit("Review notes").await?;
+    for (hold, label, expected, hidden) in [
+        ("read", "Read notes", "Checking again", "Earlier answer"),
+        ("draft", "Draft arrived", "New text", "Checking again"),
+    ] {
+        test.client.wait(&test.session, hold).await?;
+        let revision = transcript.snapshot().await?.revision;
+        while !text(&transcript.sync(revision).await?.status).contains(label) {
+            tokio::task::yield_now().await;
+        }
+        let visible = text(&transcript.snapshot().await?);
+        assert!(
+            visible.contains(expected) && !visible.contains(hidden),
+            "{visible}"
+        );
+        assert_eq!(visible.contains("Tools ·"), hold == "read", "{visible}");
+        test.client.release(&test.session, hold).await?;
+    }
+    test.settled(&submission).await?;
+    transcript.reopen().await?;
+    let saved = text(&transcript.snapshot().await?);
+    assert!(
+        saved.contains("New text") && !saved.contains("Earlier answer"),
+        "{saved}"
+    );
+    test.shutdown().await
+}
+
+/// A canceled draft must not reappear as a saved answer.
+#[tokio::test]
+async fn reopened_cancellation_has_no_live_output() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    test.provider()
+        .turn([
+            forge_test::provider::step::commentary("Reading notes"),
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "draft".into(),
+                text: "Unfinished reply".into(),
+            },
+            barrier("draft"),
+        ])
+        .await?;
+    let submission = test.submit("Review notes").await?;
+    test.client.wait(&test.session, "draft").await?;
+    while !text(&transcript.snapshot().await?).contains("Unfinished reply") {
+        tokio::task::yield_now().await;
+    }
+    test.client.stop(&test.session, "cancel-draft").await?;
+    assert_eq!(
+        test.settled(&submission).await?.state(),
+        forge_harness::exchange::ExchangeState::Cancelled
+    );
+    transcript.reopen().await?;
+    let saved = text(&transcript.snapshot().await?);
+    assert!(
+        saved.contains("Review notes")
+            && !saved.contains("Unfinished reply")
+            && !saved.contains("Reading notes"),
+        "{saved}"
+    );
+    test.shutdown().await
+}
+
 #[tokio::test]
 async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Result<()> {
     let mut test = forge_test::Test::new().await?;

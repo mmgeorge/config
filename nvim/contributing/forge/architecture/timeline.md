@@ -286,26 +286,14 @@ The exchange reducer supplies accepted message starts, appends, classifications,
 and completions to the projection by native turn and item identity. The
 projection installs the affected record in place. An append checks its prior
 byte offset and sequence before adding text. The renderer updates an existing
-prose block directly. When a running turn has a vacant answer slot at the
-end of its entry or active follow-up section, its first visible response can
-fill that slot with one indexed block insertion. If the current activity has
-one Thought with a completed Tools group, the answer also settles those
-folds without projecting earlier sections. The first visible commentary can
-also take the vacant response slot. While the provider has yet to classify
-streaming prose, the same slot shows it as a message so Markdown fragments
-can update independently.
-The insert keeps preceding nested tool folds at their original endpoints.
-When the provider classifies the entry-tail message as the first response,
-the same block takes the response slot and leaves the activity fold. The
-activity's fold ends at its remaining last child or disappears when it has
-no children. The response becomes visible even when the old activity was
-closed.
-The loaded transcript adds the same block with its fold state and syntax
-ownership. Classifying a stationary activity-tail leaf as commentary keeps
-its node identity, refreshes its owned actions and syntax, and moves the
-activity fold endpoint if normalization changes the row count. The host
-uses this path when no earlier fold depends on which Thought is current.
-Other visibility or role changes reproject the containing entry.
+prose block directly. The latest visible assistant message occupies the live
+output slot, including prose the provider has yet to classify. Its first text
+can fill a vacant slot with one indexed block insertion. If a completed Tools
+group was current, the insertion also settles its folds. Subsequent deltas
+update the same message. When another message starts, the layout keeps the
+earlier text in Thinking. A change of role can change the marker, formatting
+and activity ownership without promoting a message out of a fold.
+Markdown fragments update independently until the complete message replaces them.
 Hidden message changes leave the visible revision intact unless they change
 the status row.
 
@@ -590,9 +578,11 @@ The live owner holds any editable draft returned after failure. A retry sends
 a new attempt under explicit user authority. After a host restart, the user
 can recall authored text and paths to make a new submission.
 
-Each conversation exchange has one opening prompt, a Thinking section that owns
-its commentary, and one optional response. Only the response slot emits an answer
-row. Commentary received after the answer still belongs inside Thinking.
+Each conversation exchange has an opening prompt, a Thinking section and a
+single output slot. While Main is running, the newest visible assistant prose
+wins in transcript order, even when an earlier message was classified as an
+answer. The saved summary supplies the completed response on reload. Without
+one, a canceled exchange has no output in the slot.
 
 When assistant prose starts or the provider classifies it as an answer, Harness
 captures the IDs of tool checks whose complete result has yet to reach the exchange. The message
@@ -656,7 +646,7 @@ An exchange owns an ordered `ExchangeEntry` list of commentary, steering, respon
 
 The transcript omits assistant responses whose message state is `Interrupted`, while durable history retains their text and outcome. `Exchange::displays_node` applies this rule to live rendering and reopened documents. Each exchange indexes a reference to its latest eligible response. The reference can point to a streaming message as soon as visible text arrives. Earlier answers appear as commentary, and ordinary check continuations retain the previous response until a newer one qualifies. Committing a restart clears the selected response and retires answers through the replaced turn. Completed answers from those turns remain in the activity fold. The restart-pause writer records that retirement with the saved messages, and closing the exchange writes the current selection to the summary. When the selected answer changes, the timeline updates both messages' placement. Codex abandons a draft it was streaming when a steer arrives and never records it in the conversation, so that draft ends `Interrupted` and leaves the transcript when the steer is delivered, not when the turn settles: Codex reports the steer as a new `userMessage` item and stops streaming the draft without completing it, so `CodexNormalization::abandon_streaming_drafts` finishes every open agent message of that turn as `Interrupted` on the steer's `item/started` and ignores late deltas for those items; Claude Code finishes the draft before it reads the steer, so the draft stays as commentary. The rule reads the message's role, so the role must be settled when the turn ends: Codex and Copilot carry the phase from the item's start, and Claude Code and ACP, which classify late, mark the last pending prose as the response at every turn end, interrupted or not ([Messages](providers.md#messages)). A turn the host settles receives no such event. Stop uses the provider's native interrupt and commits the exchange as `Cancelled` when it settles. Failure finalization settles turns whose terminal event cleanup dropped, and recovery settles the turns of a host that exited. `Turn::finish` therefore applies the adapters' rule to prose still streaming without a role when it settles a running turn: the last such message becomes the response, earlier ones become commentary, and all of them end `Interrupted`. Prose the adapter completed or classified keeps what the adapter reported, and the adapter's own late classification of the same message is an accepted replay. Before this rule the interrupted reply of a stopped Claude Code or Antigravity turn kept no role and stayed under the `Cancelled` heading, cut off mid-word, while Codex and Copilot replies left the transcript. Interrupted commentary and reasoning stay in the transcript.
 
-Thinking defaults to closed. While Main runs without a selected answer, the layout moves the latest authored commentary and its activity into the response slot after Checks. The same builder renders both placements with the original node identities. Tools and Edits default to closed. Neovim cycles the progress dot between white and gray on the shared render loop. A newer update or the first visible answer replaces that block and returns its contents to Thinking.
+Thinking defaults to closed. The live output appears after Checks. The same builder uses the original node identities for commentary and its activity in both locations. Tools and Edits default to closed. Neovim cycles the progress dot between white and gray on the shared render loop. The next message replaces the previous output as soon as it has visible text.
 
 The Tools heading reads `Tools · successful/total`, followed by a parenthesized denied count when nonzero, then elapsed time. Only successfully completed calls enter the numerator; running, denied, cancelled, interrupted, and failed calls remain in the total. Opening the group shows individual tool headings; opening a tool reveals its output. This includes the synthetic "Considering initial steps" commentary. Commentary settles and folds when its activity is no longer live, and live expansion overrides clear at that transition. A Tools group is folded whether live or settled, so `NodeMap::register` keeps a reader's choice to open it when it settles; clearing it refolded a group opened just before its calls finished. The Thought heading's `successful/total tools · (N denied) · duration` and the group heading share `tool_tally_label` and count through `ToolCounter::of`, so they cannot disagree. Each tool row's duration column shows milliseconds below one second (`92ms`), as the headings do, and completed whole seconds up to one minute. From one minute, elapsed labels show completed tenths of minutes, hours, or days (150 seconds reads as `2.5m`). A call that never executed, including every denied call, shows `—` on every provider, and its group and heading durations leave it out, because a provider that announces a call before its approval would otherwise report the wait as execution. A tool row that did not succeed shows one outcome line, preferring the host's own decision: `Failed: timed out after …` for a tool deadline, the approval's actor and reason for a denial (`Denied by Harness policy: …`, `Rejected by user: …`), `Cancelled by you; the turn stopped.` for a call whose approval the user cancelled, and `Interrupted before it finished.` for a call stopped mid-run. `ToolOutputView` carries that line and the row's marker state, so opening a tool after it ended renders them without re-projecting the entry. In an Edits group, a change refused by policy counts as denied, not unsuccessful. The final response stays outside the fold. Liveness requires a running execution clock, not merely an unfinished exchange: `Exchange::content` settles the newest group once the exchange parks, finalizes, or pauses for restart. A stop is the exception: its collection pauses the clock as well, but the newest group stays live while `Exchange::collection` is set, because the stop changes the rows in place and the exchange settles moments later; folding the group at the stop's first frame moved every row below it. Lifecycle metadata remains independent of the heading text.
 

@@ -14,37 +14,41 @@ pub(super) struct ExchangeLayout<'exchange> {
     pub results: Vec<&'exchange ExchangeNode>,
     pub thinking: crate::exchange::ExchangeContentView<'exchange>,
     pub checks: Vec<&'exchange crate::checks::CheckRun>,
-    pub response: Option<(&'exchange ExchangeNode, &'exchange crate::turn::Message)>,
+    pub output: Option<(&'exchange ExchangeNode, &'exchange crate::turn::Message)>,
     /// User steering that a settled exchange draws below its folded heading.
     pub steering: Vec<&'exchange ExchangeNode>,
 }
 
-/// Providers can stream prose before identifying it as commentary or the answer.
-pub(super) fn is_unclassified_stream(message: &crate::turn::Message) -> bool {
-    message.kind().is_assistant_prose()
-        && message.delivery() == MessageDelivery::Unknown
-        && message.state() == crate::turn::MessageState::Streaming
+/// Keep partial messages visible while the provider is producing output.
+pub(super) fn streams_output(section: ConversationSection<'_>) -> bool {
+    section.state() == crate::exchange::ExchangeState::Running && section.collection().is_none()
+}
+
+/// Style the selected output without using its classification to decide visibility.
+pub(super) fn output_role(message: &crate::turn::Message) -> super::projection::MarkdownRole {
+    use super::projection::MarkdownRole;
+    match message.delivery() {
+        MessageDelivery::Unknown => MarkdownRole::Message,
+        MessageDelivery::Commentary => MarkdownRole::Commentary,
+        MessageDelivery::Final => MarkdownRole::Response,
+    }
 }
 
 impl<'exchange> ExchangeLayout<'exchange> {
-    /// Move the latest authored commentary and its owned activity into the response slot.
-    pub(super) fn take_progress(
-        &mut self,
-        section: ConversationSection<'exchange>,
-    ) -> Vec<crate::exchange::EntryPart<'exchange>> {
+    /// Partition the selected output's tool and edit groups at the same boundaries as Thinking.
+    pub(super) fn output_activity(&mut self) -> Vec<crate::exchange::EntryPart<'exchange>> {
         use super::projection::{ActivityPart, commentary_sections};
         use crate::exchange::EntryPart;
 
+        let Some((node, _)) = self.output else {
+            return Vec::new();
+        };
         let content = &mut self.thinking;
-        let Some(start) = content.part.iter().rposition(|part| match part {
-            EntryPart::Commentary(index) => content.commentary[*index].message.is_some(),
-            EntryPart::Event(nodes) => matches!(nodes.as_slice(), [node] if section.exchange.message_for_node(node).is_some_and(is_unclassified_stream)),
+        let Some(start) = content.part.iter().rposition(|part| {
+            matches!(part, EntryPart::Commentary(index) if content.commentary[*index].id == node.id())
         }) else {
             return Vec::new();
         };
-        if matches!(content.part[start], EntryPart::Event(_)) {
-            return vec![content.part.remove(start)];
-        }
         let parts = content.part[start..]
             .iter()
             .map(|part| ActivityPart::resident(content, part));
@@ -59,7 +63,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
     /// response's turn ended, such as a revision the user accepted between two turns, is not a
     /// result of that turn and keeps its place after the response.
     /// Question clarifications retain their branch ownership. Missing turn or message references fail.
-    pub fn new(section: ConversationSection<'exchange>) -> Result<Self> {
+    pub fn new(section: ConversationSection<'exchange>, depth: usize) -> Result<Self> {
         let exchange = section.exchange;
         let nodes = section.nodes().collect::<Vec<_>>();
         let questions = QuestionHistory::scoped(section, &nodes);
@@ -75,6 +79,16 @@ impl<'exchange> ExchangeLayout<'exchange> {
         let answer = section.response_where(|node| {
             !questions.nested.contains(node.id()) && exchange.displays_node(node)
         });
+        let output = if depth == 0 && streams_output(section) {
+            nodes.iter().rev().find_map(|&node| {
+                let message = exchange.message_for_node(node)?;
+                (message.kind().is_assistant_prose() && message.has_visible_text)
+                    .then_some((node, message))
+            })
+        } else {
+            answer
+        };
+        let output_id = output.map(|(node, _)| node.id());
         let response = answer.map(|(node, _)| node.id());
         // Resolve tool and check ownership before lifting their anchors out of Thinking.
         let mut thinking = section.content(&nodes, true)?;
@@ -224,8 +238,9 @@ impl<'exchange> ExchangeLayout<'exchange> {
             activity.iter().map(|node| node.id()).collect();
         thinking.part.retain_mut(|part| match part {
             crate::exchange::EntryPart::Event(nodes) => {
-                nodes
-                    .retain(|node| response != Some(node.id()) && activity_ids.contains(node.id()));
+                nodes.retain(|node| {
+                    output_id != Some(node.id()) && activity_ids.contains(node.id())
+                });
                 !nodes.is_empty()
             }
             crate::exchange::EntryPart::Commentary(_) => true,
@@ -242,7 +257,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
             conclusion,
             thinking,
             checks,
-            response: answer,
+            output,
             steering,
         })
     }

@@ -2127,16 +2127,8 @@ impl<'profile> TimelineRenderer<'profile> {
         if depth == 0 && self.leading_separator {
             self.literal(&format!("{id}:separator"), "", None)?;
         }
-        let mut layout = super::layout::ExchangeLayout::new(section)?;
-        let progress = if depth == 0
-            && section.state() == ExchangeState::Running
-            && section.collection().is_none()
-            && layout.response.is_none()
-        {
-            layout.take_progress(section)
-        } else {
-            Vec::new()
-        };
+        let mut layout = super::layout::ExchangeLayout::new(section, depth)?;
+        let activity = layout.output_activity();
         self.content_nodes(
             section,
             agents,
@@ -2214,7 +2206,7 @@ impl<'profile> TimelineRenderer<'profile> {
                 .collect::<Vec<_>>();
             observed.sort_by_key(|(order, _)| *order);
             if depth == 0
-                && progress.is_empty()
+                && layout.output.is_none()
                 && observed.is_empty()
                 && layout.questions.group.is_empty()
                 && layout.questions.nested.is_empty()
@@ -2244,8 +2236,8 @@ impl<'profile> TimelineRenderer<'profile> {
             Some(&layout.questions),
         )?;
         let response_position = self.block.len();
-        if !progress.is_empty() {
-            layout.thinking.part = progress;
+        if !activity.is_empty() {
+            layout.thinking.part = activity;
             self.content(
                 section,
                 agents,
@@ -2253,18 +2245,8 @@ impl<'profile> TimelineRenderer<'profile> {
                 &layout.thinking,
                 Some(&layout.questions),
             )?;
-            if matches!(
-                layout.thinking.part.first(),
-                Some(crate::exchange::EntryPart::Commentary(_))
-            ) {
-                mark_progress(&mut self.block[response_position])?;
-            }
-        }
-        let vacant_response_tail = depth == 0
-            && layout.response.is_none()
-            && layout.questions.group.is_empty()
-            && layout.questions.nested.is_empty();
-        if let Some((node, response)) = layout.response {
+            mark_progress(&mut self.block[response_position])?;
+        } else if let Some((node, response)) = layout.output {
             if response.delivery() == crate::turn::MessageDelivery::Final
                 && response.state() != crate::turn::MessageState::Streaming
             {
@@ -2274,7 +2256,11 @@ impl<'profile> TimelineRenderer<'profile> {
                 )
                 .map(Arc::new);
             }
-            let rendered = self.markdown(node.id(), response.text(), MarkdownRole::Response);
+            let rendered = self.markdown(
+                node.id(),
+                response.text(),
+                super::layout::output_role(response),
+            );
             self.suggestion_target = None;
             rendered?;
         }
@@ -2316,7 +2302,11 @@ impl<'profile> TimelineRenderer<'profile> {
                 )?;
             }
         }
-        if vacant_response_tail && response_position == self.block.len() {
+        if depth == 0
+            && response_position == self.block.len()
+            && layout.questions.group.is_empty()
+            && layout.questions.nested.is_empty()
+        {
             self.response_tail = Some(id.into_owned());
         }
         Ok(())

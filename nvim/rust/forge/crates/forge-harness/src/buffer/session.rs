@@ -4619,19 +4619,13 @@ fn apply_projection<'operation>(
                 changed.extend(changes);
                 continue;
             }
-            let change = if entry_id != exchange_id
+            if entry_id != exchange_id
                 && open.agent_scope.is_none()
                 && timeline.projects_observed_exchange(*index, exchange_id)
+                && let Some(change) = first_observed_activity_message(
+                    open, entry_id, exchange, turn, block_id, &width,
+                )?
             {
-                first_observed_activity_message(open, entry_id, exchange, turn, block_id, &width)?
-            } else if let Some(change) =
-                classify_activity_commentary(open, entry_id, exchange, turn, block_id, &width)?
-            {
-                Some(change)
-            } else {
-                append_activity_message(open, entry_id, exchange, turn, block_id, &width)?
-            };
-            if let Some(change) = change {
                 changed.push(change);
                 continue;
             }
@@ -5533,302 +5527,6 @@ fn first_observed_activity_message(
     }))
 }
 
-/// Insert first-visible prose below the section's retained activity heading.
-fn append_activity_message(
-    open: &mut OpenSession,
-    entry_id: &str,
-    exchange: &Exchange,
-    address: &crate::provider::TurnAddress,
-    block_id: &str,
-    width: &WidthProfile,
-) -> Result<Option<TranscriptChange>> {
-    use crate::turn::{MessageDelivery, MessageState, TurnState};
-    use forge_buffer::{identity::BlockId, node::NodeKind};
-    use forge_provider_api::AgentMessageRole;
-
-    let owner = if open.agent_scope.is_some() {
-        &exchange.id
-    } else {
-        entry_id
-    };
-    if owner != exchange.id.as_str()
-        || !exchange
-            .turn
-            .last()
-            .is_some_and(|turn| turn.provider() == address && turn.state() == TurnState::Running)
-    {
-        return Ok(None);
-    }
-    let Some(section) = exchange.conversation_section_for_node(block_id) else {
-        return Ok(None);
-    };
-    let Some(node) = section
-        .nodes()
-        .next_back()
-        .filter(|node| node.id() == block_id)
-    else {
-        return Ok(None);
-    };
-    let Some(message) = exchange
-        .message_for_node(node)
-        .filter(|message| message.state() == MessageState::Streaming && message.has_visible_text)
-    else {
-        return Ok(None);
-    };
-    let commentary = message.role() == Some(AgentMessageRole::Commentary);
-    if section.response().is_none()
-        || (!commentary && message.delivery() != MessageDelivery::Unknown)
-        || (commentary && !message.pending_check_results.is_empty())
-    {
-        return Ok(None);
-    }
-    let id = BlockId(block_id.to_owned());
-    if open.view.transcript.document.block(&id).is_some() {
-        return Ok(None);
-    }
-    let section_id = section.id();
-    let Some(entry) = open.view.entry.get_mut(owner) else {
-        return Ok(None);
-    };
-    if commentary
-        && entry
-            .activity
-            .exchange
-            .get(section_id.as_ref())
-            .is_none_or(|heading| heading.has_clock_sensitive_fold())
-    {
-        return Ok(None);
-    }
-    let Some(tail) = entry
-        .activity_tail
-        .as_mut()
-        .filter(|tail| tail.section_id == section_id.as_ref())
-    else {
-        return Ok(None);
-    };
-    let summary = BlockId(format!("{section_id}:summary"));
-    let document = &open.view.transcript.document;
-    let Some(heading) = document.block(&summary).filter(|heading| {
-        open.view.transcript.block_owner(&summary) == Some(owner)
-            && heading.metadata.transcript_exchange.as_deref() == Some(section_id.as_ref())
-            && heading
-                .metadata
-                .node
-                .as_ref()
-                .is_some_and(|node| node.kind == NodeKind::Exchange && node.parent.is_none())
-    }) else {
-        return Ok(None);
-    };
-    let end = heading
-        .metadata
-        .fold
-        .iter()
-        .find(|fold| {
-            heading
-                .metadata
-                .node
-                .as_ref()
-                .is_some_and(|node| node.id == fold.id)
-        })
-        .map(|fold| fold.end.block.clone());
-    if end.as_ref() == Some(&summary) {
-        return Ok(None);
-    }
-    if end.is_none()
-        && (tail.next_order != 0
-            || !heading.metadata.fold.is_empty()
-            || !open.view.transcript.is_entry_tail(owner, &summary))
-    {
-        return Ok(None);
-    }
-    let projected = super::projection::activity_message_block(
-        &id,
-        heading,
-        message,
-        tail.next_order,
-        width,
-        &open.excerpts,
-    )?;
-    if let Some(tail) = projected.message_tail {
-        entry.message_tail.insert(
-            id.clone(),
-            RenderedTail::capture(&projected.block, width, tail),
-        );
-    }
-    let change = match end {
-        Some(anchor) => TranscriptChange::AppendFoldChild {
-            owner: owner.to_owned(),
-            anchor,
-            parent: vec![summary],
-            block: vec![projected.block],
-        },
-        None => TranscriptChange::ActivateActivity {
-            owner: owner.to_owned(),
-            anchor: summary,
-            block: vec![
-                super::projection::activity_heading_with_child(heading, &projected.block)?,
-                projected.block,
-            ],
-        },
-    };
-    tail.next_order += 1;
-    entry.target.extend(projected.action.keys().cloned());
-    entry.syntax.extend(projected.syntax.keys().cloned());
-    open.action.extend(projected.action);
-    open.syntax.extend(projected.syntax);
-    Ok(Some(change))
-}
-
-/// Restyle the trailing unclassified leaf when it becomes standalone commentary.
-fn classify_activity_commentary(
-    open: &mut OpenSession,
-    entry_id: &str,
-    exchange: &Exchange,
-    address: &crate::provider::TurnAddress,
-    block_id: &str,
-    width: &WidthProfile,
-) -> Result<Option<TranscriptChange>> {
-    use crate::turn::TurnState;
-    use forge_buffer::{block::TextPosition, identity::BlockId, node::NodeKind};
-    use forge_provider_api::AgentMessageRole;
-
-    let owner = if open.agent_scope.is_some() {
-        &exchange.id
-    } else {
-        entry_id
-    };
-    if owner != exchange.id
-        || !exchange
-            .turn
-            .last()
-            .is_some_and(|turn| turn.provider() == address && turn.state() == TurnState::Running)
-    {
-        return Ok(None);
-    }
-    let Some(section) = exchange.conversation_section_for_node(block_id) else {
-        return Ok(None);
-    };
-    let Some(node) = section
-        .nodes()
-        .next_back()
-        .filter(|node| node.id() == block_id)
-    else {
-        return Ok(None);
-    };
-    let Some(message) = exchange.message_for_node(node).filter(|message| {
-        message.role() == Some(AgentMessageRole::Commentary)
-            && message.has_visible_text
-            && message.pending_check_results.is_empty()
-    }) else {
-        return Ok(None);
-    };
-
-    let id = BlockId(block_id.to_owned());
-    let section_id = section.id();
-    let summary = BlockId(format!("{section_id}:summary"));
-    let transcript = &open.view.transcript;
-    let Some(previous) = transcript.document.block(&id).filter(|block| {
-        block.metadata.fold.is_empty()
-            && block
-                .metadata
-                .layout
-                .as_ref()
-                .is_some_and(|layout| layout.marker.is_none())
-    }) else {
-        return Ok(None);
-    };
-    let Some(child) = previous
-        .metadata
-        .node
-        .as_ref()
-        .filter(|node| node.kind == NodeKind::Message)
-    else {
-        return Ok(None);
-    };
-    let Some(heading) = transcript.document.block(&summary) else {
-        return Ok(None);
-    };
-    let Some(parent) = heading
-        .metadata
-        .node
-        .as_ref()
-        .filter(|node| node.kind == NodeKind::Exchange && node.parent.is_none())
-    else {
-        return Ok(None);
-    };
-    if child.parent.as_ref() != Some(&parent.id)
-        || [heading, previous].into_iter().any(|block| {
-            transcript.block_owner(&block.id) != Some(owner)
-                || block.metadata.transcript_exchange.as_deref() != Some(section_id.as_ref())
-        })
-        || !heading.metadata.fold.iter().any(|fold| {
-            fold.id == parent.id
-                && fold.end.block == id
-                && fold.end.position
-                    == (TextPosition {
-                        row: previous.text.row_count(),
-                        column: 0,
-                    })
-        })
-    {
-        return Ok(None);
-    }
-    let Some(entry) = open.view.entry.get_mut(owner) else {
-        return Ok(None);
-    };
-    if entry.activity_tail.as_ref().is_none_or(|tail| {
-        tail.section_id != section_id.as_ref()
-            || child.order.checked_add(1) != Some(tail.next_order)
-    }) || entry
-        .activity
-        .exchange
-        .get(section_id.as_ref())
-        .is_none_or(|heading| heading.has_clock_sensitive_fold())
-    {
-        return Ok(None);
-    }
-    let mut projected = super::projection::activity_message_block(
-        &id,
-        heading,
-        message,
-        child.order,
-        width,
-        &open.excerpts,
-    )?;
-    if projected.block.text == previous.text {
-        projected.block.text = previous.text.clone();
-    }
-
-    for target in &previous.metadata.target {
-        entry.target.remove(&target.id);
-        open.action.remove(&target.id);
-        open.syntax_done.remove(&target.id);
-        open.syntax_in_flight.remove(&target.id);
-    }
-    let syntax = TargetId(format!("{block_id}:markdown-syntax"));
-    entry.syntax.remove(&syntax);
-    open.syntax.remove(&syntax);
-    open.syntax_done.remove(&syntax);
-    open.syntax_in_flight.remove(&syntax);
-    entry.message_tail.remove(&id);
-    if let Some(tail) = projected.message_tail {
-        entry.message_tail.insert(
-            id.clone(),
-            RenderedTail::capture(&projected.block, width, tail),
-        );
-    }
-    entry.target.extend(projected.action.keys().cloned());
-    entry.syntax.extend(projected.syntax.keys().cloned());
-    open.action.extend(projected.action);
-    open.syntax.extend(projected.syntax);
-    Ok(Some(TranscriptChange::ReplaceFoldLeaf {
-        owner: owner.to_owned(),
-        anchor: id,
-        parent: vec![summary],
-        block: vec![projected.block],
-    }))
-}
-
 /// Fill the vacant reply slot without projecting the preceding activity.
 fn append_first_reply(
     open: &mut OpenSession,
@@ -5862,24 +5560,16 @@ fn append_first_reply(
     else {
         return Ok(None);
     };
-    // A result-dependent answer can change the exchange layout and needs full projection.
+    if !super::layout::streams_output(section) || !exchange.displays_node(node) {
+        return Ok(None);
+    }
     let Some(response) = exchange
         .message_for_node(node)
-        .filter(|message| message.pending_check_results.is_empty() && message.has_visible_text)
+        .filter(|message| message.kind().is_assistant_prose() && message.has_visible_text)
     else {
         return Ok(None);
     };
-    use super::projection::MarkdownRole;
-    let role = match section.response() {
-        Some((selected, _)) if selected.id() == node.id() => MarkdownRole::Response,
-        None if super::layout::is_unclassified_stream(response) => MarkdownRole::Message,
-        None if response.role() == Some(forge_provider_api::AgentMessageRole::Commentary)
-            && section.collection().is_none() =>
-        {
-            MarkdownRole::Commentary
-        }
-        _ => return Ok(None),
-    };
+    let role = super::layout::output_role(response);
     let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
@@ -5895,55 +5585,12 @@ fn append_first_reply(
         .get(section_id.as_ref())
         .is_some_and(|heading| heading.has_clock_sensitive_fold());
     let settlement = if settles_activity {
-        if open.view.transcript.document.block(&id).is_some()
-            || !response.pending_check_results.is_empty()
-        {
-            return Ok(None);
-        }
         let Some(settlement) =
             response_activity_to_settle(&open.view.transcript, entry, owner, &section_id)?
         else {
             return Ok(None);
         };
         Some(settlement)
-    } else {
-        None
-    };
-    let promotion = if let Some(previous) = open.view.transcript.document.block(&id) {
-        let Some(activity) = entry
-            .activity_tail
-            .as_ref()
-            .filter(|activity| activity.section_id == section_id.as_ref())
-        else {
-            return Ok(None);
-        };
-        if previous
-            .metadata
-            .layout
-            .as_ref()
-            .is_none_or(|layout| layout.marker.is_some())
-            || previous.metadata.node.as_ref().is_none_or(|node| {
-                node.kind != forge_buffer::node::NodeKind::Message
-                    || node.order.checked_add(1) != Some(activity.next_order)
-            })
-        {
-            return Ok(None);
-        }
-        let summary = forge_buffer::identity::BlockId(format!("{section_id}:summary"));
-        let Some(heading) = open
-            .view
-            .transcript
-            .activity_heading_before_promotion(owner, &summary, &id, None)?
-        else {
-            return Ok(None);
-        };
-        let targets = previous
-            .metadata
-            .target
-            .iter()
-            .map(|target| target.id.clone())
-            .collect::<Vec<_>>();
-        Some((heading, targets))
     } else {
         None
     };
@@ -5974,29 +5621,10 @@ fn append_first_reply(
             block: Box::new(block),
         }));
     }
-    let heading = promotion.map(|(heading, targets)| {
-        for target in targets {
-            entry.target.remove(&target);
-            open.action.remove(&target);
-        }
-        let syntax = TargetId(format!("{}:markdown-syntax", id.0));
-        entry.syntax.remove(&syntax);
-        open.syntax.remove(&syntax);
-        open.syntax_done.remove(&syntax);
-        open.syntax_in_flight.remove(&syntax);
-        entry.message_tail.remove(&id);
-        entry
-            .activity_tail
-            .as_mut()
-            .expect("checked activity tail")
-            .next_order -= 1;
-        heading
-    });
     entry.response_tail = None;
+    entry.activity_tail = None;
     let unsettled = open.unsettled_exchange.contains(&exchange.id);
-    if !matches!(role, MarkdownRole::Response) {
-        entry.activity_tail = None;
-    } else if unsettled {
+    if unsettled && matches!(role, super::projection::MarkdownRole::Response) {
         entry.response.push(id.clone());
     }
     let mut block = projected.block;
@@ -6012,16 +5640,9 @@ fn append_first_reply(
     entry.syntax.extend(projected.syntax.keys().cloned());
     open.action.extend(projected.action);
     open.syntax.extend(projected.syntax);
-    changes.push(match heading {
-        Some(heading) => TranscriptChange::PromoteActivityMessage {
-            owner: owner.to_owned(),
-            heading: Box::new(heading),
-            response: Box::new(block),
-        },
-        None => TranscriptChange::AppendBlock {
-            owner: owner.to_owned(),
-            block: Box::new(block),
-        },
+    changes.push(TranscriptChange::AppendBlock {
+        owner: owner.to_owned(),
+        block: Box::new(block),
     });
     Ok(Some(changes))
 }

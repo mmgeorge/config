@@ -9,8 +9,8 @@ use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
 
 use super::document::{
-    ActivityActivation, ActivityPromotion, EntryOrderChange, FoldChildAppend, FoldLeafReplacement,
-    TranscriptChange, TranscriptDocument, TranscriptEntry, TranscriptSource,
+    ActivityActivation, EntryOrderChange, FoldChildAppend, FoldLeafReplacement, TranscriptChange,
+    TranscriptDocument, TranscriptEntry, TranscriptSource,
 };
 
 pub const PAGE_BYTES: usize = 64 * 1024;
@@ -152,7 +152,6 @@ impl SectionProjection {
         source.appended.clear();
         source.appended_fold_child.clear();
         source.activated_activity.clear();
-        source.promoted_activity.clear();
         source.replaced_fold_leaf.clear();
         source.body_dirty.clear();
         source.clear_entry_order();
@@ -200,16 +199,6 @@ impl SectionProjection {
 
     pub fn refresh(&mut self, source: &mut TranscriptDocument) -> Result<Vec<BufferPatch>> {
         let mut patch = Vec::new();
-        for change in std::mem::take(&mut source.promoted_activity) {
-            if source.dirty.contains(&change.owner) {
-                continue;
-            }
-            if let Some(patches) = self.promote_activity_message(source, &change)? {
-                patch.extend(patches);
-            } else {
-                source.dirty.insert(change.owner);
-            }
-        }
         for change in std::mem::take(&mut source.replaced_fold_leaf) {
             if !source.dirty.contains(&change.owner) {
                 if let Some(patches) = self.replace_fold_leaf(source, &change)? {
@@ -697,7 +686,6 @@ impl SectionProjection {
         self.document.appended.clear();
         self.document.appended_fold_child.clear();
         self.document.activated_activity.clear();
-        self.document.promoted_activity.clear();
         self.document.replaced_fold_leaf.clear();
         self.document.body_dirty.clear();
         self.document.clear_entry_order();
@@ -743,77 +731,6 @@ impl SectionProjection {
             TranscriptChange::Insert { index, entry }
         };
         self.document.tool_layout(vec![change])
-    }
-
-    /// Keep the message identity while projecting it beyond the activity's loaded fold.
-    fn promote_activity_message(
-        &mut self,
-        source: &TranscriptDocument,
-        change: &ActivityPromotion,
-    ) -> Result<Option<Vec<BufferPatch>>> {
-        let canonical_heading = source
-            .document
-            .block(&change.heading)
-            .context("promoted activity source is missing")?;
-        let canonical_response = source
-            .document
-            .block(&change.response)
-            .context("promoted response source is missing")?;
-        let owner = &change.owner;
-        let Some(mut heading) = self.document.activity_heading_before_promotion(
-            owner,
-            &change.heading,
-            &change.response,
-            Some(!canonical_heading.metadata.fold.is_empty()),
-        )?
-        else {
-            return Ok(None);
-        };
-        self.nodes.register(canonical_heading)?;
-        self.nodes.register(canonical_response)?;
-        self.nodes.project(&mut heading);
-        let node = canonical_response
-            .metadata
-            .node
-            .as_ref()
-            .context("promoted response has no node")?;
-        let mut response = forge_transcript::message::project(
-            canonical_response,
-            node,
-            self.nodes.choice.get(&node.id.0).copied(),
-        )?;
-        forge_buffer::region::project_children(&mut response, |id| {
-            self.nodes.choice.get(id).copied()
-        })?;
-        self.nodes.project(&mut response);
-        self.complete.remove(&change.response);
-        if response.text == canonical_response.text {
-            self.complete.insert(change.response.clone());
-        }
-        let ids = self.entry_sections.entry(owner.clone()).or_default();
-        for fold in &canonical_response.metadata.fold {
-            self.owner.insert(fold.id.0.clone(), owner.clone());
-            ids.insert(fold.id.0.clone());
-        }
-        if !canonical_response
-            .metadata
-            .fold
-            .iter()
-            .any(|fold| fold.id == node.id)
-            && self.owner.get(&node.id.0) == Some(owner)
-        {
-            self.owner.remove(&node.id.0);
-            self.quota.remove(&node.id.0);
-            self.pending.remove(&node.id.0);
-            ids.remove(&node.id.0);
-        }
-        self.document
-            .tool_layout(vec![TranscriptChange::PromoteActivityMessage {
-                owner: owner.clone(),
-                heading: Box::new(heading),
-                response: Box::new(response),
-            }])
-            .map(Some)
     }
 
     /// Register and replace a leaf with its new subtree in the loaded view.
