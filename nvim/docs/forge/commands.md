@@ -45,10 +45,10 @@ project, or closing the session's tab, keeps the selection.
 The Harness **Status thoughts** setting controls thought visibility in the
 timeline status area. Thoughts there use the `ForgeHarnessFooterThought`
 highlight group, which links to italic `ForgeHarnessCommentary` by default.
-In a timeline, press `oa` to make its session active, or press it again to deactivate
-it. The active session's timeline winbar displays `active`. From the composer or
-an ordinary buffer, `oa` still focuses or reopens the active session. With none
-selected, it opens Harness from the editor and toggles activity from the composer.
+In a Harness timeline or composer, press `oa` in Normal mode to make its session
+active, or press it again to deactivate it. The active session's timeline winbar
+displays `active`. From an ordinary buffer, `oa` focuses or reopens the active
+session, or opens Harness if no session is active.
 
 Run `/deactivate` from any Harness composer to clear it. Deleting the selected
 session, clearing Harness history, or exiting Neovim also clears the selection.

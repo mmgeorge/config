@@ -3852,7 +3852,8 @@ function M.command_set()
   end)
   command_set.register(set, "open_active", function()
     local state = harness_state()
-    if vim.api.nvim_get_current_buf() == state.transcript_buf then
+    local buffer = vim.api.nvim_get_current_buf()
+    if buffer == state.transcript_buf or buffer == state.composer_buf then
       if not state.session or state.initial_snapshot_pending then
         M.report_uninitialized(state, "ForgeHarness")
       elseif session.active_session_id() == state.session.id then

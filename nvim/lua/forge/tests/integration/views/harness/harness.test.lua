@@ -3414,15 +3414,14 @@ T["switching_active_session_updates_both_winbars"] = function()
   keymap.invoke("oa", { window = first.transcript_win })
   local second = broker.open()
   eq(session.active_session_id(), "session-2")
-  local second_tab = session.harness.timeline_tab
-  local second_composer = session.harness.composer_win
   local function winbar_text(state)
     return vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
       { use_winbar = true, winid = state.transcript_win, maxwidth = 300 }).str
   end
   local function marked_active(state) return winbar_text(state):match("%f[%a]active%f[%A]") ~= nil end
-  keymap.invoke("oa", { window = second.transcript_win })
+  keymap.invoke("oa", { window = second.composer_win })
   eq(session.active_session_id(), "session-3")
+  eq(vim.api.nvim_get_current_win(), second.composer_win)
   eq({ marked_active(first), marked_active(second) }, { false, true },
     { fail_reason = vim.inspect({ winbar_text(first), winbar_text(second) }) })
   keymap.invoke("oa", { window = second.transcript_win })
@@ -3430,9 +3429,9 @@ T["switching_active_session_updates_both_winbars"] = function()
   eq(marked_active(second), false)
   keymap.invoke("oa", { window = first.transcript_win })
   eq(marked_active(first), true)
-  vim.api.nvim_set_current_tabpage(second_tab)
-  keymap.invoke("oa", { window = second_composer })
-  eq(vim.api.nvim_get_current_win(), first.composer_win)
+  keymap.invoke("oa", { window = first.composer_win })
+  eq(session.active_session_id(), nil)
+  eq(marked_active(first), false)
 end
 
 T["active_session_footer_pulses_beside_the_model_while_working"] = function()
@@ -3480,9 +3479,9 @@ T["active_session_reopens_after_its_tab_closes"] = function()
   eq(first.session.id, "session-2")
   keymap.invoke("<Tab>", { window = first.composer_win })
   eq(vim.api.nvim_get_current_win(), first.transcript_win)
-  session.deactivate_session()
   keymap.invoke("oa", { window = first.composer_win })
-  eq(vim.api.nvim_get_current_win(), first.transcript_win)
+  eq(session.active_session_id(), nil)
+  vim.api.nvim_set_current_win(first.transcript_win)
   open_active()
   eq(vim.api.nvim_get_current_win(), first.composer_win)
 end
