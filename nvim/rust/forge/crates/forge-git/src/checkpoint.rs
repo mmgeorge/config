@@ -436,7 +436,7 @@ fn checkout_attributes(
                 path.clone(),
                 state
                     .try_into()
-                    .map_err(|_| crate::error::rejected!("checkpoint attribute selection changed shape"))?,
+                    .map_err(crate::GitError::CheckpointAttributes)?,
             );
         }
     }

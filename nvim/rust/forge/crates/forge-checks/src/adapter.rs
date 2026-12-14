@@ -16,9 +16,37 @@ pub enum AdapterError {
     /// An adapter violated its category contract.
     #[error("adapter protocol error: {0}")]
     Protocol(String),
+    /// An adapter protocol error with its parser or validator cause retained.
+    #[error("adapter protocol error: {message}: {source}")]
+    ProtocolSource {
+        message: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// An underlying library or worker failed while an adapter was processing a request.
+    #[error("{context}: {source}")]
+    Source {
+        context: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// Preserve independent cleanup failure alongside the operation that required cleanup.
+    #[error("{primary}; additional cleanup failure: {secondary}")]
+    Combined {
+        #[source]
+        primary: Box<Self>,
+        secondary: Box<Self>,
+    },
     /// An authored test selection cannot be resolved unambiguously.
     #[error("test selection could not be resolved: {0}")]
     Selection(String),
+    /// A test selection failed validation with its typed cause retained.
+    #[error("test selection could not be resolved: {message}: {source}")]
+    SelectionSource {
+        message: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// An owned runner could not be launched.
     #[error("launch adapter process: {0}")]
     Launch(#[source] std::io::Error),
@@ -55,6 +83,49 @@ pub enum AdapterError {
     /// The owner cancelled execution.
     #[error("adapter run cancelled")]
     Cancelled,
+}
+
+impl AdapterError {
+    /// Retain an underlying source while adding stable operation context.
+    pub fn source(
+        context: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::Source {
+            context: context.into(),
+            source: Box::new(source),
+        }
+    }
+
+    /// Retain a parser cause while preserving the protocol-error classification.
+    pub fn protocol_source(
+        message: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::ProtocolSource {
+            message: message.into(),
+            source: Box::new(source),
+        }
+    }
+
+    /// Retain a selection validator failure while adding its operation context.
+    pub fn selection_source(
+        message: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::SelectionSource {
+            message: message.into(),
+            source: Box::new(source),
+        }
+    }
+
+    /// Keep a cleanup failure available without replacing the operation failure.
+    pub fn with_secondary(self, secondary: Self) -> Self {
+        Self::Combined {
+            primary: Box::new(self),
+            secondary: Box::new(secondary),
+        }
+    }
 }
 
 /// Validate a literal executable and argument prefix before admitting an adapter.

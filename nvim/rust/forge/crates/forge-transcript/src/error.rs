@@ -3,6 +3,9 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum TranscriptError {
+    /// The host callback failed while applying this operation.
+    #[error("{0}")]
+    Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
@@ -21,7 +24,7 @@ pub enum TranscriptError {
     #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),
     #[error("{0}")]
-    Plan(#[source] Box<forge_plan::PlanError>),
+    Utf8(#[from] std::string::FromUtf8Error),
     #[error("{0}")]
     Exchange(#[source] Box<forge_exchange::ExchangeError>),
 }
@@ -47,12 +50,6 @@ impl TranscriptError {
     /// Visit diagnostic sources in order from the failed operation to its cause.
     pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
         std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
-    }
-}
-
-impl From<forge_plan::PlanError> for TranscriptError {
-    fn from(source: forge_plan::PlanError) -> Self {
-        Self::Plan(Box::new(source))
     }
 }
 

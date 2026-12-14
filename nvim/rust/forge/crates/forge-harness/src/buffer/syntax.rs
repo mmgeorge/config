@@ -33,7 +33,7 @@ pub(crate) struct SyntaxAnalysis {
     pub block: Vec<BufferBlock>,
     pub excerpt: Vec<(
         LinkedCodeFence,
-        Option<super::source_excerpt::ExcerptContext>,
+        Result<Option<super::source_excerpt::ExcerptContext>>,
     )>,
     pub math: HashMap<String, String>,
 }
@@ -115,9 +115,7 @@ impl SavedDiffSyntax {
                 let syntax = PatchHunkSource::capture(hunk, language)?
                     .analyze(engine, deadline)
                     .await
-                    .map_err(|error| {
-                        crate::error::HarnessError::Rejected(format!("Saved diff syntax analysis failed: {error:?}"))
-                    })?;
+                    ?;
                 let hunk_id = format!("{file_id}:hunk:{hunk_index}");
                 for (batch, rows) in hunk.row.chunks(128).enumerate() {
                     let mut result = BufferBlock {

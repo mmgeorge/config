@@ -276,7 +276,7 @@ impl RuntimeMethod {
             );
         }
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(method))
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("unknown runtime method")))
+            .map_err(|_| crate::error::HarnessError::Rejected("unknown runtime method".to_owned()))
     }
 
     /// Identifies explicit workflow operations whose outcome may settle the selected task.

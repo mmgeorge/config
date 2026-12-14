@@ -73,7 +73,7 @@ pub(super) async fn apply(
         controller
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
             .begin_submission(
                 &document,
                 token,
@@ -104,7 +104,7 @@ pub(super) async fn apply(
                     let mut presentation = admission
                         .presentation
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+                        .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
                     presentation.complete_submission(
                         &admission.document,
                         admission.token,

@@ -110,6 +110,33 @@ async fn provider_error_message_survives_collection_and_fencing() {
     let notice = assert_fenced(stream).await;
     assert_eq!(notice.failure, failure);
     assert_eq!(notice.message.as_str(), "original Ω");
+    let Some(ProviderError::Combined { primary, secondary }) = notice.cause.as_deref() else {
+        panic!("live owner did not receive both failures");
+    };
+    assert_eq!(primary.primary_failure(), Some(&failure));
+    assert_eq!(secondary.len(), 1);
+    assert_eq!(secondary[0].primary_failure(), Some(&cleanup));
+}
+
+#[tokio::test]
+async fn observation_notice_retains_private_source_only_for_the_live_owner() {
+    use std::error::Error;
+
+    let failure = forge_provider_api::ObservationFailure::Protocol.with_cause(
+        "invalid event identity",
+        std::io::Error::other("private payload"),
+    );
+    let driver = Arc::new(Driver::new(Some(ProviderError::Observation(failure)), None));
+    let (turn, stream) = fixture(driver.clone());
+    driver.cleanup_release.notify_one();
+    assert!(turn.join().await.is_err());
+    let notice = assert_fenced(stream).await;
+    assert!(notice.message.as_str().contains("invalid event identity"));
+    assert!(!notice.message.as_str().contains("private payload"));
+    let Some(ProviderError::Observation(failure)) = notice.cause.as_deref() else {
+        panic!("expected the original observation error");
+    };
+    assert!(failure.source().unwrap().is::<std::io::Error>());
 }
 
 async fn assert_fenced(

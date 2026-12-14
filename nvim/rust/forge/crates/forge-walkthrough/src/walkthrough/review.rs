@@ -199,9 +199,7 @@ impl WalkthroughService {
                         } else {
                             DiffViewAction::TogglePresentation
                         })
-                        .map_err(|failure| {
-                            crate::error::rejected!("Walkthrough diff control failed: {failure:?}")
-                        })?,
+                        .map_err(crate::error::WalkthroughError::DiffControl)?,
                 ),
                 "source_expand" | "source_collapse" => {
                     ensure!(identity.is_some(), "Walkthrough source section is missing");
@@ -256,10 +254,7 @@ impl WalkthroughService {
                     .reserve(
                         WorkPriority::Foreground,
                         forge_syntax::workers::WorkBudget::new(bytes, None),
-                    )
-                    .map_err(|failure| {
-                        crate::error::rejected!("Walkthrough projection admission failed: {failure:?}")
-                    })?;
+                    )?;
                 let ticket = permit.ticket();
                 let (prepared_sender, prepared_receiver) = tokio::sync::oneshot::channel();
                 let action = input.action.clone();
@@ -472,8 +467,7 @@ impl WalkthroughService {
                     new_syntax.clone(),
                     WorkPriority::Visible,
                 )
-                .await
-                .map_err(|failure| crate::error::rejected!("Walkthrough diff unavailable: {failure:?}"))?;
+                .await?;
             let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
             excerpt.projection = Some(SourceDiffProjection::new(
                 analysis.clone(),

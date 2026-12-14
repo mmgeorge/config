@@ -138,7 +138,7 @@ impl SqliteStore {
                 }
                 Ok((true, confirmed, dispatched))
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 }
 

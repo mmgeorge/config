@@ -1025,7 +1025,8 @@ impl EventFixtureProvider {
             let result = worker_runner.join().await;
             let unconsumed = !task_invocation.started.load(Ordering::Acquire)
                 && task_invocation.collected.load(Ordering::Acquire)
-                && match &result {
+                && match result.as_ref().map_err(ProviderError::outcome) {
+                    Err(ProviderError::WithSource { .. }) => unreachable!("outcome unwraps sources"),
                     Err(
                         ProviderError::NotConsumed
                         | ProviderError::Cancelled

@@ -28,8 +28,10 @@ pub struct ReviewSyntax {
 pub struct ReviewSyntaxCache {
     pub legacy: Option<HighlightedSource>,
     pub declaration: HashMap<(String, String), ReviewSyntax>,
-    /// A failed analysis keeps the plain code styling for each occurrence of the fragment.
+    /// Analysis results retain their source failures while keeping plain styling on failure.
     pub narrative: HashMap<MarkdownCodeSource, Option<HighlightedSource>>,
+    /// Retain analysis failures for fragments rendered with plain code styling.
+    pub narrative_failure: HashMap<MarkdownCodeSource, crate::error::PlanReviewError>,
 }
 
 impl ReviewSyntaxCache {
@@ -60,7 +62,17 @@ impl ReviewSyntaxCache {
                 check()?;
                 let analysis = entry.key().analyze(engine, deadline).await;
                 check()?;
-                entry.insert(analysis.ok());
+                match analysis {
+                    Ok(analysis) => {
+                        entry.insert(Some(analysis));
+                    }
+                    Err(error) => {
+                        let fragment = entry.key().clone();
+                        entry.insert(None);
+                        self.narrative_failure
+                            .insert(fragment, crate::error::PlanReviewError::from(error));
+                    }
+                }
             }
         }
         Ok(())
@@ -269,8 +281,7 @@ pub async fn analyze_review_side(
             priority: forge_syntax::workers::WorkPriority::Visible,
             deadline: Some(Instant::now() + Duration::from_secs(10)),
         })
-        .await
-        .map_err(|error| crate::error::rejected!("Declaration syntax analysis failed: {error:?}"))?;
+        .await?;
     check()?;
     let algorithm = if let Some(algorithm) = presentation.algorithm_source() {
         Some(
@@ -284,8 +295,7 @@ pub async fn analyze_review_side(
                     priority: forge_syntax::workers::WorkPriority::Visible,
                     deadline: Some(Instant::now() + Duration::from_secs(10)),
                 })
-                .await
-                .map_err(|error| crate::error::rejected!("Algorithm syntax analysis failed: {error:?}"))?,
+                .await?,
         )
     } else {
         None

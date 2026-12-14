@@ -32,6 +32,7 @@ impl GithubClient {
         let endpoint = request.endpoint().map_err(|failure| RemoteFailure {
             kind: RemoteFailureKind::InvalidResponse,
             message: failure.to_string(),
+            source: Some(std::sync::Arc::new(failure)),
         })?;
         let api_request = ApiRequest::get(request.record.repository.hostname(), endpoint);
         remote_result(
@@ -40,6 +41,7 @@ impl GithubClient {
                     RemoteFailure {
                         kind: RemoteFailureKind::InvalidResponse,
                         message: failure.to_string(),
+                        source: Some(std::sync::Arc::new(failure)),
                     }
                 })
             })
@@ -54,6 +56,7 @@ impl GithubClient {
         request.validate().map_err(|failure| RemoteFailure {
             kind: RemoteFailureKind::InvalidResponse,
             message: failure.to_string(),
+            source: Some(std::sync::Arc::new(failure)),
         })?;
         let api_request = ApiRequest::get(&request.hostname, request.endpoint());
         remote_result(
@@ -61,6 +64,7 @@ impl GithubClient {
                 decode_page(&response.into_success()?, &request).map_err(|failure| RemoteFailure {
                     kind: RemoteFailureKind::InvalidResponse,
                     message: failure.to_string(),
+                    source: Some(std::sync::Arc::new(failure)),
                 })
             })
             .await,

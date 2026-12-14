@@ -117,7 +117,7 @@ pub(crate) fn decode(
     directory: &Path,
 ) -> Result<Option<CargoMessage>, AdapterError> {
     let record = serde_json::from_str(line)
-        .map_err(|error| AdapterError::Protocol(format!("Cargo output: {error}")))?;
+        .map_err(|error| AdapterError::protocol_source("invalid Cargo output", error))?;
     let record = match record {
         Record::Nextest { .. } | Record::Unclassified { reason: None } => return Ok(None),
         Record::Unclassified { reason: Some(_) } => {

@@ -104,7 +104,7 @@ fn decode_antigravity_usage(
 ) -> Result<ProviderUsage, ProviderError> {
     let protocol_failure = || failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol);
     let reply: AntigravityUsageReply =
-        serde_json::from_slice(output).map_err(|_| protocol_failure())?;
+        serde_json::from_slice(output).map_err(|source| protocol_failure().with_source(source))?;
     if reply.status != "SUCCESS" || reply.command.name != "usage" {
         return Err(protocol_failure());
     }
@@ -246,18 +246,19 @@ pub(super) fn turn_usage(
                 "acp:turn:{}",
                 request.turn_id
             ))
-            .map_err(|_| protocol())?;
+            .map_err(|source| protocol().with_source(source))?;
             forge_provider_api::TurnUsageReport::accounting(
                 report_id,
                 completed_at_ms,
                 Some(usage.tokens()),
                 None,
             )
-            .map_err(|error| {
+            .map_err(|source| {
                 ProviderError::from_failure(
                     ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                    Some(format!("Antigravity turn accounting failed: {error}")),
+                    Some("Antigravity turn accounting failed".into()),
                 )
+                .with_source(source)
             })
         })
         .transpose()

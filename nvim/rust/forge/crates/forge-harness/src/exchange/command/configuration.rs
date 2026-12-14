@@ -313,7 +313,7 @@ impl InvocationDisposition {
 /// Describe a rejected configuration while persisting only its classification.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ConfigurationRejection {
+pub enum ConfigurationRejection {
     /// The requested model is absent from the normalized catalog.
     #[error("the selected model is unavailable")]
     ModelUnavailable,
@@ -370,7 +370,7 @@ pub(crate) enum ConfigurationRejection {
 /// Keep the provider's explanation only for the live command response.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
-pub(crate) struct ProviderRejection {
+pub struct ProviderRejection {
     kind: forge_provider_api::ProviderFailureKind,
     #[serde(skip)]
     message: Option<String>,

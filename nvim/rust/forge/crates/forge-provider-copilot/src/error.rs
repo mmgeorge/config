@@ -16,12 +16,14 @@ pub(super) fn sdk_message(error: &github_copilot_sdk::Error) -> Option<&str> {
 pub(super) fn sdk_failure(
     operation: ProviderOperation,
     kind: ProviderFailureKind,
-    error: &github_copilot_sdk::Error,
+    error: github_copilot_sdk::Error,
 ) -> ProviderError {
+    let message = sdk_message(&error).map(str::to_owned);
     ProviderError::from_failure(
         ProviderFailure::new(operation, kind),
-        sdk_message(error).map(str::to_owned),
+        message,
     )
+    .with_source(error)
 }
 
 /// Report a subscription collection failure without exposing native reader payloads.
@@ -37,6 +39,7 @@ pub(crate) fn subscription_cleanup_failure(error: crate::failure::CopilotError) 
             ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Transport),
             Some(reason.into()),
         )
+        .with_source(error)
     })
 }
 
@@ -44,42 +47,68 @@ pub(crate) fn subscription_cleanup_failure(error: crate::failure::CopilotError) 
 pub(super) fn contextual_failure(
     operation: ProviderOperation,
     kind: ProviderFailureKind,
-    error: &(dyn std::error::Error + 'static),
+    error: crate::CopilotError,
 ) -> ProviderError {
-    let message = std::iter::successors(Some(error), |cause| cause.source()).find_map(|cause| {
-        cause
-            .downcast_ref::<github_copilot_sdk::Error>()
-            .and_then(sdk_message)
-            .or_else(|| {
-                cause
-                    .downcast_ref::<ProviderError>()
-                    .and_then(ProviderError::message)
-            })
-    });
+    let message = match error.kind() {
+        crate::CopilotError::Sdk(source) => sdk_message(source),
+        crate::CopilotError::Provider(source) => source.message(),
+        _ => None,
+    };
     ProviderError::from_failure(
         ProviderFailure::new(operation, kind),
         message.map(str::to_owned),
     )
+    .with_source(error)
 }
 
 /// Preserve the first SDK shutdown failure and subsequent cleanup errors in order.
-pub(super) fn shutdown_failure(errors: &github_copilot_sdk::StopErrors) -> ProviderError {
-    let mut failures = errors.errors().iter().map(|error| {
-        sdk_failure(
-            ProviderOperation::Shutdown,
-            ProviderFailureKind::Transport,
-            error,
+pub(super) fn shutdown_failure(errors: github_copilot_sdk::StopErrors) -> ProviderError {
+    let messages = errors
+        .errors()
+        .iter()
+        .map(|error| sdk_message(error).map(str::to_owned))
+        .collect::<Vec<_>>();
+    let mut messages = messages.into_iter();
+    let primary = ProviderError::from_failure(
+            ProviderFailure::new(ProviderOperation::Shutdown, ProviderFailureKind::Transport),
+            messages.next().flatten(),
         )
-    });
-    let primary = failures.next().unwrap_or_else(|| {
-        ProviderError::failure(ProviderOperation::Shutdown, ProviderFailureKind::Transport)
-    });
-    if failures.len() == 0 {
-        return primary;
+        .with_source(errors);
+    let secondary = messages
+        .map(|message| {
+            ProviderError::from_failure(
+                ProviderFailure::new(ProviderOperation::Shutdown, ProviderFailureKind::Transport),
+                message,
+            )
+        })
+        .collect::<Vec<_>>();
+    if secondary.is_empty() {
+        primary
+    } else {
+        ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary,
+        }
     }
-    ProviderError::Combined {
-        primary: Box::new(primary),
-        secondary: failures.collect(),
+}
+
+/// Retain each independent close or configuration failure in observation order.
+pub(super) fn combine(primary: ProviderError, secondary: ProviderError) -> ProviderError {
+    match primary {
+        ProviderError::Combined {
+            primary,
+            secondary: mut causes,
+        } => {
+            causes.push(secondary);
+            ProviderError::Combined {
+                primary,
+                secondary: causes,
+            }
+        }
+        primary => ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary: vec![secondary],
+        },
     }
 }
 
@@ -165,7 +194,7 @@ pub(crate) fn after_input_dispatch(
     operation: ProviderOperation,
 ) -> ProviderError {
     match error {
-        ProviderError::Failure { failure, message }
+        ProviderError::Failure { failure, message, source }
             if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
                 && matches!(
                     failure.phase(),
@@ -173,13 +202,14 @@ pub(crate) fn after_input_dispatch(
                         | forge_provider_api::ProviderPhase::Preparation
                 ) =>
         {
-            ProviderError::from_failure(
-                failure.for_operation(operation).at_phase(
+            ProviderError::Failure {
+                failure: failure.for_operation(operation).at_phase(
                     forge_provider_api::ProviderPhase::Observation,
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
                 message,
-            )
+                source,
+            }
         }
         ProviderError::Combined { primary, secondary } => ProviderError::Combined {
             primary: Box::new(after_input_dispatch(*primary, operation)),
@@ -196,8 +226,9 @@ pub(super) fn configuration_failure(primary: ProviderError, cause: ProviderError
             ProviderError::Failure {
                 failure: classification,
                 message: None,
+                source: None,
             },
-            ProviderError::Failure { failure, message },
+            ProviderError::Failure { failure, message, source },
         ) if classification.kind() == failure.kind()
             && matches!(
                 failure.operation(),
@@ -206,12 +237,13 @@ pub(super) fn configuration_failure(primary: ProviderError, cause: ProviderError
                     | ProviderOperation::TerminalList
             ) =>
         {
-            ProviderError::from_failure(
-                failure
+            ProviderError::Failure {
+                failure: failure
                     .for_operation(classification.operation())
                     .at_phase(classification.phase(), classification.disposition()),
                 message,
-            )
+                source,
+            }
         }
         (primary, cause) => ProviderError::Combined {
             primary: Box::new(primary),
@@ -225,6 +257,7 @@ pub(crate) fn trace_failure_kind(error: &ProviderError) -> ProviderFailureKind {
     match error.primary_cause() {
         ProviderError::Failure { failure, .. } => failure.kind(),
         ProviderError::Combined { .. }
+        | ProviderError::WithSource { .. }
         | ProviderError::PreparationFailed(_)
         | ProviderError::PreparationCleanup { .. }
         | ProviderError::Contract(_)
@@ -268,10 +301,12 @@ mod tests {
             let cause = sdk_failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
-                &error,
+                error,
             );
             let retained = after_input_dispatch(cause, ProviderOperation::TurnSteer);
             assert_eq!(retained.message(), expected);
+            assert!(std::error::Error::source(&retained)
+                .is_some_and(|source| source.downcast_ref::<github_copilot_sdk::Error>().is_some()));
             let facts = retained.primary_failure().unwrap();
             assert_eq!(facts.operation(), ProviderOperation::TurnSteer);
             assert_eq!(

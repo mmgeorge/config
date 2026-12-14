@@ -31,7 +31,7 @@ impl AnchoredEvent {
 /// Rebuilds event positions from immutable source anchors without moving provider nodes.
 pub(crate) fn insert_event(exchange: &mut Exchange, event: TimelineEvent) -> Result<()> {
     if let TimelineEvent::Check { run } = event {
-        return exchange.record_check(run).map(drop);
+        return exchange.record_check(run).map(drop).map_err(crate::HarnessError::from);
     }
     let event = AnchoredEvent::new(exchange, Arc::new(event))?;
     let append = event.position == exchange.source_node_count()

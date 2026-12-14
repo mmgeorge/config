@@ -207,7 +207,15 @@ impl ObservationRecovery {
                 // short, a relay result. None of that says anything about the next generation,
                 // so a failed fence falls back to terminating the owner, which proves the old
                 // processes gone and drops the rest. Only a failed termination fails the restart.
-                registry.fence(&owner).await?;
+                if let Err(fence) = registry.fence(&owner).await {
+                    tracing::warn!(%fence, "terminating failed provider generation");
+                    if let Err(termination) = registry.terminate(&owner).await {
+                        return Err(ProviderLifecycleFailure::Provider(crate::provider::ProviderError::Combined {
+                            primary: Box::new(fence),
+                            secondary: vec![termination],
+                        }));
+                    }
+                }
                 Ok(Lease {
                     provider,
                     registry,
@@ -281,7 +289,16 @@ impl ObservationRecovery {
                         // an open whose result stays uncertain. Terminating the owner removes
                         // them with the owner's slot.
                         Err(error) => {
-                            lease.registry.terminate(&lease.owner).await?;
+                            tracing::warn!(%error, "retiring owner after observer replacement failed");
+                            if let Err(termination) = lease.registry.terminate(&lease.owner).await {
+                                return Err(ProviderLifecycleFailure::Provider(crate::provider::ProviderError::Combined {
+                                    primary: Box::new(crate::provider::lifecycle_error::classify(
+                                        forge_provider_api::ProviderOperation::ThreadOpen,
+                                        error.into(),
+                                    )),
+                                    secondary: vec![termination],
+                                }));
+                            }
                             // Termination removed the owner's slot, so this installs a fresh
                             // observer and leaves the native open to the next prompt.
                             lease

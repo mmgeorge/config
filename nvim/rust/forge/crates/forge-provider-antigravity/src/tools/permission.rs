@@ -253,13 +253,12 @@ fn bundled_mcp_target(
             })
             .transpose()?
     };
-    if let (Some(structured), Some(_)) = (structured, name) {
-        if Some(structured) != bundled {
+    if let (Some(structured), Some(_)) = (structured, name)
+        && Some(structured) != bundled {
             return Err(PermissionError::Invalid(
                 "ACP MCP name conflicts with its structured identity",
             ));
         }
-    }
     let Some((server, name)) = structured.or(bundled) else {
         return Ok(None);
     };

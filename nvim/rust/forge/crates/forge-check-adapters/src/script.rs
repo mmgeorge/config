@@ -134,7 +134,7 @@ impl ScriptAdapter {
             events: &path,
         };
         let request = serde_json::to_vec(&request)
-            .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+            .map_err(|error| AdapterError::source("encode script adapter request", error))?;
         let mut process = context
             .processes
             .spawn(ProcessSpec {
@@ -155,8 +155,11 @@ impl ScriptAdapter {
                 _ = tick.tick() => {
                     if let Err(error) = tail(&mut file, &mut offset, &mut lines, context.processes, accept).await {
                         process.cancel();
-                        let _ = process.wait().await;
-                        return Err(error);
+                        let cleanup = process.wait().await.err();
+                        return Err(match cleanup {
+                            Some(cleanup) => error.with_secondary(cleanup),
+                            None => error,
+                        });
                     }
                 }
             }
@@ -239,7 +242,7 @@ impl TestAdapter for ScriptAdapter {
             result: &result,
         };
         let stdin = serde_json::to_vec(&input)
-            .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+            .map_err(|error| AdapterError::source("encode adapter discovery request", error))?;
         let mut process = context
             .processes
             .spawn(ProcessSpec {
@@ -472,7 +475,7 @@ where
 /// Decode a discovery response while keeping unsupported distinct from a malformed tree.
 fn decode_discovery(bytes: &[u8]) -> Result<Discovery, AdapterError> {
     let reply: DiscoveryReply = serde_json::from_slice(bytes)
-        .map_err(|error| AdapterError::Protocol(format!("invalid discovery result: {error}")))?;
+        .map_err(|error| AdapterError::protocol_source("invalid discovery result", error))?;
     match reply {
         DiscoveryReply::Items(items) => Ok(items),
         DiscoveryReply::Unsupported { unsupported: true } => {
@@ -494,15 +497,18 @@ mod tests {
             decode_discovery(br#"{"unsupported":true}"#),
             Err(AdapterError::Unsupported(_))
         ));
+        assert!(matches!(
+            decode_discovery(br#"{"unsupported":false}"#),
+            Err(AdapterError::Protocol(_))
+        ));
         for reply in [
-            br#"{"unsupported":false}"#.as_slice(),
-            br#"{"mode":"static","items":[{"id":"a","label":"a","parent":"missing"}]}"#,
+            br#"{"mode":"static","items":[{"id":"a","label":"a","parent":"missing"}]}"#.as_slice(),
             br#"{}"#,
         ] {
-            assert!(matches!(
-                decode_discovery(reply),
-                Err(AdapterError::Protocol(_))
-            ));
+            let Err(AdapterError::ProtocolSource { source, .. }) = decode_discovery(reply) else {
+                panic!("invalid discovery tree must preserve its protocol error");
+            };
+            assert!(source.is::<serde_json::Error>());
         }
         assert!(decode_discovery(br#"{"mode":"exact","items":[]}"#).is_ok());
     }

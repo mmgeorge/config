@@ -115,23 +115,29 @@ fn write_native_settings(
         Err(error) => {
             let cause = ProfileError::Io(error).into_provider_error(operation);
             return Err(match cause {
-                ProviderError::Failure { failure, .. } => ProviderError::from_failure(
-                    failure,
-                    Some("Could not read Antigravity CLI settings.json".into()),
-                ),
+                ProviderError::Failure {
+                    failure, source, ..
+                } => {
+                    let error = ProviderError::from_failure(
+                        failure,
+                        Some("Could not read Antigravity CLI settings.json".into()),
+                    );
+                    source.map_or(error.clone(), |source| error.with_source(source))
+                }
                 other => other,
             });
         }
     };
-    let mut settings = serde_json::from_slice::<NativeSettings>(&settings).map_err(|error| {
+    let mut settings = serde_json::from_slice::<NativeSettings>(&settings).map_err(|source| {
         ProviderError::from_failure(
             ProviderFailure::new(operation, ProviderFailureKind::Rejected),
             Some(format!(
                 "Antigravity CLI settings.json has invalid content at line {}, column {}",
-                error.line(),
-                error.column()
+                source.line(),
+                source.column()
             )),
         )
+        .with_source(source)
     })?;
     settings.tool_permission = settings.tool_permission.filter(|mode| mode == "strict");
     settings.enable_terminal_sandbox = settings.enable_terminal_sandbox.filter(|enabled| *enabled);

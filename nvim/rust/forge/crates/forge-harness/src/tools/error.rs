@@ -141,6 +141,36 @@ impl From<crate::question::QuestionWaitError> for ToolError {
     }
 }
 
+impl From<forge_tools::LspDecodeError> for ToolError {
+    fn from(error: forge_tools::LspDecodeError) -> Self {
+        Self::Operation(Box::new(error))
+    }
+}
+
+impl From<forge_plan::PlanError> for ToolError {
+    fn from(error: forge_plan::PlanError) -> Self {
+        Self::Operation(Box::new(error))
+    }
+}
+
+impl From<forge_plan_review::PlanReviewError> for ToolError {
+    fn from(error: forge_plan_review::PlanReviewError) -> Self {
+        Self::Operation(Box::new(error))
+    }
+}
+
+impl From<forge_exchange::ExchangeError> for ToolError {
+    fn from(error: forge_exchange::ExchangeError) -> Self {
+        Self::Operation(Box::new(error))
+    }
+}
+
+impl From<super::invocation::TaskReplaced> for crate::error::HarnessError {
+    fn from(error: super::invocation::TaskReplaced) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 /// Add operation context while preserving typed tool errors and domain causes.
 pub(in crate::tools) trait ToolContext<T> {
     fn context(self, message: impl Into<String>) -> ToolResult<T>;

@@ -2,6 +2,12 @@
 
 use super::services::OwnerServices;
 use crate::input::{InputOfferError, questions_block_task_work};
+
+impl From<InputOfferError> for crate::error::HarnessError {
+    fn from(error: InputOfferError) -> Self {
+        Self::External(Box::new(error))
+    }
+}
 use crate::{
     input::{InputIntent, InputMessage, InputPurpose, InputSnapshot, InputUpdate},
     task::{Task, TaskInputDelivery, TaskNextAction, TaskStatus},

@@ -49,11 +49,6 @@ impl QuestionBatch {
         &self.operation_id
     }
 
-    /// Get the first target for owner-event tracing.
-    pub(crate) fn first_question(&self) -> &QuestionId {
-        &self.answers[0].question_id
-    }
-
     /// Expand decisions for the shared mutation engine without committing between them.
     pub(super) fn into_commands(self) -> Vec<QuestionCommand> {
         self.answers

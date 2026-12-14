@@ -61,8 +61,10 @@ impl CheckWatchdog {
                 if stop.send_replace(true) {
                     return operation.await;
                 }
-                let _ = operation.await;
-                Err(super::AdapterError::InactivityTimeout)
+                match operation.await {
+                    Ok(_) => Err(super::AdapterError::InactivityTimeout),
+                    Err(error) => Err(super::AdapterError::InactivityTimeout.with_secondary(error)),
+                }
             }
             result = &mut operation => result,
         }

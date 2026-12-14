@@ -29,7 +29,7 @@ impl TaskAuthorityProgress {
         Ok(self
             .current
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("task authority progress lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("task authority progress lock poisoned"))?
             .clone())
     }
 }
@@ -54,7 +54,7 @@ impl TaskAuthority {
         if let Some(admission) = &self.admission {
             let state = admission
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("mutation admission lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Poisoned("mutation admission lock poisoned"))?;
             ensure!(
                 matches!(*state, MutationAdmission::Open),
                 "This invocation has a pending terminal request. Finish the response; new mutations require a new turn."
@@ -72,7 +72,7 @@ impl TaskAuthority {
                 .context("invocation mutation admission is missing")?;
             let mut state = admission
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("mutation admission lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Poisoned("mutation admission lock poisoned"))?;
             ensure!(
                 matches!(*state, MutationAdmission::Open),
                 "a terminal request is already pending for this invocation"
@@ -142,7 +142,7 @@ impl TaskAuthority {
             let mut current = progress
                 .current
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("task authority progress lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Poisoned("task authority progress lock poisoned"))?;
             ensure!(
                 current.receipt() == next.receipt(),
                 "task authority advancement lost its invocation"

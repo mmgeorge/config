@@ -71,10 +71,18 @@ impl Failure<'_> {
             .map_or(ProviderFailureKind::Unknown, ErrorInfo::kind)
     }
 
-    /// Preserve the native variant label for diagnostics even for newer provider codes.
-    pub(crate) fn code(&self) -> Option<&str> {
+    /// Get a stable diagnostic label without echoing unknown provider data.
+    pub(crate) fn code(&self) -> Option<&'static str> {
         match self.codex_error_info.as_ref()? {
-            ErrorInfo::Code(code) => Some(code),
+            ErrorInfo::Code("contextWindowExceeded") => Some("contextWindowExceeded"),
+            ErrorInfo::Code("usageLimitExceeded") => Some("usageLimitExceeded"),
+            ErrorInfo::Code("rateLimitExceeded") => Some("rateLimitExceeded"),
+            ErrorInfo::Code("unauthorized") => Some("unauthorized"),
+            ErrorInfo::Code("badRequest") => Some("badRequest"),
+            ErrorInfo::Code("sandboxError") => Some("sandboxError"),
+            ErrorInfo::Code("serverOverloaded") => Some("serverOverloaded"),
+            ErrorInfo::Code("internalServerError") => Some("internalServerError"),
+            ErrorInfo::Code(_) => Some("unknownCode"),
             ErrorInfo::Connection(ConnectionError::HttpConnectionFailed(_)) => {
                 Some("httpConnectionFailed")
             }
@@ -84,7 +92,7 @@ impl Failure<'_> {
             ErrorInfo::Connection(ConnectionError::ResponseStreamDisconnected(_)) => {
                 Some("responseStreamDisconnected")
             }
-            ErrorInfo::Extension(fields) if fields.len() == 1 => fields.keys().next().copied(),
+            ErrorInfo::Extension(fields) if fields.len() == 1 => Some("extensionError"),
             _ => None,
         }
     }
@@ -104,5 +112,31 @@ pub fn transient_category(error: &Failure<'_>) -> Option<RetryCategory> {
             Some(RetryCategory::TemporaryTransport)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Failure;
+
+    #[test]
+    fn reports_only_safe_codex_error_codes() {
+        let known: Failure<'_> = serde_json::from_str(
+            r#"{"codexErrorInfo":"serverOverloaded"}"#,
+        )
+        .expect("known error code deserializes");
+        assert_eq!(known.code(), Some("serverOverloaded"));
+
+        let unknown: Failure<'_> = serde_json::from_str(
+            r#"{"codexErrorInfo":"secret-bearing-provider-text"}"#,
+        )
+        .expect("unknown error code deserializes");
+        assert_eq!(unknown.code(), Some("unknownCode"));
+
+        let extension: Failure<'_> = serde_json::from_str(
+            r#"{"codexErrorInfo":{"futureCode":{"detail":"private"}}}"#,
+        )
+        .expect("extension error deserializes");
+        assert_eq!(extension.code(), Some("extensionError"));
     }
 }

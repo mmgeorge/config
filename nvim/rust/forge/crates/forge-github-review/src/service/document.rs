@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange, Gutter,
     TextChunk, TextPosition, TextRange,
@@ -237,9 +237,7 @@ impl ReviewService {
                         ),
                     })
                     .await
-                    .map_err(|failure| {
-                        ReviewDocumentError::Invalid(format!("PR description syntax analysis failed: {failure:?}"))
-                    })?,
+                    .map_err(ReviewDocumentError::SyntaxAnalysis)?,
             )
         } else {
             None
@@ -260,7 +258,7 @@ impl ReviewService {
                 .sum::<usize>();
         let permit = analysis
             .reserve(WorkPriority::Foreground, WorkBudget::new(input_bytes, None))
-            .map_err(|failure| ReviewDocumentError::Invalid(format!("review analysis admission failed: {failure:?}")))?;
+            .map_err(ReviewDocumentError::AnalysisAdmission)?;
         let ticket = permit.ticket();
         let projection_width = width.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();

@@ -28,6 +28,8 @@ pub enum CopilotError {
     SessionId(#[from] forge_provider_api::provider_session_id::ProviderSessionIdError),
     #[error(transparent)]
     Delivery(#[from] forge_provider_api::events::EventDeliveryError),
+    #[error(transparent)]
+    Lifecycle(#[from] forge_provider_api::lifecycle::LifecycleError),
     #[error("{0}")]
     Join(#[from] tokio::task::JoinError),
     #[error("{0}")]
@@ -56,13 +58,6 @@ impl CopilotError {
         failure
     }
 
-    /// Take the classified failure when recovery needs its payload.
-    pub fn into_kind(mut self) -> Self {
-        while let Self::Context { source, .. } = self {
-            self = *source;
-        }
-        self
-    }
 
     /// Get a normalized failure if the operation already classified it.
     pub(crate) fn provider(&self) -> Option<&forge_provider_api::ProviderError> {
@@ -74,16 +69,16 @@ impl CopilotError {
 
     /// Preserve an existing provider failure before applying an operation-specific fallback.
     pub(crate) fn into_provider(self) -> Result<forge_provider_api::ProviderError> {
-        match self.into_kind() {
-            Self::Provider(error) => Ok(*error),
-            other => Err(other),
+        if let Some(provider) = self.provider().cloned() {
+            return Ok(if matches!(&self, Self::Context { .. }) {
+                provider.with_source(self)
+            } else {
+                provider
+            });
         }
+        Err(self)
     }
 
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
-    }
 }
 
 impl From<github_copilot_sdk::Error> for CopilotError {

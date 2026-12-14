@@ -100,7 +100,7 @@ impl CopilotClient {
             super::error::contextual_failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Transport,
-                &error,
+                error,
             )
         })
     }
@@ -174,7 +174,7 @@ impl CopilotClient {
                 super::error::contextual_failure(
                     ProviderOperation::ThreadFork,
                     ProviderFailureKind::Transport,
-                    &error,
+                    error,
                 )
             })
         })
@@ -200,7 +200,7 @@ impl CopilotClient {
                     }),
                 )
                     .await
-                    .map_err(|error| transport_failure(ProviderOperation::ThreadFork, &error))
+                    .map_err(|error| transport_failure(ProviderOperation::ThreadFork, error))
             },
         )
         .await
@@ -224,7 +224,7 @@ impl CopilotSession {
                 }),
             )
                 .await
-                .map_err(|error| transport_failure(operation, &error))
+                .map_err(|error| transport_failure(operation, error))
         })
         .await
     }
@@ -293,7 +293,7 @@ impl CopilotSession {
             .map_err(|error| {
                 transport_failure(
                     forge_provider_api::error::ProviderOperation::TurnInterrupt,
-                    &error,
+                    error,
                 )
             });
         match (intake, native) {
@@ -335,7 +335,7 @@ impl CopilotSession {
             Err(error) if error.rpc_code() == Some(-32601) => Ok(Withdrawal::Refused),
             Err(error) => Err(transport_failure(
                 forge_provider_api::ProviderOperation::TurnInterrupt,
-                &error,
+                error,
             )),
         }
     }
@@ -387,7 +387,7 @@ impl CopilotSession {
         )
         )
         .await?
-        .map_err(|error| transport_failure(operation, &error))?;
+        .map_err(|error| transport_failure(operation, error))?;
         crate::events::decode::todos(snapshot.rows)
             .ok_or_else(|| native_failure(operation, ProviderFailureKind::Protocol))
     }
@@ -413,12 +413,12 @@ impl CopilotSession {
         crate::transport::request::typed("session.tasks.refresh", self.inner.rpc().tasks().refresh())
             .await
             .map_err(|error| {
-                transport_failure(forge_provider_api::ProviderOperation::TerminalList, &error)
+                transport_failure(forge_provider_api::ProviderOperation::TerminalList, error)
             })?;
         crate::transport::request::typed("session.tasks.list", self.inner.rpc().tasks().list())
             .await
             .map_err(|error| {
-                transport_failure(forge_provider_api::ProviderOperation::TerminalList, &error)
+                transport_failure(forge_provider_api::ProviderOperation::TerminalList, error)
             })
     }
 
@@ -463,7 +463,7 @@ impl CopilotSession {
             .map_err(|error| {
                 transport_failure(
                     forge_provider_api::error::ProviderOperation::ThreadConfigure,
-                    &error,
+                    error,
                 )
             })
     }
@@ -490,7 +490,7 @@ impl CopilotSession {
             .map_err(|error| {
                 transport_failure(
                     forge_provider_api::ProviderOperation::ThreadConfigure,
-                    &error,
+                    error,
                 )
             })?;
         confirm_model_switch(model, &result)
@@ -537,7 +537,7 @@ impl CopilotSession {
         result.map_err(|error| {
             contextual_transport_failure(
                 forge_provider_api::error::ProviderOperation::TurnStart,
-                &error,
+                error,
             )
         })
     }
@@ -571,7 +571,7 @@ impl CopilotSession {
                         }
                     }
                     Err(error) if error.rpc_code() == Some(-32601) => {}
-                    Err(error) => return Err(transport_failure(OPERATION, &error)),
+                    Err(error) => return Err(transport_failure(OPERATION, error)),
                 }
                 self.inspect_aggregate_context(context).await
             } => result,
@@ -601,7 +601,7 @@ impl CopilotSession {
                 .map(normalize_aggregate_context)
                 .transpose(),
             Err(error) if error.rpc_code() == Some(-32601) => Ok(None),
-            Err(error) => Err(transport_failure(OPERATION, &error)),
+            Err(error) => Err(transport_failure(OPERATION, error)),
         }
     }
 
@@ -687,7 +687,7 @@ impl CopilotSession {
             error.into_provider().unwrap_or_else(|error| {
                 contextual_transport_failure(
                     forge_provider_api::ProviderOperation::TerminalTerminate,
-                    &error,
+                    error,
                 )
             })
         })
@@ -697,7 +697,7 @@ impl CopilotSession {
         let tail = crate::transport::request::typed("session.eventLog.tail", self.inner.rpc().event_log().tail())
             .await
             .map_err(|error| {
-                transport_failure(forge_provider_api::ProviderOperation::TurnStart, &error)
+                transport_failure(forge_provider_api::ProviderOperation::TurnStart, error)
             })?;
         let history = crate::transport::request::typed(
             "session.eventLog.read",
@@ -714,7 +714,7 @@ impl CopilotSession {
         )
             .await
             .map_err(|error| {
-                transport_failure(forge_provider_api::ProviderOperation::TurnStart, &error)
+                transport_failure(forge_provider_api::ProviderOperation::TurnStart, error)
             })?;
         if history.cursor_status != EventsCursorStatus::Ok {
             return Err(native_failure(
@@ -808,7 +808,7 @@ impl CopilotSession {
             error.into_provider().unwrap_or_else(|error| {
                 contextual_transport_failure(
                     forge_provider_api::ProviderOperation::InputRetract,
-                    &error,
+                    error,
                 )
             })
         })
@@ -875,7 +875,7 @@ impl CopilotSession {
                 }),
             )
                 .await
-                .map_err(|error| transport_failure(OPERATION, &error))?;
+                .map_err(|error| transport_failure(OPERATION, error))?;
             if history.cursor_status != EventsCursorStatus::Ok {
                 return Err(transport());
             }
@@ -958,7 +958,7 @@ impl CopilotSession {
                     },
                 ))
             }
-            Err(error) => Err(transport_failure(OPERATION, &error)),
+            Err(error) => Err(transport_failure(OPERATION, error)),
         }
     }
 
@@ -1019,7 +1019,7 @@ impl CopilotSession {
         result.map_err(|error| {
             contextual_transport_failure(
                 forge_provider_api::error::ProviderOperation::TurnStart,
-                &error,
+                error,
             )
         })
     }
@@ -1313,7 +1313,7 @@ fn native_compaction_result(
 }
 
 fn mcp_query_failure(error: crate::CopilotError) -> ProviderError {
-    contextual_transport_failure(ProviderOperation::McpList, &error)
+    contextual_transport_failure(ProviderOperation::McpList, error)
 }
 
 async fn resolve_fork_cut<F>(
@@ -1369,7 +1369,7 @@ where
 /// Extract native messages through the context attached to a typed SDK error.
 fn contextual_transport_failure(
     operation: ProviderOperation,
-    error: &crate::CopilotError,
+    error: crate::CopilotError,
 ) -> ProviderError {
     super::error::contextual_failure(operation, ProviderFailureKind::Transport, error)
 }
@@ -1377,7 +1377,7 @@ fn contextual_transport_failure(
 /// Preserve SDK transport diagnostics without including structured response data.
 fn transport_failure(
     operation: forge_provider_api::ProviderOperation,
-    error: &github_copilot_sdk::Error,
+    error: github_copilot_sdk::Error,
 ) -> ProviderError {
     super::error::sdk_failure(operation, ProviderFailureKind::Transport, error)
 }

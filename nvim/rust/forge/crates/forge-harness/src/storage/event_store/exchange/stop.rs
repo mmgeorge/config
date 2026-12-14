@@ -69,7 +69,7 @@ impl SqliteStore {
                 }
                 Ok(())
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Freeze the stopped foreground before its owner collects the native interrupt.
@@ -204,7 +204,7 @@ fn settle_resident_stop(
         exchange_id,
         stopped_at,
         cause,
-    )
+    ).map_err(crate::HarnessError::from)
 }
 
 /// Settle this exchange's unresolved turns and their owned work before recording its next phase.
@@ -275,7 +275,7 @@ fn settle_unfinished_execution(
         exchange_id,
         now_ms,
     )?;
-    super::super::tool::entity::settle_unfinished_foreground(connection, exchange_id, now_ms, cause)
+    super::super::tool::entity::settle_unfinished_foreground(connection, exchange_id, now_ms, cause).map_err(crate::HarnessError::from)
 }
 
 fn settlement_owner<'exchange>(
@@ -318,5 +318,5 @@ fn settle_resident_turn(
             reported_duration_ms: turn.duration_ms(),
             cause,
         },
-    )
+    ).map_err(crate::HarnessError::from)
 }

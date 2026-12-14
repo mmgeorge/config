@@ -68,10 +68,10 @@ impl ResolutionDeadline {
     }
 
     /// Run CPU-bound preparation off the async runtime. Only the caller can commit its output.
-    pub async fn process<T: Send + 'static>(
+    pub async fn process<T: Send + 'static, E: From<crate::PlanError> + Send + 'static>(
         self,
-        work: impl FnOnce() -> Result<T> + Send + 'static,
-    ) -> Result<T> {
+        work: impl FnOnce() -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E> {
         self.wait(async {
             tokio::task::spawn_blocking(super::analysis::worker(move || {
                 PROCESSING.sync_scope(self, || {
@@ -79,13 +79,13 @@ impl ResolutionDeadline {
                     work()
                 })
             }))
-            .await?
+            .await.map_err(crate::PlanError::from)?
         })
         .await
     }
 
     /// Bind synchronous broker preparation to its remaining budget.
-    pub fn scope<T>(self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub fn scope<T, E: From<crate::PlanError>>(self, work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         self.remaining()?;
         PROCESSING.sync_scope(self, work)
     }

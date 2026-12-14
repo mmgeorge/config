@@ -103,7 +103,10 @@ fn replace(
                 indent,
                 width,
                 &open.excerpts,
-            )?;
+            )
+            .map_err(|error| {
+                forge_session_view::SessionViewError::Callback(Box::new(error))
+            })?;
             set_origin(&mut rendered, offset);
             if last {
                 tail = rendered.message_tail.take().map(|tail| {

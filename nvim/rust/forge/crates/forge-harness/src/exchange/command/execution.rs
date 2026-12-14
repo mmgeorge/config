@@ -140,7 +140,7 @@ struct StoredExecutionSelection {
 /// Bind pending approval to the exact committed question set and answer revision.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PlanQuestionSetSelection {
+pub struct PlanQuestionSetSelection {
     id: ApprovalQuestionSetId,
     revision: std::num::NonZeroU32,
     answer_revision: u64,

@@ -1150,7 +1150,7 @@ fn record_passing_check(
         started_at_ms..started_at_ms + 1,
         Vec::new(),
     );
-    exchange.record_check(run).map(drop)
+    exchange.record_check(run).map(drop).map_err(Into::into)
 }
 
 fn rows_of(exchange: forge_harness::exchange::Exchange) -> Result<Vec<String>> {

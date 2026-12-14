@@ -26,6 +26,10 @@ pub struct ExcerptCache {
     pub code: HashMap<MarkdownCodeSource, CodeCaptures>,
     fragment_owner: HashMap<BlockId, BlockId>,
     fence: HashMap<BlockId, HashMap<LinkedCodeFence, Option<ExcerptContext>>>,
+    failure: HashMap<
+        BlockId,
+        HashMap<LinkedCodeFence, Arc<dyn std::error::Error + Send + Sync>>,
+    >,
     pub math: HashMap<BlockId, HashMap<String, String>>,
     /// Suggestion targets for settled response blocks, resolved from the prompt
     /// of the exchange that owns each response.
@@ -56,7 +60,40 @@ impl ExcerptCache {
         self.fence
             .entry(owner.clone())
             .or_default()
-            .insert(fence, context);
+            .insert(fence.clone(), context);
+        if let Some(failures) = self.failure.get_mut(owner) {
+            failures.remove(&fence);
+        }
+    }
+
+    /// Retain a failed optional enrichment while the renderer uses its ordinary fallback.
+    pub fn remember_failure(
+        &mut self,
+        block: &BlockId,
+        mut fence: LinkedCodeFence,
+        failure: impl std::error::Error + Send + Sync + 'static,
+    ) {
+        let owner = self.fragment_owner.get(block).unwrap_or(block);
+        fence.first_row = 0;
+        self.failure
+            .entry(owner.clone())
+            .or_default()
+            .insert(fence, Arc::new(failure));
+    }
+
+    /// Inspect a retained error for optional excerpt enrichment.
+    pub fn failure(
+        &self,
+        block: &BlockId,
+        fence: &LinkedCodeFence,
+    ) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        let owner = self.fragment_owner.get(block).unwrap_or(block);
+        let mut fence = fence.clone();
+        fence.first_row = 0;
+        self.failure
+            .get(owner)?
+            .get(&fence)
+            .map(|failure| failure.as_ref())
     }
 }
 
@@ -240,9 +277,14 @@ pub async fn declaration_context(
     fence: &LinkedCodeFence,
     engine: &Arc<SourceAnalysis>,
     deadline: Instant,
-) -> Option<ExcerptContext> {
-    let language = SyntaxLanguage::for_path(path.to_str()?)?;
-    let source = SourceVersion::new(source.into_bytes(), Representation::Raw).ok()?;
+) -> Result<Option<ExcerptContext>> {
+    let Some(path_text) = path.to_str() else {
+        return Ok(None);
+    };
+    let Some(language) = SyntaxLanguage::for_path(path_text) else {
+        return Ok(None);
+    };
+    let source = SourceVersion::new(source.into_bytes(), Representation::Raw)?;
     let syntax = engine
         .analyze(ParseRequest {
             source,
@@ -250,8 +292,7 @@ pub async fn declaration_context(
             priority: WorkPriority::Visible,
             deadline: Some(deadline),
         })
-        .await
-        .ok()?;
+        .await?;
     let outline = syntax.outline();
     let scope = outline
         .scope
@@ -259,7 +300,10 @@ pub async fn declaration_context(
         .filter(|scope| {
             scope.extent.start <= fence.source.start && fence.source.end <= scope.extent.end
         })
-        .min_by_key(|scope| scope.extent.len())?;
+        .min_by_key(|scope| scope.extent.len());
+    let Some(scope) = scope else {
+        return Ok(None);
+    };
     let lines: Vec<_> = syntax.source().text().lines().collect();
     let body_indent = fence
         .text
@@ -288,14 +332,14 @@ pub async fn declaration_context(
             priority: 150,
         }],
     };
-    let source_row = |row: usize, text: &str| {
+    let source_row = |row: usize, text: &str| -> Result<ContextRow> {
         let mut metadata = BlockMetadata::default();
         forge_diff_view::projection::append_syntax_row(&mut metadata, &syntax, row, 0, text)
-            .ok()?;
+            ?;
         for span in &mut metadata.visible_decoration {
             span.priority = span.priority.saturating_add(20);
         }
-        Some(ContextRow {
+        Ok(ContextRow {
             text: text.into(),
             source: Some(row),
             decoration: metadata.visible_decoration,
@@ -328,7 +372,7 @@ pub async fn declaration_context(
         after.push(source_row(closing, lines[closing])?);
     }
 
-    Some(ExcerptContext { before, after })
+    Ok(Some(ExcerptContext { before, after }))
 }
 
 /// Retain literal fenced source and its exact rendered positions for stale-result checks.

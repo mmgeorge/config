@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 const CAPACITY: usize = forge_protocol::MAX_PENDING_FRAMES;
 
-pub(crate) use forge_exchange::checks::CheckOwnerFailure;
+pub(crate) type CheckOwnerFailure = forge_exchange::checks::CheckOwnerFailure<crate::HarnessError>;
 
 /// Carry only host-assigned invocation authority and normalized prepared check work.
 pub(crate) struct ToolCheckRequest {
@@ -129,7 +129,9 @@ impl CheckOwnerSender {
             reply,
         })))
         .await?;
-        receiver.await.map_err(|_| CheckOwnerFailure::Unavailable)?
+        receiver
+            .await
+            .map_err(|error| CheckOwnerFailure::Worker(error.into()))?
     }
 
     /// Request cancellation of a session run on behalf of the authenticated invocation.
@@ -145,7 +147,9 @@ impl CheckOwnerSender {
             reply,
         })
         .await?;
-        receiver.await.map_err(|_| CheckOwnerFailure::Unavailable)?
+        receiver
+            .await
+            .map_err(|error| CheckOwnerFailure::Worker(error.into()))?
     }
 
     /// Ask the owner to drive automatic completion checks and any resulting repair work.
@@ -155,14 +159,16 @@ impl CheckOwnerSender {
             reply,
         }))
         .await?;
-        receiver.await.map_err(|_| CheckOwnerFailure::Unavailable)?
+        receiver
+            .await
+            .map_err(|error| CheckOwnerFailure::Worker(error.into()))?
     }
 
     async fn send(&self, event: CheckOwnerEvent) -> Result<(), CheckOwnerFailure> {
         self.sender
             .send(event)
             .await
-            .map_err(|_| CheckOwnerFailure::Unavailable)
+            .map_err(|error| CheckOwnerFailure::Worker(error.into()))
     }
 }
 
@@ -445,10 +451,13 @@ impl CheckOwnerRuns {
             write_receipt(&receipt_path, &receipt)
         };
         if let Err(error) = receipt_commit {
-            let message = format!("could not retain queued check receipt: {error:#}");
             let settled = self.runner.finish_queued(run, sink.as_ref(), Some(error));
-            let _ = reply.send(Err(CheckOwnerFailure::Worker(crate::error::HarnessError::from(message))));
-            return settled.map_err(CheckOwnerFailure::Worker);
+            let result = match settled {
+                Err(error) => Err(CheckOwnerFailure::Worker(error)),
+                Ok(()) => Err(CheckOwnerFailure::Unavailable),
+            };
+            let _ = reply.send(result);
+            return Ok(());
         }
         let run_id = run.id.clone();
         self.admitted.insert(key, (receipt.request, run_id.clone()));
@@ -520,11 +529,11 @@ impl CheckOwnerRuns {
                 let outcome = match completion {
                     Ok(receiver) => receiver
                         .await
-                        .map_err(|_| CheckOwnerFailure::Unavailable)
+                        .map_err(|error| CheckOwnerFailure::Worker(error.into()))
                         .and_then(|result| {
                             result
                                 .map(|_| ())
-                                .map_err(|error| CheckOwnerFailure::Worker(crate::error::HarnessError::from(error)))
+                                .map_err(CheckOwnerFailure::Worker)
                         }),
                     Err(settled) => settled,
                 };
@@ -555,22 +564,22 @@ impl CheckOwnerRuns {
 
     /// Interrupt every retained run and preserve all collection futures.
     pub(crate) fn cancel_all(&self) -> Result<(), CheckOwnerFailure> {
-        let mut failures = Vec::new();
+        let mut failure: Option<crate::error::HarnessError> = None;
         for run_id in self
             .scopes
             .keys()
             .chain(self.queued.iter().map(|check| &check.run.id))
         {
             if let Err(error) = self.runner.cancel_for_collection(run_id) {
-                failures.push(format!("{run_id}: {error:#}"));
+                let error = error.context(format!("cancel check run {run_id}"));
+                failure = Some(match failure {
+                    Some(primary) => primary.with_secondary(error),
+                    None => error,
+                });
             }
         }
-        if !failures.is_empty() {
-            failures.sort_unstable();
-            return Err(CheckOwnerFailure::Worker(crate::error::HarnessError::Rejected(format!(
-                "could not cancel check runs: {}",
-                failures.join(", ")
-            ))));
+        if let Some(error) = failure {
+            return Err(CheckOwnerFailure::Worker(error));
         }
         Ok(())
     }
@@ -617,7 +626,7 @@ fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> crate::err
     use std::io::Write;
     let directory = path
         .parent()
-        .ok_or_else(|| crate::error::HarnessError::Rejected(format!("check receipt has no parent")))?;
+        .ok_or_else(|| crate::error::HarnessError::Rejected("check receipt has no parent".to_owned()))?;
     std::fs::create_dir_all(directory)?;
     let temporary = directory.join(format!(".receipt-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()

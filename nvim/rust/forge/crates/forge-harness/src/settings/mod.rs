@@ -12,7 +12,7 @@ pub(crate) use catalog::ServerResource;
 pub(crate) use catalog::{ResourceCatalog, SkillResource};
 pub use import::ImportKind;
 pub(crate) use import::{ImportedResource, NativeImport};
-pub(crate) use model_selection::ValidatedModelSelection;
+pub(crate) use model_selection::{ModelSelectionError, ValidatedModelSelection};
 pub(crate) use provider_features::ProviderFeatures;
 pub(crate) use receipt::SettingsRequest;
 pub(crate) use resources::{SessionResources, select_skills};

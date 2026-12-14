@@ -116,7 +116,10 @@ impl CaptureStore<'_> {
         let mut files = BTreeMap::new();
         visit_records(
             &self.directory,
-            &mut super::resolution_deadline::ResolutionDeadline::check,
+            &mut || {
+                super::resolution_deadline::ResolutionDeadline::check()
+                    .map_err(crate::HarnessError::from)
+            },
             |record, path| {
                 // The walker already rejected links at each level. Check the relative
                 // name without resolving all ancestors again for every sibling.

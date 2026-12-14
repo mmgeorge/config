@@ -367,7 +367,7 @@ impl PlanReviewStore {
             let mut store = self
                 .document
                 .lock()
-                .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
             let (review, admission) = store
                 .get_mut(&input.document)
                 .context("plan review document is closed")?;
@@ -412,7 +412,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (review, admission) = store
             .get_mut(&input.document)
             .context("plan review document is closed")?;
@@ -453,7 +453,7 @@ impl PlanReviewStore {
             let store = self
                 .document
                 .lock()
-                .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
             let (document, admission) = store.get(id).context("plan review document is closed")?;
             admission.check()?;
             ensure!(
@@ -532,7 +532,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -561,7 +561,7 @@ impl PlanReviewStore {
             let mut recent = self
                 .recent_symbols
                 .lock()
-                .map_err(|_| crate::error::rejected!("plan symbol cache lock poisoned"))?;
+                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan symbol cache lock poisoned"))?;
             match recent.as_ref() {
                 Some((previous, symbols)) if previous == &digest => files.symbols = symbols.clone(),
                 _ => *recent = Some((digest, files.symbols.clone())),
@@ -579,7 +579,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -591,7 +591,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get_mut(&input.document)
             .context("plan review document is closed")?;
@@ -611,7 +611,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         admission.check()?;
         let source_edit = document.source_edit();
         let opened = ReviewDelivery(Delivery::OpenedReview(Box::new(OpenedReview {
@@ -638,7 +638,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -656,7 +656,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -676,7 +676,7 @@ impl PlanReviewStore {
         let store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get(&input.document)
             .context("plan review document is closed")?;
@@ -732,7 +732,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get_mut(&input.document)
             .context("plan review document is closed")?;
@@ -857,7 +857,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get_mut(&input.document)
             .context("plan review document is closed")?;
@@ -963,7 +963,7 @@ impl PlanReviewStore {
         let mut store = self
             .document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?;
         let (document, admission) = store
             .get_mut(id)
             .context("plan review document is closed")?;
@@ -975,7 +975,7 @@ impl PlanReviewStore {
         self.admission.cancel(id);
         self.document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?
             .remove(id);
         self.admission.wait_closed(id).await;
         Ok(())
@@ -985,7 +985,7 @@ impl PlanReviewStore {
         self.admission.cancel_all();
         self.document
             .lock()
-            .map_err(|_| crate::error::rejected!("plan review store lock poisoned"))?
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))?
             .clear();
         Ok(())
     }
@@ -1400,7 +1400,7 @@ impl EditablePlanReview<'_> {
                 row,
                 column,
             )
-            .map_err(|error| crate::error::rejected!("{error:?}"))?;
+            ?;
             if let super::PlanReviewTarget::Declaration { line, .. } = &mut selected_anchor.target {
                 *line = position.line;
             }
@@ -1536,7 +1536,7 @@ impl EditablePlanReview<'_> {
                                     row,
                                     column,
                                 )
-                                .map_err(|error| crate::error::rejected!("{error:?}"))?;
+                                ?;
                             if let super::PlanReviewTarget::Declaration { line, .. } =
                                 &mut selected.target
                             {
@@ -1645,7 +1645,7 @@ impl ReadOnlyPlanReview {
         let mut reference = self
             .reference
             .lock()
-            .map_err(|_| crate::error::rejected!("plan reference cache lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned"))?;
         let index = match reference.entry(baseline) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1686,7 +1686,7 @@ impl ReadOnlyPlanReview {
                 row,
                 column,
             )
-            .map_err(|error| crate::error::rejected!("{error:?}"))?;
+            ?;
             if let super::PlanReviewTarget::Declaration { line, .. } = &mut selected_anchor.target {
                 *line = position.line;
             }
@@ -1715,7 +1715,7 @@ impl ReadOnlyPlanReview {
         let mut context = self
             .reference_context
             .lock()
-            .map_err(|_| crate::error::rejected!("plan reference context cache lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan reference context cache lock poisoned"))?;
         let context = match context.entry(baseline) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
@@ -1738,7 +1738,7 @@ impl ReadOnlyPlanReview {
         let reference = self
             .reference
             .lock()
-            .map_err(|_| crate::error::rejected!("plan reference cache lock poisoned"))?
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned"))?
             .values()
             .flat_map(|index| &index.occurrence)
             .find(|reference| reference.id == id)
@@ -2215,7 +2215,7 @@ impl ReadOnlyPlanReview {
             let mut reference = self
                 .reference
                 .lock()
-                .map_err(|_| crate::error::rejected!("plan reference cache lock poisoned"))?;
+                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan reference cache lock poisoned"))?;
             let index = match reference.entry(baseline) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -2243,7 +2243,7 @@ impl ReadOnlyPlanReview {
                 .context("declaration resolver is unavailable")?;
             let mut resolver = resolver
                 .lock()
-                .map_err(|_| crate::error::rejected!("declaration resolver lock poisoned"))?;
+                .map_err(|_| crate::error::PlanReviewError::Poisoned("declaration resolver lock poisoned"))?;
             let resolver = if side == "baseline" {
                 &mut resolver.1
             } else {
@@ -2289,7 +2289,7 @@ impl ReadOnlyPlanReview {
             row,
             column,
         )
-        .map_err(|error| crate::error::rejected!("{error:?}"))?;
+        ?;
         let resolver = self
             .source
             .resolver
@@ -2297,7 +2297,7 @@ impl ReadOnlyPlanReview {
             .context("declaration resolver is unavailable")?;
         let mut resolver = resolver
             .lock()
-            .map_err(|_| crate::error::rejected!("declaration resolver lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("declaration resolver lock poisoned"))?;
         Ok(if side == "baseline" {
             resolver.1.at(path, position.line, position.column)
         } else {
@@ -2367,7 +2367,7 @@ impl ReadOnlyPlanReview {
                     row,
                     column,
                 )
-                .map_err(|error| crate::error::rejected!("{error:?}"))?;
+                ?;
                 if super::workspace_definition::map_position(path, saved, &baseline.text, position)?
                     .is_none()
                 {
@@ -2597,7 +2597,7 @@ impl ReadOnlyPlanReview {
                 ))));
             };
             let presentation = forge_syntax::syntax::DeclarationOverview::present(&relative, text)
-                .map_err(|error| crate::error::rejected!("{error:?}"))?;
+                ?;
             let display_position = forge_syntax::syntax::DeclarationOverview::display_position(
                 &relative,
                 text,
@@ -2606,7 +2606,7 @@ impl ReadOnlyPlanReview {
                     column: destination.column,
                 },
             )
-            .map_err(|error| crate::error::rejected!("{error:?}"))?;
+            ?;
             let row_anchor = presentation.source[(display_position.line - 1) as usize];
             for block in self
                 .document

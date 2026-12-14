@@ -8,12 +8,12 @@ pub(in crate::storage) use forge_harness_storage::exchange::hydrate::load;
 impl SqliteStore {
     /// List this session's own saved exchanges in their recorded order.
     pub(in crate::storage) fn list_event_exchanges(&self, session: &str) -> Result<Vec<Exchange>> {
-        self.read_snapshot(|| hydrate::list(&self.connection, session, &self.data_root))
+        self.read_snapshot(|| hydrate::list(&self.connection, session, &self.data_root).map_err(crate::HarnessError::from))
     }
 
     /// Read one saved exchange and its display data in a consistent snapshot.
     pub(in crate::storage) fn load_event_exchange(&self, id: &str) -> Result<Option<Exchange>> {
-        self.read_snapshot(|| load(&self.connection, id, Some(&self.data_root), true))
+        self.read_snapshot(|| load(&self.connection, id, Some(&self.data_root), true).map_err(crate::HarnessError::from))
     }
 
     /// Read lifecycle and tool facts without opening message bodies.
@@ -21,7 +21,7 @@ impl SqliteStore {
         &self,
         id: &str,
     ) -> Result<Option<Exchange>> {
-        self.read_snapshot(|| load(&self.connection, id, Some(&self.data_root), false))
+        self.read_snapshot(|| load(&self.connection, id, Some(&self.data_root), false).map_err(crate::HarnessError::from))
     }
 
     /// Read a saved exchange and its message bodies.
@@ -29,7 +29,7 @@ impl SqliteStore {
         &self,
         id: &str,
     ) -> Result<Option<Exchange>> {
-        self.read_snapshot(|| load(&self.connection, id, Some(&self.data_root), true))
+        self.read_snapshot(|| load(&self.connection, id, Some(&self.data_root), true).map_err(crate::HarnessError::from))
     }
 
     /// Read the saved exchange opened by the requested input.
@@ -39,7 +39,7 @@ impl SqliteStore {
         input: &str,
     ) -> Result<Option<Exchange>> {
         self.read_snapshot(|| {
-            hydrate::input_exchange(&self.connection, session, input, &self.data_root)
+            hydrate::input_exchange(&self.connection, session, input, &self.data_root).map_err(crate::HarnessError::from)
         })
     }
 }

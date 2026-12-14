@@ -523,7 +523,7 @@ impl GithubClient {
     ) -> Result<ReviewReceipt, RemoteFailure> {
         request
             .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()).with_source(error))?;
         if matches!(request.mutation, ReviewMutation::PullRequestCreate { .. }) {
             let endpoint = format!(
                 "repos/{}/pulls/{remote_id}",
@@ -949,7 +949,7 @@ impl GithubClient {
                 return Response::deserialize(serde::de::value::UnitDeserializer::<
                     serde::de::value::Error,
                 >::new())
-                .map_err(|error| invalid(error.to_string()));
+                .map_err(|error| invalid(error.to_string()).with_source(error));
             }
             response.into_json()
         })
@@ -962,7 +962,7 @@ impl GithubClient {
     ) -> Result<(), RemoteFailure> {
         request
             .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()).with_source(error))?;
         let prefix = format!("repos/{}", request.resource.repository.repository_name());
         let number = request.resource.number;
         if let ReviewMutation::PullRequestCreate {
@@ -1861,6 +1861,7 @@ fn encode_component(value: &str) -> String {
 
 fn invalid(message: impl Into<String>) -> RemoteFailure {
     RemoteFailure {
+        source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),
     }

@@ -182,7 +182,7 @@ impl HarnessBroker {
                                 },
                                 now,
                             )?;
-                            Ok(event)
+                            Ok::<_, crate::HarnessError>(event)
                         },
                     )?;
                     events.push(event);
@@ -497,7 +497,6 @@ impl HarnessBroker {
                     request: transaction.request.clone(),
                     engine: transaction.engine.clone(),
                     sink: transaction.provider_event_sink.clone(),
-                    trace: self.trace.clone(),
                     store: self.submission_store.clone(),
                     continuation: Some(command),
                     settlement: transaction.settlement.clone(),

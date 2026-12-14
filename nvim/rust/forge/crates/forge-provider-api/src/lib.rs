@@ -64,12 +64,16 @@ pub use events::{
 };
 pub use execution::*;
 pub use generation::{ReasoningSelection, TextGenerationRequest, TextValidator};
-pub use identity::{IdentityError, ItemId, ModelCallId, ThreadId, TurnId, UsageReportId};
+pub use identity::{
+    HostThreadIdentityError, IdentityError, ItemId, ModelCallId, ThreadId, TurnId, UsageReportId,
+};
 pub use input::{
     FileAttachment, MessageInput, PromptInput, QuestionReply, QuestionReplyOption,
     QuestionReplyResponse,
 };
-pub use lifecycle::{CompletionSnapshot, ObservationFailure, SubmissionId};
+pub use lifecycle::{
+    CompletionSnapshot, ObservationFailure, ObservationFailureKind, SubmissionId,
+};
 pub use message::*;
 pub use model::*;
 pub use operation_context::*;

@@ -15,7 +15,7 @@ use forge_provider_api::{AgentMessageRole, MessageClassification};
 use rusqlite::Connection;
 
 #[test]
-fn message_writes_only_the_completed_body_without_selects() -> Result<()> {
+fn message_writes_only_the_completed_body_without_selects() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut connection = database()?;
     let item_id = store_completed_message(&mut connection)?;
     let saved: (i64, i64, i64, i64, i64, String) = connection.query_row(
@@ -59,7 +59,7 @@ fn message_writes_only_the_completed_body_without_selects() -> Result<()> {
     Ok(())
 }
 
-fn store_completed_message(connection: &mut Connection) -> Result<String> {
+fn store_completed_message(connection: &mut Connection) -> std::result::Result<String, Box<dyn std::error::Error>> {
     let provider_item = ItemId::new("native-message")?;
     let mut message = Message::from_provider_start(
         "1",

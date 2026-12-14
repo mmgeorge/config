@@ -16,7 +16,7 @@ impl crate::storage::SqliteStore {
 fn session_name_lines(connection: &Connection, session_id: &str) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     transcript::session_name_lines(connection, session_id, |role, bytes| {
-        append_text(&mut lines, role, bytes)
+        append_text(&mut lines, role, bytes).map_err(forge_harness_storage::StorageError::from)
     })?;
     Ok(lines)
 }
@@ -24,7 +24,7 @@ fn session_name_lines(connection: &Connection, session_id: &str) -> Result<Vec<S
 fn recap_lines(connection: &Connection, session_id: &str) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     transcript::recap_lines(connection, session_id, |role, bytes| {
-        append_text(&mut lines, role, bytes)
+        append_text(&mut lines, role, bytes).map_err(forge_harness_storage::StorageError::from)
     })?;
     Ok(lines)
 }

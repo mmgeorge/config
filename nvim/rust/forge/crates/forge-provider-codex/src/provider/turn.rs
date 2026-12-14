@@ -145,11 +145,12 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
             .filter(|active| active.scope == self.address.scope)
             && active.turn_updates.borrow().is_some()
         {
-            active.cancel.send(()).map_err(|_| {
+            active.cancel.send(()).map_err(|source| {
                 failure(
                     ProviderOperation::TurnInterrupt,
                     ProviderFailureKind::Transport,
                 )
+                .with_source(source)
             })?;
         }
         Ok(())
@@ -458,8 +459,9 @@ async fn observe_execution(
                     .await
                     .normalize_retained(&message, &session.workspace)
                     .await
-                    .map_err(|_| {
+                    .map_err(|source| {
                         failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                            .with_source(source)
                     })?
                     .unwrap_or_default();
                 for event in events {
@@ -551,7 +553,10 @@ async fn observe_execution(
             Some(
                 CompletionParameters::deserialize(&message.params)
                     .map(CompletionParameters::into_completion)
-                    .unwrap_or_default(),
+                    .map_err(|source| {
+                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                            .with_source(source)
+                    })?,
             )
         } else {
             None
@@ -620,18 +625,31 @@ async fn observe_execution(
         }
         let mut output = crate::events::normalization::CodexOutput::default();
         let mut normalization = session.normalization.lock().await;
-        if let Err(_error) = normalization
+        if let Err(error) = normalization
             .normalize(&message, &mut output, None, &session.workspace)
             .await
         {
             drop(normalization);
+            let diagnostic = crate::events::normalization::safe_diagnostic(&error)
+                .unwrap_or("Codex native event could not be normalized");
+            let error = Arc::new(error);
             return Err(lose_observation(
                 &session,
                 &request,
                 &native_address,
                 &descendants,
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                ProviderError::from_failure(
+                    ProviderFailure::new(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::Protocol,
+                    ),
+                    Some(diagnostic.to_owned()),
+                )
+                .with_source(Arc::clone(&error)),
+                forge_provider_api::lifecycle::ObservationFailure::Protocol.with_cause(
+                    diagnostic,
+                    error,
+                ),
             )
             .await);
         }
@@ -681,8 +699,17 @@ async fn observe_execution(
                 &request,
                 &native_address,
                 &descendants,
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(
+                    crate::error::CodexError::ProtocolInvariant(
+                        "Codex completed a turn without retained terminal evidence",
+                    ),
+                ),
+                forge_provider_api::lifecycle::ObservationFailure::Protocol.with_cause(
+                    "Codex completed a turn without retained terminal evidence",
+                    crate::error::CodexError::ProtocolInvariant(
+                        "Codex completed a turn without retained terminal evidence",
+                    ),
+                ),
             )
             .await);
         }
@@ -730,14 +757,17 @@ async fn observe_execution(
         None,
         covered_inputs,
         session.normalization.lock().await.final_usage(&address),
-        Some(
-            forge_provider_api::CheckpointId::new(native_address.turn_id.as_str()).map_err(
-                |_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-            )?,
-        ),
+        Some(forge_provider_api::CheckpointId::new(native_address.turn_id.as_str()).map_err(
+            |source| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    .with_source(source)
+            },
+        )?),
     )
     .map(|turn| turn.with_failure_message(result.message))
-    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+    .map_err(|source| {
+        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+    })
 }
 
 async fn lose_observation(
@@ -755,13 +785,19 @@ async fn lose_observation(
                 if matches!(failure.kind(), ProviderFailureKind::Transport | ProviderFailureKind::BindingClosed)
         )
     {
-        return ProviderError::Cancelled;
+        return ProviderError::Combined {
+            primary: Box::new(ProviderError::Cancelled),
+            secondary: vec![primary],
+        };
     }
-    let failure_kind = if let ProviderError::Observation(observed) = &primary {
+    let mut failure_kind = if let ProviderError::Observation(observed) = &primary {
         observed.clone()
     } else {
         failure_kind
     };
+    if failure_kind.causes().next().is_none() {
+        failure_kind = failure_kind.with_cause("Codex turn observation failed", primary.clone());
+    }
     let mut errors = vec![primary];
     let mut active_turns = descendants.active_turns();
     active_turns.push((

@@ -43,7 +43,7 @@ enum SavedOpening {
     },
     Raw {
         original: SourceVersion,
-        diagnostic: String,
+        diagnostic: crate::SourceViewError,
     },
 }
 
@@ -90,7 +90,7 @@ impl SourceDocumentService {
                     Err(diagnostic) => {
                         return Ok(SavedOpening::Raw {
                             original,
-                            diagnostic,
+                            diagnostic: diagnostic.into(),
                         });
                     }
                 };
@@ -113,7 +113,7 @@ impl SourceDocumentService {
                     }),
                     Err(failure) => Ok(SavedOpening::Raw {
                         original,
-                        diagnostic: format!("{failure:#}"),
+                        diagnostic: failure,
                     }),
                 }
             }
@@ -140,12 +140,12 @@ impl SourceDocumentService {
                     super::PreparedSource {
                         source: original,
                         syntax: None,
-                        syntax_diagnostic: Some(diagnostic.clone()),
+                        syntax_diagnostic: Some(format!("{diagnostic:#}")),
                     },
                     "diff",
                     admission,
                 )?;
-                self.get(&id)?.lock().await.saved_diagnostic = Some(diagnostic);
+                self.get(&id)?.lock().await.saved_diagnostic = Some(format!("{diagnostic:#}"));
                 output.diff_view = Some(DiffViewOptions::default());
                 return Ok(output);
             }

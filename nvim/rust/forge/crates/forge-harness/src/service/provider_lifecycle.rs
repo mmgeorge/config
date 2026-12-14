@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-type StartupOutcome = Option<std::result::Result<(), String>>;
+type StartupOutcome = Option<std::result::Result<(), ProviderLifecycleFailure>>;
 
 /// Keep the startup worker joinable while multiple requests observe its outcome.
 pub(super) struct ProviderStartupTask {
@@ -26,6 +26,10 @@ impl ProviderStartupTask {
 
     pub(super) fn succeeded(&self) -> bool {
         matches!(*self.outcome.borrow(), Some(Ok(())))
+    }
+
+    pub(super) fn failure(&self) -> Option<ProviderLifecycleFailure> {
+        self.outcome.borrow().as_ref().and_then(|outcome| outcome.as_ref().err().cloned())
     }
 }
 
@@ -95,9 +99,15 @@ impl SessionController {
                 return Err(ProviderLifecycleFailure::GenerationChanged);
             }
             (
-                broker
-                    .interactive_open_request()
-                    .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?,
+                broker.interactive_open_request().map_err(|error| {
+                    lifecycle_failure(
+                        forge_provider_api::ProviderOperation::ThreadOpen,
+                        forge_provider_api::ProviderFailureKind::Persistence,
+                        forge_provider_api::ProviderPhase::Preparation,
+                        forge_provider_api::FailureDisposition::Unchanged,
+                        error,
+                    )
+                })?,
                 broker.execution_registry(),
             )
         };
@@ -107,12 +117,26 @@ impl SessionController {
         self.attach_provider_events(&provider, sink).await?;
         registry
             .owner(
-                request
-                    .owner()
-                    .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?,
+                request.owner().map_err(|error| {
+                    lifecycle_failure(
+                        forge_provider_api::ProviderOperation::ThreadOpen,
+                        forge_provider_api::ProviderFailureKind::Protocol,
+                        forge_provider_api::ProviderPhase::Preparation,
+                        forge_provider_api::FailureDisposition::Unchanged,
+                        error,
+                    )
+                })?,
             )
             .await
-            .map_err(ProviderLifecycleFailure::Provider)?;
+            .map_err(|error| {
+                lifecycle_failure(
+                    forge_provider_api::ProviderOperation::ThreadOpen,
+                    forge_provider_api::ProviderFailureKind::Persistence,
+                    forge_provider_api::ProviderPhase::Preparation,
+                    forge_provider_api::FailureDisposition::Unchanged,
+                    error,
+                )
+            })?;
         provider.thread_open(request).await?;
         if self.input_stopping.load(Ordering::Acquire) {
             return Err(ProviderLifecycleFailure::ControllerClosed);
@@ -142,7 +166,7 @@ impl SessionController {
             .context("provider startup worker ended before reporting an outcome")?
             .clone()
             .expect("startup outcome was published")
-            .map_err(crate::error::HarnessError::Rejected)
+            .map_err(crate::error::HarnessError::from)
     }
 
     async fn provider_startup_outcome(
@@ -169,10 +193,11 @@ impl SessionController {
             }
             startup.take();
         }
-        *self
+        let previous_failure = self
             .provider_startup_error
             .lock()
-            .expect("provider startup state poisoned") = None;
+            .expect("provider startup state poisoned")
+            .clone();
         let controller = Arc::downgrade(self);
         let provider = self.provider_handle();
         let sink = sink.clone();
@@ -206,27 +231,43 @@ impl SessionController {
                 controller.resolve_inherited_model_settings(&sink, catalog);
             }
             if let Err(error) = result {
+                let error = previous_failure
+                    .clone()
+                    .map_or(error.clone(), |previous| {
+                        combine_lifecycle_failures(previous, error.into())
+                    });
                 if matches!(
                     error,
                     ProviderLifecycleFailure::GenerationChanged
                         | ProviderLifecycleFailure::ControllerClosed
                 ) {
-                    complete.send_replace(Some(Err(error.to_string())));
+                    complete.send_replace(Some(Err(error)));
                     return;
                 }
                 let message = format!("Provider initialization failed: {error}");
                 *controller
                     .provider_startup_error
                     .lock()
-                    .expect("provider startup state poisoned") = Some(message.clone());
+                    .expect("provider startup state poisoned") = Some(error.clone());
                 let session_id = controller.observer.session_id().to_owned();
                 // Keep startup collection independent of a disconnected or saturated UI.
-                let _ = controller.publications.publish(
+                let reported_error = match controller.publications.publish(
                     ProviderNotice::error(message.clone(), None).event(session_id.clone()),
                     Some(&sink),
-                );
-                complete.send_replace(Some(Err(message)));
+                ) {
+                    Ok(_) => error,
+                    Err(secondary) => combine_lifecycle_failures(error, secondary.into()),
+                };
+                *controller
+                    .provider_startup_error
+                    .lock()
+                    .expect("provider startup state poisoned") = Some(reported_error.clone());
+                complete.send_replace(Some(Err(reported_error)));
             } else {
+                *controller
+                    .provider_startup_error
+                    .lock()
+                    .expect("provider startup state poisoned") = None;
                 complete.send_replace(Some(Ok(())));
             }
         });
@@ -257,7 +298,23 @@ impl SessionController {
             // Consume the old task only after its actual completion; cancelled joins retain it.
             let result = previous.await;
             slot.take();
-            let _ = result.map_err(|_| ProviderLifecycleFailure::ObservationUnavailable)?;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    // The listener published the old generation's failure before
+                    // returning it. Joining it proves the new listener can start.
+                    tracing::warn!(error = %format_args!("{error:#}"), "retired failed provider listener");
+                }
+                Err(error) => {
+                    return Err(lifecycle_failure(
+                        forge_provider_api::ProviderOperation::ThreadOpen,
+                        forge_provider_api::ProviderFailureKind::Runtime,
+                        forge_provider_api::ProviderPhase::Observation,
+                        forge_provider_api::FailureDisposition::Uncertain,
+                        error,
+                    ));
+                }
+            }
         }
         let session_id = self.observer.session_id().to_owned();
         let controller = Arc::downgrade(self);
@@ -336,26 +393,35 @@ impl SessionController {
                 }
             }
             .await;
-            if let Err(error) = &result
-                && let Some(controller) = controller.upgrade()
-            {
-                // Retain the diagnostic before a nonblocking offer; observer collection never waits on stale UI capacity.
-                controller
-                    .publications
-                    .publish(
-                        ProviderNotice::error(
-                            format!(
-                                "Session observation failed: {}",
-                                crate::storage::error_message(error)
-                            ),
-                            None,
+            match result {
+                Err(primary) => {
+                    let Some(controller) = controller.upgrade() else {
+                        return Err(primary);
+                    };
+                    // Retain the diagnostic before a nonblocking offer; observer collection never waits on stale UI capacity.
+                    if let Err(secondary) = controller
+                        .publications
+                        .publish(
+                            ProviderNotice::error(
+                                format!(
+                                    "Session observation failed: {}",
+                                    crate::storage::error_message(&primary)
+                                ),
+                                None,
+                            )
+                            .event(session_id),
+                            messages.as_ref(),
                         )
-                        .event(session_id),
-                        messages.as_ref(),
-                    )
-                    .context("retain provider observation failure")?;
+                    {
+                        return Err(primary.with_secondary(
+                            crate::error::HarnessError::from(secondary)
+                                .context("retain provider observation failure"),
+                        ));
+                    }
+                    Err(primary)
+                }
+                Ok(()) => Ok(()),
             }
-            result
         });
         *slot = Some(SessionObservationTask { inbox, task });
         Ok(())
@@ -382,5 +448,115 @@ impl SessionController {
             result.context("session observation task failed during shutdown")??;
         }
         Ok(())
+    }
+}
+
+fn lifecycle_failure(
+    operation: forge_provider_api::ProviderOperation,
+    kind: forge_provider_api::ProviderFailureKind,
+    phase: forge_provider_api::ProviderPhase,
+    disposition: forge_provider_api::FailureDisposition,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> ProviderLifecycleFailure {
+    ProviderLifecycleFailure::Provider(
+        crate::provider::ProviderError::from_failure(
+            forge_provider_api::ProviderFailure::new(operation, kind).at_phase(phase, disposition),
+            None,
+        )
+        .with_source(source),
+    )
+}
+
+fn combine_lifecycle_failures(
+    primary: ProviderLifecycleFailure,
+    secondary: crate::error::HarnessError,
+) -> ProviderLifecycleFailure {
+    use forge_provider_api::{ProviderFailureKind, ProviderOperation};
+
+    let primary = match primary {
+        ProviderLifecycleFailure::Provider(error) => error,
+        error => crate::provider::ProviderError::failure(
+            ProviderOperation::ThreadOpen,
+            ProviderFailureKind::Unknown,
+        )
+        .with_source(error),
+    };
+    let secondary = crate::provider::ProviderError::failure(
+        ProviderOperation::ThreadOpen,
+        ProviderFailureKind::Transport,
+    )
+    .with_source(secondary);
+    ProviderLifecycleFailure::Provider(crate::provider::ProviderError::Combined {
+        primary: Box::new(primary),
+        secondary: vec![secondary],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_failure_retains_source_type() {
+        let failure = lifecycle_failure(
+            forge_provider_api::ProviderOperation::ThreadOpen,
+            forge_provider_api::ProviderFailureKind::Persistence,
+            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::FailureDisposition::Unchanged,
+            std::io::Error::other("state read failed"),
+        );
+        let ProviderLifecycleFailure::Provider(provider) = failure else {
+            panic!("provider failure should retain a provider error");
+        };
+        let source = std::error::Error::source(&provider).expect("provider cause is retained");
+        assert!(source.is::<std::io::Error>());
+    }
+
+    #[test]
+    fn lifecycle_combination_retains_both_failures() {
+        let primary = lifecycle_failure(
+            forge_provider_api::ProviderOperation::ThreadOpen,
+            forge_provider_api::ProviderFailureKind::Persistence,
+            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::FailureDisposition::Unchanged,
+            std::io::Error::other("state read failed"),
+        );
+        let combined = combine_lifecycle_failures(
+            primary,
+            crate::error::HarnessError::Io(std::io::Error::other("notice delivery failed")),
+        );
+        let ProviderLifecycleFailure::Provider(crate::provider::ProviderError::Combined {
+            primary,
+            secondary,
+        }) = combined
+        else {
+            panic!("independent startup and notice failures should remain combined");
+        };
+        assert!(std::error::Error::source(primary.as_ref()).is_some_and(|error| error.is::<std::io::Error>()));
+        assert_eq!(secondary.len(), 1);
+        assert!(std::error::Error::source(&secondary[0]).is_some_and(|error| error.is::<crate::error::HarnessError>()));
+    }
+
+    #[tokio::test]
+    async fn startup_watch_retains_typed_lifecycle_failure() {
+        let failure = lifecycle_failure(
+            forge_provider_api::ProviderOperation::ThreadOpen,
+            forge_provider_api::ProviderFailureKind::Persistence,
+            forge_provider_api::ProviderPhase::Preparation,
+            forge_provider_api::FailureDisposition::Unchanged,
+            std::io::Error::other("state read failed"),
+        );
+        let (_sender, outcome) = watch::channel(Some(Err(failure)));
+        let startup = ProviderStartupTask {
+            task: tokio::spawn(async {}),
+            outcome,
+        };
+        let ProviderLifecycleFailure::Provider(provider) = startup
+            .failure()
+            .expect("startup watch retains the provider failure")
+        else {
+            panic!("startup watch preserves the lifecycle variant");
+        };
+        assert!(std::error::Error::source(&provider).is_some_and(|error| error.is::<std::io::Error>()));
     }
 }

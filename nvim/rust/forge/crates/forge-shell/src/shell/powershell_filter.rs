@@ -211,7 +211,7 @@ pub(super) fn analyze(
             continue;
         }
         let tokens = shell_token_list(text(argument, source), CommandShell::PowerShell)
-            .map_err(|_| unsupported("parameter encoding"))?;
+            .map_err(CommandAnalysisFailure::Tokenization)?;
         let [name] = tokens.as_slice() else {
             return Err(unsupported("parameter name"));
         };

@@ -28,13 +28,16 @@ impl FrameHandler for ClaudeSessionState {
         if let Err(error) = self.handle_frame(frame).await {
             let observation = match &error {
                 ProviderError::Observation(failure) => failure.clone(),
-                _ => lifecycle::ObservationFailure::Protocol,
+                _ => lifecycle::ObservationFailure::Protocol.with_cause(
+                    "Claude stdout frame could not be applied",
+                    error.clone(),
+                ),
             };
             if let Some(sink) = self.publication_sink().await {
                 sink.fail(events::EventDeliveryError::Observation(observation));
             }
-            self.invalidate_binding(provider_failure(ProviderFailureKind::Protocol))
-                .await;
+            let cause = provider_failure(ProviderFailureKind::Protocol).with_source(error);
+            self.invalidate_binding(cause).await;
         }
     }
 
@@ -48,7 +51,7 @@ impl FrameHandler for ClaudeSessionState {
 
     async fn closed(&self, failure: Option<TransportFailure>) {
         self.commands.lock_unpoisoned().clear();
-        let kind = match failure {
+        let kind = match &failure {
             Some(TransportFailure::Decode(_)) => ProviderFailureKind::Protocol,
             _ => ProviderFailureKind::Transport,
         };
@@ -56,6 +59,10 @@ impl FrameHandler for ClaudeSessionState {
             ProviderFailure::new(ProviderOperation::TurnStart, kind)
                 .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated),
         );
+        let cause = match failure {
+            Some(failure) => cause.with_source(failure),
+            None => cause,
+        };
         self.invalidate_binding(cause).await;
     }
 }
@@ -514,7 +521,7 @@ impl ClaudeSessionState {
                 .push(result.duration_ms);
             let report = TurnUsageReport::accounting(
                 identity::UsageReportId::new(result.uuid.clone())
-                    .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?,
+                    .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?,
                 now_ms(),
                 Some(usage::TokenUsage {
                     input: usage.total_input(),
@@ -524,7 +531,7 @@ impl ClaudeSessionState {
                 }),
                 result.duration_ms,
             )
-            .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+            .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?;
             self.emit(AdapterActivity::Turn {
                 thread_id: address.thread_id,
                 turn_id: address.turn_id,

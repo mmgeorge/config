@@ -239,7 +239,10 @@ impl ExecutionComparison {
                 path,
                 accepted.as_deref().unwrap_or(""),
                 implemented.as_deref().unwrap_or(""),
-                source_at,
+                &|path| {
+                    source_at(path)
+                        .map_err(|error| forge_plan::PlanError::Callback(Box::new(error)))
+                },
             )?;
             if compare_contract {
                 if planned && delta.changes.is_empty() {
@@ -358,7 +361,7 @@ fn stamp(workspace: &Path, path: &str) -> Result<Option<crate::storage::objects:
                         .starts_with(workspace.canonicalize()?),
                 "invalid comparison source"
             );
-            crate::storage::objects::source_stamp(&target).map(Some)
+            crate::storage::objects::source_stamp(&target).map(Some).map_err(crate::HarnessError::from)
         }
     }
 }

@@ -66,6 +66,7 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
+        tracing::warn!(session_id, step, cause, "restarting provider generation");
         state.failed_work = Some(failed);
         queued_turns_reject(
             &mut state.pending,
@@ -98,7 +99,9 @@ impl ExchangeDriver {
             services,
             ..
         } = env;
-        state.failed_work = None;
+        if let Some(FailedWork::Turn(runtime)) = state.failed_work.take() {
+            tracing::debug!(session_id, step, work_id = %runtime.id, "retired failed turn after restart");
+        }
         services.cancellation.arm();
         self.execution_reopen(services);
     }
@@ -110,6 +113,7 @@ impl ExchangeDriver {
         step: u64,
         error: crate::exchange::provider_lifecycle::ProviderLifecycleFailure,
     ) {
+        tracing::error!(session_id = %env.session_id, step, %error, "provider restart failed");
         if matches!(
             error,
             crate::exchange::provider_lifecycle::ProviderLifecycleFailure::ControllerClosed

@@ -181,8 +181,9 @@ fn enumerate(
     let mut branches = Vec::new();
     for reference in references {
         check()?;
-        let reference =
-            reference.map_err(|error| crate::error::rejected!("enumerate revision reference: {error}"))?;
+        let reference = reference.map_err(|error| {
+            crate::GitError::External { operation: "enumerate revision reference".into(), source: error }
+        })?;
         let name = reference.name().as_bstr().as_bytes().to_vec();
         if name.starts_with(b"refs/heads/") || name.starts_with(b"refs/remotes/") {
             branches.push(name.clone());

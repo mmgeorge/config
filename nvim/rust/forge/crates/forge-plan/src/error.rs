@@ -3,6 +3,9 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum PlanError {
+    /// The host could not load a requested source.
+    #[error("{0}")]
+    Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Captured paths need fresh baselines before submission.
     #[error("{0}")]
     CapturedSourceChanged(#[from] crate::CapturedSourceChanged),
@@ -49,20 +52,32 @@ pub enum PlanError {
     Declaration(#[from] crate::declaration::DeclarationValidationError),
     /// A mutation of a plan document failed.
     #[error("{0}")]
-    Mutation(#[from] crate::edit::PlanMutationError),
+    Mutation(#[source] Box<crate::edit::PlanMutationError>),
     /// A check selection or invocation was invalid.
     #[error("{0}")]
     Check(#[from] forge_checks::CheckError),
+    /// The workspace owner could not load its effective check policy.
+    #[error("could not load workspace check settings")]
+    CheckSettings(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// A question deadline could not be computed.
     #[error("{0}")]
     InputTimeout(#[from] forge_protocol::timeout::InputTimeoutError),
     /// A plan revision could not construct a source version.
     #[error("{0}")]
     Source(#[from] forge_syntax::source::SourceError),
+    /// Syntax analysis failed while extracting or resolving a declaration.
+    #[error("{0}")]
+    Syntax(#[from] forge_syntax::syntax::SyntaxError),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = PlanError> = std::result::Result<T, E>;
+
+impl From<crate::edit::PlanMutationError> for PlanError {
+    fn from(error: crate::edit::PlanMutationError) -> Self {
+        Self::Mutation(Box::new(error))
+    }
+}
 
 impl PlanError {
     /// Attach diagnostic context without changing the recovery decision.

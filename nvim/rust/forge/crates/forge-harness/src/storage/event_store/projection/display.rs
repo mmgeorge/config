@@ -364,7 +364,7 @@ fn read_text_prefixes<'source>(
             }
         }
     }
-    persisted::text_prefixes(connection, ranges, crate::buffer::sections::PAGE_BYTES)
+    persisted::text_prefixes(connection, ranges, crate::buffer::sections::PAGE_BYTES).map_err(crate::HarnessError::from)
 }
 
 /// Project one visible exchange from the same saved fields as the history list.
@@ -490,7 +490,7 @@ pub(super) fn has_preceding_entry(
         session_id,
         inherited_ids,
         exchange.display_order(),
-    )
+    ).map_err(crate::HarnessError::from)
 }
 
 /// Render selected saved folds from the exchange's own rows.
@@ -841,7 +841,7 @@ fn render_question_groups<'source>(
                 group
                     .iter()
                     .map(|question| saved_question::details(connection, question))
-                    .collect::<Result<Vec<_>>>()?
+                    .collect::<forge_harness_storage::Result<Vec<_>>>()?
             } else {
                 Vec::new()
             };
@@ -1041,7 +1041,8 @@ fn answered_opening_page(
                 question.header,
                 question.wording.read(connection)?,
                 answer.text.read(connection)?
-            )?;
+            )
+            .map_err(|error| crate::HarnessError::External(Box::new(error)))?;
         }
     }
     Ok(super::windowed_document_body(
@@ -1075,7 +1076,7 @@ pub(in crate::storage::event_store) fn visible_notice(
     session_id: &str,
     notice_id: i64,
 ) -> Result<Option<Notice>> {
-    notice::current_for_session_by_id(connection, session_id, notice_id)
+    notice::current_for_session_by_id(connection, session_id, notice_id).map_err(crate::HarnessError::from)
 }
 
 fn compaction_page(

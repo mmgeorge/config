@@ -258,11 +258,11 @@ impl BackgroundManager {
         let (_admission, _runtime) = tokio::select! {
             biased;
             _ = request.cancellation.cancelled() => {
-                let _ = sender.send(Err(crate::error::HarnessError::Rejected(format!("Background generation cancelled"))));
+                let _ = sender.send(Err(crate::error::HarnessError::Rejected("Background generation cancelled".to_owned())));
                 return;
             }
             _ = self.shutdown.cancelled() => {
-                let _ = sender.send(Err(crate::error::HarnessError::Rejected(format!("Background generation cancelled"))));
+                let _ = sender.send(Err(crate::error::HarnessError::Rejected("Background generation cancelled".to_owned())));
                 return;
             }
             admitted = admitted => admitted,
@@ -302,12 +302,12 @@ impl BackgroundManager {
             Ok(policy) => policy,
             Err(error) => {
                 forward.abort();
-                let _ = forward.await;
-                let error = match broker.release_lease() {
-                    Ok(()) => error,
-                    Err(release) => {
-                        error.context(format!("Background lease release also failed: {release:#}"))
-                    }
+                let mut error = error;
+                if let Err(forward) = forward.await.context("Background publication worker failed").and_then(|result| result) {
+                    error = error.with_secondary(forward);
+                }
+                if let Err(release) = broker.release_lease() {
+                    error = error.with_secondary(release);
                 };
                 let _ = sender.send(Err(error));
                 return;
@@ -322,13 +322,11 @@ impl BackgroundManager {
                 biased;
                 _ = request.cancellation.cancelled() => {
                     cancellation.request();
-                    let _ = generation.await;
-                    Err(crate::error::HarnessError::Rejected(format!("Background generation cancelled")))
+                    generation_after_cancellation(generation.await)
                 }
                 _ = self.shutdown.cancelled() => {
                     cancellation.request();
-                    let _ = generation.await;
-                    Err(crate::error::HarnessError::Rejected(format!("Background generation cancelled")))
+                    generation_after_cancellation(generation.await)
                 }
                 result = &mut generation => result.and_then(|text| request.purpose.validate(&text)),
             }
@@ -341,9 +339,7 @@ impl BackgroundManager {
             (Ok(text), Ok(())) => Ok(text),
             (Err(error), Ok(())) => Err(error),
             (Ok(_), Err(error)) => Err(error),
-            (Err(error), Err(publication)) => Err(error.context(format!(
-                "Background publication also failed: {publication:#}"
-            ))),
+            (Err(error), Err(publication)) => Err(error.with_secondary(publication)),
         };
         let succeeded = result.is_ok();
         let _ = sender.send(result.map(|text| BackgroundResult {
@@ -642,7 +638,7 @@ impl BackgroundManager {
                                     broker.observe_session_event(event)?;
                                 }
                             }
-                            Err(_) => break,
+                            Err(error) => return Err(error.into()),
                         }
                     }
                     let observer = registry.replace(owner).await?;
@@ -672,9 +668,7 @@ impl BackgroundManager {
                 Err(error) => {
                     return match broker.release_lease() {
                         Ok(()) => Err(error),
-                        Err(release) => Err(error.context(format!(
-                            "Background recovery lease release also failed: {release:#}"
-                        ))),
+                        Err(release) => Err(error.with_secondary(release)),
                     };
                 }
             };
@@ -807,9 +801,7 @@ impl BackgroundManager {
                 self.prune_closed_presentation(&session_id).await;
                 match cleanup {
                     Ok(()) => Err(error),
-                    Err(cleanup) => Err(error.context(format!(
-                        "Background preparation cleanup failed: {cleanup:#}"
-                    ))),
+                    Err(cleanup) => Err(error.with_secondary(cleanup)),
                 }
             }
         }
@@ -995,7 +987,7 @@ impl BackgroundManager {
             } else if let PresentationRequest::Highlight { document } = request {
                 let job = presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("Background presentation lock poisoned")))?
+                    .map_err(|_| crate::error::HarnessError::Poisoned("Background presentation lock poisoned"))?
                     .capture_syntax(&document)?;
                 if let Some(job) = job {
                     let highlighted = job
@@ -1007,14 +999,14 @@ impl BackgroundManager {
                         .await?;
                     presentation
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("Background presentation lock poisoned")))?
+                        .map_err(|_| crate::error::HarnessError::Poisoned("Background presentation lock poisoned"))?
                         .apply_syntax(&document, &job, highlighted)?;
                 }
                 Some(BackgroundPresentation::Highlighted {})
             } else {
                 let mut presentation = presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("Background presentation lock poisoned")))?;
+                    .map_err(|_| crate::error::HarnessError::Poisoned("Background presentation lock poisoned"))?;
                 Some(match request {
                     PresentationRequest::Open {
                         document,
@@ -1060,11 +1052,20 @@ fn retain_background_failure(
 ) {
     *failure = Some(match failure.take() {
         Some(primary) => {
-            let diagnostic = crate::storage::error_message(&additional);
-            primary.context(format!("Additional Background cleanup failure: {diagnostic}"))
+            primary.with_secondary(additional)
         }
         None => additional,
     });
+}
+
+fn generation_after_cancellation(
+    result: Result<String>,
+) -> Result<String> {
+    let cancellation = crate::error::HarnessError::Rejected("Background generation cancelled".into());
+    match result {
+        Err(error) => Err(error.with_secondary(cancellation)),
+        Ok(_) => Err(cancellation),
+    }
 }
 
 /// Collect a retired Background owner's trace only after native execution cleanup succeeds.

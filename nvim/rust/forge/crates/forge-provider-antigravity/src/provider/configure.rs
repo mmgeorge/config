@@ -182,12 +182,7 @@ pub(super) async fn configure_model(
     use forge_provider_api::generation::ReasoningSelection;
 
     validate_model_selection(requested)?;
-    let models = session.conversation.models().await.map_err(|_| {
-        failure(
-            ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Protocol,
-        )
-    })?;
+    let models = session.conversation.models().await?;
     let resolved = resolve_native_model(
         session.conversation.initial_model(),
         requested,
@@ -238,27 +233,37 @@ pub(super) async fn configure_model(
         .conversation
         .configure(resolved.model.as_deref(), effort, mode, cancellation)
         .await
-        .map_err(|error| {
-            let operation = ProviderOperation::ThreadConfigure;
-            let message = match error {
-                crate::conversation::ConfigureError::Connection(source) => {
-                    match crate::error::acp(source, operation) {
-                    ProviderError::Failure { message, .. } => message,
-                    other => other.message().map(str::to_owned),
-                    }
-                }
-                crate::conversation::ConfigureError::Provider(source) => {
-                    source.message().map(str::to_owned)
-                }
-                crate::conversation::ConfigureError::Unsupported(_)
-                | crate::conversation::ConfigureError::InvalidSelection(_)
-                | crate::conversation::ConfigureError::Protocol(_) => None,
-            };
-            ProviderError::from_failure(
-                ProviderFailure::new(operation, ProviderFailureKind::Protocol)
+        .map_err(|error| match error {
+            crate::conversation::ConfigureError::Connection(source) => {
+                crate::error::acp(source, ProviderOperation::ThreadConfigure)
+            }
+            crate::conversation::ConfigureError::Provider(source) => source,
+            crate::conversation::ConfigureError::Unsupported(source) => source.into(),
+            crate::conversation::ConfigureError::Json(source) => {
+                ProviderError::failure(
+                    ProviderOperation::ThreadConfigure,
+                    ProviderFailureKind::Protocol,
+                )
+                .with_source(source)
+            }
+            crate::conversation::ConfigureError::InvalidSelection(message) => {
+                ProviderError::from_failure(
+                    ProviderFailure::new(
+                        ProviderOperation::ThreadConfigure,
+                        ProviderFailureKind::Protocol,
+                    )
                     .at_phase(ProviderPhase::Preparation, FailureDisposition::Invalidated),
-                message,
-            )
+                    Some(message.to_owned()),
+                )
+            }
+            crate::conversation::ConfigureError::Protocol(message) => ProviderError::from_failure(
+                ProviderFailure::new(
+                    ProviderOperation::ThreadConfigure,
+                    ProviderFailureKind::Protocol,
+                )
+                .at_phase(ProviderPhase::Preparation, FailureDisposition::Invalidated),
+                Some(message),
+            ),
         })?;
     match outcome {
         crate::conversation::ConfigurationOutcome::Configured => Ok(()),

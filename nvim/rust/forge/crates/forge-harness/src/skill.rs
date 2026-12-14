@@ -399,7 +399,7 @@ impl crate::provider::events::EventObserver for SkillEventObserver {
             .lock()
             .map_err(|_| {
                 forge_provider_api::events::EventDeliveryError::transport(
-                    "skill observer lock poisoned",
+                    std::sync::PoisonError::new(()),
                 )
             })?
             .observe(event);

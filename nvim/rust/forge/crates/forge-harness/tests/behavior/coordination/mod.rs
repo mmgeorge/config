@@ -192,7 +192,7 @@ fn stop_commit_restores_the_running_clock_on_rejection() -> Result<()> {
     assert_eq!(exchange.state(), ExchangeState::Running);
     assert_eq!(exchange.clock, clock);
     assert!(exchange.metrics.user_wait_resume);
-    exchange.commit_stop(90, |_, _| Ok(()))?;
+    exchange.commit_stop(90, |_, _| Ok::<_, forge_harness::HarnessError>(()))?;
     assert_eq!(exchange.state(), ExchangeState::Cancelled);
     assert!(exchange.execution_started_at_ms().is_none());
     assert!(!exchange.metrics.user_wait_resume);

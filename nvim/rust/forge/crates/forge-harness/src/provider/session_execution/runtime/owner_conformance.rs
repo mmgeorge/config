@@ -48,7 +48,7 @@ impl NativeCall {
             .take()
             .context("native result was already supplied")?
             .send(Ok(result))
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("native worker no longer owns the result")))
+            .map_err(|_| crate::error::HarnessError::Rejected("native worker no longer owns the result".to_owned()))
     }
 }
 
@@ -61,7 +61,7 @@ impl SteeringCall {
     fn acknowledge(self, result: Result<(), ProviderError>) -> Result<()> {
         self.reply
             .send(result)
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("steering waiter was collected")))
+            .map_err(|_| crate::error::HarnessError::Rejected("steering waiter was collected".to_owned()))
     }
 }
 

@@ -49,7 +49,7 @@ impl LiveMessage {
         Ok(Self {
             template,
             turn,
-            item: forge_provider_api::ItemId::new(id)?,
+            item: forge_provider_api::ItemId::new(id).map_err(forge_exchange::ExchangeError::from)?,
         })
     }
 

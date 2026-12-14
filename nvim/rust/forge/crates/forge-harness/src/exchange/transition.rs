@@ -387,11 +387,11 @@ impl ExchangeStop {
     async fn next_stage(&mut self, foreground: TurnStatus) -> TransitionEvent {
         match &mut self.stage {
             TransitionStage::Acquiring(task) => {
-                TransitionEvent::Acquired(task.await.unwrap_or(Acquisition::ObservationLost))
+                    TransitionEvent::Acquired(task.await.unwrap_or_else(Acquisition::ObservationLost))
             }
             TransitionStage::Collecting { task, .. } => TransitionEvent::Collected(
                 task.await
-                    .unwrap_or(Err(ProviderError::MutationUnconfirmed)),
+                        .unwrap_or_else(|error| Err(collection_worker_failure(error))),
             ),
             TransitionStage::Draining { .. } => match foreground {
                 TurnStatus::Running(_) | TurnStatus::Local => std::future::pending().await,
@@ -436,7 +436,7 @@ impl ExchangeStop {
                     CommandFailure::OwnershipUnavailable,
                 ))
             }
-            TransitionEvent::Acquired(Acquisition::ObservationLost) => {
+                TransitionEvent::Acquired(Acquisition::ObservationLost(error)) => {
                 self.stage = TransitionStage::Uncertain {
                     _ownership: ControlOwnership {
                         control: None,
@@ -448,7 +448,16 @@ impl ExchangeStop {
                         },
                     },
                 };
-                Err(TransitionFailure::Uncertain)
+                    Err(TransitionFailure::UncertainProvider(
+                        ProviderError::from_failure(
+                            forge_provider_api::ProviderFailure::new(
+                                forge_provider_api::ProviderOperation::TurnInterrupt,
+                                forge_provider_api::ProviderFailureKind::Runtime,
+                            ),
+                                None,
+                        )
+                        .with_source(error),
+                    ))
             }
             TransitionEvent::Acquired(Acquisition::Uncertain(ownership)) => {
                 self.stage = TransitionStage::Uncertain {
@@ -607,7 +616,7 @@ impl ExchangeStop {
                     input: None,
                 })
             }
-            TransitionEvent::Collected(Err(_)) => {
+                TransitionEvent::Collected(Err(error)) => {
                 if !matches!(self.stage, TransitionStage::Collecting { .. }) {
                     return Err(TransitionFailure::Uncertain);
                 }
@@ -621,7 +630,7 @@ impl ExchangeStop {
                 self.stage = TransitionStage::Uncertain {
                     _ownership: ownership,
                 };
-                Err(TransitionFailure::Uncertain)
+                    Err(TransitionFailure::UncertainProvider(error))
             }
             TransitionEvent::CollectionPending => {
                 self.reporting.pending_published = true;
@@ -909,8 +918,8 @@ impl RetainedTransition {
                 _ownership: ControlOwnership {
                     control,
                     children: None,
-                },
-            },
+                                  }
+                              },
             intent: StopIntent::Reconfigure {
                 children: ChildCollectionPolicy::Preserve,
             },
@@ -998,7 +1007,7 @@ impl RetainedTransition {
 
     /// Collect an overdue native job while leaving lifecycle decisions with the driver.
     async fn collect_native(&mut self, services: &OwnerServices) -> Result<(), ProviderError> {
-        let mut retained_failure = false;
+        let mut retained_errors = Vec::new();
         // A yielded join result has already consumed its handle; retain its evidence without awaiting it again.
         if let Some(event) = self.uncommitted.take() {
             match event {
@@ -1009,22 +1018,27 @@ impl RetainedTransition {
                                 _ownership: ownership,
                             }
                         }
-                        Acquisition::Unavailable => TransitionStage::Consumed,
-                        Acquisition::ObservationLost => TransitionStage::Uncertain {
-                            _ownership: ControlOwnership {
-                                control: None,
-                                children: match self.intent.children() {
-                                    ChildCollectionPolicy::Collect => {
-                                        Some(services.children.begin_quiescence())
-                                    }
-                                    ChildCollectionPolicy::Preserve => None,
-                                },
-                            },
-                        },
+                            Acquisition::Unavailable => TransitionStage::Consumed,
+                            Acquisition::ObservationLost(error) => {
+                                retained_errors.push(collection_worker_failure(error));
+                                TransitionStage::Uncertain {
+                                    _ownership: ControlOwnership {
+                                        control: None,
+                                        children: match self.intent.children() {
+                                            ChildCollectionPolicy::Collect => {
+                                                Some(services.children.begin_quiescence())
+                                            }
+                                            ChildCollectionPolicy::Preserve => None,
+                                        },
+                                    },
+                                }
+                            }
                     };
                 }
-                TransitionEvent::Collected(result) => {
-                    retained_failure = result.is_err();
+                    TransitionEvent::Collected(result) => {
+                        if let Err(error) = result {
+                            retained_errors.push(error);
+                        }
                     if let TransitionStage::Collecting {
                         target, ownership, ..
                     } = std::mem::replace(&mut self.stage, TransitionStage::Consumed)
@@ -1048,10 +1062,12 @@ impl RetainedTransition {
             }
         }
         while let Some(job) = self.jobs.last_mut() {
-            let observed = job.await;
+                let observed = job.await;
             self.jobs.pop();
-            if !matches!(observed, Ok(Ok(()))) {
-                retained_failure = true;
+                match observed {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => retained_errors.push(error),
+                    Err(error) => retained_errors.push(collection_worker_failure(error)),
             }
         }
         while let Some((id, task)) = self.compaction_jobs.last_mut() {
@@ -1060,39 +1076,46 @@ impl RetainedTransition {
             self.compaction_jobs.pop();
             match result {
                 Ok(result) => self.compactions.push(result),
-                Err(_) => {
+                    Err(error) => {
+                        retained_errors.push(collection_worker_failure(error));
                     self.lost_compactions.push(id);
-                    retained_failure = true;
                 }
             }
         }
         if let TransitionStage::Acquiring(task) = &mut self.stage {
-            let acquired = task.await.unwrap_or(Acquisition::ObservationLost);
+                let acquired = match task.await {
+                    Ok(acquired) => acquired,
+                    Err(error) => Acquisition::ObservationLost(error),
+                };
             self.stage = match acquired {
                 Acquisition::Ready(ownership) | Acquisition::Uncertain(ownership) => {
                     TransitionStage::Uncertain {
                         _ownership: ownership,
                     }
                 }
-                Acquisition::Unavailable => TransitionStage::Consumed,
-                Acquisition::ObservationLost => TransitionStage::Uncertain {
-                    _ownership: ControlOwnership {
-                        control: None,
-                        children: match self.intent.children() {
-                            ChildCollectionPolicy::Collect => {
-                                Some(services.children.begin_quiescence())
-                            }
-                            ChildCollectionPolicy::Preserve => None,
-                        },
-                    },
-                },
+                    Acquisition::Unavailable => TransitionStage::Consumed,
+                    Acquisition::ObservationLost(error) => {
+                        retained_errors.push(collection_worker_failure(error));
+                        TransitionStage::Uncertain {
+                            _ownership: ControlOwnership {
+                                control: None,
+                                children: match self.intent.children() {
+                                    ChildCollectionPolicy::Collect => {
+                                        Some(services.children.begin_quiescence())
+                                    }
+                                    ChildCollectionPolicy::Preserve => None,
+                                },
+                            },
+                        }
+                    }
             };
         }
         let collected = match &mut self.stage {
             TransitionStage::Collecting { task, .. } => {
-                let result = task
-                    .await
-                    .unwrap_or(Err(ProviderError::MutationUnconfirmed));
+                    let result = match task.await {
+                        Ok(result) => result,
+                        Err(error) => Err(collection_worker_failure(error)),
+                    };
                 let TransitionStage::Collecting {
                     target, ownership, ..
                 } = std::mem::replace(&mut self.stage, TransitionStage::Consumed)
@@ -1110,29 +1133,42 @@ impl RetainedTransition {
             | TransitionStage::Preparing { .. }
             | TransitionStage::Settling { .. }
             | TransitionStage::Consumed => {
-                let checks = ExchangeStop::collect_checks(services, self.collect_checks)
-                    .map_err(collection_failure)?;
-                collect_resources(
-                    services,
-                    self.child_operation.as_ref(),
-                    checks,
-                    self.intent.children(),
-                    !matches!(self.intent, StopIntent::WriteScope),
-                    self.generation.clone(),
-                    self.invocation.clone(),
-                )
-                .await
+                    match ExchangeStop::collect_checks(services, self.collect_checks) {
+                        Ok(checks) => {
+                            collect_resources(
+                                services,
+                                self.child_operation.as_ref(),
+                                checks,
+                                self.intent.children(),
+                                !matches!(self.intent, StopIntent::WriteScope),
+                                self.generation.clone(),
+                                self.invocation.clone(),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(collection_failure(error)),
+                    }
             }
             TransitionStage::Acquiring(_) => unreachable!("acquisition has already been joined"),
         };
-        match (retained_failure, collected) {
-            (false, result) => result,
-            (true, Ok(())) => Err(ProviderError::MutationUnconfirmed),
-            (true, Err(error)) => Err(ProviderError::Combined {
-                primary: Box::new(ProviderError::MutationUnconfirmed),
-                secondary: vec![error],
-            }),
-        }
+            if let Err(error) = collected {
+                retained_errors.push(error);
+            }
+            let mut errors = retained_errors.into_iter();
+            match errors.next() {
+                None => Ok(()),
+                Some(primary) => {
+                    let secondary = errors.collect::<Vec<_>>();
+                    if secondary.is_empty() {
+                        Err(primary)
+                    } else {
+                        Err(ProviderError::Combined {
+                            primary: Box::new(primary),
+                            secondary,
+                        })
+                    }
+                }
+            }
     }
 
     /// Report actual retained collection to the same foreground reducer as normal completion.
@@ -1167,7 +1203,7 @@ impl RetainedTransition {
     pub(super) fn abandon_settlement(&mut self, broker: &mut HarnessBroker) -> crate::error::Result<()> {
         self.stage.abandon_settlement(
             broker,
-            &crate::error::HarnessError::Rejected(format!("cancellation settlement ended before it finalized the exchange")),
+            &crate::error::HarnessError::Rejected("cancellation settlement ended before it finalized the exchange".to_owned()),
         )
     }
 
@@ -1242,6 +1278,8 @@ pub(super) enum TransitionFailure {
     Overdue,
     #[error("execution collection remains uncertain")]
     Uncertain,
+    #[error("execution collection remains uncertain: {0}")]
+    UncertainProvider(#[source] ProviderError),
     #[error("cancellation state could not be committed: {0}")]
     Domain(#[source] crate::error::HarnessError),
 }
@@ -1279,7 +1317,7 @@ pub(super) enum Acquisition {
     /// Control admission ended before collection began.
     Unavailable,
     /// The acquisition worker's result was lost.
-    ObservationLost,
+    ObservationLost(tokio::task::JoinError),
 }
 
 /// Keep one command's response clock separate from the lifetime of its cleanup workers.
@@ -1570,7 +1608,7 @@ fn collection_failure(error: crate::error::HarnessError) -> ProviderError {
         forge_provider_api::ProviderOperation::TurnInterrupt,
         error,
     );
-    if let ProviderError::Failure { failure, message } = error {
+            if let ProviderError::Failure { failure, message, .. } = error {
         return ProviderError::from_failure(
             failure.at_phase(
                 forge_provider_api::ProviderPhase::Collection,
@@ -1584,11 +1622,23 @@ fn collection_failure(error: crate::error::HarnessError) -> ProviderError {
 
 /// Keep native observation loss distinct from an uncommitted host-state write.
 fn transition_failure(error: crate::error::HarnessError) -> TransitionFailure {
-    if matches!(error.kind(), crate::error::HarnessError::ProviderError(_)) {
-        TransitionFailure::Uncertain
-    } else {
-        TransitionFailure::Domain(error)
+    match error.into_kind() {
+        crate::error::HarnessError::ProviderError(error) => {
+            TransitionFailure::UncertainProvider(*error)
+        }
+        error => TransitionFailure::Domain(error),
     }
+}
+
+fn collection_worker_failure(error: tokio::task::JoinError) -> ProviderError {
+    ProviderError::from_failure(
+        forge_provider_api::ProviderFailure::new(
+            forge_provider_api::ProviderOperation::TurnInterrupt,
+            forge_provider_api::ProviderFailureKind::Runtime,
+        ),
+        None,
+    )
+    .with_source(error)
 }
 
 #[cfg(test)]

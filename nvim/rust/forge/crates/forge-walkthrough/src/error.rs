@@ -33,6 +33,15 @@ pub enum WalkthroughError {
     /// Walkthrough content could not be represented as a source version.
     #[error("{0}")]
     Source(#[from] forge_syntax::source::SourceError),
+    /// Syntax worker admission failed before source comparison could begin.
+    #[error("Walkthrough syntax admission failed: {0}")]
+    SyntaxAdmission(#[from] forge_syntax::workers::PoolError),
+    /// A source comparison failed after admission.
+    #[error("Walkthrough source comparison failed: {0}")]
+    Diff(#[from] forge_diff::engine::EngineError),
+    /// A diff-view action was rejected by its state machine.
+    #[error("Walkthrough diff control failed: {0:?}")]
+    DiffControl(forge_diff_view::view::DiffViewError),
     /// The projection worker exited without returning a result.
     #[error("{0}")]
     ProjectionDelivery(#[from] tokio::sync::oneshot::error::RecvError),
@@ -74,6 +83,12 @@ impl From<forge_git::GitError> for WalkthroughError {
     }
 }
 
+impl From<forge_diff_view::view::DiffViewError> for WalkthroughError {
+    fn from(source: forge_diff_view::view::DiffViewError) -> Self {
+        Self::DiffControl(source)
+    }
+}
+
 /// Record the operation that failed or the required value that was absent.
 pub trait Context<T> {
     /// Describe the failed operation.
@@ -97,10 +112,6 @@ impl<T> Context<T> for Option<T> {
     }
 }
 
-macro_rules! rejected {
-    ($($args:tt)*) => { $crate::error::WalkthroughError::Rejected(format!($($args)*)) };
-}
-
 macro_rules! bail {
     ($message:literal $($args:tt)*) => {
         return Err($crate::error::WalkthroughError::Rejected(format!($message $($args)*)))
@@ -118,4 +129,4 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure, rejected};
+pub(crate) use {bail, ensure};

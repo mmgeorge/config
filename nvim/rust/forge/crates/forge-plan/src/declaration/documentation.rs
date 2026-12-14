@@ -23,8 +23,7 @@ pub fn diagnostics(
             continue;
         };
         let lines = text.lines().collect::<Vec<_>>();
-        let documented_end = crate::analysis::comments(path, text)
-            .map_err(|error| crate::error::rejected!("extract plan comments from {path}: {error:?}"))?
+        let documented_end = crate::analysis::comments(path, text)?
             .iter()
             .filter(|comment| marker.iter().any(|marker| comment.text.starts_with(marker)))
             .map(|comment| {

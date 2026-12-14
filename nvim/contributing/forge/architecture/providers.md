@@ -213,6 +213,17 @@ Adapters classify the native reply before selecting its error message. They pres
 
 Reassigning the primary operation preserves its message and terminal field detail. Independent cleanup failures keep their own operations and explanations in order. A missing primary explanation never borrows a cleanup message. Decisions that require every cause to leave the binding unchanged must examine each cause.
 
+Observation failures carry a classification, safe descriptions of the failed
+operations and their typed Rust causes. The serialized observation contains
+the classification. The turn runner also sends an availability notice with
+a safe message. Its live recipient receives the original error, including
+any collection failures, before the stream closes. Serialization omits that
+error. Adapters attach a description where they know which invariant failed.
+Keep native data out of these descriptions.
+Rust callers can inspect the first source through `Error::source` and the full
+set through `ObservationFailure::causes`, `ProviderError::attached_sources`
+and the collection report's phase lists.
+
 When a provider accepts input and then completes a failed turn, the adapter returns a `TurnResult` with the failed outcome, coverage, usage, checkpoint evidence and [retry decision](../provider-retries.md). The message travels with the live result until Harness needs to display the failure. For Codex, the matched parent turn's completion supplies that message, even for an unknown category. A descendant's error or a notification that Codex is retrying cannot supply it. The adapter also logs `provider.turn.failed` once at Error level with native thread and turn IDs, the native error code when supplied and the redacted message.
 
 Codex classifies process-creation failures at the spawn boundary as

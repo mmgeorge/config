@@ -365,7 +365,7 @@ mod tests {
 
     /// Construct one successful check inventory at the requested accuracy.
     fn inventory(check: &str, mode: DiscoverMode, items: Vec<TestItem>) -> PlannedInventory {
-        PlannedInventory::new(check.into(), Ok(Discovery::new(items, mode).unwrap())).unwrap()
+        PlannedInventory::new::<crate::ExchangeError>(check.into(), Ok(Discovery::new(items, mode).unwrap())).unwrap()
     }
 
     /// Preserve valid authored test grammar without exposing plan implementation fields.
@@ -406,7 +406,7 @@ mod tests {
         };
         assert_eq!(candidates.len(), 2);
         assert_eq!(describe(candidates), "a (same-id), b (same-id)");
-        inventories[1] = PlannedInventory::new(
+        inventories[1] = PlannedInventory::new::<crate::ExchangeError>(
             "b".into(),
             Err(crate::checks::CheckOwnerFailure::Worker(crate::error::rejected!(
                 "native list failed"

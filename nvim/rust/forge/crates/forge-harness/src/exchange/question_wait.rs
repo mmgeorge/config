@@ -156,11 +156,6 @@ pub(super) struct QuestionWaitFailure {
 }
 
 impl QuestionWaitFailure {
-    /// Get the process-local resource identity retained through retries.
-    pub(super) fn wait_id(&self) -> uuid::Uuid {
-        self.wait_id
-    }
-
     /// Get the normalized category and original typed storage/observation cause.
     pub(super) fn error(&self) -> &QuestionWaitError {
         &self.error
@@ -242,8 +237,8 @@ impl QuestionWaits {
     fn advance(
         &mut self,
         services: &super::OwnerServices,
-        session: &str,
-        step: u64,
+        _session: &str,
+        _step: u64,
     ) -> Result<(), QuestionWaitFailure> {
         for _ in 0..RETIREMENT_BUDGET {
             if self.retained.is_empty() {
@@ -375,8 +370,8 @@ impl QuestionWaits {
     fn register(
         &mut self,
         local: LocalQuestionWait,
-        session: &str,
-        step: u64,
+        _session: &str,
+        _step: u64,
     ) -> OwnedQuestionWait {
         let id = WaitId(uuid::Uuid::new_v4());
         let questions = local.question_ids().to_vec();

@@ -94,6 +94,13 @@ owned terminal's outcome or an explicit child Stop starts cleanup. It then
 commits the child exchange close, summary, and parent report together. A close
 after interruption also settles any unfinished turn and tool rows it owns.
 
+The child runtime keeps the work failure and each shutdown attempt separate
+until the broker closes the assignment. A successful retry releases the slot
+but still reports the first failure. If the retry fails, the broker saves both
+attempts in the exchange close diagnostic. Live and recovered parent reports
+include that diagnostic alongside the task error and any cancellation reason.
+The parent receives safe text. Native payloads stay in the owning process.
+
 An established child with matching lifecycle, clock, and activity can settle
 inside its retained timeline owner. The same revision removes its running
 status row and publishes the stopped clock, while the agents picker reads a

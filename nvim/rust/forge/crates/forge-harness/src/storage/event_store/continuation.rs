@@ -122,7 +122,7 @@ fn assemble(
     let mut exchanges = history
         .into_iter()
         .map(|(owner, exchange_id)| read_exchange(connection, objects, &owner, exchange_id))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<forge_harness_storage::Result<Vec<_>>>()?;
     for (index, exchange) in exchanges.iter_mut().enumerate() {
         exchange.number = u32::try_from(index + 1).context("handoff has too many exchanges")?;
     }

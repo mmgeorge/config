@@ -663,7 +663,7 @@ impl TaskCommandRun {
                 };
                 // Commit task state with its finite result or journaled input checkpoint.
                 let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)
-                    .map_err(OperationFailure::Domain)?;
+                    .map_err(|error| OperationFailure::Domain(error.into()))?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|error| OperationFailure::Domain(error.into()))?;
@@ -1138,7 +1138,7 @@ impl TaskCommandRun {
             &self.command.record.request.command
         {
             let store = crate::storage::HistoryReader::current(&services.root)
-                .map_err(OperationFailure::Domain)?;
+                .map_err(|error| OperationFailure::Domain(error.into()))?;
             if let Some(original) = store
                 .committed_plan_acceptance(services.observer.session_id(), selection)
                 .map_err(OperationFailure::Domain)?
@@ -1481,7 +1481,7 @@ impl TaskCommandRun {
             task: tokio::task::spawn_blocking(move || {
                 if let Some(source) = intent.plan_source() {
                     let store = crate::storage::HistoryReader::current(&services.root)
-                        .map_err(OperationFailure::Domain)?;
+                        .map_err(|error| OperationFailure::Domain(error.into()))?;
                     source
                         .validate_storage(&store, services.observer.session_id())
                         .map_err(rejected)?;
@@ -1807,7 +1807,7 @@ impl TaskCommandRun {
             _ => return Ok(()),
         };
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)
-            .map_err(OperationFailure::Domain)?;
+            .map_err(|error| OperationFailure::Domain(error.into()))?;
         services
             .tasks
             .withdraw_refused_acceptance(&mut store, plan_id.as_str(), owner_now_ms()?)
@@ -1827,7 +1827,7 @@ impl TaskCommandRun {
         };
         if let Some(id) = source {
             let store = crate::storage::HistoryReader::current(&services.root)
-                .map_err(OperationFailure::Domain)?;
+                .map_err(|error| OperationFailure::Domain(error.into()))?;
             if let Some(plan) = store.load_plan(&id).map_err(OperationFailure::Domain)? {
                 services
                     .observer
@@ -1892,44 +1892,6 @@ pub(super) enum TaskCommandEvent {
     Ready,
 }
 
-impl TaskCommandEvent {
-    /// Get prepared task identity for correlated logs without exposing mutation authority.
-    pub(super) fn prepared_task(&self) -> Option<&crate::task::Task> {
-        match self {
-            Self::Prepared(result) => result
-                .as_ref()
-                .ok()
-                .map(|prepared| prepared.prepared.task()),
-            Self::OperationPrepared(_)
-            | Self::ExecutionPrepared(_)
-            | Self::Preflight
-            | Self::Control(_)
-            | Self::PreparationDeadline
-            | Self::Transition(_)
-            | Self::Commit
-            | Self::Delivery(_)
-            | Self::DispatchDeadline
-            | Self::Ready => None,
-        }
-    }
-
-    /// Get a finite event label without recording native tokens or task contents.
-    pub(super) fn name(&self) -> &'static str {
-        match self {
-            Self::Preflight => "task_preflight",
-            Self::Control(_) => "task_control_acquired",
-            Self::Prepared(_) => "task_prepared",
-            Self::ExecutionPrepared(_) => "task_execution_prepared",
-            Self::OperationPrepared(_) => "task_operation_prepared",
-            Self::PreparationDeadline => "task_preparation_deadline",
-            Self::Transition(_) => "task_collection",
-            Self::Commit => "task_commit_ready",
-            Self::Delivery(_) => "task_delivery_acquired",
-            Self::DispatchDeadline => "task_dispatch_deadline",
-            Self::Ready => "task_completion_ready",
-        }
-    }
-}
 
 /// Distinguish task progress, an internal effect request, and finite command completion.
 pub(super) enum TaskCommandProgress {
@@ -2145,7 +2107,8 @@ fn validate_question_continuation(
         return Ok(());
     };
     let store =
-        crate::storage::HistoryReader::current(&services.root).map_err(OperationFailure::Domain)?;
+        crate::storage::HistoryReader::current(&services.root)
+            .map_err(|error| OperationFailure::Domain(error.into()))?;
     match &selection.workflow {
         QuestionWorkflow::PlanReview(source) => {
             source.validate_target(current).map_err(rejected)?;
@@ -2207,7 +2170,8 @@ fn prepare_workflow_continuation(
 ) -> Result<TaskCommit, OperationFailure> {
     use super::command::{QuestionWorkflow, WorkflowContinuationTarget};
     let store =
-        crate::storage::HistoryReader::current(&services.root).map_err(OperationFailure::Domain)?;
+        crate::storage::HistoryReader::current(&services.root)
+            .map_err(|error| OperationFailure::Domain(error.into()))?;
     let now_ms = owner_now_ms()?;
     let prior = current.map(|task| task.permit());
     let mut effects = crate::storage::TaskEffects::default();
@@ -2369,7 +2333,7 @@ fn prepare_workflow_continuation(
                         },
                         now_ms,
                     )
-                    .map_err(OperationFailure::Domain)?;
+                    .map_err(|error| OperationFailure::Domain(error.into()))?;
                 effects.exchange.push(exchange);
                 instruction = match resolved {
                     Some(answers) => forge_provider_api::forge::TurnInput::new(

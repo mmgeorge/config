@@ -188,9 +188,7 @@ impl HarnessBroker {
         let applied = if runtime.exchange_id == state.exchange.id {
             self.finish_initial_checkpoint(&mut runtime, &mut state.exchange, result)
         } else {
-            Err(crate::error::HarnessError::Rejected(format!(
-                "prior checkpoint crossed exchange ownership"
-            )))
+            Err(crate::error::HarnessError::Rejected("prior checkpoint crossed exchange ownership".to_string()))
         };
         self.exchange_runtime = Some(runtime);
         applied
@@ -301,7 +299,7 @@ impl HarnessBroker {
             self.host_settlement.end_settlement(scope);
         }
         state.owns_settlement = false;
-        state.exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
+        state.exchange.finalization_error = Some(crate::broker::display_error_chain(error));
         self.store
             .save_event_finalization(&state.exchange, self.clock.now_ms())
     }

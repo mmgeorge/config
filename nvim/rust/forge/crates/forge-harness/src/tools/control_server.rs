@@ -147,7 +147,7 @@ impl McpSession {
         let record = self
             .calls
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("MCP call registry poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("MCP call registry poisoned"))?
             .entry(call.id.clone())
             .or_insert_with(|| {
                 Arc::new(McpCall {
@@ -286,12 +286,12 @@ async fn serve(
     if let Some(identity) = response.opened_session {
         sessions
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("MCP session registry poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("MCP session registry poisoned"))?
             .insert(identity, Arc::new(McpSession::default()));
         if let Err(error) = write_response(reader.get_mut(), &response, &stopping).await {
             sessions
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("MCP session registry poisoned")))?
+                .map_err(|_| crate::error::HarnessError::Poisoned("MCP session registry poisoned"))?
                 .remove(&identity);
             return Err(error);
         }
@@ -454,7 +454,7 @@ async fn respond(
         };
         let mut known = sessions
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("MCP session registry poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("MCP session registry poisoned"))?;
         if matches!(command, HttpCommand::Delete) {
             return Ok(HttpResponse::empty(if known.remove(&identity).is_some() {
                 "200 OK"

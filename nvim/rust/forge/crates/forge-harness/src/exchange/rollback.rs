@@ -472,7 +472,7 @@ pub(crate) enum RollbackOutcome {
 }
 /// Preserve recovery decisions independently of display text.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
-pub(crate) enum RollbackFailure {
+pub enum RollbackFailure {
     #[error("rollback authority changed; prepare again")]
     StaleAuthority,
     #[error("restore journal is missing")]
@@ -509,6 +509,13 @@ pub(crate) enum RollbackFailure {
     #[error("{cause}; undo again to retry")]
     RewindFailed { cause: String },
 }
+
+impl From<RollbackFailure> for crate::error::HarnessError {
+    fn from(error: RollbackFailure) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 impl RollbackFailure {
     /// Get a stable transport failure code.
     pub(crate) fn code(&self) -> &'static str {

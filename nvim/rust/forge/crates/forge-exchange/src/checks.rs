@@ -19,14 +19,14 @@ pub use planned::PlannedTestExecution;
 
 /// Report normalized admission, ownership, or worker failures to the requesting tool.
 #[derive(Debug)]
-pub enum CheckOwnerFailure {
+pub enum CheckOwnerFailure<E = crate::ExchangeError> {
     Unavailable,
     StaleScope,
     ConflictingRequest,
-    Worker(crate::ExchangeError),
+    Worker(E),
 }
 
-impl std::fmt::Display for CheckOwnerFailure {
+impl<E: std::fmt::Display> std::fmt::Display for CheckOwnerFailure<E> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable => formatter.write_str("check owner is unavailable"),
@@ -38,7 +38,14 @@ impl std::fmt::Display for CheckOwnerFailure {
         }
     }
 }
-impl std::error::Error for CheckOwnerFailure {}
+impl<E: std::error::Error + 'static> std::error::Error for CheckOwnerFailure<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Worker(error) => Some(error),
+            Self::Unavailable | Self::StaleScope | Self::ConflictingRequest => None,
+        }
+    }
+}
 
 /// Get the current Unix timestamp in milliseconds for check events.
 pub fn now_ms() -> i64 {

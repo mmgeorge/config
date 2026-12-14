@@ -559,13 +559,14 @@ impl<Payload, Output> Record<Payload, Output> {
             WorkerState::Starting => {
                 unreachable!("operation is published after its supervisor handle is installed")
             }
-            WorkerState::Running(worker) => worker.await.unwrap_or_else(|_| {
+            WorkerState::Running(worker) => worker.await.unwrap_or_else(|error| {
                 Err(failure(
                     self.operation,
                     ProviderFailureKind::Runtime,
                     ProviderPhase::Collection,
                     FailureDisposition::Invalidated,
-                ))
+                )
+                .with_source(error))
             }),
             WorkerState::Collected(result) => return result.clone(),
         };
@@ -598,7 +599,15 @@ where
                     let cleanup = tokio::spawn(cleanup);
                     let (native, cleanup) = tokio::join!(&mut worker, cleanup);
                     let unexpected = cleanup.is_err();
-                    let cleanup = cleanup.unwrap_or_else(|_| Err(failure(record.operation, ProviderFailureKind::Runtime, ProviderPhase::Collection, FailureDisposition::Invalidated)));
+                    let cleanup = cleanup.unwrap_or_else(|error| {
+                        Err(failure(
+                            record.operation,
+                            ProviderFailureKind::Runtime,
+                            ProviderPhase::Collection,
+                            FailureDisposition::Invalidated,
+                        )
+                        .with_source(error))
+                    });
                     (native, cleanup, unexpected)
                 }
                 Err(_) => {
@@ -610,13 +619,14 @@ where
         }
     };
     let native_panicked = native.is_err();
-    let native = native.unwrap_or_else(|_| {
+    let native = native.unwrap_or_else(|error| {
         Err(failure(
             record.operation,
             ProviderFailureKind::Runtime,
             ProviderPhase::Collection,
             FailureDisposition::Invalidated,
-        ))
+        )
+        .with_source(error))
     });
     let result = match (native, &cleanup) {
         (Ok(output), Ok(())) => Ok(output),
@@ -627,14 +637,17 @@ where
             secondary: vec![secondary.clone()],
         }),
     };
+    let supervisor_result = result.as_ref().err().cloned();
     record.complete(result.map_err(|error| error.for_operation(record.operation)));
     if unexpected || native_panicked {
-        return Err(failure(
-            record.operation,
-            ProviderFailureKind::Runtime,
-            ProviderPhase::Collection,
-            FailureDisposition::Invalidated,
-        ));
+        return Err(supervisor_result.unwrap_or_else(|| {
+            failure(
+                record.operation,
+                ProviderFailureKind::Runtime,
+                ProviderPhase::Collection,
+                FailureDisposition::Invalidated,
+            )
+        }));
     }
     Ok(())
 }

@@ -48,7 +48,7 @@ use std::fmt;
 
 /// Refuse work addressed to a missing or closing local session owner.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum SessionOwnerUnavailable {
+pub enum SessionOwnerUnavailable {
     /// The local registry has no owner for the session.
     #[error("Harness session is not owned by this host. Resume it before using it.")]
     Absent,

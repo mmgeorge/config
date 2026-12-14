@@ -8,13 +8,13 @@ use crate::ReadEvidence;
 use crate::turn::{TurnMetadataChange, TurnMetadataEdit};
 
 /// Commit only newly admitted read rows and unwind their indexes on rejection.
-pub(super) fn apply_read(
+pub(super) fn apply_read<E: From<crate::error::ExchangeError>>(
     record: &mut Exchange,
     address: &TurnAddress,
     evidence: ReadEvidence<'_>,
     now_ms: i64,
-    save: impl FnOnce(&Exchange, usize) -> Result<bool>,
-) -> Result<ExchangeChange> {
+    save: impl FnOnce(&Exchange, usize) -> Result<bool, E>,
+) -> Result<ExchangeChange, E> {
     let Some(turn) = record.turn_by_address(address) else {
         return Ok(ExchangeChange::Unchanged);
     };
@@ -62,13 +62,13 @@ pub(super) fn apply_read(
 }
 
 /// Commit an addressed metadata change before its owner updates runtime state.
-pub(super) fn apply_metadata(
+pub(super) fn apply_metadata<E: From<crate::error::ExchangeError>>(
     record: &mut Exchange,
     address: &TurnAddress,
     event: &TurnEvent,
     now_ms: i64,
-    save: impl FnOnce(&Exchange, &TurnMetadataEdit) -> Result<()>,
-) -> Result<ExchangeChange> {
+    save: impl FnOnce(&Exchange, &TurnMetadataEdit) -> Result<(), E>,
+) -> Result<ExchangeChange, E> {
     let Some(turn) = record.turn_by_address(address) else {
         return Ok(ExchangeChange::Unchanged);
     };
@@ -116,14 +116,14 @@ pub(super) fn apply_usage(
 }
 
 /// Apply terminal evidence and prepared steering only after its original owner commits.
-pub(super) fn apply_terminal(
+pub(super) fn apply_terminal<E: From<crate::error::ExchangeError>>(
     record: &mut Exchange,
     address: &TurnAddress,
     completed: &CompletedTurn,
     now_ms: i64,
     policy: TerminalCompactionPolicy,
-    save: impl FnOnce(&Exchange, &TerminalTurn) -> Result<Option<Vec<PreparedInput>>>,
-) -> Result<ExchangeChange> {
+    save: impl FnOnce(&Exchange, &TerminalTurn) -> Result<Option<Vec<PreparedInput>>, E>,
+) -> Result<ExchangeChange, E> {
     let Some(terminal) =
         record.prepare_terminal_turn_with_compactions(address, completed, now_ms, policy)?
     else {

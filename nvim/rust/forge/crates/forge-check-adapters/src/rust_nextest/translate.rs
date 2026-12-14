@@ -75,7 +75,7 @@ impl PlanIndex {
         repository: &Path,
     ) -> Result<Vec<TestEvent>, AdapterError> {
         let record: Record = serde_json::from_str(line)
-            .map_err(|error| AdapterError::Protocol(format!("nextest event: {error}")))?;
+            .map_err(|error| AdapterError::protocol_source("invalid nextest event", error))?;
         let Record::Test { name, event } = record else {
             let Record::Suite { event } = record else {
                 unreachable!()

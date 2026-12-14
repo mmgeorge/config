@@ -141,9 +141,9 @@ impl AgentToolScope {
             Ok(value)
         };
         let operation = match name {
-            "agent_spawn" => AgentOperation::Spawn(Deserialize::deserialize(arguments)?),
+            "agent_spawn" => AgentOperation::Spawn(Deserialize::deserialize(arguments).map_err(|error| crate::HarnessError::External(Box::new(error)))?),
             "agent_send" | "agent_followup" => {
-                let instruction = AgentInstruction::deserialize(arguments)?;
+                let instruction = AgentInstruction::deserialize(arguments).map_err(|error| crate::HarnessError::External(Box::new(error)))?;
                 let target = text("target", instruction.target)?;
                 let message = text("message", instruction.message)?;
                 if name == "agent_send" {
@@ -156,7 +156,7 @@ impl AgentToolScope {
                 }
             }
             "agent_interrupt" => AgentOperation::Interrupt {
-                target: text("target", InterruptChild::deserialize(arguments)?.target)?,
+                target: text("target", InterruptChild::deserialize(arguments).map_err(|error| crate::HarnessError::External(Box::new(error)))?.target)?,
             },
             "agent_list" => AgentOperation::List {
                 prefix: ListAgents::deserialize(arguments)
@@ -165,7 +165,7 @@ impl AgentToolScope {
             },
             "agent_activity" => {
                 let super::ActivityRequest { target, limit } =
-                    super::ActivityRequest::deserialize(arguments)?;
+                    super::ActivityRequest::deserialize(arguments).map_err(|error| crate::HarnessError::External(Box::new(error)))?;
                 if let Some(limit) = limit {
                     super::activity::validate_limit(limit)?;
                 }
@@ -179,7 +179,7 @@ impl AgentToolScope {
                     call_ref,
                     offset,
                     limit,
-                } = ToolOutputRequest::deserialize(arguments)?;
+                } = ToolOutputRequest::deserialize(arguments).map_err(|error| crate::HarnessError::External(Box::new(error)))?;
                 ensure!(
                     (1..=32000).contains(&limit),
                     "output limit must be from 1 to 32000 characters"

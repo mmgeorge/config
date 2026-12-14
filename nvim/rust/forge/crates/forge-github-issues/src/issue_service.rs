@@ -1,5 +1,5 @@
 use crate::issue::{IssueDocument, IssueEditResult, IssueFieldState};
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, IssueDocumentError, Result, ensure};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     edit::{EditBudget, RegionEdit, SaveOutcome},
@@ -32,6 +32,8 @@ use tokio::{
 pub struct IssueShutdown {
     pub unfinished_jobs: usize,
     pub failed_jobs: usize,
+    /// Worker exit errors retained for the service owner after shutdown.
+    pub failures: Vec<Arc<tokio::task::JoinError>>,
 }
 
 const MAX_JOBS: usize = 32;
@@ -50,7 +52,7 @@ struct IssueServiceState {
     document: HashMap<DocumentId, Arc<IssueOwner>>,
     resource: HashSet<(GithubRepositoryId, u64)>,
     task: JoinSet<()>,
-    failure: Vec<String>,
+    failure: Vec<Arc<tokio::task::JoinError>>,
 }
 struct IssueOwner {
     admission: Arc<DocumentAdmission>,
@@ -361,7 +363,7 @@ impl IssueDocumentService {
                 .await
             {
                 document.complete_save(SaveOutcome::Rejected)?;
-                return Err(failure);
+                    return Err(failure.into());
             }
             (mutation, operation, sequence, document.node_id.clone())
         };
@@ -626,16 +628,21 @@ impl IssueDocumentService {
                     if let Err(error) = result
                         && state.failure.len() < MAX_JOBS
                     {
-                        state.failure.push(error.to_string());
+                        state.failure.push(Arc::new(error));
                     }
                 }
                 IssueShutdown {
                     unfinished_jobs: state.task.len(),
                     failed_jobs: state.failure.len(),
+                    failures: Vec::new(),
                 }
             };
             if report.unfinished_jobs == 0 || tokio::time::Instant::now() >= deadline {
-                return report;
+                let state = self.state.lock().expect("issue registry");
+                return IssueShutdown {
+                    failures: state.failure.clone(),
+                    ..report
+                };
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -659,20 +666,16 @@ impl IssueDocumentService {
                 move |budget| {
                     let result = (|| {
                         admission.check()?;
-                        budget
-                            .check()
-                            .map_err(|stop| IssueDocumentError::Invalid(format!("issue analysis stopped: {stop:?}")))?;
+                        budget.check().map_err(IssueDocumentError::AnalysisStopped)?;
                         let result = work()?;
                         admission.check()?;
-                        budget
-                            .check()
-                            .map_err(|stop| IssueDocumentError::Invalid(format!("issue analysis stopped: {stop:?}")))?;
+                        budget.check().map_err(IssueDocumentError::AnalysisStopped)?;
                         Ok(result)
                     })();
                     let _ = sender.send(result);
                 },
             )
-            .map_err(|failure| IssueDocumentError::Invalid(format!("issue analysis admission failed: {failure:?}")))?;
+            .map_err(IssueDocumentError::from)?;
         let result = receiver
             .await
             .context("issue analysis ended without collection")?;
@@ -701,7 +704,7 @@ impl IssueDocumentService {
             if let Err(failure) = result
                 && state.failure.len() < MAX_JOBS
             {
-                state.failure.push(failure.to_string());
+                state.failure.push(Arc::new(failure));
             }
         }
         state.task.spawn(future);

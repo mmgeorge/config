@@ -101,7 +101,7 @@ impl OperationFailure {
             // Contentious writes roll back and can be retried. If a provider mutation may
             // have taken effect, the command stays uncommitted so its caller can settle it.
             Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error))
-                if crate::storage::database::storage_busy(&error)
+                    if crate::storage::database::storage_busy(&error)
                     && !mutation_unconfirmed(&error) =>
             {
                 StoppedCommand::Failed(CommandFailure::StorageBusy)
@@ -133,7 +133,9 @@ impl OperationFailure {
             | Self::Validation(_)
             | Self::ExecutionUnavailable
             | Self::Reconciliation(_)
-            | Self::Transition(TransitionFailure::Uncertain) => {
+            | Self::Transition(
+                TransitionFailure::Uncertain | TransitionFailure::UncertainProvider(_),
+            ) => {
                 StoppedCommand::Failed(CommandFailure::StopFailed)
             }
         }
@@ -143,7 +145,7 @@ impl OperationFailure {
     pub(super) fn storage_cause(&self) -> Option<&'static str> {
         match self {
             Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error)) => {
-                crate::storage::database::storage_cause(error)
+                    crate::storage::database::storage_cause(error)
             }
             _ => None,
         }
@@ -156,7 +158,9 @@ impl OperationFailure {
             Self::Compaction { failure, .. } => failure.code(),
             Self::Transition(TransitionFailure::Rejected(failure)) => failure.code(),
             Self::Transition(TransitionFailure::Overdue) => "execution_collection_timeout",
-            Self::Transition(TransitionFailure::Uncertain) => "execution_collection_uncertain",
+            Self::Transition(
+                TransitionFailure::Uncertain | TransitionFailure::UncertainProvider(_),
+            ) => "execution_collection_uncertain",
             Self::Transition(TransitionFailure::Domain(_)) | Self::Domain(_) => {
                 "operation_state_commit_failed"
             }
@@ -168,11 +172,14 @@ impl OperationFailure {
             Self::JobDeadline => "operation_timeout",
             Self::JobObservationLost(_) => "operation_observation_lost",
             Self::Validation(source) => {
-                if let Some(reason) =
-                    source.downcast_ref::<super::command::ConfigurationRejection>()
+                if let Some(reason) = source
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<super::command::ConfigurationRejection>())
                 {
                     reason.code()
-                } else if let Some(reason) = source.downcast_ref::<super::command::CommandFailure>()
+                } else if let Some(reason) = source
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<super::command::CommandFailure>())
                 {
                     reason.code()
                 } else {
@@ -189,11 +196,14 @@ impl OperationFailure {
         let reason = match self {
             Self::InputObservation(error) => format!("Input send observation failed: {error}"),
             Self::Validation(source) => {
-                if let Some(reason) =
-                    source.downcast_ref::<super::command::ConfigurationRejection>()
+                if let Some(reason) = source
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<super::command::ConfigurationRejection>())
                 {
                     reason.to_string()
-                } else if let Some(reason) = source.downcast_ref::<super::command::CommandFailure>()
+                } else if let Some(reason) = source
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<super::command::CommandFailure>())
                 {
                     reason.to_string()
                 } else {
@@ -208,7 +218,8 @@ impl OperationFailure {
             | Self::Transition(
                 TransitionFailure::Rejected(_)
                 | TransitionFailure::Overdue
-                | TransitionFailure::Uncertain,
+                | TransitionFailure::Uncertain
+                | TransitionFailure::UncertainProvider(_),
             )
             | Self::Domain(_)
             | Self::DispatchLost

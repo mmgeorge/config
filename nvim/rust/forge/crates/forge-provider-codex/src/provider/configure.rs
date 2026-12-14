@@ -176,11 +176,12 @@ impl CodexProvider {
             let applied = next_rpc
                 .request::<ThreadReply>(method, parameters, ProviderOperation::ThreadConfigure)
                 .await?;
-            let applied = applied.map_err(|_| {
+            let applied = applied.map_err(|source| {
                 failure(
                     ProviderOperation::ThreadConfigure,
                     ProviderFailureKind::Protocol,
                 )
+                .with_source(source)
             })?;
             let next_id = applied
                 .thread
@@ -193,11 +194,12 @@ impl CodexProvider {
                     )
                 })?;
             let next_id = forge_provider_api::ProviderSessionId::try_from(next_id.to_owned())
-                .map_err(|_| {
+                .map_err(|source| {
                     failure(
                         ProviderOperation::ThreadConfigure,
                         ProviderFailureKind::Protocol,
                     )
+                    .with_source(source)
                 })?;
             if matches!(&history, NativeHistory::Established(_)) && next_id != thread_id {
                 return Err(failure(
@@ -320,15 +322,21 @@ impl CodexProvider {
 /// Preserve the live observer and unchanged binding disposition after read-only configuration preflight fails.
 fn configuration_preflight_error(error: ProviderError) -> ProviderError {
     match error {
-        ProviderError::Failure { failure, message } => ProviderError::from_failure(
-            failure
-                .for_operation(ProviderOperation::ThreadConfigure)
-                .at_phase(
-                    forge_provider_api::error::ProviderPhase::Admission,
-                    forge_provider_api::error::FailureDisposition::Unchanged,
-                ),
-            message,
-        ),
+        ProviderError::Failure { failure, message, source } => {
+            let error = ProviderError::from_failure(
+                failure
+                    .for_operation(ProviderOperation::ThreadConfigure)
+                    .at_phase(
+                        forge_provider_api::error::ProviderPhase::Admission,
+                        forge_provider_api::error::FailureDisposition::Unchanged,
+                    ),
+                message,
+            );
+            match source {
+                Some(source) => error.with_source(source),
+                None => error,
+            }
+        }
         ProviderError::Combined { primary, secondary } => ProviderError::Combined {
             primary: Box::new(configuration_preflight_error(*primary)),
             secondary: secondary
@@ -351,20 +359,27 @@ fn invalidate_configuration(
     // Replacement failure revokes lifecycle observation, even when the native transport
     // remains connected and the cause is rejection, authentication, or version validation.
     session.sink.fail(events::EventDeliveryError::Observation(
-        forge_provider_api::ObservationFailure::LifecycleUnavailable,
+        forge_provider_api::ObservationFailure::LifecycleUnavailable.with_cause(
+            "Codex binding configuration could not be completed",
+            error.clone(),
+        ),
     ));
     match error {
-        ProviderError::Failure { failure, message } => {
+        ProviderError::Failure { failure, message, source } => {
             let phase = match failure.phase() {
                 forge_provider_api::ProviderPhase::Admission => fallback_phase,
                 phase => phase,
             };
-            ProviderError::from_failure(
+            let error = ProviderError::from_failure(
                 failure
                     .for_operation(ProviderOperation::ThreadConfigure)
                     .at_phase(phase, forge_provider_api::FailureDisposition::Invalidated),
                 message,
-            )
+            );
+            match source {
+                Some(source) => error.with_source(source),
+                None => error,
+            }
         }
         ProviderError::Combined { primary, secondary } => ProviderError::Combined {
             primary: Box::new(invalidate_configuration(session, *primary, fallback_phase)),
@@ -383,7 +398,8 @@ fn configuration_failure(
     fallback_phase: forge_provider_api::ProviderPhase,
 ) -> ProviderFailure {
     use forge_provider_api::version::{RuntimeProbeFailure, RuntimeVersionError};
-    use forge_provider_api::{ObservationFailure as Observation, ProviderPhase as Phase};
+    use forge_provider_api::lifecycle::ObservationFailureKind as Observation;
+    use forge_provider_api::ProviderPhase as Phase;
     let (kind, phase) = match error {
         ProviderError::Failure { failure: cause, .. } => (
             cause.kind(),
@@ -392,7 +408,9 @@ fn configuration_failure(
                 phase => phase,
             },
         ),
-        ProviderError::Combined { primary, .. } | ProviderError::PreparationFailed(primary) => {
+        ProviderError::Combined { primary, .. }
+        | ProviderError::WithSource { error: primary, .. }
+        | ProviderError::PreparationFailed(primary) => {
             return configuration_failure(primary, fallback_phase);
         }
         ProviderError::PreparationCleanup { cause, .. } => {
@@ -429,7 +447,7 @@ fn configuration_failure(
             (ProviderFailureKind::Initialization, Phase::Preparation)
         }
         ProviderError::Observation(observation) => (
-            match observation {
+            match observation.kind() {
                 Observation::LifecycleUnavailable => ProviderFailureKind::Runtime,
                 Observation::Overflow | Observation::Disconnected => ProviderFailureKind::Transport,
                 Observation::Protocol => ProviderFailureKind::Protocol,
@@ -450,7 +468,8 @@ fn configuration_failure(
                 events::EventDeliveryError::OwnershipMismatch { .. } => {
                     ProviderFailureKind::WrongInvocation
                 }
-                events::EventDeliveryError::InvalidTransportData
+                events::EventDeliveryError::Transport(_)
+                | events::EventDeliveryError::InvalidTransportData
                 | events::EventDeliveryError::IncompleteTransfer { .. } => {
                     ProviderFailureKind::Protocol
                 }
@@ -498,7 +517,7 @@ pub(super) async fn resolve_model(
     selection
         .service_tier
         .validate_model(selected)
-        .map_err(|_| failure(operation, ProviderFailureKind::Policy))?;
+        .map_err(|source| failure(operation, ProviderFailureKind::Policy).with_source(source))?;
     let reasoning = match &selection.reasoning {
         ReasoningSelection::Default => selected.default_reasoning.clone(),
         ReasoningSelection::Level(level) => {

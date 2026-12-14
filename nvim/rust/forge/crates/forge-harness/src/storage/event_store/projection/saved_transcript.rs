@@ -584,7 +584,7 @@ fn section_version(
             let detail = questions
                 .iter()
                 .map(|question| question::detail_version(connection, question))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<forge_harness_storage::Result<Vec<_>>>()?;
             return fingerprint(&(questions, detail)).map(Some);
         }
         _ => {}

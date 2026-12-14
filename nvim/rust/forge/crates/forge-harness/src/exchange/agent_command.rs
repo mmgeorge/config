@@ -349,7 +349,7 @@ pub(crate) struct AgentInterruption {
 /// Classify failures at the child-coordinator boundary without interpreting provider text.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", content = "detail", rename_all = "snake_case")]
-pub(crate) enum AgentFailure {
+pub enum AgentFailure {
     /// The selected child or its task changed before execution.
     #[error("the selected child assignment changed before the command applied")]
     StaleTarget,
@@ -377,6 +377,12 @@ pub(crate) enum AgentFailure {
     /// The asynchronous command worker ended without a result.
     #[error("child command worker ended without completion")]
     WorkerLost,
+}
+
+impl From<AgentFailure> for crate::error::HarnessError {
+    fn from(error: AgentFailure) -> Self {
+        Self::External(Box::new(error))
+    }
 }
 
 impl AgentFailure {

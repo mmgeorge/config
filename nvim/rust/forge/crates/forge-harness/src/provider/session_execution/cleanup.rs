@@ -11,7 +11,7 @@ pub(crate) type RetainedCleanupFailure = cleanup::RetainedCleanupFailure<Cleanup
 
 /// Preserve the concrete result produced by an owned cleanup operation.
 #[derive(Debug)]
-pub(crate) enum CleanupWorkFailure {
+pub enum CleanupWorkFailure {
     Provider(crate::provider::ProviderError),
     Checkpoint(crate::checkpoint::CheckpointFailure),
 }

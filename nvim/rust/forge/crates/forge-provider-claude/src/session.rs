@@ -60,6 +60,24 @@ pub(crate) struct CompactionEnd {
     pub compaction: Option<Compaction>,
 }
 
+struct CompactionEndDeliveryFailure {
+    _end: CompactionEnd,
+}
+
+impl std::fmt::Debug for CompactionEndDeliveryFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CompactionEndDeliveryFailure")
+    }
+}
+
+impl std::fmt::Display for CompactionEndDeliveryFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Claude compaction completion was not delivered")
+    }
+}
+
+impl std::error::Error for CompactionEndDeliveryFailure {}
+
 /// Capture immutable callback routing for the admitted provider turn.
 struct ActiveTurn {
     generation: Arc<()>,
@@ -328,18 +346,23 @@ impl ClaudeSessionState {
     }
 
     /// Revoke a failed native binding without waiting on the callback currently reporting it.
-    pub(crate) async fn invalidate_binding(&self, cause: ProviderError) {
+    pub(crate) async fn invalidate_binding(&self, mut cause: ProviderError) {
         self.close_admission();
         self.recorded_steering().clear();
         self.started_steering().clear();
-        self.retain_failure(cause.clone()).await;
         self.revoke_authority().await;
-        self.end_turn(Err(cause.clone()));
         if let Some(operation) = self.operation.lock().await.as_mut()
             && let Some(ended) = operation.ended.take()
+            && let Err(error) = ended.send(CompactionEnd { compaction: None })
         {
-            let _ = ended.send(CompactionEnd { compaction: None });
+            cause = ProviderError::Combined {
+                primary: Box::new(cause),
+                secondary: vec![provider_failure(ProviderFailureKind::Transport)
+                    .with_source(CompactionEndDeliveryFailure { _end: error })],
+            };
         }
+        self.retain_failure(cause.clone()).await;
+        self.end_turn(Err(cause));
     }
 
     /// Revoke authority locally without waiting for callback collection.
@@ -524,7 +547,7 @@ impl ClaudeSessionState {
             return Ok(());
         };
         let item_id = ItemId::new(format!("steering:{}", steering.submission_id.as_str()))
-            .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+            .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?;
         for activity in AdapterActivity::input_consumed(
             &address.thread_id,
             &address.turn_id,
@@ -1184,7 +1207,7 @@ impl ClaudeSessionState {
         let message = SanitizedMessage::new(format!(
             "Claude Code reported `{kind}`, which Forge does not apply"
         ))
-        .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+        .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?;
         self.publish(AdapterActivity::Warning(ProviderWarning {
             scope: WarningScope::Thread { thread_id },
             kind: ProviderWarningKind::UnsupportedNativeEvent,
@@ -1203,14 +1226,22 @@ impl ClaudeSessionState {
         match request.request {
             InboundControl::CanUseTool(permission) => {
                 let tool_use_id = permission.tool_use_id.clone();
-                let decision = self
-                    .authorize(*permission, cancelled)
-                    .await
-                    .unwrap_or_else(|| PermissionDecision::Deny {
+                let decision = match self.authorize(*permission, cancelled).await {
+                    Ok(Some(decision)) => decision,
+                    Ok(None) => PermissionDecision::Deny {
                         message: "Forge could not resolve this permission request".into(),
                         interrupt: true,
                         tool_use_id,
-                    });
+                    },
+                    Err(error) => {
+                        self.invalidate_binding(error).await;
+                        PermissionDecision::Deny {
+                            message: "Forge could not resolve this permission request".into(),
+                            interrupt: true,
+                            tool_use_id,
+                        }
+                    }
+                };
                 Ok(ControlReply::Permission(decision))
             }
             InboundControl::McpMessage {
@@ -1241,21 +1272,22 @@ impl ClaudeSessionState {
                         })
                         .map(|active| (active.address.clone(), active.sink.activity_writer()));
                     if let Some((address, writer)) = authority {
-                        self.observe_native_start(now_ms())
-                            .await
-                            .map_err(|error| error.to_string())?;
+                        if let Err(error) = self.observe_native_start(now_ms()).await {
+                            self.invalidate_binding(error.clone()).await;
+                            return Err(error.to_string());
+                        }
                         let workspace = self.instruction_workspace.read().await.clone();
                         let read = self
                             .instructions
                             .lock()
                             .await
                             .read(&address, &file_path, &workspace);
-                        if let Some(read) = read {
-                            writer
-                                .send_wait(read)
-                                .await
-                                .map_err(|error| error.to_string())?;
-                        }
+                        if let Some(read) = read
+                            && let Err(error) = writer.send_wait(read).await {
+                                let error = ProviderError::from(error);
+                                self.invalidate_binding(error.clone()).await;
+                                return Err(error.to_string());
+                            }
                     }
                 }
                 Ok(ControlReply::Hook(HookReply { r#continue: true }))
@@ -1271,7 +1303,7 @@ impl ClaudeSessionState {
         &self,
         permission: CanUseTool,
         cancelled: CancellationToken,
-    ) -> Option<PermissionDecision> {
+    ) -> Result<Option<PermissionDecision>, ProviderError> {
         let tool_use_id = permission.tool_use_id.clone();
         let cancel = || PermissionDecision::Deny {
             message: "The permission request was cancelled".into(),
@@ -1279,22 +1311,27 @@ impl ClaudeSessionState {
             tool_use_id: tool_use_id.clone(),
         };
         if !self.is_admitting() {
-            return Some(cancel());
+            return Ok(Some(cancel()));
         }
         let (address, permissions, generation, revocation) = {
             let active = self.active.read().await;
-            let active = active.as_ref()?;
+            let Some(active) = active.as_ref() else {
+                return Ok(None);
+            };
+            let Some(permissions) = active.permissions.as_ref() else {
+                return Ok(None);
+            };
             (
                 active.address.clone(),
-                active.permissions.as_ref()?.clone(),
+                permissions.clone(),
                 active.generation.clone(),
                 active.revocation.clone(),
             )
         };
         let _callback = self.callback_work.read().await;
         let authorizing = async {
-            self.observe_native_start(now_ms()).await.ok()?;
-            permissions.before_tool(&address.scope).await.ok()?;
+            self.observe_native_start(now_ms()).await?;
+            permissions.before_tool(&address.scope).await?;
             // The decoder admits each `tool_use` block before Claude asks to run it.
             let subject = self
                 .decoder
@@ -1321,13 +1358,12 @@ impl ClaudeSessionState {
                 Arc::ptr_eq(&current.generation, &generation) && !current.revocation.is_cancelled()
             });
             if !current || !self.is_admitting() {
-                return Some(cancel());
+                return Ok(Some(cancel()));
             }
-            Some(match response {
+            let decision = match response {
                 PermissionResponse::Allow => {
                     self.tool_execution_started(&address, &tool_use_id)
-                        .await
-                        .ok()?;
+                        .await?;
                     PermissionDecision::Allow {
                         updated_input: permission.input,
                         tool_use_id: tool_use_id.clone(),
@@ -1346,13 +1382,14 @@ impl ClaudeSessionState {
                     }
                 }
                 PermissionResponse::Cancelled => cancel(),
-            })
+            };
+            Ok(Some(decision))
         };
         tokio::select! {
             biased;
-            _ = self.admission_revocation.cancelled() => Some(cancel()),
-            _ = revocation.cancelled() => Some(cancel()),
-            _ = cancelled.cancelled() => Some(cancel()),
+            _ = self.admission_revocation.cancelled() => Ok(Some(cancel())),
+            _ = revocation.cancelled() => Ok(Some(cancel())),
+            _ = cancelled.cancelled() => Ok(Some(cancel())),
             decision = authorizing => decision,
         }
     }

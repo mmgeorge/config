@@ -53,7 +53,8 @@ fn structured_targets_preserve_complete_operations() {
                 }
             })
             .unwrap()
-        ),
+        )
+        .unwrap(),
         vec![
             PermissionTarget::Read { path: "one".into() },
             PermissionTarget::Write { path: "two".into() },
@@ -71,10 +72,23 @@ fn structured_targets_preserve_complete_operations() {
                 }
             })
             .unwrap()
-        ),
+        )
+        .unwrap(),
         vec![PermissionTarget::Command {
             command: "echo safe".into(),
             shell: None
         }]
     );
+}
+
+/// Keep malformed request data available to the provider boundary.
+#[test]
+fn malformed_permission_payload_retains_its_decode_source() {
+    let error = normalize_permission_payload(serde_json::json!(null)).unwrap_err();
+    assert!(
+        std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<serde_json::Error>())
+            .is_some()
+    );
+    assert_eq!(error.to_string(), "provider permission data could not be decoded");
 }

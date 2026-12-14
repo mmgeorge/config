@@ -17,8 +17,26 @@ use forge_git::test_support::{
 
 use forge_git_status::protocol::{StatusFile, StatusStatistics};
 use forge_git_status::{
-    BodyState, StatusInput, StatusLocation, StatusSection, StatusService, StatusSnapshot,
+    BodyState, StatusInput, StatusLocation, StatusOperationTicket, StatusSection, StatusService,
+    StatusSnapshot,
 };
+
+#[tokio::test]
+async fn pending_write_returns_its_typed_worker_failure() {
+    let source = Arc::new(forge_git::GitError::Rejected("worker cause".into()));
+    let outcome = Arc::new(forge_git::writer::WriteOutcome {
+        operation: forge_git::mutation::OperationId::from_value(0).unwrap(),
+        target: Vec::new(),
+        affected: Vec::new(),
+        settled: None,
+        settlement_diagnostic: Some("worker failed".into()),
+        failures: vec![Arc::clone(&source)],
+    });
+    let (_sender, receiver) = tokio::sync::watch::channel(Some(outcome));
+
+    let error = StatusOperationTicket::Pending(receiver).finish().await.unwrap_err();
+    assert!(matches!(error, forge_git_status::StatusError::WriteFailure { primary, secondary } if Arc::ptr_eq(&primary, &source) && secondary.is_empty()));
+}
 
 async fn fixture() -> (
     tempfile::TempDir,

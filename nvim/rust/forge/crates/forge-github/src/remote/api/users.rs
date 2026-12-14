@@ -59,7 +59,7 @@ fn validate_pages(pages: Vec<Vec<RepositoryUser>>) -> Result<Vec<RepositoryUser>
     let mut users = Vec::new();
     for page in pages {
         for user in page {
-            validate_user(&user).map_err(|failure| invalid(&failure.to_string()))?;
+            validate_user(&user).map_err(|failure| invalid(&failure.to_string()).with_source(failure))?;
             users.push(user);
         }
     }
@@ -68,6 +68,7 @@ fn validate_pages(pages: Vec<Vec<RepositoryUser>>) -> Result<Vec<RepositoryUser>
 
 fn invalid(message: &str) -> RemoteFailure {
     RemoteFailure {
+        source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: diagnostic(message),
     }

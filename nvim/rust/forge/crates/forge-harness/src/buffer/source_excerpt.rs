@@ -13,37 +13,64 @@ pub(super) async fn context(
     fence: &LinkedCodeFence,
     engine: &Arc<SourceAnalysis>,
     deadline: Instant,
-) -> Option<ExcerptContext> {
-    let path = workspace_source(workspace, &fence.path).await?;
-    let source = tokio::fs::read_to_string(&path).await.ok()?;
+) -> crate::error::Result<Option<ExcerptContext>> {
+    let Some(path) = workspace_source(workspace, &fence.path).await? else {
+        return Ok(None);
+    };
+    let source = match tokio::fs::read_to_string(&path).await {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let lines: Vec<_> = source.lines().collect();
-    let excerpt = lines.get(fence.source.clone())?;
+    let Some(excerpt) = lines.get(fence.source.clone()) else {
+        return Ok(None);
+    };
     if !excerpt.iter().copied().eq(fence.text.lines()) {
-        return None;
+        return Ok(None);
     }
-    Some(
-        declaration_context(&path, source, fence, engine, deadline)
-            .await
-            .unwrap_or_default(),
-    )
+    declaration_context(&path, source, fence, engine, deadline)
+        .await
+        .map_err(crate::error::HarnessError::from)
 }
 
 /// Resolve an encoded relative path to a regular file contained by the session workspace.
-async fn workspace_source(workspace: &Path, path: &str) -> Option<PathBuf> {
+async fn workspace_source(workspace: &Path, path: &str) -> crate::error::Result<Option<PathBuf>> {
     let mut decoded = Vec::with_capacity(path.len());
     let mut encoded = path.as_bytes().iter().copied();
     while let Some(byte) = encoded.next() {
         if byte == b'%' {
+            let (Some(high), Some(low)) = (encoded.next(), encoded.next()) else {
+                return Ok(None);
+            };
             let mut byte = [0];
-            hex::decode_to_slice([encoded.next()?, encoded.next()?], &mut byte).ok()?;
+            if hex::decode_to_slice([high, low], &mut byte).is_err() {
+                return Ok(None);
+            }
             decoded.push(byte[0]);
         } else {
             decoded.push(byte);
         }
     }
-    let relative = forge_git::RepositoryPath::new(decoded).ok()?;
-    let relative = forge_git::resolve_argument(&relative).ok()?;
-    let root = tokio::fs::canonicalize(workspace).await.ok()?;
-    let file = tokio::fs::canonicalize(root.join(relative)).await.ok()?;
-    (file.starts_with(&root) && tokio::fs::metadata(&file).await.ok()?.is_file()).then_some(file)
+    let Ok(relative) = forge_git::RepositoryPath::new(decoded) else {
+        return Ok(None);
+    };
+    let Ok(relative) = forge_git::resolve_argument(&relative) else {
+        return Ok(None);
+    };
+    let root = tokio::fs::canonicalize(workspace).await?;
+    let file = match tokio::fs::canonicalize(root.join(relative)).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.starts_with(&root) {
+        return Ok(None);
+    }
+    let metadata = match tokio::fs::metadata(&file).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(metadata.is_file().then_some(file))
 }

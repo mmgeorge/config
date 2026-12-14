@@ -57,7 +57,7 @@ impl From<forge_tools::lsp::rename::RenameError> for MutationError {
         match error {
             RenameError::Argument(message) => Self::Argument(message),
             RenameError::Json(error) => Self::Json(error),
-            RenameError::Target(error) => Self::Service(error),
+            RenameError::Target(error) => Self::Service(error.into()),
         }
     }
 }

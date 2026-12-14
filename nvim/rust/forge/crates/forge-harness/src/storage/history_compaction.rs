@@ -64,7 +64,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
-        forge_harness_storage::compaction::status_root(&self.connection, session_id)
+        forge_harness_storage::compaction::status_root(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 
     /// Resolve the original compaction owner from the source-node index.

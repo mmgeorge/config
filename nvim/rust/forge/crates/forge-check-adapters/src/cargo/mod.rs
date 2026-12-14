@@ -134,8 +134,11 @@ impl CargoAdapter {
         .await;
         if let Err(error) = result {
             process.cancel();
-            let _ = process.wait().await;
-            return Err(error);
+            let cleanup = process.wait().await.err();
+            return Err(match cleanup {
+                Some(cleanup) => error.with_secondary(cleanup),
+                None => error,
+            });
         }
         let output = process.collect().await?;
         stream.finish(events, &output.exit, || output.stderr())?;

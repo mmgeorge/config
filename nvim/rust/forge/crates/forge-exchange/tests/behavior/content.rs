@@ -220,7 +220,7 @@ fn failed_child_admission_removes_only_the_staged_delegation() -> Result<()> {
     let prior = exchange.clone();
     let order = exchange.source_node_count();
     let error = exchange
-        .commit_agent_task::<()>(&task, |staged| {
+        .commit_agent_task::<(), forge_exchange::ExchangeError>(&task, |staged| {
             assert!(
                 matches!(staged.node_list.last(), Some(ExchangeNode::AgentReference { agent })
             if agent.child_exchange_id == task.id)
@@ -232,7 +232,7 @@ fn failed_child_admission_removes_only_the_staged_delegation() -> Result<()> {
     assert_eq!(exchange, prior);
     assert_eq!(exchange.source_node_count(), order);
     assert!(!exchange.has_content_node("parent:agent:child-agent:spawn"));
-    exchange.commit_agent_task(&task, |_| Ok(()))?;
+    exchange.commit_agent_task(&task, |_| Ok::<_, forge_exchange::ExchangeError>(()))?;
     assert_eq!(exchange.source_node_count(), order + 1);
     Ok(())
 }
@@ -286,7 +286,7 @@ fn failed_execution_content_restores_report_position_and_entry() -> Result<()> {
     exchange.commit_execution_content(
         vec![artifact("new")],
         Some(report("replacement")),
-        |_| Ok(()),
+        |_| Ok::<_, forge_exchange::ExchangeError>(()),
     )?;
     assert_eq!(position(&exchange, report_id), Some(2));
     assert!(matches!(

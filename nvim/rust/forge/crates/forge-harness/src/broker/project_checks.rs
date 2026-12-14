@@ -14,7 +14,7 @@ impl HarnessBroker {
         let presentation = self
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
         let previous = active
             .as_ref()
             .or_else(|| presentation.latest_resident_exchange());
@@ -85,7 +85,7 @@ impl HarnessBroker {
                 let presentation = self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
                 active
                     .as_ref()
                     .or_else(|| presentation.latest_resident_exchange())

@@ -25,7 +25,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<crate::session::ContextRead>> {
-        read::context_reads(&self.connection, session_id)
+        read::context_reads(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 
     /// Append late reads to their addressed turn even after it leaves the current timeline.
@@ -44,7 +44,7 @@ impl SqliteStore {
             evidence,
             settled_only,
             now_ms,
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Retain addressed read rows and elapsed time in their original source order.
@@ -61,6 +61,6 @@ impl SqliteStore {
             address,
             occurred_at_ms,
             rows,
-        )
+        ).map_err(crate::HarnessError::from)
     }
 }

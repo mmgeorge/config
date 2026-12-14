@@ -31,10 +31,13 @@ impl ContextCompactionRun {
     pub(super) fn outcome(&self) -> Result<&ContextCompactionId, UnsuccessfulCompaction> {
         match &self.stage {
             CompactionStage::Completed(id) => Ok(id),
-            CompactionStage::Unsuccessful { failure, cause, .. } => Err(UnsuccessfulCompaction {
-                failure: failure.clone(),
-                cause: cause.clone(),
-            }),
+            CompactionStage::Unsuccessful { id, failure, cause } => {
+                tracing::warn!(?id, %cause, "compaction failed");
+                Err(UnsuccessfulCompaction {
+                    failure: failure.clone(),
+                    cause: cause.clone(),
+                })
+            }
             _ => unreachable!("only a committed attempt can complete its caller command"),
         }
     }
@@ -48,21 +51,6 @@ impl ContextCompactionRun {
                 | CompactionStage::AwaitingCollection
                 | CompactionStage::Prepare
         )
-    }
-
-    /// Get the active host attempt identity for correlated job/event logs.
-    pub(super) fn attempt_id(&self) -> Option<&ContextCompactionId> {
-        match &self.stage {
-            CompactionStage::Running { id, .. }
-            | CompactionStage::Observed { id, .. }
-            | CompactionStage::Unobserved(id)
-            | CompactionStage::Completed(id)
-            | CompactionStage::Unsuccessful { id, .. } => Some(id),
-            CompactionStage::Inspect
-            | CompactionStage::AwaitingCollection
-            | CompactionStage::Prepare
-            | CompactionStage::Consumed => None,
-        }
     }
 
     /// Await the retained worker without blocking command admission or provider event reduction.
@@ -227,7 +215,8 @@ impl ContextCompactionRun {
     pub(super) fn retain(self, transition: &mut RetainedTransition) {
         match self.stage {
             CompactionStage::Running { id, task, .. } => transition.retain_compaction(id, task),
-            CompactionStage::Observed { id: _, result } => {
+            CompactionStage::Observed { id, result } => {
+                tracing::debug!(?id, "retaining observed compaction for collection");
                 transition.retain_compaction_result(*result)
             }
             CompactionStage::Unobserved(id) => transition.retain_lost_compaction(id),

@@ -161,7 +161,7 @@ pub(super) async fn inspect(controller: &SessionController) -> crate::error::Res
                 .expect("provider startup state poisoned")
                 .as_ref()
             {
-                snapshot.notices.push(error.clone());
+                snapshot.notices.push(error.to_string());
             }
             return Ok(snapshot);
         }

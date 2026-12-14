@@ -96,9 +96,12 @@ pub enum TraceError {
     /// An owned writer synchronization primitive was poisoned.
     #[error("Harness trace writer ownership lock is poisoned")]
     Poisoned,
-    /// The owned writer thread panicked before collection.
-    #[error("Harness trace writer panicked")]
-    Panicked,
+    /// The owned writer thread failed before collection.
+    #[error("Harness trace writer failed during thread collection")]
+    Panicked {
+        #[source]
+        source: WriterPanic,
+    },
     /// A preceding write failed; the original typed cause remains available.
     #[error("Harness trace writer failed: {0}")]
     WriterFailed(Arc<TraceError>),
@@ -109,6 +112,24 @@ pub enum TraceError {
         primary: Box<TraceError>,
         secondary: Box<TraceError>,
     },
+}
+
+/// Retain an owned thread panic without printing its private payload.
+#[derive(thiserror::Error)]
+#[error("trace writer thread panicked")]
+pub struct WriterPanic(std::sync::Mutex<Box<dyn std::any::Any + Send>>);
+
+impl WriterPanic {
+    /// Inspect the payload type without exposing its contents to diagnostics.
+    pub fn is<T: 'static>(&self) -> bool {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is::<T>()
+    }
+}
+
+impl std::fmt::Debug for WriterPanic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WriterPanic")
+    }
 }
 
 impl TraceError {
@@ -122,7 +143,7 @@ impl TraceError {
             Self::Combined { primary, secondary } => {
                 primary.is_diagnostic() && secondary.is_diagnostic()
             }
-            Self::Closed | Self::Poisoned | Self::Panicked => false,
+            Self::Closed | Self::Poisoned | Self::Panicked { .. } => false,
         }
     }
 }
@@ -417,7 +438,12 @@ impl TraceWriter {
         self.admission.close()?;
         self.shared.closed.store(true, Ordering::Release);
         let result = self.control(Command::Close);
-        combine_trace_results(result, task.join().map_err(|_| TraceError::Panicked))
+        combine_trace_results(
+            result,
+            task.join().map_err(|payload| TraceError::Panicked {
+                source: WriterPanic(std::sync::Mutex::new(payload)),
+            }),
+        )
     }
 
     /// Wait for a control operation outside the record hot path.

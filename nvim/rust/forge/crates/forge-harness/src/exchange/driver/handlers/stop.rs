@@ -16,7 +16,6 @@ impl ExchangeDriver {
     ) -> WakeEnd {
         let DriverEnv {
             broker,
-            session_id,
             services,
             ..
         } = env;
@@ -43,8 +42,8 @@ impl ExchangeDriver {
                 let mut stop_failed = false;
                 match phase {
                     CancellationCleanupPhase::Native(outcome) => {
-                        let facts = retained.apply_compaction_facts(&mut *broker.lock().await);
-                        match facts {
+                            let facts = retained.apply_compaction_facts(&mut *broker.lock().await);
+                            let facts_error = match facts {
                             Ok(updates) => {
                                 publish_updates(
                                     deferred_publications,
@@ -53,10 +52,11 @@ impl ExchangeDriver {
                                     command_messages.as_ref(),
                                     env.context(step),
                                 )
-                                .await
+                                      .await;
+                                      None
                             }
-                            Err(_) => {}
-                        }
+                                Err(error) => Some(error),
+                            };
                         // The turn hears both results: a turn that waits for this collection
                         // before it settles would otherwise wait forever on a failed one, and
                         // the provider restart below waits in turn for that turn to settle.
@@ -67,14 +67,30 @@ impl ExchangeDriver {
                                 crate::broker::ForegroundSignal::CollectionFailed
                             });
                         }
-                        let outcome = match outcome {
-                            Ok(()) => retained.apply_collected(&mut *broker.lock().await),
-                            Err(_) => Err(TransitionFailure::Uncertain),
-                        };
-                        let collected = outcome.is_ok();
-                        if let Ok(events) = outcome {
-                            publish_control(events, None, env.context(step), &command_id);
-                        }
+                            let outcome = match (outcome, facts_error) {
+                                (Err(primary), Some(secondary)) => Err(
+                                    TransitionFailure::UncertainProvider(
+                                        primary.with_source(secondary),
+                                    ),
+                                ),
+                                (Err(error), None) => {
+                                    Err(TransitionFailure::UncertainProvider(error))
+                                }
+                                    (Ok(()), Some(error)) => Err(error),
+                                (Ok(()), None) => retained
+                                    .apply_collected(&mut *broker.lock().await),
+                            };
+                            let collected = match outcome {
+                                Ok(events) => {
+                                    publish_control(events, None, env.context(step), &command_id);
+                                    true
+                                }
+                                Err(error) => {
+                                    tracing::error!(error = %error, "turn stop collection failed");
+                                    stop_failed = true;
+                                    false
+                                }
+                            };
                         running_stops.spawn(async move {
                             retained.drain_host().await;
                             CollectedCancellation {
@@ -85,7 +101,9 @@ impl ExchangeDriver {
                         });
                     }
                     CancellationCleanupPhase::HostDrained { collected } => {
-                        let _ = retained.abandon_settlement(&mut *broker.lock().await);
+                            if let Err(error) = retained.abandon_settlement(&mut *broker.lock().await) {
+                                tracing::error!(error = %error, "failed to abandon stopped settlement");
+                            }
                         retained.release_legacy_control();
                         *retained_cancellation = Some(retained);
                         if matches!(self.execution_state, ExecutionState::Stopping) {
@@ -114,7 +132,8 @@ impl ExchangeDriver {
                 }
             }
             // The stop task ended without its result, so the provider state is unknown.
-            Some(Err(_)) => {
+                Some(Err(error)) => {
+                    tracing::error!(error = %error, "stop collection worker failed");
                 if let Some(runtime) = state.foreground.as_mut() {
                     runtime
                         .collection_signals
@@ -178,6 +197,7 @@ impl ExchangeDriver {
                         services.publications.expedite_document();
                     }
                     Err(error) => {
+                        tracing::error!(session_id, step, %error, "rollback recovery failed");
                         self.execution_fail(services);
                         retained_rollbacks.push(recovery);
                         return WakeEnd::RestartStep;
@@ -186,7 +206,8 @@ impl ExchangeDriver {
                 let retained = recovery.into_transition();
                 stop_collect_spawn(running_stops, id, retained, services);
             }
-            Some(Err(_)) => {
+                Some(Err(error)) => {
+                    tracing::error!(error = %error, "input stop collection worker failed");
                 self.execution_fail(services);
             }
             None => {}
@@ -231,7 +252,7 @@ impl ExchangeDriver {
                             .work
                             .retained
                             .apply_compaction_facts(&mut *broker.lock().await);
-                        let facts_committed = match facts {
+                              let facts_error = match facts {
                             Ok(updates) => {
                                 publish_updates(
                                     deferred_publications,
@@ -241,11 +262,9 @@ impl ExchangeDriver {
                                     env.context(step),
                                 )
                                 .await;
-                                !self.commands.storage_unavailable()
+                                      None
                             }
-                            Err(error) => {
-                                false
-                            }
+                                  Err(error) => Some(error),
                         };
                         if let Some(runtime) = foreground.as_mut() {
                             runtime.collection_signals.push_back(if outcome.is_ok() {
@@ -254,24 +273,39 @@ impl ExchangeDriver {
                                 crate::broker::ForegroundSignal::CollectionFailed
                             });
                         }
-                        let committed = if outcome.is_ok() && facts_committed {
-                            collected
-                                .work
-                                .retained
-                                .apply_collected(&mut *broker.lock().await)
-                        } else {
-                            Err(TransitionFailure::Uncertain)
-                        };
-                        if let Ok(events) = committed {
-                            publish_input_events(
-                                events,
-                                collected.work.messages.as_ref(),
-                                services,
-                                session_id,
-                                input,
-                                step,
-                            );
-                        }
+                              let committed = match (outcome, facts_error) {
+                                  (Err(primary), Some(secondary)) => {
+                                      Err(TransitionFailure::UncertainProvider(
+                                          primary.with_source(secondary),
+                                      ))
+                                  }
+                                  (Err(primary), None) => {
+                                      Err(TransitionFailure::UncertainProvider(primary))
+                                  }
+                                        (Ok(()), Some(error)) => Err(error),
+                                  (Ok(()), None) => collected
+                                      .work
+                                      .retained
+                                      .apply_collected(&mut *broker.lock().await),
+                              };
+                              match committed {
+                                  Ok(events) => publish_input_events(
+                                      events,
+                                      collected.work.messages.as_ref(),
+                                      services,
+                                      session_id,
+                                      input,
+                                      step,
+                                  ),
+                                  Err(error) => {
+                                      tracing::error!(error = %error, "input stop collection failed");
+                                      if let Some(runtime) = foreground.as_mut() {
+                                          runtime.collection_signals.push_back(
+                                              crate::broker::ForegroundSignal::CollectionFailed,
+                                          );
+                                      }
+                                  }
+                              }
                         input_cleanup.spawn(async move {
                             collected.work.retained.drain_host().await;
                             CollectedInput {

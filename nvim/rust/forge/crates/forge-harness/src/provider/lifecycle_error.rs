@@ -19,7 +19,15 @@ pub(crate) fn provider_display(error: &crate::error::HarnessError) -> Option<Str
 /// This is the explicit compatibility boundary for existing host orchestration,
 /// not an engine error channel. Provider and engine contracts never store unclassified errors.
 pub(crate) fn classify(operation: ProviderOperation, error: crate::error::HarnessError) -> ProviderError {
-    match error.into_kind() {
+    match error {
+        crate::HarnessError::Combined { source, secondary } => ProviderError::Combined {
+            primary: Box::new(classify(operation, *source)),
+            secondary: secondary.into_iter().map(|error| classify(operation, error)).collect(),
+        },
+        crate::HarnessError::Classified { classification, source } => {
+            classify(operation, *classification).with_source(*source)
+        }
+        crate::HarnessError::ObservationFailure(failure) => ProviderError::Observation(*failure),
         crate::error::HarnessError::ProviderError(error) => *error,
         crate::error::HarnessError::RetryableFailure(error) => {
             ProviderError::Retryable(error)
@@ -34,7 +42,10 @@ pub(crate) fn classify(operation: ProviderOperation, error: crate::error::Harnes
         crate::error::HarnessError::EventDeliveryError(error) => {
             ProviderError::Delivery(error)
         }
-        error => classify_source(operation, &error),
+        error => {
+            let classified = classify_source(operation, &error);
+            classified.with_source(error)
+        }
     }
 }
 
@@ -53,6 +64,7 @@ pub(crate) fn diagnostic(
     let kind = match error.primary_cause() {
         ProviderError::Failure { failure, .. } => return *failure,
         ProviderError::Combined { .. }
+        | ProviderError::WithSource { .. }
         | ProviderError::PreparationFailed(_)
         | ProviderError::PreparationCleanup { .. } => unreachable!("primary cause is unwrapped"),
         ProviderError::Contract(_) => ProviderFailureKind::Protocol,
@@ -79,7 +91,9 @@ pub(crate) fn classify_source(
 ) -> ProviderError {
     let mut source = Some(source);
     while let Some(cause) = source {
-        if let Some(error) = cause.downcast_ref::<ProviderError>() {
+        if let Some(error) = cause.downcast_ref::<ProviderError>()
+            .or_else(|| cause.downcast_ref::<Box<ProviderError>>().map(Box::as_ref))
+        {
             return error.clone();
         }
         if cause.is::<forge_provider_api::error::TurnCancelled>() {
@@ -113,3 +127,4 @@ pub(crate) fn classify_source(
     }
     ProviderError::failure(operation, ProviderFailureKind::Unknown)
 }
+

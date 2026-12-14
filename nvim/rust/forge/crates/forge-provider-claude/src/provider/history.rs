@@ -227,8 +227,8 @@ pub(super) async fn reconcile_stopped_input(
         }
     })
     .await;
-    persisted.map_err(|_| {
-        report(crate::recovery::RecoveryError::RepairedBranchNotSaved)
+    persisted.map_err(|error| {
+        report(crate::recovery::RecoveryError::RepairedBranchNotSaved).with_source(error)
     })?
 }
 
@@ -250,10 +250,14 @@ async fn rewind_live(
         )
         .await;
     let response = confirmed.and_then(|response| {
-        response.map_err(|_| {
-            ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol)
-                .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
-                .into()
+        response.map_err(|error| {
+            ProviderError::from(
+                ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol).at_phase(
+                    ProviderPhase::Observation,
+                    FailureDisposition::Uncertain,
+                ),
+            )
+            .with_source(error)
         })
     });
     let cause = match response {

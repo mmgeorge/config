@@ -279,6 +279,7 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
     remote.page.lock().unwrap().extend([
         Ok(page(2, "2026-09-07T02:00:00Z", Some("resume"))),
         Err(RemoteFailure {
+            source: None,
             kind: RemoteFailureKind::Transport,
             message: "offline".into(),
         }),

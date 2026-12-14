@@ -44,6 +44,14 @@ pub struct CacheUsage {
     pub bytes: AnalysisBytes,
 }
 
+impl std::fmt::Display for CacheError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "diff cache error: {self:?}")
+    }
+}
+
+impl std::error::Error for CacheError {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CacheError {
     Saturated,

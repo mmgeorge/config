@@ -1,4 +1,4 @@
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_github::review_api::{ReviewRecord, ReviewThreadRecord, ThreadComment, ThreadCommit};
 use serde::Serialize;
 use std::sync::Arc;
@@ -159,9 +159,7 @@ impl super::ReviewService {
                         forge_syntax::workers::WorkPriority::Foreground,
                         forge_syntax::workers::WorkBudget::new(8 * 1024 * 1024, None),
                     )
-                    .map_err(|failure| {
-                        ReviewDocumentError::Invalid(format!("thread analysis admission failed: {failure:?}"))
-                    })?;
+                    .map_err(ReviewDocumentError::AnalysisAdmission)?;
                 let ticket = permit.ticket();
                 let previous = captured.clone();
                 let projection_width = width.clone();

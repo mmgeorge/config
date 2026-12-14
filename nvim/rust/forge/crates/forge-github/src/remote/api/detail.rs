@@ -131,6 +131,7 @@ impl GithubClient {
                     .and_then(|data| data.repository)
                     .and_then(|repository| repository.issue)
                     .ok_or_else(|| RemoteFailure {
+                        source: None,
                         kind: RemoteFailureKind::NotFound,
                         message: format!("GitHub returned no issue #{}", request.number),
                     })
@@ -332,6 +333,7 @@ fn decode_detail(
 
 fn invalid_response(message: &str) -> RemoteFailure {
     RemoteFailure {
+        source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: diagnostic(message),
     }

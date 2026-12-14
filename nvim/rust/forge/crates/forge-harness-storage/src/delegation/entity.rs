@@ -92,6 +92,7 @@ pub fn prepare_assignment_close(
     agent_id: &str,
     task_path: &str,
     task: &AgentTask,
+    finalization_error: Option<&str>,
     parent_stopped: Option<bool>,
 ) -> Result<AssignmentClose> {
     ensure!(
@@ -160,13 +161,7 @@ pub fn prepare_assignment_close(
             .final_response
             .clone()
             .filter(|_| state == ExchangeState::Complete),
-        error: if stopped_with_parent {
-            Some(AgentTask::STOPPED_REQUEST_CANCELLATION.to_owned())
-        } else {
-            task.error
-                .clone()
-                .filter(|_| state != ExchangeState::Complete)
-        },
+        error: assignment_diagnostic(state, task.error.as_deref(), task.cancelled_by, stopped_with_parent, finalization_error),
     };
     let pending = enqueue_report(
         connection,
@@ -189,7 +184,7 @@ pub fn publish_recovered_assignment(
     let assignment = connection
         .query_row(
             "SELECT child.name, work.assignment_error, work.assignment_cancelled_by,
-                    parent.close_cause
+                    parent.close_cause, work.close_diagnostic
              FROM exchange AS work
              JOIN exchange AS parent ON parent.id = work.assigning_exchange_id
              JOIN session AS child ON child.id = work.session_id
@@ -201,11 +196,12 @@ pub fn publish_recovered_assignment(
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((name, saved_error, saved_cancellation, parent_close_cause)) = assignment else {
+    let Some((name, saved_error, saved_cancellation, parent_close_cause, finalization_error)) = assignment else {
         return Ok(());
     };
     let cancelled_by = saved_cancellation
@@ -246,16 +242,35 @@ pub fn publish_recovered_assignment(
             task_id: owner.exchange_id.to_owned(),
             status: result_status(outcome).to_owned(),
             response,
-            error: if parent_close_cause.as_deref() == Some("stopped")
-                && state == ExchangeState::Cancelled
-            {
-                Some(AgentTask::STOPPED_REQUEST_CANCELLATION.to_owned())
-            } else {
-                error
-            },
+            error: assignment_diagnostic(state, error.as_deref(), cancelled_by,
+                parent_close_cause.as_deref() == Some("stopped"), finalization_error.as_deref()),
         },
     )?;
     Ok(())
+}
+
+/// Present the same assignment evidence on live close and detached recovery.
+fn assignment_diagnostic(
+    state: ExchangeState,
+    error: Option<&str>,
+    cancelled_by: Option<AgentSource>,
+    parent_stopped: bool,
+    finalization_error: Option<&str>,
+) -> Option<String> {
+    let reason = cancelled_by.map(AgentSource::cancellation_reason);
+    let cancellation = if state == ExchangeState::Cancelled && parent_stopped {
+        Some(AgentTask::STOPPED_REQUEST_CANCELLATION)
+    } else {
+        reason
+    };
+    let primary = error.filter(|_| state != ExchangeState::Complete && error != reason);
+    let mut details = Vec::new();
+    for detail in [primary, cancellation, finalization_error].into_iter().flatten() {
+        if !details.contains(&detail) {
+            details.push(detail);
+        }
+    }
+    (!details.is_empty()).then(|| details.join("\n"))
 }
 
 /// Get the bounded response selected by the saved child summary.

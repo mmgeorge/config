@@ -12,6 +12,20 @@ pub enum StatusError {
         message: String,
         source: Box<Self>,
     },
+    /// A Status operation and one or more independent recovery steps failed.
+    #[error("{primary}{}", additional_failures(.secondary))]
+    Combined {
+        #[source]
+        primary: Box<Self>,
+        secondary: Vec<Self>,
+    },
+    /// A dependency failed while performing a Status operation.
+    #[error("{operation}: {source}")]
+    External {
+        operation: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -28,6 +42,13 @@ pub enum StatusError {
     TryFromInt(#[from] std::num::TryFromIntError),
     #[error("{0}")]
     Git(#[source] Box<forge_git::GitError>),
+    /// A Git write completed with a typed execution or settlement failure.
+    #[error("Git write did not settle cleanly: {primary}{}", additional_failures(.secondary))]
+    WriteFailure {
+        #[source]
+        primary: std::sync::Arc<forge_git::GitError>,
+        secondary: Vec<std::sync::Arc<forge_git::GitError>>,
+    },
     #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),
     #[error("{0}")]
@@ -52,7 +73,7 @@ pub enum StatusError {
     Edit(#[from] forge_diff::edit::EditError),
     /// The remote tracking reference could not be resolved.
     #[error("{0}")]
-    TrackingReference(#[from] gix::repository::branch_remote_tracking_ref_name::Error),
+    TrackingReference(#[source] Box<gix::repository::branch_remote_tracking_ref_name::Error>),
     /// The saved configuration could not be parsed.
     #[error("{0}")]
     ConfigParse(#[from] jsonc_parser::errors::ParseError),
@@ -64,10 +85,46 @@ pub enum StatusError {
     Source(#[from] forge_syntax::source::SourceError),
 }
 
+fn additional_failures(errors: &[impl std::fmt::Display]) -> String {
+    use std::fmt::Write as _;
+    let mut message = String::new();
+    for error in errors {
+        write!(message, "\nAdditional failure: {error}").expect("writing to a string");
+    }
+    message
+}
+
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = StatusError> = std::result::Result<T, E>;
 
+impl From<gix::repository::branch_remote_tracking_ref_name::Error> for StatusError {
+    fn from(error: gix::repository::branch_remote_tracking_ref_name::Error) -> Self {
+        Self::TrackingReference(Box::new(error))
+    }
+}
+
 impl StatusError {
+    /// Retain every failure while giving the first failure precedence for classification.
+    pub(crate) fn combine(mut failures: Vec<Self>) -> Option<Self> {
+        if failures.is_empty() {
+            return None;
+        }
+        let primary = failures.remove(0);
+        if failures.is_empty() {
+            Some(primary)
+        } else {
+            Some(Self::Combined { primary: Box::new(primary), secondary: failures })
+        }
+    }
+
+    /// Preserve a dependency error while adding Status operation context.
+    pub fn external(
+        operation: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::External { operation: operation.into(), source: Box::new(source) }
+    }
+
     /// Attach diagnostic context without changing the recovery decision.
     pub fn context(self, message: impl Into<String>) -> Self {
         Self::Context { message: message.into(), source: Box::new(self) }
@@ -85,6 +142,35 @@ impl StatusError {
     /// Visit diagnostic sources in order from the failed operation to its cause.
     pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
         std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
+    }
+
+    /// Visit the primary error and each independent cause retained by an aggregate.
+    pub fn failures(&self) -> Vec<&(dyn std::error::Error + 'static)> {
+        fn collect<'error>(
+            error: &'error StatusError,
+            failures: &mut Vec<&'error (dyn std::error::Error + 'static)>,
+        ) {
+            failures.push(error);
+            match error {
+                StatusError::Combined { primary, secondary } => {
+                    collect(primary, failures);
+                    for error in secondary {
+                        collect(error, failures);
+                    }
+                }
+                StatusError::WriteFailure { primary, secondary } => {
+                    failures.push(primary.as_ref());
+                    failures.extend(secondary.iter().map(|error| {
+                        error.as_ref() as &(dyn std::error::Error + 'static)
+                    }));
+                }
+                StatusError::Context { source, .. } => collect(source, failures),
+                _ => {}
+            }
+        }
+        let mut failures = Vec::new();
+        collect(self, &mut failures);
+        failures
     }
 }
 

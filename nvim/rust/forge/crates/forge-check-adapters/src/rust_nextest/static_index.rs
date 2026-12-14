@@ -112,7 +112,9 @@ impl<Read: Fn(&Path) -> Result<String, std::io::Error>> Indexer<'_, Read> {
                     attributes.push(
                         child
                             .utf8_text(source.as_bytes())
-                            .unwrap_or_default()
+                            .map_err(|error| {
+                                AdapterError::protocol_source("invalid Rust attribute text", error)
+                            })?
                             .to_owned(),
                     );
                 }
@@ -121,10 +123,12 @@ impl<Read: Fn(&Path) -> Result<String, std::io::Error>> Indexer<'_, Read> {
                     if attributes.iter().any(|attribute| test_attribute(attribute))
                         && let Some(name) = child.child_by_field_name("name")
                     {
-                        let name = qualified(
-                            prefix,
-                            name.utf8_text(source.as_bytes()).unwrap_or_default(),
-                        );
+                        let name = name
+                            .utf8_text(source.as_bytes())
+                            .map_err(|error| {
+                                AdapterError::protocol_source("invalid Rust function name", error)
+                            })?;
+                        let name = qualified(prefix, name);
                         let line = u32::try_from(child.start_position().row + 1).map_err(|_| {
                             AdapterError::Protocol("Rust source line overflow".into())
                         })?;
@@ -147,7 +151,9 @@ impl<Read: Fn(&Path) -> Result<String, std::io::Error>> Indexer<'_, Read> {
                     };
                     let name = name
                         .utf8_text(source.as_bytes())
-                        .unwrap_or_default()
+                        .map_err(|error| {
+                            AdapterError::protocol_source("invalid Rust module name", error)
+                        })?
                         .trim_start_matches("r#");
                     let qualified = qualified(prefix, name);
                     if !self.modules.insert(qualified.clone()) {
@@ -155,7 +161,10 @@ impl<Read: Fn(&Path) -> Result<String, std::io::Error>> Indexer<'_, Read> {
                         continue;
                     }
                     let override_path = path_attribute(&attributes).map_err(|error| {
-                        AdapterError::Protocol(format!("{}: {error}", file.display()))
+                        AdapterError::source(
+                            format!("parse module path in {}", file.display()),
+                            error,
+                        )
                     })?;
                     if let Some(body) = child.child_by_field_name("body") {
                         let directory = override_path
@@ -201,7 +210,7 @@ pub(super) fn index_target(
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .map_err(|error| AdapterError::Protocol(format!("Rust grammar: {error}")))?;
+        .map_err(|error| AdapterError::source("parse Rust target source", error))?;
     let mut indexer = Indexer {
         read,
         parser,
@@ -253,9 +262,8 @@ fn path_attribute(attributes: &[String]) -> Result<Option<PathBuf>, AdapterError
         else {
             continue;
         };
-        let value = syn::parse_str::<syn::LitStr>(value.trim()).map_err(|error| {
-            AdapterError::Protocol(format!("invalid Rust module path: {error}"))
-        })?;
+        let value = syn::parse_str::<syn::LitStr>(value.trim())
+            .map_err(|error| AdapterError::protocol_source("invalid Rust module path", error))?;
         if !value.suffix().is_empty() {
             return Err(AdapterError::Protocol(
                 "Rust module paths cannot have literal suffixes".into(),

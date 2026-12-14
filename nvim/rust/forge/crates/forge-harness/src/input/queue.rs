@@ -80,7 +80,7 @@ impl SessionInputQueue {
         if let Some(journal) = &self.journal {
             let prompts = journal
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("input journal lock poisoned")))?
+                .map_err(|_| crate::error::HarnessError::Poisoned("input journal lock poisoned"))?
                 .save(
                     &self.workspace,
                     mutation.snapshot(),
@@ -98,7 +98,7 @@ impl SessionInputQueue {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
         Ok((
             state.snapshot.revision,
             state.snapshot.messages.iter().any(|message| {
@@ -115,7 +115,7 @@ impl SessionInputQueue {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
         Ok(state.snapshot.clone())
     }
 
@@ -123,7 +123,7 @@ impl SessionInputQueue {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
         Ok(state
             .operation
             .get(id)
@@ -135,7 +135,7 @@ impl SessionInputQueue {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
         let snapshot = &state.snapshot;
         if snapshot.suspended || snapshot.control_operation_id.as_deref() != Some(hold) {
             return Ok(false);
@@ -166,7 +166,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         let mut update = InputUpdate::default();
         for index in (0..mutation.messages().len()).rev() {
@@ -206,7 +206,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         if let Some((original, receipt)) = retained.operation.get(&operation.id) {
             ensure!(original == &request, "input operation identity was reused");
             return Ok(receipt.replay(&retained.snapshot));
@@ -520,7 +520,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         mutation.set_suspended(suspended);
         mutation.set_control(operation_id.map(str::to_owned));
@@ -568,7 +568,7 @@ impl SessionInputQueue {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         let mut update = InputUpdate {
             operation_id: Some(operation_id.to_owned()),
             ..Default::default()
@@ -612,7 +612,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         ensure!(
             !retained.snapshot.suspended && exchange.is_waiting(),
             "steering transfer no longer eligible"
@@ -623,7 +623,7 @@ impl SessionInputQueue {
             .map(|journal| {
                 journal
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("input journal lock poisoned")))
+                    .map_err(|_| crate::error::HarnessError::Rejected("input journal lock poisoned".to_owned()))
             })
             .transpose()?;
         let mut update = InputUpdate::default();
@@ -707,7 +707,7 @@ impl SessionInputQueue {
             .rev()
             .map(|index| (index, snapshot.messages.remove(index)))
             .collect::<Vec<_>>();
-        let result = exchange.commit_unsent_steering(rows, |staged| {
+        let result: Result<()> = exchange.commit_unsent_steering(rows, |staged| {
             if let Some(journal) = journal.as_mut() {
                 journal.save_steering_transfer(
                     staged,
@@ -741,7 +741,7 @@ impl SessionInputQueue {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         let mut mutation = QueueMutation::new(&mut state.snapshot);
         let mut update = InputUpdate::default();
         let mut restored = Vec::new();
@@ -782,7 +782,7 @@ impl SessionInputQueue {
         if let Some(journal) = &self.journal {
             journal
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("input journal lock poisoned")))?
+                .map_err(|_| crate::error::HarnessError::Rejected("input journal lock poisoned".to_owned()))?
                 .retire_unsent_steering(restored.iter().map(|(id, _)| *id))?;
         }
         mutation.commit();
@@ -805,7 +805,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         let mut update = InputUpdate::default();
         if let Some(submissions) = &self.submissions {
@@ -932,7 +932,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         if retained.snapshot.suspended {
             return Ok(None);
         }
@@ -984,7 +984,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         let Some(index) = retained
             .snapshot
             .messages
@@ -1099,7 +1099,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         let snapshot = &retained.snapshot;
         let Some(index) = snapshot
             .messages
@@ -1232,7 +1232,7 @@ impl SessionInputQueue {
         let mut retained = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?;
         let Some(index) = retained
             .snapshot
             .messages

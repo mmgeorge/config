@@ -1,6 +1,12 @@
 /// Reports a failure while preparing, editing, or recovering a GitHub issue document.
 #[derive(Debug, thiserror::Error)]
 pub enum IssueDocumentError {
+    #[error("{0}")]
+    Admission(#[from] tokio::sync::TryAcquireError),
+    #[error("{0}")]
+    WorkerReply(#[from] tokio::sync::oneshot::error::RecvError),
+    #[error("{0}")]
+    IntegerRange(#[from] std::num::TryFromIntError),
     /// Reports the operation where the cause arose.
     #[error("{message}: {source}")]
     Context { message: String, #[source] source: Box<Self> },
@@ -22,12 +28,24 @@ pub enum IssueDocumentError {
     /// Reports a failed background operation.
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
+    /// Reports that analysis work stopped at cancellation or its deadline.
+    #[error("issue analysis stopped: {0:?}")]
+    AnalysisStopped(forge_syntax::workers::WorkStop),
+    /// Reports that issue analysis could not enter the syntax worker pool.
+    #[error("issue analysis admission failed: {0}")]
+    AnalysisAdmission(#[from] forge_syntax::workers::PoolError),
     /// Reports a UTF-8 decoding failure.
     #[error(transparent)]
     Utf8(#[from] std::str::Utf8Error),
     /// Reports a string UTF-8 decoding failure.
     #[error(transparent)]
     FromUtf8(#[from] std::string::FromUtf8Error),
+}
+
+impl From<IssueDocumentError> for forge_github::error::GithubError {
+    fn from(source: IssueDocumentError) -> Self {
+        Self::Document(Box::new(source))
+    }
 }
 
 impl From<String> for IssueDocumentError {

@@ -2,6 +2,17 @@ use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::PermissionTarget;
 use forge_shell::shell::CommandShell;
 use serde::{Deserialize, de::IgnoredAny};
+
+/// Retain malformed permission input while allowing callers to keep conservative targets.
+#[derive(Debug, thiserror::Error)]
+#[error("provider permission data could not be decoded")]
+pub struct PermissionInputError(#[source] Box<dyn std::error::Error + Send + Sync>);
+
+impl PermissionInputError {
+    fn new(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self(Box::new(source))
+    }
+}
 /// Project independent path, shell and permission evidence from one native request.
 /// Each untagged projection reads named fields only, so positional arrays cannot authorize work.
 #[derive(Default, Deserialize)]
@@ -79,8 +90,16 @@ enum Shell {
     },
 }
 
-pub fn provider_shell<'de>(params: impl serde::Deserializer<'de>) -> Option<CommandShell> {
-    PermissionInput::deserialize(params).ok()?.shell()
+pub fn provider_shell<'de, Deserializer>(
+    params: Deserializer,
+) -> Result<Option<CommandShell>, PermissionInputError>
+where
+    Deserializer: serde::Deserializer<'de>,
+    Deserializer::Error: Send + Sync + 'static,
+{
+    PermissionInput::deserialize(params)
+        .map(|input| input.shell())
+        .map_err(PermissionInputError::new)
 }
 
 #[derive(Deserialize)]
@@ -114,8 +133,16 @@ enum NestedFile {
     Location { path: String },
 }
 
-pub fn provider_path<'de>(params: impl serde::Deserializer<'de>) -> Option<String> {
-    PermissionInput::deserialize(params).ok()?.path()
+pub fn provider_path<'de, Deserializer>(
+    params: Deserializer,
+) -> Result<Option<String>, PermissionInputError>
+where
+    Deserializer: serde::Deserializer<'de>,
+    Deserializer::Error: Send + Sync + 'static,
+{
+    PermissionInput::deserialize(params)
+        .map(PermissionInput::path)
+        .map_err(PermissionInputError::new)
 }
 
 #[derive(Deserialize)]
@@ -226,12 +253,16 @@ enum Network {
 }
 
 /// Decode structured operation fields without using display text as authorization evidence.
-pub fn normalize_permission_payload<'de>(
-    params: impl serde::Deserializer<'de>,
-) -> Vec<PermissionTarget> {
+pub fn normalize_permission_payload<'de, Deserializer>(
+    params: Deserializer,
+) -> Result<Vec<PermissionTarget>, PermissionInputError>
+where
+    Deserializer: serde::Deserializer<'de>,
+    Deserializer::Error: Send + Sync + 'static,
+{
     PermissionInput::deserialize(params)
-        .unwrap_or_default()
-        .targets()
+        .map(PermissionInput::targets)
+        .map_err(PermissionInputError::new)
 }
 
 fn access_targets(files: Field<FileSystem>, network: Option<Network>) -> Vec<PermissionTarget> {

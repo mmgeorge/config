@@ -27,11 +27,11 @@ pub(crate) use row::{set_settings_application, set_settings_overrides};
 pub(super) type SessionRow = row::SessionRow<Task, SessionSettings>;
 
 pub(super) fn get(connection: &Connection, id: &str) -> Result<Option<SessionRow>> {
-    row::get(connection, id)
+    row::get(connection, id).map_err(crate::HarnessError::from)
 }
 
 pub(super) fn list(connection: &Connection, workspace: Option<&str>) -> Result<Vec<SessionRow>> {
-    row::list(connection, workspace)
+    row::list(connection, workspace).map_err(crate::HarnessError::from)
 }
 
 pub(super) fn set_task(
@@ -40,21 +40,21 @@ pub(super) fn set_task(
     task: Option<&Task>,
     now_ms: i64,
 ) -> Result<()> {
-    row::set_task(transaction, id, task, now_ms)
+    row::set_task(transaction, id, task, now_ms).map_err(crate::HarnessError::from)
 }
 
 pub(crate) fn settings_overrides(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<PortableSettings>> {
-    row::settings_overrides(connection, id)
+    row::settings_overrides(connection, id).map_err(crate::HarnessError::from)
 }
 
 pub(super) fn settings_application(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<SettingsApplication>> {
-    row::settings_application(connection, id)
+    row::settings_application(connection, id).map_err(crate::HarnessError::from)
 }
 
 impl row::SessionConfiguration for SessionSettings {

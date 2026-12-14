@@ -3,6 +3,7 @@ use crate::shell::{CommandAnalysisFailure, CommandShell};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -33,13 +34,70 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $missing -Compress
 "#;
 
 /// Separates a command that analysis rejects from a discovery process that could not answer.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum ResolutionFailure {
     /// The command itself is malformed, unsupported, or names unresolved commands.
     Analysis(CommandAnalysisFailure),
     /// The discovery interpreter could not be launched or did not produce a usable answer, so
     /// the command was not checked; this says nothing about the command.
-    DiscoveryUnavailable(String),
+    DiscoveryUnavailable {
+        /// Gives the approval UI a safe explanation without exposing process output.
+        message: String,
+        /// Retains the parser, process, timeout, or serialization failure for Rust callers.
+        source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    },
+}
+
+impl PartialEq for ResolutionFailure {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Analysis(left), Self::Analysis(right)) => left == right,
+            (
+                Self::DiscoveryUnavailable { message: left, .. },
+                Self::DiscoveryUnavailable { message: right, .. },
+            ) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ResolutionFailure {}
+
+impl std::fmt::Display for ResolutionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Analysis(failure) => write!(formatter, "command analysis failed: {failure:?}"),
+            Self::DiscoveryUnavailable { message, .. } => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ResolutionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Analysis(_) => None,
+            Self::DiscoveryUnavailable { source, .. } => source
+                .as_deref()
+                .map(|source| source as &(dyn std::error::Error + 'static)),
+        }
+    }
+}
+
+fn unavailable(message: impl Into<String>) -> ResolutionFailure {
+    ResolutionFailure::DiscoveryUnavailable {
+        message: message.into(),
+        source: None,
+    }
+}
+
+fn unavailable_with_source(
+    message: impl Into<String>,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> ResolutionFailure {
+    ResolutionFailure::DiscoveryUnavailable {
+        message: message.into(),
+        source: Some(Arc::new(source)),
+    }
 }
 
 impl From<CommandAnalysisFailure> for ResolutionFailure {
@@ -62,9 +120,8 @@ pub async fn validate_command_resolution(
     if names.is_empty() {
         return Ok(());
     }
-    let unavailable = ResolutionFailure::DiscoveryUnavailable;
     let executable = powershell_executable()
-        .ok_or_else(|| unavailable("PowerShell command discovery is unavailable".into()))?;
+        .ok_or_else(|| unavailable("PowerShell command discovery is unavailable"))?;
     let mut probe = tokio::process::Command::new(executable);
     probe
         .args([
@@ -76,15 +133,17 @@ pub async fn validate_command_resolution(
         ])
         .env(
             "FORGE_COMMAND_NAMES",
-            serde_json::to_string(&names)
-                .map_err(|error| CommandAnalysisFailure::Incomplete(error.to_string()))?,
+            serde_json::to_string(&names).map_err(|error| {
+                unavailable_with_source("PowerShell command discovery could not encode its request", error)
+            })?,
         )
         .current_dir(working_directory)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = forge_process::process::spawn_owned(probe)
-        .map_err(|error| unavailable(format!("PowerShell discovery launch failed: {error}")))?;
+    let mut child = forge_process::process::spawn_owned(probe).map_err(|error| {
+        unavailable_with_source("PowerShell command discovery could not start", error)
+    })?;
     let output = tokio::time::timeout(Duration::from_secs(5), async {
         let mut output = Vec::new();
         child
@@ -98,11 +157,12 @@ pub async fn validate_command_resolution(
         Ok::<_, std::io::Error>((status, output))
     })
     .await
-    .map_err(|_| unavailable("PowerShell command discovery timed out".into()))?
-    .map_err(|error| unavailable(format!("PowerShell command discovery failed: {error}")))?;
+    .map_err(|error| unavailable_with_source("PowerShell command discovery timed out", error))?
+    .map_err(|error| unavailable_with_source("PowerShell command discovery failed", error))?;
     if !output.0.success() {
-        return Err(unavailable(
-            "PowerShell command discovery exited unsuccessfully".into(),
+        return Err(unavailable_with_source(
+            "PowerShell command discovery exited unsuccessfully",
+            DiscoveryExitFailure(output.0),
         ));
     }
     resolution_result(&output.1)
@@ -123,7 +183,7 @@ fn discovery_names(
             continue;
         }
         let tokens = shell_token_list(&invocation.source, invocation.shell)
-            .map_err(|error| CommandAnalysisFailure::Incomplete(error.to_string()))?;
+            .map_err(CommandAnalysisFailure::Tokenization)?;
         let mut tokens = tokens.into_iter();
         let name = tokens
             .next()
@@ -138,14 +198,24 @@ fn discovery_names(
 
 /// An empty JSON list means every invocation resolved.
 fn resolution_result(output: &[u8]) -> Result<(), ResolutionFailure> {
-    let unavailable = ResolutionFailure::DiscoveryUnavailable;
     let missing: Vec<String> = serde_json::from_slice(output)
-        .map_err(|error| unavailable(format!("invalid PowerShell discovery response: {error}")))?;
+        .map_err(|error| unavailable_with_source("PowerShell command discovery returned invalid data", error))?;
     if missing.is_empty() {
         return Ok(());
     }
     Err(CommandAnalysisFailure::UnresolvedCommands(missing).into())
 }
+
+#[derive(Debug)]
+struct DiscoveryExitFailure(std::process::ExitStatus);
+
+impl std::fmt::Display for DiscoveryExitFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "PowerShell exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for DiscoveryExitFailure {}
 
 /// Find the discovery interpreter on the host PATH without searching the working directory.
 fn powershell_executable() -> Option<PathBuf> {
@@ -162,6 +232,36 @@ fn powershell_executable() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod resolution_error_tests {
+    use super::{ResolutionFailure, unavailable_with_source};
+    use std::error::Error as _;
+
+    /// Keep process details available to Rust callers while showing only the safe discovery reason.
+    #[test]
+    fn discovery_failure_keeps_source_without_rendering_it() {
+        let failure = unavailable_with_source(
+            "PowerShell command discovery could not start",
+            std::io::Error::other("sensitive executable path"),
+        );
+        assert!(matches!(
+            &failure,
+            ResolutionFailure::DiscoveryUnavailable { .. }
+        ));
+        assert_eq!(
+            failure.to_string(),
+            "PowerShell command discovery could not start"
+        );
+        assert_eq!(
+            failure
+                .source()
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::Other)
+        );
+    }
 }
 
 #[cfg(all(test, windows))]

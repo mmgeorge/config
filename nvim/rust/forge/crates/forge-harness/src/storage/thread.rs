@@ -11,11 +11,11 @@ pub(crate) use forge_harness_storage::thread::{
 impl SqliteStore {
     /// Find requests admitted from this Status comparison without reading the event journal.
     pub(crate) fn status_change_list(&self, scope: SourceScope) -> Result<Vec<StatusChangeLink>> {
-        thread::status_change_list(&self.connection, scope)
+        thread::status_change_list(&self.connection, scope).map_err(crate::HarnessError::from)
     }
     /// Check whether the fork has a confirmed opening queued or in visible history.
     pub(crate) fn thread_has_opening(&self, fork_session_id: &str) -> Result<bool> {
-        thread::thread_has_opening(&self.connection, fork_session_id)
+        thread::thread_has_opening(&self.connection, fork_session_id).map_err(crate::HarnessError::from)
     }
     /// Check that a retried opening addresses the original fork reservation.
     pub(crate) fn thread_matches_reservation(
@@ -29,11 +29,11 @@ impl SqliteStore {
             fork_session_id,
             origin_session_id,
             reservation,
-        )
+        ).map_err(crate::HarnessError::from)
     }
     /// List admitted discussion openings in one comparison across originating sessions.
     pub(crate) fn thread_list(&self, scope: SourceScope) -> Result<Vec<ThreadLink>> {
-        thread::thread_list(&self.connection, &self.data_root, scope)
+        thread::thread_list(&self.connection, &self.data_root, scope).map_err(crate::HarnessError::from)
     }
     /// Read opening prompts and selected responses in one statement snapshot.
     pub(crate) fn thread_exchange_list(
@@ -49,6 +49,6 @@ impl SqliteStore {
             active,
             include_handoff,
             detached,
-        )
+        ).map_err(crate::HarnessError::from)
     }
 }

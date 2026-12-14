@@ -10,9 +10,9 @@ pub fn clear(root: &Path) -> Result<ClearReport> {
     forge_harness_storage::state::clear(
         root,
         forge_harness_storage::state::RetiredJournals {
-            preflight: workspace_lock::reset_preflight,
-            remove: workspace_lock::clear_retired,
+            preflight: || workspace_lock::reset_preflight().map_err(Into::into),
+            remove: |path| workspace_lock::clear_retired(path).map_err(Into::into),
         },
-        workspace_lock::clear_version,
-    )
+        |version| workspace_lock::clear_version(version).map_err(forge_harness_storage::StorageError::from),
+    ).map_err(crate::HarnessError::from)
 }

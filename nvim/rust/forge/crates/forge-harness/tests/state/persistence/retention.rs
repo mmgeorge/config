@@ -89,6 +89,7 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
 fn resumes_after_interruption_between_unlinks() -> Result<()> {
     let root = tempfile::tempdir()?;
     use forge_harness_storage::retention::objects::{WorkflowObjects, reclaim_idle_objects};
+    use forge_harness_storage::{Result, ensure};
     struct NoWorkflows;
     impl WorkflowObjects for NoWorkflows {
         fn task_report(_: &str) -> Result<Option<String>> {
@@ -125,7 +126,7 @@ fn resumes_after_interruption_between_unlinks() -> Result<()> {
         Ok(())
     })
     .unwrap_err();
-    assert!(forge_harness::storage::distinct_cause_message(&error).contains("maintenance lost its time budget"));
+    assert!(error.chain_display().contains("maintenance lost its time budget"));
     assert_ne!(first.try_exists()?, second.try_exists()?);
     assert!(retained_path.is_file());
 
@@ -142,7 +143,7 @@ fn reclaim(root: &Path) -> Result<Option<u64>> {
 }
 
 fn path(root: &Path, id: &str) -> Result<PathBuf> {
-    forge_checkpoint::object_path(&state::directory(root).join("objects/sha256"), id)
+    forge_checkpoint::object_path(&state::directory(root).join("objects/sha256"), id).map_err(Into::into)
 }
 
 #[test]

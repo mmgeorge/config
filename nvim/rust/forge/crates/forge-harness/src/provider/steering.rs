@@ -409,7 +409,7 @@ impl SteerCommand {
             result.as_ref().map(|_| ()).map_err(|error| {
                 super::lifecycle_error::classify_source(
                     forge_provider_api::ProviderOperation::TurnSteer,
-                    error.as_ref(),
+                    error,
                 )
                 .into()
             })
@@ -428,7 +428,7 @@ impl SteerCommand {
             Err(error) => {
                 let not_consumed = if let crate::error::HarnessError::ProviderError(error) = error.kind() {
                     matches!(
-                        error,
+                        error.outcome(),
                         ProviderError::NotConsumed | ProviderError::PreparationFailed(_)
                     )
                 } else { false };
@@ -463,7 +463,7 @@ impl SteerCommand {
                 }
                 self.complete(Err(super::lifecycle_error::classify_source(
                     forge_provider_api::ProviderOperation::TurnSteer,
-                    error.as_ref(),
+                    &error,
                 )
                 .into()))
                     .await;
@@ -482,7 +482,7 @@ impl SteerCommand {
                 .persist(move |submission| submission.failed(failure))
                 .await
             {
-                result = Err(persist.context(super::lifecycle_error::display(error)));
+                result = result.map_err(|original| original.with_secondary(persist.context("record failed steering")));
             }
         }
         if result.is_ok()

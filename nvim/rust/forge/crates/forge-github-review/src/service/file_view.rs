@@ -1,4 +1,4 @@
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::{identity::DocumentId, patch::BufferPatch};
 use forge_diff_view::view::{DiffViewAction, DiffViewOptions};
 
@@ -34,7 +34,7 @@ impl ReviewService {
             .expect("review document poisoned")
             .diff_view
             .request(action)
-            .map_err(|error| ReviewDocumentError::Invalid(format!("review diff control failed: {error:?}")))?;
+            .map_err(ReviewDocumentError::DiffControl)?;
         let rollback = owner.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let spawned = self.spawn(async move {

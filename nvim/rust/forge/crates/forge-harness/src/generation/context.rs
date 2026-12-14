@@ -32,12 +32,12 @@ impl BackgroundContext {
             .into_owned();
         store
             .read(repository, 0, move |local, cancellation| {
-                let head = local.head().context("Read Background HEAD")?;
+                let head = local.head().map_err(|error| forge_git::GitError::external("Read Background HEAD", error))?;
                 let branch = head
                     .referent_name()
                     .map(|name| {
                         String::from_utf8(name.as_bstr().to_vec())
-                            .context("Decode Background branch reference as UTF-8")
+                            .map_err(|error| forge_git::GitError::external("Decode Background branch reference as UTF-8", error))
                     })
                     .transpose()?;
                 let object = head.id().map(|object| object.detach());
@@ -57,7 +57,7 @@ impl BackgroundContext {
                 })
             })
             .await
-            .map(|read| read.value)
+            .map(|read| read.value).map_err(crate::HarnessError::from)
     }
 
     /// Reject a changed HEAD rather than pairing history with another revision's diff.

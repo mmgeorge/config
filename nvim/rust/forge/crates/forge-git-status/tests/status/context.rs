@@ -15,7 +15,7 @@ async fn merge_preview_belongs_to_the_linked_worktree_until_merge_head_disappear
     let commit = commit_index(root, "initial");
     let linked = root.join("linked");
     add_detached_worktree(root, &linked, commit);
-    let admin = gix::open(&linked)?.git_dir().to_owned();
+    let admin = gix::open(&linked).map_err(forge_git::GitError::from)?.git_dir().to_owned();
     std::fs::write(root.join(".git/MERGE_MSG"), "unrelated main-worktree draft")?;
     std::fs::write(admin.join("MERGE_HEAD"), format!("{commit}\n"))?;
     let service = StatusContextService::new(Arc::new(RepositoryStore::default()));

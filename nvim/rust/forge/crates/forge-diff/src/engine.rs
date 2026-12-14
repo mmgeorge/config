@@ -80,7 +80,7 @@ impl DiffMatcher {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum EngineError {
     Busy,
     ConsumerLimit,
@@ -88,10 +88,40 @@ pub enum EngineError {
     Cancelled,
     Deadline,
     WorkerFailed,
+    WorkerResultClosed(watch::error::RecvError),
     Pool(PoolError),
     Cache(CacheError),
     /// A declaration cut lies outside its source or preceding boundary.
     Partition(SourceError),
+}
+
+impl PartialEq for EngineError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pool(left), Self::Pool(right)) => left == right,
+            (Self::Cache(left), Self::Cache(right)) => left == right,
+            (Self::Partition(left), Self::Partition(right)) => left == right,
+            // A watch receive error has just one outcome, closure of the sender.
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+}
+
+impl Eq for EngineError {}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WorkerResultClosed(source) => Some(source),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -355,7 +385,7 @@ impl DiffEngine {
             result
                 .changed()
                 .await
-                .map_err(|_| EngineError::WorkerFailed)?;
+                .map_err(EngineError::WorkerResultClosed)?;
         }
     }
 
@@ -542,6 +572,15 @@ mod tests {
     use super::*;
     use forge_syntax::source::SourceVersion;
     use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
+
+    #[tokio::test]
+    async fn worker_result_channel_failure_retains_its_source_type() {
+        let (sender, mut receiver) = watch::channel(());
+        drop(sender);
+        let failure = EngineError::WorkerResultClosed(receiver.changed().await.unwrap_err());
+
+        assert!(std::error::Error::source(&failure).unwrap().is::<watch::error::RecvError>());
+    }
 
     fn pair(before: &str, after: &str) -> SourcePair {
         let version = |text: &str| {

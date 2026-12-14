@@ -282,17 +282,6 @@ pub(super) enum ShutdownEvent {
     Retired(Result<(ShutdownRetirement, crate::error::Result<()>), tokio::task::JoinError>),
 }
 
-impl ShutdownEvent {
-    /// Name the exact retained boundary for shutdown diagnostics without exposing native payloads.
-    pub(super) fn name(&self) -> &'static str {
-        match self {
-            Self::Transition(event) => event.name(),
-            Self::Recovered(_) => "shutdown_recovered",
-            Self::Retired(_) => "generation_retired",
-        }
-    }
-}
-
 /// Publish committed shutdown observations while keeping failures out of success responses.
 pub(super) struct ShutdownProgress {
     pub(super) events: Vec<forge_protocol::message::SessionEvent>,

@@ -169,7 +169,7 @@ impl GithubService {
         }
         self.recovery
             .set(configured)
-            .map_err(|_| GithubError::Invalid(format!("GitHub recovery directory was configured concurrently")))
+            .map_err(|_| GithubError::Invalid("GitHub recovery directory was configured concurrently".to_owned()))
     }
 
     pub(crate) fn recovery_store(&self) -> Result<crate::recovery::RecoveryStore> {
@@ -641,7 +641,7 @@ impl GithubService {
         ensure!(!state.closed, "GitHub storage admission is closed");
         match state.repository.get_mut(&directory) {
             Some(RepositoryActivity::Operation(count)) if !deletion => *count += 1,
-            Some(_) => return Err(GithubError::Invalid(format!("Busy: repository has admitted issue storage work"))),
+            Some(_) => return Err(GithubError::Invalid("Busy: repository has admitted issue storage work".to_owned())),
             None => {
                 state.repository.insert(
                     directory.clone(),

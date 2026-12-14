@@ -70,7 +70,10 @@ impl CodexProvider {
         validate_model_selection(&request.configuration.model)?;
         let security = CodexSecurity::new(&request.configuration.access)?;
         let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown))?;
+            .map_err(|source| {
+                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown)
+                    .with_source(source)
+            })?;
         let session_scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
         };
@@ -178,7 +181,10 @@ impl CodexProvider {
             }
         };
         let mut result = result
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
+            .map_err(|source| {
+                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
+                    .with_source(source)
+            })?;
         let thread_id = result
             .thread
             .as_ref()
@@ -189,7 +195,10 @@ impl CodexProvider {
             .or_else(|| resume.as_ref().map(|id| id.as_str().to_owned()))
             .ok_or_else(|| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
         let session_id = forge_provider_api::ProviderSessionId::try_from(thread_id)
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
+            .map_err(|source| {
+                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
+                    .with_source(source)
+            })?;
         *pending.history.lock().await = Some(session_id.clone());
         let binding = SessionBinding {
             thread_id: request.thread_id.clone(),
@@ -445,7 +454,8 @@ pub(super) async fn initialize_connection(
     command: &[String],
     operation: ProviderOperation,
 ) -> Result<forge_provider_api::version::ValidatedRuntime, ProviderError> {
-    let result = async {
+    
+    async {
         let initialized = rpc
             .request::<Initialization>("initialize", requests::Initialize::FORGE, operation)
             .await?;
@@ -472,8 +482,7 @@ pub(super) async fn initialize_connection(
         rpc.notify("initialized", ()).await?;
         Ok(validated)
     }
-    .await;
-    result
+    .await
 }
 
 /// Get the adapter's capabilities independently of the installed CLI version.

@@ -126,6 +126,7 @@ impl ExchangeDriver {
             && self.admission(services, state, closed).start_turn
             && let Some(prepared) = state.pending.pop_front()
         {
+            tracing::debug!(session_id, step, "starting queued turn");
             state.foreground = Some(if closed {
                 ActiveTurn::stopping(prepared, services.publications.clone())
             } else {
@@ -202,11 +203,13 @@ impl ExchangeDriver {
                                 Ok(_) => self.deferred_configuration = None,
                                 Err(ExecuteCommandError::QueueFull) => {}
                                 Err(error) => {
+                                    tracing::warn!(session_id, step, %error, "deferred configuration submission failed");
                                     self.deferred_configuration = None;
                                 }
                             }
                         }
                         Err(error) => {
+                            tracing::error!(session_id, step, %error, "deferred configuration retention failed");
                             self.commands.retention_failed(session_id, step);
                         }
                     }
@@ -527,8 +530,8 @@ impl ExchangeDriver {
                     || provider_work
                     || task_has_work
                     || broker.exchange_waits_for_deliverables()?);
-            if stops_work {
-                if provider_work || child_work {
+            if stops_work
+                && (provider_work || child_work) {
                     services.cancellation.request();
                     let hold = services.children.begin_quiescence();
                     quiescence = Some((hold, Vec::new()));
@@ -538,7 +541,6 @@ impl ExchangeDriver {
                         *children = broker.owner_stop_child_targets()?;
                     }
                 }
-            }
             let task = task?;
             let mut input = Vec::new();
 
@@ -711,8 +713,8 @@ impl ExchangeDriver {
             .as_ref()
             .is_some_and(|(_, children)| children.is_empty());
         let mut engine = None;
-        if quiescence.is_some() {
-            if let Ok(Some(actor)) = broker
+        if quiescence.is_some()
+            && let Ok(Some(actor)) = broker
                 .execution_registry()
                 .existing_owner(&crate::provider::ThreadOwner::root(session_id))
             {
@@ -722,7 +724,6 @@ impl ExchangeDriver {
                     actor.begin_forced_stop();
                 }
             }
-        }
         let settlement = broker.host_settlement();
         drop(broker);
         if stops_work {
@@ -827,13 +828,13 @@ impl ExchangeDriver {
                 publish_control(cleanup_events, None, env.context(step), &id);
                 if let crate::error::HarnessError::CommandFailure(failure) = error.kind() {
                     self.commands
-                        .finish(queued, Err(failure.clone()), session_id, step);
+                        .finish(queued, Err(failure.as_ref().clone()), session_id, step);
                     return;
                 }
                 if let crate::error::HarnessError::TaskCommandFailure(failure) = error.kind() {
                     self.commands.finish(
                         queued,
-                        Err(CommandFailure::Task(failure.clone())),
+                        Err(CommandFailure::Task(failure.as_ref().clone())),
                         session_id,
                         step,
                     );
@@ -862,6 +863,7 @@ impl ExchangeDriver {
                 env.context(step),
             )
         {
+            tracing::warn!(step, %error, "idle activity publication failed");
         }
         self.commands
             .finish(queued, Ok(outcome), session_id, step);
@@ -891,6 +893,7 @@ impl ExchangeDriver {
                 .observation_recovery
                 .request_after_failure(services.observer.session_events())
         {
+            tracing::warn!(session_id, step, "recovering closed provider observation stream");
         }
         if self.observation_recovery.active() {
             let progress = if self.commands.storage_unavailable() {
@@ -953,14 +956,25 @@ impl ExchangeDriver {
             ..
         } = state;
         if !closed && !self.commands.storage_unavailable() {
-            let _ = self.question_inputs.update(services, command_messages.as_ref());
+            match self.question_inputs.update(services, command_messages.as_ref()) {
+                Ok(Some(progress)) => tracing::debug!(session_id, step, revision = progress.revision, "question input reconciled"),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(session_id, step, %error, "question input reconciliation failed"),
+            }
         }
         let publication_transport = self
             .reconnect_requests
             .is_empty()
             .then_some(command_messages.as_ref())
             .flatten();
-        let _ = publication_delivery.update(&services.publications, publication_transport);
+        use crate::exchange::publication::PublicationProgress;
+        match publication_delivery.update(&services.publications, publication_transport) {
+            Ok(Some(PublicationProgress::Offering(sequence))) => tracing::debug!(session_id, step, sequence = sequence.get(), "offering publication"),
+            Ok(Some(PublicationProgress::Admitted(sequence))) => tracing::debug!(session_id, step, sequence = sequence.get(), "publication admitted"),
+            Ok(Some(PublicationProgress::Uncertain(sequence))) => tracing::warn!(session_id, step, sequence = sequence.get(), "publication delivery uncertain"),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(session_id, step, %error, "publication delivery failed"),
+        }
         self.advance_reconnect(broker, env.context(step)).await;
         if steering_ready.is_none()
             && !matches!(
@@ -998,6 +1012,7 @@ impl ExchangeDriver {
         let Some(failure) = env.services.history.failure(&scope) else {
             return;
         };
+        tracing::error!(session_id = %env.session_id, step, ?failure, "session history write failed");
         self.commands
             .retention_failed(&env.session_id, step);
         env.services.execution.close();
@@ -1075,7 +1090,7 @@ impl ExchangeDriver {
             let permissions = broker.lock().await.permission_coordinator();
             failed_foregrounds.spawn(collect_failed_foreground(
                 Some(runtime),
-                crate::error::HarnessError::Rejected(format!("foreground state cannot be committed after owner storage failure")),
+                crate::error::HarnessError::Rejected("foreground state cannot be committed after owner storage failure".to_owned()),
                 ForegroundRetirement::Interrupt,
                 permissions,
                 session_id.clone(),
@@ -1299,6 +1314,7 @@ impl ExchangeDriver {
             command_messages.as_ref(),
             env.context(step),
         ) {
+            tracing::error!(session_id, step, %error, "activity publication failed");
             self.commands.retention_failed(session_id, step);
             services.execution.close();
         }
@@ -1320,11 +1336,9 @@ impl ExchangeDriver {
         if let Err(error) = self
             .question_waits
             .update(services, session_id, step)
-        {
-            if error.error().requires_storage_fence() {
+            && error.error().requires_storage_fence() {
                 self.commands.retention_failed(session_id, step);
                 services.execution.close();
             }
-        }
     }
 }

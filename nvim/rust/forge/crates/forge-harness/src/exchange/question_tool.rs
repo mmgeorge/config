@@ -118,7 +118,7 @@ fn validate_new_effect(
         };
     };
     let presentation = services.presentation.lock().map_err(|_| {
-        QuestionEventError::State(crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))
+        QuestionEventError::State(crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))
     })?;
     let source = presentation
         .resident_exchange(call.scope().exchange_id.as_str())

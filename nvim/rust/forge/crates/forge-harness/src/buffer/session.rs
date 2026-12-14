@@ -874,7 +874,7 @@ impl OpenSession {
         for entry in entries {
             self.replace_indexed_entry(entry)?;
         }
-        self.view.apply_projection()
+        self.view.apply_projection().map_err(crate::HarnessError::from)
     }
 
     fn recent_response_window(&self, timeline: &TimelineStream) -> Vec<String> {
@@ -3001,8 +3001,13 @@ impl SessionPresentation {
             let mut matched = false;
             for (fence, context) in highlighted.excerpt {
                 if current.linked_fence.contains(&fence) {
-                    open.excerpts.remember(&job.block, fence, context);
-                    matched = true;
+                    match context {
+                        Ok(context) => {
+                            open.excerpts.remember(&job.block, fence, context);
+                            matched = true;
+                        }
+                        Err(error) => open.excerpts.remember_failure(&job.block, fence, error),
+                    }
                 }
             }
             // A conversion can change row count and table widths. Apply only to the source and
@@ -3159,7 +3164,7 @@ impl SessionPresentation {
         } else if open.status.id() == document {
             Ok(open.status.snapshot())
         } else {
-            self.document(document)?.view.sections.document.snapshot()
+            self.document(document)?.view.sections.document.snapshot().map_err(crate::HarnessError::from)
         }
     }
 
@@ -3245,7 +3250,7 @@ impl SessionPresentation {
         previous: bool,
     ) -> Result<forge_session_view::presentation::PromptNavigation> {
         let open = self.validate_input(&input)?;
-        open.view.navigate_prompt(input, previous)
+        open.view.navigate_prompt(input, previous).map_err(crate::HarnessError::from)
     }
     pub fn begin_submission(
         &mut self,
@@ -3255,7 +3260,7 @@ impl SessionPresentation {
     ) -> Result<()> {
         ensure!(!text.trim().is_empty(), "prompt requires nonempty text");
         let open = OpenSession::document_mut(&mut self.open, document)?;
-        open.view.begin_submission(token)
+        open.view.begin_submission(token).map_err(crate::HarnessError::from)
     }
 
     pub fn complete_submission(
@@ -3267,7 +3272,7 @@ impl SessionPresentation {
         let Some(open) = self.open.as_mut() else {
             return Ok(None);
         };
-        open.view.complete_submission(document, token, admitted)
+        open.view.complete_submission(document, token, admitted).map_err(crate::HarnessError::from)
     }
 
     pub fn retract_submission(
@@ -3278,7 +3283,7 @@ impl SessionPresentation {
         let Some(open) = self.open.as_mut() else {
             return Ok(None);
         };
-        open.view.retract_submission(document, token)
+        open.view.retract_submission(document, token).map_err(crate::HarnessError::from)
     }
 
     pub fn close(&mut self, document: &DocumentId) -> Result<()> {
@@ -3312,7 +3317,7 @@ impl SessionPresentation {
             .output
             .get_mut(document)
             .context("unknown tool output document")?
-            .export()
+            .export().map_err(crate::HarnessError::from)
     }
 
     fn document(&self, document: &DocumentId) -> Result<&OpenSession> {
@@ -3600,7 +3605,7 @@ pub(crate) fn preview_snapshot(
     )?;
     super::sections::SectionProjection::new(&mut source, document)?
         .document
-        .snapshot()
+        .snapshot().map_err(crate::HarnessError::from)
 }
 
 /// Render a longer saved message through the indexed text renderer.
@@ -3837,7 +3842,7 @@ fn render_inline_output(
             .map(|target| target.id.clone()),
     );
     let body = (first_chunk..chunks)
-        .map(|chunk| output.body(chunk))
+        .map(|chunk| output.body(chunk).map_err(crate::error::HarnessError::from))
         .collect::<Result<Vec<_>>>()?;
     let hidden = output.hidden()?;
     let target = body

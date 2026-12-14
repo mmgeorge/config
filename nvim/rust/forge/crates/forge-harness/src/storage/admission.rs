@@ -9,6 +9,8 @@
 
 use std::{
     collections::HashMap,
+    error::Error,
+    fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
 };
@@ -40,7 +42,7 @@ pub(crate) struct AdmissionSnapshot {
 }
 
 struct PublishedAdmission {
-    snapshot: Result<Arc<AdmissionSnapshot>, String>,
+    snapshot: std::result::Result<Arc<AdmissionSnapshot>, Arc<crate::HarnessError>>,
     exchange: HashMap<String, bool>,
     runtime: Arc<RuntimeSnapshot>,
     task_generation: u64,
@@ -48,6 +50,30 @@ struct PublishedAdmission {
     task_notices: ResidentTaskNotices,
     retired_task_notices: std::collections::BTreeSet<i64>,
     completed_task_source: Option<crate::task::TaskTurnId>,
+}
+
+#[derive(Debug)]
+struct SharedAdmissionFailure(Arc<crate::HarnessError>);
+
+impl fmt::Display for SharedAdmissionFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("published session admission snapshot is unavailable")
+    }
+}
+
+impl Error for SharedAdmissionFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn snapshot_failure(error: Arc<crate::HarnessError>) -> crate::HarnessError {
+    crate::HarnessError::Context {
+        message: "session admission unavailable".into(),
+        source: Box::new(crate::HarnessError::StorageError(Box::new(
+            forge_harness_storage::StorageError::Owner(Box::new(SharedAdmissionFailure(error))),
+        ))),
+    }
 }
 
 #[derive(Default)]
@@ -176,19 +202,22 @@ impl SessionAdmission {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         let current = state
             .snapshot
             .as_ref()
-            .map_err(|error| crate::HarnessError::Rejected(format!("session admission unavailable: {error}")))?;
+            .map_err(|error| snapshot_failure(Arc::clone(error)))?;
         let mut snapshot = current.as_ref().clone();
         if state.runtime.active_task.as_ref().map(|task| &task.id)
             != active_task.as_ref().map(|task| &task.id)
         {
             let Some(generation) = state.task_generation.checked_add(1) else {
-                state.snapshot = Err("task callback generation exhausted".into());
+                let failure = Arc::new(crate::HarnessError::Rejected(
+                    "task callback generation exhausted".into(),
+                ));
+                state.snapshot = Err(failure.clone());
                 self.changed.notify_one();
-                crate::error::bail!("task callback generation exhausted");
+                return Err(snapshot_failure(failure));
             };
             state.task_generation = generation;
         }
@@ -257,7 +286,7 @@ impl SessionAdmission {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         let changes = &state.plan_artifact_changes;
         if !changes.is_empty() {
             artifacts.retain(|artifact| !changes.contains_key(&artifact.id));
@@ -277,7 +306,7 @@ impl SessionAdmission {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         let runtime = Arc::make_mut(&mut state.runtime);
         if let Some(plan) = runtime.active_plan.as_deref() {
             runtime.plan_lifecycle.commit(plan, record);
@@ -290,7 +319,7 @@ impl SessionAdmission {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         Ok(state.completed_task_source.as_ref() == Some(turn))
     }
 
@@ -302,7 +331,7 @@ impl SessionAdmission {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         let mut notices = exchange_ids
             .iter()
             .filter_map(|id| state.task_notices.exchange.get(*id))
@@ -322,7 +351,7 @@ impl SessionAdmission {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         let Some(records) = state.task_notices.exchange.get(&exchange.id) else {
             return Ok(());
         };
@@ -344,7 +373,7 @@ impl SessionAdmission {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         state.task_notices.close_exchange(exchange_id);
         Ok(())
     }
@@ -354,7 +383,7 @@ impl SessionAdmission {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         for (row, item) in retired {
             state.task_notices.standalone.remove(&item);
             state.retired_task_notices.insert(row);
@@ -367,7 +396,7 @@ impl SessionAdmission {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         Ok(state
             .retired_task_notices
             .iter()
@@ -386,7 +415,7 @@ impl SessionAdmission {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         for id in retired {
             if let Some(waiting) = state.exchange.get_mut(id) {
                 *waiting = false;
@@ -442,7 +471,7 @@ impl SessionAdmission {
         let _guard = self
             .task_mutation
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("task mutation gate poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("task mutation gate poisoned"))?;
         commit()
     }
 
@@ -450,11 +479,11 @@ impl SessionAdmission {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         state
             .snapshot
             .as_ref()
-            .map_err(|error| crate::HarnessError::Rejected(format!("session admission unavailable: {error}")))?;
+            .map_err(|error| snapshot_failure(Arc::clone(error)))?;
         Ok(state.runtime.clone())
     }
 
@@ -464,11 +493,11 @@ impl SessionAdmission {
             let state = self
                 .state
                 .lock()
-                .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+                .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
             state
                 .snapshot
                 .as_ref()
-                .map_err(|error| crate::HarnessError::Rejected(format!("session admission unavailable: {error}")))?;
+                .map_err(|error| snapshot_failure(Arc::clone(error)))?;
             Ok((state.task_generation, state.runtime.active_task.clone()))
         })
     }
@@ -485,11 +514,11 @@ impl SessionAdmission {
                 let state = self
                     .state
                     .lock()
-                    .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+                    .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
                 state
                     .snapshot
                     .as_ref()
-                    .map_err(|error| crate::HarnessError::Rejected(format!("session admission unavailable: {error}")))?;
+                    .map_err(|error| snapshot_failure(Arc::clone(error)))?;
                 if state.task_generation != generation {
                     return Err(crate::task::StaleTask.into());
                 }
@@ -508,19 +537,19 @@ impl SessionAdmission {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         state
             .snapshot
             .as_ref()
             .cloned()
-            .map_err(|error| crate::HarnessError::Rejected(format!("session admission unavailable: {error}")))
+            .map_err(|error| snapshot_failure(Arc::clone(error)))
     }
 
     pub(crate) fn owns_exchange(&self, id: &str) -> Result<bool> {
         Ok(self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?
             .exchange
             .contains_key(id))
     }
@@ -530,7 +559,7 @@ impl SessionAdmission {
         let state = self
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         Ok(state
             .exchange
             .keys()
@@ -591,7 +620,7 @@ pub(super) fn registry(root: &Path) -> Result<Arc<AdmissionRegistry>> {
     let mut registry = REGISTRY
         .get_or_init(Default::default)
         .lock()
-        .map_err(|_| crate::HarnessError::Rejected(format!("admission registry lock poisoned")))?;
+        .map_err(|_| crate::HarnessError::Poisoned("admission registry lock poisoned"))?;
     registry.retain(|_, entry| entry.strong_count() > 0);
     if let Some(existing) = registry.get(&root).and_then(Weak::upgrade) {
         return Ok(existing);
@@ -608,7 +637,7 @@ impl AdmissionRegistry {
         let mut session = self
             .session
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission registry lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission registry lock poisoned"))?;
         session.retain(|_, entry| entry.strong_count() > 0);
         if let Some(existing) = session.get(session_id).and_then(Weak::upgrade) {
             return Ok(existing);
@@ -663,7 +692,7 @@ impl AdmissionRegistry {
         let session = self
             .session
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission registry lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("admission registry lock poisoned"))?
             .get(session_id)
             .and_then(Weak::upgrade);
         let Some(session) = session else {
@@ -672,7 +701,7 @@ impl AdmissionRegistry {
         let mut current = session
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         if !refresh_membership
             && current.snapshot.is_ok()
             && membership.is_some_and(|(id, waiting)| current.exchange.get(id).copied() == waiting)
@@ -703,9 +732,12 @@ impl AdmissionRegistry {
                 let next_id = runtime.active_task.as_ref().map(|task| task.id.clone());
                 if previous_id != next_id {
                     let Some(generation) = current.task_generation.checked_add(1) else {
-                        current.snapshot = Err("task callback generation exhausted".into());
+                        let failure = Arc::new(crate::HarnessError::Rejected(
+                            "task callback generation exhausted".into(),
+                        ));
+                        current.snapshot = Err(failure.clone());
                         session.changed.notify_one();
-                        crate::error::bail!("task callback generation exhausted");
+                        return Err(snapshot_failure(failure));
                     };
                     current.task_generation = generation;
                 }
@@ -733,9 +765,10 @@ impl AdmissionRegistry {
                 Ok(())
             }
             Err(error) => {
-                current.snapshot = Err(crate::storage::distinct_cause_message(&error));
+                let failure = Arc::new(error.context("publish committed session admission state"));
+                current.snapshot = Err(failure.clone());
                 session.changed.notify_one();
-                Err(error.context("publish committed session admission state"))
+                Err(snapshot_failure(failure))
             }
         }
     }
@@ -751,7 +784,7 @@ impl SqliteStore {
         let mut state = admission
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         state.insert_task_notice(event);
         Ok(())
     }
@@ -766,7 +799,7 @@ impl SqliteStore {
         let mut state = admission
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         if let Some(event) = event {
             state.insert_task_notice(event);
         }
@@ -784,7 +817,7 @@ impl SqliteStore {
         let mut state = admission
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         state.apply_terminal_disposition(session_id, id, detail);
         Ok(())
     }
@@ -798,7 +831,7 @@ impl SqliteStore {
             .admission
             .session
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission registry lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("admission registry lock poisoned"))?
             .get(&exchange.session_id)
             .and_then(Weak::upgrade);
         let Some(admission) = admission else {
@@ -807,7 +840,7 @@ impl SqliteStore {
         let mut state = admission
             .state
             .lock()
-            .map_err(|_| crate::HarnessError::Rejected(format!("admission state lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("admission state lock poisoned"))?;
         if exchange.is_finished()
             && let Some(turn) = state
                 .runtime
@@ -950,5 +983,24 @@ impl SqliteStore {
             owned.insert(waiting, true);
         }
         Ok(owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_admission_failure_keeps_its_original_harness_error() {
+        let source = Arc::new(crate::HarnessError::Json(
+            serde_json::from_str::<u32>("\"invalid\"").unwrap_err(),
+        ));
+        let error = snapshot_failure(source.clone());
+
+        assert!(error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<crate::HarnessError>())
+            .any(|cause| std::ptr::eq(cause, source.as_ref())));
+        assert!(crate::storage::distinct_cause_message(&error).contains("invalid type"));
     }
 }

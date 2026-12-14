@@ -3,6 +3,8 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum SourceViewError {
+    #[error("{0}")]
+    SavedProjection(#[from] forge_diff_view::saved_projection::SavedDiffProjectionError),
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),

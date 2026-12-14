@@ -7,7 +7,6 @@ use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
     ProviderPhase,
 };
-use forge_provider_runtime::error::failure;
 use std::sync::Arc;
 
 impl AcpProvider {
@@ -30,7 +29,6 @@ impl AcpProvider {
             .conversation
             .models()
             .await
-            .map_err(|_| failure(ProviderOperation::ModelList, ProviderFailureKind::Protocol))
     }
 
     async fn list_skills(
@@ -123,8 +121,12 @@ impl AcpProvider {
                 .await
                 .map_err(|error| crate::error::acp(error, ProviderOperation::ModelList))?;
             let vision = initialized.agent_capabilities.prompt_capabilities.image;
-            let session = session.map_err(|_| {
-                ProviderError::failure(ProviderOperation::ModelList, ProviderFailureKind::Protocol)
+            let session = session.map_err(|source| {
+                ProviderError::failure(
+                    ProviderOperation::ModelList,
+                    ProviderFailureKind::Protocol,
+                )
+                .with_source(source)
             })?;
             Ok(crate::conversation::decode_model_catalog(&session, vision))
         }

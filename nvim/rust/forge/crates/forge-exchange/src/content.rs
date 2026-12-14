@@ -854,11 +854,11 @@ impl Exchange {
     }
 
     /// Install prepared unsent steering rows for a queue transfer, rolling back on failure.
-    pub fn commit_unsent_steering(
+    pub fn commit_unsent_steering<E: From<crate::error::ExchangeError>>(
         &mut self,
         rows: Vec<ExchangeInput>,
-        commit: impl FnOnce(&Exchange) -> crate::error::Result<()>,
-    ) -> crate::error::Result<()> {
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<(), E> {
         self.commit_unjournaled_input_tail(
             |exchange| {
                 for prompt in rows {
@@ -871,27 +871,27 @@ impl Exchange {
     }
 
     /// Append resolved question feedback for the duration of its task commit.
-    pub fn commit_question_feedback<T>(
+    pub fn commit_question_feedback<T, E: From<crate::error::ExchangeError>>(
         &mut self,
         text: String,
         question: super::QuestionInput,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<T, E>,
+    ) -> crate::error::Result<T, E> {
         self.commit_unjournaled_input_tail(
             |exchange| exchange.append_question_input(InputIntent::Answer, text, question, now_ms),
             commit,
         )
     }
 
-    fn commit_unjournaled_input_tail<T>(
+    fn commit_unjournaled_input_tail<T, E: From<crate::error::ExchangeError>>(
         &mut self,
         append: impl FnOnce(&mut Self) -> crate::error::Result<()>,
-        commit: impl FnOnce(&Self) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Self) -> crate::error::Result<T, E>,
+    ) -> crate::error::Result<T, E> {
         let start = self.node_list.len();
         let entry_next = self.entry.next;
-        let result = append(self).and_then(|()| commit(self));
+        let result = append(self).map_err(E::from).and_then(|()| commit(self));
         if result.is_err() {
             while self.node_list.len() > start {
                 let position = self.tail_placement();
@@ -914,11 +914,11 @@ impl Exchange {
     }
 
     /// Hold a delegation at the tail while the child admission commits.
-    pub fn commit_agent_task<T>(
+    pub fn commit_agent_task<T, E: From<crate::error::ExchangeError>>(
         &mut self,
         task: &crate::agent::AgentTask,
-        commit: impl FnOnce(&Exchange) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<T, E>,
+    ) -> crate::error::Result<T, E> {
         let entry_next = self.entry.next;
         let appended = self.append_agent_task(task)?;
         let result = commit(self);
@@ -932,12 +932,12 @@ impl Exchange {
     }
 
     /// Stage execution artifacts and a final report while the task transaction borrows them.
-    pub fn commit_execution_content<T>(
+    pub fn commit_execution_content<T, E: From<crate::error::ExchangeError>>(
         &mut self,
         artifacts: Vec<ExchangeNode>,
         report: Option<ExchangeNode>,
-        commit: impl FnOnce(&Exchange) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<T, E>,
+    ) -> crate::error::Result<T, E> {
         let mut ids = BTreeSet::new();
         for artifact in &artifacts {
             ensure!(

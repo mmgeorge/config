@@ -40,13 +40,26 @@ impl TraceStore {
         data_root: &Path,
         initialize: impl FnOnce(&Path) -> TraceResult<Storage>,
     ) -> TraceResult<Self> {
-        let root = dunce::canonicalize(data_root)
-            .or_else(|_| std::path::absolute(data_root))
-            .map_err(|source| TraceError::Io {
-                operation: "resolve Harness trace root",
-                path: data_root.to_owned(),
-                source,
-            })?;
+        let root = match dunce::canonicalize(data_root) {
+            Ok(root) => root,
+            Err(canonicalize) => match std::path::absolute(data_root) {
+                Ok(root) => root,
+                Err(absolute) => {
+                    return Err(TraceError::Combined {
+                        primary: Box::new(TraceError::Io {
+                            operation: "canonicalize Harness trace root",
+                            path: data_root.to_owned(),
+                            source: canonicalize,
+                        }),
+                        secondary: Box::new(TraceError::Io {
+                            operation: "resolve Harness trace root",
+                            path: data_root.to_owned(),
+                            source: absolute,
+                        }),
+                    });
+                }
+            },
+        };
         let mut writers = WRITERS
             .get_or_init(Mutex::default)
             .lock()

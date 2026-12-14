@@ -19,8 +19,21 @@ fn root_and_child_owners_round_trip_without_a_binding() {
         child
     );
     assert_eq!(child.runtime_key(), r#"["workspace:session","child"]"#);
-    assert_eq!(
+    assert!(matches!(
         ThreadOwner::resolve(&Some(child), "another-session"),
         Err(ThreadOwnerError::SessionMismatch)
+    ));
+}
+
+#[test]
+fn foreign_thread_conversion_keeps_its_typed_identity_cause() {
+    let thread = forge_provider_api::ThreadId::new("thread:invalid-json").unwrap();
+    let failure = ThreadOwner::from_thread_id(&thread).unwrap_err();
+    let provider_error: forge_provider_api::ProviderError = failure.into();
+    assert!(std::error::Error::source(&provider_error)
+        .is_some_and(|source| source.downcast_ref::<ThreadOwnerError>().is_some()));
+    assert_eq!(
+        provider_error.primary_failure().unwrap().kind(),
+        forge_provider_api::ProviderFailureKind::Protocol
     );
 }

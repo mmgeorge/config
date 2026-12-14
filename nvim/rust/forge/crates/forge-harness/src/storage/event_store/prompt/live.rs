@@ -62,7 +62,7 @@ impl SqliteStore {
                 WriteScope::Session(session_id),
                 move |transaction| {
                     let current = submission.record()?;
-                    ensure!(
+                    forge_harness_storage::ensure!(
                         current.attempt_id == attempt_id
                             && current.delivery == SendAttemptState::Prepared
                             && current.steering_target()
@@ -78,7 +78,7 @@ impl SqliteStore {
                 },
             )
         })
-        .await?
+        .await?.map_err(crate::HarnessError::from)
     }
 
     /// Save a composer draft for recall independently of queue ownership.

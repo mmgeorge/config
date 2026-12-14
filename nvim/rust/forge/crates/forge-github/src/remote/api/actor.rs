@@ -16,6 +16,7 @@ impl GithubClient {
                     || actor.node_id.len() > 256
                 {
                     return Err(RemoteFailure {
+                        source: None,
                         kind: RemoteFailureKind::InvalidResponse,
                         message: "authenticated actor identity is invalid".into(),
                     });

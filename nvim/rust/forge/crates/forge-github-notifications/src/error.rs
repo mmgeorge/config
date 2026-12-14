@@ -16,6 +16,15 @@ pub enum NotificationDocumentError {
     /// Reports a filesystem failure.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// Reports a notification identifier that is not a valid integer.
+    #[error(transparent)]
+    ParseInt(#[from] std::num::ParseIntError),
+}
+
+impl From<NotificationDocumentError> for forge_github::error::GithubError {
+    fn from(source: NotificationDocumentError) -> Self {
+        Self::Document(Box::new(source))
+    }
 }
 
 impl From<String> for NotificationDocumentError {

@@ -163,11 +163,12 @@ pub(super) async fn turn_interrupt(
                     withdrawn: None,
                     operation_id,
                     thread_id: request.scope.thread_id.clone(),
-                    turn_id: request.scope.turn_id().map_err(|_| {
+                    turn_id: request.scope.turn_id().map_err(|source| {
                         failure(
                             ProviderOperation::TurnInterrupt,
                             ProviderFailureKind::Protocol,
                         )
+                        .with_source(source)
                     })?,
                     watermark: session
                         .collection_watermarks

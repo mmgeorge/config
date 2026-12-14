@@ -115,13 +115,13 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
         ) = group.definitions;
         (summary.check_case_passed_count, summary.check_case_count) = group.cases;
     }
-    summary.write_row(connection)
+    summary.write_row(connection).map_err(crate::HarnessError::from)
 }
 
 impl SqliteStore {
     /// Test whether this session has a settled summary for the exact exchange.
     pub fn has_exchange_summary(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
-        persisted::has_exchange_summary(&self.connection, session_id, exchange_id)
+        persisted::has_exchange_summary(&self.connection, session_id, exchange_id).map_err(crate::HarnessError::from)
     }
 }
 
@@ -131,7 +131,7 @@ pub(super) fn apply_sections(
     summary: &mut record::CompletedExchangeSummary,
 ) -> Result<()> {
     persisted::apply_sections(connection, summary)?;
-    super::check::record::apply_summary(connection, summary)
+    super::check::record::apply_summary(connection, summary).map_err(crate::HarnessError::from)
 }
 
 /// Refresh collapsed facts from the saved owner rows while preserving the close boundary.
@@ -154,7 +154,7 @@ fn refresh_local(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<()
     measure(&mut summary, &exchange)?;
     measure_assigned_files(connection, owner, &mut summary)?;
     apply_sections(connection, &mut summary)?;
-    summary.write(connection)
+    summary.write(connection).map_err(crate::HarnessError::from)
 }
 
 fn measure_assigned_files(

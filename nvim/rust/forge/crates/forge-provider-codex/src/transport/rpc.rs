@@ -419,7 +419,7 @@ impl NativeRpc {
     ) -> Result<Response, ProviderError> {
         self.request(method, params, operation)
             .await?
-            .map_err(|_| failure(operation, ProviderFailureKind::Protocol))
+            .map_err(|source| failure(operation, ProviderFailureKind::Protocol).with_source(source))
     }
 
     /// The operation only needs positive acknowledgement, regardless of payload.
@@ -528,7 +528,8 @@ impl NativeRpc {
         // may arrive at turn end, and cleanup must retain correlation until collection.
         let response = receiver.await;
         self.waiters.lock().await.remove(&id);
-        let result = response.map_err(|_| failure(operation, ProviderFailureKind::Transport))??;
+        let result = response
+            .map_err(|source| failure(operation, ProviderFailureKind::Transport).with_source(source))??;
         let rejection = RejectedRequest::deserialize(&result).ok();
         if rejection
             .as_ref()
@@ -563,11 +564,16 @@ impl NativeRpc {
             method,
             params,
         })
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        .map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+        })?;
         self.connection
             .send(encoded)
             .await
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport))
+            .map_err(|source| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                    .with_source(source)
+            })
     }
 
     /// Allocate an ID from the same sequence for awaited and best-effort requests.
@@ -586,7 +592,9 @@ impl NativeRpc {
             method,
             params,
         })
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        .map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+        })?;
         Ok((id, encoded))
     }
 
@@ -625,14 +633,12 @@ impl NativeRpc {
         if mutates {
             crate::operation::mark_changed();
         }
-        if self.connection.send(encoded).await.is_err() {
+        if let Err(source) = self.connection.send(encoded).await {
             self.waiters.lock().await.remove(&id);
             self.responses.lock().await.remove(&id);
             self.methods.lock().await.remove(&id);
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Transport,
-            ));
+            return Err(failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                .with_source(source));
         }
         Ok(PendingRequest { id })
     }
@@ -650,8 +656,9 @@ impl NativeRpc {
                 })?
                 .and_then(decode_frame)
                 .and_then(|frame| {
-                    NativeMessage::deserialize(frame).map_err(|_| {
+                    NativeMessage::deserialize(frame).map_err(|source| {
                         failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                            .with_source(source)
                     })
                 })
         };
@@ -670,12 +677,16 @@ impl NativeRpc {
         id: &CallbackId,
         result: impl Serialize,
     ) -> Result<(), ProviderError> {
-        let encoded = serde_json::to_string(&Reply { id, result })
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        let encoded = serde_json::to_string(&Reply { id, result }).map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+        })?;
         self.connection
             .send(encoded)
             .await
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport))
+            .map_err(|source| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                    .with_source(source)
+            })
     }
 
     /// Reject a native server request when no foreground invocation owns its callbacks.
@@ -687,11 +698,16 @@ impl NativeRpc {
                 message: "No active provider invocation",
             },
         })
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        .map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+        })?;
         self.connection
             .send(encoded)
             .await
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport))
+            .map_err(|source| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                    .with_source(source)
+            })
     }
 
     /// Collect the socket owner and dispatcher after native session work has settled.
@@ -725,6 +741,7 @@ impl NativeRpc {
                     ),
                     Some(reason.into()),
                 )
+                .with_source(error)
             });
         let mut reader = self.reader.lock().await;
         let collection = if let Some(running) = reader.as_mut() {
@@ -732,7 +749,7 @@ impl NativeRpc {
             let result = match running.await {
                 Ok(()) => Ok(()),
                 Err(error) if error.is_cancelled() => Ok(()),
-                Err(_) => Err(ProviderError::from_failure(
+                Err(error) => Err(ProviderError::from_failure(
                     forge_provider_api::ProviderFailure::new(
                         ProviderOperation::Shutdown,
                         ProviderFailureKind::Runtime,
@@ -741,8 +758,13 @@ impl NativeRpc {
                         forge_provider_api::ProviderPhase::Collection,
                         forge_provider_api::FailureDisposition::Uncertain,
                     ),
-                    Some("the Codex dispatcher panicked during collection".into()),
-                )),
+                    Some(if error.is_panic() {
+                        "the Codex dispatcher panicked during collection".into()
+                    } else {
+                        "the Codex dispatcher could not be joined during collection".into()
+                    }),
+                )
+                .with_source(error)),
             };
             reader.take();
             result
@@ -777,7 +799,9 @@ fn terminal_inventory_changed(method: Option<&str>) -> bool {
 fn decode_frame(received: ReceivedMessage) -> Result<Value, ProviderError> {
     received
         .value
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+        .map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+        })
 }
 
 #[derive(Deserialize)]
@@ -924,8 +948,9 @@ fn decode_result<Response: serde::de::DeserializeOwned>(
     operation: ProviderOperation,
     method: &str,
 ) -> Result<serde_json::Result<Response>, ProviderError> {
-    let response = NativeResponse::deserialize(message)
-        .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
+        let response = NativeResponse::deserialize(message).map_err(|source| {
+            failure(operation, ProviderFailureKind::Protocol).with_source(source)
+        })?;
     let error = match (response.result, response.error) {
         (Some(result), None) => return Ok(result),
         (None, Some(error)) => error.unwrap_or_default(),

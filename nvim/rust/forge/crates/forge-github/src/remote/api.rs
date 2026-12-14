@@ -204,6 +204,7 @@ impl ApiResponse {
             append_graph_failures(&mut message, &graph_failure);
         }
         Err(RemoteFailure {
+            source: None,
             kind: classify_failure(self.status, &self.headers, &graph_failure),
             message,
         })
@@ -216,6 +217,7 @@ impl ApiResponse {
         serde_json::from_slice(&self.into_success()?).map_err(|failure| RemoteFailure {
             kind: RemoteFailureKind::InvalidResponse,
             message: diagnostic(&format!("GitHub returned invalid JSON: {failure}")),
+            source: Some(std::sync::Arc::new(failure)),
         })
     }
 }
@@ -562,6 +564,7 @@ fn remote_result<Response>(
                 .request_not_sent_kind()
                 .unwrap_or(RemoteFailureKind::Transport),
             message: diagnostic(&format!("{failure:#}")),
+            source: Some(std::sync::Arc::new(failure)),
         })
     })
 }
@@ -572,12 +575,14 @@ fn decode_page(
 ) -> std::result::Result<IssuePage, RemoteFailure> {
     let response: GraphResponse = response.into_json()?;
     let data = response.data.ok_or_else(|| RemoteFailure {
+        source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: "GitHub returned no GraphQL data".into(),
     })?;
     let connection = data
         .repository
         .ok_or_else(|| RemoteFailure {
+            source: None,
             kind: RemoteFailureKind::NotFound,
             message: "GitHub returned no repository".into(),
         })?
@@ -587,6 +592,7 @@ fn decode_page(
             Some(cursor) if !cursor.is_empty() && !connection.nodes.is_empty() => Some(cursor),
             _ => {
                 return Err(RemoteFailure {
+                    source: None,
                     kind: RemoteFailureKind::InvalidResponse,
                     message: "GitHub issue pagination omits a valid next cursor or records".into(),
                 });
@@ -696,4 +702,23 @@ fn diagnostic(message: &str) -> String {
         boundary -= 1;
     }
     format!("{}{suffix}", &message[..boundary])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_error_keeps_local_source_out_of_serialized_result() {
+        let failure = RequestNotSent::new(RemoteFailureKind::Busy, "request queue full".into());
+        let remote = remote_result::<()>(Err(failure.into())).unwrap_err();
+        assert!(matches!(
+            std::error::Error::source(&remote).and_then(|error| error.downcast_ref::<GithubError>()),
+            Some(GithubError::RequestNotSent(_))
+        ));
+        assert_eq!(
+            serde_json::to_value(&remote).unwrap(),
+            serde_json::json!({"kind": "busy", "message": "request queue full"})
+        );
+    }
 }

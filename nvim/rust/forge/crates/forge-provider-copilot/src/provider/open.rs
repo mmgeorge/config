@@ -46,14 +46,15 @@ impl CopilotProvider {
                         Ok(opened) => Ok(opened),
                         Err(error) => match provider.retire_unbound_runtime(&owner).await {
                             Ok(()) => Err(match error {
-                                ProviderError::Failure { failure, message } => {
-                                    ProviderError::from_failure(
-                                        failure.at_phase(
+                                ProviderError::Failure { failure, message, source } => {
+                                    ProviderError::Failure {
+                                        failure: failure.at_phase(
                                             forge_provider_api::ProviderPhase::Collection,
                                             forge_provider_api::FailureDisposition::Closed,
                                         ),
                                         message,
-                                    )
+                                        source,
+                                    }
                                 }
                                 error => error,
                             }),
@@ -309,7 +310,7 @@ impl CopilotProvider {
                     crate::error::contextual_failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::Initialization,
-                        &error,
+                        error,
                     )
                 })
             })?;

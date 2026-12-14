@@ -163,7 +163,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inline_padding_preserves_pixels() -> Result<()> {
+    fn inline_padding_preserves_pixels() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let grid = InlineGrid::new(12.try_into()?, 24.try_into()?, 2.try_into()?)?;
         let mut image = Pixmap::new(17, 25).context("Create test diagram")?;
         image.fill(Color::from_rgba8(163, 163, 163, 255));

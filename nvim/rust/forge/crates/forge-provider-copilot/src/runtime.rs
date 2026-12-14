@@ -96,7 +96,7 @@ impl CopilotRuntime {
                 super::error::sdk_failure(
                     forge_provider_api::error::ProviderOperation::TurnStart,
                     forge_provider_api::error::ProviderFailureKind::Transport,
-                    &error,
+                    error,
                 )
             })?,
             spill_directory,
@@ -195,10 +195,7 @@ impl CopilotRuntime {
         workspace: &str,
         owner: Option<&dyn ProcessOwner>,
     ) -> Result<CopilotClient, ProviderError> {
-        let spill_directory = SpillDirectory::new().map_or_else(
-            |_| None,
-            Some,
-        );
+        let spill_directory = SpillDirectory::new().ok();
         let explicit = self.command.first().map(PathBuf::from);
         let configured = explicit.clone().or_else(|| {
             std::env::var_os("COPILOT_CLI_PATH")
@@ -351,7 +348,7 @@ impl CopilotRuntime {
                 async move {
                     match client {
                         Some(client) => client.client().stop().await.map_err(|error| {
-                            std::sync::Arc::new(super::error::shutdown_failure(&error))
+                            std::sync::Arc::new(super::error::shutdown_failure(error))
                         }),
                         None => Ok(()),
                     }
@@ -402,7 +399,7 @@ fn start_error(error: github_copilot_sdk::Error) -> ProviderError {
     super::error::sdk_failure(
         forge_provider_api::error::ProviderOperation::ThreadOpen,
         kind,
-        &error,
+        error,
     )
 }
 

@@ -46,7 +46,7 @@ impl SqliteStore {
             [session_id],
             |row| row.get(0),
         )?;
-        id.map(PromptId::new).transpose()
+        id.map(PromptId::new).transpose().map_err(crate::HarnessError::from)
     }
 
     /// Resolve the original authored input of this exchange, if it has one.
@@ -56,11 +56,11 @@ impl SqliteStore {
             [row_id(exchange_id)?],
             |row| row.get(0),
         )?;
-        id.map(PromptId::new).transpose()
+        id.map(PromptId::new).transpose().map_err(crate::HarnessError::from)
     }
 
     /// Read the outstanding messages owed to this recipient in delivery order.
     pub fn pending_messages(&self, session_id: &str) -> Result<Vec<PendingMessage>> {
-        pending_messages::load_for_recipient(&self.connection, session_id)
+        pending_messages::load_for_recipient(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 }

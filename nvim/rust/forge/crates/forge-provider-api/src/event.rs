@@ -297,6 +297,9 @@ pub struct ProviderWarning {
 pub struct ProviderUnavailable {
     pub failure: ProviderFailure,
     pub message: SanitizedMessage,
+    /// Preserve the native cause for the live owner without serializing private evidence.
+    #[serde(skip)]
+    pub cause: Option<Box<crate::ProviderError>>,
 }
 
 impl ProviderEvent {

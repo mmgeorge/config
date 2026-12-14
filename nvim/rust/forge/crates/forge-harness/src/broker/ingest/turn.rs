@@ -35,7 +35,7 @@ pub(super) fn apply(
                 store.save_turn_metadata(record, edit)
             })
         }
-        TurnEvent::Usage(report) => target.apply_usage(address, report, now),
+        TurnEvent::Usage(report) => Ok(target.apply_usage(address, report, now)?),
         TurnEvent::InstructionRead(read) => target.apply_read(
             address,
             forge_exchange::ReadEvidence::Instruction(read),

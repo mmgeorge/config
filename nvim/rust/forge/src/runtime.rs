@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::error::{Result, ensure};
+use crate::error::Result;
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_github::{remote::GithubClient, service::GithubService};
@@ -143,18 +143,19 @@ impl ForgeRuntime {
         let (harness, receipts) =
             tokio::join!(self.harness.sessions.shutdown(SHUTDOWN_DEADLINE), async {
                 let Some(path) = exit_log else { return Ok(()) };
-                let mut reported = Ok(());
+                let mut failures = Vec::new();
                 for (id, ticket) in tickets {
                     use std::io::Write;
-                    let result = ticket.finish().await;
-                    let success = result.as_ref().is_ok_and(|outcome| {
+                    let settled = ticket.finish().await;
+                    let operation_failed = settled.is_err();
+                    let success = settled.as_ref().is_ok_and(|outcome| {
                         outcome.settlement_diagnostic.is_none()
                             && (outcome.settled.is_some() || outcome.affected.is_empty())
                             && outcome.target.iter().all(|t| {
                                 t.completion == forge_git::writer::TargetCompletion::Completed
                             })
                     });
-                    let exit_code = result.as_ref().ok().and_then(|outcome| {
+                    let exit_code = settled.as_ref().ok().and_then(|outcome| {
                         outcome
                             .target
                             .iter()
@@ -168,6 +169,9 @@ impl ForgeRuntime {
                         success: bool,
                         exit_code: Option<i32>,
                     }
+                    if let Err(error) = settled {
+                        failures.push(error.into());
+                    }
                     let result = DetachedResult {
                         event: "status.detached.settled",
                         host_pid: std::process::id(),
@@ -175,24 +179,33 @@ impl ForgeRuntime {
                         success,
                         exit_code,
                     };
-                    // A failed receipt must not skip the remaining accepted writes.
-                    let written = std::fs::OpenOptions::new()
-                        .append(true)
-                        .open(path)
-                        .and_then(|mut file| {
-                            serde_json::to_writer(&mut file, &result)?;
-                            file.write_all(b"\n")
-                        });
-                    if let Err(error) = written {
-                        reported = Err(crate::HostError::Rejected(format!("record detached Status result: {error}")));
-                    } else if !success && reported.is_ok() {
-                        reported = Err(crate::HostError::Rejected(format!(
+                    if !success && !operation_failed {
+                        failures.push(crate::HostError::Rejected(format!(
                             "detached Status operation {} did not complete successfully",
                             id.value()
                         )));
                     }
+                    // A failed receipt must not skip the remaining accepted writes.
+                    let receipt = serde_json::to_vec(&result).map_err(crate::HostError::from)
+                        .and_then(|mut bytes| {
+                            bytes.push(b'\n');
+                            let mut file = std::fs::OpenOptions::new()
+                                .append(true)
+                                .open(path)?;
+                            file.write_all(&bytes)?;
+                            Ok(())
+                        });
+                    if let Err(error) = receipt {
+                        failures.push(error.context(format!(
+                            "record detached Status result for operation {}",
+                            id.value()
+                        )));
+                    }
                 }
-                reported
+                match crate::HostError::combine_all(failures) {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
             });
         let remaining = if exit_log.is_some() {
             SHUTDOWN_DEADLINE
@@ -212,33 +225,51 @@ impl ForgeRuntime {
         );
         let unfinished_mutations = self.repositories.writes.close();
         self.repositories.evict_idle();
-        ensure!(
-            harness.is_ok()
-                && report.unfinished.is_empty()
-                && unfinished_mutations.is_empty()
-                && unfinished_analysis.unfinished_jobs == 0
-                && unfinished_analysis.unfinished_workers == 0
-                && storage.unfinished_jobs == 0
-                && storage.failed_jobs == 0
-                && review.unfinished_jobs == 0
-                && review.failed_jobs == 0
-                && issues.unfinished_jobs == 0
-                && issues.failed_jobs == 0
-                && remote.is_ok()
-                && generation.is_ok()
-                && text.is_ok(),
-            "Forge shutdown left Harness state: {:?}, repository read jobs: {:?}, mutations: {:?}, analyses: {:?}, issue storage: {:?}, GitHub native reads: {:?}, review jobs: {:?}, issue jobs: {:?}, generation: {:?}, text: {:?}",
-            harness.err(),
-            report.unfinished,
-            unfinished_mutations,
-            unfinished_analysis,
-            storage,
-            remote.err(),
-            review,
-            issues,
-            generation.err(),
-            text.err()
-        );
-        receipts
+        let mut failures = Vec::new();
+        if let Err(error) = harness {
+            failures.push(crate::HostError::from(error).context("shut down Harness sessions"));
+        }
+        if let Err(error) = receipts {
+            failures.push(error);
+        }
+        if !report.unfinished.is_empty()
+            || !unfinished_mutations.is_empty()
+            || unfinished_analysis.unfinished_jobs != 0
+            || unfinished_analysis.unfinished_workers != 0
+            || storage.unfinished_jobs != 0
+            || storage.failed_jobs != 0
+            || review.unfinished_jobs != 0
+            || review.failed_jobs > review.failures.len()
+            || issues.unfinished_jobs != 0
+            || issues.failed_jobs > issues.failures.len()
+        {
+            failures.push(crate::HostError::Rejected(format!(
+                "Forge shutdown left Harness work unfinished: repository reads {:?}, mutations {:?}, analyses {:?}, issue storage {:?}, review jobs {:?}, issue jobs {:?}",
+                report.unfinished,
+                unfinished_mutations,
+                unfinished_analysis,
+                storage,
+                (review.unfinished_jobs, review.failed_jobs),
+                (issues.unfinished_jobs, issues.failed_jobs)
+            )));
+        }
+        for (service, errors) in [("review", review.failures), ("issue", issues.failures)] {
+            failures.extend(errors.into_iter().map(|source| crate::HostError::GithubWorker {
+                service, source,
+            }));
+        }
+        if let Err(error) = remote {
+            failures.push(crate::HostError::from(error).context("shut down native GitHub reads"));
+        }
+        if let Err(error) = generation {
+            failures.push(error.context("shut down commit message generation"));
+        }
+        if let Err(error) = text {
+            failures.push(crate::HostError::from(error).context("shut down text correction"));
+        }
+        if let Some(error) = crate::HostError::combine_all(failures) {
+            return Err(error);
+        }
+        Ok(())
     }
 }

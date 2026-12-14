@@ -913,7 +913,6 @@ impl HarnessBroker {
                     request,
                     engine: transaction.engine.clone(),
                     sink: transaction.provider_event_sink.clone(),
-                    trace: self.trace.clone(),
                     store: self.submission_store.clone(),
                     continuation: None,
                     settlement: transaction.settlement.clone(),
@@ -977,7 +976,6 @@ impl HarnessBroker {
                         request,
                         engine: transaction.engine.clone(),
                         sink: transaction.provider_event_sink.clone(),
-                        trace: self.trace.clone(),
                         store: self.submission_store.clone(),
                         continuation: command,
                         settlement: transaction.settlement.clone(),
@@ -1082,7 +1080,6 @@ impl HarnessBroker {
                     request,
                     engine: transaction.engine.clone(),
                     sink: transaction.provider_event_sink.clone(),
-                    trace: self.trace.clone(),
                     store: self.submission_store.clone(),
                     continuation: None,
                     settlement: transaction.settlement.clone(),
@@ -1259,6 +1256,7 @@ impl HarnessBroker {
                         "provider_failed"
                     }
                 };
+                tracing::debug!(native_outcome, "native settlement completed");
                 let action = finalization.settlement_committed(
                     transaction.engine.clone(),
                     transaction.state.scope.clone(),
@@ -1505,9 +1503,8 @@ impl HarnessBroker {
                 output
             }
             Err(error) => {
-                return Err(crate::error::HarnessError::Rejected(format!(
-                    "native completion failed before host application: {error}"
-                )));
+                return Err(crate::HarnessError::from(error.clone())
+                    .context("native completion failed before host application"));
             }
         };
         if output.goal_control.is_some()

@@ -176,6 +176,7 @@ impl GithubReviewWriteRemote for Remote {
             }
             if self.uncertain && ((!grouped && !milestone) || call == 1) {
                 ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                    source: None,
                     kind: RemoteFailureKind::Transport,
                     message: "connection lost".into(),
                 })

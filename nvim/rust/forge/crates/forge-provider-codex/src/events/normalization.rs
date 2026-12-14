@@ -11,6 +11,12 @@ use std::collections::{HashMap, hash_map::Entry};
 
 type Result<T> = std::result::Result<T, CodexDecodeError>;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Codex protocol invariant failed: {diagnostic}")]
+struct ProtocolViolation {
+    diagnostic: &'static str,
+}
+
 /// Classify terminal status once for transcript and retained native execution.
 pub(crate) fn terminal_outcome(
     turn: &NativeTurn<'_>,
@@ -30,7 +36,7 @@ pub(crate) fn terminal_outcome(
             .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
             retry: forge_provider_api::turn::RetryDecision::NotAllowed,
         }),
-        Some(_) | None => Err(protocol_error()),
+        Some(_) | None => Err(protocol_error("turn completed with an unknown status")),
     }
 }
 
@@ -44,11 +50,13 @@ fn error_identity<const N: usize>(
             NativeField::Absent | NativeField::Null => {}
             NativeField::Text(value) if !value.trim().is_empty() => {
                 if identity.is_some_and(|retained| retained != value) {
-                    return Err(protocol_error());
+                    return Err(protocol_error("native error contains conflicting thread identities"));
                 }
                 identity = Some(value);
             }
-            NativeField::Text(_) | NativeField::Invalid(_) => return Err(protocol_error()),
+            NativeField::Text(_) | NativeField::Invalid(_) => {
+                return Err(protocol_error("native error contains an empty or malformed identity"));
+            }
         }
     }
     Ok(identity.map(str::to_owned))
@@ -138,8 +146,24 @@ impl<'a> NativeFailure<'a> {
     }
 }
 
-fn protocol_error() -> ProviderError {
-    ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+fn protocol_error(diagnostic: &'static str) -> ProviderError {
+    ProviderError::from_failure(
+        ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
+        Some(diagnostic.to_owned()),
+    )
+    .with_source(ProtocolViolation { diagnostic })
+}
+
+/// Return only the static diagnostic attached to a normalization invariant.
+pub(crate) fn safe_diagnostic(error: &CodexDecodeError) -> Option<&'static str> {
+    let CodexDecodeError::Provider(provider) = error else {
+        return None;
+    };
+    provider
+        .attached_sources()
+        .into_iter()
+        .find_map(|source| source.downcast_ref::<ProtocolViolation>())
+        .map(|violation| violation.diagnostic)
 }
 
 /// Collect decoded activity before ordered delivery to the retained host owner.
@@ -254,7 +278,7 @@ impl CodexNormalization {
         owner: &ThreadId,
     ) -> std::result::Result<(), ProviderError> {
         if native.trim().is_empty() || self.threads.get(native).is_some_and(|old| old != owner) {
-            return Err(protocol_error());
+            return Err(protocol_error("native thread identity is empty or already belongs to another host thread"));
         }
         self.threads.insert(native.to_owned(), owner.clone());
         Ok(())
@@ -269,19 +293,21 @@ impl CodexNormalization {
     ) -> std::result::Result<TurnAddress, ProviderError> {
         self.admit_thread(thread, &scope.thread_id)?;
         if native_turn.trim().is_empty() {
-            return Err(protocol_error());
+            return Err(protocol_error("native turn identity is empty"));
         }
         let key = (thread.to_owned(), native_turn.to_owned());
         if let Some(old) = self.turns.get(&key) {
             if &old.scope != scope {
-                return Err(protocol_error());
+                return Err(protocol_error("native turn was admitted under a different host invocation"));
             }
             return Ok(old.clone());
         }
         let address = TurnAddress {
             scope: scope.clone(),
             thread_id: scope.thread_id.clone(),
-            turn_id: scope.turn_id().map_err(|_| protocol_error())?,
+            turn_id: scope.turn_id().map_err(|source| {
+                protocol_error("host invocation scope has no valid turn identity").with_source(source)
+            })?,
         };
         self.turns.insert(key, address.clone());
         Ok(address)
@@ -337,7 +363,7 @@ impl CodexNormalization {
             .item
             .as_ref()
             .and_then(|item| first_identity([item.id]))
-            .ok_or_else(protocol_error)
+            .ok_or_else(|| protocol_error("compaction notification has no native item identity"))
     }
 
     /// Require a live callback to name the exact admitted invocation.
@@ -346,14 +372,16 @@ impl CodexNormalization {
         params: &NativeAddress<'_>,
         scope: &InvocationScope,
     ) -> std::result::Result<(), ProviderError> {
-        let thread = error_identity(params.thread_fields())?.ok_or_else(protocol_error)?;
-        let turn = error_identity(params.turn_fields())?.ok_or_else(protocol_error)?;
+        let thread = error_identity(params.thread_fields())?
+            .ok_or_else(|| protocol_error("callback omitted its native thread identity"))?;
+        let turn = error_identity(params.turn_fields())?
+            .ok_or_else(|| protocol_error("callback omitted its native turn identity"))?;
         let address = self
             .turns
             .get(&(thread.clone(), turn))
-            .ok_or_else(protocol_error)?;
+            .ok_or_else(|| protocol_error("callback references a turn that was never admitted"))?;
         if &address.scope != scope || self.terminal.contains_key(&address.turn_id) {
-            return Err(protocol_error());
+            return Err(protocol_error("callback does not belong to the active invocation or targets a completed turn"));
         }
         Ok(())
     }
@@ -474,7 +502,7 @@ impl CodexNormalization {
                 .map(|owner| owner.id)
                 .unwrap_or_default(),
         ])?
-        .ok_or_else(protocol_error)?;
+        .ok_or_else(|| protocol_error("native error omitted its thread identity"))?;
         let native = failure.details;
         let kind = native
             .as_ref()
@@ -483,9 +511,16 @@ impl CodexNormalization {
             return Ok(Vec::new());
         }
         let message = native
+            .as_ref()
             .and_then(|error| error.message)
             .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or_else(|| {
+                native
+                    .as_ref()
+                    .and_then(Failure::code)
+                    .map(|code| format!("Codex error code: {code}"))
+            });
         let error = ProviderFailure::new(ProviderOperation::TurnStart, kind)
             .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
         let activity = match error_identity(params.turn_fields())? {
@@ -494,7 +529,9 @@ impl CodexNormalization {
                     .operation_turns
                     .contains(&(thread.clone(), turn.clone())) =>
             {
-                let address = self.turns.get(&(thread, turn)).ok_or_else(protocol_error)?;
+                let address = self.turns.get(&(thread, turn)).ok_or_else(|| {
+                    protocol_error("native turn error references a turn that was never admitted")
+                })?;
                 AdapterActivity::Turn {
                     thread_id: address.thread_id.clone(),
                     turn_id: address.turn_id.clone(),
@@ -505,7 +542,7 @@ impl CodexNormalization {
                 thread_id: self
                     .threads
                     .get(&thread)
-                    .ok_or_else(protocol_error)?
+                    .ok_or_else(|| protocol_error("native error references an unadmitted thread"))?
                     .clone(),
                 event: ThreadEvent::Error { error, message },
             },
@@ -548,7 +585,7 @@ impl CodexNormalization {
             && params.primary_thread().is_some()
             && self.address(params).is_none()
         {
-            return Err(protocol_error().into());
+            return Err(protocol_error("turn started without a previously admitted native turn").into());
         }
         self.addressed_activities(message, params, workspace)
             .map(Some)
@@ -728,7 +765,7 @@ impl CodexNormalization {
             let thread = native_thread
                 .as_ref()
                 .and_then(|thread| self.threads.get(thread))
-                .ok_or_else(protocol_error)?;
+                .ok_or_else(|| protocol_error("context usage references an unadmitted thread"))?;
             events.push(AdapterActivity::Thread {
                 thread_id: thread.clone(),
                 event: ThreadEvent::ContextUsage(usage),
@@ -738,7 +775,7 @@ impl CodexNormalization {
             let thread = native_thread
                 .as_ref()
                 .and_then(|native_id| self.threads.get(native_id))
-                .ok_or_else(protocol_error)?;
+                .ok_or_else(|| protocol_error("compaction event references an unadmitted thread"))?;
             let manual = self
                 .scope
                 .as_ref()
@@ -780,7 +817,7 @@ impl CodexNormalization {
                 .threads
                 .get(thread)
                 .cloned()
-                .ok_or_else(protocol_error)?;
+                .ok_or_else(|| protocol_error("turn started for an unadmitted native thread"))?;
             // Codex runs `thread/compact/start` as a turn on the compacted thread. That
             // turn executes the bound host operation; admitting it as an invocation would
             // publish activity under a scope the host never created.
@@ -793,7 +830,7 @@ impl CodexNormalization {
                 self.operation_turns.insert((thread.clone(), turn));
                 return Ok(events);
             }
-            return Err(protocol_error().into());
+            return Err(protocol_error("native item arrived without its owning turn").into());
         }
         if self.operation_turn(params) {
             return Ok(events);
@@ -801,7 +838,7 @@ impl CodexNormalization {
         let Some(address) = self.address(params) else {
             if method == "turn/started" || method == "turn/completed" || method.starts_with("item/")
             {
-                return Err(protocol_error().into());
+                return Err(protocol_error("required turn or item event could not be associated with an admitted turn").into());
             }
             return Ok(events);
         };
@@ -814,7 +851,9 @@ impl CodexNormalization {
             .text()
         {
             let model = ResolvedModel {
-                model_id: ModelId::new(model).map_err(|_| protocol_error())?,
+                model_id: ModelId::new(model).map_err(|source| {
+                    protocol_error("native turn reported an invalid model identity").with_source(source)
+                })?,
                 observed_at_ms: now_ms(),
             };
             if let Some(event) = self.resolve_model(&address, model) {
@@ -831,20 +870,22 @@ impl CodexNormalization {
                     .call_id
                     .text()
                     .filter(|call| !call.is_empty())
-                    .ok_or_else(protocol_error)?;
+                    .ok_or_else(|| protocol_error("native command output omitted its call identity"))?;
                 if let Some(item) =
                     self.items
                         .get_mut(&(address.turn_id.clone(), call.to_owned(), ItemPart::Tool))
                     && item.completed.is_none()
                     && let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
                 {
-                    let output = raw.output.text().ok_or_else(protocol_error)?;
+                    let output = raw.output.text().ok_or_else(|| {
+                        protocol_error("native command output omitted its text payload")
+                    })?;
                     match native_exec_reply(output)? {
                         NativeExecReply::Yielded {
                             process_id: observed,
                         } => {
                             if process_id != observed {
-                                return Err(protocol_error().into());
+                                return Err(protocol_error("command output process identity conflicts with its admitted process").into());
                             }
                             item.lifetime = NativeItemLifetime::Background;
                             events.push(item_event(
@@ -861,7 +902,9 @@ impl CodexNormalization {
                 }
             }
         } else if method == "turn/completed" {
-            let turn = params.nested.as_ref().ok_or_else(protocol_error)?;
+            let turn = params.nested.as_ref().ok_or_else(|| {
+                protocol_error("turn completion omitted its terminal payload")
+            })?;
             let failure = match &turn.error {
                 Some(Observation::Known(failure)) => Some(failure),
                 _ => None,
@@ -872,7 +915,7 @@ impl CodexNormalization {
                     entry.insert((outcome, now_ms()));
                 }
                 Entry::Occupied(entry) if entry.get().0 != outcome => {
-                    return Err(protocol_error().into());
+                    return Err(protocol_error("native turn replay conflicts with its previously observed terminal outcome").into());
                 }
                 Entry::Occupied(_) => {}
             }
@@ -957,20 +1000,26 @@ impl CodexNormalization {
                 self.thread_usage
                     .insert(thread, (address.turn_id.clone(), report_key.clone()));
                 let report = TurnUsageReport::tokens(
-                    UsageReportId::new(report_key).map_err(|_| protocol_error())?,
+                    UsageReportId::new(report_key).map_err(|source| {
+                        protocol_error("native usage report has an invalid identity").with_source(source)
+                    })?,
                     None,
                     now_ms(),
                     Some(usage),
                     Some(cumulative),
                     cumulative_total,
                 )
-                .map_err(|_| protocol_error())?;
+                .map_err(|source| {
+                    protocol_error("native token usage violates the shared usage contract").with_source(source)
+                })?;
                 let reports = self.usage.entry(address.turn_id.clone()).or_default();
                 if let Some(old) = reports
                     .iter_mut()
                     .find(|old| old.report_id() == report.report_id())
                 {
-                    old.merge(&report).map_err(|_| protocol_error())?;
+                    old.merge(&report).map_err(|source| {
+                        protocol_error("replayed native usage conflicts with the retained report").with_source(source)
+                    })?;
                 } else {
                     reports.push(report.clone());
                 }
@@ -986,7 +1035,7 @@ impl CodexNormalization {
                 .item
                 .as_ref()
                 .and_then(|item| first_identity([item.id]))
-                .ok_or_else(protocol_error)?;
+                .ok_or_else(|| protocol_error("user message event omitted its item identity"))?;
             if !self.items.contains_key(&(
                 address.turn_id.clone(),
                 native.clone(),
@@ -1029,7 +1078,9 @@ impl CodexNormalization {
         } else if method.eq_ignore_ascii_case("item/agentMessage/delta")
             || (matches!(method, "item/started" | "item/completed") && item_type == "agentMessage")
         {
-            let native = params.item_identity().ok_or_else(protocol_error)?;
+            let native = params.item_identity().ok_or_else(|| {
+                protocol_error("agent message event omitted its item identity")
+            })?;
             let classification = match item_data.phase.or(params.phase) {
                 NativeField::Absent | NativeField::Null => MessageClassification::Unclassified,
                 NativeField::Text("commentary") => {
@@ -1052,7 +1103,7 @@ impl CodexNormalization {
                     }));
                     MessageClassification::Unclassified
                 }
-                NativeField::Invalid(_) => return Err(protocol_error().into()),
+                NativeField::Invalid(_) => return Err(protocol_error("native message has a malformed classification field").into()),
             };
             let completed = method == "item/completed";
             let text = if method.ends_with("/delta") {
@@ -1078,7 +1129,9 @@ impl CodexNormalization {
         } else if method.starts_with("item/reasoning/")
             || (matches!(method, "item/started" | "item/completed") && item_type == "reasoning")
         {
-            let native = params.item_identity().ok_or_else(protocol_error)?;
+            let native = params.item_identity().ok_or_else(|| {
+                protocol_error("reasoning event omitted its item identity")
+            })?;
             if method.ends_with("summaryTextDelta")
                 || method.ends_with("textDelta")
                 || method.ends_with("summaryPartAdded")
@@ -1090,7 +1143,7 @@ impl CodexNormalization {
                 } else {
                     params.content_index
                 }
-                .ok_or_else(protocol_error)?;
+                .ok_or_else(|| protocol_error("reasoning event omitted its content-part index"))?;
                 self.message(
                     &address,
                     native,
@@ -1114,7 +1167,9 @@ impl CodexNormalization {
                 let parts = message_parts(message);
                 for (field, summary) in [(parts.summary, true), (parts.content, false)] {
                     for (index, text) in field.into_iter().flatten().enumerate() {
-                        let index = u64::try_from(index).map_err(|_| protocol_error())?;
+                        let index = u64::try_from(index).map_err(|source| {
+                            protocol_error("native reasoning part index exceeds the supported range").with_source(source)
+                        })?;
                         self.message(
                             &address,
                             native.clone(),
@@ -1143,15 +1198,19 @@ impl CodexNormalization {
             }
         } else if method == "item/commandExecution/terminalInteraction" {
             let native =
-                first_identity([params.item_key, params.item_id]).ok_or_else(protocol_error)?;
+                first_identity([params.item_key, params.item_id]).ok_or_else(|| {
+                    protocol_error("terminal interaction omitted its native item identity")
+                })?;
             let process = first_identity([params.process, params.process_id])
                 .filter(|id| !id.is_empty())
-                .ok_or_else(protocol_error)?;
-            let stdin = params.stdin.text().ok_or_else(protocol_error)?;
+                .ok_or_else(|| protocol_error("terminal interaction omitted its process identity"))?;
+            let stdin = params.stdin.text().ok_or_else(|| {
+                protocol_error("terminal interaction omitted its stdin payload")
+            })?;
             let item = self
                 .items
                 .get_mut(&(address.turn_id.clone(), native, ItemPart::Tool))
-                .ok_or_else(protocol_error)?;
+                .ok_or_else(|| protocol_error("terminal interaction references an unadmitted command"))?;
             if item.completion_synthesized()
                 && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
             {
@@ -1160,12 +1219,12 @@ impl CodexNormalization {
             if !matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
                 || item.completed.is_some()
             {
-                return Err(protocol_error().into());
+                return Err(protocol_error("terminal interaction targets a non-command or completed command").into());
             }
             if let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
                 && process_id != &process
             {
-                return Err(protocol_error().into());
+                return Err(protocol_error("terminal interaction process identity conflicts with its admitted process").into());
             }
             // In pinned process_manager::write_stdin, empty stdin emits TerminalInteraction
             // only while its response retains process_id; nonempty stdin also emits on exit.
@@ -1181,7 +1240,9 @@ impl CodexNormalization {
             }
         } else if is_tool_lifecycle_event(&method.to_ascii_lowercase(), message) {
             let snapshot =
-                normalize_tool_activity(method, message, workspace)?.ok_or_else(protocol_error)?;
+                normalize_tool_activity(method, message, workspace)?.ok_or_else(|| {
+                    protocol_error("native tool lifecycle event could not be normalized")
+                })?;
             // Replayed snapshots must derive the same outcome signature, so the answer stays.
             let declined_outcome = match self
                 .approval_refusals
@@ -1199,7 +1260,7 @@ impl CodexNormalization {
             let key = (address.turn_id.clone(), snapshot.id, ItemPart::Tool);
             let first = !self.items.contains_key(&key);
             if first && self.terminal.contains_key(&address.turn_id) {
-                return Err(protocol_error().into());
+                return Err(protocol_error("native tool started after its turn had completed").into());
             }
             let item = self.items.entry(key).or_insert_with(|| NativeItem {
                 id: new_item_id(),
@@ -1219,11 +1280,11 @@ impl CodexNormalization {
                     .process_id
                     .text()
                     .filter(|id| !id.is_empty())
-                    .ok_or_else(protocol_error)?;
+                    .ok_or_else(|| protocol_error("unified exec startup omitted its process identity"))?;
                 match &item.lifetime {
                     NativeItemLifetime::UnifiedExec {
                         process_id: retained,
-                    } if retained != process_id => return Err(protocol_error().into()),
+                    } if retained != process_id => return Err(protocol_error("unified exec process identity changed after admission").into()),
                     NativeItemLifetime::Foreground => {
                         item.lifetime = NativeItemLifetime::UnifiedExec {
                             process_id: process_id.to_owned(),
@@ -1248,7 +1309,7 @@ impl CodexNormalization {
                 item.lifetime = NativeItemLifetime::UnobservableProcess;
             }
             if !matches!(item.kind, NativeItemKind::Tool(kind) if snapshot.kind == kind) {
-                return Err(protocol_error().into());
+                return Err(protocol_error("native tool item changed its admitted tool kind").into());
             }
             if item.completion_synthesized() {
                 // Codex keeps a process alive after `turn/interrupt`, so its output and
@@ -1300,7 +1361,7 @@ impl CodexNormalization {
                 {
                     return Ok(events);
                 }
-                return Err(protocol_error().into());
+                return Err(protocol_error("native tool completion conflicts with its previously observed outcome").into());
             }
             if let Some(descriptor) = descriptor {
                 item.descriptor = Some(descriptor.clone());
@@ -1399,7 +1460,7 @@ impl CodexNormalization {
         let item = match self.items.entry(key) {
             Entry::Vacant(entry) => {
                 if self.terminal.contains_key(&address.turn_id) {
-                    return Err(protocol_error().into());
+                    return Err(protocol_error("native message arrived after its turn completed").into());
                 }
                 let item = entry.insert(NativeItem {
                     id: new_item_id(),
@@ -1425,7 +1486,7 @@ impl CodexNormalization {
                         | (NativeItemKind::Reasoning, NativeItemKind::Reasoning)
                 );
                 if !same_kind {
-                    return Err(protocol_error().into());
+                    return Err(protocol_error("native item changed from one message kind to another").into());
                 }
                 if let (NativeItemKind::AgentMessage(old), NativeItemKind::AgentMessage(incoming)) =
                     (&mut item.kind, incoming)
@@ -1433,7 +1494,7 @@ impl CodexNormalization {
                     && incoming != *old
                 {
                     if *old != MessageClassification::Unclassified || item.completed.is_some() {
-                        return Err(protocol_error().into());
+                        return Err(protocol_error("native message classification changed after it was established").into());
                     }
                     *old = incoming;
                     events.push(item_event(
@@ -1448,7 +1509,7 @@ impl CodexNormalization {
                     if completed && text.is_some_and(|text| text == item.text) {
                         return Ok(());
                     }
-                    return Err(protocol_error().into());
+                    return Err(protocol_error("native message completion conflicts with its previously observed text").into());
                 }
                 item
             }
@@ -1518,16 +1579,16 @@ fn native_exec_reply(output: &str) -> Result<NativeExecReply<'_>> {
                 || !id.bytes().all(|byte| byte.is_ascii_digit())
                 || process.replace(id).is_some()
             {
-                return Err(protocol_error().into());
+                return Err(protocol_error("unified exec output contains duplicate or malformed process identity").into());
             }
         } else if let Some(code) = line.strip_prefix("Process exited with code ") {
             if exited || code.parse::<i32>().is_err() {
-                return Err(protocol_error().into());
+                return Err(protocol_error("unified exec output contains an invalid or duplicate exit status").into());
             }
             exited = true;
         } else if let Some(count) = line.strip_prefix("Original token count: ") {
             if count.parse::<u64>().is_err() {
-                return Err(protocol_error().into());
+                return Err(protocol_error("unified exec output contains an invalid token count").into());
             }
         } else {
             return Ok(NativeExecReply::Unknown);
@@ -1637,6 +1698,24 @@ mod tests {
     use super::*;
 
     type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn protocol_invariant_retains_safe_diagnostic_as_typed_source() {
+        let error = protocol_error("native event omitted its admitted turn identity");
+        let decoded = CodexDecodeError::Provider(error.clone());
+        let source = std::error::Error::source(&error).expect("protocol cause is retained");
+
+        assert!(error.to_string().contains("native event omitted its admitted turn identity"));
+        assert_eq!(
+            safe_diagnostic(&decoded),
+            Some("native event omitted its admitted turn identity")
+        );
+        assert_eq!(
+            source.to_string(),
+            "Codex protocol invariant failed: native event omitted its admitted turn identity"
+        );
+    }
+
     #[derive(serde::Serialize)]
     struct Event<'a, P> {
         method: &'a str,

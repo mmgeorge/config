@@ -76,7 +76,7 @@ impl SqliteStore {
         connection: &Connection,
         id: &str,
     ) -> Result<Option<String>> {
-        records::task_payload(connection, id)
+        records::task_payload(connection, id).map_err(crate::HarnessError::from)
     }
 
     /// Validate and write the task slot in the transaction holding its dependent effects.
@@ -363,7 +363,7 @@ impl SqliteStore {
             files.settings_root(),
             &plan,
             record,
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     pub(in crate::storage) fn event_plan_append_submission(
@@ -378,7 +378,7 @@ impl SqliteStore {
             files.settings_root(),
             &plan,
             submission,
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Locate the exchange that submitted the exact revision selected for approval.
@@ -392,7 +392,7 @@ impl SqliteStore {
             session_id,
             selection.id().as_str(),
             selection.model_revision(),
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     pub(in crate::storage) fn event_plan_append_amendment(
@@ -409,7 +409,7 @@ impl SqliteStore {
             &plan,
             execution,
             amendment,
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Read plan lifecycle operations in their committed order.
@@ -417,7 +417,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<PlanLifecycleRecord>> {
-        records::lifecycle(&self.connection, session_id)
+        records::lifecycle(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 
     /// Load the current planning input notices once when attaching the owner.
@@ -457,7 +457,7 @@ impl SqliteStore {
             &exchange.id,
             decision,
             &anchor,
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Find the current plan revision request before it receives an exchange anchor.
@@ -472,7 +472,7 @@ impl SqliteStore {
         else {
             return Ok(None);
         };
-        records::unanchored_revision(&self.connection, session_id, id, record.user_revision)
+        records::unanchored_revision(&self.connection, session_id, id, record.user_revision).map_err(crate::HarnessError::from)
     }
 
     /// Commit task-owned timeline evidence with the task slot that produced it.
@@ -480,7 +480,7 @@ impl SqliteStore {
         connection: &Connection,
         event: &SessionEventRecord,
     ) -> Result<()> {
-        notice::record_task_row(connection, None, event)
+        notice::record_task_row(connection, None, event).map_err(crate::HarnessError::from)
     }
 
     /// Update the addressed notice with a terminal receipt's committed disposition.
@@ -527,7 +527,7 @@ impl SqliteStore {
         session_id: &str,
         request_id: &str,
     ) -> Result<Option<crate::timeline::TimelineOwner>> {
-        records::terminal_owner(&self.connection, session_id, request_id)
+        records::terminal_owner(&self.connection, session_id, request_id).map_err(crate::HarnessError::from)
     }
 
     /// Read task timeline records from the session's saved notice rows.
@@ -535,7 +535,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<SessionEventRecord>> {
-        notice::task_rows(&self.connection, session_id, None)
+        notice::task_rows(&self.connection, session_id, None).map_err(crate::HarnessError::from)
     }
 
     /// Read committed task notices for one addressed settled exchange.
@@ -548,7 +548,7 @@ impl SqliteStore {
             &self.connection,
             session_id,
             Some(super::super::admission::row_id(exchange_id)?),
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Read one committed task event by its stable session-scoped identity.
@@ -557,7 +557,7 @@ impl SqliteStore {
         session_id: &str,
         id: &str,
     ) -> Result<Option<SessionEventRecord>> {
-        notice::task_row(&self.connection, session_id, id)
+        notice::task_row(&self.connection, session_id, id).map_err(crate::HarnessError::from)
     }
 
     /// Retire the task's unanswered questions and their queued replies.
@@ -595,7 +595,7 @@ impl SqliteStore {
         &self,
         id: &str,
     ) -> Result<Option<PlanExecutionRecord>> {
-        super::execution_record::get(&self.connection, id)
+        super::execution_record::get(&self.connection, id).map_err(crate::HarnessError::from)
     }
 
     /// List the session's executions in creation order.
@@ -603,7 +603,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<PlanExecutionRecord>> {
-        super::execution_record::list(&self.connection, session_id)
+        super::execution_record::list(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 
     /// Retain the deviation and its latest disposition under its original plan.
@@ -643,7 +643,7 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<PlanDeviation>> {
-        records::evidence_list(&self.connection, session, DEVIATION)
+        records::evidence_list(&self.connection, session, DEVIATION).map_err(crate::HarnessError::from)
     }
 
     /// Retain the final audit under the owning plan and execution.
@@ -669,7 +669,7 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<PlanAudit>> {
-        records::evidence_list(&self.connection, session, AUDIT)
+        records::evidence_list(&self.connection, session, AUDIT).map_err(crate::HarnessError::from)
     }
 
     /// Retain terminal resolution evidence under the owning plan and execution.
@@ -694,7 +694,7 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<PlanResolutionRecord>> {
-        records::evidence_list(&self.connection, session, RESOLUTION)
+        records::evidence_list(&self.connection, session, RESOLUTION).map_err(crate::HarnessError::from)
     }
 
     fn event_plan_evidence_save(

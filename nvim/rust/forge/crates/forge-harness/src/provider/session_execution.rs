@@ -91,16 +91,6 @@ impl OwnerObservation {
             }
         }
     }
-    /// Measure only serializable observations without exposing receipt capabilities to diagnostics.
-    pub(crate) fn encoded_event_bytes(&self) -> Option<usize> {
-        match self {
-            Self::Event(event) => serde_json::to_vec(event).ok().map(|encoded| encoded.len()),
-            Self::HostFileChange { change, .. } => {
-                serde_json::to_vec(change).ok().map(|encoded| encoded.len())
-            }
-            Self::InputAcceptance { .. } => None,
-        }
-    }
     /// Get the native timestamp without assigning lifecycle meaning to host receipts.
     pub fn observed_at_ms(&self, fallback: i64) -> i64 {
         match self {

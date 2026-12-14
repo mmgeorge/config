@@ -94,11 +94,14 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 } else {
                     tokio::time::timeout(runtime::SHUTDOWN_DEADLINE, host.shutdown())
                         .await
-                        .map_err(|_| crate::HostError::Rejected(format!("Forge runtime shutdown deadline expired")))
+                        .map_err(|error| {
+                            crate::HostError::from(error)
+                                .context("Forge runtime shutdown deadline expired")
+                        })
                         .and_then(|result| result)
                 };
                 match (result, shutdown) {
-                    (Err(error), Err(shutdown)) => Err(error.context(format!("{shutdown:#}"))),
+                    (Err(error), Err(shutdown)) => Err(crate::HostError::combine(error, shutdown)),
                     (Err(error), _) | (_, Err(error)) => Err(error),
                     _ => Ok(()),
                 }

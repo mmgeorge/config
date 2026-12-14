@@ -81,12 +81,15 @@ impl CommandRecord {
 
 /// Distinguish durable identity conflicts from storage and schema failures.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CommandJournalError {
+pub enum CommandJournalError {
     #[error("owner command database could not be opened")]
     Database(#[from] crate::storage::database::DatabaseError),
     /// Exchange state could not commit the active command's postcondition.
     #[error("owner domain state could not be committed")]
     DomainCommit,
+    /// The domain owner reported the underlying commit error.
+    #[error("owner domain state could not be committed: {0}")]
+    DomainFailure(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// SQLite could not establish the requested transaction.
     #[error("owner command storage failed: {0}")]
     Storage(#[from] rusqlite::Error),
@@ -105,6 +108,8 @@ pub(crate) enum CommandJournalError {
     /// The input transaction failed before a durable owner result was established.
     #[error("input state and command completion could not be committed")]
     InputCommit,
+    #[error("input state and command completion could not be committed: {0}")]
+    InputFailure(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The metadata-only connection owner lost its synchronization invariant.
     #[error("owner core evidence storage is unavailable")]
     CoreUnavailable,

@@ -41,11 +41,11 @@ impl SqliteStore {
                 write_close_cause(transaction, owner, InterruptionCause::Stopped)?;
                 retain_observed_elapsed(transaction, owner, elapsed_ms)
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     pub(in crate::storage) fn event_next_exchange_ordinal(&self, session_id: &str) -> Result<u64> {
-        super::next_opening_ordinal(&self.connection, session_id)
+        super::next_opening_ordinal(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 
     /// Keep a collected exchange open and retain the interruption before resuming it.
@@ -77,7 +77,7 @@ impl SqliteStore {
                 lifecycle::clear_restart_intent(transaction, owner)?;
                 retain_observed_elapsed(transaction, owner, exchange.elapsed(now_ms))
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Commit a task-owned close, leaving transient wait state on the resident exchange.
@@ -104,7 +104,7 @@ impl SqliteStore {
         connection: &Connection,
         exchange: &Exchange,
     ) -> Result<()> {
-        lifecycle::write_event_check_setup(connection, exchange)
+        lifecycle::write_event_check_setup(connection, exchange).map_err(crate::HarnessError::from)
     }
 
     /// Admit a root exchange whose ID the fixture has already assigned.
@@ -212,7 +212,7 @@ impl SqliteStore {
         writer.commit_borrowed(
             crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
             |transaction| write_finalization(transaction, exchange, now_ms),
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Record the collected foreground's failure before its checkpoint or terminal publication.
@@ -236,12 +236,12 @@ impl SqliteStore {
                 match exchange.state() {
                     ExchangeState::Finalizing => write_finalization(transaction, exchange, now_ms),
                     ExchangeState::Failed | ExchangeState::Cancelled => {
-                        Self::write_event_exchange_close(transaction, exchange)
+                        Self::write_event_exchange_close(transaction, exchange).map_err(forge_harness_storage::StorageError::from)
                     }
-                    _ => crate::error::bail!("foreground failure must be finalizing or settled"),
+                    _ => forge_harness_storage::bail!("foreground failure must be finalizing or settled"),
                 }
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Complete a finalization that has no workspace checkpoint to publish.
@@ -250,7 +250,7 @@ impl SqliteStore {
         let writer = self.connection.writer(&self.data_root)?;
         writer.commit_borrowed(
             crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| Self::write_event_exchange_close(transaction, exchange),
+            |transaction| Self::write_event_exchange_close(transaction, exchange).map_err(forge_harness_storage::StorageError::from),
         )?;
         self.publish_checkpoint_exchange(exchange)
     }
@@ -269,7 +269,7 @@ impl SqliteStore {
 impl SqliteStore {
     /// Read the exchange IDs that own unresolved required questions for this session.
     pub(in crate::storage) fn event_waiting_exchanges(&self, session: &str) -> Result<Vec<String>> {
-        self.read_snapshot(|| lifecycle::waiting_exchanges(&self.connection, session))
+        self.read_snapshot(|| lifecycle::waiting_exchanges(&self.connection, session).map_err(crate::HarnessError::from))
     }
 }
 
@@ -299,7 +299,7 @@ fn open_admission(connection: &Connection, exchange: &Exchange) -> Result<()> {
         exchange.id
     );
     SqliteStore::write_event_check_setup(connection, exchange)?;
-    super::super::usage::retain_baseline(connection, exchange)
+    super::super::usage::retain_baseline(connection, exchange).map_err(crate::HarnessError::from)
 }
 
 fn opening_facts(exchange: &Exchange, prompt_id: Option<String>) -> Result<Opening> {

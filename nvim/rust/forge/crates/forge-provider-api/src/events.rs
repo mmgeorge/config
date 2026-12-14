@@ -30,6 +30,9 @@ pub struct ProviderEventSink {
 
 #[derive(Default)]
 struct ActivityOwnership {
+    // The queue encodes events as bytes. Keep process-local errors keyed by the
+    // ordered envelope until the receiving owner consumes that exact notice.
+    unavailable_causes: std::collections::HashMap<u64, Box<ProviderError>>,
     claimed_turns: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
     registered_turns: std::collections::HashMap<crate::TurnId, crate::TurnAddress>,
     started_turns: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
@@ -340,7 +343,7 @@ fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventD
             | ProviderEvent::Thread { .. }
             | ProviderEvent::Turn { .. }
             | ProviderEvent::Item { .. }
-            | ProviderEvent::Agent { .. } => return Err(EventDeliveryError::InvalidTransportData),
+            | ProviderEvent::Agent { .. } => return Err(EventDeliveryError::invalid_transport_data()),
         }
     }
     if let Some(offsets) = offsets {
@@ -349,9 +352,7 @@ fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventD
             ..
         } = envelope.event
         else {
-            return Err(EventDeliveryError::transport(
-                "native wait intervals require a terminal event",
-            ));
+            return Err(EventDeliveryError::invalid_transport_data());
         };
         let waits = offsets
             .into_iter()
@@ -359,13 +360,13 @@ fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventD
                 Some((native_wait_instant(start)?, native_wait_instant(finish)?))
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| EventDeliveryError::transport("invalid native wait clock offsets"))?;
+            .ok_or_else(EventDeliveryError::invalid_transport_data)?;
         completed.set_native_tool_waits(waits);
     }
     Ok(envelope)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum EventDeliveryError {
     /// Preserve a native observation failure across bounded host delivery.
     Observation(crate::lifecycle::ObservationFailure),
@@ -375,6 +376,8 @@ pub enum EventDeliveryError {
         received: Box<EventScope>,
     },
     InvalidTransportData,
+    /// Retain a transport or decoding error while keeping its external display generic.
+    Transport(std::sync::Arc<dyn std::error::Error + Send + Sync>),
     IncompleteTransfer {
         received_parts: usize,
         expected_parts: usize,
@@ -384,8 +387,43 @@ pub enum EventDeliveryError {
     Empty,
 }
 
+impl fmt::Debug for EventDeliveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Observation(failure) => formatter.debug_tuple("Observation").field(failure).finish(),
+            Self::Closed => formatter.write_str("Closed"),
+            Self::OwnershipMismatch { expected, received } => formatter
+                .debug_struct("OwnershipMismatch")
+                .field("expected", expected)
+                .field("received", received)
+                .finish(),
+            Self::InvalidTransportData => formatter.write_str("InvalidTransportData"),
+            Self::Transport(_) => formatter.write_str("Transport(<redacted source>)"),
+            Self::IncompleteTransfer {
+                received_parts,
+                expected_parts,
+                received_bytes,
+                expected_bytes,
+            } => formatter
+                .debug_struct("IncompleteTransfer")
+                .field("received_parts", received_parts)
+                .field("expected_parts", expected_parts)
+                .field("received_bytes", received_bytes)
+                .field("expected_bytes", expected_bytes)
+                .finish(),
+            Self::Empty => formatter.write_str("Empty"),
+        }
+    }
+}
+
 impl EventDeliveryError {
-    pub fn transport(_error: impl fmt::Display) -> Self {
+    /// Preserve a typed transport failure behind the safe generic display.
+    pub fn transport(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Transport(std::sync::Arc::new(error))
+    }
+
+    /// Create invalid transport evidence when no typed error object exists.
+    pub fn invalid_transport_data() -> Self {
         Self::InvalidTransportData
     }
 
@@ -412,6 +450,7 @@ impl fmt::Display for EventDeliveryError {
             Self::InvalidTransportData => {
                 formatter.write_str("invalid provider event transport data")
             }
+            Self::Transport(_) => formatter.write_str("invalid provider event transport data"),
             Self::IncompleteTransfer {
                 received_parts,
                 expected_parts,
@@ -430,6 +469,7 @@ impl std::error::Error for EventDeliveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Observation(failure) => Some(failure),
+            Self::Transport(source) => Some(source.as_ref()),
             Self::Closed
             | Self::OwnershipMismatch { .. }
             | Self::InvalidTransportData
@@ -598,6 +638,7 @@ impl ProviderEventSink {
             failure,
             crate::ObservationFailure::LifecycleUnavailable,
             message,
+            None,
         );
     }
 
@@ -608,18 +649,18 @@ impl ProviderEventSink {
         failure: crate::ProviderFailure,
         observation: crate::ObservationFailure,
     ) {
-        self.fence_unavailable(failure, observation, None);
+        self.fence_unavailable(failure, observation, None, None);
     }
 
     /// Fence idle native observation loss while preserving its exact first stream cause.
     pub async fn observation_unavailable(&self, observation: crate::ObservationFailure) {
-        let kind = match observation {
-            crate::ObservationFailure::Disconnected => crate::ProviderFailureKind::Transport,
-            crate::ObservationFailure::Overflow => crate::ProviderFailureKind::Runtime,
-            crate::ObservationFailure::LifecycleUnavailable
-            | crate::ObservationFailure::Protocol
-            | crate::ObservationFailure::OwnershipConflict
-            | crate::ObservationFailure::UnexpectedExecution => {
+        let kind = match observation.kind() {
+            crate::ObservationFailureKind::Disconnected => crate::ProviderFailureKind::Transport,
+            crate::ObservationFailureKind::Overflow => crate::ProviderFailureKind::Runtime,
+            crate::ObservationFailureKind::LifecycleUnavailable
+            | crate::ObservationFailureKind::Protocol
+            | crate::ObservationFailureKind::OwnershipConflict
+            | crate::ObservationFailureKind::UnexpectedExecution => {
                 crate::ProviderFailureKind::Protocol
             }
         };
@@ -628,7 +669,7 @@ impl ProviderEventSink {
                 crate::ProviderPhase::Observation,
                 crate::FailureDisposition::Invalidated,
             );
-        self.fence_unavailable(failure, observation, None);
+        self.fence_unavailable(failure, observation, None, None);
     }
 
     /// Attempt the availability notification without depending on transport capacity for fencing.
@@ -637,6 +678,7 @@ impl ProviderEventSink {
         failure: crate::ProviderFailure,
         observation: crate::ObservationFailure,
         detail: Option<&str>,
+        cause: Option<Box<ProviderError>>,
     ) {
         let message = crate::SanitizedMessage::new(
             detail
@@ -649,6 +691,7 @@ impl ProviderEventSink {
                 event: crate::ProviderConnectionEvent::Unavailable(crate::ProviderUnavailable {
                     failure,
                     message,
+                    cause,
                 }),
             },
             DeliveryContention::Report,
@@ -1075,8 +1118,7 @@ impl ProviderEventSink {
         payload: &impl serde::Serialize,
     ) -> Result<(), EventDeliveryError> {
         let transfer = forge_protocol::transfer::JsonTransfer::new(payload).map_err(|error| {
-            self.sender.record_failure(&error);
-            EventDeliveryError::transport(error)
+            EventDeliveryError::transport(self.sender.record_failure(error))
         })?;
         if transfer.total_bytes() < forge_protocol::MAX_FRAME_BYTES / 2 {
             self.sender
@@ -1098,10 +1140,18 @@ impl ProviderEventSink {
 
     /// Publish a bounded envelope synchronously while preserving the same sequence protocol.
     fn send_immediate(&self, event: ProviderEvent) -> Result<(), EventDeliveryError> {
-        let event = self.envelope(event)?;
+        let mut event = self.envelope(event)?;
+        if let ProviderEvent::Provider { event: crate::ProviderConnectionEvent::Unavailable(notice) } = &mut event.event
+            && let Some(cause) = notice.cause.take()
+        {
+            self.ownership.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unavailable_causes.insert(event.sequence.get(), cause);
+        }
         self.sender
             .send(QueueEnvelope::new(&event))
             .map_err(|error| {
+                self.ownership.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unavailable_causes.remove(&event.sequence.get());
                 // A full outbound queue loses this event. `queue` maps `WouldBlock` to the
                 // receiver's `Empty`, which readers treat as an idle stream, so the
                 // producer classifies exhausted capacity as observation overflow.
@@ -1171,7 +1221,7 @@ impl ProviderEventSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert(error.clone());
         self.sender
-            .record_failure(&io::Error::other(error.to_string()));
+            .record_failure(io::Error::other(error));
         let changed = self
             .ownership
             .lock()
@@ -1215,7 +1265,7 @@ impl EventReceiver {
             || part.payload.is_empty()
             || part.payload.len() > forge_protocol::MAX_SNAPSHOT_PART_BYTES
         {
-            return Err(EventDeliveryError::transport("invalid part"));
+            return Err(EventDeliveryError::invalid_transport_data());
         }
         let transfer = self
             .transfer
@@ -1229,7 +1279,7 @@ impl EventReceiver {
                 .checked_add(part.payload.len())
                 .is_none_or(|length| length > transfer.2)
         {
-            return Err(EventDeliveryError::transport("inconsistent transfer part"));
+            return Err(EventDeliveryError::invalid_transport_data());
         }
         transfer.0 += 1;
         transfer.3.push_str(&part.payload);
@@ -1407,7 +1457,15 @@ impl ProviderEventStream {
         {
             self.last_output_emission = Some(tokio::time::Instant::now());
         }
-        Ok(self.pending.take())
+        Ok(self.pending.take().map(|event| self.restore_cause(event)))
+    }
+
+    fn restore_cause(&self, mut event: BoundProviderEvent) -> BoundProviderEvent {
+        if let ProviderEvent::Provider { event: crate::ProviderConnectionEvent::Unavailable(notice) } = &mut event.event {
+            notice.cause = self.ownership.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unavailable_causes.remove(&event.sequence.get());
+        }
+        event
     }
 
     pub fn try_recv(&mut self) -> Result<BoundProviderEvent, EventDeliveryError> {
@@ -1436,7 +1494,7 @@ impl ProviderEventStream {
             }
             event.sequence = next.sequence;
         }
-        Ok(event)
+        Ok(self.restore_cause(event))
     }
 }
 
@@ -1895,6 +1953,16 @@ impl TurnPublisher {
     /// Fence the original connection while preserving the operation's first failure.
     pub async fn unavailable(&self, failure: crate::ProviderFailure, message: Option<&str>) {
         self.sink.unavailable(failure, message).await;
+    }
+
+    /// Retain the complete operation error across the live observation boundary.
+    pub async fn unavailable_with_cause(&self, failure: crate::ProviderFailure, cause: &ProviderError) {
+        let observation = match cause.primary_cause().outcome() {
+            ProviderError::Observation(observation) => observation.clone(),
+            _ => crate::ObservationFailure::LifecycleUnavailable,
+        };
+        let detail = cause.message().map(str::to_owned).unwrap_or_else(|| cause.to_string());
+        self.sink.fence_unavailable(failure, observation, Some(&detail), Some(Box::new(cause.clone())));
     }
 }
 

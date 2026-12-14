@@ -415,11 +415,12 @@ impl BindingState {
         };
         let result = (&mut task.task).await;
         active.take();
-        result.map(Some).map_err(|_| {
+        result.map(Some).map_err(|error| {
             failure(
                 ProviderOperation::TurnInterrupt,
                 ProviderFailureKind::Runtime,
             )
+            .with_source(error)
         })
     }
 }

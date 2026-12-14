@@ -8,7 +8,7 @@ impl CheckRows for TimelineRenderer<'_> {
     type Group = Section;
 
     /// Renders one execution with compact status and lazily expanded diagnostics.
-    fn check_leaf(&mut self, leaf: &CheckLeaf<'_>, label: &str) -> Result<()> {
+    fn check_leaf(&mut self, leaf: &CheckLeaf<'_>, label: &str) -> forge_transcript::error::Result<()> {
         let check = leaf.check;
         let call_id = match leaf.result {
             LeafResult::Case(case) => self.display.test_case(&check.id, &case.id),
@@ -67,7 +67,7 @@ impl CheckRows for TimelineRenderer<'_> {
         crate::plan::digest(source)
     }
 
-    fn check_row(&mut self, id: &str, text: &str, action: Option<CheckAction>) -> Result<()> {
+    fn check_row(&mut self, id: &str, text: &str, action: Option<CheckAction>) -> forge_transcript::error::Result<()> {
         self.literal(
             id,
             text,
@@ -79,7 +79,7 @@ impl CheckRows for TimelineRenderer<'_> {
                     TranscriptAction::Quickfix { title, items }
                 }
             }),
-        )
+        ).map_err(Into::into)
     }
 
     fn begin_group(&mut self, indent: usize) -> Self::Group {

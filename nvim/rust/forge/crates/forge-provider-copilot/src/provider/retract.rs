@@ -125,11 +125,11 @@ impl CopilotProvider {
         let target = state
             .turn
             .checked_retraction(&request.submission_id, request.boundary.as_str())
-            .map_err(|_| {
+            .map_err(|error| {
                 failure(
                     ProviderOperation::InputRetract,
                     ProviderFailureKind::Protocol,
-                )
+                ).with_source(error)
             })?;
         let Some(target) = target else {
             return Ok(InputRetractOutcome::Unavailable(

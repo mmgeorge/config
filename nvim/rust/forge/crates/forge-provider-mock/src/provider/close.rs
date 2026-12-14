@@ -97,10 +97,15 @@ impl MockProvider {
                 .retain(|_, owner| Some(&*owner) != session.binding.provider_session_id.as_ref());
         }
         let result = match settlement_failure {
-            Some(ProviderError::Failure { failure, message }) => Err(ProviderError::from_failure(
-                failure.at_phase(failure.phase(), FailureDisposition::Closed),
+            Some(ProviderError::Failure {
+                failure,
                 message,
-            )),
+                source,
+            }) => Err(ProviderError::Failure {
+                failure: failure.at_phase(failure.phase(), FailureDisposition::Closed),
+                message,
+                source,
+            }),
             Some(error) => Err(error),
             None => Ok(()),
         };

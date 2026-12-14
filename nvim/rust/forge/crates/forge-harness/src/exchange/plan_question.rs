@@ -10,7 +10,7 @@ pub(super) fn commit(
     services: &OwnerServices,
 ) -> Result<PlanQuestionAnswerCommit, QuestionEventError> {
     let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)
-        .map_err(PlanQuestionAnswerError::State)
+        .map_err(|error| PlanQuestionAnswerError::State(error.into()))
         .map_err(QuestionEventError::PlanAnswer)?;
     let result =
         services

@@ -121,7 +121,7 @@ impl RepositoryToolLease {
             .0
             .authority
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("repository authority lock poisoned")))? = authority;
+            .map_err(|_| crate::error::HarnessError::Poisoned("repository authority lock poisoned"))? = authority;
         Ok(())
     }
 }
@@ -174,7 +174,7 @@ impl RepositoryToolScope {
         if let Some(authority) = self
             .authority
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("repository authority lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("repository authority lock poisoned"))?
             .clone()
         {
             authority.validate_scope()?;
@@ -299,7 +299,10 @@ impl RepositoryToolScope {
             .map(|path| {
                 RepositoryPath::new(
                     hex::decode(path)
-                        .context("path_hex must encode exact repository path bytes")?,
+                        .map_err(|error| forge_git::GitError::External {
+                            operation: "path_hex must encode exact repository path bytes".into(),
+                            source: Box::new(error),
+                        })?,
                 )
             })
             .transpose()?;
@@ -531,7 +534,7 @@ impl RepositoryToolScope {
             )?),
             ContentResult::Binary => Err("binary"),
             ContentResult::Unavailable(_) => Err("unavailable"),
-            ContentResult::Failed(error) => return Err(error),
+            ContentResult::Failed(error) => return Err(error.into()),
         })
     }
 }

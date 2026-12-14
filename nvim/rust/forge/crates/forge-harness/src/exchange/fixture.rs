@@ -31,7 +31,7 @@ pub(crate) fn start(
         .edit(invocation)?
         .apply_start(&address, start, None, |_, edit| {
             admitted = Some(edit.clone());
-            Ok((true, false))
+            Ok::<_, crate::HarnessError>((true, false))
         })?;
     Ok(admitted)
 }

@@ -72,7 +72,7 @@ impl PatchHunkSource {
                             .await?,
                     )
                 };
-                Ok(PatchFragment {
+                Ok::<_, forge_syntax::syntax::SyntaxError>(PatchFragment {
                     content,
                     first_line,
                     prefix_rows,

@@ -1058,6 +1058,12 @@ pub(crate) enum PublicationError {
     Codec(#[from] serde_json::Error),
 }
 
+impl From<PublicationError> for crate::error::HarnessError {
+    fn from(error: PublicationError) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 impl PublicationError {
     /// Retain valid producer work after storage uncertainty without queuing rejected identities or content.
     fn requires_recovery(&self) -> bool {

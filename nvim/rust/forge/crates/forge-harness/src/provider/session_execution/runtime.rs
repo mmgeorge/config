@@ -23,7 +23,7 @@ type AdmittedInvocationMap = Arc<Mutex<HashMap<InvocationScope, Arc<[String]>>>>
 
 /// Preserve native and retained-work failures at the registry boundary.
 #[derive(Debug)]
-pub(crate) enum RegistryError {
+pub enum RegistryError {
     Provider(ProviderError),
     RetainedWork(super::RetainedCleanupFailure),
 }
@@ -1057,7 +1057,7 @@ impl Drop for SettlementCheckout {
 
 /// Explain why a host settlement token could not be committed.
 #[derive(Debug)]
-pub(crate) enum SettlementError {
+pub enum SettlementError {
     /// A continuation, pending control, or new host effect invalidated this token.
     Stale,
     /// The execution owner closed before settlement.
@@ -1431,6 +1431,10 @@ enum FailureOrigin {
     Error(ProviderError),
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ExecutionInvariantError(String);
+
 struct FailedWaiter {
     reply: oneshot::Sender<Result<NativeReady, ProviderError>>,
     original: Option<ProviderError>,
@@ -1456,6 +1460,7 @@ struct Driver {
     failed: bool,
     healthy: Arc<AtomicBool>,
     first_failure: Option<ObservationFailure>,
+    pending_cleanup_failures: Vec<ProviderError>,
     /// Identifiers of the last native observation this driver began reducing, so an ownership
     /// refusal record names the event even when the refusal surfaces from the receive loop.
     cleanup_failure: Option<Arc<forge_provider_api::error::ObservationCleanup>>,
@@ -1691,6 +1696,7 @@ impl SessionExecution {
             failed: false,
             healthy: healthy.clone(),
             first_failure: None,
+            pending_cleanup_failures: Vec::new(),
             cleanup_failure: None,
             retiring: None,
             idle: SessionObserver::Inbox(observer.clone()),
@@ -1749,7 +1755,14 @@ impl SessionExecution {
                                     },
                                     Err(crate::provider::events::EventDeliveryError::Observation(failure)) => { driver.fail_observation(failure); break; },
                                     Err(crate::provider::events::EventDeliveryError::OwnershipMismatch { .. }) => { driver.fail_observation(ObservationFailure::ownership_conflict()); break; },
-                                    Err(error) => { driver.fail_all(&error.to_string()); break; },
+                                    Err(crate::provider::events::EventDeliveryError::Transport(source)) => {
+                                        driver.fail_with_source(
+                                            "provider transport delivery failed",
+                                            crate::provider::events::EventDeliveryError::Transport(source),
+                                        );
+                                        break;
+                                    },
+                                    Err(error) => { driver.fail_with_source("provider event delivery failed", error); break; },
                                 }
                             }
                             if let Some(reason) = reason
@@ -1794,7 +1807,7 @@ impl SessionExecution {
                         Err(crate::provider::events::EventDeliveryError::OwnershipMismatch { .. }) => {
                             driver.fail_observation(ObservationFailure::ownership_conflict()); break;
                         },
-                        Err(error) => { driver.fail_all(&error.to_string()); break; }
+                        Err(error) => { driver.fail_with_source("provider event delivery failed", error); break; }
                     },
                     delivered = driver.submissions.join_next_with_id(), if !driver.submissions.is_empty() => {
                         match delivered {
@@ -1843,11 +1856,12 @@ impl SessionExecution {
                             }
                             Err(
                                 error @ (crate::provider::events::EventDeliveryError::InvalidTransportData
+                                | crate::provider::events::EventDeliveryError::Transport(_)
                                 | crate::provider::events::EventDeliveryError::IncompleteTransfer {
                                     ..
                                 }),
                             ) => {
-                                driver.fail_all(&error.to_string());
+                                driver.fail_with_source("provider event transport data was invalid", error);
                                 break;
                             }
                         }
@@ -1941,14 +1955,15 @@ impl SessionExecution {
             while let Some(result) = driver.deliveries.join_next().await {
                 match result {
                     Ok(Ok(())) => {}
-                    Ok(Err(
-                        ProviderError::Cancelled
-                        | ProviderError::MutationUnconfirmed
-                        | ProviderError::Observation(
-                            ObservationFailure::Disconnected
-                            | ObservationFailure::LifecycleUnavailable,
-                        ),
-                    )) if forced => {}
+                    Ok(Err(ProviderError::Cancelled | ProviderError::MutationUnconfirmed))
+                        if forced => {}
+                    Ok(Err(ProviderError::Observation(failure)))
+                        if forced
+                            && matches!(
+                                failure.kind(),
+                                forge_provider_api::lifecycle::ObservationFailureKind::Disconnected
+                                    | forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable
+                            ) => {}
                     Ok(Err(error)) => driver.retain_collection_failure(
                         forge_provider_api::error::ProviderOperation::TurnStart,
                         Arc::new(error),
@@ -2592,7 +2607,6 @@ impl Driver {
         if let Some((binding, sequence)) = &native {
             let HarnessEvent::Native {
                 source,
-                event: provider_event,
                 ..
             } = &event
             else {
@@ -2622,15 +2636,14 @@ impl Driver {
             self.event(event);
             None
         };
-        if let Some((binding, sequence)) = native {
-            if let Err(error) = self.provider.event_consumed(&binding, sequence).await {
+        if let Some((binding, sequence)) = native
+            && let Err(error) = self.provider.event_consumed(&binding, sequence).await {
                 self.fail_observation_with_origin(
                     ObservationFailure::Protocol,
                     FailureOrigin::Error(error),
                 );
                 return;
             }
-        }
         if let Some(event) = after_consumption
             && !self.failed
         {
@@ -2672,15 +2685,23 @@ impl Driver {
             | TurnEvent::Usage(_)
             | TurnEvent::InstructionRead(_)
             | TurnEvent::TodosChanged => {
+                let expected_turn_id = scope.turn_id().map_err(|error| {
+                    ObservationFailure::ownership_conflict().with_cause(
+                        "native event scope has an invalid turn identity",
+                        error,
+                    )
+                })?;
                 if &scope.owner().thread_id() != thread_id
-                    || scope.turn_id().ok().as_ref() != Some(turn_id)
+                    || &expected_turn_id != turn_id
                 {
                     return Err(ObservationFailure::ownership_conflict());
                 }
                 Ok(())
             }
         }
-        .map_err(|_| ObservationFailure::Protocol)
+        .map_err(|error| {
+            ObservationFailure::Protocol.with_cause("native turn event validation failed", error)
+        })
     }
     /// Preserve a failed owned task while keeping the first observation cause immutable.
     fn retain_collection_failure(
@@ -2688,7 +2709,7 @@ impl Driver {
         operation: forge_provider_api::error::ProviderOperation,
         source: Arc<dyn std::error::Error + Send + Sync>,
     ) {
-        let next = crate::provider::lifecycle_error::classify_source(operation, source.as_ref());
+        let next = classified_with_source(operation, source);
         let failure = self
             .first_failure
             .get_or_insert(ObservationFailure::LifecycleUnavailable)
@@ -2704,6 +2725,11 @@ impl Driver {
         Arc::make_mut(report).record_collection_failure(
             forge_provider_api::error::CleanupFailure::Failed(Box::new(next)),
         );
+        for pending in self.pending_cleanup_failures.drain(..) {
+            Arc::make_mut(report).record_collection_failure(
+                forge_provider_api::error::CleanupFailure::Failed(Box::new(pending)),
+            );
+        }
         self.failed = true;
         match &self.idle {
             SessionObserver::Inbox(inbox) => inbox.fail(failure),
@@ -2719,13 +2745,8 @@ impl Driver {
         operation: forge_provider_api::error::ProviderOperation,
         source: Arc<dyn std::error::Error + Send + Sync>,
     ) {
-        self.fail_observation_with_origin(
-            failure,
-            FailureOrigin::Error(crate::provider::lifecycle_error::classify_source(
-                operation,
-                source.as_ref(),
-            )),
-        );
+        let classified = classified_with_source(operation, source);
+        self.fail_observation_with_origin(failure, FailureOrigin::Error(classified));
     }
     /// Own deliberate cancellation while preserving independently observed terminal evidence.
     fn begin_retirement(&mut self, reason: OwnerCloseReason) {
@@ -2782,7 +2803,11 @@ impl Driver {
                 let admitted = match self.admitted.lock() {
                     Ok(admitted) => admitted.contains_key(&scope),
                     Err(_) => {
-                        let _ = reply.send(Err(protocol("admitted scope snapshot poisoned")));
+                        let _ = reply.send(Err(
+                            protocol("admitted scope snapshot poisoned").with_source(
+                                crate::provider::bridge::LockPoisoned("admitted scope snapshot"),
+                            ),
+                        ));
                         return;
                     }
                 };
@@ -2923,6 +2948,7 @@ impl Driver {
                 match result {
                     Ok(()) => invocation.host_collection = HostCollection::Settled,
                     Err(error) => {
+                        tracing::warn!(?operation_id, %error, "host effect collection failed");
                         self.fail_observation_with_origin(
                             ObservationFailure::LifecycleUnavailable,
                             FailureOrigin::Error(error),
@@ -3024,9 +3050,10 @@ impl Driver {
                                     .cancel_prepared_invocation(&scope, retirement)
                                     .await
                                     .map(|()| None),
-                                Err(_) => Err(protocol(
+                                Err(error) => Err(protocol(
                                     "prevented submission lost task collection evidence",
-                                )),
+                                )
+                                .with_source(error)),
                             }
                         }
                         CancellationKind::Native => match dispatch.wait().await {
@@ -3035,7 +3062,7 @@ impl Driver {
                                 .await
                                 .map(|receipt| receipt.withdrawn),
                             Ok(_) => Err(protocol("cancellation dispatch identity changed")),
-                            Err(_) => Err(ProviderError::MutationUnconfirmed),
+                            Err(error) => Err(ProviderError::MutationUnconfirmed.with_source(error)),
                         },
                     };
                     let _ = commands
@@ -3065,8 +3092,11 @@ impl Driver {
                             self.settle(&scope.turn_id);
                         }
                         Ok(false) => {}
-                        Err(_) => {
-                            self.fail_observation(ObservationFailure::ownership_conflict());
+                        Err(error) => {
+                            self.fail_observation(ObservationFailure::ownership_conflict().with_cause(
+                                "execution state rejected native cancellation",
+                                error,
+                            ));
                         }
                     }
                 }
@@ -3765,9 +3795,8 @@ impl Driver {
                         let _ = reply.send(Err(SettlementError::Stale));
                     }
                     Err(error) => {
-                        let message = error.to_string();
-                        let _ = reply.send(Err(SettlementError::Provider(error)));
-                        self.fail_all(&message);
+                        let _ = reply.send(Err(SettlementError::Provider(error.clone())));
+                        self.fail_with_source("provider settlement failed", error);
                     }
                 }
             }
@@ -3844,7 +3873,7 @@ impl Driver {
             if let Some(submission) = submission
                 && let Err(error) = self.state.delivery(&scope, &submission, delivery)
             {
-                self.fail_all(&error.to_string());
+                self.fail_with_source("provider turn validation failed", error);
             }
             if delivery == DeliveryState::Failed {
                 self.fail_observation(ObservationFailure::Disconnected);
@@ -3906,17 +3935,17 @@ impl Driver {
                 event: ProviderConnectionEvent::Unavailable(unavailable),
             } = boxed_native_event.as_ref()
         {
-            let failure = ProviderError::from_failure(
+            let failure = unavailable.cause.as_deref().cloned().unwrap_or_else(|| ProviderError::from_failure(
                 unavailable.failure,
                 Some(unavailable.message.as_str().to_owned()),
-            );
+            ));
+            let observation = match failure.primary_cause().outcome() {
+                ProviderError::Observation(observation) => observation.clone(),
+                _ => ObservationFailure::LifecycleUnavailable,
+            };
             self.idle_event(event);
-            self.state
-                .unavailable(ObservationFailure::LifecycleUnavailable);
-            self.fail_observation_with_origin(
-                ObservationFailure::LifecycleUnavailable,
-                FailureOrigin::Error(failure),
-            );
+            self.state.unavailable(observation.clone());
+            self.fail_observation_with_origin(observation, FailureOrigin::Error(failure));
             return;
         }
         let Some(scope) = event_scope.invocation().cloned() else {
@@ -3992,7 +4021,7 @@ impl Driver {
                 | TurnEvent::TodosChanged => Ok(()),
             };
             if let Err(error) = result {
-                self.fail_all(&error.to_string());
+                self.fail_with_source("provider delivery state failed", error);
                 return;
             }
         }
@@ -4138,16 +4167,32 @@ impl Driver {
                 return;
             }
         };
+        let request_owner = match record.request.owner() {
+            Ok(owner) => owner,
+            Err(error) => {
+                self.fail_observation(ObservationFailure::ownership_conflict().with_cause(
+                    "accepted input has an invalid owner identity",
+                    error,
+                ));
+                return;
+            }
+        };
         if !matches!(
             record.delivery,
             crate::provider::submission::SendAttemptState::Accepted { .. }
-        ) || record.request.owner().ok().as_ref() != Some(&scope.owner())
-            || self
-                .state
-                .validate_acceptance(&scope, receipt.receipt_id(), &record.attempt_id)
-                .is_err()
-        {
+        ) || request_owner != scope.owner() {
             self.fail_observation(ObservationFailure::ownership_conflict());
+            return;
+        }
+        if let Err(error) = self.state.validate_acceptance(
+            &scope,
+            receipt.receipt_id(),
+            &record.attempt_id,
+        ) {
+            self.fail_observation(ObservationFailure::ownership_conflict().with_cause(
+                "accepted input failed execution-state validation",
+                error,
+            ));
             return;
         }
         let observation = OwnerObservation::InputAcceptance {
@@ -4217,7 +4262,7 @@ impl Driver {
                 let sink = match bound {
                     Ok(sink) => sink,
                     Err(error) => {
-                        self.fail_all(&error.to_string());
+                        self.fail_with_source("provider observation binding failed", error);
                         return;
                     }
                 };
@@ -4304,7 +4349,10 @@ impl Driver {
             Ok(ExecutionReadiness::Complete) => None,
             Ok(ExecutionReadiness::ObservationLost(failure)) => Some(failure),
             Ok(ExecutionReadiness::InputFailed) => Some(ObservationFailure::LifecycleUnavailable),
-            Err(_) => Some(ObservationFailure::Protocol),
+            Err(error) => Some(ObservationFailure::Protocol.with_cause(
+                "execution readiness failed",
+                error,
+            )),
         };
         if let Some(failure) = failure {
             if let Some(reply) = self
@@ -4412,9 +4460,8 @@ impl Driver {
         } = match preview {
             Ok(preview) => preview,
             Err(error) => {
-                let message = error.to_string();
-                let _ = reply.send(Err(error));
-                self.fail_all(&message);
+                let _ = reply.send(Err(error.clone()));
+                self.fail_with_source("provider terminal observation failed", error);
                 return;
             }
         };
@@ -4501,7 +4548,16 @@ impl Driver {
             }
             None => return,
         };
+        let mut report = report;
+        // Closing the failed stream can produce further observations while
+        // collection is running. Those do not invalidate successful collection.
+        let additional = std::mem::take(&mut self.pending_cleanup_failures);
         if !report.collected() {
+            for failure in &additional {
+                Arc::make_mut(&mut report).record_collection_failure(
+                    forge_provider_api::error::CleanupFailure::Failed(Box::new(failure.clone())),
+                );
+            }
             if self.retiring.is_some() && !self.failed {
                 self.failed = true;
                 self.first_failure
@@ -4544,7 +4600,12 @@ impl Driver {
         }
         for FailedWaiter { reply, original } in std::mem::take(&mut self.failed_waiters) {
             let error = if report.collected() {
-                original.unwrap_or_else(|| ProviderError::Observation(report.observation().clone()))
+                let primary = original.unwrap_or_else(|| ProviderError::Observation(report.observation().clone()));
+                if additional.is_empty() {
+                    primary
+                } else {
+                    ProviderError::Combined { primary: Box::new(primary), secondary: additional.clone() }
+                }
             } else {
                 ProviderError::Cleanup(report.clone())
             };
@@ -4552,13 +4613,18 @@ impl Driver {
         }
     }
 
-    #[track_caller]
-    fn fail_all(&mut self, message: &str) {
-        self.fail_observation_detail(
-            ObservationFailure::Protocol,
-            FailureOrigin::Observation,
-            Some(message),
-        );
+    fn fail_all(&mut self, diagnostic: &'static str) {
+        self.fail_observation(ObservationFailure::Protocol.with_cause(
+            diagnostic,
+            ExecutionInvariantError(diagnostic.to_owned()),
+        ));
+    }
+
+    fn fail_with_source<E>(&mut self, diagnostic: &'static str, source: E)
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.fail_observation(ObservationFailure::Protocol.with_cause(diagnostic, source));
     }
 
     /// Fence this owner for an event it cannot accept, and release that event's native stream
@@ -4580,6 +4646,10 @@ impl Driver {
         if let Some((binding, sequence)) = native
             && let Err(error) = self.provider.event_rejected(binding, *sequence).await
         {
+            self.retain_collection_failure(
+                forge_provider_api::error::ProviderOperation::ThreadClose,
+                Arc::new(error),
+            );
         }
     }
 
@@ -4590,17 +4660,18 @@ impl Driver {
 
     #[track_caller]
     fn fail_observation_with_origin(&mut self, failure: ObservationFailure, origin: FailureOrigin) {
-        self.fail_observation_detail(failure, origin, None);
-    }
-
-    #[track_caller]
-    fn fail_observation_detail(
-        &mut self,
-        failure: ObservationFailure,
-        origin: FailureOrigin,
-        detail: Option<&str>,
-    ) {
         if self.failed {
+            let additional = match origin {
+                FailureOrigin::Observation => ProviderError::Observation(failure),
+                FailureOrigin::Error(error) => error,
+            };
+            if let Some(report) = self.cleanup_failure.as_mut() {
+                Arc::make_mut(report).record_collection_failure(
+                    forge_provider_api::error::CleanupFailure::Failed(Box::new(additional)),
+                );
+            } else {
+                self.pending_cleanup_failures.push(additional);
+            }
             return;
         }
         self.healthy.store(false, Ordering::Release);
@@ -4661,6 +4732,24 @@ impl Driver {
                 self.failed_waiters.push(FailedWaiter { reply, original });
             }
         }
+    }
+}
+
+fn classified_with_source(
+    operation: forge_provider_api::error::ProviderOperation,
+    source: Arc<dyn std::error::Error + Send + Sync>,
+) -> ProviderError {
+    let classified = crate::provider::lifecycle_error::classify_source(operation, source.as_ref());
+    match classified {
+        error @ ProviderError::Failure { .. } => error.with_source(source),
+        primary => ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary: vec![ProviderError::failure(
+                operation,
+                forge_provider_api::ProviderFailureKind::Unknown,
+            )
+            .with_source(source)],
+        },
     }
 }
 
@@ -4900,6 +4989,7 @@ mod tests {
     async fn native_terminal_waits_for_settlement_and_host_effect_commit() -> crate::error::Result<()> {
         for not_started in [false, true] {
             let directory = tempfile::tempdir()?;
+            let trace = Arc::new(crate::trace::open(directory.path())?);
             let provider: Arc<Provider> = crate::provider::build(
                 &forge_test::provider::catalog().into(),
                 forge_provider_api::registry::ProviderPurpose::Session,
@@ -4981,7 +5071,7 @@ mod tests {
             let (delivery, mut deliveries) = mpsc::channel(forge_protocol::MAX_PENDING_FRAMES);
             let (commands, _receive) = mpsc::channel(1);
             let mut driver = Driver {
-                trace: Arc::new(crate::trace::open(directory.path())?),
+                trace,
                 owner,
                 provider,
                 state,
@@ -4999,6 +5089,7 @@ mod tests {
                 failed: false,
                 healthy: Arc::new(AtomicBool::new(true)),
                 first_failure: None,
+                pending_cleanup_failures: Vec::new(),
                 cleanup_failure: None,
                 retiring: None,
                 idle: SessionObserver::Inbox(Arc::default()),

@@ -90,7 +90,7 @@ pub fn operation_failure(
     phase: forge_provider_api::ProviderPhase,
     disposition: forge_provider_api::FailureDisposition,
 ) -> ProviderError {
-    let failure = match error {
+    let failure = match error.outcome() {
         ProviderError::Failure { failure, .. } => failure.for_operation(operation),
         ProviderError::Cancelled => ProviderFailure::new(operation, ProviderFailureKind::Cancelled),
         ProviderError::Contract(_)
@@ -106,7 +106,8 @@ pub fn operation_failure(
         | ProviderError::MutationUnconfirmed
         | ProviderError::Interrupted
         | ProviderError::Retryable(_)
-        | ProviderError::Delivery(_) => {
+        | ProviderError::Delivery(_)
+        | ProviderError::WithSource { .. } => {
             ProviderFailure::new(operation, ProviderFailureKind::Unknown)
         }
     };
@@ -114,6 +115,7 @@ pub fn operation_failure(
         failure.at_phase(phase, disposition),
         error.message().map(str::to_owned),
     )
+    .with_source(error.clone())
 }
 
 /// Record positive local no-send evidence while retaining an independent journal failure.

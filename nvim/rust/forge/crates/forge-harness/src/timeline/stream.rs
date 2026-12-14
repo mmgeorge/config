@@ -4148,11 +4148,11 @@ mod test {
         assert!(
             source.commit_host_file_change(&completion_change, |_, edit| {
                 edits.push(edit);
-                Ok(())
+                Ok::<_, crate::HarnessError>(())
             })?
         );
         let receipt = source.commit_finish(ExchangeOutcome::Complete, 90, |source, receipt| {
-            Ok(receipt
+            Ok::<_, crate::HarnessError>(receipt
                 .expect("ordinary managed completion")
                 .child_projection(source, 0, edits, None))
         })?;

@@ -18,19 +18,19 @@ async fn callback_subject(
     session: &CodexBinding,
     request: &PromptRequest,
     native_item_id: Option<&str>,
-) -> PermissionSubject {
+) -> Result<PermissionSubject, ProviderError> {
     let Some(native_item_id) = native_item_id else {
-        return PermissionSubject::Unattached;
+        return Ok(PermissionSubject::Unattached);
     };
-    let Some(turn_id) = request.scope.turn_id().ok() else {
-        return PermissionSubject::Unattached;
-    };
-    session
+    let turn_id = request.scope.turn_id().map_err(|source| {
+        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+    })?;
+    Ok(session
         .normalization
         .lock()
         .await
         .tool_item_id(&turn_id, native_item_id)
-        .map_or(PermissionSubject::Unattached, PermissionSubject::Tool)
+        .map_or(PermissionSubject::Unattached, PermissionSubject::Tool))
 }
 
 pub(super) async fn handle_native_request(
@@ -41,7 +41,13 @@ pub(super) async fn handle_native_request(
     let id = message
         .id
         .clone()
-        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        .ok_or_else(|| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(
+                crate::error::CodexError::ProtocolInvariant(
+                    "native callback request omitted its JSON-RPC identity",
+                ),
+            )
+        })?;
     let method = message.method.as_str();
     let Ok(address) = crate::events::decode::NativeAddress::deserialize(&message.params) else {
         return session.rpc.lock().await.reject_request(&id).await;
@@ -61,8 +67,9 @@ pub(super) async fn handle_native_request(
     let response = match method {
         "item/tool/call" => {
             let request_call = crate::events::decode::DynamicToolCall::deserialize(message.params)
-                .map_err(|_| {
+                .map_err(|source| {
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                        .with_source(source)
                 })?;
             let mut call = crate::events::decode::dynamic_tool_call(request_call);
             let name = call.name.as_str();
@@ -83,7 +90,7 @@ pub(super) async fn handle_native_request(
                 let permission = PermissionRequest {
                     id: uuid::Uuid::new_v4().to_string(),
                     provider: crate::REGISTRATION.identity(),
-                    subject: callback_subject(session, request, Some(call.id.as_str())).await,
+                    subject: callback_subject(session, request, Some(call.id.as_str())).await?,
                     reason: None,
                     target_list: vec![PermissionTarget::HostTool {
                         name: name.to_owned(),
@@ -113,10 +120,31 @@ pub(super) async fn handle_native_request(
                                 let success = !reply.is_failure();
                                 crate::events::decode::dynamic_tool_response(reply.text, success)
                             }
-                            Err(_) => crate::events::decode::dynamic_tool_response(
-                                "The requested tool could not be completed.".into(),
-                                false,
-                            ),
+                            Err(error) => {
+                                let cleanup_errors = session
+                                    .active
+                                    .lock()
+                                    .await
+                                    .as_ref()
+                                    .map(|active| active.cleanup_errors.clone());
+                                if let Some(cleanup_errors) = cleanup_errors {
+                                    cleanup_errors.lock().await.push(error);
+                                } else {
+                                    let mut retained = session.close_failure.lock().await;
+                                    let previous = retained.take();
+                                    *retained = Some(match previous {
+                                        Some(primary) => ProviderError::Combined {
+                                            primary: Box::new(primary),
+                                            secondary: vec![error],
+                                        },
+                                        None => error,
+                                    });
+                                }
+                                crate::events::decode::dynamic_tool_response(
+                                    "The requested tool could not be completed.".into(),
+                                    false,
+                                )
+                            }
                         }
                     }
                     PermissionResponse::Deny { reason } => crate::events::decode::dynamic_tool_response(
@@ -134,15 +162,17 @@ pub(super) async fn handle_native_request(
         | "item/fileChange/requestApproval"
         | "item/permissions/requestApproval"
         | "mcpServer/elicitation/request" => {
-            let params = NoticeParameters::deserialize(&message.params).map_err(|_| {
+            let params = NoticeParameters::deserialize(&message.params).map_err(|source| {
                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    .with_source(source)
             })?;
-            let subject = callback_subject(session, request, params.item_id).await;
+            let subject = callback_subject(session, request, params.item_id).await?;
             let prepared = session
                 .approval_context
                 .prepare(&message, subject)
-                .map_err(|_| {
+                .map_err(|source| {
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                        .with_source(source)
                 })?;
             let decision = request
                 .permissions
@@ -175,7 +205,7 @@ pub(super) async fn handle_native_request(
                     refusal,
                 );
             }
-            prepared.validate().map_err(|_| {
+            prepared.validate().map_err(|source| {
                 ProviderError::from(
                     ProviderFailure::new(
                         ProviderOperation::TurnStart,
@@ -186,6 +216,7 @@ pub(super) async fn handle_native_request(
                         forge_provider_api::FailureDisposition::Uncertain,
                     ),
                 )
+                .with_source(source)
             })?;
             // Codex turns a decline into "rejected by user" for the model, so a Harness policy
             // refusal would read as the user's and its permitted route would never reach the
@@ -207,7 +238,10 @@ pub(super) async fn handle_native_request(
                     .deliver(&rpc, &thread, &[declined_call_note(reason)], || {})
                     .await;
             }
-            crate::tools::approval::codex_response(&message, &decision)
+            crate::tools::approval::codex_response(&message, &decision).map_err(|source| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    .with_source(source)
+            })?
         }
         _ => {
             return Err(failure(

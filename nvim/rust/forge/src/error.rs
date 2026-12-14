@@ -13,18 +13,56 @@ pub enum HostError {
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
+    /// A host-owned deadline expired before an operation settled.
+    #[error("{operation} deadline expired")]
+    Deadline { operation: &'static str },
+    /// A host-owned synchronization primitive became poisoned.
+    #[error("{owner} lock is poisoned")]
+    LockPoisoned { owner: &'static str },
+    /// Syntax analysis rejected or could not complete the requested source analysis.
+    #[error(transparent)]
+    Syntax(#[from] forge_syntax::syntax::SyntaxError),
+    /// Diff analysis rejected or could not complete the requested comparison.
+    #[error("diff analysis failed: {0:?}")]
+    Diff(forge_diff::engine::EngineError),
+    /// Markdown code styling failed while preserving the rendered source.
+    #[error(transparent)]
+    CodeDecoration(#[from] forge_diff_view::code::CodeDecorationError),
     /// The operation failed with a more specific cause.
     #[error("{message}")]
     Context {
         message: String,
         source: Box<Self>,
     },
+    /// The operation and one or more independent follow-up operations failed.
+    #[error("{primary}{additional}", additional = additional_failures(.secondary))]
+    Combined {
+        #[source]
+        primary: Box<Self>,
+        secondary: Vec<Self>,
+    },
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Source(#[from] forge_syntax::source::SourceError),
+    #[error("{0}")]
+    Text(#[from] forge_spelling::TextError),
+    #[error("{0}")]
+    Clock(#[from] std::time::SystemTimeError),
+    #[error("{0}")]
+    TraceInstallation(#[from] tracing::subscriber::SetGlobalDefaultError),
+    #[error("{0}")]
+    Permit(#[from] tokio::sync::TryAcquireError),
     #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error("GitHub {service} worker failed during shutdown")]
+    GithubWorker {
+        service: &'static str,
+        #[source]
+        source: std::sync::Arc<tokio::task::JoinError>,
+    },
     #[error("{0}")]
     Elapsed(#[from] tokio::time::error::Elapsed),
     #[error("{0}")]
@@ -48,7 +86,28 @@ pub enum HostError {
     #[error("{0}")]
     SourceView(#[source] Box<forge_source_view::SourceViewError>),
     #[error("{0}")]
+    Issue(#[source] Box<forge_github_issues::error::IssueDocumentError>),
+    #[error("{0}")]
+    Notification(#[source] Box<forge_github_notifications::error::NotificationDocumentError>),
+    #[error("{0}")]
+    Review(#[source] Box<forge_github_review::error::ReviewDocumentError>),
+    #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),
+}
+
+fn additional_failures(errors: &[HostError]) -> String {
+    let mut message = String::new();
+    for error in errors {
+        message.push_str("\nAdditional failure: ");
+        message.push_str(&error.diagnostic_message());
+    }
+    message
+}
+
+impl From<forge_github::remote::RemoteFailure> for HostError {
+    fn from(source: forge_github::remote::RemoteFailure) -> Self {
+        forge_github::error::GithubError::from(source).into()
+    }
 }
 
 impl From<forge_git::GitError> for HostError {
@@ -79,12 +138,6 @@ impl From<forge_source_view::SourceViewError> for HostError {
     fn from(source: forge_source_view::SourceViewError) -> Self {
         Self::SourceView(Box::new(source))
     }
-    #[error("{0}")]
-    Issue(#[source] Box<forge_github_issues::error::IssueDocumentError>),
-    #[error("{0}")]
-    Notification(#[source] Box<forge_github_notifications::error::NotificationDocumentError>),
-    #[error("{0}")]
-    Review(#[source] Box<forge_github_review::error::ReviewDocumentError>),
 }
 
 impl From<forge_github_issues::error::IssueDocumentError> for HostError {
@@ -114,10 +167,52 @@ impl HostError {
         Self::Context { message: message.into(), source: Box::new(self) }
     }
 
+    /// Keep the primary failure and every independent failure from the same operation.
+    pub fn combine(primary: Self, secondary: Self) -> Self {
+        match primary {
+            Self::Combined { primary, secondary: mut prior } => {
+                prior.push(secondary);
+                Self::Combined { primary, secondary: prior }
+            }
+            primary => Self::Combined {
+                primary: Box::new(primary),
+                secondary: vec![secondary],
+            },
+        }
+    }
+
+    /// Combine every collected failure in occurrence order.
+    pub fn combine_all(mut failures: Vec<Self>) -> Option<Self> {
+        if failures.is_empty() {
+            return None;
+        }
+        let primary = failures.remove(0);
+        Some(failures.into_iter().fold(primary, Self::combine))
+    }
+
+    /// Render every branch of an aggregate for a final diagnostic boundary.
+    pub fn diagnostic_message(&self) -> String {
+        match self {
+            Self::Combined { primary, secondary } => {
+                let mut message = primary.diagnostic_message();
+                for error in secondary {
+                    message.push_str("\nAdditional failure: ");
+                    message.push_str(&error.diagnostic_message());
+                }
+                message
+            }
+            Self::Context { message, source } => {
+                format!("{message}: {}", source.diagnostic_message())
+            }
+            Self::Harness(error) => format!("{error:#}"),
+            _ => format!("{self:#}"),
+        }
+    }
+
     /// Get the classified failure beneath operation descriptions.
     pub fn kind(&self) -> &Self {
         let mut failure = self;
-        while let Self::Context { source, .. } = failure {
+        while let Self::Context { source, .. } | Self::Combined { primary: source, .. } = failure {
             failure = source;
         }
         failure
@@ -125,7 +220,7 @@ impl HostError {
 
     /// Take the classified failure when recovery needs its payload.
     pub fn into_kind(mut self) -> Self {
-        while let Self::Context { source, .. } = self {
+        while let Self::Context { source, .. } | Self::Combined { primary: source, .. } = self {
             self = *source;
         }
         self
@@ -196,3 +291,53 @@ macro_rules! ensure {
 }
 
 pub(crate) use {bail, ensure};
+
+#[cfg(test)]
+mod tests {
+    use super::HostError;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("primary cause")]
+    struct PrimaryCause;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("cleanup cause")]
+    struct CleanupCause;
+
+    #[test]
+    fn combined_failure_retains_typed_primary_and_secondary_causes() {
+        let primary = HostError::Diagram {
+            operation: "render",
+            source: Box::new(PrimaryCause),
+        };
+        let cleanup = HostError::Diagram {
+            operation: "close renderer",
+            source: Box::new(CleanupCause),
+        };
+        let combined = HostError::combine(primary, cleanup);
+
+        assert!(combined.diagnostic_message().contains("primary cause"));
+        assert!(combined.diagnostic_message().contains("cleanup cause"));
+        assert!(matches!(combined.kind(), HostError::Diagram { .. }));
+        let HostError::Combined { primary, secondary } = combined else {
+            unreachable!();
+        };
+        assert!(matches!(primary.as_ref(), HostError::Diagram { source, .. } if source.is::<PrimaryCause>()));
+        assert!(matches!(&secondary[..], [HostError::Diagram { source, .. }] if source.is::<CleanupCause>()));
+    }
+
+    #[test]
+    fn nested_context_keeps_combined_diagnostics() {
+        let error = HostError::combine(
+            HostError::Rejected("operation failed".into()),
+            HostError::Rejected("cleanup failed".into()),
+        )
+        .context("session shutdown");
+
+        assert_eq!(
+            error.diagnostic_message(),
+            "session shutdown: operation failed\nAdditional failure: cleanup failed"
+        );
+        assert!(matches!(error.kind(), HostError::Rejected(_)));
+    }
+}

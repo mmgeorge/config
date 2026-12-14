@@ -82,7 +82,7 @@ impl GenerationRuntimes {
         purpose: TextGeneration,
         input: &str,
         cancellation: crate::generation::CancellationToken,
-        request_id: Option<u64>,
+        _request_id: Option<u64>,
     ) -> Result<String> {
         let selection = GenerationSelection::new(config, workspace, purpose)?;
         let (runtime, prepared) = {
@@ -106,21 +106,17 @@ impl GenerationRuntimes {
                     return;
                 }
                 let mut state = self.state.lock().await;
-                if !state.closed && state.active.as_ref() == Some(&selection) && state.spare.is_none() {
-                    match runtime.prepare(&selection) {
-                        Ok(spare) => state.spare = Some(spare),
-                        Err(_) => {}
-                    }
-                }
+                if !state.closed && state.active.as_ref() == Some(&selection) && state.spare.is_none()
+                    && let Ok(spare) = runtime.prepare(&selection) { state.spare = Some(spare) }
             };
             let (result, ()) = tokio::join!(
-                prepared.submit(purpose.input(input), Some(cancellation.clone()), request_id),
+                prepared.submit(purpose.input(input), Some(cancellation.clone())),
                 refill,
             );
-            let result = result.with_context(|| {
+            
+            result.with_context(|| {
                 format!("{} {} generation failed", runtime.provider.descriptor().label, purpose.name())
-            });
-            result
+            })
         }
         .await
     }

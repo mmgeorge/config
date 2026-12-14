@@ -2,9 +2,9 @@ use super::CheckState;
 
 #[derive(Debug)]
 /// Retains a validated execution category across contextual error propagation.
-pub(crate) struct CheckFailure {
+pub struct CheckFailure {
     pub state: CheckState,
-    detail: crate::error::HarnessError,
+    detail: Box<crate::error::HarnessError>,
 }
 
 impl CheckFailure {
@@ -12,7 +12,7 @@ impl CheckFailure {
     pub fn classified(state: CheckState, detail: impl Into<crate::error::HarnessError>) -> crate::error::HarnessError {
         Self {
             state,
-            detail: detail.into(),
+            detail: Box::new(detail.into()),
         }
         .into()
     }
@@ -30,11 +30,15 @@ impl CheckFailure {
 
 impl std::fmt::Display for CheckFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{:#}", self.detail)
+        std::fmt::Display::fmt(&self.detail, formatter)
     }
 }
 
-impl std::error::Error for CheckFailure {}
+impl std::error::Error for CheckFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.detail.as_ref())
+    }
+}
 
 /// Preserve an assigned check failure state or classify the receiving boundary's fallback.
 pub(crate) fn classify(error: &crate::error::HarnessError, fallback: CheckState) -> CheckState {

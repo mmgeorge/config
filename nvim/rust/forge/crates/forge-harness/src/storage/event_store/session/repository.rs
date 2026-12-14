@@ -188,17 +188,17 @@ impl SqliteStore {
 
     /// Detect a completed native fork that inherited a provider turn.
     pub(crate) fn event_session_inherited_history(&self, id: &str) -> Result<bool> {
-        metadata::inherited_history(&self.connection, id)
+        metadata::inherited_history(&self.connection, id).map_err(crate::HarnessError::from)
     }
 
     /// Load the active task without decoding unrelated session metadata.
     pub(in crate::storage) fn event_session_task_load(&self, id: &str) -> Result<Option<Task>> {
-        forge_harness_storage::session::task(&self.connection, id)
+        forge_harness_storage::session::task(&self.connection, id).map_err(crate::HarnessError::from)
     }
 
     /// List tombstones for restart cleanup in stable identity order.
     pub(in crate::storage) fn event_session_tombstones(&self) -> Result<Vec<String>> {
-        metadata::tombstones(&self.connection)
+        metadata::tombstones(&self.connection).map_err(crate::HarnessError::from)
     }
 
     /// Acquire the runtime lock before opening its committed metadata and observations.
@@ -328,21 +328,21 @@ impl SqliteStore {
                 |transaction| {
                     let mut row =
                         session::get(transaction, id)?.context("session is unavailable")?;
-                    ensure!(
+                    forge_harness_storage::ensure!(
                         !matches!(&row.parent, SessionParent::Subagent(_)),
                         "subagent task names are fixed at admission"
                     );
-                    ensure!(
+                    forge_harness_storage::ensure!(
                         expected_name.is_none_or(|expected| expected == row.name),
                         "Session name changed during generation"
                     );
                     session::rename(transaction, id, name, now_ms)?;
                     row.name = name.to_owned();
                     row.updated_at_ms = row.updated_at_ms.max(now_ms);
-                    project(transaction, row, Some(client_id.to_owned()))
+                    project(transaction, row, Some(client_id.to_owned())).map_err(forge_harness_storage::StorageError::from)
                 },
                 |view| owner.publish_name(&view.name),
-            )
+            ).map_err(crate::HarnessError::from)
     }
 
     /// Update an automatically derived name only while its previous value is still eligible.
@@ -363,7 +363,7 @@ impl SqliteStore {
                     record::change_automatic_name(transaction, id, expected_name, name, now_ms)
                 },
                 |(stored_name, _)| owner.publish_name(stored_name),
-            )
+            ).map_err(crate::HarnessError::from)
     }
 
     /// Commit this session's once-per-turn automatic compaction guard before dispatch.
@@ -394,7 +394,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(id) {
             return Err(failure.into());
         }
-        metadata::save_resolved_model(&self.connection, id, model, now_ms)
+        metadata::save_resolved_model(&self.connection, id, model, now_ms).map_err(crate::HarnessError::from)
     }
 
     /// Commit the native capabilities confirmed by the session's provider.
@@ -409,7 +409,7 @@ impl SqliteStore {
         self.connection.writer(&self.data_root)?.commit_borrowed(
             crate::storage::writer::WriteScope::Session(id.to_owned()),
             |transaction| metadata::save_native_capabilities(transaction, id, capability, now_ms),
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Persist the session-owned label, approval timeout, and activity time after an exchange.
@@ -434,7 +434,7 @@ impl SqliteStore {
                     now_ms,
                 )
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Bind the first native conversation under the established runtime owner.
@@ -449,7 +449,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(id) {
             return Err(failure.into());
         }
-        metadata::bind_initial(&self.connection, id, native, now_ms)
+        metadata::bind_initial(&self.connection, id, native, now_ms).map_err(crate::HarnessError::from)
     }
 
     /// Commit configuration and its replay intent under live owner authority.
@@ -502,7 +502,7 @@ impl SqliteStore {
         workspace: &str,
     ) -> Result<std::collections::HashSet<String>> {
         let workspace = canonical_workspace(workspace);
-        metadata::fork_names(&self.connection, &workspace)
+        metadata::fork_names(&self.connection, &workspace).map_err(crate::HarnessError::from)
     }
 
     /// Admit a child from the current committed source boundary.
@@ -710,7 +710,7 @@ fn admit_session(transaction: &Connection, view: &HarnessSession) -> Result<()> 
             && view.aside.is_none(),
         "fork creation requires an admitted boundary"
     );
-    session::create(transaction, &row)
+    session::create(transaction, &row).map_err(crate::HarnessError::from)
 }
 
 fn save_owned(connection: &Connection, row: &SessionRow, view: &HarnessSession) -> Result<()> {
@@ -727,7 +727,7 @@ fn save_owned(connection: &Connection, row: &SessionRow, view: &HarnessSession) 
         &SessionSettings::from(view),
         view.provider_session_id.as_deref(),
         view.updated_at_ms,
-    )
+    ).map_err(crate::HarnessError::from)
 }
 
 fn canonical_workspace(path: &str) -> String {

@@ -127,10 +127,13 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
                     )
                     .await
             {
-                let _ = host
+                if let Err(cleanup) = host
                     .walkthrough
-                    .close_annotation(&parent, &annotation_document);
-                return Err(failure);
+                    .close_annotation(&parent, &annotation_document)
+                {
+                    return Err(crate::HostError::combine(failure.into(), cleanup.into()));
+                }
+                return Err(failure.into());
             }
             let source = match host
                 .sources
@@ -139,9 +142,12 @@ pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Respo
             {
                 Ok(source) => source,
                 Err(failure) => {
-                    host.walkthrough
-                        .close_annotation(&parent, &annotation_document)?;
-                    return Err(failure);
+                    if let Err(cleanup) = host.walkthrough
+                        .close_annotation(&parent, &annotation_document)
+                    {
+                        return Err(crate::HostError::combine(failure.into(), cleanup.into()));
+                    }
+                    return Err(failure.into());
                 }
             };
             Response::success(

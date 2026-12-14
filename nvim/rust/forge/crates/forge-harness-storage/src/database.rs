@@ -114,8 +114,8 @@ impl DerefMut for HistoryConnection {
 ///
 /// SQLite reports `SQLITE_BUSY` or `SQLITE_LOCKED` before a write transaction holds its lock or
 /// when its commit could not take it, and in both cases the transaction rolled back.
-pub fn storage_busy(error: &crate::StorageError) -> bool {
-    error.chain().any(|cause| {
+pub fn storage_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |cause| cause.source()).any(|cause| {
         cause
             .downcast_ref::<rusqlite::Error>()
             .and_then(rusqlite::Error::sqlite_error_code)
@@ -132,8 +132,8 @@ pub fn storage_busy(error: &crate::StorageError) -> bool {
 ///
 /// Trace records keep only allowlisted metadata, because error text can quote user content;
 /// this stable code still tells a reader why a commit failed.
-pub fn storage_cause(error: &crate::StorageError) -> Option<&'static str> {
-    error.chain().find_map(|cause| {
+pub fn storage_cause(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    std::iter::successors(Some(error), |cause| cause.source()).find_map(|cause| {
         if let Some(error) = cause.downcast_ref::<rusqlite::Error>() {
             return Some(match error.sqlite_error_code() {
                 Some(rusqlite::ErrorCode::DatabaseBusy) => "sqlite_busy",
@@ -156,10 +156,10 @@ pub fn storage_cause(error: &crate::StorageError) -> Option<&'static str> {
 /// Each attempt already waits up to the busy timeout inside SQLite before it reports contention,
 /// and the writes retried here begin immediate transactions, which never report a stale WAL
 /// snapshot at once, so the loop needs no pause of its own.
-pub fn retry_while_busy<Value>(
+pub fn retry_while_busy<Value, E: std::error::Error + 'static>(
     deadline: Option<std::time::Instant>,
-    mut attempt: impl FnMut() -> crate::Result<Value>,
-) -> crate::Result<Value> {
+    mut attempt: impl FnMut() -> Result<Value, E>,
+) -> Result<Value, E> {
     loop {
         match attempt() {
             Err(error)

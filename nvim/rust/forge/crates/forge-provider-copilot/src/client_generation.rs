@@ -198,7 +198,7 @@ impl ClientGeneration {
                     client
                         .stop()
                         .await
-                        .map_err(|error| Arc::new(super::error::shutdown_failure(&error)))
+                        .map_err(|error| Arc::new(super::error::shutdown_failure(error)))
                 }
             ));
         }

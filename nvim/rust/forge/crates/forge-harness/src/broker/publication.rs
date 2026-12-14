@@ -16,7 +16,7 @@ impl super::HarnessBroker {
         let transition = if let Some(document) = document {
             self.presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                 .complete_submission(&document, token, admitted)?
         } else {
             Some(SubmissionUpdate {
@@ -724,7 +724,7 @@ pub(super) fn project_change(
         broker
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))
     };
     match change {
         ExchangeChange::Unchanged => unreachable!("no-op handled by owner"),

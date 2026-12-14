@@ -1,12 +1,49 @@
 //! Failures at the Harness orchestration boundary.
 
+/// Parser diagnostics may include the native server configuration and credentials.
+#[derive(thiserror::Error)]
+pub enum NativeMcpError {
+    #[error("native MCP TOML is invalid at byte range {:?}", .0.span())]
+    Toml(#[source] toml::de::Error),
+    #[error("native MCP source must be JSON or TOML")]
+    Json(#[source] serde_json::Error),
+}
+
+impl std::fmt::Debug for NativeMcpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
+    /// Preserve errors crossing a component boundary without exposing the owning type.
+    External(#[source] Box<dyn std::error::Error + Send + Sync>),
+    ChannelClosed,
+    ProviderIdentity(#[from] forge_provider_api::IdentityError),
+    ProviderId(#[from] forge_provider_api::ProviderIdError),
+    TurnResult(#[from] forge_provider_api::TurnResultError),
+    UsageReport(#[from] forge_provider_api::UsageReportError),
+    SourceVersion(#[from] forge_syntax::source::SourceError),
+    Pool(#[from] forge_syntax::workers::PoolError),
     /// HEAD or the active branch changed while collecting generation inputs.
     ComparisonChanged,
+    /// A child completed but its provider could not confirm collection.
+    ChildShutdownUnconfirmed,
     /// The operation rejected its input or current state.
     Rejected(String),
+    /// The protected state cannot be used after its owner panicked.
+    Poisoned(&'static str),
+    /// Keep the original recovery decision and every independent later failure.
+    Combined {
+        source: Box<Self>,
+        secondary: Vec<Self>,
+    },
+    SyntaxError(#[from] forge_syntax::syntax::SyntaxError),
+    CheckpointFailure(#[from] forge_checkpoint::CheckpointFailure),
+    Settlement(#[source] Box<crate::provider::session_execution::SettlementError>),
+    ExecutionRegistry(#[source] Box<crate::provider::session_execution::RegistryError>),
     /// The operation failed with a more specific cause.
     Classified {
         classification: Box<Self>,
@@ -19,6 +56,7 @@ pub enum HarnessError {
     Io(#[from] std::io::Error),
     Json(#[from] serde_json::Error),
     Sqlite(#[from] rusqlite::Error),
+    Database(#[from] forge_harness_storage::database::DatabaseError),
     Join(#[from] tokio::task::JoinError),
     Elapsed(#[from] tokio::time::error::Elapsed),
     Yaml(#[from] serde_yaml_ng::Error),
@@ -40,11 +78,11 @@ pub enum HarnessError {
     SessionNotFound(#[from] crate::broker::SessionNotFound),
     TurnRetracted(#[from] crate::broker::TurnRetracted),
     CompactionEvidenceError(#[from] crate::broker::compaction::CompactionEvidenceError),
-    ToolTimeout(#[from] crate::provider::tool_timeout::ToolTimeout),
+    ToolTimeout(#[source] Box<crate::provider::tool_timeout::ToolTimeout>),
     SessionOwnerUnavailable(#[from] crate::session::SessionOwnerUnavailable),
     ExistingCompactionOwner(#[from] crate::storage::ExistingCompactionOwner),
     ProviderLifecycleFailure(#[source] Box<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>),
-    RepositoryAccessError(#[from] crate::workspace_lock::RepositoryAccessError),
+    RepositoryAccessError(#[source] Box<crate::workspace_lock::RepositoryAccessError>),
     WorkingDocumentChanged(#[from] crate::plan::WorkingDocumentChanged),
     StorageError(#[source] Box<forge_harness_storage::StorageError>),
     CommandFailure(#[source] Box<crate::exchange::command::CommandFailure>),
@@ -53,6 +91,11 @@ pub enum HarnessError {
     CommandJournalError(#[source] Box<crate::exchange::journal::CommandJournalError>),
     InputRejection(#[source] Box<crate::input::InputRejection>),
     CommandAnalysisError(#[from] forge_provider_api::permissions::CommandAnalysisError),
+    PermissionPattern(#[from] forge_shell::command::CommandTokenError),
+    LspTarget(#[from] forge_tools::lsp::request::TargetError),
+    PermissionPath(#[from] forge_permissions::directory::ResolvePathError),
+    PermissionDocument(#[from] forge_permissions::document::PermissionDocumentError),
+    NativeMcp(#[from] NativeMcpError),
     ObservationFailure(#[source] Box<forge_provider_api::lifecycle::ObservationFailure>),
     RuntimeVersionError(#[source] Box<forge_provider_api::version::RuntimeVersionError>),
     UnsupportedCapability(#[from] forge_provider_api::capability::UnsupportedCapability),
@@ -65,6 +108,7 @@ pub enum HarnessError {
     ContractError(#[from] forge_buffer::ContractError),
     InputTimeoutError(#[from] crate::session::InputTimeoutError),
     GitError(#[source] Box<forge_git::GitError>),
+    ReadAdmission(#[from] forge_git::read_pool::ReadAdmissionError),
     CheckpointError(#[source] Box<forge_checkpoint::CheckpointError>),
     ExchangeError(#[source] Box<forge_exchange::ExchangeError>),
     CheckError(#[source] Box<forge_checks::CheckError>),
@@ -85,12 +129,34 @@ impl std::fmt::Display for HarnessError {
         }
         match self {
             Self::ComparisonChanged => formatter.write_str("repository changed during commit comparison"),
+            Self::External(error) => std::fmt::Display::fmt(error, formatter),
+            Self::ChannelClosed => formatter.write_str("channel closed"),
+            Self::ChildShutdownUnconfirmed => formatter.write_str("Child provider shutdown failed"),
             Self::Rejected(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Poisoned(message) => formatter.write_str(message),
+            Self::Combined { source, secondary } => {
+                write!(formatter, "{source:#}")?;
+                for error in secondary {
+                    write!(formatter, "\n{error:#}")?;
+                }
+                Ok(())
+            }
+            Self::ProviderIdentity(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ProviderId(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::TurnResult(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::UsageReport(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::SourceVersion(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Pool(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::SyntaxError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::CheckpointFailure(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Settlement(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ExecutionRegistry(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Classified { classification, .. } => std::fmt::Display::fmt(classification, formatter),
             Self::Context { message, .. } => formatter.write_str(message),
             Self::Io(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Json(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Sqlite(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::Database(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Join(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Elapsed(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Yaml(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -125,6 +191,11 @@ impl std::fmt::Display for HarnessError {
             Self::CommandJournalError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::InputRejection(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::CommandAnalysisError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::PermissionPattern(cause) => write!(formatter, "invalid command permission pattern: {cause}"),
+            Self::LspTarget(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::PermissionPath(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::PermissionDocument(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::NativeMcp(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ObservationFailure(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::RuntimeVersionError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::UnsupportedCapability(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -137,6 +208,7 @@ impl std::fmt::Display for HarnessError {
             Self::ContractError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::InputTimeoutError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::GitError(cause) => std::fmt::Display::fmt(cause, formatter),
+            Self::ReadAdmission(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::CheckpointError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ExchangeError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::CheckError(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -152,9 +224,130 @@ impl std::fmt::Display for HarnessError {
     }
 }
 
+impl From<crate::provider::session_execution::SettlementError> for HarnessError {
+    fn from(source: crate::provider::session_execution::SettlementError) -> Self {
+        Self::Settlement(Box::new(source))
+    }
+}
+
+impl From<crate::provider::session_execution::RegistryError> for HarnessError {
+    fn from(source: crate::provider::session_execution::RegistryError) -> Self {
+        Self::ExecutionRegistry(Box::new(source))
+    }
+}
+
+// A failed send returns the undelivered command, which may own live resources.
+impl<T> From<tokio::sync::mpsc::error::SendError<T>> for HarnessError {
+    fn from(_: tokio::sync::mpsc::error::SendError<T>) -> Self {
+        Self::ChannelClosed
+    }
+}
+
+macro_rules! external_sources {
+    ($($source:ty),+ $(,)?) => {
+        $(impl From<$source> for HarnessError {
+            fn from(error: $source) -> Self {
+                Self::External(Box::new(error))
+            }
+        })+
+    };
+}
+
+external_sources!(
+    tokio::sync::mpsc::error::TryRecvError,
+    tokio::sync::oneshot::error::TryRecvError,
+    forge_provider_api::session::BindingIdError,
+    crate::command::ExecutionClosed,
+    crate::plan::question_answer::PlanQuestionAnswerError,
+    forge_provider_api::CheckpointIdError,
+    forge_provider_api::access::AccessPolicyError,
+    forge_provider_api::model::AccessCapabilityError,
+    forge_provider_api::McpToolNameError,
+    forge_provider_api::ProviderSessionIdError,
+    forge_exchange::approval::ApprovalChoiceError,
+    forge_exchange::input::InputMessageError,
+    std::env::VarError,
+    std::path::StripPrefixError,
+    std::array::TryFromSliceError,
+    crate::input::InputAuthorityError,
+    crate::exchange::command::SettingsPatchError,
+    crate::question::QuestionCreationReplayError,
+    crate::question::QuestionWaitError,
+    tokio::sync::watch::error::RecvError,
+    tokio::sync::AcquireError,
+    tokio::sync::TryAcquireError,
+    tokio::sync::TryLockError,
+    std::fs::TryLockError,
+    std::time::SystemTimeError,
+    serde::de::value::Error,
+    hex::FromHexError,
+    forge_provider_api::service_tier::ServiceTierError,
+    forge_provider_api::registry::ProviderResolutionError,
+    forge_provider_api::agent::AgentIdError,
+    forge_provider_api::control::InvalidToolCallId,
+    forge_provider_api::diagnostic::SanitizedMessageError,
+    forge_provider_api::testing::TestHoldIdError,
+    forge_provider_api::lifecycle::LifecycleError,
+    forge_exchange::input::EmptyIdentity,
+    forge_exchange::checks::CheckOwnerFailure<HarnessError>,
+    forge_checks::adapter::AdapterError,
+    forge_diff::engine::EngineError,
+    forge_diff::patch::PatchParseError,
+    forge_diff_view::code::CodeDecorationError,
+    forge_diff_view::saved_projection::SavedDiffProjectionError,
+    forge_tools::lsp::request::WorkspaceSelectionError,
+    forge_tools::ArgumentError,
+    crate::tools::ToolError,
+    crate::provider::session_execution::CleanupError,
+    crate::provider::session_execution::RetainedCleanupFailure,
+    crate::settings::ModelSelectionError,
+    crate::agent::ObservedAgentError,
+);
+
+impl From<crate::workspace_lock::RepositoryAccessError> for HarnessError {
+    fn from(source: crate::workspace_lock::RepositoryAccessError) -> Self {
+        Self::RepositoryAccessError(Box::new(source))
+    }
+}
+
+impl From<HarnessError> for forge_exchange::ExchangeError {
+    fn from(source: HarnessError) -> Self {
+        Self::Callback(Box::new(source))
+    }
+}
+
+impl From<HarnessError> for forge_plan_review::PlanReviewError {
+    fn from(source: HarnessError) -> Self {
+        Self::Callback(Box::new(source))
+    }
+}
+
+impl From<HarnessError> for forge_transcript::TranscriptError {
+    fn from(source: HarnessError) -> Self {
+        Self::Callback(Box::new(source))
+    }
+}
+
+// Preserve callback classifications on the round trip through the writer.
+impl From<HarnessError> for forge_harness_storage::StorageError {
+    fn from(error: HarnessError) -> Self {
+        match error {
+            HarnessError::StorageError(error) => *error,
+            other => Self::Owner(Box::new(other)),
+        }
+    }
+}
+
 impl From<forge_harness_storage::StorageError> for HarnessError {
     fn from(source: forge_harness_storage::StorageError) -> Self {
-        Self::StorageError(Box::new(source))
+        use forge_harness_storage::StorageError;
+        match source {
+            StorageError::Owner(source) => match source.downcast::<Self>() {
+                Ok(error) => *error,
+                Err(source) => Self::StorageError(Box::new(StorageError::Owner(source))),
+            },
+            other => Self::StorageError(Box::new(other)),
+        }
     }
 }
 
@@ -220,7 +413,13 @@ impl From<forge_checkpoint::CheckpointError> for HarnessError {
 
 impl From<forge_exchange::ExchangeError> for HarnessError {
     fn from(source: forge_exchange::ExchangeError) -> Self {
-        Self::ExchangeError(Box::new(source))
+        match source {
+            forge_exchange::ExchangeError::Callback(error) => match error.downcast::<Self>() {
+                Ok(error) => *error,
+                Err(error) => Self::External(error),
+            },
+            other => Self::ExchangeError(Box::new(other)),
+        }
     }
 }
 
@@ -232,13 +431,22 @@ impl From<forge_checks::CheckError> for HarnessError {
 
 impl From<forge_plan::PlanError> for HarnessError {
     fn from(source: forge_plan::PlanError) -> Self {
-        Self::PlanError(Box::new(source))
+        match source {
+            forge_plan::PlanError::Timeout(timeout) => Self::ResolutionTimeout(timeout),
+            error => Self::PlanError(Box::new(error)),
+        }
     }
 }
 
 impl From<forge_plan_review::PlanReviewError> for HarnessError {
     fn from(source: forge_plan_review::PlanReviewError) -> Self {
-        Self::PlanReviewError(Box::new(source))
+        match source {
+            forge_plan_review::PlanReviewError::Callback(error) => match error.downcast::<Self>() {
+                Ok(error) => *error,
+                Err(error) => Self::External(error),
+            },
+            other => Self::PlanReviewError(Box::new(other)),
+        }
     }
 }
 
@@ -250,7 +458,13 @@ impl From<forge_session_view::SessionViewError> for HarnessError {
 
 impl From<forge_transcript::TranscriptError> for HarnessError {
     fn from(source: forge_transcript::TranscriptError) -> Self {
-        Self::TranscriptError(Box::new(source))
+        match source {
+            forge_transcript::TranscriptError::Callback(error) => match error.downcast::<Self>() {
+                Ok(error) => *error,
+                Err(error) => Self::External(error),
+            },
+            other => Self::TranscriptError(Box::new(other)),
+        }
     }
 }
 
@@ -262,6 +476,12 @@ impl From<crate::broker::ForegroundFailureContext> for HarnessError {
 
 /// Use the boundary error unless the operation has a narrower failure contract.
 pub type Result<T, E = HarnessError> = std::result::Result<T, E>;
+
+impl From<crate::provider::tool_timeout::ToolTimeout> for HarnessError {
+    fn from(error: crate::provider::tool_timeout::ToolTimeout) -> Self {
+        Self::ToolTimeout(Box::new(error))
+    }
+}
 
 impl From<String> for HarnessError {
     fn from(message: String) -> Self {
@@ -276,6 +496,14 @@ impl From<&str> for HarnessError {
 }
 
 impl HarnessError {
+    /// Report all completed operations in order, keeping the first failure primary.
+    pub(crate) fn collect_failures(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
+        results.into_iter()
+            .filter_map(Result::err)
+            .reduce(Self::with_secondary)
+            .map_or(Ok(()), Err)
+    }
+
     /// Attach diagnostic context without changing the recovery decision.
     pub fn context(self, message: impl Into<HarnessError>) -> Self {
         let source = Box::new(self);
@@ -285,10 +513,33 @@ impl HarnessError {
         }
     }
 
+    /// Append an independent failure without changing the original classification.
+    pub fn with_secondary(self, secondary: impl Into<Self>) -> Self {
+        let additional = secondary.into();
+        match self {
+            Self::Combined { source, mut secondary } => {
+                secondary.push(additional);
+                Self::Combined { source, secondary }
+            }
+            primary => Self::Combined {
+                source: Box::new(primary),
+                secondary: vec![additional],
+            },
+        }
+    }
+
+    /// Retain a cleanup fault when recovering from a failed operation.
+    pub(crate) fn after_cleanup<E: Into<Self>>(self, cleanup: Result<(), E>) -> Self {
+        match cleanup {
+            Ok(()) => self,
+            Err(error) => self.with_secondary(error.into().context("cleanup failed")),
+        }
+    }
+
     /// Get the classified failure beneath operation descriptions.
     pub fn kind(&self) -> &Self {
         let mut failure = self;
-        while let Self::Context { source, .. } = failure {
+        while let Self::Context { source, .. } | Self::Combined { source, .. } = failure {
             failure = source;
         }
         if let Self::Classified { classification, .. } = failure {
@@ -310,11 +561,20 @@ impl HarnessError {
 
     /// Render safe causes once and report whether a provider diagnostic supplied the last cause.
     pub(crate) fn diagnostic(&self) -> (String, bool) {
+        Self::render_diagnostic(self)
+    }
+
+    /// Render the public chain, stopping before private adapter evidence.
+    pub(crate) fn render_diagnostic(error: &(dyn std::error::Error + 'static)) -> (String, bool) {
         use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
         use forge_provider_api::ProviderError;
 
         let mut message = String::new();
-        for cause in self.chain() {
+        for cause in std::iter::successors(Some(error), |cause| cause.source()) {
+            // A boxed source can appear as the box itself in the standard error chain.
+            // Inspect its owner before following a provider's private source.
+            let harness = cause.downcast_ref::<Self>()
+                .or_else(|| cause.downcast_ref::<Box<Self>>().map(Box::as_ref));
             let detail = cause.to_string();
             if !detail.is_empty()
                 && message != detail
@@ -326,8 +586,19 @@ impl HarnessError {
                 message.push_str(&detail);
             }
 
-            // These provider errors format their complete safe diagnostic themselves.
-            if cause.is::<ProviderError>()
+            if let Some(Self::Combined { source, .. }) = harness {
+                return (message, source.diagnostic().1);
+            }
+            // Stop before private parser input and provider payloads.
+            if cause.is::<NativeMcpError>() {
+                return (message, false);
+            }
+            if matches!(harness, Some(Self::ProviderError(_) | Self::ObservationFailure(_) | Self::ForegroundFailureContext(_)))
+                || cause.is::<ProviderError>()
+                || cause.is::<Box<ProviderError>>()
+                || cause.is::<Box<forge_provider_api::lifecycle::ObservationFailure>>()
+                || cause.is::<forge_provider_api::lifecycle::ObservationFailure>()
+                || cause.is::<forge_provider_api::events::EventDeliveryError>()
                 || cause.is::<crate::broker::ForegroundFailureContext>()
                 || matches!(
                     cause.downcast_ref::<ProviderLifecycleFailure>(),
@@ -343,6 +614,17 @@ impl HarnessError {
     /// Visit diagnostic sources in order from the failed operation to its cause.
     pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
         std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| error.source())
+    }
+}
+
+impl From<forge_permissions::matcher::PermissionEvaluationError> for HarnessError {
+    fn from(error: forge_permissions::matcher::PermissionEvaluationError) -> Self {
+        use forge_permissions::matcher::PermissionEvaluationError;
+        match error {
+            PermissionEvaluationError::Command(error) => error.into(),
+            PermissionEvaluationError::Pattern(error) => error.into(),
+            PermissionEvaluationError::Path(error) => error.into(),
+        }
     }
 }
 

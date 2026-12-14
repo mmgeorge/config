@@ -155,7 +155,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&prior.session_id, &prior.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         self.reconcile_artifact_locked(prior)?;
         crate::error::ensure!(
             self.read_working_document(&prior.session_id, &prior.id)? == *expected,
@@ -204,7 +204,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&prior.session_id, &prior.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         self.reconcile_artifact_locked(prior)?;
         let checksum = forge_plan::digest_serialized(&reviewed.document)?;
         let captured = self.capture_review_source(&prior.session_id, &prior.id, None, &checksum)?;
@@ -266,7 +266,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&prior.session_id, &prior.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         self.reconcile_artifact_locked(prior)?;
         let checksum = forge_plan::digest_serialized(&reviewed.document)?;
         let current = self.capture_review_source(&prior.session_id, &prior.id, None, &checksum)?;
@@ -366,7 +366,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&target.session_id, &target.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         self.claim_plan_artifacts_locked(target)
     }
 
@@ -404,7 +404,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&target.session_id, &target.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         self.seal_plan_artifacts_locked(target)
     }
 
@@ -463,7 +463,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&committed.session_id, &committed.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         self.reconcile_artifact_locked(committed)
     }
 

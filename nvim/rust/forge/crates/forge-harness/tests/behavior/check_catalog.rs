@@ -25,7 +25,7 @@ fn cargo_checks_admit_package_scope_without_widening_file_requests() -> Result<(
                 select,
             };
             definition.validate_invocation(&invocation)?;
-            RunRequest::from(invocation).selections(&checks.config, &ChangeInventory::Untracked)
+            RunRequest::from(invocation).selections(&checks.config, &ChangeInventory::Untracked).map_err(Into::into)
         };
         let package = Selector::Package {
             package: "forge-checks".into(),

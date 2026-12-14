@@ -94,7 +94,7 @@ impl CheckpointCapture {
                 self.check(&cancellation)?;
                 Ok(record)
             });
-        self.admission
+        let completion = self.admission
             .guard
             .take()
             .context("checkpoint capture lost admission")?
@@ -102,8 +102,10 @@ impl CheckpointCapture {
                 OperationCompletion::Completed
             } else {
                 OperationCompletion::Failed
-            })?;
-        Ok((result?, self))
+            })
+            .map_err(crate::CheckpointError::from);
+        let secondary = completion.err().into_iter().collect();
+        crate::CheckpointError::combine(result, secondary).map(|record| (record, self))
     }
 
     fn check(&self, cancellation: &ReadCancellation) -> Result<()> {
@@ -203,14 +205,19 @@ impl GitCheckpoint {
                 })?;
                 Ok(journal)
             })();
-            let _ = repository.invalidate();
+            let mut secondary = Vec::new();
+            if let Err(error) = repository.invalidate() {
+                secondary.push(crate::CheckpointError::from(error).context("invalidate restored repository"));
+            }
             let completion = admission.guard.take().unwrap().finish(if result.is_ok() {
                 OperationCompletion::Completed
             } else {
                 OperationCompletion::Uncertain
             });
-            completion?;
-            result
+            if let Err(error) = completion {
+                secondary.push(crate::CheckpointError::from(error).context("settle restore receipt"));
+            }
+            crate::CheckpointError::combine(result, secondary)
         })
         .await
         .context("restore worker failed")?;
@@ -318,7 +325,7 @@ impl GitCheckpoint {
         let previous = self
             .cache
             .lock()
-            .map_err(|_| crate::error::rejected!("checkpoint cache poisoned"))?
+            .map_err(|_| crate::CheckpointError::CachePoisoned)?
             .clone();
         if let Some(previous) = &previous
             && previous.complete
@@ -574,7 +581,7 @@ impl GitCheckpoint {
         *self
             .cache
             .lock()
-            .map_err(|_| crate::error::rejected!("checkpoint cache poisoned"))? = Some(Arc::new(cached));
+            .map_err(|_| crate::CheckpointError::CachePoisoned)? = Some(Arc::new(cached));
         Ok(record)
     }
 }
@@ -703,7 +710,9 @@ async fn checkpoint_diff_matching(
                 priority: WorkPriority::Foreground,
             })
             .await
-            .map_err(|error| crate::error::rejected!("checkpoint comparison failed: {error:?}"))?;
+            .map_err(|error| {
+                crate::CheckpointError::external("compare checkpoint sources", error)
+            })?;
         let before_header = if before_id.is_some() {
             before_name.as_str()
         } else {
@@ -765,8 +774,8 @@ async fn checkpoint_source(
                     (Err(SourceError::Binary), _) | (_, Err(SourceError::Binary)) => {
                         Ok(CheckpointSource::Binary)
                     }
-                    (Err(SourceError::UnsupportedEncoding), _)
-                    | (_, Err(SourceError::UnsupportedEncoding)) => {
+                    (Err(SourceError::UnsupportedEncoding(_)), _)
+                    | (_, Err(SourceError::UnsupportedEncoding(_))) => {
                         Ok(CheckpointSource::UnsupportedEncoding)
                     }
                     (Err(error), _) | (_, Err(error)) => Err(error.into()),

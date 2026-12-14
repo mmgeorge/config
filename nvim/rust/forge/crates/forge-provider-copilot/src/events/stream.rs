@@ -127,16 +127,21 @@ impl SessionEventStream {
                                     return Ok(());
                                 }
                             }
-                            let failure = match error.kind() {
-                                RecvErrorKind::Lagged(_) => {
-                                    forge_provider_api::lifecycle::ObservationFailure::Overflow
-                                }
-                                RecvErrorKind::Closed => {
-                                    forge_provider_api::lifecycle::ObservationFailure::Disconnected
-                                }
-                                _ => forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                            let (failure, diagnostic) = match error.kind() {
+                                RecvErrorKind::Lagged(_) => (
+                                    forge_provider_api::lifecycle::ObservationFailure::Overflow,
+                                    "Copilot event subscription overflowed",
+                                ),
+                                RecvErrorKind::Closed => (
+                                    forge_provider_api::lifecycle::ObservationFailure::Disconnected,
+                                    "Copilot event subscription closed unexpectedly",
+                                ),
+                                _ => (
+                                    forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                                    "Copilot event subscription failed",
+                                ),
                             };
-                            return Err(failure);
+                            return Err(failure.with_cause(diagnostic, error));
                         }
                     };
                     tracing::trace!(

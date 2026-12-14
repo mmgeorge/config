@@ -67,7 +67,7 @@ impl OwnerServices {
             let patch = self
                 .presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
                 .refresh_settled_task_notice_exchanges(&store, &exchange_ids)?;
             if !patch.is_empty() {
                 self.publications.publish_batch(vec![

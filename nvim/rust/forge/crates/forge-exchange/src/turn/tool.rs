@@ -358,7 +358,7 @@ impl ToolMetadataChange {
 
 /// Validate persisted identities and native outcomes before restoring a tool owner.
 #[derive(Debug, thiserror::Error)]
-enum ToolStoreLoadError {
+pub enum ToolStoreLoadError {
     #[error("tool store contains duplicate, missing, or conflicting item identities")]
     Identity,
     #[error("tool store changes an item's original normalized turn owner")]

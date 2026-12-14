@@ -76,11 +76,15 @@ const RECOGNIZED_KINDS: &[&str] = &[
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FrameDecodeError {
     #[error("stdout line is not JSON")]
-    NotJson,
+    NotJson(#[source] serde_json::Error),
     #[error("stdout frame has no type")]
-    MissingType,
+    MissingType(#[source] serde_json::Error),
     #[error("stdout frame `{kind}` has an invalid payload")]
-    InvalidPayload { kind: String },
+    InvalidPayload {
+        kind: String,
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
 impl StdoutFrame {
@@ -88,12 +92,15 @@ impl StdoutFrame {
     pub(crate) fn decode(line: &str) -> Result<Self, FrameDecodeError> {
         let super::TypeTag { kind } = serde_json::from_str(line).map_err(|error| {
             if error.is_data() {
-                FrameDecodeError::MissingType
+                FrameDecodeError::MissingType(error)
             } else {
-                FrameDecodeError::NotJson
+                FrameDecodeError::NotJson(error)
             }
         })?;
-        let invalid = |_| FrameDecodeError::InvalidPayload { kind: kind.clone() };
+        let invalid = |source| FrameDecodeError::InvalidPayload {
+            kind: kind.clone(),
+            source,
+        };
         Ok(match kind.as_str() {
             "assistant" => Self::Assistant(serde_json::from_str(line).map_err(invalid)?),
             "user" => Self::User(serde_json::from_str(line).map_err(invalid)?),
@@ -683,4 +690,24 @@ pub(crate) struct NotificationFrame {
     pub text: String,
     #[serde(default)]
     pub priority: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StdoutFrame;
+
+    #[test]
+    fn invalid_payload_keeps_json_source_without_echoing_frame_contents() {
+        let error = StdoutFrame::decode(r#"{"type":"assistant","secretMarker":"value"}"#)
+            .unwrap_err();
+
+        assert!(!error.to_string().contains("secretMarker"));
+        let mut source = std::error::Error::source(&error);
+        let mut retained_json_error = false;
+        while let Some(error) = source {
+            retained_json_error |= error.is::<serde_json::Error>();
+            source = error.source();
+        }
+        assert!(retained_json_error);
+    }
 }

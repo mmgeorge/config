@@ -146,9 +146,7 @@ impl IssueStore {
 
     fn validate_snapshot_output(&self, output: &Path) -> Result<()> {
         if output.exists() && fs::canonicalize(output)? == fs::canonicalize(&self.database_path)? {
-            return Err(GithubError::Invalid(format!(
-                "issue snapshot output must not replace its database"
-            )));
+            return Err(GithubError::Invalid("issue snapshot output must not replace its database".to_string()));
         }
         Ok(())
     }

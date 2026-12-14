@@ -86,7 +86,7 @@ pub(in crate::checks) async fn execute_with_before(
             crate::checks::invocation::display(program, args)
         );
         let directory = super::confined(context.adapter.workspace, directory, false)
-            .map_err(|error| AdapterError::Selection(format!("{label}: {error:#}")))?;
+            .map_err(|error| AdapterError::selection_source(label.clone(), error))?;
         processes.log_append(&format!("{label}\n"));
         context.setup.send_replace(Some(label.clone()));
         let result = context
@@ -284,7 +284,7 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                             Selector::All | Selector::Case(super::CaseAddress::Ids { .. }) => None,
                             Selector::File { path } => Some(
                                 super::confined(context.adapter.workspace, path, true).map_err(
-                                    |error| AdapterError::Selection(format!("{error:#}")),
+                                    |error| AdapterError::selection_source(path.clone(), error),
                                 )?,
                             ),
                             Selector::Package { .. }
@@ -335,11 +335,13 @@ fn outcome(result: Result<RunExit, AdapterError>) -> Result<Outcome, AdapterErro
         Err(error @ (AdapterError::Launch(_) | AdapterError::ToolLaunch { .. })) => {
             Outcome::LaunchFailed(error.to_string())
         }
-        Err(error @ (AdapterError::Storage(_) | AdapterError::Process(_))) => return Err(error),
+        Err(error @ (AdapterError::Storage(_) | AdapterError::Process(_) | AdapterError::Source { .. } | AdapterError::Combined { .. })) => return Err(error),
         Err(
             error @ (AdapterError::Unsupported(_)
             | AdapterError::Protocol(_)
+            | AdapterError::ProtocolSource { .. }
             | AdapterError::Selection(_)
+            | AdapterError::SelectionSource { .. }
             | AdapterError::Command { .. }),
         ) => Outcome::RunnerFailed(error),
     })

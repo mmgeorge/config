@@ -98,11 +98,11 @@ impl CopilotProvider {
             state
                 .turn
                 .register_input(&request.scope, input)
-                .map_err(|_| {
+                .map_err(|error| {
                     failure(
                         ProviderOperation::TurnSteer,
                         ProviderFailureKind::WrongInvocation,
-                    )
+                    ).with_source(error)
                 })?;
         }
         let callbacks = state

@@ -49,7 +49,6 @@ pub(crate) struct PreparedGeneration {
 
 struct GenerationInput {
     text: String,
-    request_id: Option<u64>,
     cancellation: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -69,7 +68,6 @@ impl PreparedGeneration {
         mut self,
         input: String,
         cancellation: Option<tokio_util::sync::CancellationToken>,
-        request_id: Option<u64>,
     ) -> Result<String, ProviderError> {
         if cancellation
             .as_ref()
@@ -86,7 +84,6 @@ impl PreparedGeneration {
             .expect("sole generation input")
             .send(GenerationInput {
                 text: input,
-                request_id,
                 cancellation: cancellation.clone(),
             });
         let mut result = self.result.take().expect("sole generation result");
@@ -139,7 +136,7 @@ impl TextGenerationJobs {
             request,
             request_cancellation.is_some(),
         )?
-        .submit(input, request_cancellation, None)
+        .submit(input, request_cancellation)
         .await
     }
 
@@ -377,10 +374,6 @@ impl api::ProviderHostEffects for IsolatedCallbacks {
 }
 
 /// Open temporary history, collect normalized final text, validate it, and always close.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the entry point takes separate provider, cancellation, and delivery capabilities"
-)]
 async fn generate(
     provider: Arc<dyn api::provider::Provider>,
     access: api::access::AccessPolicy,

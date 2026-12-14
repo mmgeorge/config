@@ -113,6 +113,9 @@ pub enum InputMessageError {
     MissingReason,
     #[error("input submission identity is invalid")]
     InvalidReceipt,
+        /// The submission identity parser rejected the supplied value.
+        #[error("input submission identity is invalid")]
+        InvalidReceiptCause(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("input reservation identity is empty")]
     InvalidReservation,
     #[error("input delivery contains fields belonging to another phase")]
@@ -431,7 +434,9 @@ impl InputMessage {
         } else {
             let submission = match submission {
                 Some(id) => Some(
-                    SubmissionId::try_from(id).map_err(|_| InputMessageError::InvalidReceipt)?,
+                        SubmissionId::try_from(id).map_err(|error| {
+                            InputMessageError::InvalidReceiptCause(Box::new(error))
+                        })?,
                 ),
                 None => self.submission().cloned(),
             };
@@ -478,7 +483,7 @@ impl TryFrom<InputRecord> for InputMessage {
         let submission = submission_id
             .map(SubmissionId::try_from)
             .transpose()
-            .map_err(|_| InputMessageError::InvalidReceipt)?;
+                .map_err(|error| InputMessageError::InvalidReceiptCause(Box::new(error)))?;
         let state = DeliveryState::validate(delivery, route, reservation, submission, error)?;
         Ok(Self {
             id,

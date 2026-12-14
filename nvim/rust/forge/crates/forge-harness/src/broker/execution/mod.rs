@@ -19,7 +19,6 @@ pub(crate) use admission::ForegroundAdmission;
 pub(crate) use failure::ForegroundFailureContext;
 pub(crate) use foreground::{
     DispatchStage, ForegroundTransaction, OwnedForegroundTransaction, TurnTransaction,
-    TurnWaitDetails,
 };
 pub(crate) use plan_effect::{CommittedPlanSubmission, PlanQuestionResult, PlanSubmissionResult};
 pub(crate) use settlement::ForegroundFinalization;

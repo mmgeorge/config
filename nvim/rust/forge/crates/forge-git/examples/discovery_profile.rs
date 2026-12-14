@@ -1,18 +1,18 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::error::{Context, Result, ensure};
+use forge_git::error::{Context, Result};
 
 fn main() -> Result<()> {
     let mut arguments = std::env::args_os().skip(1);
     let path = PathBuf::from(arguments.next().context("expected repository path")?);
     let mode = arguments.next();
-    ensure!(
-        mode.as_deref()
-            .is_none_or(|value| value == "--isolate-system-prefix")
-            && arguments.next().is_none(),
-        "usage: discovery_profile <repository> [--isolate-system-prefix]"
-    );
+    if mode.as_deref().is_some_and(|value| value != "--isolate-system-prefix")
+        || arguments.next().is_some() {
+        return Err(forge_git::GitError::Rejected(
+            "usage: discovery_profile <repository> [--isolate-system-prefix]".into(),
+        ));
+    }
     let isolate_system_prefix = mode.is_some();
     if isolate_system_prefix {
         let started = Instant::now();

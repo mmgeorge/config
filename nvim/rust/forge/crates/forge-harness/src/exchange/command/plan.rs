@@ -14,7 +14,7 @@ use crate::{
 /// Select one saved plan at the exact document, model, user, and review revision observed by its caller.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "RawPlanSelection")]
-pub(crate) struct PlanSelection {
+pub struct PlanSelection {
     id: PlanId,
     session_id: String,
     document_version: u64,

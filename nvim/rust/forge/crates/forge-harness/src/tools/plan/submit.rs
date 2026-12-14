@@ -9,7 +9,7 @@ pub(super) use forge_tools::plan::SUBMIT as NAME;
 /// Execute plan_submit within the current turn authority.
 pub(super) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,
-    invocation: crate::tools::ControlToolInvocation,
+    _invocation: crate::tools::ControlToolInvocation,
     output: crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
     let deadline = ResolutionDeadline::new(LIMIT);
@@ -269,11 +269,11 @@ async fn refresh_baselines(
     let deadline = ResolutionDeadline::new(remaining);
     let scope = authoring.clone();
     let (document, changes) = deadline
-        .process(move || {
+        .process(move || -> crate::error::Result<_> {
             let design = document
                 .design
                 .as_ref()
-                .ok_or_else(|| crate::error::HarnessError::Rejected(format!("missing declaration design")))?;
+                .ok_or_else(|| crate::error::HarnessError::Rejected("missing declaration design".to_owned()))?;
             let changes = scope.baseline_changes(design, &paths)?;
             Ok((document, changes))
         })

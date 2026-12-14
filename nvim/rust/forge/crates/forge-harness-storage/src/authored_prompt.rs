@@ -23,7 +23,7 @@ pub fn insert(
         .attachments
         .iter()
         .map(|path| InputAttachment::select(workspace, path))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     let id = PromptId::new(transaction.query_row(
         "INSERT INTO prompt (session_id, recall_eligible) VALUES (?1, 1) RETURNING id",
         [session_id],
@@ -85,7 +85,7 @@ fn read_draft(snapshot: &Connection, id: PromptId) -> Result<PromptDraft> {
         .prepare_cached("SELECT path FROM attachment WHERE prompt_id = ?1 ORDER BY ordinal")?;
     let attachments = statement
         .query_map([id.get()], |row| row.get::<_, String>(0))?
-        .map(|row| InputAttachment::try_from(PathBuf::from(row?)).map(PathBuf::from))
+        .map(|row| Ok(PathBuf::from(InputAttachment::try_from(PathBuf::from(row?))?)))
         .collect::<Result<Vec<_>>>()?;
     Ok(PromptDraft { text, attachments })
 }

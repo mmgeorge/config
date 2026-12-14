@@ -137,8 +137,8 @@ impl HarnessBroker {
                     signal = dispatch.next() => (signal.unwrap_or_else(ForegroundSignal::EffectFailed), false),
                     result = jobs.join_next(), if !jobs.is_empty() => match result {
                         Some(Ok((publication, result))) => (result.unwrap_or_else(ForegroundSignal::EffectFailed), publication),
-                        Some(Err(error)) => (ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground effect task failed: {error}"))), false),
-                        None => (ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground effect task disappeared"))), false),
+                        Some(Err(error)) => (ForegroundSignal::EffectFailed(crate::HarnessError::from(error).context("foreground effect task failed")), false),
+                        None => (ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected("foreground effect task disappeared".to_owned())), false),
                     }
                 }
             };
@@ -259,6 +259,6 @@ async fn local_foreground_job(
     let result = std::panic::AssertUnwindSafe(job.run()).catch_unwind().await;
     (
         publication,
-        result.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected(format!("foreground effect panicked")))),
+        result.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected("foreground effect panicked".to_owned()))),
     )
 }

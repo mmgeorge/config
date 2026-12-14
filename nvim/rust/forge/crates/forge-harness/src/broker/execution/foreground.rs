@@ -1,6 +1,5 @@
 //! Own the foreground request phase and poll its resident transaction.
 
-use super::admission::AdmissionPhase;
 use crate::broker::*;
 
 /// Describe how far a turn's provider send has progressed, for owners that must not stop it mid-send.
@@ -67,49 +66,6 @@ impl TurnTransaction {
             .map(|staged| &staged.submission)
     }
 
-    /// Capture the current wait using only state owned by the exchange driver.
-    pub(crate) fn wait_details(&self) -> TurnWaitDetails {
-        match self {
-            Self::Admitting(admission) => {
-                let staged = admission.staged_interaction.as_ref();
-                TurnWaitDetails {
-                    exchange_id: staged.map(|staged| staged.exchange.id.clone()),
-                    admission_phase: Some(admission.phase()),
-                    collection_requested: admission.owner_collection_requested(),
-                    ..TurnWaitDetails::default()
-                }
-            }
-            Self::Running { transaction, .. } | Self::Finalizing { transaction, .. } => {
-                // Describe the turn this foreground is running. An earlier completed turn of the
-                // same exchange says nothing about whether the pending one has finished.
-                let pending = &transaction.state.scope.turn_id;
-                TurnWaitDetails {
-                    exchange_id: Some(transaction.state.interaction.record().id.clone()),
-                    turn_id: Some(pending.clone()),
-                    finalization_phase: transaction.finalization.as_ref().map(|work| work.phase()),
-                    native_open: transaction.native_open,
-                    native_completion_observed: transaction
-                        .state
-                        .interaction
-                        .record()
-                        .turn
-                        .iter()
-                        .any(|turn| {
-                            turn.provider().scope.turn_id == *pending && turn.completed().is_some()
-                        }),
-                    native_result_parked: transaction.native_ready_parked
-                        || transaction.native_ready_awaits_children,
-                    collection_requested: transaction.collection.is_some(),
-                    pending_observations: transaction.pending_session_observations.len(),
-                    observation_publication_in_flight: transaction
-                        .observation_publication_in_flight,
-                    ..TurnWaitDetails::default()
-                }
-            }
-            Self::Done(_) | Self::Transitioning => TurnWaitDetails::default(),
-        }
-    }
-
     /// Get whether the owner has revoked admission for this foreground's invocation work.
     pub(crate) fn collection_requested(&self) -> bool {
         match self {
@@ -145,17 +101,6 @@ impl TurnTransaction {
             ));
         }
         Ok(Some(scope))
-    }
-
-    /// Static diagnostic label; never includes command or provider payloads.
-    pub(crate) fn diagnostic_name(&self) -> &'static str {
-        match self {
-            Self::Admitting(..) => "Admitting",
-            Self::Running { .. } => "Running",
-            Self::Finalizing { .. } => "Finalizing",
-            Self::Done(..) => "Done",
-            Self::Transitioning => "Transitioning",
-        }
     }
 
     /// Admit steering only while this foreground can still consume native input.
@@ -460,21 +405,6 @@ impl TurnTransaction {
     }
 }
 
-/// Owner-local metadata for diagnosing admission, native, and settlement waits.
-#[derive(Default, Eq, PartialEq, serde::Serialize)]
-pub(crate) struct TurnWaitDetails {
-    exchange_id: Option<String>,
-    turn_id: Option<forge_provider_api::TurnId>,
-    admission_phase: Option<AdmissionPhase>,
-    finalization_phase: Option<execution::settlement::FinalizationPhase>,
-    native_open: bool,
-    native_completion_observed: bool,
-    native_result_parked: bool,
-    collection_requested: bool,
-    pending_observations: usize,
-    observation_publication_in_flight: bool,
-}
-
 /// Own the mutable exchange and its runtime while the service waits for provider work.
 pub(crate) struct OwnedForegroundTransaction {
     pub(in crate::broker) scope: crate::provider::InvocationScope,
@@ -557,7 +487,7 @@ pub(crate) struct ForegroundTransaction {
     /// must keep waking the owner after its ordinary signal sources closed.
     pub(crate) failure_child_collection: bool,
     pub(crate) failure: Option<execution::failure::ForegroundFailure>,
-    pub(crate) failure_secondary: Vec<String>,
+    pub(crate) failure_secondary: Vec<crate::HarnessError>,
 }
 
 impl ForegroundTransaction {

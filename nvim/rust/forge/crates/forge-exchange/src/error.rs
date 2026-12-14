@@ -3,11 +3,26 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum ExchangeError {
+    /// The host callback failed while applying this operation.
+    #[error("{0}")]
+    Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("{0}")]
+    ToolCall(#[from] forge_provider_api::control::InvalidToolCallId),
+    #[error("{0}")]
+    TurnResult(#[from] forge_provider_api::TurnResultError),
+    #[error("{0}")]
+    Identity(#[from] forge_provider_api::identity::IdentityError),
+    #[error("{0}")]
+    Usage(#[from] forge_provider_api::UsageReportError),
+    #[error("{0}")]
+    ToolStore(#[from] crate::turn::ToolStoreLoadError),
+    #[error("{0}")]
+    Plan(#[from] forge_plan::PlanError),
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
     /// The operation failed with a more specific cause.
-    #[error("{message}")]
+    #[error("{message}: {source}")]
     Context {
         message: String,
         source: Box<Self>,
@@ -93,7 +108,7 @@ macro_rules! rejected {
 
 macro_rules! bail {
     ($message:literal $($args:tt)*) => {
-        return Err($crate::error::ExchangeError::Rejected(format!($message $($args)*)))
+        return Err($crate::error::ExchangeError::Rejected(format!($message $($args)*)).into())
     };
     ($error:expr $(,)?) => {
         return Err($crate::error::ExchangeError::from($error))

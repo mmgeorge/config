@@ -54,8 +54,15 @@ pub(super) async fn fence_unobserved_acceptance(
     if let Some(execution) = session.active.lock().await.as_mut() {
         execution.turn_updates.send_replace(None);
     }
+    let primary = errors
+        .first()
+        .expect("the acceptance failure is retained")
+        .clone();
     session.sink.fail(events::EventDeliveryError::Observation(
-        forge_provider_api::lifecycle::ObservationFailure::Disconnected,
+        forge_provider_api::lifecycle::ObservationFailure::Disconnected.with_cause(
+            "Codex input acceptance could not be observed",
+            primary,
+        ),
     ));
     let mut errors = errors.into_iter();
     let primary = errors

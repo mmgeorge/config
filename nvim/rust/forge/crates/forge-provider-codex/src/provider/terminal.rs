@@ -166,11 +166,11 @@ async fn read_binding_terminals(
                     ProviderOperation::TerminalList,
                 )
                 .await?;
-            let page = page.map_err(|_| {
-                forge_provider_api::ProviderFailure::terminal_inventory(
+            let page = page.map_err(|source| {
+                ProviderError::from_failure(forge_provider_api::ProviderFailure::terminal_inventory(
                     ProviderOperation::TerminalList,
                     forge_provider_api::terminal::TerminalInventoryError::MissingInventory,
-                )
+                ), None).with_source(source)
             })?;
             let rows = page.data.iter().filter_map(|entry| {
                 let row = entry.0.as_ref();
@@ -195,11 +195,12 @@ async fn read_binding_terminals(
             for mut row in parsed.terminal {
                 row.id = forge_provider_api::terminal::TerminalId::new(
                     serde_json::to_string(&[session.binding.id.as_str(), row.id.as_str()])
-                        .map_err(|_| {
+                        .map_err(|source| {
                             failure(
                                 ProviderOperation::TerminalList,
                                 ProviderFailureKind::Protocol,
                             )
+                            .with_source(source)
                         })?,
                 )?;
                 terminal.push(row);
@@ -402,11 +403,12 @@ pub(super) async fn terminal_inventory(
                 ProviderOperation::ThreadClose,
             )
             .await?;
-        let mut page = page.map_err(|_| {
+        let mut page = page.map_err(|source| {
             failure(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::Protocol,
             )
+            .with_source(source)
         })?;
         let next = page.next_cursor.take();
         rows.extend(page.rows());

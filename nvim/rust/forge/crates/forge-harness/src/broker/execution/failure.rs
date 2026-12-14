@@ -9,7 +9,7 @@ use crate::broker::*;
 pub(crate) struct ForegroundFailure {
     original: crate::error::HarnessError,
     cleanup: Option<ProviderError>,
-    secondary: Vec<String>,
+    secondary: Vec<crate::HarnessError>,
     checkpoint_pending: bool,
     checkpoint_done: bool,
     retraction_waiting: bool,
@@ -315,10 +315,10 @@ pub(in crate::broker) fn same_retraction_task(
 }
 
 #[derive(Debug)]
-pub(crate) struct ForegroundFailureContext {
+pub struct ForegroundFailureContext {
     original_message: String,
     pub(crate) cleanup: Option<ProviderError>,
-    secondary: Vec<String>,
+    secondary: Vec<crate::HarnessError>,
 }
 
 impl std::fmt::Display for ForegroundFailureContext {
@@ -328,7 +328,7 @@ impl std::fmt::Display for ForegroundFailureContext {
             write!(f, ": {cleanup}")?;
         }
         for error in &self.secondary {
-            write!(f, "; {error}")?;
+            write!(f, "\n{error:#}")?;
         }
         Ok(())
     }
@@ -336,15 +336,15 @@ impl std::fmt::Display for ForegroundFailureContext {
 
 impl std::error::Error for ForegroundFailureContext {}
 
-fn checkpoint_diagnostic(
+fn checkpoint_failure(
     result: Result<checkpoint_settlement::FinalCheckpointCommit>,
-) -> Option<String> {
+) -> Option<crate::HarnessError> {
     match result {
         Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => None,
         Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
             Some("closing checkpoint became stale".into())
         }
-        Err(error) => Some(crate::broker::display_error_chain(&error)),
+        Err(error) => Some(error),
     }
 }
 
@@ -411,7 +411,7 @@ impl HarnessBroker {
             {
                 return Ok(ForegroundAction::Wait);
             }
-            let message = format!("additional foreground failure: {}", display(&error));
+            let message = error.context("additional foreground failure");
             if let Some(failure) = &mut transaction.failure {
                 failure.secondary.push(message);
             } else {
@@ -523,7 +523,7 @@ impl HarnessBroker {
             Err(error) => {
                 failure
                     .secondary
-                    .push(format!("prepare collected settlement commit: {}", crate::broker::display_error_chain(&error)));
+                    .push(crate::HarnessError::from(error).context("prepare collected settlement commit"));
                 Ok(None)
             }
         }
@@ -551,7 +551,7 @@ impl HarnessBroker {
         if let Err(error) = result {
             failure
                 .secondary
-                .push(format!("commit collected settlement: {error}"));
+                .push(crate::HarnessError::from(error).context("commit collected settlement"));
         }
         self.finish_foreground_failure(dispatch)
     }
@@ -566,7 +566,13 @@ impl HarnessBroker {
         let Some(submission) = &transaction.request.submission else {
             return Ok(None);
         };
-        let Some(handoff) = transaction.request.dispatch.observer().current()? else {
+        let Some(handoff) = transaction
+            .request
+            .dispatch
+            .observer()
+            .current()
+            .map_err(|error| crate::HarnessError::External(Box::new(error)))?
+        else {
             return Ok(None);
         };
         let record = submission.record()?;
@@ -640,7 +646,7 @@ impl HarnessBroker {
                     }
                     failure
                         .secondary
-                        .push(format!("additional admission failure: {}", display(&error)));
+                        .push(error.context("additional admission failure"));
                     return Ok(ForegroundAction::Wait);
                 }
                 admission.failure = Some(ForegroundFailure {
@@ -674,10 +680,7 @@ impl HarnessBroker {
                 admission,
             } => {
                 if let Some(failure) = &mut admission.failure {
-                    failure.secondary.push(format!(
-                        "additional foreground failure: {}",
-                        display(&error)
-                    ));
+                    failure.secondary.push(error.context("additional foreground failure"));
                     Ok(ForegroundAction::Wait)
                 } else {
                     self.fail_foreground(transaction, error)
@@ -714,7 +717,7 @@ impl HarnessBroker {
         {
             failure
                 .secondary
-                .push(format!("abort prior finalization: {}", crate::broker::display_error_chain(&error)));
+                .push(error.context("abort prior finalization"));
         }
         failure.admission_events.append(&mut admission.events);
         let Some(staged) = admission.staged_interaction.as_mut() else {
@@ -723,14 +726,14 @@ impl HarnessBroker {
         if let Err(error) = staged.submission.failed(display(&failure.original)) {
             failure
                 .secondary
-                .push(format!("record rejected input: {}", crate::broker::display_error_chain(&error)));
+                .push(error.context("record rejected input"));
         }
         if matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_))
             && let Err(error) = staged.submission.cancel()
         {
             failure
                 .secondary
-                .push(format!("cancel unsubmitted input: {}", crate::broker::display_error_chain(&error)));
+                .push(error.context("cancel unsubmitted input"));
         }
         let registry = self.execution_registry();
         let baseline = match self.exchange_runtime.as_mut() {
@@ -790,10 +793,12 @@ impl HarnessBroker {
             "unexpected admission cleanup result"
         );
         failure.admission_cleanup_started = false;
-        if let Err(error) = result.engine
-            && failure.cleanup.is_none()
-        {
-            failure.cleanup = Some(error);
+        if let Err(error) = result.engine {
+            if failure.cleanup.is_some() {
+                failure.secondary.push(error.into());
+            } else {
+                failure.cleanup = Some(error);
+            }
         }
         let checkpoint = match result.baseline {
             AdmissionBaselineResult::Captured(checkpoint) => {
@@ -807,7 +812,7 @@ impl HarnessBroker {
                 if let Err(error) = collected {
                     failure
                         .secondary
-                        .push(format!("collect failed admission baseline: {error}"));
+                        .push(crate::HarnessError::from(error).context("collect failed admission baseline"));
                 }
                 let cancelled = matches!(failure.original.kind(), crate::error::HarnessError::TurnCancelled(_));
                 staged.exchange.set_awaiting_input(false);
@@ -840,15 +845,13 @@ impl HarnessBroker {
             let applied = if runtime.exchange_id == staged.exchange.id {
                 self.finish_initial_checkpoint(&mut runtime, &mut staged.exchange, checkpoint)
             } else {
-                Err(crate::error::HarnessError::Rejected(format!(
-                    "staged checkpoint crossed exchange ownership"
-                )))
+                Err(crate::error::HarnessError::Rejected("staged checkpoint crossed exchange ownership".to_string()))
             };
             self.exchange_runtime = Some(runtime);
             if let Err(error) = applied {
                 failure
                     .secondary
-                    .push(format!("staged baseline cleanup: {}", crate::broker::display_error_chain(&error)));
+                    .push(error.context("staged baseline cleanup"));
                 failure.admission_baseline_failed = true;
             }
         }
@@ -906,20 +909,20 @@ impl HarnessBroker {
             {
                 failure
                     .secondary
-                    .push(format!("mark staged failure: {}", crate::broker::display_error_chain(&error)));
+                    .push(crate::HarnessError::from(error).context("mark staged failure"));
             }
             staged.exchange.finalization_error = Some(
                 failure
                     .secondary
                     .last()
-                    .cloned()
+                    .map(display)
                     .unwrap_or_else(|| "staged checkpoint unavailable".into()),
             );
             if let Err(error) = self.persist_failed_exchange(&staged.exchange, self.clock.now_ms())
             {
                 failure
                     .secondary
-                    .push(format!("persist staged failure: {}", crate::broker::display_error_chain(&error)));
+                    .push(error.context("persist staged failure"));
             }
         }
         if !staged.exchange.is_finished() && !failure.admission_baseline_failed {
@@ -964,11 +967,11 @@ impl HarnessBroker {
                     {
                         failure
                             .secondary
-                            .push(format!("record staged failure: {}", crate::broker::display_error_chain(&save)));
+                            .push(save.context("record staged failure"));
                     }
                     failure
                         .secondary
-                        .push(format!("finalize staged exchange: {}", crate::broker::display_error_chain(&error)));
+                        .push(error.context("finalize staged exchange"));
                 }
             }
         }
@@ -991,7 +994,7 @@ impl HarnessBroker {
             Ok(patch) => failure.admission_effects = Some(AppliedProviderEvent::Timeline(patch)),
             Err(error) => failure
                 .secondary
-                .push(format!("stage failed exchange presentation: {}", crate::broker::display_error_chain(&error))),
+                .push(error.context("stage failed exchange presentation")),
         }
         self.prepare_foreground_failure_publication(admission)
     }
@@ -1018,16 +1021,17 @@ impl HarnessBroker {
             .staged_interaction
             .as_mut()
             .context("staged exchange disappeared")?;
-        if let Some(diagnostic) = checkpoint_diagnostic(
+        if let Some(error) = checkpoint_failure(
             result.and_then(|capture| self.commit_final_checkpoint(&mut staged.exchange, capture)),
         ) {
-            failure.secondary.push(diagnostic.clone());
+            let diagnostic = display(&error);
+            failure.secondary.push(error);
             if let Some(outcome) = staged.exchange.finalization_outcome() {
                 staged.exchange.finalization_error = Some(diagnostic);
                 if let Err(error) = self.finish_failed_exchange(&mut staged.exchange, outcome) {
                     failure
                         .secondary
-                        .push(format!("close staged exchange: {}", crate::broker::display_error_chain(&error)));
+                        .push(error.context("close staged exchange"));
                 }
             }
             failure.admission_baseline_failed = true;
@@ -1085,10 +1089,7 @@ impl HarnessBroker {
                 .as_mut()
                 .expect("foreground cleanup installs its failure before draining observations")
                 .secondary
-                .push(format!(
-                    "foreground observation drain failed: {}",
-                    display(&error)
-                ));
+                .push(error.context("foreground observation drain failed"));
         }
         self.advance_foreground_failure(dispatch)
     }
@@ -1120,10 +1121,7 @@ impl HarnessBroker {
                 .as_mut()
                 .expect("foreground failure was checked before refilling observations")
                 .secondary
-                .push(format!(
-                    "foreground observation drain failed: {}",
-                    display(&error)
-                ));
+                .push(error.context("foreground observation drain failed"));
         }
         if !transaction.pending_session_observations.is_empty()
             || transaction.observation_publication_in_flight
@@ -1266,7 +1264,7 @@ impl HarnessBroker {
                 // The baseline worker still needs to join even when the store rejects settlement.
                 failure
                     .secondary
-                    .push(format!("settle failed pre-baseline exchange: {}", crate::broker::display_error_chain(&error)));
+                    .push(error.context("settle failed pre-baseline exchange"));
             }
             failure.checkpoint_done = true;
             return Ok(ForegroundAction::Effect(ForegroundJob::FailureBaseline(
@@ -1375,11 +1373,11 @@ impl HarnessBroker {
                         {
                             failure
                                 .secondary
-                                .push(format!("record failure checkpoint: {}", crate::broker::display_error_chain(&save)));
+                                .push(save.context("record failure checkpoint"));
                         }
                         failure
                             .secondary
-                            .push(format!("prepare failure checkpoint: {}", crate::broker::display_error_chain(&error)));
+                            .push(error.context("prepare failure checkpoint"));
                         failure.checkpoint_done = true;
                     }
                 }
@@ -1416,7 +1414,7 @@ impl HarnessBroker {
                     }
                     Err(error) => failure
                         .secondary
-                        .push(format!("stage failed exchange presentation: {}", crate::broker::display_error_chain(&error))),
+                        .push(error.context("stage failed exchange presentation")),
                 }
             }
         }
@@ -1458,12 +1456,12 @@ impl HarnessBroker {
                 }
                 Ok(Err(error)) => error,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    crate::error::HarnessError::Rejected(format!("child interrupt ended without reporting"))
+                    crate::error::HarnessError::Rejected("child interrupt ended without reporting".to_owned())
                 }
             };
             failure
                 .secondary
-                .push(format!("collect failed exchange children: {}", crate::broker::display_error_chain(&error)));
+                .push(error.context("collect failed exchange children"));
             failure.child_collection = FailureChildCollection::Abandoned;
             transaction.failure_child_collection = false;
             return Ok(None);
@@ -1535,10 +1533,7 @@ impl HarnessBroker {
                 ));
             }
             Ok(BaselineDisposition::Retained) => {}
-            Err(error) => failure.secondary.push(format!(
-                "collect failed baseline or roll back cancelled native turn: {}",
-                display(&error)
-            )),
+            Err(error) => failure.secondary.push(error.context("collect failed baseline or roll back cancelled native turn")),
         }
         self.advance_foreground_failure(dispatch)
     }
@@ -1564,16 +1559,17 @@ impl HarnessBroker {
         );
         failure.checkpoint_pending = false;
         let exchange = &mut transaction.state.interaction;
-        if let Some(diagnostic) = checkpoint_diagnostic(
+        if let Some(error) = checkpoint_failure(
             result.and_then(|capture| exchange.commit_final_checkpoint(self, capture)),
         ) {
-            failure.secondary.push(diagnostic.clone());
+            let diagnostic = display(&error);
+            failure.secondary.push(error);
             if let Some(outcome) = exchange.record().finalization_outcome() {
                 exchange.append_checkpoint_diagnostic(diagnostic);
                 if let Err(error) = exchange.finish_failed_exchange(self, outcome) {
                     failure
                         .secondary
-                        .push(format!("close failed exchange: {}", crate::broker::display_error_chain(&error)));
+                        .push(error.context("close failed exchange"));
                 }
             }
         }
@@ -1600,7 +1596,7 @@ impl HarnessBroker {
             .interaction
             .finish_initial_checkpoint(self, runtime, result)
         {
-            let message = format!("initial checkpoint failed during cleanup: {}", crate::broker::display_error_chain(&error));
+            let message = error.context("initial checkpoint failed during cleanup");
             if let Some(failure) = &mut transaction.failure {
                 failure.secondary.push(message);
             } else {
@@ -1636,7 +1632,7 @@ impl HarnessBroker {
                 .as_mut()
                 .context("failure state missing")?
                 .secondary
-                .push(format!("restore question state: {}", crate::broker::display_error_chain(&error)));
+                .push(error.context("restore question state"));
         }
         if let Some(failure) = &mut admission.failure
             && matches!(failure.original.kind(), crate::error::HarnessError::TurnRetracted(_))
@@ -1697,7 +1693,7 @@ impl HarnessBroker {
                     .as_mut()
                     .context("failure state missing")?
                     .secondary
-                    .push(format!("reject prompt admission: {}", crate::broker::display_error_chain(&error)));
+                    .push(error.context("reject prompt admission"));
                 return Ok(ForegroundAction::WaitForPublicationDrain);
             }
         };
@@ -1715,7 +1711,7 @@ impl HarnessBroker {
                     .as_mut()
                     .context("failure state missing")?
                     .secondary
-                    .push(format!("prepare failure publication: {}", crate::broker::display_error_chain(&error)));
+                    .push(error.context("prepare failure publication"));
                 Ok(ForegroundAction::WaitForPublicationDrain)
             }
         }
@@ -1741,7 +1737,7 @@ impl HarnessBroker {
                 .as_mut()
                 .context("failure state missing")?
                 .secondary
-                .push(format!("forward admission events: {}", crate::broker::display_error_chain(&error)));
+                .push(error.context("forward admission events"));
         }
         self.prepare_foreground_failure_publication(admission)
     }
@@ -1759,7 +1755,7 @@ impl HarnessBroker {
                 .as_mut()
                 .unwrap()
                 .secondary
-                .push(format!("reject prompt admission: {}", crate::broker::display_error_chain(&error))),
+                .push(error.context("reject prompt admission")),
         }
         if let Some(PromptSubmission {
             snapshot,
@@ -1773,14 +1769,14 @@ impl HarnessBroker {
                     .as_mut()
                     .unwrap()
                     .secondary
-                    .push(format!("restore retracted control state: {}", crate::broker::display_error_chain(&error))),
+                    .push(error.context("restore retracted control state")),
             }
             if let Some((document, token)) = submitted_prompt {
                 let transition = (|| -> Result<_> {
                     if let Some(document) = document {
                         self.presentation
                             .lock()
-                            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                             .retract_submission(&document, token)
                     } else {
                         Ok(Some(publication::SubmissionUpdate {
@@ -1802,7 +1798,7 @@ impl HarnessBroker {
                         .as_mut()
                         .unwrap()
                         .secondary
-                        .push(format!("retract submission: {}", crate::broker::display_error_chain(&error))),
+                        .push(error.context("retract submission")),
                 }
             }
         } else {
@@ -1845,7 +1841,7 @@ impl HarnessBroker {
             Ok(events) => admission.events.extend(events),
             Err(error) => failure
                 .secondary
-                .push(format!("failure publication: {}", crate::broker::display_error_chain(&error))),
+                .push(error.context("failure publication")),
         }
         Ok(ForegroundAction::WaitForPublicationDrain)
     }
@@ -1874,9 +1870,10 @@ impl HarnessBroker {
             drop(checkout.take());
         });
         self.pending_host_settlement = None;
-        unsettled.context("failed foreground left a host effect unsettled")?;
-        retired.context("retire failed foreground settlement ticket")?;
-        Ok(())
+        crate::HarnessError::collect_failures([
+            unsettled.context("failed foreground left a host effect unsettled"),
+            retired.context("retire failed foreground settlement ticket"),
+        ])
     }
 
     /// Release the owner only after cleanup, presentation and service job collection.
@@ -1973,7 +1970,7 @@ impl HarnessBroker {
         if let Err(error) = collected {
             failure
                 .secondary
-                .push(format!("collect failed host settlement: {}", crate::broker::display_error_chain(&error)));
+                .push(error.context("collect failed host settlement"));
         }
         if admission.automatic_check_owner.is_none() {
             self.event_sink = None;

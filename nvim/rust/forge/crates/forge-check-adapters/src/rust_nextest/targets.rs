@@ -67,7 +67,7 @@ impl TargetManifest {
     /// Parse the package manifest without resolving dependencies or running build scripts.
     pub(super) fn parse(source: &str, path: &Path) -> Result<Self, AdapterError> {
         toml::from_str(source)
-            .map_err(|error| AdapterError::Protocol(format!("{}: {error}", path.display())))
+            .map_err(|error| AdapterError::source(format!("read nextest target manifest {}", path.display()), error))
     }
 
     /// Apply an explicit bench flag by target name or source path, then Cargo's kind default.

@@ -27,7 +27,9 @@ impl ExchangeObservation for Exchange {
         match event {
             crate::provider::HarnessEvent::Native { scope, event, .. } => {
                 let event = event.as_ref();
-                self.observe_provider_event(scope, event, now_ms)
+                self.observe_provider_event(scope, event, now_ms).map_err(
+                    |error: forge_exchange::ExchangeError| crate::HarnessError::from(error),
+                )
             }
             crate::provider::HarnessEvent::Host { scope, event } => {
                 self.observe_host_event(scope, event, now_ms)
@@ -90,7 +92,7 @@ impl ExchangeObservation for Exchange {
                         &address,
                         forge_exchange::ReadEvidence::Skills(read),
                         now_ms,
-                        |_, _| Ok(true),
+                        |_, _| Ok::<_, forge_exchange::ExchangeError>(true),
                     )?,
                     ExchangeChange::Read { .. }
                 ));

@@ -554,7 +554,9 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "github.review.document.comment" => Ok(RoutedMethod::GithubReviewDocumentComment),
         "host.shutdown" => Ok(RoutedMethod::HostShutdown),
         "host.initialize" => crate::error::bail!("Forge host is already initialized"),
-        method => RuntimeMethod::decode(method).map(|_| RoutedMethod::Runtime),
+        method => RuntimeMethod::decode(method)
+            .map(|_| RoutedMethod::Runtime)
+            .map_err(crate::HostError::from),
     }
 }
 
@@ -619,7 +621,7 @@ impl HostRouter {
             let mut subscription = self
                 .status_events
                 .lock()
-                .map_err(|_| crate::HostError::Rejected(format!("Forge status subscription owner poisoned")))?;
+                .map_err(|_| crate::HostError::LockPoisoned { owner: "Forge status subscription" })?;
             match &*subscription {
                 StatusSubscription::Idle { delivery_timing } => {
                     let updates = self.host.status.subscribe_updates();
@@ -885,7 +887,7 @@ impl HostRouter {
                                 forge_git::identity::RepositoryPath::new(
                                     STANDARD
                                         .decode(path)
-                                        .context("comparison path is not valid base64")?,
+                                        .map_err(|error| forge_git::GitError::external("comparison path is not valid base64", error))?,
                                 )
                             })
                             .transpose()?;
@@ -1310,7 +1312,10 @@ impl HostRouter {
                     .host
                     .review
                     .load(&params.document, params.directory, remote)
-                    .await;
+                    .await
+                    .into_iter()
+                    .map(|error| error.to_string())
+                    .collect();
                 let timing = self.host.review.section_timings(&params.document)?;
                 send_completed_result(sink, request.id, reply::ReviewLoad { diagnostic, timing })
                     .await?;
@@ -1487,11 +1492,11 @@ impl HostRouter {
                 struct SessionId {
                     id: String,
                 }
-                let opened_session = response
-                    .decode_result::<OpenedSession>()
-                    .ok()
-                    .flatten()
-                    .map(|snapshot| snapshot.session.id);
+                let opened_session = if services_only {
+                    None
+                } else {
+                    response.decode_result::<OpenedSession>()?.map(|snapshot| snapshot.session.id)
+                };
                 sink.send_response(response).await?;
                 if !reopening
                     && let Some(session_id) = opened_session
@@ -1506,7 +1511,10 @@ impl HostRouter {
                         session_id,
                         SessionEventName::ProviderEvent,
                         reply::ProviderEvent::Error {
-                            text: format!("Provider initialization failed: {error:#}"),
+                            text: format!(
+                                "Provider initialization failed: {}",
+                                forge_harness::storage::error_message(&error)
+                            ),
                         },
                     )?)
                     .await?;
@@ -1587,7 +1595,7 @@ impl HostRouter {
         let mut subscription = self
             .status_events
             .lock()
-            .map_err(|_| crate::HostError::Rejected(format!("Forge status subscription owner poisoned")))?;
+            .map_err(|_| crate::HostError::LockPoisoned { owner: "Forge status subscription" })?;
         match std::mem::replace(&mut *subscription, StatusSubscription::Closed) {
             StatusSubscription::Active { stop, task } => {
                 // Preserve task collection when it completed before the stop signal.
@@ -1633,7 +1641,7 @@ impl HostRouter {
         let mut subscription = self
             .status_events
             .lock()
-            .map_err(|_| crate::HostError::Rejected(format!("Forge status subscription owner poisoned")))?;
+            .map_err(|_| crate::HostError::LockPoisoned { owner: "Forge status subscription" })?;
         let StatusSubscription::Idle { delivery_timing } = &mut *subscription else {
             crate::error::bail!("Status subscription already started");
         };

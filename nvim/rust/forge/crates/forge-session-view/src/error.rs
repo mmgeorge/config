@@ -3,6 +3,9 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionViewError {
+    /// The host failed to render a requested row.
+    #[error("{0}")]
+    Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
@@ -26,6 +29,12 @@ pub enum SessionViewError {
     Exchange(#[source] Box<forge_exchange::ExchangeError>),
     #[error("{0}")]
     Projection(#[from] crate::TranscriptProjectionFailure),
+    /// Source syntax could not be analyzed for excerpt context.
+    #[error("{0}")]
+    Syntax(#[from] forge_syntax::syntax::SyntaxError),
+    /// Excerpt source bytes could not be validated.
+    #[error("{0}")]
+    Source(#[from] forge_syntax::source::SourceError),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
@@ -87,10 +96,6 @@ impl<T> Context<T> for Option<T> {
     }
 }
 
-macro_rules! rejected {
-    ($($args:tt)*) => { $crate::error::SessionViewError::Rejected(format!($($args)*)) };
-}
-
 macro_rules! bail {
     ($message:literal $($args:tt)*) => {
         return Err($crate::error::SessionViewError::Rejected(format!($message $($args)*)))
@@ -108,4 +113,4 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure, rejected};
+pub(crate) use {bail, ensure};

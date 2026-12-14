@@ -52,17 +52,14 @@ pub(crate) trait FrameHandler: Send + Sync {
 }
 
 /// Classify why the transport could not complete an exchange.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone)]
 pub(crate) enum TransportFailure {
-    #[error("Claude Code closed its output")]
     Closed,
-    #[error("Claude Code input could not be written")]
-    Write,
-    #[error("Claude Code input could not be encoded")]
-    Encode,
-    #[error("Claude Code wrote an undecodable frame: {0}")]
-    Decode(String),
-    #[error("Claude Code rejected `{subtype}`: {message}")]
+    Write(Arc<std::io::Error>),
+    Encode(Arc<serde_json::Error>),
+    Read(Arc<std::io::Error>),
+    Waiter(Arc<oneshot::error::RecvError>),
+    Decode(Arc<FrameDecodeError>),
     Rejected {
         subtype: &'static str,
         message: String,
@@ -70,9 +67,49 @@ pub(crate) enum TransportFailure {
     },
 }
 
+impl std::error::Error for TransportFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Closed | Self::Rejected { .. } => None,
+            Self::Read(error) | Self::Write(error) => Some(error.as_ref()),
+            Self::Encode(error) => Some(error.as_ref()),
+            Self::Waiter(error) => Some(error.as_ref()),
+            Self::Decode(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+impl std::fmt::Display for TransportFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => formatter.write_str("Claude Code closed its output"),
+            Self::Write(_) => formatter.write_str("Claude Code input could not be written"),
+            Self::Encode(_) => formatter.write_str("Claude Code input could not be encoded"),
+            Self::Read(_) => formatter.write_str("Claude Code output could not be read"),
+            Self::Waiter(_) => formatter.write_str("Claude Code control response was not delivered"),
+            Self::Decode(error) => write!(formatter, "Claude Code wrote an undecodable frame: {error}"),
+            Self::Rejected { subtype, message, .. } => write!(formatter, "Claude Code rejected `{subtype}`: {message}"),
+        }
+    }
+}
+
+impl std::fmt::Debug for TransportFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Closed => "Closed",
+            Self::Write(_) => "Write",
+            Self::Encode(_) => "Encode",
+            Self::Read(_) => "Read",
+            Self::Waiter(_) => "Waiter",
+            Self::Decode(_) => "Decode",
+            Self::Rejected { .. } => "Rejected",
+        })
+    }
+}
+
 impl From<FrameDecodeError> for TransportFailure {
     fn from(error: FrameDecodeError) -> Self {
-        Self::Decode(error.to_string())
+        Self::Decode(Arc::new(error))
     }
 }
 
@@ -106,13 +143,20 @@ impl TransportShared {
         err(level = "trace")
     )]
     async fn write(&self, frame: &impl Serialize) -> Result<(), TransportFailure> {
-        let mut line = serde_json::to_vec(frame).map_err(|_| TransportFailure::Encode)?;
+        let mut line = serde_json::to_vec(frame)
+            .map_err(|error| TransportFailure::Encode(Arc::new(error)))?;
         line.push(b'\n');
         tracing::Span::current().record("bytes", line.len());
         let mut writer = self.writer.lock().await;
         let writer = writer.as_mut().ok_or(TransportFailure::Closed)?;
-        writer.write_all(&line).await.map_err(|_| TransportFailure::Write)?;
-        writer.flush().await.map_err(|_| TransportFailure::Write)
+        writer
+            .write_all(&line)
+            .await
+            .map_err(|error| TransportFailure::Write(Arc::new(error)))?;
+        writer
+            .flush()
+            .await
+            .map_err(|error| TransportFailure::Write(Arc::new(error)))
     }
 }
 
@@ -191,7 +235,7 @@ impl ClaudeTransport {
             return Err(error);
         }
         let response = tokio::select! {
-            response = receiver => response.map_err(|_| TransportFailure::Closed)?,
+            response = receiver => response.map_err(|error| TransportFailure::Waiter(Arc::new(error)))?,
             _ = self.shared.closed.cancelled() => return Err(TransportFailure::Closed),
         };
         response.map_err(|error| TransportFailure::Rejected {
@@ -233,7 +277,7 @@ async fn read_frames(
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => break None,
-            Err(_) => break Some(TransportFailure::Closed),
+            Err(error) => break Some(TransportFailure::Read(Arc::new(error))),
         };
         if line.trim().is_empty() {
             continue;
@@ -331,16 +375,28 @@ const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResources {
     async fn shutdown(&self) -> Result<(), ProviderError> {
         let mut state = self.state.lock().await;
+        let mut failures = Vec::new();
         // Closing stdin lets the CLI flush its transcript before the tree is terminated.
-        if let Some(mut writer) = self.shared.writer.lock().await.take() {
-            let _ = writer.shutdown().await;
-        }
+        if let Some(mut writer) = self.shared.writer.lock().await.take()
+            && let Err(error) = writer.shutdown().await {
+                failures.push(ProviderError::from(
+                    forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::Shutdown,
+                        forge_provider_api::ProviderFailureKind::Runtime,
+                    )
+                    .at_phase(
+                        forge_provider_api::ProviderPhase::Collection,
+                        forge_provider_api::FailureDisposition::Invalidated,
+                    ),
+                ).with_source(error));
+            }
         if !state.process_collected {
             if let Some(process) = state.process.as_mut() {
                 let exited = tokio::time::timeout(EXIT_GRACE, process.wait()).await;
-                if !matches!(exited, Ok(Ok(_))) {
-                    Box::into_pin(process.kill()).await.map_err(|_| {
-                        ProviderError::from(
+                match exited {
+                    Ok(Ok(_)) => state.process_collected = true,
+                    Ok(Err(error)) => {
+                        failures.push(ProviderError::from(
                             forge_provider_api::ProviderFailure::new(
                                 forge_provider_api::ProviderOperation::Shutdown,
                                 forge_provider_api::ProviderFailureKind::Runtime,
@@ -349,33 +405,96 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                                 forge_provider_api::ProviderPhase::Collection,
                                 forge_provider_api::FailureDisposition::Invalidated,
                             ),
-                        )
-                    })?;
+                        ).with_source(error));
+                        match Box::into_pin(process.kill()).await {
+                            Ok(()) => state.process_collected = true,
+                            Err(error) => failures.push(ProviderError::from(
+                                forge_provider_api::ProviderFailure::new(
+                                    forge_provider_api::ProviderOperation::Shutdown,
+                                    forge_provider_api::ProviderFailureKind::Runtime,
+                                )
+                                .at_phase(
+                                    forge_provider_api::ProviderPhase::Collection,
+                                    forge_provider_api::FailureDisposition::Invalidated,
+                                ),
+                            ).with_source(error)),
+                        }
+                    }
+                    Err(_) => match Box::into_pin(process.kill()).await {
+                        Ok(()) => state.process_collected = true,
+                        Err(error) => failures.push(ProviderError::from(
+                            forge_provider_api::ProviderFailure::new(
+                                forge_provider_api::ProviderOperation::Shutdown,
+                                forge_provider_api::ProviderFailureKind::Runtime,
+                            )
+                            .at_phase(
+                                forge_provider_api::ProviderPhase::Collection,
+                                forge_provider_api::FailureDisposition::Invalidated,
+                            ),
+                        ).with_source(error)),
+                    },
                 }
+            } else {
+                state.process_collected = true;
             }
-            state.process_collected = true;
         }
         if let Some(mut reader) = state.reader.take() {
             // The exited process closes stdout, so the reader delivers its trailing frames and
             // reaches end of stream. A descendant that inherited the pipe can hold it open, so
             // the reader is aborted after the same grace.
-            if tokio::time::timeout(EXIT_GRACE, &mut reader).await.is_err() {
-                reader.abort();
-                let _ = reader.await;
+            match tokio::time::timeout(EXIT_GRACE, &mut reader).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failures.push(ProviderError::from(
+                    forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::Shutdown,
+                        forge_provider_api::ProviderFailureKind::Runtime,
+                    )
+                    .at_phase(
+                        forge_provider_api::ProviderPhase::Collection,
+                        forge_provider_api::FailureDisposition::Invalidated,
+                    ),
+                ).with_source(error)),
+                Err(_) => {
+                    reader.abort();
+                    if let Err(error) = reader.await
+                        && !error.is_cancelled()
+                    {
+                        failures.push(ProviderError::from(
+                            forge_provider_api::ProviderFailure::new(
+                                forge_provider_api::ProviderOperation::Shutdown,
+                                forge_provider_api::ProviderFailureKind::Runtime,
+                            )
+                            .at_phase(
+                                forge_provider_api::ProviderPhase::Collection,
+                                forge_provider_api::FailureDisposition::Invalidated,
+                            ),
+                        ).with_source(error));
+                    }
+                }
             }
         }
         self.shared.closed.cancel();
-        self.collected.store(true, Ordering::Release);
-        Ok(())
+        self.collected
+            .store(state.process_collected && failures.is_empty(), Ordering::Release);
+        match failures.as_slice() {
+            [] => Ok(()),
+            [failure] => Err(failure.clone()),
+            [primary, secondary @ ..] => Err(forge_provider_runtime::error::with_cleanup(
+                primary.clone(),
+                secondary.to_vec(),
+            )),
+        }
     }
 
     async fn terminate(&self) -> Result<(), ProviderError> {
         let mut state = self.state.lock().await;
+        let mut failures = Vec::new();
         self.shared.writer.lock().await.take();
         if !state.process_collected {
             if let Some(process) = state.process.as_mut() {
-                Box::into_pin(process.kill()).await.map_err(|_| {
-                    ProviderError::from(
+                match Box::into_pin(process.kill()).await {
+                    Ok(()) => state.process_collected = true,
+                    Err(error) => failures.push(ProviderError::from(
                         forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::ThreadClose,
                             forge_provider_api::ProviderFailureKind::Runtime,
@@ -384,19 +503,41 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                             forge_provider_api::ProviderPhase::Collection,
                             forge_provider_api::FailureDisposition::Invalidated,
                         ),
-                    )
-                })?;
+                    ).with_source(error)),
+                }
+            } else {
+                state.process_collected = true;
             }
-            state.process_collected = true;
         }
         // The reader of a killed CLI has nothing further to deliver to an abandoned binding.
         if let Some(reader) = state.reader.take() {
             reader.abort();
-            let _ = reader.await;
+            if let Err(error) = reader.await
+                && !error.is_cancelled()
+            {
+                failures.push(ProviderError::from(
+                    forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperation::ThreadClose,
+                        forge_provider_api::ProviderFailureKind::Runtime,
+                    )
+                    .at_phase(
+                        forge_provider_api::ProviderPhase::Collection,
+                        forge_provider_api::FailureDisposition::Invalidated,
+                    ),
+                ).with_source(error));
+            }
         }
         self.shared.closed.cancel();
-        self.collected.store(true, Ordering::Release);
-        Ok(())
+        self.collected
+            .store(state.process_collected && failures.is_empty(), Ordering::Release);
+        match failures.as_slice() {
+            [] => Ok(()),
+            [failure] => Err(failure.clone()),
+            [primary, secondary @ ..] => Err(forge_provider_runtime::error::with_cleanup(
+                primary.clone(),
+                secondary.to_vec(),
+            )),
+        }
     }
 
     fn is_collected(&self) -> bool {

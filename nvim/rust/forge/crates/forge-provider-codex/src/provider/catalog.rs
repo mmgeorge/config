@@ -84,8 +84,8 @@ impl CodexProvider {
     ) -> Result<Vec<ProviderModel>, ProviderError> {
         let connection = self.query_connection(context).await;
         let (rpc, _, _) = connection?;
-        let catalog = rpc.models(ProviderOperation::ModelList).await;
-        catalog
+        
+        rpc.models(ProviderOperation::ModelList).await
     }
 
     /// Read native skill definitions while preserving the existing reader and resource choices.

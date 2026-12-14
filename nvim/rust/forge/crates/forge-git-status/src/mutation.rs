@@ -84,10 +84,10 @@ pub enum StatusOperationTicket {
 impl StatusOperationTicket {
     pub async fn finish(self) -> Result<Arc<WriteOutcome>> {
         match self {
-            Self::Write(ticket) => Ok(ticket.finish().await?),
+            Self::Write(ticket) => checked_write_outcome(ticket.finish().await?),
             Self::Pending(mut receiver) => loop {
                 if let Some(outcome) = receiver.borrow_and_update().clone() {
-                    return Ok(outcome);
+                    return checked_write_outcome(outcome);
                 }
                 receiver
                     .changed()
@@ -96,6 +96,18 @@ impl StatusOperationTicket {
             },
         }
     }
+}
+
+fn checked_write_outcome(outcome: Arc<WriteOutcome>) -> Result<Arc<WriteOutcome>> {
+    if outcome.failures.is_empty() {
+        return Ok(outcome);
+    }
+    let mut failures = outcome.failures.iter().cloned();
+    let primary = failures.next().expect("nonempty failure list");
+    Err(crate::error::StatusError::WriteFailure {
+        primary,
+        secondary: failures.collect(),
+    })
 }
 
 pub(crate) struct MutationStore {
@@ -1270,6 +1282,7 @@ impl StatusService {
                     path: Vec::new(),
                 }),
                 settlement_diagnostic: None,
+                failures: Vec::new(),
             });
             let (_, receiver) = watch::channel(Some(outcome));
             let update = StatusUpdate {
@@ -1332,7 +1345,7 @@ impl StatusService {
                 .clone()
                 .context("ignored paths require worktree")?;
             intent.set_settlement_handler(Arc::new(move |outcome| {
-                let succeeded = completed_paths(outcome);
+                let succeeded = completed_paths(&outcome.target);
                 let completed: Vec<_> = private_path
                     .iter()
                     .filter(|path| succeeded.contains(*path))
@@ -1626,7 +1639,10 @@ impl StatusService {
                                 })
                                 .await
                                 .map_err(|error| {
-                                    crate::error::rejected!("projected line counts unavailable: {error:?}")
+                                    crate::StatusError::external(
+                                        "load projected line counts",
+                                        error,
+                                    )
                                 })?;
                             let counts = analysis.line_counts();
                             let statistics = LineStats::Exact {
@@ -1756,7 +1772,7 @@ impl StatusService {
                         WorkPriority::Foreground,
                     )
                     .await
-                    .map_err(|error| crate::error::rejected!("optimistic diff unavailable: {error:?}"))?;
+                    .map_err(|error| crate::StatusError::external("compare optimistic Status diff", error))?;
                 let (id, mut file) = entry.remove_entry();
                 let result = async {
                     let previous_view = file.source_view.take();
@@ -1792,7 +1808,7 @@ impl StatusService {
                     }
                     file.projection = crate::document::SourceProjection::loaded(analysis);
                     if let Some(previous) = before.file.get(&file.id) {
-                        preserve_identity(&mut document, &mut file, previous, &journal.transition);
+                        preserve_identity(&mut document, &mut file, previous, &journal.transition)?;
                     }
                     let rows = loaded[&file.record.path];
                     self.render_source_file(&mut document, &id, &mut file, rows)
@@ -1961,7 +1977,7 @@ impl StatusService {
                             WorkPriority::Visible,
                         )
                         .await
-                        .map_err(|error| crate::error::rejected!("context diff unavailable: {error:?}"))?;
+                        .map_err(|error| crate::StatusError::external("compare Status context diff", error))?;
                     service
                         .adopt_context(
                             &document,
@@ -2069,7 +2085,7 @@ impl StatusService {
                 ),
             });
             file.projection = crate::document::SourceProjection::loaded(analysis.clone());
-            preserve_identity(&mut document, &mut file, &previous, &VecDeque::new());
+            preserve_identity(&mut document, &mut file, &previous, &VecDeque::new())?;
             self.render_source_file(&mut document, &target, &mut file, limit)
                 .await
         }
@@ -2163,18 +2179,47 @@ impl StatusService {
         let service = self.clone();
         tokio::spawn(async move {
             let result = ticket.finish().await;
+            let mut failures = Vec::new();
             // A commit can finish before the preceding Status projection is published.
             // Let that publication finish before reconciling the document to the new HEAD.
             for entry in preceding {
-                let _ = entry.finish().await;
+                match entry.finish().await {
+                    Ok(outcome) => failures.extend(outcome.failures.iter().cloned()),
+                    Err(error) => failures.push(Arc::new(forge_git::GitError::external(
+                        "preceding Status operation failed",
+                        error,
+                    ))),
+                }
             }
-            if let Ok(outcome) = result {
-                sender.send_replace(Some(outcome));
-            }
+            let mut outcome = match result {
+                Ok(outcome) => (*outcome).clone(),
+                Err(error) => WriteOutcome {
+                    operation,
+                    target: Vec::new(),
+                    affected: Vec::new(),
+                    settled: None,
+                    settlement_diagnostic: Some(format!("Git commit failed: {error:#}")),
+                    failures: vec![Arc::new(error)],
+                },
+            };
+            outcome.failures.extend(failures);
             service.writer.acknowledge(operation);
-            if let Ok(mut state) = service.lock_mutations(&repository).await {
-                state.commits.remove(&operation);
+            match service.lock_mutations(&repository).await {
+                Ok(mut state) => {
+                    state.commits.remove(&operation);
+                }
+                Err(error) => {
+                    outcome.settlement_diagnostic = Some(match outcome.settlement_diagnostic.take() {
+                        Some(previous) => format!("{previous}; clear commit owner: {error:#}"),
+                        None => format!("clear commit owner: {error:#}"),
+                    });
+                    outcome.failures.push(Arc::new(forge_git::GitError::external(
+                        "clear Status commit owner",
+                        error,
+                    )));
+                }
             }
+            sender.send_replace(Some(Arc::new(outcome)));
         });
         StatusOperationTicket::Pending(receiver).finish().await
     }
@@ -2208,21 +2253,16 @@ impl StatusService {
             let outcome = match self.writer.submit(intent) {
                 Ok(ticket) => match ticket.finish().await {
                     Ok(outcome) => outcome,
-                    Err(error) => rejected(operation, &targets, format!("{error:#}")),
+                    Err(error) => rejected(operation, &targets, "Git write failed", error),
                 },
-                Err(error) => rejected(operation, &targets, format!("{error:#}")),
+                Err(error) => rejected(operation, &targets, "Git write admission failed", error),
             };
             let mut state = journal.lock().await;
             let Some(completed) = state.pending.pop_front() else {
                 return;
             };
-            let outcome = if completed.omitted.is_empty() {
-                outcome
-            } else {
-                let mut outcome = (*outcome).clone();
-                outcome.target.extend(completed.omitted.clone());
-                Arc::new(outcome)
-            };
+            let mut outcome = (*outcome).clone();
+            outcome.target.extend(completed.omitted.clone());
             let head_changed = outcome
                 .settled
                 .as_ref()
@@ -2233,11 +2273,12 @@ impl StatusService {
                 .filter_map(|target| target.diagnostic.clone())
                 .collect();
             diagnostic.extend(outcome.settlement_diagnostic.clone());
+            diagnostic.extend(outcome.failures.iter().map(|failure| format!("{failure:#}")));
             let mut affected: HashSet<_> = targets
                 .iter()
                 .map(|target| target.observed.change.path.clone())
                 .collect();
-            let completed_paths = completed_paths(&outcome);
+            let completed_paths = completed_paths(&outcome.target);
             let observed: HashMap<_, _> = outcome
                 .settled
                 .iter()
@@ -2257,7 +2298,18 @@ impl StatusService {
                 let succeeded = completed_paths.contains(path);
                 if succeeded {
                     let source = if let Some(edit) = &target.edit {
-                        edit.apply().ok().map(|applied| applied.after().clone())
+                        match edit.apply() {
+                            Ok(applied) => Some(applied.after().clone()),
+                            Err(error) => {
+                                let error = crate::StatusError::from(error);
+                                diagnostic.push(format!("apply completed Status edit: {error:#}"));
+                                outcome.failures.push(Arc::new(forge_git::GitError::external(
+                                    "apply completed Status edit",
+                                    error,
+                                )));
+                                None
+                            }
+                        }
                     } else {
                         target.source.as_ref().map(|source| {
                             if target.stage {
@@ -2289,11 +2341,18 @@ impl StatusService {
                     observed.change.worktree_mode = (head.mode != 0).then_some(head.mode);
                     state.confirmed.insert(path.clone(), observed);
                 }
-                if !succeeded
-                    && let Some(edit) = &target.edit
-                    && let Ok(inverse) = edit.apply().and_then(|applied| applied.inverse().apply())
-                {
-                    state.transition.push_back((path.clone(), inverse));
+                if !succeeded && let Some(edit) = &target.edit {
+                    match edit.apply().and_then(|applied| applied.inverse().apply()) {
+                        Ok(inverse) => state.transition.push_back((path.clone(), inverse)),
+                        Err(error) => {
+                            let error = crate::StatusError::from(error);
+                            diagnostic.push(format!("prepare Status inverse edit: {error:#}"));
+                            outcome.failures.push(Arc::new(forge_git::GitError::external(
+                                "prepare Status inverse edit",
+                                error,
+                            )));
+                        }
+                    }
                 }
                 if let Some(actual) = state.confirmed.get(path) {
                     let (_, index) = object_state(&actual.change);
@@ -2350,8 +2409,10 @@ impl StatusService {
                             state.head_source.clear();
                             state.worktree_source.clear();
                         }
-                        Err(error) => diagnostic
-                            .push(format!("HEAD reconciliation requires refresh: {error:#}")),
+                        Err(error) => {
+                            diagnostic.push(format!("HEAD reconciliation requires refresh: {error:#}"));
+                            outcome.failures.push(Arc::new(error));
+                        }
                     }
                 }
             }
@@ -2383,11 +2444,13 @@ impl StatusService {
                         affected: Vec::new(),
                         settled: outcome.settled.clone(),
                         settlement_diagnostic: None,
+                        failures: Vec::new(),
                     },
                     Err(error) => (*rejected(
                         next.operation,
                         &next.target,
-                        format!("Queued action cancelled: {error:#}"),
+                        "queued action cancelled",
+                        forge_git::GitError::external("status queue", error),
                     ))
                     .clone(),
                 };
@@ -2427,6 +2490,10 @@ impl StatusService {
                 result => {
                     if let Err(error) = result {
                         diagnostic.push(format!("Status reconciliation failed: {error:#}"));
+                        outcome.failures.push(Arc::new(forge_git::GitError::external(
+                            "reconcile Status projection",
+                            error,
+                        )));
                     }
                     let mut update = recovery_update(
                         &completed.document,
@@ -2440,7 +2507,7 @@ impl StatusService {
                 }
             }
             self.writer.acknowledge(operation);
-            completed.completion.send_replace(Some(outcome));
+            completed.completion.send_replace(Some(Arc::new(outcome)));
         }
     }
 }
@@ -2603,9 +2670,8 @@ fn move_collapsed_section(
 }
 
 /// Index confirmed successes without treating rejected or unstarted targets as completed.
-fn completed_paths(outcome: &WriteOutcome) -> HashSet<&RepositoryPath> {
-    outcome
-        .target
+fn completed_paths(targets: &[forge_git::writer::TargetOutcome]) -> HashSet<&RepositoryPath> {
+    targets
         .iter()
         .filter(|target| target.completion == TargetCompletion::Completed)
         .filter_map(|target| target.path.as_ref())
@@ -2700,9 +2766,9 @@ fn preserve_identity(
     file: &mut FileTarget,
     previous: &SelectedSource,
     transition: &VecDeque<(RepositoryPath, AppliedEdit)>,
-) {
+) -> Result<()> {
     let (Some(before), Some(after)) = (&previous.analysis, file.projection.analysis()) else {
-        return;
+        return Ok(());
     };
     let direction = if file.section == StatusSection::Staged {
         EditDirection::Reverse
@@ -2715,21 +2781,28 @@ fn preserve_identity(
         &after.source().old
     };
     let mut correspondence = HashMap::new();
-    let next: Vec<_> = after
-        .hunks()
-        .iter()
-        .filter_map(|hunk| {
-            EditSelection::capture(after, &[hunk.id], direction)
-                .ok()
-                .map(|selection| (hunk.id, selection))
-        })
-        .collect();
+    let mut failures = Vec::new();
+    let mut next = Vec::new();
+    for hunk in after.hunks() {
+        match EditSelection::capture(after, &[hunk.id], direction) {
+            Ok(selection) => next.push((hunk.id, selection)),
+            Err(error) => failures.push(crate::StatusError::from(error)),
+        }
+    }
     for raw in before.hunks() {
-        let Ok(selected) = EditSelection::capture(before, &[raw.id], direction) else {
-            continue;
+        let selected = match EditSelection::capture(before, &[raw.id], direction) {
+            Ok(selected) => selected,
+            Err(error) => {
+                failures.push(crate::StatusError::from(error));
+                continue;
+            }
         };
-        let Ok(selected) = rebase(selected, destination, &file.record.path, transition) else {
-            continue;
+        let selected = match rebase(selected, destination, &file.record.path, transition) {
+            Ok(selected) => selected,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
         };
         if selected.is_empty() {
             continue;
@@ -2754,7 +2827,7 @@ fn preserve_identity(
         }
     }
     let Some(projection) = &file.source_view else {
-        return;
+        return crate::StatusError::combine(failures).map_or(Ok(()), Err);
     };
     for (index, group) in projection.full_groups().enumerate() {
         for (identity, raw) in &previous.group {
@@ -2780,6 +2853,7 @@ fn preserve_identity(
             }
         }
     }
+    crate::StatusError::combine(failures).map_or(Ok(()), Err)
 }
 
 fn reset_body(document: &mut StatusDocument, file: &mut FileTarget) -> Result<()> {
@@ -2811,8 +2885,11 @@ fn reset_body(document: &mut StatusDocument, file: &mut FileTarget) -> Result<()
 fn rejected(
     operation: OperationId,
     target: &[MutationTarget],
-    diagnostic: String,
+    operation_name: &str,
+    error: forge_git::GitError,
 ) -> Arc<WriteOutcome> {
+    let error = Arc::new(error.context(operation_name));
+    let diagnostic = format!("{error:#}");
     Arc::new(WriteOutcome {
         operation,
         target: target
@@ -2830,6 +2907,7 @@ fn rejected(
             .collect(),
         settled: None,
         settlement_diagnostic: None,
+        failures: vec![error],
     })
 }
 
@@ -2946,6 +3024,7 @@ fn rebase(
     }
     let mut pending = VecDeque::from([selection]);
     let mut visited = HashSet::new();
+    let mut failures = Vec::new();
     while let Some(selection) = pending.pop_front() {
         if selection.before().identity() == destination.identity() {
             return Ok(selection);
@@ -2954,14 +3033,18 @@ fn rebase(
             continue;
         }
         for (owner, transition) in transition {
-            if owner == path
-                && let Ok(next) = selection.rebase_over(transition)
-            {
-                pending.push_back(next);
+            if owner == path {
+                match selection.rebase_over(transition) {
+                    Ok(next) => pending.push_back(next),
+                    Err(error) => failures.push(crate::StatusError::from(error)),
+                }
             }
         }
     }
-    crate::error::bail!("selected edit conflicts with a newer source version")
+    match crate::StatusError::combine(failures) {
+        Some(error) => Err(error.context("selected edit conflicts with a newer source version")),
+        None => crate::error::bail!("selected edit conflicts with a newer source version"),
+    }
 }
 
 fn write_action(target: &[MutationTarget]) -> Result<GitWriteAction> {

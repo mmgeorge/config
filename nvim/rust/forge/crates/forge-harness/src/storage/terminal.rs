@@ -105,7 +105,7 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<(String, Option<String>)>> {
-        receipt_store::pending_terminal_requests(&self.connection, session)
+        receipt_store::pending_terminal_requests(&self.connection, session).map_err(crate::HarnessError::from)
     }
 
     /// Get the durable disposition without interpreting pending intent as task success.
@@ -114,7 +114,7 @@ impl SqliteStore {
         session: &str,
         id: &str,
     ) -> Result<Option<TerminalDisposition>> {
-        self.read_snapshot(|| receipt_store::disposition(&self.connection, session, id))
+        self.read_snapshot(|| receipt_store::disposition(&self.connection, session, id).map_err(crate::HarnessError::from))
     }
 
     /// Reject an unsettled receipt while retaining its original intent.

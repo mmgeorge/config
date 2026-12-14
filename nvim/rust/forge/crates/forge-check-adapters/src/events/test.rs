@@ -125,7 +125,7 @@ impl TestEventSink {
     pub fn accept(&mut self, event: TestEvent) -> Result<(), AdapterError> {
         let result = self.event_accept(event);
         if let Err(error) = &result {
-            self.protocol_error.get_or_insert_with(|| error.to_string());
+            super::common::record_message(&mut self.protocol_error, error.to_string());
         }
         if let Some(sender) = &self.progress_sender {
             // Output-only records still renew inactivity without replacing the progress snapshot.
@@ -145,7 +145,13 @@ impl TestEventSink {
     pub fn failure(&mut self, error: &AdapterError) {
         match error {
             AdapterError::Protocol(message) => {
-                self.protocol_error.get_or_insert_with(|| message.clone());
+                super::common::record_message(&mut self.protocol_error, message.clone());
+            }
+            AdapterError::ProtocolSource { message, source } => {
+                super::common::record_message(
+                    &mut self.protocol_error,
+                    format!("{message}: {source}"),
+                );
             }
             AdapterError::Cancelled => {}
             AdapterError::Unsupported(_) => {
@@ -155,8 +161,11 @@ impl TestEventSink {
             | AdapterError::ToolLaunch { .. }
             | AdapterError::Command { .. }
             | AdapterError::Selection(_)
+            | AdapterError::SelectionSource { .. }
             | AdapterError::Storage(_)
             | AdapterError::Process(_)
+            | AdapterError::Source { .. }
+            | AdapterError::Combined { .. }
             | AdapterError::InactivityTimeout
             | AdapterError::Timeout => {
                 super::common::record_execution_failure(&mut self.error, error);
@@ -169,7 +178,7 @@ impl TestEventSink {
         match super::common::decode(line.as_bytes()) {
             Ok(event) => self.accept(event),
             Err(error) => {
-                self.protocol_error.get_or_insert_with(|| error.to_string());
+                super::common::record_message(&mut self.protocol_error, error.to_string());
                 Err(error)
             }
         }
@@ -192,8 +201,10 @@ impl TestEventSink {
             .collect();
         if !cancelled && !self.unsupported {
             if self.error.is_none() && (self.plan != TestPlan::Sealed || !self.complete) {
-                self.protocol_error
-                    .get_or_insert_with(|| "test stream is missing plan or complete".into());
+                super::common::record_message(
+                    &mut self.protocol_error,
+                    "test stream is missing plan or complete",
+                );
             }
             let failed = self
                 .cases
@@ -327,7 +338,7 @@ impl TestEventSink {
                 Ok(())
             }
             TestEvent::Error { message } => {
-                self.error.get_or_insert(message);
+                super::common::record_message(&mut self.error, message);
                 Ok(())
             }
             TestEvent::Complete => {

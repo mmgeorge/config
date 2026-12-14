@@ -10,11 +10,45 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Reject an identity that cannot name a normalized object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("normalized object identity is empty")]
 pub struct IdentityError;
+
+/// Preserve malformed host-thread encoding while keeping its contents out of diagnostics.
+#[derive(Clone)]
+pub enum HostThreadIdentityError {
+    /// The identity is not a host-issued thread identity or contains an empty component.
+    Invalid(IdentityError),
+    /// The host-issued identity contains malformed JSON encoding.
+    MalformedEncoding(Arc<serde_json::Error>),
+}
+
+impl std::fmt::Debug for HostThreadIdentityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(_) => formatter.write_str("Invalid"),
+            Self::MalformedEncoding(_) => formatter.write_str("MalformedEncoding(<redacted>)"),
+        }
+    }
+}
+
+impl std::fmt::Display for HostThreadIdentityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("host thread identity is invalid")
+    }
+}
+
+impl std::error::Error for HostThreadIdentityError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Invalid(error) => Some(error),
+            Self::MalformedEncoding(error) => Some(error.as_ref()),
+        }
+    }
+}
 
 macro_rules! identity {
     ($name:ident, $description:literal) => {
@@ -81,14 +115,16 @@ impl ThreadId {
     /// A child shares its parent's host namespace, so adapters mint child threads through this
     /// derivation instead of inventing identities the host cannot attribute. The result is
     /// stable for one parent namespace and agent, and distinct across agents.
-    pub fn child(&self, agent_id: &crate::AgentId) -> Result<Self, IdentityError> {
+    pub fn child(&self, agent_id: &crate::AgentId) -> Result<Self, HostThreadIdentityError> {
         let encoded = self
             .0
             .strip_prefix(HOST_THREAD_PREFIX)
-            .ok_or(IdentityError)?;
+            .ok_or(HostThreadIdentityError::Invalid(IdentityError))?;
         let (namespace, _): (String, String) =
-            serde_json::from_str(encoded).map_err(|_| IdentityError)?;
+            serde_json::from_str(encoded)
+                .map_err(|error| HostThreadIdentityError::MalformedEncoding(Arc::new(error)))?;
         Self::host(&namespace, agent_id.as_str())
+            .map_err(HostThreadIdentityError::Invalid)
     }
 
     /// Encode a host thread identity from its namespace and agent identity.
@@ -113,15 +149,16 @@ impl ThreadId {
     }
 
     /// Decode the host namespace and agent identity of a host-encoded thread identity.
-    pub fn host_parts(&self) -> Result<(String, String), IdentityError> {
+    pub fn host_parts(&self) -> Result<(String, String), HostThreadIdentityError> {
         let encoded = self
             .0
             .strip_prefix(HOST_THREAD_PREFIX)
-            .ok_or(IdentityError)?;
+            .ok_or(HostThreadIdentityError::Invalid(IdentityError))?;
         let (namespace, agent_id): (String, String) =
-            serde_json::from_str(encoded).map_err(|_| IdentityError)?;
+            serde_json::from_str(encoded)
+                .map_err(|error| HostThreadIdentityError::MalformedEncoding(Arc::new(error)))?;
         if namespace.trim().is_empty() || agent_id.trim().is_empty() {
-            return Err(IdentityError);
+            return Err(HostThreadIdentityError::Invalid(IdentityError));
         }
         Ok((namespace, agent_id))
     }

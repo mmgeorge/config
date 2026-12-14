@@ -52,6 +52,77 @@ fn provider_error_message_reattribution_preserves_source_and_terminal_detail() {
     }
 }
 
+/// Retain native source types through cloning and operation reattribution without displaying them.
+#[test]
+fn provider_failure_source_is_typed_and_redacted_from_debug_and_display() {
+    use std::error::Error;
+
+    let error = ProviderError::failure(
+        ProviderOperation::ThreadOpen,
+        ProviderFailureKind::Runtime,
+    )
+    .with_source(std::io::Error::other("private native detail"));
+    let reattributed = error.clone().for_operation(ProviderOperation::TurnStart);
+    assert_eq!(reattributed.primary_failure().unwrap().operation(), ProviderOperation::TurnStart);
+    assert!(reattributed.to_string().contains("Runtime"));
+    assert!(!reattributed.to_string().contains("private native detail"));
+    assert!(!format!("{reattributed:?}").contains("private native detail"));
+    assert!(reattributed
+        .source()
+        .unwrap()
+        .downcast_ref::<std::io::Error>()
+        .is_some());
+}
+
+/// Preserve protocol classification and typed causes without changing its serialized wire tag.
+#[test]
+fn observation_failure_retains_typed_cause_outside_its_wire_shape() {
+    use std::error::Error;
+
+    let failure = forge_provider_api::ObservationFailure::Protocol
+        .with_cause("native event normalization failed", std::io::Error::other("private detail"));
+    assert_eq!(
+        failure.kind(),
+        forge_provider_api::ObservationFailureKind::Protocol
+    );
+    assert_eq!(
+        failure.to_string(),
+        "provider observation violated its protocol: native event normalization failed"
+    );
+    assert!(!format!("{failure:?}").contains("private detail"));
+    assert!(failure
+        .source()
+        .unwrap()
+        .downcast_ref::<std::io::Error>()
+        .is_some());
+    assert_eq!(
+        serde_json::to_value(&failure).unwrap(),
+        serde_json::json!({"kind": "protocol"})
+    );
+    let restored: forge_provider_api::ObservationFailure =
+        serde_json::from_value(serde_json::json!({"kind": "protocol"})).unwrap();
+    assert_eq!(restored.kind(), failure.kind());
+    assert!(restored.causes().next().is_none());
+}
+
+/// Keep malformed host-thread JSON as a typed, safely displayed identity source.
+#[test]
+fn host_thread_identity_error_retains_json_decoder_source() {
+    use std::error::Error;
+
+    let error = forge_provider_api::ThreadId::new("thread:not-json")
+        .unwrap()
+        .host_parts()
+        .unwrap_err();
+    assert_eq!(error.to_string(), "host thread identity is invalid");
+    assert!(!format!("{error:?}").contains("not-json"));
+    assert!(error
+        .source()
+        .unwrap()
+        .downcast_ref::<serde_json::Error>()
+        .is_some());
+}
+
 /// Keep independent cleanup causes out of the requested operation's diagnostic.
 #[test]
 fn provider_error_message_follows_only_the_primary_cause() {

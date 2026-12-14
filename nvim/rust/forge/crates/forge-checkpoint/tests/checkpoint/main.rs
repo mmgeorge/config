@@ -308,7 +308,7 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> fo
     forge_git::test_support::stage_gitlink(
         repository.path(),
         "submodule",
-        "1725b6e1be1f349e0250000824d92d3dc2193e64".parse()?,
+        "1725b6e1be1f349e0250000824d92d3dc2193e64".parse().map_err(forge_git::GitError::from)?,
     );
     forge_git::test_support::commit_index(repository.path(), "record submodule pointer");
     let initial = checkpoint
@@ -325,7 +325,7 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> fo
     forge_git::test_support::stage_gitlink(
         repository.path(),
         "submodule",
-        "2725b6e1be1f349e0250000824d92d3dc2193e64".parse()?,
+        "2725b6e1be1f349e0250000824d92d3dc2193e64".parse().map_err(forge_git::GitError::from)?,
     );
     forge_git::test_support::commit_index(repository.path(), "change submodule pointer");
     let changed = checkpoint

@@ -60,9 +60,11 @@ impl CodexProvider {
                 ProviderOperation::InputRetract,
             )
             .await?;
-        let Some(turns) = history.ok().map(|read| read.thread.turns) else {
-            return Ok(Outcome::Unknown);
-        };
+        let history = history.map_err(|source| {
+            failure(ProviderOperation::InputRetract, ProviderFailureKind::Protocol)
+                .with_source(source)
+        })?;
+        let turns = history.thread.turns;
         let Some(turn) = turns.last() else {
             return Ok(Outcome::Unavailable(Unavailable::HistoryBoundaryChanged));
         };
@@ -117,15 +119,22 @@ impl CodexProvider {
                 return Ok(Outcome::Unknown);
             }
         };
-        let checked = history
-            .ok()
-            .map(|read| read.thread.turns)
-            .is_some_and(|turns| {
-                !turns
-                    .iter()
-                    .any(|turn| turn.id.as_deref() == Some(request.boundary.as_str()))
-                    && turns.last().and_then(|turn| turn.id.as_deref()) == previous.as_deref()
-            });
+        let turns = match history {
+            Ok(turns) => turns.thread.turns,
+            Err(error) => {
+                let error = failure(
+                    ProviderOperation::InputRetract,
+                    ProviderFailureKind::Protocol,
+                )
+                .with_source(error);
+                invalidate_retraction(&session, error).await;
+                return Ok(Outcome::Unknown);
+            }
+        };
+        let checked = !turns
+            .iter()
+            .any(|turn| turn.id.as_deref() == Some(request.boundary.as_str()))
+            && turns.last().and_then(|turn| turn.id.as_deref()) == previous.as_deref();
         if !checked {
             invalidate_retraction(
                 &session,
@@ -157,7 +166,10 @@ async fn invalidate_retraction(session: &CodexBinding, error: ProviderError) {
     session.invalidated.store(true, Ordering::Release);
     session.fenced.store(true, Ordering::Release);
     session.sink.fail(events::EventDeliveryError::Observation(
-        forge_provider_api::ObservationFailure::LifecycleUnavailable,
+        forge_provider_api::ObservationFailure::LifecycleUnavailable.with_cause(
+            "Codex input retraction could not be confirmed",
+            error.clone(),
+        ),
     ));
     let mut retained = session.close_failure.lock().await;
     if retained.is_none() {

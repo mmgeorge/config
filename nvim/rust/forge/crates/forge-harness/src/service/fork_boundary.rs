@@ -1,7 +1,7 @@
 //! Hand the committed native fork boundary to the provider owner.
 
 use super::{
-    MessageSender, ProviderForkGate, ProviderForkState, SessionController,
+    MessageSender, ProviderForkGate, ProviderForkPublication, ProviderForkState, SessionController,
     SessionControllerRegistry, complete_fork_gate, run_provider_fork,
 };
 use crate::error::{Context, Result, ensure};
@@ -162,10 +162,15 @@ pub(super) fn spawn_waiting(
         };
         match request {
             Ok(request) => {
-                run_provider_fork(registry, child, gate, request, None, Ok(None), sink).await
+                let publication = ProviderForkPublication {
+                    announcement: None,
+                    failures: Vec::new(),
+                    message_sink: sink,
+                };
+                run_provider_fork(registry, child, gate, request, Ok(None), publication).await
             }
             Err(error) => {
-                complete_fork_gate(&registry, &child_id, &gate, Err(format!("{error:#}"))).await
+                complete_fork_gate(&registry, &child_id, &gate, Err(error)).await
             }
         }
     });

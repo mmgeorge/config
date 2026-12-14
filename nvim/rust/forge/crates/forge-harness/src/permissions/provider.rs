@@ -107,7 +107,7 @@ impl ProviderPermissionContext {
     pub(crate) fn deny_all_tools(&self) -> Result<()> {
         self.state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission state lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("permission state lock poisoned"))?
             .tool_free = true;
         Ok(())
     }
@@ -119,7 +119,7 @@ impl ProviderPermissionContext {
     ) -> Result<()> {
         self.provider_fence
             .set(fence)
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("provider permission fence already installed")))
+            .map_err(|_| crate::error::HarnessError::Rejected("provider permission fence already installed".to_owned()))
     }
 
     /// Bind callbacks to the current invocation while retaining its native session directory.
@@ -137,7 +137,7 @@ impl ProviderPermissionContext {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("provider permission context lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("provider permission context lock poisoned"))?;
         self.coordinator
             .record_approval_mode(&owner, approval_mode)?;
         *state = PermissionState {
@@ -170,7 +170,7 @@ impl ProviderPermissionContext {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("provider permission context lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("provider permission context lock poisoned"))?;
         state.checkpoint = context.and_then(|context| context.checkpoint.clone());
         state.lsp_mutations = context.is_some_and(|context| {
             crate::tools::lsp::allowed_mode(context.mode)
@@ -200,6 +200,7 @@ impl ProviderPermissions for ProviderPermissionContext {
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Rejected,
                 ))
+                .with_source(std::sync::PoisonError::new(()))
             })?;
         if let Some(gate) = checkpoint {
             let mut retired = self.retired.subscribe();
@@ -208,11 +209,12 @@ impl ProviderPermissions for ProviderPermissionContext {
                 _ = retired.wait_for(|retired| *retired) => return Err(ProviderError::Cancelled),
                 result = gate.wait() => result,
             };
-            result.map_err(|_| {
+            result.map_err(|error| {
                 ProviderError::from(forge_provider_api::ProviderFailure::new(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Rejected,
                 ))
+                .with_source(error)
             })?;
         }
         if !self.matches_scope(scope) {
@@ -334,10 +336,14 @@ impl ProviderPermissionContext {
         // A mode change applies to callbacks already bound to this turn, so the coordinator's
         // current mode for the owner wins over the one captured when the turn started.
         let current_mode = || {
-            owner
-                .as_ref()
-                .and_then(|owner| self.coordinator.approval_mode(owner).ok().flatten())
-                .unwrap_or(approval_mode)
+            match owner.as_ref().map(|owner| self.coordinator.approval_mode(owner)) {
+                Some(Ok(Some(mode))) => mode,
+                Some(Ok(None)) | None => approval_mode,
+                Some(Err(error)) => {
+                    tracing::warn!(error = %error, "could not refresh permission approval mode");
+                    approval_mode
+                }
+            }
         };
         let approval_mode = current_mode();
         let refuse = |denial: Denial| RequestDecision::Refuse {
@@ -428,23 +434,37 @@ impl ProviderPermissionContext {
         let is_rename = request.target_list.len() == 1
             && matches!(&request.target_list[0],
             crate::permissions::matcher::PermissionTarget::HostTool { name } if crate::tools::lsp::is_mutation(name));
-        if is_rename && self.state.lock().is_ok_and(|state| state.lsp_mutations) {
-            let evaluation = self
-                .coordinator
-                .store()
+        let lsp_mutations = if is_rename {
+            match self.state.lock() {
+                Ok(state) => state.lsp_mutations,
+                Err(error) => {
+                    return refuse(Denial::unavailable(format!(
+                        "LSP rename permission state is unavailable: {error}"
+                    )));
+                }
+            }
+        } else {
+            false
+        };
+        if lsp_mutations {
+            let permission_store = self.coordinator.store();
+            let evaluation = permission_store
                 .read()
-                .ok()
-                .and_then(|store| store.compiled().evaluate(&request).ok());
+                .map(|store| store.compiled().evaluate(&request));
             return match evaluation {
-                Some(evaluation)
-                    if evaluation.decision
-                        == crate::permissions::document::PermissionDecision::Allow
-                        || (evaluation.decision
-                            == crate::permissions::document::PermissionDecision::Ask
+                Ok(Ok(evaluation))
+                    if evaluation.decision == crate::permissions::document::PermissionDecision::Allow
+                        || (evaluation.decision == crate::permissions::document::PermissionDecision::Ask
                             && evaluation.matched_pattern_list.is_empty()) =>
                 {
                     RequestDecision::Respond(PermissionResponse::Allow)
                 }
+                Ok(Err(error)) => refuse(Denial::unavailable(format!(
+                    "LSP rename policy evaluation failed: {error}"
+                ))),
+                Err(error) => refuse(Denial::unavailable(format!(
+                    "LSP rename policy store is unavailable: {error}"
+                ))),
                 _ => refuse(Denial::policy(
                     "LSP rename is not allowed by the saved tool policy.",
                 )),
@@ -468,7 +488,7 @@ impl ProviderPermissionContext {
                 .coordinator
                 .store()
                 .read()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store unavailable")))
+                .map_err(|_| crate::error::HarnessError::Rejected("permission store unavailable".to_owned()))
                 .and_then(|store| {
                     store
                         .compiled()
@@ -557,7 +577,7 @@ impl ProviderPermissionContext {
             Err(error) => {
                 match error.kind() {
                     crate::error::HarnessError::TuiTestDisabled(disabled) => {
-                        return refuse(Denial::policy(disabled.to_string()));
+                        refuse(Denial::policy(disabled.to_string()))
                     }
                     // Analysis refused the command before any approval opened, so nothing has recorded
                     // the refusal on the tool row yet.
@@ -903,7 +923,7 @@ mod tests {
                 approval = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
                         if let Some(approval) = coordinator.pending_list()?.into_iter().next() {
-                            break Ok(approval);
+                            break Ok::<_, crate::HarnessError>(approval);
                         }
                         tokio::task::yield_now().await;
                     }

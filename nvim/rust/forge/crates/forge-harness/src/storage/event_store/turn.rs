@@ -158,7 +158,7 @@ pub(super) fn retain_terminal_notice(
         occurred_at_ms,
         kind,
         heading,
-    )
+    ).map_err(crate::HarnessError::from)
 }
 
 #[cfg(test)]

@@ -196,6 +196,12 @@ pub(crate) struct PendingExecutionPhase {
 #[error("{0}")]
 pub(super) struct CompletionRefused(pub(super) String);
 
+impl From<CompletionRefused> for crate::error::HarnessError {
+    fn from(error: CompletionRefused) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 impl PendingExecutionPhase {
     /// Get the task revision that requested implementation completion.
     pub(super) fn permit(&self) -> &crate::task::TaskPermit {
@@ -365,7 +371,7 @@ pub(crate) struct ExecutionScanResult {
 }
 
 /// Identify why a periodic progress observation no longer owns a publication.
-#[derive(Clone, Copy, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ScanDiscard {
     TaskChanged,
@@ -424,7 +430,7 @@ impl WorkspaceCaptureJob {
         if repositories.open(workspace.clone()).await?.is_some() {
             return GitCheckpoint::new(workspace.clone())
                 .capture(&objects, &repositories, &session_id, captured_at_ms)
-                .await;
+                .await.map_err(Into::into);
         }
         tokio::task::spawn_blocking(move || {
             crate::checkpoint::capture_directory(
@@ -435,7 +441,7 @@ impl WorkspaceCaptureJob {
                 captured_at_ms,
             )
         })
-        .await?
+        .await?.map_err(Into::into)
     }
 }
 
@@ -748,6 +754,7 @@ impl HarnessBroker {
                     .then_some(ScanDiscard::Collecting)
             })
         {
+            tracing::debug!(?cause, turn_id = ?scope.turn_id, "discarding execution scan");
             return Ok(None);
         }
         let current = current.context("execution scan has no task")?;
@@ -1476,8 +1483,8 @@ impl HarnessBroker {
                     now_ms,
                 )
             })?;
-        if phase_completion {
-            if execution.state == PlanExecutionState::Complete
+        if phase_completion
+            && execution.state == PlanExecutionState::Complete
                 && let Some(lifecycle) = execution.lifecycle.last().cloned()
                 && let Some((exchange_id, event)) =
                     crate::timeline::execution_event(&execution.id, lifecycle)
@@ -1485,7 +1492,6 @@ impl HarnessBroker {
             {
                 current_interaction.append_projected_plan_event(std::sync::Arc::new(event));
             }
-        }
         let projection = if phase_completion {
             None
         } else {
@@ -1569,7 +1575,7 @@ impl HarnessBroker {
             .load(std::sync::atomic::Ordering::Relaxed);
         self.presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
             .publish_execution_review(
                 exchange,
                 projection.source_start,

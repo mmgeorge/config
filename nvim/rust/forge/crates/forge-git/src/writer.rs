@@ -328,6 +328,8 @@ pub struct WriteOutcome {
     /// Affected-path status collected after execution. None requires a full refresh.
     pub settled: Option<WriteSettlement>,
     pub settlement_diagnostic: Option<String>,
+    /// Typed failures encountered while committing and collecting this write.
+    pub failures: Vec<Arc<crate::error::GitError>>,
 }
 
 #[derive(Clone, Debug)]
@@ -516,21 +518,30 @@ impl GitWriteService {
                     .and_then(|result| result)
                     {
                         Ok(outcome) => outcome,
-                        Err(error) => WriteOutcome {
-                            operation,
-                            target: vec![TargetOutcome {
-                                path: None,
-                                completion: TargetCompletion::OutcomeUnknown,
-                                exit_code: None,
-                                diagnostic: Some(format!("Git worker failed: {error}")),
-                            }],
-                            affected: Vec::new(),
-                            settled: None,
-                            settlement_diagnostic: None,
-                        },
+                        Err(error) => {
+                            let mut outcome = WriteOutcome {
+                                operation,
+                                target: vec![TargetOutcome {
+                                    path: None,
+                                    completion: TargetCompletion::OutcomeUnknown,
+                                    exit_code: None,
+                                    diagnostic: Some(format!("Git worker failed: {error}")),
+                                }],
+                                affected: Vec::new(),
+                                settled: None,
+                                settlement_diagnostic: None,
+                                failures: Vec::new(),
+                            };
+                            outcome.failures.push(Arc::new(error));
+                            outcome
+                        }
                     }
                 }
-                Err(error) => intent.failure(TargetCompletion::NotStarted, error.to_string()),
+                Err(error) => {
+                    let mut outcome = intent.failure(TargetCompletion::NotStarted, error.to_string());
+                    outcome.failures.push(Arc::new(error));
+                    outcome
+                }
             };
             let outcome = Arc::new(outcome);
             retained_outcome
@@ -728,6 +739,7 @@ impl GitWriteIntent {
             affected: self.action.paths(),
             settled: None,
             settlement_diagnostic: None,
+            failures: Vec::new(),
         }
     }
 }
@@ -1147,6 +1159,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                 TargetCompletion::Rejected,
                 format!("write precondition rejected: {error:#}"),
             );
+            outcome.failures.push(Arc::new(error));
             if !outcome.affected.is_empty() {
                 match settle_paths(
                     &intent.repository,
@@ -1155,19 +1168,29 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                 ) {
                     Ok(path) => outcome.settled = Some(path),
                     Err(error) => {
-                        outcome.settlement_diagnostic =
-                            Some(format!("rejected write reconciliation failed: {error:#}"))
+                        retain_settlement_failure(
+                            &mut outcome,
+                            "rejected write reconciliation failed",
+                            error,
+                        );
                     }
                 }
                 if let Err(error) = intent.repository.invalidate() {
-                    outcome.settlement_diagnostic =
-                        Some(format!("rejected write invalidation failed: {error:#}"));
+                    retain_settlement_failure(
+                        &mut outcome,
+                        "rejected write invalidation failed",
+                        error,
+                    );
                 }
             }
             if !outcome.affected.is_empty() && outcome.settled.is_none() {
-                let _ = guard.finish_quarantined(OperationCompletion::Failed);
+                if let Err(error) = guard.finish_quarantined(OperationCompletion::Failed) {
+                    retain_settlement_failure(&mut outcome, "quarantine receipt failed", error);
+                }
             } else {
-                let _ = guard.finish(OperationCompletion::Failed);
+                if let Err(error) = guard.finish(OperationCompletion::Failed) {
+                    retain_settlement_failure(&mut outcome, "write receipt failed", error);
+                }
             }
             return outcome;
         }
@@ -1183,6 +1206,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         affected: intent.action.paths(),
         settled: None,
         settlement_diagnostic: None,
+        failures: Vec::new(),
     };
     intent.store.writes.phase(intent.operation(), "executing");
     let mut stopped = false;
@@ -1233,6 +1257,8 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         };
         group_validation_us += validating.elapsed().as_micros();
         if let Err(error) = validated {
+            let error = Arc::new(error);
+            outcome.failures.push(Arc::clone(&error));
             outcome
                 .target
                 .extend(
@@ -1273,7 +1299,11 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                     String::from_utf8_lossy(&output.stderr)
                 )),
             ),
-            Err(error) => (TargetCompletion::OutcomeUnknown, Some(format!("{error:#}"))),
+            Err(error) => {
+                let diagnostic = format!("{error:#}");
+                outcome.failures.push(Arc::new(error));
+                (TargetCompletion::OutcomeUnknown, Some(diagnostic))
+            }
         };
         stopped = completion != TargetCompletion::Completed;
         outcome
@@ -1310,7 +1340,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         intent.repository.invalidate().map(|_| ())
     };
     if let Err(error) = invalidated {
-        outcome.settlement_diagnostic = Some(format!("invalidation failed: {error:#}"));
+        retain_settlement_failure(&mut outcome, "invalidation failed", error);
     } else if !outcome.affected.is_empty() {
         let observing = Instant::now();
         let mut timing = BTreeMap::new();
@@ -1322,8 +1352,11 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         match settle_paths(&intent.repository, scope, &mut timing) {
             Ok(path) => outcome.settled = Some(path),
             Err(error) => {
-                outcome.settlement_diagnostic =
-                    Some(format!("affected-path settlement failed: {error:#}"))
+                retain_settlement_failure(
+                    &mut outcome,
+                    "affected-path settlement failed",
+                    error,
+                );
             }
         }
         timing.insert("settlement_read", observing.elapsed().as_micros());
@@ -1338,19 +1371,18 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             .writes
             .phase(intent.operation(), "settling_consumer");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&outcome)));
-        let failure = match result {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(format!("native consumer settlement failed: {error:#}")),
-            Err(_) => Some("native consumer settlement panicked".into()),
-        };
-        if let Some(failure) = failure {
-            outcome.settlement_diagnostic = Some(bounded_diagnostic(&match outcome
-                .settlement_diagnostic
-                .take()
-            {
-                Some(previous) => format!("{previous}\n{failure}"),
-                None => failure,
-            }));
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => retain_settlement_failure(
+                &mut outcome,
+                "native consumer settlement failed",
+                error,
+            ),
+            Err(_) => retain_settlement_failure(
+                &mut outcome,
+                "native consumer settlement panicked",
+                crate::GitError::Rejected("native consumer settlement panicked".into()),
+            ),
         }
     }
     let completion = if outcome
@@ -1370,7 +1402,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         guard.finish(completion)
     };
     if let Err(error) = completion {
-        outcome.settlement_diagnostic = Some(format!("receipt collection failed: {error:#}"));
+        retain_settlement_failure(&mut outcome, "receipt collection failed", error);
     }
     outcome
 }
@@ -1409,6 +1441,16 @@ fn bounded_diagnostic(text: &str) -> String {
         start += 1;
     }
     format!("{}{notice}{}", &text[..end], &text[start..])
+}
+
+fn retain_settlement_failure(outcome: &mut WriteOutcome, operation: &str, error: crate::GitError) {
+    let error = Arc::new(error.context(operation));
+    let diagnostic = format!("{error:#}");
+    outcome.failures.push(error);
+    outcome.settlement_diagnostic = Some(bounded_diagnostic(&match outcome.settlement_diagnostic.take() {
+        Some(previous) => format!("{previous}\n{diagnostic}"),
+        None => diagnostic,
+    }));
 }
 
 /// Reports a path group whose targets already hold the requested state, so no process ran.

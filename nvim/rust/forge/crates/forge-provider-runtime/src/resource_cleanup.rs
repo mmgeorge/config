@@ -289,13 +289,18 @@ impl RetainedProfile {
             && let Err(error) = retained.close()
         {
             return Err(match error.into_provider_error(operation) {
-                ProviderError::Failure { failure, message } => ProviderError::from_failure(
-                    failure.at_phase(
+                ProviderError::Failure {
+                    failure,
+                    message,
+                    source,
+                } => ProviderError::Failure {
+                    failure: failure.at_phase(
                         forge_provider_api::ProviderPhase::Collection,
                         forge_provider_api::FailureDisposition::Invalidated,
                     ),
                     message,
-                ),
+                    source,
+                },
                 error => error,
             });
         }

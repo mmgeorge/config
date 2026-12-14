@@ -77,7 +77,7 @@ impl BrokerObserver {
     pub(crate) async fn prepare_owner_plan_edit(
         &self,
         edit: &crate::exchange::command::PlanEdit,
-        operation_id: &str,
+        _operation_id: &str,
         current: Option<&crate::task::Task>,
         now_ms: i64,
     ) -> std::result::Result<
@@ -691,7 +691,7 @@ impl BrokerObserver {
             .load_checkpoint(&checkpoint)?
             .context("the execution checkpoint is missing")?;
         design.baseline_drift("execution checkpoint", |path| {
-            checkpoint.read(&store.objects, path)
+            Ok(checkpoint.read(&store.objects, path)?)
         })
     }
 
@@ -918,7 +918,7 @@ impl BrokerObserver {
         let metadata = self
             .metadata
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?;
         crate::error::ensure!(
             !metadata.capability.approval_mode_list.is_empty(),
             "execution has no available approval mode"
@@ -1470,7 +1470,7 @@ impl HarnessBroker {
             {
                 design
                     .baseline_drift("execution checkpoint", |path| {
-                        baseline.read(&self.store.objects, path)
+                        baseline.read(&self.store.objects, path).map_err(crate::HarnessError::from)
                     })?
                     .require_fresh()?;
             } else {
@@ -1568,7 +1568,7 @@ impl HarnessBroker {
             Some(record) => match self.execution_baseline(record)? {
                 Some(baseline) => !design
                     .baseline_drift("execution checkpoint", |path| {
-                        baseline.read(&self.store.objects, path)
+                        baseline.read(&self.store.objects, path).map_err(crate::HarnessError::from)
                     })?
                     .paths()
                     .is_empty(),

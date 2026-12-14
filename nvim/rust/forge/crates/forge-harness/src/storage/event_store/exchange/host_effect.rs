@@ -60,7 +60,7 @@ pub(in crate::storage::event_store) fn write(
             && exchange.disposition() == HistoryDisposition::Current,
         "host file effect crosses original exchange ownership"
     );
-    host_effect::write(connection, objects, exchange, edit, occurred_at_ms, heading)
+    host_effect::write(connection, objects, exchange, edit, occurred_at_ms, heading).map_err(crate::HarnessError::from)
 }
 
 fn heading(change: &HostFileChange) -> Option<String> {

@@ -167,7 +167,7 @@ impl RemoteQueue {
     ) -> Result<QueuedRemoteOperation> {
         let retained_bytes = retained_bytes
             .checked_add(scope.retained_bytes()?)
-            .ok_or_else(|| GithubError::Invalid(format!("GitHub mutation input size overflow")))?;
+            .ok_or_else(|| GithubError::Invalid("GitHub mutation input size overflow".to_owned()))?;
         let mut state = self.state.lock().expect("GitHub remote queue poisoned");
         ensure!(!state.closed, "GitHub mutation admission is closed");
         ensure!(
@@ -188,12 +188,12 @@ impl RemoteQueue {
         let id = state
             .next
             .checked_add(1)
-            .ok_or_else(|| GithubError::Invalid(format!("GitHub operation identity exhausted")))?;
+            .ok_or_else(|| GithubError::Invalid("GitHub operation identity exhausted".to_owned()))?;
         self.input_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
                 bytes.checked_add(retained_bytes)
             })
-            .map_err(|_| GithubError::Invalid(format!("GitHub mutation input accounting overflow")))?;
+            .map_err(|_| GithubError::Invalid("GitHub mutation input accounting overflow".to_owned()))?;
         state.next = id;
         state.admitted += 1;
         let entry = state.resource.entry(resource.clone()).or_default();
@@ -235,7 +235,7 @@ impl RemoteQueue {
                 removed += 1;
                 let _ = pending
                     .sender
-                    .send(Err(GithubError::Invalid(format!("GitHub mutation admission is closed"))));
+                    .send(Err(GithubError::Invalid("GitHub mutation admission is closed".to_owned())));
             }
         }
         state.admitted -= removed;
@@ -272,9 +272,7 @@ impl RemoteQueue {
         while let Some(pending) = entry.pending.pop_front() {
             if entry.uncertain.is_some() && pending.intent == RemoteIntent::Mutation {
                 removed += 1;
-                let _ = pending.sender.send(Err(GithubError::Invalid(format!(
-                    "OutcomeUnknown: preceding mutation requires reconciliation"
-                ))));
+                let _ = pending.sender.send(Err(GithubError::Invalid("OutcomeUnknown: preceding mutation requires reconciliation".to_string())));
             } else if pending.sender.send(Ok(())).is_ok() {
                 entry.active = Some(pending.id);
                 break;
@@ -299,7 +297,7 @@ impl QueuedRemoteOperation {
         let Self { lease, receiver } = self;
         receiver
             .await
-            .map_err(|_| GithubError::Invalid(format!("GitHub mutation queue ended without admission")))??;
+            .map_err(|_| GithubError::Invalid("GitHub mutation queue ended without admission".to_owned()))??;
         Ok(RemoteOperation { lease })
     }
 }

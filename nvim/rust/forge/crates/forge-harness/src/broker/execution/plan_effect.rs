@@ -238,7 +238,7 @@ impl PlanSubmissionJob {
                 )
                     || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
                 {
-                    guard.cancel_definite()?;
+                    return Err(error.after_cleanup(guard.cancel_definite()));
                 }
                 return Err(error);
             }
@@ -455,8 +455,7 @@ impl PlanMutationJob {
                 match crate::plan::apply_plan_edit(&original, *request) {
                     Ok(result) => result.document,
                     Err(error) => {
-                        guard.cancel_definite()?;
-                        return Err(error);
+                        return Err(crate::HarnessError::from(error).after_cleanup(guard.cancel_definite()));
                     }
                 }
             }
@@ -464,8 +463,7 @@ impl PlanMutationJob {
                 match original.patch_design(&crate::plan::PlanWorkspace(&workspace), request) {
                     Ok(document) => document,
                     Err(error) => {
-                        guard.cancel_definite()?;
-                        return Err(error);
+                        return Err(crate::HarnessError::from(error).after_cleanup(guard.cancel_definite()));
                     }
                 }
             }
@@ -474,8 +472,7 @@ impl PlanMutationJob {
             if let Err(error) =
                 PlanStateMachine::apply(&mut plan, PlanEvent::ChangesRequested, now_ms)
             {
-                guard.cancel_definite()?;
-                return Err(error);
+                return Err(error.after_cleanup(guard.cancel_definite()));
             }
             plan.review = None;
             plan.user_revision += 1;
@@ -495,7 +492,7 @@ impl PlanMutationJob {
             )
                 || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
             {
-                guard.cancel_definite()?;
+                return Err(error.after_cleanup(guard.cancel_definite()));
             }
             return Err(error);
         }
@@ -639,7 +636,7 @@ impl HarnessBroker {
                     )
                         || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
                     {
-                        guard.cancel_definite()?;
+                        return Err(error.after_cleanup(guard.cancel_definite()));
                     }
                     return Err(error);
                 }

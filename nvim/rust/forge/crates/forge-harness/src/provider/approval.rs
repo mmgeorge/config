@@ -79,6 +79,12 @@ impl PolicyRecheck {
 #[error("the saved permission policy now denies this request")]
 struct PolicyNowDenies;
 
+impl From<PolicyNowDenies> for crate::error::HarnessError {
+    fn from(error: PolicyNowDenies) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 struct PendingApproval {
     token: Uuid,
     view: ApprovalRequestView,
@@ -132,7 +138,7 @@ impl PendingApproval {
 #[error(
     "tui-test is off for this Harness session. The user can enable it with /tui or under Permissions in /config."
 )]
-pub(crate) struct TuiTestDisabled;
+pub struct TuiTestDisabled;
 
 /// Enforce the session capability independently of saved command rules and approval mode.
 fn require_tui_test(required: bool, policy: Option<&DirectoryPolicy>) -> Result<()> {
@@ -157,7 +163,7 @@ impl ApprovalAuthority {
         *self
             .0
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval authority poisoned")))? = true;
+            .map_err(|_| crate::error::HarnessError::Rejected("approval authority poisoned".to_owned()))? = true;
         Ok(())
     }
 }
@@ -226,7 +232,7 @@ impl PermissionCoordinator {
         let policy = self
             .directory_by_scope
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("directory permission lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("directory permission lock poisoned".to_owned()))?;
         Ok(scope
             .and_then(|scope| policy.get(scope))
             .is_some_and(|policy| policy.write_access() == crate::session::WriteScope::Off))
@@ -272,7 +278,7 @@ impl PermissionCoordinator {
     ) -> Result<()> {
         self.approval_mode_by_owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval mode lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval mode lock poisoned".to_owned()))?
             .insert(owner.clone(), mode);
         Ok(())
     }
@@ -285,7 +291,7 @@ impl PermissionCoordinator {
         Ok(self
             .approval_mode_by_owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval mode lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval mode lock poisoned".to_owned()))?
             .get(owner)
             .copied())
     }
@@ -311,7 +317,7 @@ impl PermissionCoordinator {
             let pending_map = self
                 .pending_map
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?;
             pending_map
                 .iter()
                 .filter(|(_, pending)| {
@@ -336,14 +342,14 @@ impl PermissionCoordinator {
             let mode_by_owner = self
                 .approval_mode_by_owner
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("approval mode lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Rejected("approval mode lock poisoned".to_owned()))?;
             if mode_by_owner.get(owner) != Some(&mode) {
                 break;
             }
             let mut pending_map = self
                 .pending_map
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?;
             if let std::collections::btree_map::Entry::Occupied(entry) = pending_map.entry(id)
                 && entry.get().token == token
                 && !entry
@@ -458,7 +464,7 @@ impl PermissionCoordinator {
         let mut directory = self
             .directory_by_scope
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("directory permission lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("directory permission lock poisoned".to_owned()))?;
         crate::error::ensure!(
             !directory.contains_key(scope),
             "directory access already belongs to an active execution"
@@ -485,7 +491,7 @@ impl PermissionCoordinator {
         let mut scope = self
             .skill_by_owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("skill permission lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("skill permission lock poisoned".to_owned()))?;
         crate::error::ensure!(
             !scope.contains_key(&owner),
             "skill access already belongs to an active execution"
@@ -518,7 +524,7 @@ impl PermissionCoordinator {
     pub fn configure_timeout(&self, session_id: &str, timeout: InputTimeout) -> Result<()> {
         self.timeout_by_session
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval timeout lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval timeout lock poisoned".to_owned()))?
             .insert(session_id.to_owned(), timeout.validate()?);
         Ok(())
     }
@@ -528,7 +534,7 @@ impl PermissionCoordinator {
         Ok(self
             .timeout_by_session
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval timeout lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval timeout lock poisoned".to_owned()))?
             .get(session_id)
             .copied()
             .unwrap_or_default())
@@ -542,7 +548,7 @@ impl PermissionCoordinator {
         let feedback = self
             .feedback_by_owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned()))?
             .remove(owner);
         self.publish_timeout_feedback(owner)?;
         Ok(feedback)
@@ -562,7 +568,7 @@ impl PermissionCoordinator {
             let mut feedback_by_owner = self
                 .feedback_by_owner
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned()))?;
             let Some(feedback) = feedback_by_owner.get_mut(owner) else {
                 return Ok(());
             };
@@ -587,11 +593,11 @@ impl PermissionCoordinator {
         let feedback = self
             .feedback_by_owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned()))?;
         let mut watch = self
             .feedback_watch
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback subscription lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("approval feedback subscription lock poisoned".to_owned()))?;
         watch.retain(|_, sender| sender.receiver_count() > 0);
         Ok(watch
             .entry(owner.clone())
@@ -603,11 +609,11 @@ impl PermissionCoordinator {
         let feedback = self
             .feedback_by_owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned()))?;
         let mut watch = self
             .feedback_watch
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback subscription lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("approval feedback subscription lock poisoned".to_owned()))?;
         watch.retain(|_, sender| sender.receiver_count() > 0);
         if let Some(sender) = watch.get(owner) {
             sender.send_if_modified(|pending| {
@@ -635,7 +641,7 @@ impl PermissionCoordinator {
         let pending_map = self
             .pending_map
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?;
         let mut expired_count = 0;
         for pending in pending_map.values().filter(|pending| {
             pending.view.deadline.is_some() && pending.view.execution_owner.as_ref() == Some(owner)
@@ -652,7 +658,7 @@ impl PermissionCoordinator {
         Ok(self
             .feedback_by_owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned()))?
             .contains_key(owner))
     }
 
@@ -717,7 +723,7 @@ impl PermissionCoordinator {
                 self.directory_by_scope
                     .lock()
                     .map(|directory| directory.get(scope).cloned())
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("directory permission lock poisoned")))
+                    .map_err(|_| crate::error::HarnessError::Rejected("directory permission lock poisoned".to_owned()))
             })
             .transpose()?
             .flatten();
@@ -736,7 +742,7 @@ impl PermissionCoordinator {
                 let mut store = self
                     .store
                     .write()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected("permission store lock poisoned".to_owned()))?;
                 store.refresh()?;
                 let workspace = store.compiled().workspace().to_path_buf();
                 let evaluation = if let Some(policy) = &directory_policy {
@@ -782,7 +788,7 @@ impl PermissionCoordinator {
             let scopes = self
                 .skill_by_owner
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("skill permission lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Rejected("skill permission lock poisoned".to_owned()))?;
             let access = address
                 .as_ref()
                 .map(|address| address.scope.owner())
@@ -805,7 +811,7 @@ impl PermissionCoordinator {
                         let compiled = self
                             .store
                             .read()
-                            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
+                            .map_err(|_| crate::error::HarnessError::Rejected("permission store lock poisoned".to_owned()))?
                             .compiled();
                         let result = if let Some(policy) = &directory_policy {
                             policy.evaluate(&compiled, &mut canonical)?
@@ -1088,7 +1094,7 @@ impl PermissionCoordinator {
         let timeout = self
             .timeout_by_session
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval timeout lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval timeout lock poisoned".to_owned()))?
             .get(
                 view.execution_owner
                     .as_ref()
@@ -1116,7 +1122,7 @@ impl PermissionCoordinator {
                     authority
                         .0
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("approval authority poisoned")))
+                        .map_err(|_| crate::error::HarnessError::Rejected("approval authority poisoned".to_owned()))
                 })
                 .transpose()?;
             crate::error::ensure!(
@@ -1126,7 +1132,7 @@ impl PermissionCoordinator {
             let mut pending = self
                 .pending_map
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?;
             crate::error::ensure!(
                 !pending.contains_key(&id),
                 "approval request {id} is already pending"
@@ -1174,16 +1180,16 @@ impl PermissionCoordinator {
             result = &mut receiver => result.with_context(|| format!("approval request {id} was cancelled")),
             () = expiry => {
                 let pending = {
-                    let generation = authority.as_ref().map(|authority| authority.0.lock().map_err(|_| crate::error::HarnessError::Rejected(format!("approval authority poisoned")))).transpose()?;
+                    let generation = authority.as_ref().map(|authority| authority.0.lock().map_err(|_| crate::error::HarnessError::Rejected("approval authority poisoned".to_owned()))).transpose()?;
                     if generation.as_ref().is_some_and(|retired| **retired) {
                         return Ok(ApprovalResolution::Cancel);
                     }
-                    let mut pending = self.pending_map.lock().map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?.remove(&id);
+                    let mut pending = self.pending_map.lock().map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?.remove(&id);
                     if let Some(pending) = &mut pending {
                         pending.view.resolution_source = ResolutionSource::Timeout;
                         if let Some(owner) = &pending.view.execution_owner {
                             {
-                                let mut feedback_by_owner = self.feedback_by_owner.lock().map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback lock poisoned")))?;
+                                let mut feedback_by_owner = self.feedback_by_owner.lock().map_err(|_| crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned()))?;
                                 let feedback = feedback_by_owner.entry(owner.clone()).or_default();
                                 feedback.request_push(pending.presentation.clone());
                             }
@@ -1215,7 +1221,7 @@ impl PermissionCoordinator {
             let (token, authority) = self
                 .pending_map
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?
+                .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?
                 .get(approval_id)
                 .map(|pending| (pending.token, pending.authority.clone()))
                 .with_context(|| format!("approval request is no longer pending: {approval_id}"))?;
@@ -1225,7 +1231,7 @@ impl PermissionCoordinator {
                     authority
                         .0
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("approval authority poisoned")))
+                        .map_err(|_| crate::error::HarnessError::Rejected("approval authority poisoned".to_owned()))
                 })
                 .transpose()?;
             crate::error::ensure!(
@@ -1236,7 +1242,7 @@ impl PermissionCoordinator {
                 let mut pending_map = self
                     .pending_map
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?;
                 let std::collections::btree_map::Entry::Occupied(entry) =
                     pending_map.entry(approval_id.to_owned())
                 else {
@@ -1346,7 +1352,7 @@ impl PermissionCoordinator {
                 {
                     self.store
                         .write()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
+                        .map_err(|_| crate::error::HarnessError::Rejected("permission store lock poisoned".to_owned()))?
                         .commit_approval(
                             |store| recheck.admits(store),
                             &rule_list,
@@ -1380,7 +1386,7 @@ impl PermissionCoordinator {
                 ApprovalCancellationReason::PersistenceFailed(
                     crate::provider::lifecycle_error::diagnostic(
                         forge_provider_api::ProviderOperation::TurnStart,
-                        error.as_ref(),
+                        &error,
                     ),
                 ),
             )
@@ -1423,7 +1429,7 @@ impl PermissionCoordinator {
     pub fn pending_presentations(&self) -> Result<Vec<ApprovalRequestPresentation>> {
         self.pending_map
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?
             .values()
             .map(|pending| {
                 Ok(ApprovalRequestPresentation {
@@ -1452,7 +1458,7 @@ impl PermissionCoordinator {
         Ok(self
             .pending_map
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?
             .get(id)
             .is_some_and(|pending| {
                 pending.view.execution_owner.as_ref() == Some(&owner)
@@ -1465,7 +1471,7 @@ impl PermissionCoordinator {
         Ok(self
             .pending_map
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?
             .values()
             .map(|pending| pending.view.clone())
             .collect())
@@ -1474,12 +1480,12 @@ impl PermissionCoordinator {
     pub async fn cancel_all(&self, event_sink: Option<&HarnessEventSink>) -> Result<()> {
         self.feedback_by_owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned()))?
             .clear();
         for sender in self
             .feedback_watch
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("approval feedback subscription lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("approval feedback subscription lock poisoned".to_owned()))?
             .values()
         {
             sender.send_if_modified(|pending| {
@@ -1495,7 +1501,7 @@ impl PermissionCoordinator {
             let mut pending_map = self
                 .pending_map
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?;
             std::mem::take(&mut *pending_map)
                 .into_values()
                 .collect::<Vec<_>>()
@@ -1612,7 +1618,7 @@ impl PermissionCoordinator {
             let mut pending_map = self
                 .pending_map
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("approval registry lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned()))?;
             let id_list: Vec<_> = pending_map
                 .iter()
                 .filter(|(_, pending)| pending.view.execution_owner.as_ref() == Some(owner))
@@ -1968,8 +1974,8 @@ fn command_precheck(
         Err(ResolutionFailure::Analysis(failure)) => {
             Err(crate::permissions::matcher::CommandAnalysisError { shell, failure })
         }
-        Err(ResolutionFailure::DiscoveryUnavailable(cause)) => Ok(Some(format!(
-            "Harness could not pre-check this command's names ({cause})."
+        Err(ResolutionFailure::DiscoveryUnavailable { message, .. }) => Ok(Some(format!(
+            "Harness could not pre-check this command's names ({message})."
         ))),
     }
 }

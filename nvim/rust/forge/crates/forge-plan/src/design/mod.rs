@@ -922,11 +922,11 @@ impl DeclarationDesign {
     }
 
     /// Compare plan baselines and destinations against the sources `read` returns.
-    pub fn baseline_drift(
+    pub fn baseline_drift<E: From<crate::PlanError>>(
         &self,
         origin: &'static str,
-        read: impl Fn(&str) -> Result<Option<Vec<u8>>>,
-    ) -> Result<PlanSourceDrift> {
+        read: impl Fn(&str) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<PlanSourceDrift, E> {
         let paths = if self.authoring_fingerprint.is_some() {
             self.baseline
                 .keys()

@@ -258,9 +258,9 @@ impl AdapterProcess {
                 if bytes.last() == Some(&b'\r') {
                     bytes.pop();
                 }
-                return String::from_utf8(bytes).map(Some).map_err(|error| {
-                    AdapterError::Protocol(format!("process stdout is not UTF-8: {error}"))
-                });
+                return String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|error| AdapterError::protocol_source("process stdout is not UTF-8", error));
             }
             if self.pending.len() > LINE_LIMIT {
                 return Err(AdapterError::Protocol(
@@ -273,9 +273,7 @@ impl AdapterProcess {
                 None => {
                     return String::from_utf8(std::mem::take(&mut self.pending))
                         .map(Some)
-                        .map_err(|error| {
-                            AdapterError::Protocol(format!("process stdout is not UTF-8: {error}"))
-                        });
+                        .map_err(|error| AdapterError::protocol_source("process stdout is not UTF-8", error));
                 }
             }
         }
@@ -300,7 +298,7 @@ impl AdapterProcess {
             .ok_or_else(|| AdapterError::Protocol("process already collected".into()))?;
         let result = worker
             .await
-            .map_err(|error| AdapterError::Protocol(format!("process worker failed: {error}")))?;
+            .map_err(|error| AdapterError::source("collect adapter process worker", error))?;
         self.worker = None;
         result
     }
@@ -455,7 +453,7 @@ mod tests {
         let mut invalid = output(vec![vec![0xff, b'\n']]);
         assert!(matches!(
             invalid.next_line().await,
-            Err(AdapterError::Protocol(_))
+            Err(AdapterError::ProtocolSource { .. })
         ));
         let mut oversized = output(vec![vec![b'x'; LINE_LIMIT + 1]]);
         assert!(matches!(

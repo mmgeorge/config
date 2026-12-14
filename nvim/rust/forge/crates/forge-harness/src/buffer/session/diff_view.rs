@@ -224,7 +224,7 @@ pub(crate) async fn update(
     let (document, transition, operation) = {
         let mut presentation = presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
         match request {
             PresentationRequest::DiffInput { input } => {
                 let open = presentation.validate_input(input)?;
@@ -340,7 +340,7 @@ pub(crate) async fn update(
             let (options, source) = {
                 let mut presentation = presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+                    .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
                 let session_id = presentation.session_id.clone();
                 let open = OpenSession::document_mut(&mut presentation.open, &document)?;
                 let options = match &transition {
@@ -431,7 +431,7 @@ pub(crate) async fn update(
             }
             let mut presentation = presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
             let open = OpenSession::document_mut(&mut presentation.open, &document)?;
             if let Transition::Control(request) = &transition
                 && open.diff.view.requested() != *request
@@ -645,7 +645,7 @@ async fn prepare_diff(
                         })
                     },
                 )
-                .map_err(crate::error::HarnessError::Rejected)?;
+                .map_err(crate::error::HarnessError::from)?;
                 model.collapse_files();
                 if let Some(previous) = previous_model {
                     model.inherit_expansion(&previous);
@@ -741,7 +741,7 @@ async fn prepare_diff(
         if let Some(prepared) = model
             .analyze_file(key, diff, syntax, WorkPriority::Visible)
             .await
-            .map_err(|failure| crate::error::HarnessError::Rejected(format!("timeline source analysis failed: {failure:?}")))?
+        ?
         {
             analysis.push(prepared);
         }
@@ -898,7 +898,7 @@ fn release_indexed_root(
             page: Some((request.rows, request.width.clone())),
         },
     )?;
-    open.view.apply_projection()
+    open.view.apply_projection().map_err(crate::HarnessError::from)
 }
 
 pub(super) fn captured_file_action(
@@ -916,7 +916,7 @@ async fn worker<Value: Send + 'static>(
 ) -> Result<Value> {
     let permit = pool
         .reserve(WorkPriority::Visible, WorkBudget::new(bytes, None))
-        .map_err(|failure| crate::error::HarnessError::Rejected(format!("timeline projection admission failed: {failure:?}")))?;
+        ?;
     let ticket = permit.ticket();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     permit.submit(move |_| {

@@ -89,7 +89,16 @@ impl ClaudeProvider {
             .write(&UserInput::command(command_id, "/compact"))
             .await;
         let ended = match written {
-            Ok(()) => ended.await.ok(),
+            Ok(()) => match ended.await {
+                Ok(ended) => Some(ended),
+                Err(error) => {
+                    session.state.finish_compaction().await;
+                    let cause = failure(ProviderOperation::ThreadCompact, ProviderFailureKind::Protocol)
+                        .with_source(error);
+                    session.invalidate(cause.clone()).await;
+                    return Err(cause);
+                }
+            },
             Err(error) => {
                 session.state.finish_compaction().await;
                 return Err(error.for_operation(ProviderOperation::ThreadCompact));

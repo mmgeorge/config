@@ -16,6 +16,27 @@ pub enum ReviewDocumentError {
     /// Reports a failure in the underlying GitHub service.
     #[error(transparent)]
     Github(#[from] forge_github::error::GithubError),
+    /// Reports a failure while inspecting the checkout.
+    #[error(transparent)]
+    Git(#[from] forge_git::GitError),
+    /// Reports failure to acquire an available document permit.
+    #[error(transparent)]
+    Admission(#[from] tokio::sync::TryAcquireError),
+    /// Reports a worker that ended without delivering its result.
+    #[error(transparent)]
+    WorkerReply(#[from] tokio::sync::oneshot::error::RecvError),
+    /// Reports a classified failure returned by a GitHub remote.
+    #[error(transparent)]
+    Remote(#[from] forge_github::remote::RemoteFailure),
+    /// Reports failure to enter a Tokio runtime.
+    #[error(transparent)]
+    Runtime(#[from] tokio::runtime::TryCurrentError),
+    /// Reports an integer conversion failure.
+    #[error(transparent)]
+    IntegerRange(#[from] std::num::TryFromIntError),
+    /// Reports invalid source representation or identity.
+    #[error(transparent)]
+    Source(#[from] forge_syntax::source::SourceError),
     /// Reports a filesystem failure.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -25,9 +46,24 @@ pub enum ReviewDocumentError {
     /// Reports a hash encoding failure.
     #[error(transparent)]
     Hex(#[from] hex::FromHexError),
+    /// Reports a syntax analysis failure with its classified reason.
+    #[error("PR description syntax analysis failed: {0:?}")]
+    SyntaxAnalysis(forge_syntax::syntax::SyntaxError),
+    /// Reports a diff control rejected by the document.
+    #[error("review diff control failed: {0:?}")]
+    DiffControl(forge_diff_view::view::DiffViewError),
+    /// Reports a source comparison failure while preparing a review file.
+    #[error("review diff analysis failed: {0}")]
+    DiffAnalysis(#[source] forge_diff::engine::EngineError),
     /// Reports a failed background operation.
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
+    /// Reports that analysis work stopped at cancellation or its deadline.
+    #[error("review analysis stopped: {0:?}")]
+    AnalysisStopped(forge_syntax::workers::WorkStop),
+    /// Reports that review analysis could not enter the syntax worker pool.
+    #[error("review analysis admission failed: {0}")]
+    AnalysisAdmission(#[from] forge_syntax::workers::PoolError),
     /// Reports a UTF-8 decoding failure.
     #[error(transparent)]
     Utf8(#[from] std::str::Utf8Error),
@@ -47,6 +83,12 @@ impl ReviewDocumentError {
 
 /// Result type for review document operations.
 pub type Result<T, E = ReviewDocumentError> = std::result::Result<T, E>;
+
+impl From<ReviewDocumentError> for forge_github::error::GithubError {
+    fn from(error: ReviewDocumentError) -> Self {
+        Self::Document(Box::new(error))
+    }
+}
 
 /// Add context while retaining the concrete error.
 pub trait Context<T> {

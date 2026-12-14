@@ -59,7 +59,6 @@ mod rollback_run;
 pub(crate) use reconnect::{ReconnectConfirmation, ReconnectError, ReconnectSnapshot};
 mod settings;
 mod shutdown;
-pub(crate) use driver::ProviderObservationError;
 pub(crate) use forge_exchange::ConversationSection;
 pub(crate) use owner::ExchangeOwner;
 mod record;

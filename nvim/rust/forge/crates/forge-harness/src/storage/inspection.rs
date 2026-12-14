@@ -50,8 +50,8 @@ impl SessionReader {
             &self.connection,
             &self.root,
             &session.id,
-            |exchange| visit(ConversationSection::whole(exchange)),
-        )
+            |exchange| visit(ConversationSection::whole(exchange)).map_err(forge_harness_storage::StorageError::from),
+        ).map_err(crate::HarnessError::from)
     }
 
     pub(crate) fn exchange(&self, session: &str, id: &str) -> Result<Exchange> {

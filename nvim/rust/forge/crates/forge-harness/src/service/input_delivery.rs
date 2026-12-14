@@ -9,7 +9,7 @@ impl SessionController {
             .observer
             .activity
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session activity lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("session activity lock poisoned"))?
             .clone();
         if activity.foreground_id.is_some() && self.observer.native_steer_supported()? {
             Ok(Some(InputRoute::Steering))

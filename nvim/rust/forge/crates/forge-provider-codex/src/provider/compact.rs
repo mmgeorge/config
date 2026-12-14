@@ -65,7 +65,11 @@ impl CodexProvider {
                 }
             }
             session.sink.fail(events::EventDeliveryError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
+                forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable
+                    .with_cause(
+                        "Codex compaction could not be collected",
+                        result.as_ref().expect_err("failure branch retains its error").clone(),
+                    ),
             ));
             // The native reader can return interruption before the retained supervisor
             // selects its cleanup hook. Collect this binding's exclusive runtime here too.
@@ -151,11 +155,12 @@ async fn observe_compaction(
             .await
             .normalize(&message, &mut output, None, &session.workspace)
             .await
-            .map_err(|_| {
+            .map_err(|source| {
                 failure(
                     ProviderOperation::ThreadCompact,
                     ProviderFailureKind::Protocol,
                 )
+                .with_source(source)
             })?;
         let mut completed = None;
         for event in output.event {

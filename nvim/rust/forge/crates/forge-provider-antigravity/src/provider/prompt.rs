@@ -134,12 +134,12 @@ impl AcpProvider {
         drop(admission);
         let accepted = match acceptance.await {
             Ok(result) => result?,
-            Err(_) => {
+            Err(source) => {
                 started_turn.started().await?;
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Transport,
-                ));
+                return Err(
+                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+                        .with_source(source),
+                );
             }
         };
         started_turn.started().await?;
@@ -414,7 +414,10 @@ async fn settle_prompt(
         .clone()
         .map(forge_provider_api::CheckpointId::new)
         .transpose()
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        .map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                .with_source(source)
+        })?;
     finished?;
     let usage = turn_usage(request, &native_end, completed_at_ms)?;
     forge_provider_api::TurnResult::new(
@@ -425,7 +428,9 @@ async fn settle_prompt(
         usage.into_iter().collect(),
         checkpoint,
     )
-    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+    .map_err(|source| {
+        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+    })
 }
 
 /// End a prompt that failed after admission, closing any native work it started.

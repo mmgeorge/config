@@ -171,10 +171,10 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
         match graceful.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => errors.push(error),
-            Err(_) => errors.push(failure(
-                ProviderOperation::ThreadClose,
-                ProviderFailureKind::Timeout,
-            )),
+            Err(source) => errors.push(
+                failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout)
+                    .with_source(source),
+            ),
         }
     }
     // Explicit binding close owns the entire transport, including unresponsive prompts.

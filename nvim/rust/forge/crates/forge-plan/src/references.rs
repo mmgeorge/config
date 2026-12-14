@@ -336,7 +336,7 @@ impl PlanReferenceIndex {
                 let lines = behavior.text().lines().collect::<Vec<_>>();
                 for reference in behavior
                     .references()
-                    .map_err(|error| crate::error::rejected!("{error:?}"))?
+                    ?
                 {
                     let key = AlgorithmLocation {
                         path: path.clone(),
@@ -714,7 +714,7 @@ impl PlanReferenceIndex {
             let source = behavior.text_mut();
             *source = super::source_edit::SourceRevision::new(source)
                 .prepare_tokens(positions, &symbol.name, name)
-                .map_err(|error| crate::error::rejected!("Behavior rename token changed: {error:#}"))?
+                .map_err(|error| error.context("Behavior rename token changed"))?
                 .apply();
         }
         ensure!(

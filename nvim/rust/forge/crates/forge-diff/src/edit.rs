@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     ops::Range,
+    sync::Arc,
 };
 
 use crate::raw::{RawDiff, RawHunk, RawHunkId, compute_hunks};
@@ -62,7 +63,7 @@ pub struct AppliedEdit {
     after: SourceVersion,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum EditError {
     UnknownHunk,
     /// A selected line falls outside its raw hunk.
@@ -71,7 +72,7 @@ pub enum EditError {
     AmbiguousScope,
     Overlap,
     SizeOverflow,
-    Allocation(String),
+    Allocation(Arc<std::collections::TryReserveError>),
     Source(SourceError),
 }
 
@@ -94,7 +95,33 @@ impl fmt::Display for EditError {
     }
 }
 
-impl std::error::Error for EditError {}
+impl PartialEq for EditError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::UnknownHunk, Self::UnknownHunk)
+            | (Self::UnknownLine, Self::UnknownLine)
+            | (Self::DifferentSource, Self::DifferentSource)
+            | (Self::AmbiguousScope, Self::AmbiguousScope)
+            | (Self::Overlap, Self::Overlap)
+            | (Self::SizeOverflow, Self::SizeOverflow) => true,
+            (Self::Allocation(left), Self::Allocation(right)) => left.to_string() == right.to_string(),
+            (Self::Source(left), Self::Source(right)) => left.to_string() == right.to_string(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for EditError {}
+
+impl std::error::Error for EditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Allocation(source) => Some(source.as_ref()),
+            Self::Source(source) => Some(source),
+            _ => None,
+        }
+    }
+}
 
 impl EditSelection {
     /// Captures a deduplicated subset of one comparison, rejecting foreign hunk identities.
@@ -386,7 +413,7 @@ impl EditSelection {
         let mut content = Vec::new();
         content
             .try_reserve_exact(size)
-            .map_err(|error| EditError::Allocation(error.to_string()))?;
+            .map_err(|error| EditError::Allocation(Arc::new(error)))?;
         let mut position = 0;
         for replacement in &self.replacement {
             content.extend_from_slice(&self.before.bytes()[position..replacement.range.start]);
@@ -751,7 +778,7 @@ fn scoped_replacement(
     let mut content = Vec::new();
     content
         .try_reserve_exact(length)
-        .map_err(|error| EditError::Allocation(error.to_string()))?;
+        .map_err(|error| EditError::Allocation(Arc::new(error)))?;
     for (source, bytes) in piece {
         content.extend_from_slice(&source.bytes()[bytes]);
     }

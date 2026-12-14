@@ -65,7 +65,7 @@ impl VitestAdapter {
                 .await
                 .map_err(AdapterError::Storage)?;
             let encoded = serde_json::to_vec(&selection.ids)
-                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                .map_err(|error| AdapterError::source("encode Vitest case selection", error))?;
             tokio::fs::write(&ids, encoded)
                 .await
                 .map_err(AdapterError::Storage)?;
@@ -96,12 +96,13 @@ impl VitestAdapter {
         tokio::select! {
             biased;
             result = &mut stream => {
-                if result.is_err() {
-                    process.cancel();
-                }
+                if result.is_err() { process.cancel(); }
                 let exited = process.wait().await;
-                result?;
-                exited
+                match (result, exited) {
+                    (Err(error), Err(cleanup)) => Err(error.with_secondary(cleanup)),
+                    (Err(error), Ok(_)) => Err(error),
+                    (Ok(()), result) => result,
+                }
             }
             exited = process.collect() => {
                 let exited = exited?;

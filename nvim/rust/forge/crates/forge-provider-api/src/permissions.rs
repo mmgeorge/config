@@ -175,6 +175,11 @@ impl std::fmt::Display for CommandAnalysisError {
                 "shell_command_analysis_failed: Harness could not finish {:?} command analysis: {reason}. No command was executed.",
                 self.shell
             ),
+            forge_shell::shell::CommandAnalysisFailure::Tokenization(error) => write!(
+                formatter,
+                "shell_command_parse_error: Harness could not decode the {:?} command tokens ({error}). No command was executed.",
+                self.shell
+            ),
         }
     }
 }

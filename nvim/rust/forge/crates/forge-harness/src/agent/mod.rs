@@ -40,6 +40,7 @@ pub use capability::AgentCapability;
 pub use forge_exchange::Delegation;
 pub use forge_provider_api::agent::AgentLifecycleEvent;
 pub use identity::{Agent, AgentState};
+pub(crate) use observed::ObservedAgentError;
 pub use observed::{
     ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
 };

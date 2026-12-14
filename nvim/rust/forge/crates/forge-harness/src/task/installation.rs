@@ -65,11 +65,6 @@ impl TaskInstallation {
         })
     }
 
-    /// Get the prepared task without allowing its initial input identity to change.
-    pub(crate) fn task(&self) -> &Task {
-        &self.task
-    }
-
     /// Consume the validated installation into its atomic task/checkpoint transaction.
     pub(crate) fn into_parts(self) -> (Task, TaskInstallationWork, TaskEffects<'static>) {
         let Self {

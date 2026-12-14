@@ -31,6 +31,23 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A saved projection failed because its patch was malformed or its captured contract was invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum SavedDiffProjectionError {
+    /// The saved unified patch could not be parsed.
+    #[error(transparent)]
+    Patch(#[from] forge_diff::patch::PatchParseError),
+    /// The saved projection violates a document contract.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl From<&str> for SavedDiffProjectionError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_owned())
+    }
+}
+
 #[derive(Clone)]
 pub struct SavedDiffProjection {
     text: Arc<String>,
@@ -180,7 +197,7 @@ impl SavedDiffProjection {
     pub fn new(
         source: SavedDiffSource,
         patch_presentation: SavedPatchPresentation,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SavedDiffProjectionError> {
         Self::new_with_file_labels(source, patch_presentation, |_| None)
     }
 
@@ -189,8 +206,8 @@ impl SavedDiffProjection {
         source: SavedDiffSource,
         patch_presentation: SavedPatchPresentation,
         file_label: impl Fn(&str) -> Option<String>,
-    ) -> Result<Self, String> {
-        let patch = UnifiedPatch::parse(&source.text).map_err(|failure| failure.to_string())?;
+    ) -> Result<Self, SavedDiffProjectionError> {
+        let patch = UnifiedPatch::parse(&source.text)?;
         let label = |path: &str| file_label(path).unwrap_or_else(|| path.to_owned());
         let mut captured = BTreeMap::new();
         for file in source.file {

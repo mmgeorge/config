@@ -88,7 +88,7 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
 
 /// Reject server catalog details addressed to a different or retired binding.
 #[tokio::test]
-async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<()> {
+async fn context_inspection_server_catalog_requires_sampled_binding() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use crate::provider::test_support::{EventFixtureProvider, host_fixture_provider};
     use forge_provider_api::catalog::{
         McpDefinition, McpQuery, McpStatus, McpToolDefinition, McpTransportKind,

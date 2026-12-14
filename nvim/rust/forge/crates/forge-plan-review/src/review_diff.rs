@@ -173,10 +173,10 @@ impl FileDiff {
         };
         let reservation = cache
             .reserve(bytes)
-            .map_err(|error| crate::error::rejected!("retain declaration comparison: {error:?}"))?;
+            .map_err(crate::error::PlanReviewError::from)?;
         let handle = cache
             .insert(key, reservation, diff)
-            .map_err(|error| crate::error::rejected!("retain declaration comparison: {error:?}"))?;
+            .map_err(crate::error::PlanReviewError::from)?;
         let mut cursor = DisplayCursor::new(handle, 3).with_context(|side, row| match side {
             SourceSide::Old => old_context.as_ref()?.at(row),
             SourceSide::New => new_context.as_ref()?.at(row),

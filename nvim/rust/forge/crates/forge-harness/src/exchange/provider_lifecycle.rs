@@ -54,7 +54,7 @@ impl ProviderInitialization {
 
 /// Preserve normalized lifecycle failure categories at the service-owner boundary.
 #[derive(Clone, Debug, thiserror::Error)]
-pub(crate) enum ProviderLifecycleFailure {
+pub enum ProviderLifecycleFailure {
     /// The weak service owner disappeared while preparation was pending.
     #[error("the session controller closed during provider initialization")]
     ControllerClosed,

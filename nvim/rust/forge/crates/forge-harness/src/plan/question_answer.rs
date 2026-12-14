@@ -236,9 +236,7 @@ impl PlanQuestionAnswerRequest {
                 ..
             } if !text.trim().is_empty() => text,
             _ => {
-                return Err(PlanQuestionAnswerError::InvalidAnswer(crate::error::HarnessError::Rejected(format!(
-                    "only freeform question replies accept attachments"
-                ))));
+                return Err(PlanQuestionAnswerError::InvalidAnswer(crate::error::HarnessError::Rejected("only freeform question replies accept attachments".to_string())));
             }
         };
         *text = crate::skill::expand_text_prompt(

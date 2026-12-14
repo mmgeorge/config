@@ -773,7 +773,7 @@ impl QuestionController {
         self.writer.commit_borrowed(
             crate::storage::writer::WriteScope::Session(self.session_id.clone()),
             |transaction| transaction.remove_pending(&self.session_id, &key),
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Get the exact question continuation reserved by this live command owner.
@@ -964,7 +964,7 @@ impl QuestionController {
         let connection = self
             .writer
             .connection()
-            .map_err(QuestionCreationReplayError::State)?;
+            .map_err(|error| QuestionCreationReplayError::State(error.into()))?;
         let transaction = connection
             .unchecked_transaction()
             .map_err(|error| QuestionCreationReplayError::State(error.into()))?;
@@ -992,7 +992,7 @@ impl QuestionController {
         let connection = self
             .writer
             .connection()
-            .map_err(QuestionCreationReplayError::State)?;
+            .map_err(|error| QuestionCreationReplayError::State(error.into()))?;
         let transaction = connection
             .unchecked_transaction()
             .map_err(|error| QuestionCreationReplayError::State(error.into()))?;
@@ -1029,7 +1029,7 @@ impl QuestionController {
         let result = self.wait_result(&ids)?;
         self.waiting
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("question wait registry poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("question wait registry poisoned".to_owned()))?
             .extend(ids.iter().cloned());
         Ok(LocalQuestionWait {
             observation: Some(QuestionWaitObservation {
@@ -1200,7 +1200,7 @@ impl QuestionController {
         let result = self.wait_result(&ids)?;
         self.waiting
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("question wait registry poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("question wait registry poisoned".to_owned()))?
             .extend(ids.iter().cloned());
         let wait = LocalQuestionWait {
             observation: Some(QuestionWaitObservation {
@@ -1929,17 +1929,6 @@ pub(crate) enum QuestionWaitPolicy {
     Closing,
 }
 
-impl QuestionWaitEnd {
-    /// Get the local resource outcome for correlated logs without claiming native SDK receipt.
-    pub(crate) fn name(&self) -> &'static str {
-        match self {
-            Self::Observed(_) => "observed",
-            Self::Abandoned => "abandoned",
-            Self::OwnerClosed => "owner_closed",
-        }
-    }
-}
-
 /// Preserve wait-resource observation and persistence failures as typed owner facts.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum QuestionWaitError {
@@ -2066,7 +2055,7 @@ pub(crate) fn retire_event_task(
     task_id: &str,
     _now_ms: i64,
 ) -> Result<BTreeSet<String>> {
-    crate::storage::event_questions::retire_task_questions(connection, session_id, task_id)
+    crate::storage::event_questions::retire_task_questions(connection, session_id, task_id).map_err(crate::HarnessError::from)
 }
 
 /// Freeze structured user content before admission or delivery chooses its transcript position.

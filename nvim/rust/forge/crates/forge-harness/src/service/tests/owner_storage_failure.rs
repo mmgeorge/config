@@ -180,7 +180,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         };
         let error = history
             .commit_scoped(scope.clone(), move |transaction| {
-                crate::storage::test::write_task_notice(transaction, &notice)
+                crate::storage::test::write_task_notice(transaction, &notice).map_err(forge_harness_storage::StorageError::from)
             })
             .expect_err("the failed write must report its cause");
         {

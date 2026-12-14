@@ -146,7 +146,7 @@ impl SqliteStore {
                     &next,
                     exchange.tool_clock().instant(now),
                 )?;
-                remove_confirmed_inputs(transaction, owner, inbox.as_deref(), completion)
+                remove_confirmed_inputs(transaction, owner, inbox.as_deref(), completion).map_err(forge_harness_storage::StorageError::from)
             },
         )?;
         if let Some(inbox) = inbox {
@@ -177,7 +177,7 @@ impl SqliteStore {
                 Some(true) => {}
             }
             let Some(mut previous) = find_snapshot(transaction, owner, &call, true)? else {
-                ensure!(
+                forge_harness_storage::ensure!(
                     matches!(event, ItemEvent::Completed(_)),
                     "completed turn rejects tool events"
                 );
@@ -218,7 +218,7 @@ impl SqliteStore {
                     elapsed_ms,
                 }),
             })
-        })
+        }).map_err(crate::HarnessError::from)
     }
 }
 

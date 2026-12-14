@@ -19,7 +19,7 @@ pub(super) fn delivery_token(
         submission.as_str(),
         attempt.as_str(),
     ])
-    .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
+    .map_err(|source| failure(operation, ProviderFailureKind::Protocol).with_source(source))?;
     forge_provider_api::RecoveryToken::new(bytes)
-        .map_err(|_| failure(operation, ProviderFailureKind::Protocol))
+        .map_err(|source| failure(operation, ProviderFailureKind::Protocol).with_source(source))
 }

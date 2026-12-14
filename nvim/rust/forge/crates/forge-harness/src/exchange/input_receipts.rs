@@ -110,14 +110,6 @@ impl InputReceiptFact {
         }
     }
 
-    /// Get the original claimed input when evidence precedes receipt binding.
-    #[cfg(test)]
-    pub(super) fn input(&self) -> Option<&InputRevision> {
-        match self {
-            Self::WorkerFailed { input, .. } | Self::Prepared { input, .. } => Some(input),
-            Self::Acceptance { .. } | Self::Settled { .. } | Self::Abandoned { .. } => None,
-        }
-    }
 }
 
 /// Retain receipt-to-input authority until host settlement commits successfully.
@@ -847,7 +839,7 @@ impl TrackedInput {
             services
                 .history
                 .commit(move |transaction| transaction.remove_pending(&session_id, &input_id))
-                .map_err(InputReceiptError::Queue)?;
+                .map_err(|error| InputReceiptError::Queue(error.into()))?;
         }
         if self.direct.is_some() && !self.persisted_pending {
             match &self.purpose {
@@ -861,12 +853,6 @@ impl TrackedInput {
                     .map_err(InputReceiptError::Queue)?,
                 _ => {}
             }
-        }
-        if let InputPurpose::CheckResult {
-            exchange_id,
-            run_id,
-        } = &self.purpose
-        {
         }
         let acknowledgement = self.purpose.task_receipt();
         if let Some((kind, revision, id)) = acknowledgement {
@@ -886,6 +872,7 @@ impl TrackedInput {
                         .tasks
                         .acknowledge_continuation(store, revision, id, now),
                 })
+                .map_err(crate::HarnessError::from)
                 .and_then(|acknowledged| acknowledged)
                 .map_err(InputReceiptError::Task)?;
         }
@@ -906,7 +893,7 @@ impl TrackedInput {
             return Ok(());
         };
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)
-            .map_err(InputReceiptError::Task)?;
+            .map_err(|error| InputReceiptError::Task(error.into()))?;
         match services.tasks.change(
             &mut store,
             Some(revision),
@@ -980,6 +967,12 @@ pub(crate) enum InputReceiptError {
     /// The host clock cannot produce the persisted event timestamp.
     #[error("input receipt timestamp is unavailable")]
     Clock,
+}
+
+impl From<InputReceiptError> for crate::error::HarnessError {
+    fn from(error: InputReceiptError) -> Self {
+        Self::External(Box::new(error))
+    }
 }
 
 impl InputReceiptError {

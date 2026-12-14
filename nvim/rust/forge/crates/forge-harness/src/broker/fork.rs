@@ -308,9 +308,7 @@ impl HarnessBroker {
                 // The source has completed no turn of its own, so its inherited history has no
                 // checkpoint and only its idle live conversation can be copied.
                 let busy = || {
-                    crate::error::HarnessError::Rejected(format!(
-                        "cannot fork until this chat completes its first turn; wait for it to finish"
-                    ))
+                    crate::error::HarnessError::Rejected("cannot fork until this chat completes its first turn; wait for it to finish".to_string())
                 };
                 let execution = source_execution.ok_or_else(busy)?;
                 idle_reservation = Some(execution.try_acquire().map_err(|_| busy())?);
@@ -497,7 +495,7 @@ impl HarnessBroker {
             let inherited = self
                 .presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                 .refresh_fork_history(&self.store)?;
             if !inherited.is_empty() {
                 events.push(self.event(

@@ -4,8 +4,77 @@ use forge_provider_api::{ProviderError, ProviderFailure};
 
 /// Preserve explicit ACP messages without exposing process output or structured response data.
 pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> ProviderError {
+    if let AcpConnectionError::StartupCleanup { startup, cleanup } = error {
+        let primary = acp(*startup, operation);
+        let secondary = acp(*cleanup, operation);
+        return ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary: vec![secondary],
+        };
+    }
+    if let AcpConnectionError::Combined { primary, secondary } = error {
+        return ProviderError::Combined {
+            primary: Box::new(acp(*primary, operation)),
+            secondary: vec![acp(*secondary, operation)],
+        };
+    }
+    if let AcpConnectionError::Collection {
+        process,
+        reader,
+        driver,
+        stderr,
+    } = error
+    {
+        let normalized = |disposition| {
+            ProviderError::from(
+                ProviderFailure::new(operation, ProviderFailureKind::Runtime)
+                    .at_phase(forge_provider_api::ProviderPhase::Collection, disposition),
+            )
+        };
+        let process_error = process.map(|source| {
+            normalized(forge_provider_api::FailureDisposition::Invalidated).with_source(source)
+        });
+        let reader_error = reader.map(|source| {
+            normalized(forge_provider_api::FailureDisposition::Closed).with_source(source)
+        });
+        let driver_error = driver.map(|source| {
+            ProviderError::failure(operation, ProviderFailureKind::Protocol).with_source(*source)
+        });
+        let stderr_error = stderr.map(|source| {
+            normalized(forge_provider_api::FailureDisposition::Closed).with_source(source)
+        });
+        let mut failures = [process_error, reader_error, driver_error, stderr_error]
+            .into_iter()
+            .flatten();
+        let Some(primary) = failures.next() else {
+            return normalized(forge_provider_api::FailureDisposition::Closed);
+        };
+        let secondary = failures.collect::<Vec<_>>();
+        return if secondary.is_empty() {
+            primary
+        } else {
+            ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary,
+            }
+        };
+    }
+    if let AcpConnectionError::Callback(source) = error {
+        if let Some(provider) = source.downcast_ref::<ProviderError>() {
+            return provider.clone();
+        }
+        return ProviderError::from_failure(
+            ProviderFailure::new(operation, ProviderFailureKind::Unknown).at_phase(
+                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::FailureDisposition::Uncertain,
+            ),
+            None,
+        )
+        .with_source(AcpConnectionError::Callback(source));
+    }
+
     let mut message = None;
-    let (kind, phase, disposition) = match error {
+    let (kind, phase, disposition) = match &error {
         AcpConnectionError::Protocol { .. } => (
             ProviderFailureKind::Protocol,
             forge_provider_api::ProviderPhase::Observation,
@@ -15,7 +84,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
             source, failure, ..
         } => {
             let native = acp_message(source.as_ref());
-            message = if failure == Some(AcpRemoteFailure::AuthenticationRequired) {
+            message = if failure.as_ref() == Some(&AcpRemoteFailure::AuthenticationRequired) {
                 let remedy = "Antigravity is not signed in. Run `agy acp --login` and retry.";
                 Some(match native {
                     Some(text) if !text.trim().is_empty() => format!("{text}\n{remedy}"),
@@ -27,6 +96,9 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
             let kind = match failure {
                 Some(AcpRemoteFailure::AuthenticationRequired) => {
                     ProviderFailureKind::Authentication
+                }
+                Some(AcpRemoteFailure::Rejected) if operation == ProviderOperation::ThreadConfigure => {
+                    ProviderFailureKind::Protocol
                 }
                 Some(AcpRemoteFailure::RequestCancelled | AcpRemoteFailure::Rejected) => {
                     ProviderFailureKind::Rejected
@@ -41,11 +113,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
                 forge_provider_api::FailureDisposition::Uncertain,
             )
         }
-        AcpConnectionError::Callback(_) => (
-            ProviderFailureKind::Unknown,
-            forge_provider_api::ProviderPhase::Observation,
-            forge_provider_api::FailureDisposition::Uncertain,
-        ),
+        AcpConnectionError::Callback(_) => unreachable!("callback errors were classified above"),
         AcpConnectionError::Configuration(_) => (
             ProviderFailureKind::Rejected,
             forge_provider_api::ProviderPhase::Admission,
@@ -64,31 +132,16 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
                 forge_provider_api::FailureDisposition::Unchanged,
             )
         }
-        AcpConnectionError::Collection { process, reader } => {
-            let normalized = |disposition| {
-                ProviderError::from(
-                    ProviderFailure::new(operation, ProviderFailureKind::Runtime)
-                        .at_phase(forge_provider_api::ProviderPhase::Collection, disposition),
-                )
-            };
-            return match (process, reader) {
-                (Some(_), Some(_)) => ProviderError::Combined {
-                    primary: Box::new(normalized(
-                        forge_provider_api::FailureDisposition::Invalidated,
-                    )),
-                    secondary: vec![normalized(forge_provider_api::FailureDisposition::Closed)],
-                },
-                (Some(_), None) => normalized(forge_provider_api::FailureDisposition::Invalidated),
-                (None, Some(_)) | (None, None) => {
-                    normalized(forge_provider_api::FailureDisposition::Closed)
-                }
-            };
+        AcpConnectionError::Collection { .. } => unreachable!("collection was classified above"),
+        AcpConnectionError::StartupCleanup { .. } | AcpConnectionError::Combined { .. } => {
+            unreachable!("aggregate failures were classified above")
         }
     };
     ProviderError::from_failure(
         ProviderFailure::new(operation, kind).at_phase(phase, disposition),
         message,
     )
+    .with_source(error)
 }
 
 /// Read only the ACP error's message through any transport wrappers.
@@ -138,6 +191,74 @@ mod startup_diagnostic_tests {
             error.primary_failure().unwrap().kind(),
             ProviderFailureKind::Rejected
         );
+        let source = std::error::Error::source(&error).expect("ACP source is retained");
+        assert!(source.downcast_ref::<AcpConnectionError>().is_some());
+    }
+
+    /// Keep cleanup source types while excluding process paths and panic text from display.
+    #[tokio::test]
+    async fn collection_failure_retains_both_native_sources() {
+        let reader = tokio::spawn(async {
+            panic!("private reader detail");
+        })
+        .await
+        .expect_err("reader task panics");
+        let stderr = tokio::spawn(async {
+            panic!("private stderr detail");
+        })
+        .await
+        .expect_err("stderr task panics");
+        let error = acp(
+            AcpConnectionError::Collection {
+                process: Some(std::io::Error::other("private process path")),
+                reader: Some(reader),
+                driver: Some(Box::new(agent_client_protocol::util::internal_error(
+                    "private driver detail",
+                ))),
+                stderr: Some(stderr),
+            },
+            ProviderOperation::ThreadClose,
+        );
+        let ProviderError::Combined { primary, secondary } = &error else {
+            panic!("both collection failures remain independent");
+        };
+        assert_eq!(secondary.len(), 3);
+        assert!(std::error::Error::source(primary.as_ref())
+            .is_some_and(|source| source.downcast_ref::<std::io::Error>().is_some()));
+        assert!(std::error::Error::source(&secondary[0])
+            .is_some_and(|source| source.downcast_ref::<tokio::task::JoinError>().is_some()));
+        assert!(std::error::Error::source(&secondary[1])
+            .is_some_and(|source| {
+                source
+                    .downcast_ref::<agent_client_protocol::Error>()
+                    .is_some()
+            }));
+        assert!(std::error::Error::source(&secondary[2])
+            .is_some_and(|source| source.downcast_ref::<tokio::task::JoinError>().is_some()));
+        let display = error.to_string();
+        assert!(!display.contains("private process path"), "{display}");
+        assert!(!display.contains("private reader detail"), "{display}");
+        assert!(!display.contains("private driver detail"), "{display}");
+        assert!(!display.contains("private stderr detail"), "{display}");
+    }
+
+    /// Preserve internal callback classification across the ACP driver boundary.
+    #[test]
+    fn callback_error_retains_provider_classification() {
+        let callback = ProviderError::failure(
+            ProviderOperation::TurnStart,
+            ProviderFailureKind::Rejected,
+        )
+        .with_source(std::io::Error::other("private callback detail"));
+        let error = acp(
+            AcpConnectionError::Callback(Box::new(callback)),
+            ProviderOperation::TurnStart,
+        );
+        assert_eq!(
+            error.primary_failure().unwrap().kind(),
+            ProviderFailureKind::Rejected
+        );
+        assert!(!error.to_string().contains("private callback detail"));
     }
 
     /// Preserve unfamiliar messages outside startup and exclude unrelated response fields.

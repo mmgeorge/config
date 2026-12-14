@@ -94,7 +94,7 @@ impl GithubClient {
     ) -> Result<ReviewCommitDetail, RemoteFailure> {
         request
             .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()).with_source(error))?;
         let api_request = ApiRequest::get(
             request.repository.hostname(),
             format!(
@@ -113,7 +113,7 @@ impl GithubClient {
     ) -> Result<ReviewSource, RemoteFailure> {
         request
             .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()).with_source(error))?;
         let repository_name = request.repository.repository_name();
         let (owner, name) = repository_name
             .split_once('/')
@@ -173,7 +173,7 @@ impl GithubClient {
     ) -> Result<ReviewComparison, RemoteFailure> {
         request
             .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()).with_source(error))?;
         let api_request = ApiRequest::get(
             request.repository.hostname(),
             format!(
@@ -351,6 +351,7 @@ fn decode_identity(
 
 fn invalid(message: impl Into<String>) -> RemoteFailure {
     RemoteFailure {
+        source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),
     }

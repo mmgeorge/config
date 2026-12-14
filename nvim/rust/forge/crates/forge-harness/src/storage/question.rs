@@ -26,7 +26,7 @@ impl SqliteStore {
         session: &str,
     ) -> Result<Option<(String, PlanElicitation)>> {
         self.read_snapshot(|| {
-            forge_harness_storage::question::interaction::latest(&self.connection, session)
+            forge_harness_storage::question::interaction::latest(&self.connection, session).map_err(crate::HarnessError::from)
         })
     }
 
@@ -294,7 +294,7 @@ pub(super) fn apply_plan_response(
     }
     elicitation
         .answer(question_id, request.response().clone())
-        .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
+        .map_err(|error| PlanQuestionAnswerError::InvalidAnswer(error.into()))?;
     if let Some(order) = order {
         elicitation
             .answer_order

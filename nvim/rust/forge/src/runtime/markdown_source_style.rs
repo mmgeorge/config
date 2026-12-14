@@ -68,7 +68,8 @@ pub(crate) async fn style(
             deadline: Some(Instant::now() + SYNTAX_DEADLINE),
         })
         .await
-        .map_err(|failure| crate::HostError::Rejected(format!("Markdown source style analysis failed: {failure:?}")))?;
+        .map_err(crate::HostError::from)
+        .map_err(|failure| failure.context("Markdown source style analysis failed"))?;
     let text = BufferText::from_rows(source.split('\n'))?;
     let mut metadata = BlockMetadata::default();
     for row in 0..text.row_count() {

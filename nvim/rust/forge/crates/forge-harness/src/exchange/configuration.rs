@@ -84,7 +84,7 @@ fn commit_configuration(
                     ));
                 }
                 let session = crate::storage::HistoryReader::current(&services.root)
-                    .map_err(ConfigurationCommitError::Session)?
+                    .map_err(|error| ConfigurationCommitError::Session(error.into()))?
                     .load_session(services.observer.session_id())
                     .map_err(ConfigurationCommitError::Session)?
                     .ok_or(ConfigurationCommitError::MissingSession)?;
@@ -143,7 +143,7 @@ fn commit_configuration(
                 });
             }
             let session = crate::storage::HistoryReader::current(&services.root)
-                .map_err(ConfigurationCommitError::Session)?
+                .map_err(|error| ConfigurationCommitError::Session(error.into()))?
                 .load_session(services.observer.session_id())
                 .map_err(ConfigurationCommitError::Session)?
                 .ok_or(ConfigurationCommitError::MissingSession)?;

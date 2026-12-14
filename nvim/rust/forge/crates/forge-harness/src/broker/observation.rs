@@ -188,7 +188,7 @@ impl BrokerObserver {
     pub(super) fn resident_settings(&self) -> Result<crate::settings::PortableSettings> {
         self.opening_projection
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("opening projection lock poisoned"))?
             .as_ref()
             .map(|projection| projection.settings.clone())
             .context("session opening projection has not been initialized")
@@ -199,7 +199,7 @@ impl BrokerObserver {
         let metadata = self
             .metadata
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?;
         Ok(metadata.context_usage.clone())
     }
 
@@ -215,7 +215,7 @@ impl BrokerObserver {
         let mut metadata = self
             .metadata
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?;
         metadata.context_usage = usage.cloned();
         Ok(())
     }
@@ -232,7 +232,7 @@ impl BrokerObserver {
         let mut metadata = self
             .metadata
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?;
         metadata.compaction_started_at_ms = started_at_ms;
         Ok(())
     }
@@ -245,7 +245,7 @@ impl BrokerObserver {
         let metadata = self
             .metadata
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?;
         Ok(metadata.capability.native_steer)
     }
 
@@ -279,7 +279,7 @@ impl BrokerObserver {
         let metadata = self
             .metadata
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?
             .clone();
         let native_steer = metadata.capability.native_steer;
         let mut has_approval = false;
@@ -502,7 +502,7 @@ impl BrokerObserver {
         let mut projection = self
             .opening_projection
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("opening projection lock poisoned"))?;
         if let Some(projection) = projection.as_mut() {
             let projection = Arc::make_mut(projection);
             projection.revision = revision;
@@ -539,7 +539,7 @@ impl BrokerObserver {
             let metadata = self
                 .metadata
                 .read()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?
                 .clone();
             session.context_usage = metadata.context_usage.clone();
             let agents = load_agent_registry(store, &session.id)?.list();
@@ -561,7 +561,7 @@ impl BrokerObserver {
         let mut projection = self
             .opening_projection
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("opening projection lock poisoned"))?;
         if let Some(projection) = projection.as_mut()
             && projection.agent_revision < revision
         {
@@ -652,7 +652,7 @@ impl BrokerObserver {
             let mut published = self
                 .metadata
                 .write()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
+                .map_err(|_| crate::HarnessError::Poisoned("observation metadata lock poisoned"))?;
             if metadata.revision >= published.revision {
                 *published = metadata;
             }
@@ -686,7 +686,7 @@ impl BrokerObserver {
             Some(
                 self.opening_projection
                     .read()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?
+                    .map_err(|_| crate::HarnessError::Poisoned("opening projection lock poisoned"))?
                     .clone()
                     .context("session opening projection has not been initialized")?,
             )
@@ -748,7 +748,7 @@ impl BrokerObserver {
                 Ok(self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                     .resident_exchange(id)
                     .filter(|exchange| {
                         exchange.cancellation_requested
@@ -850,7 +850,7 @@ impl BrokerObserver {
         let current = if matches!(source, SnapshotSource::Resident) {
             self.presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                 .unfinished_exchange()
                 .cloned()
         } else {
@@ -878,7 +878,7 @@ impl BrokerObserver {
                 Some(
                     self.presentation
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?,
+                        .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?,
                 )
             } else {
                 None
@@ -1082,7 +1082,7 @@ impl BrokerObserver {
             let mut projection = self
                 .opening_projection
                 .write()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?;
+                .map_err(|_| crate::HarnessError::Poisoned("opening projection lock poisoned"))?;
             if projection
                 .as_ref()
                 .is_none_or(|current| current.revision < revision)
@@ -1174,7 +1174,7 @@ impl BrokerObserver {
         let presentation = self
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
         Ok(presentation
             .unfinished_exchange()
             .map(|exchange| (exchange.id.clone(), exchange.state())))
@@ -1187,7 +1187,7 @@ impl BrokerObserver {
     ) -> Result<Option<crate::buffer::session::InlineThreadStatus>> {
         self.presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
             .inline_thread_status(width)
     }
 
@@ -1364,7 +1364,7 @@ impl BrokerObserver {
         let (path, source) = self
             .permission_store
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
             .open();
         Ok(crate::protocol::settings::PermissionDocument {
             path: path.into(),
@@ -1378,7 +1378,7 @@ impl BrokerObserver {
     ) -> Result<crate::protocol::settings::PermissionDocument> {
         self.permission_store
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
             .save(source)?;
         self.open_permission_document()
     }

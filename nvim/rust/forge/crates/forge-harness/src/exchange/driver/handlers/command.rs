@@ -159,7 +159,7 @@ impl ExchangeDriver {
                             crate::exchange::configuration::ConfigurationCommitError::Settings(
                                 error,
                             ),
-                        ) if crate::storage::database::storage_busy(&error) => {
+                            ) if crate::storage::database::storage_busy(&error) => {
                             // Contention rolled the settings write back, so nothing is unknown.
                             self.commands.finish(
                                 queued,
@@ -171,7 +171,7 @@ impl ExchangeDriver {
                         Err(error) => {
                             self.commands.uncommitted(
                                 queued,
-                                CommandJournalError::DomainCommit,
+                                CommandJournalError::DomainFailure(Box::new(error)),
                                 session_id,
                                 step,
                             );
@@ -183,7 +183,6 @@ impl ExchangeDriver {
                 let Some(ActiveCommand::Agent(run)) = command.take() else {
                     unreachable!("child coordinator facts belong to the active agent command")
                 };
-                let id = run.command.record.request.id.clone();
                 match event {
                     crate::exchange::agent_command::AgentCommandEvent::Completed(outcome) => {
                         self.commands.finish(
@@ -234,6 +233,7 @@ impl ExchangeDriver {
                             services.catalog_publish(catalog).await;
                         }
                         Err(error) => {
+                            tracing::error!(session_id, step, %error, "configuration catalog refresh failed");
                             self.execution_fail(services);
                         }
                     }
@@ -293,6 +293,7 @@ impl ExchangeDriver {
                 let id = run.command.record.request.id.clone();
                 let source_plan = run.captured_plan();
                 let task = run.captured_task();
+                tracing::debug!(session_id, step, has_plan = source_plan.is_some(), has_task = task.is_some(), "updating task command");
                 let progress = match self.input_receipts.observe_acceptance(services) {
                     Ok(()) => run.update(
                         event,
@@ -323,6 +324,7 @@ impl ExchangeDriver {
                 if let Some(reason) = rejection
                     && let Err(error) = run.reject_recorded_acceptance(services, &reason)
                 {
+                    tracing::error!(session_id, step, %error, "task acceptance rejection could not be recorded");
                     self.commands.retention_failed(session_id, step);
                 }
                 collection_signals_move(foreground.as_mut(), || run.take_collection_signal());
@@ -336,6 +338,7 @@ impl ExchangeDriver {
                                 .expect("task input identity was validated before its claim"),
                             revision: start.message.revision,
                         };
+                        tracing::debug!(session_id, step, revision = input.revision, "delivering task input");
                         services.cancellation.arm();
                         self.input_delivery = Some(InputDeliveryRun::start(
                             start.message,
@@ -375,6 +378,7 @@ impl ExchangeDriver {
                         let steered = self
                             .steer_task_notice(env, *start, command_messages.clone())
                             .await;
+                        tracing::debug!(session_id, step, ?input, steered, "task steering resolved");
                         publish_task_state(env, &id, step).await;
                         *command = Some(ActiveCommand::Task(run));
                     }
@@ -408,10 +412,10 @@ impl ExchangeDriver {
                                     step,
                                 ),
                                 Ok(None) => {}
-                                Err(_) => {
+                                Err(error) => {
                                     self.commands.uncommitted(
                                         run.command,
-                                        CommandJournalError::DomainCommit,
+                                        CommandJournalError::DomainFailure(Box::new(error)),
                                         session_id,
                                         step,
                                     );
@@ -428,17 +432,16 @@ impl ExchangeDriver {
                                 failure: crate::exchange::command::TaskSynchronizationFailure::InputPreparationUnavailable,
                                 ..
                             })
-                        ) {
-                            if run.pause_undispatched_task(services).is_err() {
+                        )
+                            && let Err(error) = run.pause_undispatched_task(services) {
                                     self.commands.uncommitted(
                                         run.command,
-                                        CommandJournalError::DomainCommit,
+                                        CommandJournalError::DomainFailure(Box::new(error)),
                                         session_id,
                                         step,
                                     );
                                     return WakeEnd::RestartStep;
                             }
-                        }
                         publish_task_state(env, &id, step).await;
                         publish_control(events, None, env.context(step), &id);
                         match self.commands.committed(&id) {
@@ -571,7 +574,7 @@ impl ExchangeDriver {
                 } else {
                     event.name()
                 };
-                let mut progress = match self.input_receipts.observe_acceptance(services) {
+                let progress = match self.input_receipts.observe_acceptance(services) {
                     Ok(()) => {
                         let mut broker = broker.lock().await;
                         let running = foreground.as_ref().and_then(|turn| {
@@ -664,6 +667,7 @@ impl ExchangeDriver {
                         );
                     }
                     Err(error) => {
+                        tracing::warn!(session_id, step, stage, storage = ?error.storage_cause(), %error, "native command failed");
                         let steering_unsent = matches!(&error, OperationFailure::SteeringUnsent(_));
                         if let OperationFailure::Validation(error) = error {
                             if matches!(error.kind(), crate::error::HarnessError::ProviderError(provider_error)
@@ -711,6 +715,7 @@ impl ExchangeDriver {
                             let command_id = queued.record.request.id.clone();
                             match error {
                                 OperationFailure::Compaction { failure, cause } => {
+                                    tracing::warn!(session_id, step, %cause, "native command compaction failed");
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::Compaction(failure)),
@@ -734,6 +739,7 @@ impl ExchangeDriver {
                                     );
                                 }
                                 OperationFailure::InputObservation(error) => {
+                                    tracing::warn!(session_id, step, %error, "command input observation lost");
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::StopFailed),
@@ -754,6 +760,7 @@ impl ExchangeDriver {
                                     step,
                                 ),
                                 OperationFailure::JobObservationLost(error) => {
+                                    tracing::warn!(session_id, step, %error, "command worker observation lost");
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::StopFailed),
@@ -769,7 +776,10 @@ impl ExchangeDriver {
                                         step,
                                     )
                                 }
-                                OperationFailure::Transition(TransitionFailure::Uncertain) => {
+                                    OperationFailure::Transition(
+                                        TransitionFailure::Uncertain
+                                        | TransitionFailure::UncertainProvider(_),
+                                    ) => {
                                     self.commands.finish(
                                         queued,
                                         Err(CommandFailure::StopFailed),

@@ -52,6 +52,7 @@ impl GithubClient {
             return Err(RemoteFailure {
                 kind: RemoteFailureKind::InvalidResponse,
                 message: failure.to_string(),
+                source: Some(std::sync::Arc::new(failure)),
             });
         }
         let owner = target.repository.owner();
@@ -83,6 +84,7 @@ impl GithubClient {
             return PullRequestMutationOutcome::Rejected(RemoteFailure {
                 kind: RemoteFailureKind::InvalidResponse,
                 message: failure.to_string(),
+                source: Some(std::sync::Arc::new(failure)),
             });
         }
         if let PullRequestMutation::Edit(edit) = &mutation
@@ -91,6 +93,7 @@ impl GithubClient {
             return PullRequestMutationOutcome::Rejected(RemoteFailure {
                 kind: RemoteFailureKind::InvalidResponse,
                 message: failure.to_string(),
+                source: Some(std::sync::Arc::new(failure)),
             });
         }
         let edit = match &mutation {
@@ -157,15 +160,18 @@ fn decode_state(
         })
         .and_then(|container| container.pull_request)
         .ok_or_else(|| RemoteFailure {
+            source: None,
             kind: RemoteFailureKind::InvalidResponse,
             message: "GitHub returned no pull request state".into(),
         })?;
     observed.validate(target).map_err(|failure| RemoteFailure {
         kind: RemoteFailureKind::InvalidResponse,
         message: failure.to_string(),
+        source: Some(std::sync::Arc::new(failure)),
     })?;
     if include_text && (observed.title.is_none() || observed.body.is_none()) {
         return Err(RemoteFailure {
+            source: None,
             kind: RemoteFailureKind::InvalidResponse,
             message: "GitHub omitted requested PR text".into(),
         });

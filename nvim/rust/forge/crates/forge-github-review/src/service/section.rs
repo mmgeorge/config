@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::identity::DocumentId;
 use forge_diff_view::presentation::file_review::{FileReviewSection, ReviewProgress};
 use forge_github::review_api::{
@@ -122,7 +122,7 @@ impl SectionCharge {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes)
             })
-            .map_err(|_| ReviewDocumentError::Invalid(format!("review section retained-byte accounting overflow")))?;
+            .map_err(|_| ReviewDocumentError::Invalid("review section retained-byte accounting overflow".to_owned()))?;
         Ok(Arc::new(Self { budget, bytes }))
     }
 }
@@ -280,7 +280,7 @@ impl ReviewService {
         id: &DocumentId,
         directory: PathBuf,
         remote: Arc<dyn GithubReviewRemote>,
-    ) -> Vec<String> {
+    ) -> Vec<crate::error::ReviewDocumentError> {
         let read =
             |section| self.read_section(id, directory.clone(), remote.clone(), section, None);
         let (file, check, conversation, commit) = tokio::join!(
@@ -291,7 +291,7 @@ impl ReviewService {
         );
         [file, check, conversation, commit]
             .into_iter()
-            .filter_map(|result| result.err().map(|failure| failure.to_string()))
+            .filter_map(std::result::Result::err)
             .collect()
     }
 
@@ -383,9 +383,7 @@ impl ReviewService {
                         forge_syntax::workers::WorkPriority::Foreground,
                         forge_syntax::workers::WorkBudget::new(0, None),
                     )
-                    .map_err(|failure| {
-                        ReviewDocumentError::Invalid(format!("review section analysis admission failed: {failure:?}"))
-                    })?;
+                    .map_err(ReviewDocumentError::AnalysisAdmission)?;
                 let ticket = permit.ticket();
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 permit.submit(move |_| {

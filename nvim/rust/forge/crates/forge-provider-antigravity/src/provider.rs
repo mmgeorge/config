@@ -179,12 +179,19 @@ impl AcpBinding {
         }
         match self.state.ensure_admission(operation) {
             Ok(()) => Ok(()),
-            Err(ProviderError::Failure { failure, message }) => Err(ProviderError::from_failure(
-                failure
-                    .for_operation(operation)
-                    .at_phase(ProviderPhase::Observation, failure.disposition()),
+            Err(ProviderError::Failure {
+                failure,
                 message,
-            )),
+                source,
+            }) => {
+                let error = ProviderError::from_failure(
+                    failure
+                        .for_operation(operation)
+                        .at_phase(ProviderPhase::Observation, failure.disposition()),
+                    message,
+                );
+                Err(source.map_or(error.clone(), |source| error.with_source(source)))
+            }
             Err(error) => Err(error),
         }
     }
@@ -342,6 +349,7 @@ fn runtime_unavailable(operation: ProviderOperation, error: crate::runtime::Runt
         ProviderFailure::new(operation, ProviderFailureKind::Runtime),
         Some(error.to_string()),
     )
+    .with_source(error)
 }
 
 #[async_trait]

@@ -84,6 +84,7 @@ pub trait GithubReviewRemote: GithubRemote {
     > {
         Box::pin(async {
             Err(RemoteFailure {
+                source: None,
                 kind: crate::remote::RemoteFailureKind::InvalidResponse,
                 message: "commit detail reads are unavailable".into(),
             })
@@ -103,6 +104,7 @@ pub trait GithubReviewRemote: GithubRemote {
     > {
         Box::pin(async {
             Err(RemoteFailure {
+                source: None,
                 kind: crate::remote::RemoteFailureKind::InvalidResponse,
                 message: "immutable source reads are unavailable".into(),
             })
@@ -125,6 +127,7 @@ pub trait GithubReviewRemote: GithubRemote {
     > {
         Box::pin(async {
             Err(RemoteFailure {
+                source: None,
                 kind: crate::remote::RemoteFailureKind::InvalidResponse,
                 message: "immutable comparison reads are unavailable".into(),
             })

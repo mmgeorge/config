@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, TargetRange, TextPosition, TextRange},
     document::BufferDocument,
@@ -155,7 +155,7 @@ pub(super) async fn prepare_file_view(
 ) -> Result<RetainedFile> {
     let permit = pool
         .reserve(WorkPriority::Foreground, WorkBudget::new(512 * 1024, None))
-        .map_err(|error| ReviewDocumentError::Invalid(format!("PR source projection admission failed: {error:?}")))?;
+        .map_err(ReviewDocumentError::AnalysisAdmission)?;
     let ticket = permit.ticket();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     permit.submit(move |_| {
@@ -650,7 +650,7 @@ pub(super) async fn analyze_file(
             WorkPriority::Foreground,
             WorkBudget::new(old_bytes.capacity() + new_bytes.capacity(), None),
         )
-        .map_err(|error| ReviewDocumentError::Invalid(format!("source validation admission failed: {error:?}")))?;
+        .map_err(ReviewDocumentError::AnalysisAdmission)?;
     let ticket = permit.ticket();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     permit.submit(move |_| {
@@ -672,7 +672,7 @@ pub(super) async fn analyze_file(
             priority: WorkPriority::Foreground,
         })
         .await
-        .map_err(|error| ReviewDocumentError::Invalid(format!("native PR diff failed: {error:?}")))?;
+        .map_err(ReviewDocumentError::DiffAnalysis)?;
     timing.diff_us += diff_started.elapsed().as_micros() as u64;
     let mut result = RetainedFile {
         commit,
@@ -715,7 +715,7 @@ pub(super) async fn analyze_file(
     let projection_started = Instant::now();
     let permit = pool
         .reserve(WorkPriority::Foreground, WorkBudget::new(512 * 1024, None))
-        .map_err(|error| ReviewDocumentError::Invalid(format!("PR row projection admission failed: {error:?}")))?;
+        .map_err(ReviewDocumentError::AnalysisAdmission)?;
     let ticket = permit.ticket();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     permit.submit(move |_| {

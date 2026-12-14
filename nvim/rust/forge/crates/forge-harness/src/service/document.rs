@@ -74,7 +74,7 @@ impl DocumentReply {
 pub struct SessionDocument<'runtime> {
     runtime: &'runtime SessionRuntime,
     _activity: RwLockReadGuard<'runtime, ()>,
-    registry: Arc<SessionControllerRegistry>,
+    _registry: Arc<SessionControllerRegistry>,
     controller: Arc<SessionController>,
     session_id: String,
 }
@@ -89,7 +89,7 @@ impl SessionRuntime {
         Ok(SessionDocument {
             runtime: self,
             _activity: activity,
-            registry,
+            _registry: registry,
             controller,
             session_id,
         })
@@ -106,7 +106,7 @@ impl SessionDocument<'_> {
         let action = controller
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
             .action(input)?;
         match action {
             crate::buffer::projection::TranscriptAction::Diff {
@@ -215,14 +215,12 @@ impl SessionDocument<'_> {
     /// Update the owner-held transcript or plan review document.
     pub async fn render(self, request: PresentationRequest) -> Result<DocumentReply> {
         let controller = self.controller;
-        let session_id = self.session_id;
-        let registry = self.registry;
         match &request {
             crate::buffer::session::PresentationRequest::Highlight { document } => {
                 let job = controller
                     .presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                    .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
                     .capture_syntax(document)?;
                 if let Some(job) = job {
                     let workspace =
@@ -237,7 +235,7 @@ impl SessionDocument<'_> {
                     controller
                         .presentation
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                        .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
                         .apply_syntax(document, &job, highlighted)?;
                 }
                 return Ok(DocumentReply::Empty {});
@@ -381,7 +379,7 @@ impl SessionDocument<'_> {
             let path = controller
                 .presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?
                 .export_tool(&document)?;
             return Ok(DocumentReply::Export { path });
         }
@@ -395,7 +393,7 @@ impl SessionDocument<'_> {
         let mut presentation = controller
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("session presentation lock poisoned"))?;
         if matches!(
             &request,
             PresentationRequest::Open { .. } | PresentationRequest::Sync { .. }

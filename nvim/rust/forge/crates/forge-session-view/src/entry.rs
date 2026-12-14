@@ -93,7 +93,7 @@ impl RenderedTail {
         if !self.matches(previous, width) {
             return Ok(None);
         }
-        self.tail.resolve_source(previous, source, append, width)
+        Ok(self.tail.resolve_source(previous, source, append, width)?)
     }
     /// Check the visible predecessor independently of the timeline's source offset.
     fn matches(&self, previous: &BufferBlock, width: &WidthProfile) -> bool {

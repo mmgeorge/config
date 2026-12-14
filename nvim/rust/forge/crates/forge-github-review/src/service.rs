@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::identity::DocumentId;
 use forge_github::comment::GithubCommentRemote;
 use forge_github::pull_request::{
@@ -46,7 +46,7 @@ mod thread;
 pub(crate) mod walkthrough;
 pub use comment::ReviewCommentResult;
 pub use document::{ReviewEditResult, ReviewMaterialization, ReviewMaterializationTiming};
-use forge_github::service::{GithubService, MutationNotStarted};
+use forge_github::service::GithubService;
 pub use input::{ReviewActionDelivery, ReviewActionEffect};
 pub use section::{
     ReviewCommitPresentation, ReviewComparisonIdentity, ReviewFileSource, ReviewSectionItem,
@@ -193,6 +193,8 @@ fn journal_is_terminal(record: &forge_github::recovery::RecoveryRecord) -> bool 
 pub struct ReviewShutdown {
     pub unfinished_jobs: usize,
     pub failed_jobs: usize,
+    /// Worker exit errors retained for the service owner after shutdown.
+    pub failures: Vec<Arc<tokio::task::JoinError>>,
 }
 
 /// One host's document registry. Remote work retains ownership after request or buffer closure.
@@ -218,7 +220,7 @@ struct ServiceState {
     next_document: u64,
     document: BTreeMap<DocumentId, Arc<DocumentOwner>>,
     task: JoinSet<()>,
-    failed_jobs: usize,
+    failed_jobs: Vec<Arc<tokio::task::JoinError>>,
 }
 
 #[derive(Default)]
@@ -361,8 +363,8 @@ impl ReviewService {
         patch: OwnedDraftPatch,
     ) -> Result<()> {
         self.github
-            .review_draft_update(resource, move |fields| patch.apply(fields))
-            .await
+            .review_draft_update(resource, move |fields| patch.apply(fields).map_err(Into::into))
+            .await.map_err(Into::into)
     }
 
     /// Save the summary, upsert a comment or reply, or delete a draft comment locally.
@@ -532,7 +534,7 @@ impl ReviewService {
                 if stored_submission_operation(fields)? == Some(operation_id.as_str()) {
                     crate::review::clear_submission_capture(fields)?;
                 }
-                draft_revision(fields)
+                draft_revision(fields).map_err(Into::into)
             })
             .await?;
         let mut document = owner.document.lock().expect("review document poisoned");
@@ -586,6 +588,7 @@ impl ReviewService {
                         .review_draft_update(resource.clone(), apply)
                         .await
                 }
+                .map_err(ReviewDocumentError::from)
                 .and_then(|()| {
                     slot.lock()
                         .expect("settled revision poisoned")
@@ -753,7 +756,7 @@ impl ReviewService {
                 let (target, resource, prepared) = captured;
                 let mutation = prepared.mutation;
                 let sequence = prepared.sequence;
-                let outcome = async {
+                let outcome: Result<ReviewMutationOutcome> = async {
                     let actor = guard
                         .owner
                         .remote
@@ -1377,7 +1380,7 @@ impl ReviewService {
             Ok(record) => PullRequestResult::from_field_receipt(&record.state),
             Err(failure) => PullRequestResult {
                 ok: false,
-                outcome: if !dispatch_attempted || failure.is::<MutationNotStarted>() {
+                outcome: if !dispatch_attempted || failure.is_not_started() {
                     PullRequestOutcome::Rejected
                 } else {
                     PullRequestOutcome::OutcomeUnknown
@@ -1408,9 +1411,9 @@ impl ReviewService {
                         service
                             .write_owned(resource.clone(), draft)
                             .await
-                            .map_err(forge_github::service::not_started)?;
+                            .map_err(|error| forge_github::service::not_started(error.into()))?;
                     }
-                    return Err(forge_github::service::not_started(error));
+                    return Err(forge_github::service::not_started(error).into());
                 }
                 outcome => outcome,
             };
@@ -1444,7 +1447,7 @@ impl ReviewService {
                     .recovery_settle_draft_update(
                         resource.clone(),
                         operation_id,
-                        move |fields, _| patch.apply(fields),
+                        move |fields, _| patch.apply(fields).map_err(Into::into),
                     )
                     .await?;
             }
@@ -1634,7 +1637,7 @@ impl ReviewService {
                     .recovery_settle_draft_update(
                         resource,
                         record.capture.operation_id,
-                        move |fields, _| draft.apply(fields),
+                        move |fields, _| draft.apply(fields).map_err(Into::into),
                     )
                     .await?;
                 let mut document = guard
@@ -1879,11 +1882,18 @@ impl ReviewService {
                 reap(&mut state);
                 ReviewShutdown {
                     unfinished_jobs: state.task.len(),
-                    failed_jobs: state.failed_jobs,
+                    failed_jobs: state.failed_jobs.len(),
+                    failures: Vec::new(),
                 }
             };
             if report.unfinished_jobs == 0 || tokio::time::Instant::now() >= deadline {
-                return report;
+                let state = self.state.lock().expect("review registry poisoned");
+                let failures = state.failed_jobs.clone();
+                return ReviewShutdown {
+                    failed_jobs: failures.len(),
+                    failures,
+                    ..report
+                };
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1956,8 +1966,8 @@ fn lifecycle_from_result(result: &PullRequestResult) -> Result<Option<ReviewLife
 
 fn reap(state: &mut ServiceState) {
     while let Some(result) = state.task.try_join_next() {
-        if result.is_err() {
-            state.failed_jobs = state.failed_jobs.saturating_add(1);
+        if let Err(failure) = result {
+            state.failed_jobs.push(Arc::new(failure));
         }
     }
 }

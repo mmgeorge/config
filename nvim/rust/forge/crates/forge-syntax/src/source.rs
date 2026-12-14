@@ -58,10 +58,10 @@ pub struct SourcePair {
     pub new: SourceVersion,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceError {
     Binary,
-    UnsupportedEncoding,
+    UnsupportedEncoding(std::string::FromUtf8Error),
     InconsistentMetadata,
     InconsistentIdentity,
 }
@@ -70,7 +70,7 @@ impl fmt::Display for SourceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Binary => formatter.write_str("source contains binary NUL bytes"),
-            Self::UnsupportedEncoding => formatter.write_str("source is not valid UTF-8"),
+            Self::UnsupportedEncoding(_) => formatter.write_str("source is not valid UTF-8"),
             Self::InconsistentMetadata => {
                 formatter.write_str("source newline metadata does not match its bytes")
             }
@@ -81,7 +81,14 @@ impl fmt::Display for SourceError {
     }
 }
 
-impl std::error::Error for SourceError {}
+impl std::error::Error for SourceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedEncoding(source) => Some(source),
+            Self::Binary | Self::InconsistentMetadata | Self::InconsistentIdentity => None,
+        }
+    }
+}
 
 impl SourceIdentity {
     /// Hashes acquired bytes independently of text decoding, retaining their representation.
@@ -99,7 +106,7 @@ impl SourceVersion {
         if content.contains(&0) {
             return Err(SourceError::Binary);
         }
-        let text = String::from_utf8(content).map_err(|_| SourceError::UnsupportedEncoding)?;
+        let text = String::from_utf8(content).map_err(SourceError::UnsupportedEncoding)?;
         Ok(Self::from_text(Arc::new(text), representation))
     }
 

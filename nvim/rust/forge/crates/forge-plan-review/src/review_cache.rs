@@ -64,7 +64,7 @@ impl ReviewCache {
         let mut current = self
             .current
             .lock()
-            .map_err(|_| crate::error::rejected!("plan cache lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan cache lock poisoned"))?;
         *current = None;
         Ok(())
     }
@@ -76,7 +76,7 @@ impl ReviewCache {
             let current = self
                 .current
                 .lock()
-                .map_err(|_| crate::error::rejected!("plan cache lock poisoned"))?;
+                .map_err(|_| crate::error::PlanReviewError::Poisoned("plan cache lock poisoned"))?;
             if current
                 .as_ref()
                 .is_some_and(|entry| entry.checksum == checksum && (!submitted || entry.submitted))
@@ -92,7 +92,7 @@ impl ReviewCache {
         let mut current = self
             .current
             .lock()
-            .map_err(|_| crate::error::rejected!("plan cache lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan cache lock poisoned"))?;
         if let Some(entry) = current.as_mut().filter(|entry| entry.checksum == checksum) {
             entry.submitted |= submitted;
         } else {
@@ -111,7 +111,7 @@ impl ReviewCache {
         let current = self
             .current
             .lock()
-            .map_err(|_| crate::error::rejected!("plan cache lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan cache lock poisoned"))?;
         Ok(current
             .as_ref()
             .filter(|entry| entry.checksum == checksum)
@@ -124,7 +124,7 @@ impl ReviewCache {
         let mut current = self
             .current
             .lock()
-            .map_err(|_| crate::error::rejected!("plan cache lock poisoned"))?;
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan cache lock poisoned"))?;
         *current = Some(CachedReview {
             checksum,
             rendered: Some(revision.rendered.clone()),

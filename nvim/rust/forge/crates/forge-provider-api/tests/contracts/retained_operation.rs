@@ -153,3 +153,33 @@ async fn generation_release_retains_each_failed_worker() {
         );
     }
 }
+
+/// Keep a retained worker's join failure typed through the authoritative operation result.
+#[tokio::test]
+async fn retained_worker_panic_keeps_its_join_error_source() {
+    use std::error::Error;
+    use forge_provider_api::ProviderFailureKind;
+
+    let store = Store::<u8, u8>::new();
+    let (_source, operation) = context("retained-panic-source");
+    let error = store
+        .observe(
+            operation,
+            ProviderOperation::ThreadFork,
+            1,
+            async { panic!("private panic detail") },
+            interrupted,
+        )
+        .await
+        .unwrap_err();
+    let ProviderError::Failure { failure, .. } = &error else {
+        panic!("worker join did not retain the classified failure");
+    };
+    assert_eq!(failure.kind(), ProviderFailureKind::Runtime);
+    assert!(error
+        .source()
+        .unwrap()
+        .downcast_ref::<tokio::task::JoinError>()
+        .is_some());
+    assert!(!format!("{error:?}").contains("private panic detail"));
+}

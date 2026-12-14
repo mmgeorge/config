@@ -52,8 +52,8 @@ impl SqliteStore {
                 exchange_id,
                 None,
                 requested_at_ms,
-            )
-        })
+            ).map_err(forge_harness_storage::StorageError::from)
+        }).map_err(crate::HarnessError::from)
     }
 }
 

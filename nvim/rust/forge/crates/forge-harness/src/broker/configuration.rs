@@ -423,7 +423,7 @@ impl ConfigurationReconcileJob {
             ProviderError::Combined { primary, secondary } => {
                 Self::unchanged_failure(primary) && secondary.iter().all(Self::unchanged_failure)
             }
-            ProviderError::PreparationFailed(cause) => Self::unchanged_failure(cause),
+            ProviderError::PreparationFailed(cause) | ProviderError::WithSource { error: cause, .. } => Self::unchanged_failure(cause),
             ProviderError::Unsupported(_) => true,
             ProviderError::Contract(_)
             | ProviderError::Cleanup(_)
@@ -494,7 +494,7 @@ impl ConfigurationReconcileJob {
         })?;
         let receipt = receipt
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("configuration receipt lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("configuration receipt lock poisoned"))?
             .take()
             .context("configuration worker did not retain its binding receipt")?;
         let receipt = match receipt {

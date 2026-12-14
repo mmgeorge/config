@@ -208,6 +208,7 @@ impl ExchangeDriver {
                 let changed = match receipt {
                     Ok(changed) => changed,
                     Err(failure) => {
+                        tracing::error!(session_id, step, %failure, "input receipt failed");
                         self.execution_fail(services);
                         None
                     }

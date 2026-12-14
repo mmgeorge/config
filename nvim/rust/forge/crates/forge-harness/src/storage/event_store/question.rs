@@ -51,10 +51,13 @@ pub(in crate::storage) fn answer_plan(
     };
     use crate::task::{SessionTaskController, Task, WorkflowSnapshot};
 
-    stored::require_transaction(connection).map_err(PlanQuestionAnswerError::State)?;
+    stored::require_transaction(connection)
+        .map_err(crate::HarnessError::from)
+        .map_err(PlanQuestionAnswerError::State)?;
     let operation = request.operation_id();
     let original = request.receipt();
     let previous = stored::plan_answer_receipt(connection, session_id, operation)
+        .map_err(crate::HarnessError::from)
         .map_err(PlanQuestionAnswerError::State)?;
     if let Some((previous_request, result)) = previous {
         let previous = crate::codec::from_str::<crate::plan::question_answer::AnswerPlanQuestion>(
@@ -69,6 +72,7 @@ pub(in crate::storage) fn answer_plan(
     let rendered;
     let request = if request.needs_prompt_preparation() {
         let (workspace, provider) = stored::prompt_context(connection, session_id)
+            .map_err(crate::HarnessError::from)
             .map_err(PlanQuestionAnswerError::State)?;
         let mut answer = request.clone();
         prepare(&mut answer, &workspace, &provider)?;
@@ -79,6 +83,7 @@ pub(in crate::storage) fn answer_plan(
     };
     if matches!(request.owner(), PlanQuestionOwner::Interaction) {
         let (_, mut elicitation) = interaction::active(connection, session_id, request.source_id())
+            .map_err(crate::HarnessError::from)
             .map_err(PlanQuestionAnswerError::State)?
             .ok_or(PlanQuestionAnswerError::TargetMissing)?;
         crate::storage::question::apply_plan_response(&mut elicitation, request)?;
@@ -90,9 +95,11 @@ pub(in crate::storage) fn answer_plan(
             &elicitation,
             now,
         )
+        .map_err(crate::HarnessError::from)
         .map_err(PlanQuestionAnswerError::State)?;
         let result = PlanQuestionAnswerCommit::new(request, elicitation)?;
         stored::retain_plan_answer(connection, session_id, operation, original, &result)
+            .map_err(crate::HarnessError::from)
             .map_err(PlanQuestionAnswerError::State)?;
         return Ok(result);
     }
@@ -134,6 +141,7 @@ pub(in crate::storage) fn answer_plan(
         elicitation,
         now,
     )
+    .map_err(crate::HarnessError::from)
     .map_err(PlanQuestionAnswerError::State)?;
     let result = PlanQuestionAnswerCommit::new(request, elicitation.clone())?;
     let plan = crate::storage::SqliteStore::event_plan_write(connection, files, &plan, &[])
@@ -145,6 +153,7 @@ pub(in crate::storage) fn answer_plan(
             .map_err(PlanQuestionAnswerError::State)?;
     }
     stored::retain_plan_answer(connection, session_id, operation, original, &result)
+        .map_err(crate::HarnessError::from)
         .map_err(PlanQuestionAnswerError::State)?;
     Ok(result)
 }
@@ -177,5 +186,5 @@ pub(crate) fn open_from_tool(
         &scope.turn_id,
         native_item,
         call.saved_tool_id(),
-    )
+    ).map_err(crate::HarnessError::from)
 }

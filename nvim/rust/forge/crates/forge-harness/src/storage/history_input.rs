@@ -74,7 +74,7 @@ impl SqliteStore {
                     .iter()
                     .map(String::as_str)
                     .collect::<Vec<_>>();
-                ensure!(
+                forge_harness_storage::ensure!(
                     carried.iter().all(|id| record
                         .request
                         .input
@@ -98,7 +98,7 @@ impl SqliteStore {
                     consumed && record.task_receipt.is_none() && record.steering_target().is_some()
                 }) {
                     if let Some(NativeInputSourceEdit::MoveConsumed { id, .. }) = &edit.source {
-                        ensure!(input_id == id, "native input moved an unrelated prompt");
+                        forge_harness_storage::ensure!(input_id == id, "native input moved an unrelated prompt");
                     }
                     super::event_store::retain_accepted_steering(
                         transaction,
@@ -175,7 +175,7 @@ impl SqliteStore {
                 )?;
                 transaction.remove_pending(&exchange.session_id, &prompt.id)
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Retain late native proof of the stopped invocation's steering acceptance.
@@ -205,7 +205,7 @@ impl SqliteStore {
                 )?;
                 transaction.remove_pending(session_id, input_id)
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Commit a task-start row and its wait release against the original exchange.

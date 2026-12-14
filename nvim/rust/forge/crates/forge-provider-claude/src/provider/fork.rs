@@ -236,7 +236,7 @@ impl ClaudeProvider {
         })?;
         let id = target_id
             .try_into()
-            .map_err(|_| failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol))?;
+            .map_err(|error| failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol).with_source(error))?;
         Ok(forge_provider_api::ProviderForkResult::unprofiled(id))
     }
 }

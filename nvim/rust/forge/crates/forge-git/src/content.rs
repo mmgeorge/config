@@ -616,7 +616,7 @@ fn finish_bytes(
     let source = match source {
         Ok(source) => source,
         Err(SourceError::Binary) => return Ok(ContentResult::Binary),
-        Err(SourceError::UnsupportedEncoding) => {
+        Err(SourceError::UnsupportedEncoding(_)) => {
             return Ok(ContentResult::Unavailable(
                 ContentUnavailable::UnsupportedEncoding,
             ));

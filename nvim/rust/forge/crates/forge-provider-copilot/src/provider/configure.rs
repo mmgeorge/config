@@ -305,7 +305,7 @@ impl CopilotProvider {
                     crate::error::contextual_failure(
                         ProviderOperation::ThreadConfigure,
                         ProviderFailureKind::Runtime,
-                        &error,
+                        error,
                     )
                 });
                 if crate::operation::current().is_some_and(|operation| !operation.dispatched()) {
@@ -313,11 +313,12 @@ impl CopilotProvider {
                 }
                 state.closing.store(true, Ordering::Release);
                 state.callbacks.revoke();
-                state
-                    .close_failure
-                    .lock()
-                    .await
-                    .get_or_insert(cause.clone());
+                let mut close_failure = state.close_failure.lock().await;
+                *close_failure = Some(match close_failure.take() {
+                    Some(previous) => crate::error::combine(previous, cause.clone()),
+                    None => cause.clone(),
+                });
+                drop(close_failure);
                 return Err(crate::error::configuration_failure(
                     ProviderError::from(
                         ProviderFailure::new(
@@ -379,11 +380,12 @@ impl CopilotProvider {
         {
             state.closing.store(true, Ordering::Release);
             state.callbacks.close_admission();
-            state
-                .close_failure
-                .lock()
-                .await
-                .get_or_insert(cause.clone());
+            let mut close_failure = state.close_failure.lock().await;
+            *close_failure = Some(match close_failure.take() {
+                Some(previous) => crate::error::combine(previous, cause.clone()),
+                None => cause.clone(),
+            });
+            drop(close_failure);
             return Err(crate::error::configuration_failure(
                 ProviderError::from(
                     ProviderFailure::new(

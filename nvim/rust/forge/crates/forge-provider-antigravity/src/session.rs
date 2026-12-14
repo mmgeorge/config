@@ -588,7 +588,9 @@ impl AcpSessionState {
             .publication_sink()
             .await
             .ok_or_else(|| {
-                ProviderError::Observation(ObservationFailure::LifecycleUnavailable)
+                ProviderError::Observation(ObservationFailure::new(
+                    forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                ))
             })?
             .scope()
             .clone())
@@ -706,7 +708,9 @@ impl AcpSessionState {
             .filter(|address| address.scope == steer.scope)
             .ok_or_else(|| provider_failure(ProviderFailureKind::WrongInvocation))?;
         let item_id = ItemId::new(format!("steering:{}", steer.submission_id.as_str()))
-            .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+            .map_err(|source| {
+                provider_failure(ProviderFailureKind::Protocol).with_source(source)
+            })?;
         for activity in AdapterActivity::input_consumed(
             &address.thread_id,
             &address.turn_id,
@@ -782,7 +786,7 @@ impl AcpSessionState {
                 event,
             }
         };
-        Ok(self.emit(event).await?)
+        self.emit(event).await
     }
 
     /// Classify prose at native tool boundaries while preserving reasoning identity.
@@ -857,8 +861,7 @@ impl AcpSessionState {
                     _ => None,
                 };
                 self.finish_messages(&address, outcome, replies)
-                    .await
-                    .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+                    .await?;
                 self.finish_tools(&address).await?;
             }
             Ok(())
@@ -879,8 +882,7 @@ impl AcpSessionState {
         // interrupted response and keeps other prose, so a reply left unclassified at an
         // interruption would stay in the transcript as no other provider's does.
         self.classify_messages(address, AcpMessageRole::Response)
-            .await
-            .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+            .await?;
         let outcome = if matches!(
             outcome,
             forge_provider_api::turn::TurnOutcome::Completed { .. }
@@ -932,7 +934,9 @@ impl AcpSessionState {
         let following_count = split.following.len();
         for (index, text) in split.following.into_iter().enumerate() {
             let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
-                .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+                .map_err(|source| {
+                    provider_failure(ProviderFailureKind::Protocol).with_source(source)
+                })?;
             let text = Arc::new(text);
             let outcome = if index + 1 == following_count && !split.last_completed {
                 MessageOutcome::Interrupted
@@ -1035,7 +1039,9 @@ impl AcpSessionState {
             let active = active
                 .as_ref()
                 .ok_or_else(|| {
-                    ProviderError::Observation(ObservationFailure::LifecycleUnavailable)
+                    ProviderError::Observation(ObservationFailure::new(
+                        forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                    ))
                 })?;
             (
                 active.sink.invocation_scope()?.clone(),
@@ -1050,8 +1056,7 @@ impl AcpSessionState {
             if address.is_none() && !supplied.has_descriptor() {
                 return Err(ProviderError::Observation(
                     forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
-                )
-                .into());
+                ));
             }
             let address = match address {
                 Some(address) => address,
@@ -1059,7 +1064,9 @@ impl AcpSessionState {
                     .address(session_id)
                     .await
                     .ok_or_else(|| {
-                        ProviderError::Observation(ObservationFailure::LifecycleUnavailable)
+                        ProviderError::Observation(ObservationFailure::new(
+                            forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                        ))
                     })?,
             };
             self.observe_native_start(now_ms()).await?;
@@ -1114,8 +1121,7 @@ impl AcpSessionState {
                 return Err(ProviderError::failure(
                     forge_provider_api::ProviderOperation::TurnStart,
                     forge_provider_api::ProviderFailureKind::Rejected,
-                )
-                .into());
+                ));
             };
             let current = self.active.read().await.as_ref().is_some_and(|current| {
                 Arc::ptr_eq(&current.generation, &generation) && !current.revocation.is_cancelled()
@@ -1198,9 +1204,10 @@ impl AcpSessionState {
             );
         if starts_unowned_work {
             return Err(ProviderError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
-            )
-            .into());
+                forge_provider_api::lifecycle::ObservationFailure::new(
+                    forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                ),
+            ));
         }
         // Each model reply ends with `usage_update`; a steer is read by the reply after it.
         match kind {
@@ -1331,11 +1338,12 @@ impl AcpSessionState {
             kind: ProviderWarningKind::NativeNotice {
                 category: forge_provider_api::ProviderFailureKind::Unknown,
             },
-            message: SanitizedMessage::new(text).map_err(|_| {
+            message: SanitizedMessage::new(text).map_err(|source| {
                 ProviderError::failure(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::Protocol,
                 )
+                .with_source(source)
             })?,
         }))
         .await?;
@@ -1364,11 +1372,12 @@ impl AcpSessionState {
             message: SanitizedMessage::new(format!(
                 "ACP agent reported session update `{update_kind}`, which Forge does not apply"
             ))
-            .map_err(|_| {
+            .map_err(|source| {
                 ProviderError::failure(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::Protocol,
                 )
+                .with_source(source)
             })?,
         }))
         .await?;
@@ -1379,7 +1388,7 @@ impl AcpSessionState {
     async fn observe_tool(&self, session_id: &str, update: wire::Tool) -> Result<()> {
         let id = update.tool_call_id.as_str();
         if id.is_empty() {
-            return Err(provider_failure(ProviderFailureKind::Protocol).into());
+            return Err(provider_failure(ProviderFailureKind::Protocol));
         }
         let key = (session_id.to_owned(), id.to_owned());
         let finished = self.finished_tool.lock().await.contains(&key);
@@ -1388,9 +1397,10 @@ impl AcpSessionState {
                 Ok(())
             } else {
                 Err(ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
-                )
-                .into())
+                    forge_provider_api::lifecycle::ObservationFailure::new(
+                        forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable,
+                    ),
+                ))
             };
         }
         let Some(turn) = self.address(session_id).await else {
@@ -1399,8 +1409,7 @@ impl AcpSessionState {
             } else {
                 Err(ProviderError::Observation(
                     forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
-                )
-                .into())
+                ))
             };
         };
 
@@ -1415,8 +1424,7 @@ impl AcpSessionState {
         if finished && wire_status != snapshot.status.as_deref() {
             return Err(ProviderError::Observation(
                 forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
-            )
-            .into());
+            ));
         }
         let starts_execution = wire_status.is_some_and(|status| status == "in_progress")
             && wire_status != snapshot.status.as_deref();
@@ -1451,8 +1459,7 @@ impl AcpSessionState {
             if owner != &turn {
                 return Err(ProviderError::Observation(
                     forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
-                )
-                .into());
+                ));
             }
         }
         // Only a first observation makes pending prose commentary; result updates carry no new work.
@@ -1593,7 +1600,9 @@ impl AcpSessionState {
         let initial_kind =
             initial_kind.ok_or_else(|| provider_failure(ProviderFailureKind::Protocol))?;
         let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+            .map_err(|source| {
+                provider_failure(ProviderFailureKind::Protocol).with_source(source)
+            })?;
         items.insert(
             key.clone(),
             AcpToolItem {
@@ -1636,7 +1645,14 @@ fn tool_output(update: &wire::Tool) -> Result<Option<String>> {
     }
     serde_json::to_string_pretty(raw)
         .map(Some)
-        .map_err(|_| ProviderError::Observation(ObservationFailure::Protocol))
+        .map_err(|source| {
+            ProviderError::Observation(
+                ObservationFailure::new(
+                    forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
+                )
+                    .with_cause("Antigravity tool output could not be serialized", source),
+            )
+        })
 }
 
 fn file_changes(update: &wire::Tool) -> ProviderChangeSet {
@@ -1761,11 +1777,25 @@ impl AcpHandler for AcpSessionState {
         let observation: Result<()> = async {
             let wire::Notification { session_id, kind } =
                 wire::Notification::deserialize(parameter)
-                    .map_err(|_| ProviderError::Observation(ObservationFailure::Protocol))?;
+                    .map_err(|source| {
+                        ProviderError::Observation(
+                            ObservationFailure::new(
+                                forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
+                            )
+                                .with_cause("Antigravity session update could not be decoded", source),
+                        )
+                    })?;
             if self.admit_update(&session_id, &kind).await? {
                 let update = kind
                     .decode(parameter)
-                    .map_err(|_| ProviderError::Observation(ObservationFailure::Protocol))?;
+                    .map_err(|source| {
+                        ProviderError::Observation(
+                            ObservationFailure::new(
+                                forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
+                            )
+                                .with_cause("Antigravity session update payload could not be decoded", source),
+                        )
+                    })?;
                 self.apply_update(&session_id, update).await?;
             }
             Ok(())
@@ -1775,10 +1805,19 @@ impl AcpHandler for AcpSessionState {
             Ok(()) => Ok(()),
             Err(error) => {
                 let observation = match error.primary_cause() {
-                    ProviderError::Observation(failure) => failure.clone(),
-                    _ => forge_provider_api::lifecycle::ObservationFailure::Protocol,
+                    ProviderError::Observation(failure) => failure.clone().with_cause(
+                        "Antigravity session update callback failed",
+                        error.clone(),
+                    ),
+                    _ => forge_provider_api::lifecycle::ObservationFailure::new(
+                        forge_provider_api::lifecycle::ObservationFailureKind::Protocol,
+                    )
+                    .with_cause(
+                        "Antigravity session update callback failed",
+                        error.clone(),
+                    ),
                 };
-                let cause = provider_failure(ProviderFailureKind::Protocol);
+                let cause = error;
                 self.invalidate_binding(cause.clone()).await;
                 if let Some(sink) = self.publication_sink().await {
                     sink.fail(events::EventDeliveryError::Observation(observation));
@@ -1804,10 +1843,9 @@ impl AcpHandler for AcpSessionState {
         };
         match response {
             Ok(response) => Ok(response),
-            Err(_) => {
-                let cause = provider_failure(ProviderFailureKind::Protocol);
-                self.invalidate_binding(cause.clone()).await;
-                Err(AcpConnectionError::Callback(Box::new(cause)))
+            Err(error) => {
+                self.invalidate_binding(error.clone()).await;
+                Err(AcpConnectionError::Callback(Box::new(error)))
             }
         }
     }

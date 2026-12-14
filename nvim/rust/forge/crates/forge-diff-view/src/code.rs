@@ -13,8 +13,10 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum CodeDecorationError {
     /// Syntax analysis rejected the captured source.
-    #[error("Markdown code syntax analysis failed: {0}")]
-    SyntaxAnalysis(String),
+    #[error("Markdown code syntax analysis failed: {failure:?}")]
+    SyntaxAnalysis {
+        failure: forge_syntax::syntax::SyntaxError,
+    },
     /// The source bytes could not be represented as valid syntax input.
     #[error(transparent)]
     Source(#[from] forge_syntax::source::SourceError),
@@ -24,7 +26,7 @@ pub enum CodeDecorationError {
 }
 
 /// Identify a fenced code fragment independently of its rendered position.
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 pub struct MarkdownCodeSource {
     language: SyntaxLanguage,
     text: String,
@@ -57,7 +59,7 @@ impl MarkdownCodeSource {
                 deadline: Some(deadline),
             })
             .await
-            .map_err(|error| CodeDecorationError::SyntaxAnalysis(format!("{error:?}")))
+            .map_err(|failure| CodeDecorationError::SyntaxAnalysis { failure })
     }
 }
 

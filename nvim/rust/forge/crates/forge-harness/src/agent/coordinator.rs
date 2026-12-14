@@ -192,7 +192,7 @@ pub enum AgentCommand {
         task_id: String,
         output: Box<Result<ProviderCompletion>>,
         host_file_changes: Vec<crate::tools::lsp::HostFileChange>,
-        cleanup_error: Option<String>,
+        cleanup_error: Option<crate::HarnessError>,
     },
 }
 
@@ -247,7 +247,7 @@ impl AgentCommandSender {
                 let state = self
                     .state
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
+                    .map_err(|_| crate::HarnessError::Poisoned("agent state poisoned"))?;
                 let execution = state
                     .execution_by_agent
                     .get(owner.agent_id().as_str())
@@ -269,7 +269,7 @@ impl AgentCommandSender {
                     let mut state = self
                         .state
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
+                        .map_err(|_| crate::HarnessError::Poisoned("agent state poisoned"))?;
                     let execution = state
                         .execution_by_agent
                         .get_mut(owner.agent_id().as_str())
@@ -310,7 +310,7 @@ impl AgentCommandSender {
             if self
                 .state
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("agent state poisoned"))?
                 .admission_by_operation
                 .contains_key(operation)
             {
@@ -348,7 +348,7 @@ impl AgentCommandSender {
             let retained = self
                 .state
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("agent state poisoned"))?
                 .admission_by_operation
                 .contains_key(&request.operation_id);
             if creates_task && !retained && task_admission.is_none() {
@@ -531,7 +531,7 @@ impl AgentAdmission {
         let mut state = self
             .owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("agent state poisoned"))?;
         let admission = &self.work;
         ensure!(
             task.session_id == admission.task.session_id
@@ -609,7 +609,7 @@ impl AgentAdmission {
         let mut state = self
             .owner
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("agent state poisoned"))?;
         if matches!(mode, AdmissionRelease::LastHandle) && Arc::strong_count(&self.work) != 2 {
             return Ok(());
         }
@@ -1338,7 +1338,7 @@ impl AgentCoordinator {
         Ok(self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("agent state poisoned"))?
             .builtin_assignment_by_task
             .remove(task_id))
     }
@@ -1793,7 +1793,7 @@ impl AgentCoordinator {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
+            .map_err(|_| crate::HarnessError::Poisoned("agent state poisoned"))?;
         if state.quiescence_count > 0 || state.launch_hold_count > 0 || !state.has_capacity(0) {
             return Ok(None);
         }

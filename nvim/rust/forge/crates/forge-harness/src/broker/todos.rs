@@ -74,7 +74,7 @@ impl TodoRefresh {
     fn publish(&self, todos: &[Todo]) -> Result<()> {
         self.presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
             .set_todos(todos)
     }
 }

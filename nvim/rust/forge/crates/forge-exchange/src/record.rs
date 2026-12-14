@@ -1569,12 +1569,12 @@ impl Exchange {
     }
 
     /// Commit the transition into finalization and restore the prior state on failure.
-    pub fn commit_begin_finalization<T>(
+    pub fn commit_begin_finalization<T, E: From<crate::error::ExchangeError>>(
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T, E>,
+    ) -> crate::error::Result<T, E> {
         self.validate_finalization(outcome)?;
         let tools = self.stage_tool_settlement(now_ms);
         let previous =
@@ -1801,11 +1801,11 @@ impl Exchange {
     }
 
     /// Stage one file effect while the caller commits its durable record.
-    pub fn commit_host_file_change(
+    pub fn commit_host_file_change<E: From<crate::error::ExchangeError>>(
         &mut self,
         change: &crate::HostFileChange,
-        commit: impl FnOnce(&Exchange, HostFileChangeEdit) -> crate::error::Result<()>,
-    ) -> crate::error::Result<bool> {
+        commit: impl FnOnce(&Exchange, HostFileChangeEdit) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<bool, E> {
         crate::error::ensure!(
             self.owns_scope(&forge_provider_api::EventScope::Invocation {
                 invocation: change.scope.clone()
@@ -1873,7 +1873,7 @@ impl Exchange {
         }
         let mut edits = Vec::new();
         for change in changes {
-            let result = self.commit_host_file_change(change, |_, edit| {
+            let result: crate::error::Result<bool> = self.commit_host_file_change(change, |_, edit| {
                 edits.push(edit);
                 Ok(())
             });
@@ -1881,7 +1881,7 @@ impl Exchange {
                 for edit in edits.into_iter().rev() {
                     self.restore_host_file_record(edit);
                 }
-                return Ok(false);
+                return result;
             }
         }
         Ok(true)
@@ -2000,14 +2000,14 @@ impl Exchange {
     }
 
     /// Save one accepted message while retaining rollback authority over its placement.
-    pub fn apply_message(
+    pub fn apply_message<E: From<crate::error::ExchangeError>>(
         &mut self,
         address: &MessageAddress,
         event: &forge_provider_api::ItemEvent,
         now_ms: i64,
         pending_checks: Vec<String>,
-        save: impl FnOnce(&Exchange, &MessageChange) -> crate::error::Result<()>,
-    ) -> crate::error::Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, &MessageChange) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<ExchangeChange, E> {
         let Some((edit, undo)) =
             super::message::stage(self, address, event, now_ms, pending_checks)?
         else {
@@ -2021,13 +2021,13 @@ impl Exchange {
     }
 
     /// Save one addressed tool transition, restoring its call and timing if the writer fails.
-    pub fn apply_tool(
+    pub fn apply_tool<E: From<crate::error::ExchangeError>>(
         &mut self,
         call: &crate::turn::ToolAddress,
         event: &forge_provider_api::ItemEvent,
         now_ms: i64,
-        save: impl FnOnce(&Exchange, &ToolEdit) -> crate::error::Result<()>,
-    ) -> crate::error::Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, &ToolEdit) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<ExchangeChange, E> {
         let Some((edit, undo)) = super::tool::stage(self, call, event, now_ms)? else {
             return Ok(ExchangeChange::Unchanged);
         };
@@ -2784,13 +2784,13 @@ impl Exchange {
     }
 
     /// Commit one approval wait or resolution, rolling back the clock and receipt on failure.
-    pub fn commit_approval_observation(
+    pub fn commit_approval_observation<E: From<crate::error::ExchangeError>>(
         &mut self,
         scope: &forge_provider_api::EventScope,
         event: &crate::approval::PermissionApprovalEvent,
         now_ms: i64,
-        commit: impl FnOnce(&Self, &ApprovalObservationEdit) -> crate::error::Result<()>,
-    ) -> crate::error::Result<Option<ApprovalObservationEdit>> {
+        commit: impl FnOnce(&Self, &ApprovalObservationEdit) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<Option<ApprovalObservationEdit>, E> {
         let pending = event.is_requested();
         if !pending && !self.owns_scope(scope) {
             return Ok(None);
@@ -2856,12 +2856,12 @@ impl Exchange {
     }
 
     /// Commit a child-wait boundary and restore its occupancy on a write failure.
-    pub fn commit_agent_wait(
+    pub fn commit_agent_wait<E: From<crate::error::ExchangeError>>(
         &mut self,
         waiting: bool,
         now_ms: i64,
-        commit: impl FnOnce(&Self, WaitBlockerState) -> crate::error::Result<()>,
-    ) -> crate::error::Result<Option<WaitBlockerState>> {
+        commit: impl FnOnce(&Self, WaitBlockerState) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<Option<WaitBlockerState>, E> {
         let previous = self.metrics.agent_wait_state();
         if previous.waiting == waiting {
             return Ok(None);
@@ -2875,12 +2875,12 @@ impl Exchange {
     }
 
     /// Commit an answer-wait transition, restoring the live clock and waits on failure.
-    pub fn commit_question_waits(
+    pub fn commit_question_waits<E: From<crate::error::ExchangeError>>(
         &mut self,
         waiting: &std::collections::BTreeSet<String>,
         now_ms: i64,
-        commit: impl FnOnce(&Self, super::ExchangeClock, &[String], usize) -> crate::error::Result<()>,
-    ) -> crate::error::Result<bool> {
+        commit: impl FnOnce(&Self, super::ExchangeClock, &[String], usize) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<bool, E> {
         let previous = self
             .metrics
             .awaited_questions()
@@ -3044,23 +3044,23 @@ impl Exchange {
     }
 
     /// Commit terminal state in place and restore the changed records on failure.
-    pub fn commit_finish<T>(
+    pub fn commit_finish<T, E: From<crate::error::ExchangeError>>(
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T, E>,
+    ) -> crate::error::Result<T, E> {
         self.commit_finish_with(outcome, now_ms, |exchange, undo| {
             commit(exchange, undo.receipt(exchange))
         })
     }
 
     /// Commit Stop with only the turn and message edits that it staged.
-    pub fn commit_stop<T>(
+    pub fn commit_stop<T, E: From<crate::error::ExchangeError>>(
         &mut self,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, StopSettlement<'_>) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Exchange, StopSettlement<'_>) -> crate::error::Result<T, E>,
+    ) -> crate::error::Result<T, E> {
         self.commit_finish_with(ExchangeOutcome::Cancelled, now_ms, |exchange, undo| {
             let turns = match undo {
                 ExchangeFinishUndo::AlreadyFinished(_) => &[],
@@ -3070,12 +3070,12 @@ impl Exchange {
         })
     }
 
-    fn commit_finish_with<T>(
+    fn commit_finish_with<T, E: From<crate::error::ExchangeError>>(
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, &ExchangeFinishUndo) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        commit: impl FnOnce(&Exchange, &ExchangeFinishUndo) -> crate::error::Result<T, E>,
+    ) -> crate::error::Result<T, E> {
         let undo = self.stage_finish(outcome, now_ms)?;
         let result = commit(self, &undo);
         if result.is_err() {

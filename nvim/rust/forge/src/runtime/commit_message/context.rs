@@ -259,7 +259,8 @@ pub async fn collect(
                 priority: WorkPriority::Speculative,
             })
             .await
-            .map_err(|error| crate::HostError::Rejected(format!("commit comparison failed: {error:?}")))?;
+            .map_err(crate::HostError::Diff)
+            .map_err(|error| error.context("commit comparison failed"))?;
         if analysis.hunks().is_empty() && old_mode == new_mode && relocation.is_none() {
             continue;
         }
@@ -354,7 +355,7 @@ async fn source(
             text: Some(content.source),
         }),
         ContentResult::Missing => empty(),
-        ContentResult::Failed(error) => Err(error),
+        ContentResult::Failed(error) => Err(error.into()),
         ContentResult::Binary
         | ContentResult::Unavailable(forge_git::content::ContentUnavailable::UnsupportedEncoding) => {
             Ok(ComparisonSource { text: None })

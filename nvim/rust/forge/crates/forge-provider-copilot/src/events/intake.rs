@@ -143,7 +143,15 @@ impl SessionIntake {
                             None => return Ok(()),
                         },
                         event = stream.recv() => {
-                            let event = event.map_err(|error| error.into_provider().unwrap_or_else(|_| native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)))?;
+                            let event = event.map_err(|error| {
+                                error.into_provider().unwrap_or_else(|error| {
+                                    crate::error::contextual_failure(
+                                        ProviderOperation::ThreadClose,
+                                        ProviderFailureKind::Transport,
+                                        error,
+                                    )
+                                })
+                            })?;
                             if event.agent_id.is_some() || event.event_type.starts_with("subagent.") {
                                 continue;
                             }
@@ -286,11 +294,11 @@ impl SessionIntake {
         if self.commands.send(Command::Close { reply }).is_ok() {
             let _ = response.await;
         }
-        let result = pending.await.map_err(|_error| {
+        let result = pending.await.map_err(|error| {
             crate::error::native_failure(
                 forge_provider_api::ProviderOperation::TurnStart,
                 forge_provider_api::ProviderFailureKind::Protocol,
-            )
+            ).with_source(error)
         })?;
         task.take();
         result
@@ -762,7 +770,8 @@ mod tests {
         };
         assert!(matches!(
             *primary,
-            ProviderError::Observation(ObservationFailure::Disconnected)
+            ProviderError::Observation(ref failure)
+                if failure.kind() == forge_provider_api::lifecycle::ObservationFailureKind::Disconnected
         ));
         assert_eq!(secondary.len(), 1);
         assert_eq!(

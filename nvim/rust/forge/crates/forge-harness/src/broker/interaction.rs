@@ -463,7 +463,7 @@ impl HarnessBroker {
             None => self
                 .presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("check presentation lock poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("check presentation lock poisoned"))?
                 .running_root_exchange_id()
                 .map(str::to_owned),
         };
@@ -750,7 +750,7 @@ impl HarnessBroker {
         let status = self.live_interaction_status(Some(source))?;
         self.presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
             .admit_root_exchange(
                 source.clone(),
                 &status,
@@ -767,7 +767,7 @@ impl HarnessBroker {
         let status = self.live_interaction_status(Some(source))?;
         self.presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
             .resume_root_exchange(
                 source,
                 previous,

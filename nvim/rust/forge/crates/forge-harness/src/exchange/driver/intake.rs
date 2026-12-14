@@ -104,8 +104,8 @@ impl ExchangeDriver {
                     .as_ref()
                     .err()
                     .map(crate::exchange::QuestionEventError::code);
-                let reason = result.as_ref().err().map(|error| format!("{error:?}"));
                 let observed = reply.send(result).is_ok();
+                tracing::debug!(session, step, ?operation, ?code, observed, "plan question answer resolved");
             }
             OwnerEvent::QuestionChange { change, reply } => {
                 if self.commands.storage_unavailable() {
@@ -118,12 +118,11 @@ impl ExchangeDriver {
                     );
                     return;
                 }
-                if let Err(error) = self.question_waits.update(services, session, step) {
-                    if error.error().requires_storage_fence() {
+                if let Err(error) = self.question_waits.update(services, session, step)
+                    && error.error().requires_storage_fence() {
                         self.commands.retention_failed(session, step);
                         services.execution.close();
                     }
-                }
                 let result = change.apply(&services.questions, &services.tasks);
                 if result.is_ok() {
                     self.question_inputs.request();
@@ -292,7 +291,6 @@ impl ExchangeDriver {
                         return Ok(false);
                     };
                     let message = claim.message;
-                    let claimed_revision = message.revision;
                     self.steering.insert(
                         input.id.clone(),
                         InputDeliveryRun::start_steering(
@@ -566,7 +564,6 @@ impl ExchangeDriver {
                             );
                         }
                         let message = claim.message;
-                        let claimed_revision = message.revision;
                         services.cancellation.arm();
                         self.input_delivery = Some(InputDeliveryRun::start(
                             message,
@@ -601,7 +598,6 @@ impl ExchangeDriver {
                 }
                 let source = fact.name();
                 let submission = fact.submission().cloned();
-                let input = fact.input().cloned();
                 let result = self.input_receipts.apply(fact, services);
                 if let Ok(Some(update)) = &result {
                     publish_input_observation(
@@ -623,8 +619,10 @@ impl ExchangeDriver {
                     }
                 }
                 let observed = reply.send(result).is_ok();
+                tracing::debug!(session, step, source, observed, "input receipt handled");
             }
             OwnerEvent::CommandStorageFailed(reason) => {
+                tracing::error!(session, step, ?reason, "command storage failed");
                 self.commands.retention_failed(session, step);
             }
             OwnerEvent::Command {
@@ -734,7 +732,6 @@ impl ExchangeDriver {
                 };
                 let observed = observed
                     .and_then(|events| {
-                        let event_count = events.len();
                         for event in events {
                             retain_publication(
                                 event,

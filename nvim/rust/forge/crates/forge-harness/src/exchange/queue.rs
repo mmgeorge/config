@@ -46,6 +46,7 @@ impl CommandQueue {
         session: &str,
         step: u64,
     ) {
+        tracing::warn!(session, step, "command lost observation");
         command.lose_observation();
     }
 
@@ -67,6 +68,7 @@ impl CommandQueue {
         session: &str,
         step: u64,
     ) {
+        tracing::error!(session, step, "command retention failed");
         if matches!(
             *self.availability.borrow(),
             QueueAvailability::StorageUnavailable
@@ -97,7 +99,7 @@ impl CommandQueue {
         let task = services
             .tasks
             .current()
-            .map_err(|_| CommandJournalError::DomainCommit)?;
+            .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))?;
         let Some(entry) = task
             .as_ref()
             .and_then(|task| task.entry.as_ref())
@@ -108,7 +110,7 @@ impl CommandQueue {
         if services
             .submissions
             .latest_input(services.observer.session_id(), entry.id.as_str())
-            .map_err(|_| CommandJournalError::DomainCommit)?
+            .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))?
             .is_some()
         {
             return Ok(None);
@@ -116,12 +118,12 @@ impl CommandQueue {
         let input = services
             .input
             .snapshot()
-            .map_err(|_| CommandJournalError::DomainCommit)?;
+            .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))?;
         if input.suspended
             || services
                 .input
                 .resumed_recovery_hold(entry.id.as_str())
-                .map_err(|_| CommandJournalError::DomainCommit)?
+                .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))?
         {
             return Ok(None);
         }
@@ -129,7 +131,7 @@ impl CommandQueue {
             .input
             .suspend(true, Some(entry.id.as_str()))
             .map(Some)
-            .map_err(|_| CommandJournalError::DomainCommit)
+            .map_err(|error| CommandJournalError::DomainFailure(Box::new(error)))
     }
 
     /// Attach to an existing command or append the live FIFO admission.
@@ -331,7 +333,7 @@ impl CommandQueue {
         let Some(publications) = &self.publications else {
             return;
         };
-        let _ = publications.publish_batch(vec![
+            if let Err(error) = publications.publish_batch(vec![
             forge_protocol::message::SessionEvent::new(
                 session.into(),
                 forge_protocol::contract::SessionEventName::CommandCompleted,
@@ -341,7 +343,9 @@ impl CommandQueue {
                 },
             )
             .expect("session notification is serializable"),
-        ]);
+            ]) {
+                tracing::error!(step, error = %error, command_id = record.request.id.as_str(), "command completion publication failed");
+            }
     }
 
     /// Terminate live observation after a failed write; never require a second failing write.
@@ -354,8 +358,10 @@ impl CommandQueue {
     ) {
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
-        command.fail_observers(ExecuteCommandError::OutcomeUncommitted);
-        self.fail_pending(ExecuteCommandError::OutcomeUncommitted);
+        tracing::error!(session, step, %error, "command outcome could not be committed");
+        let failure = ExecuteCommandError::OutcomeUncommittedWithCause(std::sync::Arc::new(error));
+        command.fail_observers(failure.clone());
+        self.fail_pending(failure);
     }
 
     /// Preserve durable queued intent and release waiters while the host shuts down.
@@ -415,8 +421,9 @@ impl CommandQueue {
     ) {
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
-        self.respond(reply, Err(ExecuteCommandError::OutcomeUncommitted));
-        self.fail_pending(ExecuteCommandError::OutcomeUncommitted);
+        let failure = ExecuteCommandError::OutcomeUncommittedWithCause(std::sync::Arc::new(error));
+        self.respond(reply, Err(failure.clone()));
+        self.fail_pending(failure);
     }
 
     /// Consume every queued resolver while retaining authoritative journal rows for recovery.

@@ -5,7 +5,7 @@ use forge_diff::raw::compute_hunks;
 use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
 use forge_diff::visibility::DiffVisibility;
 use forge_diff_view::saved_projection::{
-    SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation,
+    SavedDiffProjection, SavedDiffProjectionError, SavedDiffTarget, SavedPatchPresentation,
 };
 use forge_diff_view::source_projection::SourceDiffProjection;
 use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
@@ -38,6 +38,20 @@ fn syntax_service() -> Arc<SourceAnalysis> {
         workers: 1,
         jobs: 2,
     })))
+}
+
+#[test]
+fn invalid_saved_patch_retains_the_parser_error_variant() {
+    let source = SavedDiffSource {
+        text: Arc::new("not a unified patch".into()),
+        file: Vec::new(),
+        diagnostic: None,
+    };
+
+    assert!(matches!(
+        SavedDiffProjection::new(source, SavedPatchPresentation::Hunks),
+        Err(SavedDiffProjectionError::Patch(_))
+    ));
 }
 
 #[tokio::test]

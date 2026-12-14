@@ -181,7 +181,7 @@ pub async fn open(
                         ) => crate::CopilotError::from(super::error::sdk_failure(
                             ProviderOperation::ThreadOpen,
                             ProviderFailureKind::SessionMissing,
-                            &error,
+                            error,
                         )),
                         _ => error.into(),
                     })
@@ -266,7 +266,7 @@ pub async fn open(
                     ) => crate::CopilotError::from(super::error::sdk_failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::SessionMissing,
-                        &error,
+                            error,
                     )),
                     _ => error.into(),
                 })
@@ -284,7 +284,7 @@ pub async fn open(
                     generation
                         .failure()
                         .map(ProviderError::Observation)
-                        .unwrap_or_else(|| startup_failure(&error))
+                        .unwrap_or_else(|| startup_failure(error))
                 });
                 if let Err(cleanup) = events.close().await {
                     return Err(ProviderError::PreparationCleanup {
@@ -334,12 +334,12 @@ pub async fn open(
     result.map_err(|error| {
         error
             .into_provider()
-            .unwrap_or_else(|error| startup_failure(&error))
+            .unwrap_or_else(startup_failure)
     })
 }
 
 /// Keep only SDK-provided message text from a failed native open.
-fn startup_failure(error: &crate::CopilotError) -> ProviderError {
+fn startup_failure(error: crate::CopilotError) -> ProviderError {
     super::error::contextual_failure(
         ProviderOperation::ThreadOpen,
         ProviderFailureKind::Initialization,
@@ -354,7 +354,7 @@ pub(super) fn workspace_config_failure(error: crate::CopilotError) -> ProviderEr
         Err(error) => error,
     };
     if matches!(error.kind(), crate::CopilotError::Sdk(_)) {
-        return startup_failure(&error);
+        return startup_failure(error);
     }
     ProviderError::from_failure(
         ProviderFailure::new(

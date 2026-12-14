@@ -345,7 +345,7 @@ impl ProjectedEntry {
     }
 
     pub(crate) fn nest_retained(&mut self, from: usize) -> Result<()> {
-        super::layout::nest_retained(&mut self.entry.block[from..], 2)
+        super::layout::nest_retained(&mut self.entry.block[from..], 2).map_err(crate::HarnessError::from)
     }
 
     /// Join indexed rows into the document owner for their exchange.
@@ -851,7 +851,7 @@ pub(super) fn settle_file_change_group(
     width: &WidthProfile,
     operations: usize,
 ) -> Result<BufferBlock> {
-    refresh_tool_group_heading(previous, width, &file_change_group_label(operations))
+    refresh_tool_group_heading(previous, width, &file_change_group_label(operations)).map_err(crate::HarnessError::from)
 }
 
 /// Heading facts retained by the currently displayed entry.
@@ -3939,7 +3939,7 @@ fn render_exchange_activity_heading(
         frame.finalization_error,
     );
     let id = BlockId(format!("{}:summary", frame.id));
-    heading.render(width, id, frame.finished)
+    heading.render(width, id, frame.finished).map_err(crate::HarnessError::from)
 }
 
 /// Find the compaction that holds the exchange heading, as its start and, once it has ended,

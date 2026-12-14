@@ -177,6 +177,18 @@ pub enum AcpConnectionError {
         #[source]
         source: SourceError,
     },
+    /// Startup failed and collecting its retained resources failed independently.
+    #[error("ACP startup and resource collection failed")]
+    StartupCleanup {
+        startup: Box<Self>,
+        cleanup: Box<Self>,
+    },
+    /// Preserve the operation failure and a concurrent cancellation failure.
+    #[error("ACP request and cancellation both failed")]
+    Combined {
+        primary: Box<Self>,
+        secondary: Box<Self>,
+    },
     /// The provider exited during initialization with a sanitized startup diagnosis.
     #[error("{reason}")]
     StartupExit { reason: AcpStartupFailure },
@@ -200,6 +212,8 @@ pub enum AcpConnectionError {
     Collection {
         process: Option<std::io::Error>,
         reader: Option<tokio::task::JoinError>,
+        driver: Option<Box<agent_client_protocol::Error>>,
+        stderr: Option<tokio::task::JoinError>,
     },
     /// The host rejected an incoming callback.
     #[error("{0}")]
@@ -311,6 +325,13 @@ struct AcpUsageProcess {
     collected: std::sync::atomic::AtomicBool,
 }
 
+/// Retain a quota command's exit status without exposing its stderr contents.
+#[derive(Debug, thiserror::Error)]
+#[error("Antigravity quota command exited with status {status}")]
+struct UsageCommandExit {
+    status: std::process::ExitStatus,
+}
+
 #[async_trait]
 impl forge_provider_runtime::resource_cleanup::NativeResource for AcpUsageProcess {
     async fn shutdown(&self) -> Result<(), forge_provider_api::ProviderError> {
@@ -401,7 +422,9 @@ impl AcpUsageLaunch {
                 Some(owner) => owner.spawn(command),
                 None => forge_process::process::spawn_owned(command),
             }
-            .map_err(|_| runtime_failure())?;
+            .map_err(|source| {
+                forge_provider_api::ProviderError::from(runtime_failure()).with_source(source)
+            })?;
             let child = process.insert(child);
             let mut stdout = child.stdout().take().ok_or_else(runtime_failure)?;
             let mut stderr = child.stderr().take().ok_or_else(runtime_failure)?;
@@ -412,7 +435,9 @@ impl AcpUsageLaunch {
                 stdout.read_to_end(&mut response),
                 stderr.read_to_end(&mut diagnostics),
             )
-            .map_err(|_| runtime_failure())?;
+            .map_err(|source| {
+                forge_provider_api::ProviderError::from(runtime_failure()).with_source(source)
+            })?;
             process.take();
             if status.success() {
                 return Ok(Some(response));
@@ -429,7 +454,8 @@ impl AcpUsageLaunch {
             }) {
                 return Ok(None);
             }
-            Err(runtime_failure().into())
+            Err(forge_provider_api::ProviderError::from(runtime_failure())
+                .with_source(UsageCommandExit { status }))
         };
         let result = tokio::select! {
             biased;
@@ -440,8 +466,15 @@ impl AcpUsageLaunch {
             result = output => result,
         };
         drop(process);
-        resources.shutdown().await?;
-        result
+        match (result, resources.shutdown().await) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(cleanup)) => Err(cleanup),
+            (Err(primary), Err(cleanup)) => Err(forge_provider_api::ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary: vec![cleanup],
+            }),
+        }
     }
 }
 
@@ -491,32 +524,46 @@ impl AcpTransportResources {
         } else {
             None
         };
-        let reader_failure = match &mut state.driver {
+        let (reader_failure, driver_failure) = match &mut state.driver {
             DriverState::Running(task) => {
                 task.abort();
                 let failure = match task.await {
-                    Ok(_) => None,
-                    Err(error) if error.is_cancelled() => None,
-                    Err(error) => Some(error),
+                    Ok(Ok(())) => (None, None),
+                    Ok(Err(error)) => (None, Some(error)),
+                    Err(error) if error.is_cancelled() => (None, None),
+                    Err(error) => (Some(error), None),
                 };
                 state.driver = DriverState::Collected;
                 failure
             }
             DriverState::Starting => {
                 state.driver = DriverState::Collected;
-                None
+                (None, None)
             }
-            DriverState::Collected => None,
+            DriverState::Collected => (None, None),
         };
-        if let Some(stderr) = state.stderr.as_mut() {
+        let stderr_failure = if let Some(stderr) = state.stderr.as_mut() {
             stderr.abort();
-            let _ = stderr.await;
+            let failure = match stderr.await {
+                Ok(()) => None,
+                Err(error) if error.is_cancelled() => None,
+                Err(error) => Some(error),
+            };
             state.stderr = None;
-        }
-        if process_failure.is_some() || reader_failure.is_some() {
+            failure
+        } else {
+            None
+        };
+        if process_failure.is_some()
+            || reader_failure.is_some()
+            || driver_failure.is_some()
+            || stderr_failure.is_some()
+        {
             return Err(AcpConnectionError::Collection {
                 process: process_failure,
                 reader: reader_failure,
+                driver: driver_failure.map(Box::new),
+                stderr: stderr_failure,
             });
         }
         self.collected.store(true, Ordering::Release);
@@ -768,10 +815,14 @@ impl AcpConnection {
         let mut retained = resources.state.lock().await;
         if matches!(retained.driver, DriverState::Collected) || !cleanup.is_admitting() {
             drop(retained);
-            let _ = resources.collect().await;
-            return Err(AcpConnectionError::Configuration(
-                "ACP startup was collected",
-            ));
+            let startup = AcpConnectionError::Configuration("ACP startup was collected");
+            return match resources.collect().await {
+                Ok(()) => Err(startup),
+                Err(cleanup) => Err(AcpConnectionError::StartupCleanup {
+                    startup: Box::new(startup),
+                    cleanup: Box::new(cleanup),
+                }),
+            };
         }
         let (driver, ready) = if let Some(process) = retained.process.as_mut() {
             let stderr = process.stderr().take();
@@ -806,11 +857,17 @@ impl AcpConnection {
         let connection = match ready.await {
             Ok(connection) => connection,
             Err(source) => {
-                let _ = resources.collect().await;
-                return Err(AcpConnectionError::Startup {
+                let startup = AcpConnectionError::Startup {
                     message: "ACP driver exited before connection startup",
                     source: Box::new(source),
-                });
+                };
+                return match resources.collect().await {
+                    Ok(()) => Err(startup),
+                    Err(cleanup) => Err(AcpConnectionError::StartupCleanup {
+                        startup: Box::new(startup),
+                        cleanup: Box::new(cleanup),
+                    }),
+                };
             }
         };
         Ok(Self {
@@ -1103,18 +1160,28 @@ impl AcpConnection {
         } else {
             receiver.await
         };
-        match result {
+        let result = match result {
             Ok(result) => result,
             Err(source) => {
+                // The ordered callback retires every delivered reply, including a
+                // rejection. Only a closed channel leaves that work to the waiter.
                 if let Some(cancellation) = cancellation {
                     cancellation.reply_finished(Some(&replied));
                 }
-                Err(cancel_error.unwrap_or(AcpConnectionError::Remote {
+                Err(AcpConnectionError::Remote {
                     method,
                     failure: None,
                     source: Box::new(source),
-                }))
+                })
             }
+        };
+        match (result, cancel_error) {
+            (Err(primary), Some(secondary)) => Err(AcpConnectionError::Combined {
+                primary: Box::new(primary),
+                secondary: Box::new(secondary),
+            }),
+            (Err(error), None) => Err(error),
+            (Ok(result), _) => Ok(result),
         }
     }
 

@@ -68,19 +68,28 @@ pub(super) async fn discover(
     tokio::select! {
         biased;
         _ = async { let _ = cancelled.wait_for(|value| *value).await; } => {
-            let _ = stop.send(true);
-            let _ = operation.await;
-            crate::error::bail!("test discovery cancelled");
+            stop.send_replace(true);
+            let failure = crate::error::HarnessError::Rejected("test discovery cancelled".into());
+            match operation.await {
+                Ok(_) => Err(failure),
+                Err(error) => Err(failure.with_secondary(error)),
+            }
         }
         _ = tokio::time::sleep_until(deadline) => {
-            let _ = stop.send(true);
-            let _ = operation.await;
-            crate::error::bail!("test discovery exceeded its tool timeout");
+            stop.send_replace(true);
+            let failure = crate::error::HarnessError::from(super::adapter::AdapterError::Timeout);
+            match operation.await {
+                Ok(_) => Err(failure),
+                Err(error) => Err(failure.with_secondary(error)),
+            }
         }
         () = processes.watchdog().expired() => {
             stop.send_replace(true);
-            let _ = operation.await;
-            Err(super::adapter::AdapterError::InactivityTimeout.into())
+            let failure = crate::error::HarnessError::from(super::adapter::AdapterError::InactivityTimeout);
+            match operation.await {
+                Ok(_) => Err(failure),
+                Err(error) => Err(failure.with_secondary(error)),
+            }
         }
         result = &mut operation => result,
     }

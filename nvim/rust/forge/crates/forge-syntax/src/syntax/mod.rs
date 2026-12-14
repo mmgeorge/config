@@ -69,5 +69,55 @@ pub enum SyntaxError {
     Deadline,
     WorkerFailed,
     Language(String),
+    Source(crate::source::SourceError),
     Pool(crate::workers::PoolError),
+}
+
+impl From<crate::source::SourceError> for SyntaxError {
+    fn from(source: crate::source::SourceError) -> Self {
+        Self::Source(source)
+    }
+}
+
+impl std::fmt::Display for SyntaxError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Query(message) | Self::Language(message) => formatter.write_str(message),
+            Self::Source(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Closed => formatter.write_str("syntax analysis is closed"),
+            Self::Busy => formatter.write_str("syntax analysis is busy"),
+            Self::Cancelled => formatter.write_str("syntax analysis was cancelled"),
+            Self::Deadline => formatter.write_str("syntax analysis deadline expired"),
+            Self::WorkerFailed => formatter.write_str("syntax analysis worker failed"),
+            Self::Pool(error) => write!(formatter, "syntax analysis pool failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SyntaxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pool(error) => Some(error),
+            Self::Source(error) => Some(error),
+            Self::Query(_)
+            | Self::Closed
+            | Self::Busy
+            | Self::Cancelled
+            | Self::Deadline
+            | Self::WorkerFailed
+            | Self::Language(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::SyntaxError;
+
+    #[test]
+    fn syntax_failures_have_stable_error_classification_and_sources() {
+        let error = SyntaxError::Pool(crate::workers::PoolError::Busy);
+        assert_eq!(error.to_string(), "syntax analysis pool failed: syntax worker pool is busy");
+        assert!(std::error::Error::source(&error).is_some());
+    }
 }

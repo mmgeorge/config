@@ -129,12 +129,12 @@ impl DirectoryPolicy {
                 _ => continue,
             };
             let (resolved_decision, resolved_pattern) =
-                compiled.file_rule(&self.workspace, operation, path);
+                compiled.file_rule(&self.workspace, operation, path)?;
             let (original_decision, original_pattern) = original
                 .as_deref()
-                .map_or((resolved_decision, resolved_pattern), |path| {
-                    compiled.file_rule(&self.workspace, operation, path)
-                });
+                .map(|path| compiled.file_rule(&self.workspace, operation, path))
+                .transpose()?
+                .unwrap_or((resolved_decision, resolved_pattern));
             let covered = match target {
                 PermissionTarget::Write { .. } => {
                     access.effective_write_roots.as_ref().is_some_and(|roots| {

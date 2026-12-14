@@ -16,6 +16,12 @@ This chapter covers the session lifecycle, from process ownership through input 
 
 ## Diagnostic ownership
 
+When work and cleanup both fail, Harness keeps the work error for recovery
+decisions and attaches independent failures in order. A single Rust source
+chain describes only the primary branch. Render the aggregate at the report
+boundary and stop at provider and native configuration diagnostics. Their
+underlying parser and transport errors can contain private input.
+
 Harness opens a trace through `forge_harness::trace::open`. For a new writer it reads the saved level, acquires a state lease and supplies the leased directory and preference writer to `forge-trace`. The trace writer shares one queue per canonical data root, keeps the lease through its final drain and never opens the history database. See [Protocol trace](../debugging.md#protocol-trace) for level selection, redaction and log paths.
 
 The host passes its provider catalog to `HarnessService` at construction. The session runtime shares those definitions with brokers, child agents, saved reads, settings validation and generation. Session records keep the selected provider ID. They never persist a catalog or adapter handle. Harness tests use `forge-test` to pair those same declarations with the scripted provider. Only the native adapters and their integration tests need the native constructors.

@@ -12,32 +12,34 @@ impl ReviewStorage for SavedReview {
         &self,
         target: &Path,
         workspace: &Path,
-    ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    ) -> forge_plan_review::error::Result<(std::path::PathBuf, std::path::PathBuf)> {
         let absolute = dunce::canonicalize(target).context("definition file is unavailable")?;
-        crate::error::ensure!(absolute.is_file(), "definition target is not a file");
+        if !absolute.is_file() {
+            return Err(forge_plan_review::PlanReviewError::Rejected("definition target is not a file".into()));
+        }
         Ok((absolute, dunce::canonicalize(workspace)?))
     }
-    fn workspace_source(&self, workspace: &Path, path: &str) -> Result<Option<String>> {
-        super::workspace_source(workspace, path)
+    fn workspace_source(&self, workspace: &Path, path: &str) -> forge_plan_review::error::Result<Option<String>> {
+        super::workspace_source(workspace, path).map_err(Into::into)
     }
     fn annotations(
         &self,
         source: std::path::PathBuf,
         digest: String,
-    ) -> Result<Box<dyn AnnotationSession>> {
+    ) -> forge_plan_review::error::Result<Box<dyn AnnotationSession>> {
         Ok(Box::new(
             super::review_annotation::ReviewAnnotationStore::open(source, digest)?,
         ))
     }
-    fn progress(&self, path: &Path) -> Result<ReviewProgress> {
+    fn progress(&self, path: &Path) -> forge_plan_review::error::Result<ReviewProgress> {
         let Some(bytes) = super::read_optional_review_file(path)? else {
             return Ok(Default::default());
         };
         serde_json::from_slice(&bytes)
-            .with_context(|| format!("decode viewed plan files {}", path.display()))
+            .with_context(|| format!("decode viewed plan files {}", path.display())).map_err(Into::into)
     }
-    fn save_progress(&self, path: &Path, progress: &ReviewProgress) -> Result<()> {
-        super::write_json_atomically(path, progress)
+    fn save_progress(&self, path: &Path, progress: &ReviewProgress) -> forge_plan_review::error::Result<()> {
+        super::write_json_atomically(path, progress).map_err(Into::into)
     }
 }
 

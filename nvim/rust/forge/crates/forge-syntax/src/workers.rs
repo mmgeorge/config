@@ -30,6 +30,20 @@ pub enum PoolError {
     Stopped(WorkStop),
 }
 
+impl std::fmt::Display for PoolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => formatter.write_str("syntax worker pool is closed"),
+            Self::Busy => formatter.write_str("syntax worker pool is busy"),
+            Self::WorkerUnavailable => formatter.write_str("syntax worker is unavailable"),
+            Self::Stopped(WorkStop::Cancelled) => formatter.write_str("syntax work was cancelled"),
+            Self::Stopped(WorkStop::Deadline) => formatter.write_str("syntax work deadline expired"),
+        }
+    }
+}
+
+impl std::error::Error for PoolError {}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PoolLimits {
     pub workers: usize,

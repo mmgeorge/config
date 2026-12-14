@@ -49,7 +49,7 @@ pub struct PlannedInventory {
 
 impl PlannedInventory {
     /// Create one primary inventory from an owner-managed discovery operation.
-    pub fn new(check: String, result: Result<Discovery, CheckOwnerFailure>) -> Result<Self> {
+    pub fn new<E: std::fmt::Display>(check: String, result: Result<Discovery, CheckOwnerFailure<E>>) -> Result<Self> {
         RawInventory {
             check,
             discovery: match result {
@@ -85,7 +85,7 @@ impl PlannedInventory {
     }
 
     /// Retain supplementary locations or their diagnostic without replacing the exact inventory.
-    pub fn supplement(&mut self, result: Result<Discovery, CheckOwnerFailure>) {
+    pub fn supplement<E: std::fmt::Display>(&mut self, result: Result<Discovery, CheckOwnerFailure<E>>) {
         self.supplementary = match result {
             Ok(discovery) => SupplementaryResult::Available(discovery),
             Err(error) => SupplementaryResult::Failed {
@@ -219,7 +219,7 @@ mod tests {
             DiscoverMode::Exact,
         )
         .unwrap();
-        let mut inventory = PlannedInventory::new("first".into(), Ok(primary)).unwrap();
+        let mut inventory = PlannedInventory::new::<crate::ExchangeError>("first".into(), Ok(primary)).unwrap();
         assert!(inventory.needs_locations());
         let mut group = item("group-in-static", "group", Some("wrong.rs"), Some(1));
         group.case = false;
@@ -239,7 +239,7 @@ mod tests {
             DiscoverMode::Static,
         )
         .unwrap();
-        inventory.supplement(Ok(extra));
+        inventory.supplement::<crate::ExchangeError>(Ok(extra));
         let locations = inventory.locations();
         let id = |id: &str| TestItemId::try_from(id.to_owned()).unwrap();
         assert_eq!(locations.len(), 4);
@@ -262,7 +262,7 @@ mod tests {
             locations[&id("group-in-static")],
             SourceLocation::Unverified
         );
-        let peer = PlannedInventory::new(
+        let peer = PlannedInventory::new::<crate::ExchangeError>(
             "second".into(),
             Ok(Discovery::new(
                 vec![item("missing", "works", None, None)],
@@ -282,7 +282,7 @@ mod tests {
             DiscoverMode::Exact,
         )
         .unwrap();
-        let mut inventory = PlannedInventory::new("tests".into(), Ok(primary)).unwrap();
+        let mut inventory = PlannedInventory::new::<crate::ExchangeError>("tests".into(), Ok(primary)).unwrap();
         inventory.supplement(Err(CheckOwnerFailure::Worker(
             crate::error::rejected!("native static list unavailable").context("read source index"),
         )));
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn saved_discovery_rejects_an_empty_check_or_missing_failure_cause() {
         let empty = Discovery::new(Vec::new(), DiscoverMode::Exact).unwrap();
-        assert!(PlannedInventory::new(String::new(), Ok(empty.clone())).is_err());
+        assert!(PlannedInventory::new::<crate::ExchangeError>(String::new(), Ok(empty.clone())).is_err());
         let invalid = RawInventory {
             check: "tests".into(),
             discovery: InventoryResult::Available(empty),

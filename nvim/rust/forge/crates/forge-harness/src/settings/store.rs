@@ -793,7 +793,7 @@ impl SettingsStore {
 
     /// Resolve the global Rulesync definition source independently of the active workspace.
     pub fn catalog_root(&self) -> Result<Option<PathBuf>> {
-        crate::storage::preferences::catalog_root(&self.connection)
+        crate::storage::preferences::catalog_root(&self.connection).map_err(crate::HarnessError::from)
     }
 
     /// Read catalog additions and disabled-by-default selections from one SQLite snapshot.

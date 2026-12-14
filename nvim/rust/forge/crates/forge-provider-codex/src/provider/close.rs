@@ -330,11 +330,12 @@ pub(super) async fn release_temporary_thread(
     rpc: &NativeRpc,
     thread: &forge_provider_api::ProviderSessionId,
 ) -> Result<(), ProviderError> {
-    if runtime.owns_connection(rpc).await.map_err(|_| {
+    if runtime.owns_connection(rpc).await.map_err(|source| {
         failure(
             ProviderOperation::ThreadClose,
             ProviderFailureKind::Transport,
         )
+        .with_source(source)
     })? {
         release_native_thread_writer(rpc, thread, ProviderOperation::ThreadClose).await?;
     }
@@ -368,11 +369,15 @@ pub(super) async fn release_native_thread_writer(
         struct UnsubscribeReply {
             status: String,
         }
-        if !matches!(
-            response.as_ref().ok().map(|reply| reply.status.as_str()),
-            Some("unsubscribed" | "notSubscribed" | "notLoaded")
-        ) {
-            return Err(uncertain(ProviderFailureKind::Protocol));
+        let response = response.map_err(|source| {
+            uncertain(ProviderFailureKind::Protocol).with_source(source)
+        })?;
+        if !matches!(response.status.as_str(), "unsubscribed" | "notSubscribed" | "notLoaded") {
+            return Err(uncertain(ProviderFailureKind::Protocol).with_source(
+                crate::error::CodexError::ProtocolInvariant(
+                    "thread unsubscribe returned an unrecognized status",
+                ),
+            ));
         }
         let mut cursor = None::<String>;
         let mut seen = std::collections::HashSet::new();
@@ -393,7 +398,9 @@ pub(super) async fn release_native_thread_writer(
                 data: Vec<String>,
                 next_cursor: Option<String>,
             }
-            let page = page.map_err(|_| uncertain(ProviderFailureKind::Protocol))?;
+            let page = page.map_err(|source| {
+                uncertain(ProviderFailureKind::Protocol).with_source(source)
+            })?;
             if page.data.iter().any(|id| id == target.as_str()) {
                 break true;
             }
@@ -401,7 +408,11 @@ pub(super) async fn release_native_thread_writer(
                 break false;
             };
             if next.is_empty() || !seen.insert(next.to_owned()) {
-                return Err(uncertain(ProviderFailureKind::Protocol));
+                return Err(uncertain(ProviderFailureKind::Protocol).with_source(
+                    crate::error::CodexError::ProtocolInvariant(
+                        "loaded-thread pagination cursor was empty or repeated",
+                    ),
+                ));
             }
             cursor = Some(next.to_owned());
         };
@@ -412,10 +423,9 @@ pub(super) async fn release_native_thread_writer(
             if closed.borrow_and_update().get(target).copied() != prior_close {
                 return Ok(());
             }
-            closed
-                .changed()
-                .await
-                .map_err(|_| uncertain(ProviderFailureKind::Transport))?;
+            closed.changed().await.map_err(|source| {
+                uncertain(ProviderFailureKind::Transport).with_source(source)
+            })?;
         }
     };
     match crate::operation::current() {

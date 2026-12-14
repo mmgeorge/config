@@ -30,7 +30,7 @@ fn startup_diagnostic_skill_profile_rejection() {
         assert!(text.contains(expected), "{text}");
         assert!(!text.contains('\x1b'), "{text:?}");
         assert!(
-            matches!(error, ProviderError::Failure { failure, message: Some(_) }
+            matches!(error, ProviderError::Failure { failure, message: Some(_), .. }
             if failure.kind() == ProviderFailureKind::Rejected && failure.operation() == operation)
         );
     }
@@ -46,7 +46,7 @@ fn profile_permission_denials_do_not_expose_private_paths() {
     .into_provider_error(operation);
     assert!(!error.to_string().contains("/private/fixture-path"));
     assert!(
-        matches!(error, ProviderError::Failure { failure, message: None }
+        matches!(error, ProviderError::Failure { failure, message: None, .. }
         if failure.kind() == ProviderFailureKind::Authorization)
     );
 }

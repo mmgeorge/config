@@ -447,7 +447,7 @@ pub(crate) struct PlanCheckSelection<'selection> {
 }
 
 /// The working plan changed after it was captured for an update.
-pub(crate) struct WorkingDocumentChanged;
+pub struct WorkingDocumentChanged;
 
 impl std::fmt::Display for WorkingDocumentChanged {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -562,7 +562,7 @@ impl WorkingDocumentGuard<'_> {
             .working_document_gate(session_id, &self.expected.plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         if self
             .files
             .read_working_document(session_id, &self.expected.plan_id)?
@@ -612,7 +612,7 @@ impl PlanFileStore {
         let mut gates = GATES
             .get_or_init(Default::default)
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate registry poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate registry poisoned"))?;
         if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
             return Ok(gate);
         }
@@ -657,7 +657,7 @@ impl PlanFileStore {
         let mut cache = self
             .implementation_report_cache
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("report cache lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("report cache lock poisoned"))?;
         if let Some(report) = cache.get(&reference.object_id) {
             return Ok(report.clone());
         }
@@ -685,7 +685,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         self.write_working_document_locked(session_id, plan_id, document)
     }
 
@@ -704,7 +704,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         crate::error::ensure!(
             !self
                 .plan_dir(session_id, plan_id)
@@ -731,7 +731,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         let current = self.read_working_document(session_id, plan_id)?;
         if &current != expected {
             return Err(WorkingDocumentChanged.into());
@@ -1103,7 +1103,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         if let Some(expected) = expected
             && self.read_working_document(session_id, plan_id)? != *expected
         {
@@ -1152,7 +1152,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, &revision.document.plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         if self.read_working_document(session_id, &expected.plan_id)? != *expected {
             return Err(WorkingDocumentChanged.into());
         }
@@ -1338,7 +1338,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, &expected.plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         if self.read_working_document(session_id, &expected.plan_id)? != *expected {
             return Err(WorkingDocumentChanged.into());
         }

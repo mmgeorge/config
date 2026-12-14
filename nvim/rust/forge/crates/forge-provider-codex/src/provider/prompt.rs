@@ -341,6 +341,7 @@ impl CodexProvider {
         }
         let (turn_updates, _) = watch::channel(Some(turn_id.clone()));
         let submissions = Arc::new(Mutex::new(request.input_coverage()));
+        let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
         let active_execution = ActiveExecution {
             scope: request.scope.clone(),
             native_turn_id: turn_id,
@@ -349,6 +350,7 @@ impl CodexProvider {
             request: request.clone(),
             cancel,
             task: None,
+            cleanup_errors: cleanup_errors.clone(),
         };
         *active = Some(active_execution);
         let accepted_submission_id = request.submission_id.clone();
@@ -365,7 +367,7 @@ impl CodexProvider {
                 submissions,
                 cancel: Mutex::new(Some(receiver)),
                 initial_messages: Mutex::new(Some(initial_messages)),
-                cleanup_errors: Arc::new(Mutex::new(Vec::new())),
+                cleanup_errors,
             }),
             session.sink.clone(),
             address,
@@ -438,6 +440,9 @@ impl CodexProvider {
                         let restored = match start_background_reader(&session).await {
                             Ok(Some(start)) => start.send(()).map_err(|_| {
                                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+                                    .with_source(crate::error::CodexError::ProtocolInvariant(
+                                        "background reader start receiver was dropped",
+                                    ))
                             }),
                             Ok(None) => Ok(()),
                             Err(error) => Err(error),
@@ -526,7 +531,7 @@ async fn await_admission(
         tokio::select! {
             result = &mut response => {
                 let result = result?;
-                let result = result.map_err(|_|failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+                let result = result.map_err(|source| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source))?;
                 let (nested_id, nested_model) = result.turn.map(|turn| (turn.id, turn.model)).unwrap_or_default();
                 let turn_id = result.turn_id.or(nested_id).filter(|id| !id.is_empty()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
                 let model = resolve_native_model(nested_model.or(result.model).flatten().as_deref(),ProviderOperation::TurnStart)?;

@@ -89,35 +89,31 @@ impl ExchangeDriver {
                     None
                 }
             };
-            if let Some(staged) = staged {
-                match staged {
-                    Ok((transaction, delivery, updates, execution)) => {
-                        publish_updates(
-                            deferred_publications,
-                            &mut self.commands,
-                            delivery.into_updates(),
-                            command_messages.as_ref(),
-                            env.context(step),
-                        )
-                        .await;
-                        if let Some(transaction) = transaction {
-                            pending.push_back(QueuedTurn {
-                                id: uuid::Uuid::new_v4(),
-                                transaction,
+            if let Some(staged) = staged
+                && let Ok((transaction, delivery, updates, execution)) = staged {
+                    publish_updates(
+                        deferred_publications,
+                        &mut self.commands,
+                        delivery.into_updates(),
+                        command_messages.as_ref(),
+                        env.context(step),
+                    )
+                    .await;
+                    if let Some(transaction) = transaction {
+                        pending.push_back(QueuedTurn {
+                            id: uuid::Uuid::new_v4(),
+                            transaction,
+                            messages: command_messages.clone(),
+                            initial: None,
+                            completion: ForegroundCompletion::Retained {
+                                publications: services.publications.clone(),
                                 messages: command_messages.clone(),
-                                initial: None,
-                                completion: ForegroundCompletion::Retained {
-                                    publications: services.publications.clone(),
-                                    messages: command_messages.clone(),
-                                },
-                                updates: Some(updates),
-                                execution,
-                            });
-                        }
+                            },
+                            updates: Some(updates),
+                            execution,
+                        });
                     }
-                    Err(_) => {}
                 }
-            }
         }
         if automatic_checks.is_none()
             && automatic_publication.is_none()
@@ -128,19 +124,16 @@ impl ExchangeDriver {
             match broker.try_lock() {
                 Ok(mut broker) => {
                     let (sink, updates) = crate::broker::publication::channel();
-                    match crate::broker::OwnedCheckCompletion::start(
+                    if let Ok(checks) = crate::broker::OwnedCheckCompletion::start(
                         &mut broker,
                         request,
                         sink.clone(),
                     ) {
-                        Ok(checks) => {
-                            *automatic_checks = Some(checks);
-                            *automatic_publication = Some(AutomaticPublication::Open {
-                                sink,
-                                stream: updates,
-                            });
-                        }
-                        Err(_) => {}
+                        *automatic_checks = Some(checks);
+                        *automatic_publication = Some(AutomaticPublication::Open {
+                            sink,
+                            stream: updates,
+                        });
                     }
                 }
                 Err(_) => {

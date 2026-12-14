@@ -1,7 +1,7 @@
 pub use forge_exchange::HostFileChange;
 
 impl forge_exchange::FileChangeReservation for crate::checks::MutationReservation {
-    fn recorded(&self) -> crate::error::Result<()> {
-        self.recorded()
+    fn recorded(&self) -> forge_exchange::error::Result<()> {
+        self.recorded().map_err(Into::into)
     }
 }

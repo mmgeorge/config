@@ -1,6 +1,5 @@
 //! Resolve task-owned checkpoint references during retention.
 use crate::task::{Task, WorkflowSnapshot};
-use crate::error::Result;
 #[cfg(test)]
 use forge_harness_storage::retention::graph::RetainedHistory;
 #[cfg(test)]
@@ -11,15 +10,15 @@ use std::collections::BTreeSet;
 pub(super) fn retained_history(
     connection: &Connection,
     deleting: &BTreeSet<String>,
-) -> Result<RetainedHistory> {
+) -> crate::error::Result<RetainedHistory> {
     forge_harness_storage::retention::graph::retained_history(
         connection,
         deleting,
         task_checkpoints,
-    )
+    ).map_err(crate::HarnessError::from)
 }
 
-pub(super) fn task_checkpoints(json: &str, checkpoints: &mut BTreeSet<String>) -> Result<()> {
+pub(super) fn task_checkpoints(json: &str, checkpoints: &mut BTreeSet<String>) -> forge_harness_storage::Result<()> {
     let task: Task = crate::codec::from_str(json)?;
     match &task.workflow {
         WorkflowSnapshot::Goal { goal } => {

@@ -111,6 +111,10 @@ struct BoundSession {
     retired: Arc<Mutex<bool>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0} lock was poisoned")]
+pub(super) struct LockPoisoned(pub(super) &'static str);
+
 /// Retain retirement and quarantine authority for exactly one native generation.
 struct NativeBindingLifetime {
     binding: BindingId,
@@ -252,9 +256,10 @@ impl ConfiguredBindingReceipt {
             .get()
             .expect("validated binding initialization cannot be removed");
         let state = host.observation.lock().map_err(|_| {
-            failure(
+            failure_with_source(
                 ProviderOperation::ThreadConfigure,
                 ProviderFailureKind::Runtime,
+                LockPoisoned("provider observation"),
             )
         })?;
         if state.is_closed() {
@@ -277,9 +282,10 @@ impl ConfiguredBindingReceipt {
             .get()
             .expect("validated binding initialization cannot be removed");
         let state = host.observation.lock().map_err(|_| {
-            failure(
+            failure_with_source(
                 ProviderOperation::ThreadConfigure,
                 ProviderFailureKind::Runtime,
+                LockPoisoned("provider observation"),
             )
         })?;
         if state.is_closed() {
@@ -440,8 +446,8 @@ impl ProviderBridge {
 
     /// Enter the provider gate shared, which only shutdown excludes.
     async fn provider_shared(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        let guard = self.admission.read().await;
-        guard
+        
+        self.admission.read().await
     }
 
     /// Enter the provider gate shared unless `deadline` passes first.
@@ -466,8 +472,8 @@ impl ProviderBridge {
         &self,
         owner: &ThreadOwner,
     ) -> tokio::sync::OwnedRwLockReadGuard<()> {
-        let guard = self.binding_collection.owner_lock(owner).read_owned().await;
-        guard
+        
+        self.binding_collection.owner_lock(owner).read_owned().await
     }
 
     /// Enter the owner's admission exclusively unless `deadline` passes first.
@@ -541,7 +547,7 @@ impl ProviderBridge {
     ) -> Result<SessionBinding, ProviderError> {
         let owner = request
             .owner()
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected))?;
+            .map_err(|error| failure_with_source(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected, error))?;
         // An open holds the provider gate through native initialization; shutdown cancels the
         // pending open before it waits for the gate.
         let _admission = self
@@ -560,11 +566,12 @@ impl ProviderBridge {
         request: &ProviderRequest,
     ) -> Result<SessionBinding, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadOpen)?;
-        let owner = request.owner().map_err(|_| {
-            ProviderError::from(ProviderFailure::new(
+        let owner = request.owner().map_err(|error| {
+            failure_with_source(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::Rejected,
-            ))
+                error,
+            )
         })?;
         let session = self.session(owner.clone()).await;
         if session.closing.load(std::sync::atomic::Ordering::Acquire) {
@@ -825,10 +832,11 @@ impl ProviderBridge {
         scope: forge_provider_api::InvocationScope,
     ) -> Result<(), ProviderError> {
         let _dispatch_observation = request.dispatch.observe_worker();
-        let owner = request.owner().map_err(|_| {
-            ProviderError::PreparationFailed(Box::new(failure(
+        let owner = request.owner().map_err(|error| {
+            ProviderError::PreparationFailed(Box::new(failure_with_source(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
+                error,
             )))
         })?;
         let _admission = self
@@ -945,11 +953,12 @@ impl ProviderBridge {
         request: ProviderRequest,
         scope: forge_provider_api::InvocationScope,
     ) -> Result<PreparedOperation, ProviderError> {
-        let owner = request.owner().map_err(|_| {
-            ProviderError::from(ProviderFailure::new(
+        let owner = request.owner().map_err(|error| {
+            failure_with_source(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
-            ))
+                error,
+            )
         })?;
         if owner != scope.owner() {
             return Err(forge_provider_api::lifecycle::LifecycleError::OwnershipMismatch.into());
@@ -1094,7 +1103,13 @@ impl ProviderBridge {
                 .permissions
                 .store()
                 .read()
-                .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?
+                .map_err(|_| {
+                    failure_with_source(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::Rejected,
+                        LockPoisoned("permission store"),
+                    )
+                })?
                 .open()
                 .0
                 .into();
@@ -1135,23 +1150,25 @@ impl ProviderBridge {
                 request.workspace.clone(),
                 Some(sink.clone()),
             )
-            .map_err(|_| {
-                ProviderError::from(ProviderFailure::new(
+            .map_err(|error| {
+                failure_with_source(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::Rejected,
-                ))
+                    error,
+                )
             })?;
         // Background generation returns text only, so every native tool request is rejected.
         if request.mode == super::PromptMode::Background {
-            permissions.deny_all_tools().map_err(|_| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+            permissions.deny_all_tools().map_err(|error| {
+                failure_with_source(ProviderOperation::TurnStart, ProviderFailureKind::Rejected, error)
             })?;
         }
-        permissions.bind_context(Some(&context)).map_err(|_| {
-            ProviderError::from(ProviderFailure::new(
+        permissions.bind_context(Some(&context)).map_err(|error| {
+            failure_with_source(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Rejected,
-            ))
+                error,
+            )
         })?;
         context.file_permissions = Some(permissions.clone());
         let endpoint = Arc::new(ControlSession::new(tools.clone()));
@@ -1341,10 +1358,11 @@ impl ProviderBridge {
                     .persist(move |receipt| receipt.seal_request(invocation).map_err(Into::into))
                     .await
                     .map_err(super::submission::journal_failure)?;
-                let record = receipt.record().map_err(|_| {
-                    failure(
+                let record = receipt.record().map_err(|error| {
+                    failure_with_source(
                         ProviderOperation::TurnSteer,
                         ProviderFailureKind::Persistence,
+                        error,
                     )
                 })?;
                 let normalized = record.request.input.normalized();
@@ -1494,7 +1512,7 @@ impl ProviderBridge {
         self.ensure_admission(ProviderOperation::Inspect)?;
         let owner = request
             .owner()
-            .map_err(|_| failure(ProviderOperation::Inspect, ProviderFailureKind::Rejected))?;
+            .map_err(|error| failure_with_source(ProviderOperation::Inspect, ProviderFailureKind::Rejected, error))?;
         let sessions = self.sessions.lock().await;
         Ok(
             match sessions.get(&owner).and_then(|host| host.initialized.get()) {
@@ -1550,7 +1568,7 @@ impl ProviderBridge {
         self.ensure_admission(ProviderOperation::Inspect)?;
         let owner = request
             .owner()
-            .map_err(|_| failure(ProviderOperation::Inspect, ProviderFailureKind::Rejected))?;
+            .map_err(|error| failure_with_source(ProviderOperation::Inspect, ProviderFailureKind::Rejected, error))?;
         if immutable_admission.is_some()
             && let Some(host) = self.sessions.lock().await.get(&owner)
         {
@@ -1604,7 +1622,7 @@ impl ProviderBridge {
         self.ensure_admission(ProviderOperation::Inspect)?;
         let owner = request
             .owner()
-            .map_err(|_| failure(ProviderOperation::Inspect, ProviderFailureKind::Rejected))?;
+            .map_err(|error| failure_with_source(ProviderOperation::Inspect, ProviderFailureKind::Rejected, error))?;
         let host = self.sessions.lock().await.get(&owner).cloned();
         if let Some(host) = host {
             host.ensure_resource_admission()?;
@@ -1657,10 +1675,11 @@ impl ProviderBridge {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ConfigureReceipt, ProviderError> {
         self.ensure_admission(ProviderOperation::ThreadConfigure)?;
-        let owner = desired.owner().map_err(|_| {
-            failure(
+        let owner = desired.owner().map_err(|error| {
+            failure_with_source(
                 ProviderOperation::ThreadConfigure,
                 ProviderFailureKind::Rejected,
+                error,
             )
         })?;
         // Configuration excludes only this owner's operations, and it waits for them no longer
@@ -1705,9 +1724,10 @@ impl ProviderBridge {
         context.check_admission(ProviderOperation::ThreadConfigure)?;
         let before_history = {
             let mut state = host.observation.lock().map_err(|_| {
-                failure(
+                failure_with_source(
                     ProviderOperation::ThreadConfigure,
                     ProviderFailureKind::Runtime,
+                    LockPoisoned("provider observation"),
                 )
             })?;
             if state.is_closed() {
@@ -1736,10 +1756,11 @@ impl ProviderBridge {
                 target,
                 Some(selection),
             )
-            .map_err(|_| {
-                failure(
+            .map_err(|error| {
+                failure_with_source(
                     ProviderOperation::ThreadConfigure,
                     ProviderFailureKind::Rejected,
+                    error,
                 )
             })?
             .selection(),
@@ -1809,10 +1830,11 @@ impl ProviderBridge {
                     history: None,
                 },
             })))
-            .map_err(|_| {
-                failure(
+            .map_err(|error| {
+                failure_with_source(
                     ProviderOperation::ThreadConfigure,
                     ProviderFailureKind::Transport,
+                    error,
                 )
             })?;
         *host.request.lock().await = Some(desired);
@@ -1869,7 +1891,7 @@ impl ProviderBridge {
         };
         let owner = request
             .owner()
-            .map_err(|_| failure(operation, ProviderFailureKind::Rejected))?;
+            .map_err(|error| failure_with_source(operation, ProviderFailureKind::Rejected, error))?;
         let (binding, observation) = self.observe_binding(operation, &owner).await?;
         if binding != expected {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
@@ -1882,7 +1904,7 @@ impl ProviderBridge {
             native.usage_read(context, &binding).await
         })
         .await
-        .map_err(|_| failure(operation, ProviderFailureKind::Runtime))?;
+        .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
         if self.query_context(request).await? != forge_provider_api::QueryContext::Binding(expected)
         {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
@@ -1906,7 +1928,7 @@ impl ProviderBridge {
         };
         let owner = request
             .owner()
-            .map_err(|_| failure(operation, ProviderFailureKind::Rejected))?;
+            .map_err(|error| failure_with_source(operation, ProviderFailureKind::Rejected, error))?;
         let (binding, observation) = self.observe_binding(operation, &owner).await?;
         if binding != expected {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
@@ -1922,7 +1944,7 @@ impl ProviderBridge {
                 .await
         })
         .await
-        .map_err(|_| failure(operation, ProviderFailureKind::Runtime))?;
+        .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
         if self.query_context(request).await? != forge_provider_api::QueryContext::Binding(expected)
         {
             return Err(failure(operation, ProviderFailureKind::BindingClosed));
@@ -2020,7 +2042,7 @@ impl ProviderBridge {
             native.context_breakdown(context, &binding).await
         })
         .await
-        .map_err(|_| failure(operation, ProviderFailureKind::Runtime))?;
+        .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?;
         if self.query_context(request).await?
             != forge_provider_api::QueryContext::Binding(expected.clone())
         {
@@ -2146,10 +2168,11 @@ impl ProviderBridge {
         request: super::ProviderCatalogRequest,
     ) -> Result<super::terminal::TerminalInventory, ProviderError> {
         self.ensure_admission(ProviderOperation::TerminalList)?;
-        let owner = request.owner().map_err(|_| {
-            failure(
+        let owner = request.owner().map_err(|error| {
+            failure_with_source(
                 ProviderOperation::TerminalList,
                 ProviderFailureKind::Rejected,
+                error,
             )
         })?;
         // A registered owner opens its native conversation on first input, so an
@@ -2176,10 +2199,11 @@ impl ProviderBridge {
             native.terminal_list(context, &binding).await
         })
         .await
-        .map_err(|_| {
-            failure(
+        .map_err(|error| {
+            failure_with_source(
                 ProviderOperation::TerminalList,
                 ProviderFailureKind::Runtime,
+                error,
             )
         })?
     }
@@ -2191,10 +2215,11 @@ impl ProviderBridge {
         terminal: &forge_provider_api::terminal::TerminalId,
     ) -> Result<(), ProviderError> {
         self.ensure_admission(ProviderOperation::TerminalTerminate)?;
-        let owner = request.owner().map_err(|_| {
-            failure(
+        let owner = request.owner().map_err(|error| {
+            failure_with_source(
                 ProviderOperation::TerminalTerminate,
                 ProviderFailureKind::Rejected,
+                error,
             )
         })?;
         let (binding, permit) = self
@@ -2211,10 +2236,11 @@ impl ProviderBridge {
                 .await
         })
         .await
-        .map_err(|_| {
-            failure(
+        .map_err(|error| {
+            failure_with_source(
                 ProviderOperation::TerminalTerminate,
                 ProviderFailureKind::Runtime,
+                error,
             )
         })?
     }
@@ -2233,7 +2259,13 @@ impl ProviderBridge {
         request: super::ProviderForkRequest,
         cancellation: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<super::ProviderForkResult, ProviderError> {
-        let source = request.source.owner().ok();
+        let _source_owner = request.source.owner().map_err(|error| {
+            failure_with_source(
+                ProviderOperation::ThreadFork,
+                ProviderFailureKind::Rejected,
+                error,
+            )
+        })?;
         let _admission = self
             .provider_shared()
             .await;
@@ -2438,8 +2470,10 @@ impl ProviderBridge {
         let after = after
             .map(forge_provider_api::CheckpointId::new)
             .transpose()
-            .map_err(|_| rejected())?;
-        let owner = request.owner().map_err(|_| rejected())?;
+            .map_err(|error| rejected().with_source(error))?;
+        let owner = request
+            .owner()
+            .map_err(|error| rejected().with_source(error))?;
         let _admission = self
             .provider_shared()
             .await;
@@ -2484,10 +2518,11 @@ impl ProviderBridge {
         &self,
         request: super::ProviderCompactionRequest,
     ) -> Result<forge_provider_api::Compaction, ProviderError> {
-        let owner = request.request.owner().map_err(|_| {
-            failure(
+        let owner = request.request.owner().map_err(|error| {
+            failure_with_source(
                 ProviderOperation::ThreadCompact,
                 ProviderFailureKind::Rejected,
+                error,
             )
         })?;
         let _admission = self
@@ -2505,10 +2540,11 @@ impl ProviderBridge {
                 id,
                 async {
                     let binding = self.binding_under_admission(&request.request).await?;
-                    let owner = request.request.owner().map_err(|_| {
-                        failure(
+                    let owner = request.request.owner().map_err(|error| {
+                        failure_with_source(
                             ProviderOperation::ThreadCompact,
                             ProviderFailureKind::Rejected,
+                            error,
                         )
                     })?;
                     let host =
@@ -2625,9 +2661,10 @@ impl ProviderBridge {
                 if settlement.operation_id != *context.id()
                     || settlement.thread_id != scope.owner().thread_id()
                     || settlement.turn_id
-                        != scope.turn_id().map_err(|_| {
+                        != scope.turn_id().map_err(|error| {
                             ProviderError::Observation(
-                                forge_provider_api::ObservationFailure::ownership_conflict(),
+                                forge_provider_api::ObservationFailure::ownership_conflict()
+                                    .with_cause("interrupt scope has an invalid turn identity", error),
                             )
                         })?
                 {
@@ -3109,7 +3146,7 @@ impl ProviderBridge {
                 .await?
         {
             let bound = self.install_session(owner, &session, opened, None);
-            session.initialized.set(bound).map_err(|_| {
+            session.initialized.set(bound).map_err(|_bound| {
                 failure(
                     ProviderOperation::ThreadClose,
                     ProviderFailureKind::OperationConflict,
@@ -3192,16 +3229,14 @@ impl ProviderBridge {
                 match task.await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => errors.push(error),
-                    Err(_) => errors.push(
-                        ProviderFailure::new(
+                    Err(error) => errors.push(
+                        failure_with_source_at_phase(
                             ProviderOperation::ThreadClose,
                             ProviderFailureKind::Runtime,
-                        )
-                        .at_phase(
                             forge_provider_api::ProviderPhase::Collection,
                             forge_provider_api::FailureDisposition::Invalidated,
+                            error,
                         )
-                        .into(),
                     ),
                 }
                 relay.take();
@@ -3210,8 +3245,12 @@ impl ProviderBridge {
         // Failed native collection still owns its producer and reader for the next close attempt.
         combined(errors)?;
         if let Some(endpoint) = session.endpoint.get() {
-            endpoint.server.close().await.map_err(|_| {
-                failure(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime)
+            endpoint.server.close().await.map_err(|error| {
+                failure_with_source(
+                    ProviderOperation::ThreadClose,
+                    ProviderFailureKind::Runtime,
+                    error,
+                )
             })?;
         }
         // An owner takes the host stream under shared admission, which every caller of this close
@@ -3400,7 +3439,7 @@ impl ProviderBridge {
             .get()
             .filter(|bound| &bound.binding.id == binding)
             .ok_or_else(rejected)?;
-        let turn = scope.turn_id().map_err(|_| rejected())?;
+        let turn = scope.turn_id().map_err(|error| rejected().with_source(error))?;
         let address = bound
             .registrations
             .registered_turn(&turn)
@@ -3448,7 +3487,7 @@ impl ProviderBridge {
                 descriptor.kind.as_str(),
                 target,
             )
-            .map_err(|_| failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected))?
+            .map_err(|error| failure_with_source(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected, error))?
             .selection(),
             None => Default::default(),
         };
@@ -3461,11 +3500,12 @@ impl ProviderBridge {
             .checkpoint_id
             .map(forge_provider_api::CheckpointId::new)
             .transpose()
-            .map_err(|_| {
-                ProviderError::from(ProviderFailure::new(
+            .map_err(|error| {
+                failure_with_source(
                     ProviderOperation::ThreadFork,
                     ProviderFailureKind::Rejected,
-                ))
+                    error,
+                )
             })?;
         let source = match checkpoint {
             Some(checkpoint) => {
@@ -3603,12 +3643,39 @@ async fn prepare_attachments(
             .collect::<Result<Arc<[_]>, ProviderError>>()
     })
     .await
-    .map_err(|_| failure(operation, ProviderFailureKind::Runtime))?
+    .map_err(|error| failure_with_source(operation, ProviderFailureKind::Runtime, error))?
 }
 
 /// Keep host failures typed and independent of native diagnostics.
 fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
     ProviderError::from(ProviderFailure::new(operation, kind))
+}
+
+fn failure_with_source<E>(
+    operation: ProviderOperation,
+    kind: ProviderFailureKind,
+    source: E,
+) -> ProviderError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    failure(operation, kind).with_source(source)
+}
+
+fn failure_with_source_at_phase<E>(
+    operation: ProviderOperation,
+    kind: ProviderFailureKind,
+    phase: forge_provider_api::ProviderPhase,
+    disposition: forge_provider_api::FailureDisposition,
+    source: E,
+) -> ProviderError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    ProviderError::from(
+        ProviderFailure::new(operation, kind).at_phase(phase, disposition),
+    )
+    .with_source(source)
 }
 
 /// Check binding identity before forwarding an event without reinterpreting its lifecycle.
@@ -3884,7 +3951,7 @@ async fn relay_events(
                     }
                 }
             }
-            Ok(Some(observation)) => {
+            Ok(Some(_)) => {
                 let failure =
                     forge_provider_api::lifecycle::ObservationFailure::ownership_conflict();
                 let error = EventDeliveryError::Observation(failure);
@@ -3978,10 +4045,10 @@ async fn collect_selected_invocations(
     let mut errors = Vec::new();
     for invocation in invocations {
         if let Err(error) = invocation.collect().await {
-            errors.push(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::Unknown,
-            ));
+            errors.push(ProviderError::from_failure(
+                ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown),
+                Some(error.to_string()),
+            ).with_source(error));
         }
     }
     combined(errors)

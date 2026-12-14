@@ -225,7 +225,7 @@ impl GithubClient {
     ) -> Result<ReviewPage, RemoteFailure> {
         request
             .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()).with_source(error))?;
         let hostname = request.repository.hostname();
         let (api_request, response) =
             match ReviewOperation::from_section(&request.view, request.number) {
@@ -278,7 +278,7 @@ impl GithubClient {
             self.send(api_request, move |api_response| match response {
                 ReviewResponse::Diff => {
                     let diff = String::from_utf8(api_response.into_success()?)
-                        .map_err(|error| invalid(error.to_string()))?;
+                        .map_err(|error| invalid(error.to_string()).with_source(error))?;
                     Ok(ReviewPage {
                         records: vec![ReviewRecord::Diff { diff }],
                         next_cursor: None,
@@ -485,6 +485,7 @@ fn graph_page<Node>(
 
 fn invalid(message: impl Into<String>) -> RemoteFailure {
     RemoteFailure {
+        source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),
     }

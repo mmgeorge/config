@@ -68,11 +68,12 @@ impl CodexProvider {
             admitting.cancel.store(true, Ordering::Release);
             let mut done = admitting.done.subscribe();
             while !*done.borrow() {
-                done.changed().await.map_err(|_| {
+                done.changed().await.map_err(|source| {
                     failure(
                         ProviderOperation::TurnInterrupt,
                         ProviderFailureKind::Transport,
                     )
+                    .with_source(source)
                 })?;
             }
         }
@@ -102,11 +103,12 @@ impl CodexProvider {
                 )
             })?;
             if !task.is_finished() && execution.turn_updates.borrow().is_some() {
-                execution.cancel.send(()).map_err(|_| {
+                execution.cancel.send(()).map_err(|source| {
                     failure(
                         ProviderOperation::TurnInterrupt,
                         ProviderFailureKind::Transport,
                     )
+                    .with_source(source)
                 })?;
             }
             task

@@ -150,12 +150,12 @@ impl CopilotProvider {
         if let Some(previous) = previous {
             match previous.task.await {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) => {}
-                Err(_) => {
+                Ok(Err(error)) => return Err(error),
+                Err(error) => {
                     return Err(failure(
                         ProviderOperation::TurnStart,
                         ProviderFailureKind::Runtime,
-                    ));
+                    ).with_source(error));
                 }
             }
         }
@@ -254,9 +254,10 @@ impl CopilotProvider {
             if registration.await.is_err() {
                 return Err(ProviderError::Cancelled);
             }
-            let native_start = start_receiver
-                .await
-                .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?;
+            let native_start = start_receiver.await.map_err(|error| {
+                failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+                    .with_source(error)
+            })?;
             let guard = match turn.activate(Some(event_sink.clone()), None) {
                 Ok(guard) => {
                     let _ = activated.send(Ok(()));
@@ -369,25 +370,25 @@ impl CopilotProvider {
                     ProviderFailureKind::ExecutionActive,
                 ));
             }
-            Err(_) => {
+            Err(error) => {
                 return Err(failure(
                     ProviderOperation::TurnStart,
                     ProviderFailureKind::Runtime,
-                ));
+                ).with_source(error));
             }
         }
         drop(_admission);
         match acceptance.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Err(retained
-                    .join()
-                    .await
-                    .err()
-                    .unwrap_or(ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::Disconnected,
-                    )));
+            Err(error) => {
+                let failure = ProviderError::Observation(
+                    forge_provider_api::ObservationFailure::Disconnected,
+                ).with_source(error);
+                return Err(match retained.join().await {
+                    Err(collection) => crate::error::combine(failure, collection),
+                    Ok(_) => failure,
+                });
             }
         }
         retained.started().await?;
@@ -537,25 +538,22 @@ async fn run(
             .await;
         let mut included = Vec::new();
         let mut available = Vec::new();
-        match sources {
-            Ok(result) => {
-                for source in result.sources {
-                    if owned_session
-                        .disabled_instruction_sources
-                        .contains(&source.id)
-                    {
-                        continue;
-                    }
-                    available.push(source.source_path.clone());
-                    if source.default_disabled != Some(true)
-                        && source.apply_to.as_ref().is_none_or(Vec::is_empty)
-                    {
-                        included.push(source.source_path);
-                        included.extend(crate::instructions::copilot_imports(&source.content));
-                    }
+        if let Ok(result) = sources {
+            for source in result.sources {
+                if owned_session
+                    .disabled_instruction_sources
+                    .contains(&source.id)
+                {
+                    continue;
+                }
+                available.push(source.source_path.clone());
+                if source.default_disabled != Some(true)
+                    && source.apply_to.as_ref().is_none_or(Vec::is_empty)
+                {
+                    included.push(source.source_path);
+                    included.extend(crate::instructions::copilot_imports(&source.content));
                 }
             }
-            Err(_) => {}
         }
         owned_session.instructions.lock_unpoisoned().initialize(
             included,
@@ -577,7 +575,7 @@ async fn run(
     let decoder =
         CopilotEventDecoder::new(sink.invocation_scope()?.clone(), options.workspace.clone())
             .with_spill_directory(owned_session.generation.spill_directory())
-            .with_callbacks(native_callbacks)
+            .with_callbacks(native_callbacks.clone())
             .with_instructions(owned_session.instructions.clone())
             .with_reported_event_types(options.reported_event_types.clone());
     let retained_context = Arc::new(tokio::sync::Mutex::new(crate::events::intake::TurnContext {
@@ -703,7 +701,10 @@ async fn run(
                     return normalize_internal(turn_event.terminal_outcome(), ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
                 },
                 provider_event = subscription.recv() => {
-                    let provider_event = provider_event.map_err(|_| native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport))?;
+                    let provider_event = provider_event.map_err(|error| {
+                        native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)
+                            .with_source(error)
+                    })?;
                     let (observed_at_ms, observed_at) = subscription.receipt_time(&provider_event);
                     native_tool_waits.observe(&provider_event, observed_at);
                     normalize_internal(turn_event.observe(&provider_event), ProviderOperation::TurnStart, ProviderFailureKind::Protocol)?;
@@ -712,7 +713,7 @@ async fn run(
                         && let Some(submission) = fields::<Identity>(&provider_event.data).message_id
                             .map(|message| turn_event.accepted_submission(message))
                             .transpose()
-                            .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?
+                            .map_err(|error| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error))?
                             .flatten()
                     {
                         decoder.consumed_input(&provider_event, submission, sink).await?;
@@ -757,13 +758,30 @@ async fn run(
             }
         }
         }.await;
+    let mut callback_failures = native_callbacks.take_callback_failures().await;
+    if !callback_failures.is_empty() {
+        let mut failure = callback_failures.remove(0);
+        if let Err(error) = processing {
+            failure = crate::error::combine(
+                failure,
+                crate::error::after_input_dispatch(error, ProviderOperation::TurnStart),
+            );
+        }
+        for additional in callback_failures {
+            failure = crate::error::combine(failure, additional);
+        }
+        return Err(failure);
+    }
     let native_cancelled = matches!(processing, Ok(crate::turn::IdleOutcome::Aborted));
     if let Err(error) = processing {
-        decoder.interrupt_content(sink).await?;
-        return Err(crate::error::after_input_dispatch(
+        let error = crate::error::after_input_dispatch(
             error,
             ProviderOperation::TurnStart,
-        ));
+        );
+        return match decoder.interrupt_content(sink).await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(crate::error::combine(error, cleanup)),
+        };
     }
     subscription.ensure_healthy()?;
     if native_cancelled && decoder.root_address().is_none() {
@@ -778,11 +796,11 @@ async fn run(
             Vec::new(),
             None,
         )
-        .map_err(|_| {
+        .map_err(|error| {
             native_failure(
                 ProviderOperation::TurnInterrupt,
                 ProviderFailureKind::Protocol,
-            )
+            ).with_source(error)
         })?
     } else {
         normalized_result(turn_event, output)?
@@ -838,7 +856,7 @@ fn normalized_result(
         .clone()
         .map(forge_provider_api::CheckpointId::new)
         .transpose()
-        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        .map_err(|error| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error))?;
     let completed_at_ms = normalize_internal(
         turn_event.completed_at_ms(),
         ProviderOperation::TurnStart,
@@ -852,7 +870,7 @@ fn normalized_result(
         Vec::new(),
         checkpoint,
     )
-    .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+    .map_err(|error| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error))
 }
 
 fn native_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
@@ -868,8 +886,8 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                 session.rpc().skills().list(),
             )
                 .await
-                .map_err(|_| {
-                    native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                .map_err(|error| {
+                    native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error)
                 })?
                 .skills
                 .into_iter()
@@ -889,8 +907,8 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                 }),
             )
                 .await
-                .map_err(|_| {
-                    native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+                .map_err(|error| {
+                    native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected).with_source(error)
                 })? {
                 SlashCommandInvocationResult::AgentPrompt(result) => result.prompt,
                 _ => {
@@ -921,10 +939,11 @@ fn normalize_internal<T>(
     kind: ProviderFailureKind,
 ) -> Result<T, ProviderError> {
     result.map_err(|error| {
-        let cause = error
-            .provider()
-            .cloned()
-            .unwrap_or_else(|| native_failure(operation, kind));
+        let cause = if let Some(provider) = error.provider().cloned() {
+            provider
+        } else {
+            native_failure(operation, kind).with_source(error)
+        };
         // Every caller validates a live native turn or terminal observed after input handoff.
         crate::error::after_input_dispatch(cause, operation)
     })

@@ -33,25 +33,15 @@ pub struct AgentRuntime {
 
 impl AgentRuntime {
     /// Always join the registry, even when the adapter reports a shutdown error.
-    async fn collect_child(&self) -> std::result::Result<(), String> {
+    async fn collect_child(&self) -> Result<()> {
         let fence = self.execution_registry.begin_orderly_shutdown().await;
         let native = self.provider.shutdown().await;
         let registry = self.execution_registry.close().await;
-        let mut failures = Vec::new();
-        if let Err(error) = fence {
-            failures.push(format!("execution shutdown fence: {error}"));
-        }
-        if let Err(error) = native {
-            failures.push(format!("provider shutdown: {error}"));
-        }
-        if let Err(error) = registry {
-            failures.push(format!("execution collection: {error}"));
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failures.join("\n"))
-        }
+        crate::HarnessError::collect_failures([
+            fence.context("execution shutdown fence"),
+            native.context("provider shutdown"),
+            registry.context("execution collection"),
+        ])
     }
 
     /// Forward owned observations through shutdown before reporting the child's completion.
@@ -182,11 +172,12 @@ impl AgentRuntime {
                     Ok(sink) => sink.with_observer(watchdog.clone()),
                     Err(error) => break 'execution Err(error.into()),
                 };
-                let result = async {
+                let mut observation_failure = None;
+                let mut result = async {
             let prompt = crate::provider::retry::execute_cancellable(engine.as_ref(), request.clone(), event_sink.clone(), &self.trace, &self.submission_store, retry_admission.clone());
             tokio::pin!(prompt);
             loop {
-                if cancelled {break Err(crate::error::HarnessError::Rejected(format!("child assignment interrupted before dispatch")));}
+                if cancelled {break Err(crate::error::HarnessError::Rejected("child assignment interrupted before dispatch".to_owned()));}
                 tokio::select! {
                     biased;
                     expired = watchdog.expired() => {
@@ -245,16 +236,27 @@ impl AgentRuntime {
                         }
                     }
                     event = events.next(), if events.is_open() => {
-                        if let Some(event) = event? {
-                            if let OwnerObservation::Event(event) = &event { watchdog.observe(event)?; }
-                            self.publish(&owner, event).await?;
+                        match event {
+                            Ok(Some(event)) => {
+                                if let OwnerObservation::Event(event) = &event { watchdog.observe(event)?; }
+                                self.publish(&owner, event).await?;
+                            }
+                            Ok(None) => {}
+                            Err(observation) => {
+                                // The driver fences the stream before returning the native error
+                                // and collection report to the original readiness waiter.
+                                observation_failure = Some(observation);
+                            }
                         }
                     }
                     output = &mut prompt, if !cancelled => break output,
-                    else => break Err(crate::error::HarnessError::Rejected(format!("child assignment interrupted before dispatch"))),
+                    else => break Err(crate::error::HarnessError::Rejected("child assignment interrupted before dispatch".to_owned())),
                 }
             }
           }.await;
+                if let Some(error) = observation_failure {
+                    preserve_child_failure(&mut result, error);
+                }
                 cancelled |= result
                     .as_ref()
                     .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)));
@@ -344,30 +346,32 @@ impl AgentRuntime {
                 match (initial_failure, retained) {
                     (Some(first), Some(retry)) => {
                         if output.is_ok() {
-                            output = Err(crate::error::HarnessError::Rejected(first.clone()));
+                            output = Err(crate::HarnessError::ChildShutdownUnconfirmed);
                         }
-                        Some(format!(
-                            "Child shutdown is still unconfirmed after retry.\nInitial attempt: {first}\nRetry: {retry}"
-                        ))
+                        Some(first.context("Initial attempt")
+                            .with_secondary(retry.context("Retry"))
+                            .context("Child shutdown is still unconfirmed after retry."))
                     }
                     (Some(first), None) => {
                         preserve_child_failure(
                             &mut output,
-                            crate::error::HarnessError::Rejected(format!(
-                                "Initial child shutdown failed: {first}"
-                            )),
+                            first.context("Initial child shutdown failed"),
                         );
                         None
                     }
                     (None, _) => None,
                 }
             }
-            Err(_) => Some(match initial_failure {
-                Some(first) => format!(
-                    "Child cleanup exceeded 30 seconds.\nInitial attempt: {first}"
-                ),
-                None => "child cleanup exceeded 30 seconds".to_owned(),
-            }),
+            Err(elapsed) => {
+                if output.is_ok() {
+                    output = Err(crate::HarnessError::ChildShutdownUnconfirmed);
+                }
+                let timeout = crate::HarnessError::from(elapsed).context("Child cleanup exceeded 30 seconds");
+                Some(match initial_failure {
+                    Some(first) => first.context("Initial attempt").with_secondary(timeout),
+                    None => timeout,
+                })
+            }
         };
         let output = output.map(|mut output: ProviderCompletion| {
             if output.provider_session_id.is_none() {
@@ -471,7 +475,7 @@ where
 fn preserve_child_failure(output: &mut Result<ProviderCompletion>, additional: crate::error::HarnessError) {
     let prior = std::mem::replace(
         output,
-        Err(crate::error::HarnessError::Rejected(format!("child failure is being recorded"))),
+        Err(crate::error::HarnessError::Rejected("child failure is being recorded".to_owned())),
     );
     let mut failure = prior.err();
     retain_observation_failure(&mut failure, additional);
@@ -484,10 +488,7 @@ fn retain_observation_failure(
     additional: crate::error::HarnessError,
 ) {
     *failure = Some(match failure.take() {
-        Some(original) => {
-            let diagnostic = crate::storage::error_message(&additional);
-            original.context(format!("Additional child failure: {diagnostic}"))
-        }
+        Some(original) => original.with_secondary(additional.context("Additional child failure")),
         None => additional,
     });
 }

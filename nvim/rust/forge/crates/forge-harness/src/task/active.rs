@@ -432,7 +432,7 @@ impl TaskReceiptPermit {
 }
 
 #[derive(Debug)]
-pub(crate) struct StaleTask;
+pub struct StaleTask;
 
 impl std::fmt::Display for StaleTask {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

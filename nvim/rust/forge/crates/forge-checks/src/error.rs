@@ -7,7 +7,7 @@ pub enum CheckError {
     #[error("{0}")]
     Rejected(String),
     /// The operation failed with a more specific cause.
-    #[error("{message}")]
+    #[error("{message}: {source}")]
     Context {
         message: String,
         source: Box<Self>,

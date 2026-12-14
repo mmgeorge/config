@@ -326,7 +326,7 @@ mod tests {
         assert!(apply(&mut exchange, &mut store, &requested("first")?, 40)?.is_some());
         assert!(exchange.execution_started_at_ms().is_none());
         let question = BTreeSet::from(["question".to_owned()]);
-        assert!(exchange.commit_question_waits(&question, 41, |_, _, _, _| Ok(()))?);
+        assert!(exchange.commit_question_waits(&question, 41, |_, _, _, _| Ok::<_, crate::HarnessError>(()))?);
         assert!(apply(&mut exchange, &mut store, &requested("second")?, 42)?.is_some());
         assert!(apply(&mut exchange, &mut store, &resolved("first", 43)?, 43)?.is_some());
         assert!(exchange.metrics.awaiting_approval());
@@ -339,7 +339,7 @@ mod tests {
         assert!(exchange.metrics.awaiting_answer());
         assert!(exchange.execution_started_at_ms().is_none());
         assert!(apply(&mut exchange, &mut store, &resolution, 45)?.is_none());
-        assert!(exchange.commit_question_waits(&BTreeSet::new(), 50, |_, _, _, _| Ok(()),)?);
+        assert!(exchange.commit_question_waits(&BTreeSet::new(), 50, |_, _, _, _| Ok::<_, crate::HarnessError>(()),)?);
         assert_eq!(exchange.execution_started_at_ms(), Some(50));
         assert!(!exchange.metrics.awaiting_user());
         assert_eq!(

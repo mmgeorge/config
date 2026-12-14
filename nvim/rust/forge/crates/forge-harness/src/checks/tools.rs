@@ -233,7 +233,7 @@ impl CheckToolLease {
             .0
             .delivery
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?;
         let delivery = delivery
             .as_mut()
             .context("check tools belong to an inactive interaction")?;
@@ -304,7 +304,7 @@ impl CheckToolScope {
                 && self
                     .delivery
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?
+                    .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?
                     .is_some(),
             "check tools belong to an inactive interaction"
         );
@@ -353,6 +353,7 @@ impl CheckToolScope {
     where
         D: serde::Deserializer<'de> + Send,
         D::Error: Send + Sync + 'static,
+        crate::HarnessError: From<D::Error>,
     {
         self.invoke_inner(name, arguments, None).await
     }
@@ -367,6 +368,7 @@ impl CheckToolScope {
     where
         D: serde::Deserializer<'de> + Send,
         D::Error: Send + Sync + 'static,
+        crate::HarnessError: From<D::Error>,
     {
         self.invoke_inner(name, arguments, Some(identity)).await
     }
@@ -380,6 +382,7 @@ impl CheckToolScope {
     where
         D: serde::Deserializer<'de> + Send,
         D::Error: Send + Sync + 'static,
+        crate::HarnessError: From<D::Error>,
     {
         if let Some(authority) = &self.task_authority {
             authority.validate_scope()?;
@@ -390,7 +393,7 @@ impl CheckToolScope {
         let delivery = self
             .delivery
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?
             .clone()
             .context("check tools belong to an inactive interaction")?;
         ensure!(
@@ -471,7 +474,7 @@ impl CheckToolScope {
                     .helpers
                     .iter()
                     .map(|helper| super::config::helper_destination(&directory, &helper.path))
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect::<std::result::Result<Vec<_>, forge_checks::CheckError>>()?;
                 let target_list = std::iter::once(directory.join("checks.json"))
                     .chain(destinations)
                     .map(
@@ -506,7 +509,7 @@ impl CheckToolScope {
                         && self
                             .delivery
                             .lock()
-                            .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?
+                            .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?
                             .is_some(),
                     "check configuration was interrupted during review"
                 );
@@ -678,7 +681,7 @@ impl CheckToolScope {
         ensure!(
             self.delivery
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?
+                .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?
                 .is_some()
                 && !*self.cancelled.borrow(),
             "check operation was interrupted during authorization"
@@ -810,7 +813,7 @@ fn visible_checks<'a>(
 impl CheckSupervisor {
     /// Get check names hidden by this worktree's personal preferences.
     fn ignored_checks(&self) -> Result<std::collections::BTreeSet<String>> {
-        WorkspaceExclusion::Check.load(&self.data_root, &self.workspace)
+        WorkspaceExclusion::Check.load(&self.data_root, &self.workspace).map_err(crate::HarnessError::from)
     }
 
     /// Projects saved configuration, task controls, and history without inventing defaults.

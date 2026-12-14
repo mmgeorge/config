@@ -74,25 +74,25 @@ impl<'a> ExchangeEdit<'a> {
     }
 
     /// Save newly admitted instruction or skill reads from the original source boundary.
-    pub fn apply_read(
+    pub fn apply_read<E: From<crate::error::ExchangeError>>(
         &mut self,
         address: &TurnAddress,
         evidence: crate::ReadEvidence<'_>,
         now_ms: i64,
-        save: impl FnOnce(&Exchange, usize) -> Result<bool>,
-    ) -> Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, usize) -> Result<bool, E>,
+    ) -> Result<ExchangeChange, E> {
         self.validate(address)?;
         super::turn_edit::apply_read(self.record, address, evidence, now_ms, save)
     }
 
     /// Commit a resolved model or diagnostic change before runtime publication.
-    pub fn apply_metadata(
+    pub fn apply_metadata<E: From<crate::error::ExchangeError>>(
         &mut self,
         address: &TurnAddress,
         event: &forge_provider_api::TurnEvent,
         now_ms: i64,
-        save: impl FnOnce(&Exchange, &TurnMetadataEdit) -> Result<()>,
-    ) -> Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, &TurnMetadataEdit) -> Result<(), E>,
+    ) -> Result<ExchangeChange, E> {
         self.validate(address)?;
         super::turn_edit::apply_metadata(self.record, address, event, now_ms, save)
     }
@@ -109,14 +109,14 @@ impl<'a> ExchangeEdit<'a> {
     }
 
     /// Commit terminal evidence and install steering returned by the writer.
-    pub fn apply_terminal(
+    pub fn apply_terminal<E: From<crate::error::ExchangeError>>(
         &mut self,
         address: &TurnAddress,
         completed: &forge_provider_api::CompletedTurn,
         now_ms: i64,
         policy: super::TerminalCompactionPolicy,
-        save: impl FnOnce(&Exchange, &TerminalTurn) -> Result<Option<Vec<super::PreparedInput>>>,
-    ) -> Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, &TerminalTurn) -> Result<Option<Vec<super::PreparedInput>>, E>,
+    ) -> Result<ExchangeChange, E> {
         self.validate(address)?;
         super::turn_edit::apply_terminal(self.record, address, completed, now_ms, policy, save)
     }
@@ -134,39 +134,39 @@ impl<'a> ExchangeEdit<'a> {
     }
 
     /// Commit a message and any correlated input under the bound invocation.
-    pub fn apply_message(
+    pub fn apply_message<E: From<crate::error::ExchangeError>>(
         &mut self,
         address: &MessageAddress,
         event: &ItemEvent,
         now_ms: i64,
         pending_checks: Vec<String>,
-        save: impl FnOnce(&Exchange, &MessageChange) -> Result<()>,
-    ) -> Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, &MessageChange) -> Result<(), E>,
+    ) -> Result<ExchangeChange, E> {
         self.validate(address.turn())?;
         self.record
             .apply_message(address, event, now_ms, pending_checks, save)
     }
 
     /// Commit one tool transition under the bound invocation.
-    pub fn apply_tool(
+    pub fn apply_tool<E: From<crate::error::ExchangeError>>(
         &mut self,
         call: &ToolAddress,
         event: &ItemEvent,
         now_ms: i64,
-        save: impl FnOnce(&Exchange, &ToolEdit) -> Result<()>,
-    ) -> Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, &ToolEdit) -> Result<(), E>,
+    ) -> Result<ExchangeChange, E> {
         self.validate(&call.turn)?;
         self.record.apply_tool(call, event, now_ms, save)
     }
 
     /// Admit one native start and undo the provisional turn on any write failure.
-    pub fn apply_start(
+    pub fn apply_start<E: From<crate::error::ExchangeError>>(
         &mut self,
         address: &TurnAddress,
         start: &forge_provider_api::turn::TurnStarted,
         access_label: Option<&str>,
-        save: impl FnOnce(&mut Exchange, &super::NativeTurnStart) -> Result<(bool, bool)>,
-    ) -> Result<ExchangeChange> {
+        save: impl FnOnce(&mut Exchange, &super::NativeTurnStart) -> Result<(bool, bool), E>,
+    ) -> Result<ExchangeChange, E> {
         self.validate(address)?;
         if let Some(turn) = self.record.turn_by_address(address) {
             ensure!(

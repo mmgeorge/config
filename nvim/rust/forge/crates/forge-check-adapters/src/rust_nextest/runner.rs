@@ -168,7 +168,7 @@ impl RustNextestAdapter {
             return Err(command_failure(version.operation("list"), &result));
         }
         nextest_metadata::TestListSummary::parse_json(&output).map_err(|error| {
-            AdapterError::Protocol(format!("{}: {error}", version.operation("list")))
+            AdapterError::protocol_source("invalid nextest test list", error)
         })
     }
 
@@ -475,12 +475,22 @@ impl RustNextestAdapter {
             .await;
             if let Err(error) = translated {
                 process.cancel();
-                let _ = process.wait().await;
-                return Err(match error {
+                let cleanup = process.wait().await.err();
+                let error = match error {
                     AdapterError::Protocol(message) => {
                         AdapterError::Protocol(format!("{}: {message}", version.operation("run")))
                     }
+                    AdapterError::ProtocolSource { message, source } => {
+                        AdapterError::ProtocolSource {
+                            message: format!("{}: {message}", version.operation("run")),
+                            source,
+                        }
+                    }
                     error => error,
+                };
+                return Err(match cleanup {
+                    Some(cleanup) => error.with_secondary(cleanup),
+                    None => error,
                 });
             }
             let output = process.collect().await?;
@@ -556,8 +566,11 @@ async fn capture_filtered(
     .await;
     if let Err(error) = read {
         process.cancel();
-        let _ = process.wait().await;
-        return Err(error);
+        let cleanup = process.wait().await.err();
+        return Err(match cleanup {
+            Some(cleanup) => error.with_secondary(cleanup),
+            None => error,
+        });
     }
     Ok((output, process.collect().await?))
 }

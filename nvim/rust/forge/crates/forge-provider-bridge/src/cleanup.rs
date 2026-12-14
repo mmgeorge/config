@@ -18,20 +18,19 @@ pub enum CleanupWorkKind {
     CheckpointCollection,
 }
 
-/// Classify task termination without retaining a panic payload or worker internals.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CleanupJoinFailure {
-    Cancelled,
-    Panicked,
+/// Retain a task exit while keeping panic details out of its display text.
+#[derive(Debug)]
+pub struct CleanupJoinFailure {
+    cancelled: bool,
+    source: tokio::task::JoinError,
 }
 
 impl From<tokio::task::JoinError> for CleanupJoinFailure {
     /// Normalize the terminal task result before it reaches retained diagnostics.
-    fn from(error: tokio::task::JoinError) -> Self {
-        if error.is_cancelled() {
-            Self::Cancelled
-        } else {
-            Self::Panicked
+    fn from(source: tokio::task::JoinError) -> Self {
+        Self {
+            cancelled: source.is_cancelled(),
+            source,
         }
     }
 }
@@ -39,14 +38,20 @@ impl From<tokio::task::JoinError> for CleanupJoinFailure {
 impl std::fmt::Display for CleanupJoinFailure {
     /// Render the normalized task exit without the original panic text.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Cancelled => "cleanup worker was cancelled",
-            Self::Panicked => "cleanup worker panicked",
+        formatter.write_str(if self.cancelled {
+            "cleanup worker was cancelled"
+        } else {
+            "cleanup worker panicked"
         })
     }
 }
 
-impl std::error::Error for CleanupJoinFailure {}
+impl std::error::Error for CleanupJoinFailure {
+    /// Keep the typed Tokio task failure available to Rust callers.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 /// Distinguish admission, worker, and collection failures without erased engine errors.
 #[derive(Debug)]

@@ -691,7 +691,7 @@ mod tests {
 
     /// Supply an exact inventory of `tests.rs` that discovered only the named cases.
     pub(super) fn inventory_of(discovered: &[&str]) -> PlannedInventory {
-        PlannedInventory::new(
+        PlannedInventory::new::<crate::ExchangeError>(
             "tests".into(),
             Ok(Discovery::new(
                 discovered
@@ -1044,12 +1044,12 @@ mod tests {
         let mut items = primary.items().to_vec();
         items[0].path = None;
         items[0].line = None;
-        discovered = PlannedInventory::new(
+        discovered = PlannedInventory::new::<crate::ExchangeError>(
             "tests".into(),
             Ok(Discovery::new(items, DiscoverMode::Exact).unwrap()),
         )
         .unwrap();
-        discovered.supplement(Ok(Discovery::new(
+        discovered.supplement::<crate::ExchangeError>(Ok(Discovery::new(
             vec![
                 TestItem {
                     id: "new_case".to_owned().try_into().unwrap(),
@@ -1192,7 +1192,7 @@ mod tests {
         let InventoryResult::Available(primary) = source.inventories()[0].discovery() else {
             panic!("expected a successful discovery")
         };
-        let approximate = PlannedInventory::new(
+        let approximate = PlannedInventory::new::<crate::ExchangeError>(
             "tests".into(),
             Ok(Discovery::new(primary.items().to_vec(), DiscoverMode::Static).unwrap()),
         )

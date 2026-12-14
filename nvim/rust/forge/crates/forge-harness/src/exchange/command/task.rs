@@ -528,7 +528,7 @@ impl Serialize for TaskObjective {
 /// Check command authority against the task revision captured at admission.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
-pub(crate) struct TaskSelection(pub(super) forge_exchange::input::SelectedTask);
+pub struct TaskSelection(pub(super) forge_exchange::input::SelectedTask);
 
 impl TaskSelection {
     /// Capture an existing task's identity and mutation revision.
@@ -590,7 +590,7 @@ pub(crate) struct PlanAcceptancePolicy {
 /// Preserve the actual task postcondition independently of initial input scheduling or later work.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
-pub(crate) enum TaskCommandOutcome {
+pub enum TaskCommandOutcome {
     /// The captured document mutation committed without executing the plan.
     PlanEdited {
         source: PlanSelection,
@@ -662,7 +662,7 @@ pub(crate) enum TaskCommandOutcome {
 /// Keep task admission, stale targets, state failures, and initial input scheduling failures distinct.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", rename_all = "snake_case")]
-pub(crate) enum TaskCommandFailure {
+pub enum TaskCommandFailure {
     /// Accepted artifacts require a new lineage before further planning edits.
     #[error("the selected accepted plan must be forked before attachment")]
     PlanRequiresFork,
@@ -742,7 +742,7 @@ pub(crate) enum TaskCommandFailure {
 /// Preserve only domain facts committed before synchronization or initial input handoff completes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(from = "StoredTaskCheckpoint", into = "StoredTaskCheckpoint")]
-pub(crate) enum TaskCommandCheckpoint {
+pub enum TaskCommandCheckpoint {
     /// A workflow input committed under captured authority before its handoff was confirmed.
     WorkflowInputPending {
         task: Option<TaskSelection>,
@@ -837,11 +837,10 @@ impl TaskCommandFailure {
 
     /// Refuse a preparation for the domain reason in `error`, so the editor can say why.
     pub(crate) fn preparation(error: &crate::error::HarnessError) -> Self {
-        if let crate::error::HarnessError::TaskCommandFailure(refused) = error.kind() {
-            if let Self::PreparationRefused { .. } = refused.as_ref() {
+        if let crate::error::HarnessError::TaskCommandFailure(refused) = error.kind()
+            && let Self::PreparationRefused { .. } = refused.as_ref() {
                 return refused.as_ref().clone();
             }
-        }
         Self::PreparationRefused {
             reason: format!("{error:#}"),
             stale_paths: Vec::new(),
@@ -889,7 +888,7 @@ impl TaskCommandFailure {
 /// Describe failure after task state has already committed; none of these outcomes authorizes replay.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", rename_all = "snake_case")]
-pub(crate) enum TaskSynchronizationFailure {
+pub enum TaskSynchronizationFailure {
     /// Explicit Stop retired this task command's pending provider handoff.
     #[error("Stop retired the committed task's pending input")]
     Stopped,

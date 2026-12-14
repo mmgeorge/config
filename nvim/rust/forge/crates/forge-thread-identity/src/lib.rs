@@ -54,7 +54,7 @@ pub struct ThreadOwner {
     agent_id: AgentId,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ThreadOwnerError {
     #[error("provider execution owner has an empty session identity")]
     EmptySession,
@@ -63,12 +63,19 @@ pub enum ThreadOwnerError {
     #[error("provider execution owner belongs to another session")]
     SessionMismatch,
     #[error("provider thread identity was not issued by Harness")]
-    ForeignThread,
+    ForeignThread(#[source] forge_provider_api::identity::HostThreadIdentityError),
+    /// A thread identity contains an invalid agent identity.
+    #[error("provider thread identity contains an invalid agent identity")]
+    InvalidAgent(#[source] forge_provider_api::agent::AgentIdError),
 }
 
 impl From<ThreadOwnerError> for forge_provider_api::ProviderError {
-    fn from(_error: ThreadOwnerError) -> Self {
-        Self::Contract(forge_provider_api::lifecycle::LifecycleError::OwnershipMismatch)
+    fn from(error: ThreadOwnerError) -> Self {
+        Self::failure(
+            forge_provider_api::ProviderOperation::ThreadOpen,
+            forge_provider_api::ProviderFailureKind::Protocol,
+        )
+        .with_source(error)
     }
 }
 
@@ -110,10 +117,10 @@ impl ThreadOwner {
     pub fn from_thread_id(thread_id: &ThreadId) -> Result<Self, ThreadOwnerError> {
         let (session_id, agent_id) = thread_id
             .host_parts()
-            .map_err(|_| ThreadOwnerError::ForeignThread)?;
+            .map_err(ThreadOwnerError::ForeignThread)?;
         Self::new(
             session_id.into(),
-            AgentId::new(agent_id).map_err(|_| ThreadOwnerError::EmptyAgent)?,
+            AgentId::new(agent_id).map_err(ThreadOwnerError::InvalidAgent)?,
         )
     }
 

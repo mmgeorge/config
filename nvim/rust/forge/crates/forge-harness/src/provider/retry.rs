@@ -67,7 +67,7 @@ impl RetryAdmission {
         let mut scope = self
             .scope
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("retry admission poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("retry admission poisoned".to_owned()))?;
         if self.is_closed() {
             return Err(crate::broker::TurnCancelled.into());
         }
@@ -150,7 +150,6 @@ pub(crate) async fn execute_until_ready(
     engine: &super::session_execution::SessionExecution,
     mut request: ProviderRequest,
     event_sink: HarnessEventSink,
-    trace: &TraceStore,
     submission_store: &std::sync::Arc<super::submission::SubmissionStore>,
     settlement: std::sync::Arc<super::session_execution::SettlementCell>,
     state: RetryState,
@@ -182,7 +181,6 @@ pub(crate) async fn execute_until_ready(
                             pending: progress.pending,
                             address,
                         };
-                        progress.pending = false;
                         return Ok(RetryAttempt::Stale(request, state));
                     }
                 }
@@ -231,13 +229,11 @@ pub(crate) async fn execute_until_ready(
                 if progress.attempt > 0 {
                     publish(&event_sink, address, None).await?;
                 }
-                progress.pending = false;
                 return Ok(RetryAttempt::Ready(Box::new(outcome)));
             }
         };
         let Some(delay) = retry_delay(progress.attempt, failure.retry_after()) else {
             publish(&event_sink, address, None).await?;
-            progress.pending = false;
             return Ok(RetryAttempt::Ready(Box::new(outcome)));
         };
         address = Some(failure.address().clone());
@@ -305,7 +301,6 @@ where
                 if progress.attempt > 0 {
                     publish(&event_sink, address.clone(), None).await?;
                 }
-                progress.pending = false;
                 return Ok(output);
             }
             Err(error) => error,
@@ -314,7 +309,6 @@ where
             if progress.attempt > 0 {
                 publish(&event_sink, address.clone(), None).await?;
             }
-            progress.pending = false;
             if matches!(error, super::ProviderError::Cancelled) {
                 return Err(crate::broker::TurnCancelled.into());
             }
@@ -322,7 +316,6 @@ where
         };
         let Some(delay) = retry_delay(progress.attempt, failure.retry_after()) else {
             publish(&event_sink, address.clone(), None).await?;
-            progress.pending = false;
             return Err(error.into());
         };
         address = Some(failure.address().clone());

@@ -24,9 +24,9 @@ impl Purpose {
 
 /// Keep Commit preferences editable for every registered provider; Background needs a durable runner.
 fn validate_provider(provider: &str, purpose: Purpose) -> Result<()> {
-    let kind = forge_providers::catalog().select(provider)?;
+    let kind = forge_providers::catalog().select(provider).map_err(forge_harness::HarnessError::from)?;
     let integration = forge_providers::catalog()
-        .resolve(&kind)?
+        .resolve(&kind).map_err(forge_harness::HarnessError::from)?
         .capability
         .integration;
     ensure!(

@@ -209,6 +209,7 @@ fn decode_member(record: ReviewComment) -> Result<PendingReviewMember, RemoteFai
 
 fn invalid(message: impl Into<String>) -> RemoteFailure {
     RemoteFailure {
+        source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),
     }

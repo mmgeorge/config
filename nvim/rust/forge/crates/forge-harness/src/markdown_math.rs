@@ -62,7 +62,7 @@ impl MarkdownMath {
                 executable,
                 arguments: command.collect(),
             })
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("Markdown math converter already configured")))
+            .map_err(|_| crate::error::HarnessError::Rejected("Markdown math converter already configured".to_owned()))
     }
 
     /// Get whether every nonempty formula already has a settled conversion.

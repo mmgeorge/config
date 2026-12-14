@@ -297,21 +297,21 @@ pub fn permission_from_provider(
         let (command, shell) = provider_command(params, method.contains("commandExecution"))?;
         vec![PermissionTarget::Command { command, shell }]
     } else if method.contains("fileChange") || method == "fs/write_text_file" {
-        vec![provider_path(params).map_or(
+        vec![provider_path(params)?.map_or(
             PermissionTarget::UnknownFile {
                 operation: DirectoryOperation::Write,
             },
             |path| PermissionTarget::Write { path },
         )]
     } else if method == "fs/read_text_file" {
-        vec![provider_path(params).map_or(
+        vec![provider_path(params)?.map_or(
             PermissionTarget::UnknownFile {
                 operation: DirectoryOperation::Read,
             },
             |path| PermissionTarget::Read { path },
         )]
     } else if method.contains("permission") || method.contains("permissions") {
-        normalize_permission_payload(params)
+        normalize_permission_payload(params)?
     } else {
         vec![PermissionTarget::Unknown]
     };
@@ -331,7 +331,7 @@ pub fn permission_from_provider(
 pub(crate) fn codex_response(
     message: &NativeMessage,
     response: &PermissionResponse,
-) -> CallbackReply {
+) -> Result<CallbackReply> {
     let allow = matches!(response, PermissionResponse::Allow);
     let decision = match response {
         PermissionResponse::Allow => "accept",
@@ -342,24 +342,21 @@ pub(crate) fn codex_response(
     struct PermissionProfile {
         permissions: Value,
     }
-    match message.method.as_str() {
+    Ok(match message.method.as_str() {
         "mcpServer/elicitation/request" => CallbackReply::Elicitation {
             action: decision,
             content: allow.then_some(crate::transport::requests::Empty {}),
         },
         "item/permissions/requestApproval" => CallbackReply::Permissions {
             permissions: if allow {
-                PermissionProfile::deserialize(&message.params)
-                    .ok()
-                    .map(|frame| frame.permissions)
-                    .unwrap_or(Value::Null)
+                PermissionProfile::deserialize(&message.params)?.permissions
             } else {
                 Value::Object(Default::default())
             },
             scope: "turn",
         },
         _ => CallbackReply::Approval { decision },
-    }
+    })
 }
 
 /// Recovers provider arguments before applying the selected shell's quoting rules.
@@ -370,8 +367,9 @@ pub(crate) fn provider_command(
     params: &Value,
     uses_argv_serialization: bool,
 ) -> Result<(String, Option<CommandShell>)> {
+    let shell = provider_shell(params)?;
     let parse_error = || CommandAnalysisError {
-        shell: provider_shell(params).unwrap_or(CommandShell::Unknown),
+        shell: shell.unwrap_or(CommandShell::Unknown),
         failure: CommandAnalysisFailure::MalformedTransport,
     };
     #[derive(Deserialize)]
@@ -386,8 +384,12 @@ pub(crate) fn provider_command(
         Script(&'a str),
         Arguments(Vec<String>),
     }
-    let Invocation { command, args } =
-        Invocation::deserialize(params).map_err(|_| parse_error())?;
+    let Invocation { command, args } = Invocation::deserialize(params).map_err(|source| {
+        CodexError::CommandInput {
+            classification: parse_error(),
+            source,
+        }
+    })?;
     let invocation = if let Some(mut arguments) = args {
         if let Some(Command::Script(executable)) = command {
             arguments.insert(0, executable.to_owned());
@@ -397,7 +399,7 @@ pub(crate) fn provider_command(
         forge_shell::command::command_from_arguments(arguments)
     } else if let Some(Command::Script(command)) = command {
         if !uses_argv_serialization {
-            return Ok((command.to_owned(), provider_shell(params)));
+            return Ok((command.to_owned(), shell));
         }
         forge_shell::command::command_from_posix_arguments(command)
     } else {

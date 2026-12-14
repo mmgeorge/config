@@ -321,7 +321,7 @@ fn finish_child(
     let Some(TimelineEntry::AgentLifecycle { exchange, .. }) = agent_by_id.get_mut(run_id) else {
         unreachable!("the fixture owns its delegated exchange");
     };
-    exchange[0].finish(outcome, at_ms)
+    exchange[0].finish(outcome, at_ms).map_err(Into::into)
 }
 fn frame(entry: &TimelineEntry, now_ms: i64) -> Vec<String> {
     project_at(entry, &WidthProfile::default(), now_ms)

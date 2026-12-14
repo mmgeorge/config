@@ -181,7 +181,7 @@ impl ExchangeDriver {
             }
             // The owner retains a sender, so the stream closes only when the owner exits.
             Ok(None) => {}
-            Err(_) => {}
+            Err(error) => tracing::warn!(session_id, step, %error, "session update lost"),
         }
         WakeEnd::Finished
     }
@@ -205,9 +205,7 @@ impl ExchangeDriver {
             && let Some(checks) = automatic_checks.as_mut()
         {
             let result = if self.commands.storage_unavailable() {
-                Err(crate::error::HarnessError::Rejected(format!(
-                    "owner storage is unavailable for automatic check completion"
-                )))
+                Err(crate::error::HarnessError::Rejected("owner storage is unavailable for automatic check completion".to_string()))
             } else {
                 match result {
                     Ok(result) => checks.apply(&mut *broker.lock().await, result),
@@ -286,16 +284,14 @@ impl ExchangeDriver {
             let result = result.and_then(|result| match result.response {
                 crate::broker::PreparedResponse::Success(_, reply) => Ok((reply, result.event)),
                 crate::broker::PreparedResponse::Failure(_) => {
-                    Err(crate::error::HarnessError::Rejected(format!("automatic repair foreground failed")))
+                    Err(crate::error::HarnessError::Rejected("automatic repair foreground failed".to_owned()))
                 }
             });
             let result = match result {
                 Ok(result) if !self.commands.storage_unavailable() => {
                     checks.repaired(&mut *broker.lock().await, result)
                 }
-                Ok(_) => Err(crate::error::HarnessError::Rejected(format!(
-                    "owner storage is unavailable for automatic repair"
-                ))),
+                Ok(_) => Err(crate::error::HarnessError::Rejected("owner storage is unavailable for automatic repair".to_string())),
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
@@ -389,6 +385,9 @@ impl ExchangeDriver {
         } = state;
         match wake {
             Some(Ok(completion)) => {
+                if let Err(error) = &completion.outcome {
+                    tracing::warn!(session_id, step, ?error, "check completion failed");
+                }
                 check_runs.settle(&completion);
                 if check_scope.as_ref() != Some(&completion.scope) {
                     let _ = check_runs.retire_scope(&completion.scope);
@@ -396,6 +395,7 @@ impl ExchangeDriver {
                 services.input.changed.notify_one();
             }
             Some(Err(error)) => {
+                tracing::error!(session_id, step, %error, "check worker failed");
                 self.execution_fail(services);
             }
             None => {}

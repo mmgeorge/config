@@ -62,7 +62,7 @@ impl HarnessBroker {
                     let presentation = self
                         .presentation
                         .lock()
-                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+                        .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
                     let owner = presentation
                         .resident_exchange(&question.exchange_id)
                         .map(TimelineOwner::exchange)

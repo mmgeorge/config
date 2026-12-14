@@ -80,13 +80,13 @@ impl CodexProvider {
         }
         let thread_id = session.history_id().as_str().to_owned();
         let rpc = session.rpc.lock().await;
-        let turn_ids = |history: Option<ThreadHistory>| {
-            history.map(|read| read.thread.turns).map(|turns| {
-                turns
-                    .into_iter()
-                    .filter_map(|turn| turn.id)
-                    .collect::<Vec<_>>()
-            })
+        let turn_ids = |history: ThreadHistory| {
+            history
+                .thread
+                .turns
+                .into_iter()
+                .filter_map(|turn| turn.id)
+                .collect::<Vec<_>>()
         };
         let history = rpc
             .request::<ThreadHistory>(
@@ -98,9 +98,10 @@ impl CodexProvider {
                 OPERATION,
             )
             .await?;
-        let Some(turns) = turn_ids(history.ok()) else {
-            return Err(failure(OPERATION, ProviderFailureKind::Protocol));
-        };
+        let history = history.map_err(|source| {
+            failure(OPERATION, ProviderFailureKind::Protocol).with_source(source)
+        })?;
+        let turns = turn_ids(history);
         let retained = match &request.after {
             Some(checkpoint) => match turns.iter().position(|id| id == checkpoint.as_str()) {
                 Some(index) => index + 1,
@@ -136,14 +137,20 @@ impl CodexProvider {
                 OPERATION,
             )
             .await?;
-        if turn_ids(history.ok()).as_deref() != Some(&turns[..retained]) {
+        let history = history.map_err(|source| {
+            failure(OPERATION, ProviderFailureKind::Protocol).with_source(source)
+        })?;
+        if turn_ids(history).as_slice() != &turns[..retained] {
             return Err(
-                ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol)
-                    .at_phase(
+                ProviderError::from(
+                    ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol).at_phase(
                         forge_provider_api::ProviderPhase::Observation,
                         forge_provider_api::FailureDisposition::Uncertain,
-                    )
-                    .into(),
+                    ),
+                )
+                .with_source(crate::error::CodexError::ProtocolInvariant(
+                        "thread/read did not confirm the requested rewind boundary",
+                    )),
             );
         }
         // The rewind is complete. A runtime without injection keeps context inside each turn,
@@ -156,10 +163,7 @@ impl CodexProvider {
             .await
             .deliver(&rpc, &session.history_id(), &note, || {})
             .await;
-        match delivered {
-            Ok(true) => {}
-            Ok(false) | Err(_) => {}
-        }
+        if let Ok(true) = delivered {}
         Ok(())
     }
 }

@@ -3,14 +3,24 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
+    /// A checkpoint needs exactly one state for each requested attribute.
+    #[error("unexpected checkpoint attribute count: {}", .0.len())]
+    CheckpointAttributes(Vec<gix::attrs::State>),
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
     /// The operation failed with a more specific cause.
-    #[error("{message}")]
+    #[error("{message}: {source}")]
     Context {
         message: String,
         source: Box<Self>,
+    },
+    /// An operation failed outside the concrete Git error conversions.
+    #[error("{operation}: {source}")]
+    External {
+        operation: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
     #[error("{0}")]
     Io(#[from] std::io::Error),
@@ -251,6 +261,14 @@ pub enum GitError {
 pub type Result<T, E = GitError> = std::result::Result<T, E>;
 
 impl GitError {
+    /// Preserve an external error while adding the Git operation that encountered it.
+    pub fn external(
+        operation: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::External { operation: operation.into(), source: Box::new(source) }
+    }
+
     /// Attach diagnostic context without changing the recovery decision.
     pub fn context(self, message: impl Into<String>) -> Self {
         Self::Context { message: message.into(), source: Box::new(self) }

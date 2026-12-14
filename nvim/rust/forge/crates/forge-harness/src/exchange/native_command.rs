@@ -148,16 +148,6 @@ impl NativeCommandRun {
         matches!(&self.work, NativeWork::Compaction(run) if run.awaiting_start())
     }
 
-    /// Get a compaction attempt identity without exposing context contents or native tokens.
-    pub(super) fn compaction_id(&self) -> Option<&super::command::ContextCompactionId> {
-        match &self.work {
-            NativeWork::Compaction(run) => run.attempt_id(),
-            NativeWork::Settings(_)
-            | NativeWork::Permission
-            | NativeWork::SteeringInterrupt { .. } => None,
-        }
-    }
-
     /// Acquire compatibility control before generation observation and any configuration effect.
     pub(super) fn start(command: QueuedCommand, services: &OwnerServices) -> Self {
         let (work, native_authority) = match &command.record.request.command {
@@ -772,9 +762,7 @@ impl NativeCommandRun {
                                 return self.steering_preparation_failed(
                                     services,
                                     &drafts,
-                                    crate::error::HarnessError::Rejected(format!(
-                                        "the selected exchange could not start its replacement"
-                                    )),
+                                    crate::error::HarnessError::Rejected("the selected exchange could not start its replacement".to_string()),
                                 );
                             }
                             Ok(None) => {
@@ -907,8 +895,8 @@ impl NativeCommandRun {
     /// Keep a restart failure separate from the settings already committed.
     fn replacement_failed(
         &mut self,
-        broker: &HarnessBroker,
-        services: &OwnerServices,
+        _broker: &HarnessBroker,
+        _services: &OwnerServices,
         error: crate::error::HarnessError,
     ) -> Result<NativeCommandProgress, OperationFailure> {
         if !self.settings_committed_before_replacement() {

@@ -752,10 +752,16 @@ pub(crate) enum CommandDecodeError {
     Decode(#[from] serde_json::Error),
 }
 
+impl From<CommandDecodeError> for crate::error::HarnessError {
+    fn from(error: CommandDecodeError) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 /// Preserve a finite command failure category independently of display wording.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", content = "reason", rename_all = "snake_case")]
-pub(crate) enum CommandFailure {
+pub enum CommandFailure {
     /// Child agent admission or its captured authority failed.
     #[error(transparent)]
     Agent(#[from] AgentFailure),
@@ -1026,9 +1032,18 @@ pub(crate) enum ExecuteCommandError {
     /// Storage could not establish a committed result; effects may have occurred.
     #[error("command outcome could not be committed; inspect retained state before retrying")]
     OutcomeUncommitted,
+        /// Preserve the failed journal operation while retaining the uncommitted outcome class.
+        #[error("command outcome could not be committed; inspect retained state before retrying")]
+        OutcomeUncommittedWithCause(#[source] std::sync::Arc<super::journal::CommandJournalError>),
     /// The response channel ended without establishing the operation outcome.
     #[error("command completion observation was lost; inspect the command by its identity")]
     ObservationLost,
+}
+
+impl From<ExecuteCommandError> for crate::error::HarnessError {
+    fn from(error: ExecuteCommandError) -> Self {
+        Self::External(Box::new(error))
+    }
 }
 
 impl ExecuteCommandError {
@@ -1038,7 +1053,9 @@ impl ExecuteCommandError {
             Self::QueueFull => "command_queue_full",
             Self::OwnerClosed => "command_owner_closed",
             Self::IdentityConflict => "command_identity_conflict",
-            Self::OutcomeUncommitted => "command_outcome_uncommitted",
+                Self::OutcomeUncommitted | Self::OutcomeUncommittedWithCause(_) => {
+                    "command_outcome_uncommitted"
+                }
             Self::ObservationLost => "command_observation_lost",
             Self::Failed(failure) => failure.code(),
         }

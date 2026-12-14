@@ -11,7 +11,7 @@ pub(super) fn advance_waiting(
     now_ms: i64,
     stops_at_compaction: bool,
 ) -> Result<SessionRow> {
-    forge_harness_storage::fork::advance_waiting(transaction, child_id, now_ms, stops_at_compaction)
+    forge_harness_storage::fork::advance_waiting(transaction, child_id, now_ms, stops_at_compaction).map_err(crate::HarnessError::from)
 }
 
 impl crate::storage::SqliteStore {
@@ -26,7 +26,7 @@ impl crate::storage::SqliteStore {
                 &self.connection,
                 session_id,
                 stops_at_compaction,
-            )
+            ).map_err(crate::HarnessError::from)
         })
     }
 }

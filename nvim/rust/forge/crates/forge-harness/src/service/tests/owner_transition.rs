@@ -543,7 +543,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     while !controller
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+        .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
         .live_exchange(opening.scope.exchange_id.as_str())
         .is_some_and(|exchange| {
             exchange
@@ -604,7 +604,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
         while !controller
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
             .live_exchange(opening.scope.exchange_id.as_str())
             .is_some_and(|exchange| {
                 exchange

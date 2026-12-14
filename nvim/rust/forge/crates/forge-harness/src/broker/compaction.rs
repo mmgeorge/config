@@ -332,7 +332,7 @@ impl HarnessBroker {
             let presentation = self
                 .presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
             if let Some(exchange) = presentation.unfinished_exchange().filter(|exchange| {
                 exchange.id == id.as_str()
                     && exchange.state() == crate::exchange::ExchangeState::Running
@@ -389,13 +389,12 @@ impl HarnessBroker {
                 state.compaction.completed_at_ms = Some(self.clock.now_ms());
                 state.compaction.result.error = Some(crate::provider::lifecycle_error::diagnostic(
                     forge_provider_api::ProviderOperation::TurnStart,
-                    error.as_ref(),
+                    &error,
                 ));
                 return match self.save_owned_compaction(&mut state) {
                     Ok(()) => Err(error),
                     Err(persistence) => {
-                        Err(error
-                            .context(format!("record failed compaction start: {}", crate::broker::display_error_chain(&persistence))))
+                        Err(error.with_secondary(persistence.context("record failed compaction start")))
                     }
                 };
             }
@@ -561,7 +560,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
             .publish_resident_compaction(
                 *row_id,
                 record.created_at_ms,
@@ -674,7 +673,7 @@ impl HarnessBroker {
         let authority = match &state.task {
             Some(permit) => permit.validate(current_task.as_ref()),
             None if current_task.is_none() => Ok(()),
-            None => Err(crate::error::HarnessError::Rejected(format!("task changed during compaction"))),
+            None => Err(crate::error::HarnessError::Rejected("task changed during compaction".to_owned())),
         }
         .and_then(|()| {
             crate::error::ensure!(
@@ -738,7 +737,7 @@ impl ResidentOwnedCompaction {
 
 /// Distinguish unconfirmed or invalid evidence from a provider-reported compaction failure.
 #[derive(Clone, Debug, thiserror::Error)]
-pub(crate) enum CompactionEvidenceError {
+pub enum CompactionEvidenceError {
     /// A completed fact is historical only after its task or binding authority changes.
     #[error("compaction task or binding authority changed")]
     AuthorityChanged,

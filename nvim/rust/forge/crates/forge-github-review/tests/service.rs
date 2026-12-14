@@ -184,6 +184,7 @@ impl GithubRemote for TestRemote {
             }
             assert!(!self.panic.load(Ordering::Acquire), "injected remote panic");
             let failure = || RemoteFailure {
+                source: None,
                 kind: RemoteFailureKind::Unauthorized,
                 message: "injected remote failure".into(),
             };
@@ -307,6 +308,7 @@ impl forge_github::review_api::GithubReviewRemote for TestRemote {
                 })
                 .unwrap_or(0);
             pages.remove(index).ok_or(RemoteFailure {
+                source: None,
                 kind: RemoteFailureKind::InvalidResponse,
                 message: "no queued section page".into(),
             })
@@ -1148,6 +1150,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                 forge_github::review_mutation::ReviewMutation::ReviewerChange { .. }
             ) {
                 return Err(RemoteFailure {
+                    source: None,
                     kind: RemoteFailureKind::InvalidResponse,
                     message: "this operation requires explicit unknown closure or operation-specific reconciliation".into(),
                 });
@@ -1162,6 +1165,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                         .unwrap()
                         .clone()
                         .ok_or_else(|| RemoteFailure {
+                            source: None,
                             kind: RemoteFailureKind::InvalidResponse,
                             message: "comment missing".into(),
                         })?;
@@ -1182,6 +1186,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                 };
                 if expected.is_none_or(|body| body != &comment.body) {
                     return Err(RemoteFailure {
+                        source: None,
                         kind: RemoteFailureKind::InvalidResponse,
                         message: "observed comment differs from captured intent".into(),
                     });
@@ -1198,6 +1203,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                     || body.is_some_and(|body| state.body.as_ref() != Some(&body)))
             {
                 return Err(RemoteFailure {
+                    source: None,
                     kind: RemoteFailureKind::InvalidResponse,
                     message: "observed fields do not match captured intent".into(),
                 });
@@ -1216,6 +1222,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                 .is_some_and(|node_id| self.state.lock().unwrap().node_id != *node_id)
             {
                 return Err(RemoteFailure {
+                    source: None,
                     kind: RemoteFailureKind::InvalidResponse,
                     message: "captured parent identity changed".into(),
                 });
@@ -1241,6 +1248,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                     self.release.acquire().await.unwrap().forget();
                 }
                 let failure = || RemoteFailure {
+                    source: None,
                     kind: RemoteFailureKind::Transport,
                     message: "reviewer write failed".into(),
                 };
@@ -1262,6 +1270,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
             if matches!(request.mutation, ReviewMutation::ReviewSubmit { .. }) {
                 self.submission.lock().unwrap().push(request.clone());
                 let failure = || RemoteFailure {
+                    source: None,
                     kind: RemoteFailureKind::Unauthorized,
                     message: "injected review submission failure".into(),
                 };
@@ -1664,6 +1673,7 @@ impl GithubCommentRemote for TestRemote {
                 "injected creation panic"
             );
             let failure = || RemoteFailure {
+                source: None,
                 kind: RemoteFailureKind::Unauthorized,
                 message: "injected creation failure".into(),
             };
@@ -1705,6 +1715,7 @@ impl GithubCommentRemote for TestRemote {
                 "injected comment panic"
             );
             let failure = || RemoteFailure {
+                source: None,
                 kind: RemoteFailureKind::Unauthorized,
                 message: "injected comment failure".into(),
             };

@@ -23,7 +23,7 @@ impl CopilotProvider {
                 crate::error::contextual_failure(
                     ProviderOperation::TerminalList,
                     ProviderFailureKind::Runtime,
-                    &error,
+                    error,
                 )
             })?;
         if let Some(shell) = state.callbacks.shell() {
@@ -65,7 +65,7 @@ impl CopilotProvider {
                 crate::error::contextual_failure(
                     ProviderOperation::TerminalTerminate,
                     ProviderFailureKind::Runtime,
-                    &error,
+                    error,
                 )
             })?;
         state.terminals.lock().await.retire(terminal);

@@ -52,7 +52,7 @@ pub(in crate::storage) fn commit_message(
         item_id: message.id(),
     };
     if matches!(update, MessageUpdate::Started(_)) {
-        return owner.open_entity(connection, message);
+        return owner.open_entity(connection, message).map_err(crate::HarnessError::from);
     }
     let previous = update
         .durable_predecessor()
@@ -67,7 +67,7 @@ pub(in crate::storage) fn commit_message(
         previous,
         message,
         waits_for_check,
-    )
+    ).map_err(crate::HarnessError::from)
 }
 
 /// Retain a positive provider start under the attempt committed before dispatch.
@@ -95,7 +95,7 @@ pub(in crate::storage) fn commit_native_start(
         connection,
         super::admission::row_id(owner.exchange_id)?,
         started_at_ms,
-    )
+    ).map_err(crate::HarnessError::from)
 }
 
 /// Commit the prepared terminal facts and confirmed native boundary together.
@@ -187,7 +187,7 @@ pub(in crate::storage) fn commit_terminal(
         )?;
     }
 
-    forge_harness_storage::turn::metadata::close_elapsed(connection, owner, terminal)
+    forge_harness_storage::turn::metadata::close_elapsed(connection, owner, terminal).map_err(crate::HarnessError::from)
 }
 
 impl SqliteStore {
@@ -247,8 +247,8 @@ impl SqliteStore {
         let observed_at_ms = crate::provider::retry::now_ms();
         self.connection.writer(&self.data_root)?.commit_borrowed(
             crate::storage::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| commit_message(transaction, exchange, observed_at_ms, update),
-        )
+            |transaction| commit_message(transaction, exchange, observed_at_ms, update).map_err(forge_harness_storage::StorageError::from),
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Settle a dispatched request for which the adapter proved non-consumption and collection.
@@ -283,14 +283,14 @@ impl SqliteStore {
                         cause: None,
                     },
                 )?;
-                ensure!(
+                forge_harness_storage::ensure!(
                     changed || super::turn::record::retained_finish(transaction, turn)?.is_some(),
                     "non-consumption evidence has no admitted turn"
                 );
                 Ok(())
             })
         })
-        .await?
+        .await?.map_err(crate::HarnessError::from)
     }
 }
 

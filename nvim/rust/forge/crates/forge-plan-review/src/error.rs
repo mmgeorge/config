@@ -3,6 +3,9 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum PlanReviewError {
+    /// The host callback failed while applying this operation.
+    #[error("{0}")]
+    Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
@@ -39,6 +42,21 @@ pub enum PlanReviewError {
     /// A review check could not be resolved.
     #[error("{0}")]
     Check(#[from] forge_checks::CheckError),
+    /// Syntax analysis failed while projecting a declaration or code reference.
+    #[error("{0}")]
+    Syntax(#[from] forge_syntax::syntax::SyntaxError),
+    /// A declaration comparison could not retain its diff analysis result.
+    #[error("diff analysis cache failed: {0:?}")]
+    DiffCache(forge_diff::cache::CacheError),
+    /// A shared review resource lock was poisoned.
+    #[error("{0}")]
+    Poisoned(&'static str),
+}
+
+impl From<forge_diff::cache::CacheError> for PlanReviewError {
+    fn from(source: forge_diff::cache::CacheError) -> Self {
+        Self::DiffCache(source)
+    }
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.

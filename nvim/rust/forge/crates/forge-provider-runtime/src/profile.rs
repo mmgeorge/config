@@ -55,15 +55,16 @@ impl ProfileError {
         operation: forge_provider_api::ProviderOperation,
     ) -> forge_provider_api::ProviderError {
         use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind};
-        if let Self::IncompleteCleanup(error) = &self {
+        if let Self::IncompleteCleanup(error) = self {
             let failures = error
                 .failures
-                .iter()
-                .map(|(_, error)| {
+                .into_iter()
+                .map(|(_, source)| {
                     ProviderError::from_failure(
                         ProviderFailure::new(operation, ProviderFailureKind::Runtime),
-                        Some(format!("remove private resource link: {}", error.kind())),
+                        Some(format!("remove private resource link: {}", source.kind())),
                     )
+                    .with_source(source)
                 })
                 .collect();
             return crate::error::combine_errors(failures);
@@ -72,7 +73,8 @@ impl ProfileError {
             Self::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 (ProviderFailureKind::Authorization, None)
             }
-            Self::Io(_) | Self::IncompleteCleanup(_) => (ProviderFailureKind::Runtime, None),
+            Self::Io(_) => (ProviderFailureKind::Runtime, None),
+            Self::IncompleteCleanup(_) => unreachable!("cleanup errors were combined above"),
             Self::InvalidSkillName(_) => (ProviderFailureKind::Rejected, Some("Rename the skill.")),
             Self::DuplicateSkillName(_) => (
                 ProviderFailureKind::Rejected,
@@ -88,9 +90,10 @@ impl ProfileError {
             forge_provider_api::ProviderFailure::new(operation, kind),
             remedy.map(|remedy| format!("{self}. {remedy}")),
         )
+        .with_source(self)
     }
 
-    /// Get the OS condition behind a filesystem failure, which the typed provider error drops.
+    /// Get the OS condition behind a filesystem failure.
     pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
         match self {
             Self::Io(error) => Some(error.kind()),
@@ -271,5 +274,19 @@ mod tests {
         assert!(secondary[0].message().unwrap().contains(&ErrorKind::ResourceBusy.to_string()));
         assert!(!diagnostic.contains("private-link"));
         assert!(!diagnostic.contains("private-source"));
+        assert!(
+            std::iter::successors(
+                Some(primary.as_ref() as &(dyn std::error::Error + 'static)),
+                |error| error.source(),
+            )
+            .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+        );
+        assert!(
+            std::iter::successors(
+                Some(&secondary[0] as &(dyn std::error::Error + 'static)),
+                |error| error.source(),
+            )
+            .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+        );
     }
 }

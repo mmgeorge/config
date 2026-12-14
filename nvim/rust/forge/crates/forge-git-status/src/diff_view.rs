@@ -127,7 +127,7 @@ impl StatusService {
             let request = document
                 .diff_view
                 .request(action)
-                .map_err(|error| crate::error::rejected!("diff control failed: {error:?}"))?;
+                .map_err(|error| crate::StatusError::external("apply diff controls", error))?;
             document.input.insert(input.view.clone(), input.sequence);
             request
         };
@@ -145,7 +145,7 @@ impl StatusService {
                     document
                         .diff_view
                         .request_options(request.options)
-                        .map_err(|error| crate::error::rejected!("linked diff control failed: {error:?}"))
+                        .map_err(|error| crate::StatusError::external("apply linked diff controls", error))
                 }
             };
             match result {
@@ -396,7 +396,7 @@ impl StatusService {
             .analysis_pool()
             .reserve(WorkPriority::Visible, WorkBudget::new(retained, None))
             .map_err(|error| {
-                crate::error::rejected!("status source presentation admission failed: {error:?}")
+                crate::StatusError::external("admit Status source presentation", error)
             })?;
         let ticket = permit.ticket();
         let (sender, receiver) = tokio::sync::oneshot::channel();

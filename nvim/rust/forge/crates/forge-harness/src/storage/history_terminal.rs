@@ -49,7 +49,7 @@ impl SqliteStore {
                 super::event_store::commit_terminal(transaction, &exchange.session_id, terminal)?;
                 Ok(())
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Commit a retained historical receipt only when durable accounting and activity agree.
@@ -76,7 +76,7 @@ impl SqliteStore {
                     transaction,
                     exchange,
                     terminal,
-                )
+                ).map_err(forge_harness_storage::StorageError::from)
             },
         )?;
         if committed {

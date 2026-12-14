@@ -133,7 +133,7 @@ fn prepare_attachments(
             if !checked.insert(path.clone()) {
                 continue;
             }
-            let result = crate::attachment::InputAttachment::select(&workspace, &path).and_then(
+            let result = crate::attachment::InputAttachment::select(&workspace, &path).map_err(crate::HarnessError::from).and_then(
                 |attachment| {
                     crate::attachment::prepare(
                         &attachment,

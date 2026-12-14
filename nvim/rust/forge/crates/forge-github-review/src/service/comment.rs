@@ -6,7 +6,7 @@ use crate::review::{
 use forge_github::comment::{CommentKind, CommentOperation, CommentResult, CommentState};
 use forge_github::recovery::{RecoveryPhase, RecoveryResource, RecoveryResourceKind};
 use forge_github::review_mutation::{RecoveryResolution, ReviewMutation, ReviewMutationRequest};
-use forge_github::service::MutationNotStarted;
+
 
 #[derive(Debug, Serialize)]
 pub struct ReviewCommentResult {
@@ -153,7 +153,7 @@ impl ReviewService {
                         .recovery_settle_draft_update(
                             resource,
                             capture.operation_id,
-                            move |fields, _| draft.apply(fields),
+                            move |fields, _| draft.apply(fields).map_err(Into::into),
                         )
                         .await?;
                     let snapshot = guard
@@ -237,7 +237,7 @@ impl ReviewService {
                             }),
                         },
                         Err(failure)
-                            if !dispatch_attempted || failure.is::<MutationNotStarted>() =>
+                            if !dispatch_attempted || failure.is_not_started() =>
                         {
                             Ok(CommentResult::Rejected {
                                 message: failure.to_string(),
@@ -265,7 +265,7 @@ impl ReviewService {
                             .recovery_settle_draft_update(
                                 resource,
                                 capture.operation_id,
-                                move |fields, _| draft.apply(fields),
+                                move |fields, _| draft.apply(fields).map_err(Into::into),
                             )
                             .await?;
                     }
@@ -331,7 +331,7 @@ impl ReviewService {
                         .recovery_settle_draft_update(
                             resource.clone(),
                             record.capture.operation_id,
-                            move |fields, _| draft.apply(fields),
+                            move |fields, _| draft.apply(fields).map_err(Into::into),
                         )
                         .await?;
                 }
@@ -400,9 +400,7 @@ impl ReviewService {
                 forge_syntax::workers::WorkPriority::Foreground,
                 forge_syntax::workers::WorkBudget::new(2 * 1024 * 1024, None),
             )
-            .map_err(|failure| {
-                ReviewDocumentError::Invalid(format!("comment projection admission failed: {failure:?}"))
-            })?;
+            .map_err(ReviewDocumentError::AnalysisAdmission)?;
         let ticket = permit.ticket();
         let projection_owner = owner.clone();
         let (sender, receiver) = oneshot::channel();

@@ -41,7 +41,7 @@ pub(in crate::session) fn append_text(
         )]);
     }
     let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
-        .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+        .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?;
     decoder.messages.push(MessageItem {
         item_id: item_id.clone(),
         api_message_id: message_id.to_owned(),
@@ -196,7 +196,7 @@ pub(super) fn start_tool(
         arguments: InspectableArguments::new(tool.input),
     };
     let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
-        .map_err(|_| provider_failure(ProviderFailureKind::Protocol))?;
+        .map_err(|error| provider_failure(ProviderFailureKind::Protocol).with_source(error))?;
     let start = match kind {
         ToolKind::Command => ItemStart::CommandExecution(descriptor.clone()),
         ToolKind::FileChange => ItemStart::FileChange(descriptor.clone()),

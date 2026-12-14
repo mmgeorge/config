@@ -679,7 +679,7 @@ impl InputDeliveryRun {
                     let (input, _) = pending
                         .decode()
                         .and_then(|payload| payload.into_input_and_source())
-                        .map_err(OperationFailure::Domain)?;
+                        .map_err(|error| OperationFailure::Domain(error.into()))?;
                     let attachments = input.attachments().to_vec();
                     (input, attachments)
                 } else {
@@ -723,9 +723,7 @@ impl InputDeliveryRun {
                     )
                     && request.input.authored_prompt_id().is_none()
                 {
-                    return Err(OperationFailure::Domain(crate::error::HarnessError::Rejected(format!(
-                        "user steering requires its original authored prompt before dispatch"
-                    ))));
+                    return Err(OperationFailure::Domain(crate::error::HarnessError::Rejected("user steering requires its original authored prompt before dispatch".to_string())));
                 }
                 let policy = self
                     .message
@@ -1700,25 +1698,6 @@ pub(super) enum InputDeliveryEvent {
     SteeringQueued(Result<(), tokio::sync::watch::error::RecvError>),
     SendSettled,
     Ready,
-}
-
-impl InputDeliveryEvent {
-    /// Get a finite event name without input text, settings values, or native tokens.
-    pub(super) fn name(&self) -> &'static str {
-        match self {
-            Self::Observation(_) => "input_generation_observed",
-            Self::Settings(event) => event.name(),
-            Self::Compaction(event) => event.name(),
-            Self::Transition(event) => event.name(),
-            Self::Attachments(_) => "input_attachments_prepared",
-            Self::Receipt(_) => "input_receipt_prepared",
-            Self::Foreground(_) => "input_foreground_settled",
-            Self::Steered(_) => "input_steering_settled",
-            Self::SteeringQueued(_) => "input_steering_queued",
-            Self::SendSettled => "input_send_settled",
-            Self::Ready => "input_preparation_ready",
-        }
-    }
 }
 
 enum DeliveryKind {

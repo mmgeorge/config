@@ -451,7 +451,7 @@ pub(super) async fn run_prompt(
             .clone()
             .map(forge_provider_api::CheckpointId::new)
             .transpose()
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+            .map_err(|error| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error))?;
         forge_provider_api::TurnResult::new(
             end.outcome,
             end.completed_at_ms,
@@ -465,7 +465,7 @@ pub(super) async fn run_prompt(
                 .with_native_tool_waits(native_tool_waits)
                 .with_failure_message(end.failure_message)
         })
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+        .map_err(|error| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error))
     }
     .await;
     match result {

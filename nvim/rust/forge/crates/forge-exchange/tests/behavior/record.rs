@@ -101,13 +101,13 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> forge_exchange::erro
     }
     let mut edit = exchange.edit(&address.scope)?;
     assert!(matches!(
-        edit.apply_start(&address, &start, None, |_, _| Ok((true, false)))?,
+        edit.apply_start(&address, &start, None, |_, _| Ok::<_, forge_exchange::ExchangeError>((true, false)))?,
         ExchangeChange::Started {
             resumed_steering: false
         }
     ));
     assert!(matches!(
-        edit.apply_start(&address, &start, None, |_, _| panic!("duplicate start"))?,
+        edit.apply_start::<forge_exchange::ExchangeError>(&address, &start, None, |_, _| panic!("duplicate start"))?,
         ExchangeChange::Unchanged
     ));
     Ok(())
@@ -751,13 +751,13 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> forge_exchange
         assert!(matches!(
             exchange
                 .edit(&call.turn.scope)?
-                .apply_tool(&call, &event, 9, |_, _| Ok(()))?,
+                .apply_tool(&call, &event, 9, |_, _| Ok::<_, forge_exchange::ExchangeError>(()))?,
             ExchangeChange::Tool(ToolEdit::Lifecycle(_))
         ));
         assert!(matches!(
             exchange
                 .edit(&call.turn.scope)?
-                .apply_tool(&call, &event, 10, |_, _| panic!("duplicate write"))?,
+                .apply_tool::<forge_exchange::ExchangeError>(&call, &event, 10, |_, _| panic!("duplicate write"))?,
             ExchangeChange::Unchanged
         ));
     }
@@ -982,7 +982,7 @@ fn rejected_question_feedback_restores_the_input_tail() -> forge_exchange::error
     exchange.commit_question_feedback("feedback".into(), question, 2, |staged| {
         assert_eq!(staged.input_nodes().count(), 1);
         assert!(staged.has_input_node(&prompt));
-        Ok(())
+        Ok::<_, forge_exchange::ExchangeError>(())
     })?;
     assert!(exchange.has_input_node(&prompt));
     Ok(())
@@ -1081,7 +1081,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> forge_exc
 
     let mut expected = running()?;
     expected.finish(ExchangeOutcome::Failed, 9)?;
-    exchange.commit_finish(ExchangeOutcome::Failed, 9, |_, _| Ok(()))?;
+    exchange.commit_finish(ExchangeOutcome::Failed, 9, |_, _| Ok::<_, forge_exchange::ExchangeError>(()))?;
     assert_eq!(exchange, expected);
     assert_eq!(exchange.tool_duration(9), expected.tool_duration(9));
     Ok(())
@@ -1170,18 +1170,18 @@ fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> forge_exchan
         &address,
         ReadEvidence::Instruction(&read),
         4,
-        |_, _| Ok(false),
+        |_, _| Ok::<_, forge_exchange::ExchangeError>(false),
     );
     assert!(rejected.is_err());
     assert_eq!(exchange, before);
     let mut edit = exchange.edit(&address.scope)?;
     let change = edit.apply_read(&address, ReadEvidence::Instruction(&read), 5, |_, start| {
         assert_eq!(start, source_start);
-        Ok(true)
+        Ok::<_, forge_exchange::ExchangeError>(true)
     })?;
     assert!(matches!(change, ExchangeChange::Read { .. }));
     assert!(matches!(
-        edit.apply_read(
+        edit.apply_read::<forge_exchange::ExchangeError>(
             &address,
             ReadEvidence::Instruction(&read),
             6,

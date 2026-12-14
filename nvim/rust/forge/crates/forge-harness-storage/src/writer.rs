@@ -42,10 +42,11 @@ impl std::fmt::Display for WriteScope {
 
 /// Report that a scope's saved state stopped at an earlier write.
 #[derive(Clone, Debug, thiserror::Error)]
-#[error("history write failed for {scope}: {reason}")]
+#[error("history write failed for {scope}: {source}")]
 pub struct HistoryWriteFailure {
     scope: WriteScope,
-    reason: String,
+    #[source]
+    source: crate::error::SharedStorageFailure,
 }
 
 /// Lend the batch transaction to one command. The command runs inside its own savepoint.
@@ -471,14 +472,14 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
                     if !connection.is_autocommit()
                         && let Err(rollback) = connection.execute_batch("ROLLBACK")
                     {
-                        let error = crate::StorageError::RollbackFailure {
+                        let error = std::sync::Arc::new(crate::StorageError::RollbackFailure {
                             rollback,
                             source: Box::new(error),
-                        };
+                        });
                         if let Some(scope) = scope {
-                            self.fence_scope(scope, error.chain_display());
+                            self.fence_scope(scope, error.clone());
                         }
-                        return Err(error);
+                        return Err(crate::StorageError::from(error));
                     }
                     return Err(error);
                 }
@@ -488,14 +489,14 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
                 .context("commit history write")
             {
                 if let Err(rollback) = connection.execute_batch("ROLLBACK") {
-                    let error = crate::StorageError::RollbackFailure {
+                    let error = std::sync::Arc::new(crate::StorageError::RollbackFailure {
                         rollback,
                         source: Box::new(error),
-                    };
+                    });
                     if let Some(scope) = scope {
-                        self.fence_scope(scope, error.chain_display());
+                        self.fence_scope(scope, error.clone());
                     }
-                    return Err(error);
+                    return Err(crate::StorageError::from(error));
                 }
                 return Err(error);
             }
@@ -625,9 +626,9 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
     }
 
     /// Stop later writes to a scope whose commit could not be verified or rolled back.
-    fn fence_scope(&self, scope: WriteScope, reason: String) {
+    fn fence_scope(&self, scope: WriteScope, failure: std::sync::Arc<crate::StorageError>) {
         let shared = self.shared();
-        fence_scopes(shared, vec![(scope, reason)]);
+        fence_scopes(shared, vec![(scope, failure)]);
     }
 
     /// Watch the count of failed scopes. A watcher then asks `failure` about its own scope.
@@ -720,15 +721,15 @@ fn run_batch<Owner: HistoryOwner>(
 ) {
     let connection: &Connection = Owner::connection(store);
     if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
-        let reason = crate::StorageError::Context {
+        let failure = std::sync::Arc::new(crate::StorageError::Context {
             message: "begin history batch".into(),
             source: Box::new(crate::StorageError::from(error)),
-        };
+        });
         for command in batch {
             let QueuedCommand::Awaited { settle, .. } = command else {
                 unreachable!("a batch holds no lease");
             };
-            settle(Err(crate::storage_error!("{}", reason.chain_display())));
+            settle(Err(crate::StorageError::from(failure.clone())));
         }
         return;
     }
@@ -739,14 +740,19 @@ fn run_batch<Owner: HistoryOwner>(
         pending_changes: RefCell::new(Vec::new()),
     };
     let mut awaiting = Vec::new();
-    let mut unconfirmed_rollback = None;
+    let mut unconfirmed_rollback: Option<(
+        Option<WriteScope>,
+        std::sync::Arc<crate::StorageError>,
+        CommandSettlement,
+    )> = None;
+    let mut unexecuted = Vec::new();
     let mut changed = false;
     for command in batch {
         let QueuedCommand::Awaited { scope, run, settle } = command else {
             unreachable!("a batch holds no lease");
         };
         if unconfirmed_rollback.is_some() {
-            settle(Err(crate::storage_error!("history batch lost its transaction")));
+            unexecuted.push(settle);
             continue;
         }
         if let Some(scope) = &scope
@@ -764,7 +770,7 @@ fn run_batch<Owner: HistoryOwner>(
                 awaiting.push((scope, settle));
             }
             Err(error @ crate::StorageError::RollbackFailure { .. }) => {
-                unconfirmed_rollback = Some((scope, error, settle));
+                unconfirmed_rollback = Some((scope, std::sync::Arc::new(error), settle));
             }
             Err(error) => settle(Err(error)),
         }
@@ -783,38 +789,42 @@ fn run_batch<Owner: HistoryOwner>(
             .execute_batch("ROLLBACK")
             .err()
             .filter(|_| !(unconfirmed_rollback.is_some() && connection.is_autocommit()));
-        let mut reason = error.chain_display();
-        if let Some(rollback) = &rollback_error {
-            reason.push_str(&format!("\nCould not roll back history batch: {rollback}"));
-            let mut failures: Vec<_> = awaiting
-                .iter()
-                .filter_map(|(scope, _)| scope.clone().map(|scope| (scope, reason.clone())))
-                .collect();
-            if let Some((Some(scope), error, _)) = &unconfirmed_rollback {
-                failures.push((
-                    scope.clone(),
-                    format!(
-                        "{}\nCould not roll back history batch: {rollback}",
-                        error.chain_display()
-                    ),
-                ));
-            }
-            fence_scopes(shared, failures);
+        let rollback_failed = rollback_error.is_some();
+        let unconfirmed = unconfirmed_rollback;
+        let (primary, command_scope, command_settle) = match unconfirmed {
+            Some((scope, command_error, settle)) => (
+                Box::new(crate::StorageError::from(command_error)),
+                scope,
+                Some(settle),
+            ),
+            None => (Box::new(error), None, None),
+        };
+        let mut secondary = Vec::new();
+        if let Some(rollback) = rollback_error {
+            secondary.push(crate::StorageError::Sqlite(rollback));
         }
-        if let Some((_, mut error, settle)) = unconfirmed_rollback {
-            if let Some(rollback) = rollback_error {
-                error = crate::StorageError::Context {
-                    message: format!(
-                        "could not roll back history batch: {rollback}\n{}",
-                        error.chain_display()
-                    ),
-                    source: Box::new(error),
-                };
+        let failure = std::sync::Arc::new(crate::StorageError::BatchFailure {
+            source: primary,
+            secondary: crate::error::BatchSecondary(secondary),
+        });
+        if rollback_failed {
+            let mut scopes = awaiting
+                .iter()
+                .filter_map(|(scope, _)| scope.clone().map(|scope| (scope, failure.clone())))
+                .collect::<Vec<_>>();
+            if let Some(scope) = command_scope {
+                scopes.push((scope, failure.clone()));
             }
-            settle(Err(error));
+            fence_scopes(shared, scopes);
+        }
+        if let Some(settle) = command_settle {
+            settle(Err(crate::StorageError::from(failure.clone())));
         }
         for (_, settle) in awaiting {
-            settle(Err(crate::storage_error!("{reason}")));
+            settle(Err(crate::StorageError::from(failure.clone())));
+        }
+        for settle in unexecuted {
+            settle(Err(crate::StorageError::from(failure.clone())));
         }
         return;
     }
@@ -882,17 +892,20 @@ fn in_savepoint(connection: &Connection, command: impl FnOnce() -> Result<()>) -
 /// Block later writes for scopes whose last result cannot be established.
 fn fence_scopes<Owner: HistoryOwner>(
     shared: &WriterShared<Owner>,
-    failures: Vec<(WriteScope, String)>,
+    failures: Vec<(WriteScope, std::sync::Arc<crate::StorageError>)>,
 ) {
     if failures.is_empty() {
         return;
     }
     let mut queue = shared.lock();
-    for (scope, reason) in failures {
+    for (scope, source) in failures {
         queue
             .failure
             .entry(scope.clone())
-            .or_insert(HistoryWriteFailure { scope, reason });
+            .or_insert(HistoryWriteFailure {
+                scope,
+                source: crate::error::SharedStorageFailure(source),
+            });
     }
     drop(queue);
     shared.failed.send_modify(|count| *count += 1);
@@ -961,7 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_watch_only_wakes_after_the_batch_persists() -> Result<()> {
+    fn commit_watch_only_wakes_after_the_batch_persists() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (_root, writer, observer) = fixture()?;
         let mut commits = writer.commits();
 
@@ -1061,7 +1074,12 @@ mod tests {
     fn unresolved_history_write_fences_only_its_scope() -> Result<()> {
         let (_root, writer, observer) = fixture()?;
         let failures = writer.failed();
-        writer.fence_scope(scope("session"), "commit result unavailable".into());
+        writer.fence_scope(
+            scope("session"),
+            std::sync::Arc::new(crate::StorageError::InvalidState(
+                "commit result unavailable".into(),
+            )),
+        );
         let refused = writer.commit_scoped(scope("session"), |transaction| {
             insert_notice(transaction, "session", "refused")
         });
@@ -1113,24 +1131,57 @@ mod tests {
 
         let (_root, writer, _observer) = fixture()?;
         let scope = scope("session");
-        let error = writer
-            .commit_scoped(scope.clone(), |transaction| {
+        let (release, holder) = park(&writer);
+        let failed = queue_commit(&writer, "session", 1, |transaction| {
                 transaction.authorizer(Some(|context: AuthContext<'_>| match context.action {
-                    AuthAction::Transaction {
+                    AuthAction::Savepoint {
+                        operation: TransactionOperation::Rollback,
+                        ..
+                    } | AuthAction::Transaction {
                         operation: TransactionOperation::Rollback,
                     } => Authorization::Deny,
                     _ => Authorization::Allow,
                 }))?;
-                defer_missing_owner(transaction)
-            })
-            .unwrap_err();
+                insert_notice(transaction, "missing", "orphan")
+            });
+        let skipped = queue_commit(&writer, "other", 2, |transaction| {
+            insert_notice(transaction, "other", "not executed")
+        });
+        release.send(()).unwrap();
+        holder.join().unwrap()?;
+        let error = failed.join().unwrap().unwrap_err();
+        let skipped_error = skipped.join().unwrap().unwrap_err();
+
+        let crate::StorageError::Shared(batch) = &error else {
+            panic!("batch waiter did not receive the shared typed failure");
+        };
+        let crate::StorageError::BatchFailure { source, secondary } = batch.0.as_ref() else {
+            panic!("batch failure did not retain its aggregate");
+        };
+        assert!(matches!(
+            source.as_ref(),
+            crate::StorageError::Shared(source)
+                if matches!(source.0.as_ref(), crate::StorageError::RollbackFailure { .. })
+        ));
+        assert!(secondary
+            .0
+            .iter()
+            .any(|failure| matches!(failure, crate::StorageError::Sqlite(_))));
+        assert!(std::sync::Arc::ptr_eq(
+            &batch.0,
+            match &skipped_error {
+                crate::StorageError::Shared(shared) => &shared.0,
+                _ => panic!("queued waiter did not receive the same shared failure"),
+            }
+        ));
 
         let failure = writer
             .failure(&scope)
             .expect("unconfirmed rollback fences writes");
-        for diagnostic in [error.to_string(), failure.to_string()] {
-            assert!(diagnostic.contains("commit history batch: FOREIGN KEY constraint failed"));
-            assert!(diagnostic.contains("Could not roll back history batch: not authorized"));
+        assert!(std::sync::Arc::ptr_eq(&batch.0, &failure.source.0));
+        for diagnostic in [error.chain_display(), failure.source.0.chain_display()] {
+            assert!(diagnostic.contains("FOREIGN KEY constraint failed"));
+            assert!(diagnostic.contains("not authorized"));
         }
         Ok(())
     }

@@ -36,10 +36,6 @@ impl QuestionToolCall {
     pub(crate) fn scope(&self) -> &crate::provider::InvocationScope {
         &self.scope
     }
-    /// Get the original tool-call identity for correlation and duplicate detection.
-    pub(super) fn call_id(&self) -> &forge_provider_api::control::ToolCallId {
-        &self.call_id
-    }
     /// Identify the published tool independently of the callback receipt.
     pub(crate) fn item_id(&self) -> Option<&forge_provider_api::ItemId> {
         self.item_id.as_ref()
@@ -167,22 +163,6 @@ impl QuestionChange {
         match &self.source {
             ChangeSource::User => None,
             ChangeSource::Tool { call, .. } => Some(call),
-        }
-    }
-
-    /// Get the caller's immutable operation identity for correlated owner logs.
-    pub(super) fn operation_id(&self) -> &str {
-        match &self.mutation {
-            QuestionMutation::Single(command) => &command.operation_id,
-            QuestionMutation::Batch(batch) => batch.operation_id(),
-        }
-    }
-
-    /// Get the exact question selected before asynchronous intake.
-    pub(super) fn question(&self) -> &QuestionId {
-        match &self.mutation {
-            QuestionMutation::Single(command) => &command.question_id,
-            QuestionMutation::Batch(batch) => batch.first_question(),
         }
     }
 
@@ -380,11 +360,6 @@ impl QuestionCreation {
         }
     }
 
-    /// Get the original tool operation identity for creation and wait-publication logs.
-    pub(super) fn operation_id(&self) -> &str {
-        self.operation.as_str()
-    }
-
     /// Publish asynchronous questions only while the captured task/permission authority remains current.
     pub(super) fn publish(
         mut self,
@@ -464,7 +439,7 @@ impl QuestionCreation {
             .validate_scope()
             .map_err(QuestionEventError::Authority)?;
         let presentation = services.presentation.lock().map_err(|_| {
-            QuestionEventError::State(crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))
+            QuestionEventError::State(crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))
         })?;
         let source = presentation
             .resident_exchange(self.exchange.as_str())
@@ -534,6 +509,12 @@ pub(crate) enum QuestionEventError {
     /// The legacy question store rejected or failed the mutation; preserve its cause for local diagnosis.
     #[error("question mutation could not be committed")]
     State(#[source] crate::error::HarnessError),
+}
+
+impl From<QuestionEventError> for crate::error::HarnessError {
+    fn from(error: QuestionEventError) -> Self {
+        Self::External(Box::new(error))
+    }
 }
 
 impl QuestionEventError {

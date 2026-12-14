@@ -414,12 +414,12 @@ impl HarnessBroker {
                     if let Some((address, previous)) = &retry_update {
                         self.presentation
                             .lock()
-                            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                             .update_provider_retry(exchange, address, previous.as_ref(), None)?
                     } else if let Some((event, previous)) = &approval_update {
                         self.presentation
                             .lock()
-                            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                             .update_approval_observation(exchange, event, previous, None)?
                     } else {
                         publication::project_change(

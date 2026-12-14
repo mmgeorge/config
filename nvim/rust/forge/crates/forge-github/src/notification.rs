@@ -20,6 +20,7 @@ pub trait GithubNotificationRemote: GithubRemote {
     > {
         Box::pin(async {
             Err(RemoteFailure {
+                source: None,
                 kind: crate::remote::RemoteFailureKind::InvalidResponse,
                 message: "notification detail reads are unavailable".into(),
             })

@@ -152,9 +152,13 @@ mod tests {
         transaction.execute("UPDATE plan SET state = 256", [])?;
         assert!(counts(&transaction)?.is_empty());
         let error = get(&transaction, &plan.id).unwrap_err();
+        let crate::StorageError::Context { message, source } = error else {
+            crate::bail!("missing plan state context");
+        };
+        assert_eq!(message, "decode plan lifecycle state");
         let crate::StorageError::Sqlite(
             rusqlite::Error::FromSqlConversionFailure(_, _, source),
-        ) = error
+        ) = *source
         else {
             crate::bail!("expected SQLite conversion failure");
         };

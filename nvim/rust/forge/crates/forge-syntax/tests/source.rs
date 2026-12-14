@@ -20,16 +20,21 @@ fn acquisition_claims_must_match_exact_content_and_newline_state() {
         .unwrap();
     let mut wrong_identity = source.identity();
     wrong_identity.content_hash[0] ^= 1;
-    assert_eq!(
-        SourceVersion::from_declared(source.bytes().to_vec(), wrong_identity, source.newline())
-            .unwrap_err(),
-        SourceError::InconsistentIdentity
-    );
+    assert!(matches!(
+        SourceVersion::from_declared(source.bytes().to_vec(), wrong_identity, source.newline()),
+        Err(SourceError::InconsistentIdentity)
+    ));
     let mut wrong_newline = source.newline();
     wrong_newline.has_final_newline = false;
-    assert_eq!(
-        SourceVersion::from_declared(source.bytes().to_vec(), source.identity(), wrong_newline)
-            .unwrap_err(),
-        SourceError::InconsistentMetadata
-    );
+    assert!(matches!(
+        SourceVersion::from_declared(source.bytes().to_vec(), source.identity(), wrong_newline),
+        Err(SourceError::InconsistentMetadata)
+    ));
+}
+
+#[test]
+fn invalid_utf8_retains_the_decoder_error_as_its_source() {
+    let error = SourceVersion::new(vec![0xff], Representation::Raw).unwrap_err();
+    assert!(matches!(error, SourceError::UnsupportedEncoding(_)));
+    assert!(std::error::Error::source(&error).is_some());
 }

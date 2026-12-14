@@ -63,7 +63,7 @@ pub(crate) fn prepare_annotations(
             );
         }
     }
-    super::resolve_annotations(rendered, annotations)
+    super::resolve_annotations(rendered, annotations).map_err(crate::HarnessError::from)
 }
 
 /// Present resolved comments beside numbered declaration diffs without exposing anchor bookkeeping.

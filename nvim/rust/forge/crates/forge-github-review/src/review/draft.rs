@@ -399,7 +399,7 @@ impl OwnedDraftPatch {
             entries.extend(incoming);
             entries.sort_by_key(|entry| entry.identity);
         }
-        stored.merge(self.fields)
+        stored.merge(self.fields).map_err(Into::into)
     }
 }
 

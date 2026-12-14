@@ -307,7 +307,7 @@ impl LspService {
                 let policy = scope
                     .mutation_policy
                     .read()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP permission lock poisoned")))?
+                    .map_err(|_| crate::error::HarnessError::Poisoned("LSP permission lock poisoned"))?
                     .clone();
                 policy.is_some_and(|policy| {
                     super::transaction::authorize(&scope, &policy, &path, false).is_ok()
@@ -425,7 +425,7 @@ impl LspService {
         let analysis = syntax.declarations(request);
         tokio::pin!(analysis);
         let handle = tokio::select! {
-            result = &mut analysis => result.map_err(|failure| crate::error::HarnessError::Rejected(format!("source analysis failed: {failure:?}")))?,
+            result = &mut analysis => result.map_err(crate::error::HarnessError::from)?,
             failure = scope.invalidated() => return Err(failure),
             _ = lifetime.changed() => crate::error::bail!("LSP request is no longer active"),
         };
@@ -569,7 +569,7 @@ impl LspScope {
         if let Some(authority) = self
             .authority
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP authority lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("LSP authority lock poisoned"))?
             .clone()
         {
             authority.validate_scope()?;
@@ -598,7 +598,7 @@ impl LspScope {
         }
         self.check()
             .err()
-            .unwrap_or_else(|| crate::error::HarnessError::Rejected(format!("cancelled: LSP request cancelled.")))
+            .unwrap_or_else(|| crate::error::HarnessError::Rejected("cancelled: LSP request cancelled.".to_owned()))
     }
 
     async fn authorize(&self, path: &str) -> Result<PathBuf> {
@@ -611,13 +611,17 @@ impl LspScope {
         };
         let absolute = match tokio::fs::canonicalize(&absolute).await {
             Ok(path) => path,
-            Err(_) => tokio::fs::canonicalize(
+            Err(original) => tokio::fs::canonicalize(
                 absolute
                     .parent()
                     .context("invalid_path: Path has no parent.")?,
             )
             .await
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("path_not_found: {}", path.display())))?
+            .map_err(|error| {
+                crate::error::HarnessError::from(error)
+                    .with_secondary(crate::error::HarnessError::from(original))
+                    .context(format!("path_not_found: {}", path.display()))
+            })?
             .join(absolute.file_name().context("path has no file name")?),
         };
         let path = absolute
@@ -651,11 +655,11 @@ impl LspScope {
         *self
             .protected_path
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP permission lock poisoned")))? = Some(protected_path);
+            .map_err(|_| crate::error::HarnessError::Poisoned("LSP permission lock poisoned"))? = Some(protected_path);
         *self
             .mutation_policy
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP permission lock poisoned")))? = Some(policy);
+            .map_err(|_| crate::error::HarnessError::Poisoned("LSP permission lock poisoned"))? = Some(policy);
         Ok(())
     }
 
@@ -871,7 +875,7 @@ impl LspLease {
             .0
             .authority
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP authority lock poisoned")))? = authority;
+        .map_err(|_| crate::error::HarnessError::Poisoned("LSP authority lock poisoned"))? = authority;
         Ok(())
     }
 }

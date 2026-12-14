@@ -92,7 +92,7 @@ impl StatusService {
         let request = document
             .diff_view
             .request_options(options)
-            .map_err(|error| crate::error::rejected!("stash diff options rejected: {error:?}"))?;
+            .map_err(|error| crate::StatusError::external("prepare stash diff options", error))?;
         ensure!(
             document.diff_view.commit(request),
             "stash diff options superseded"

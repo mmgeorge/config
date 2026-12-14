@@ -187,15 +187,17 @@ impl BindingState {
         let result = match tokio::time::timeout(std::time::Duration::from_secs(10), interrupt).await
         {
             Ok(result) => result,
-            Err(_) => Err(ProviderFailure::new(
-                ProviderOperation::TurnInterrupt,
-                ProviderFailureKind::Timeout,
+            Err(error) => Err(ProviderError::from(
+                ProviderFailure::new(
+                    ProviderOperation::TurnInterrupt,
+                    ProviderFailureKind::Timeout,
+                )
+                .at_phase(
+                    forge_provider_api::ProviderPhase::Collection,
+                    forge_provider_api::FailureDisposition::Invalidated,
+                ),
             )
-            .at_phase(
-                forge_provider_api::ProviderPhase::Collection,
-                forge_provider_api::FailureDisposition::Invalidated,
-            )
-            .into()),
+            .with_source(error)),
         };
         if result.is_err() && self.turn.is_active() {
             session

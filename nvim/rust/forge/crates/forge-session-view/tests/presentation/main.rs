@@ -94,12 +94,12 @@ fn only_successful_input_advances_the_addressed_view() -> Result<()> {
     input.view = ViewId("second".into());
     view.register(input.view.clone());
     assert!(
-        view.status_action::<()>(&input.view, input.sequence, || Err(forge_session_view::SessionViewError::Rejected("missing target".into())))
+        view.status_action::<(), _>(&input.view, input.sequence, || Err(forge_session_view::SessionViewError::Rejected("missing target".into())))
         .is_err()
     );
     view.validate_input(&input, activation)?;
     assert!(
-        view.status_action(&input.view, input.sequence, || Ok(()))
+        view.status_action(&input.view, input.sequence, || Ok::<_, forge_session_view::SessionViewError>(()))
             .is_err()
     );
     view.close_view(&input.view)?;

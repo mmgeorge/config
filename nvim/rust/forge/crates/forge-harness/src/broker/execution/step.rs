@@ -298,7 +298,7 @@ impl HarnessBroker {
                 let revision = self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                     .revision();
                 let update = SessionUpdate::DocumentChanged {
                     patch: TimelinePatch {
@@ -916,7 +916,7 @@ impl HarnessBroker {
                     transaction.inbox_claim = None;
                     failure = Some(match failure {
                         Some(native) => {
-                            native.context(format!("session observation drain failed: {error}"))
+                            native.with_secondary(crate::HarnessError::from(error).context("session observation drain failed"))
                         }
                         None => crate::error::HarnessError::from(error),
                     });

@@ -107,14 +107,19 @@ impl CodexProvider {
             let value = rpc
                 .request::<ThreadReply>("thread/fork", parameters, ProviderOperation::ThreadFork)
                 .await?;
-            let id = value
-                .ok()
-                .and_then(|reply| reply.thread?.id)
+            let reply = value.map_err(|source| {
+                failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+                    .with_source(source)
+            })?;
+            let id = reply
+                .thread
+                .and_then(|thread| thread.id)
                 .ok_or_else(|| {
                     failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
                 })?;
-            let id = forge_provider_api::ProviderSessionId::try_from(id).map_err(|_| {
+            let id = forge_provider_api::ProviderSessionId::try_from(id).map_err(|source| {
                 failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+                    .with_source(source)
             })?;
             let operation = crate::operation::current()
                 .expect("fork retains its operation owner")

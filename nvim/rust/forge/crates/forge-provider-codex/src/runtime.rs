@@ -310,7 +310,7 @@ impl CodexRuntime {
                     std::io::ErrorKind::PermissionDenied => RuntimeLaunchFailure::PermissionDenied,
                     _ => RuntimeLaunchFailure::Unavailable,
                 },
-            }
+            }.with_source(error)
         })?;
         // SAFETY: Taking stderr preserves the process identity and lifecycle owned by the wrappers.
         let stderr_pipe = unsafe { child.try_inner_child_mut() }

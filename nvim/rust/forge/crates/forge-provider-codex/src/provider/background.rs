@@ -2,7 +2,6 @@
 
 use super::session::{BackgroundReader, CodexBinding};
 use super::turn::publish_event;
-use crate::error::failure;
 use forge_provider_api::{ProviderError, ProviderFailure};
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::events;
@@ -27,19 +26,19 @@ pub(super) async fn invalidate_background_observer(
         ProviderError::Failure { failure, .. } => *failure,
         _ => ProviderFailure::new(
             ProviderOperation::TurnStart,
-            match observation {
-                forge_provider_api::ObservationFailure::Protocol => ProviderFailureKind::Protocol,
-                forge_provider_api::ObservationFailure::OwnershipConflict => {
+            match observation.kind() {
+                forge_provider_api::lifecycle::ObservationFailureKind::Protocol => ProviderFailureKind::Protocol,
+                forge_provider_api::lifecycle::ObservationFailureKind::OwnershipConflict => {
                     ProviderFailureKind::ResourceConflict
                 }
-                forge_provider_api::ObservationFailure::UnexpectedExecution => {
+                forge_provider_api::lifecycle::ObservationFailureKind::UnexpectedExecution => {
                     ProviderFailureKind::WrongInvocation
                 }
-                forge_provider_api::ObservationFailure::Overflow
-                | forge_provider_api::ObservationFailure::Disconnected => {
+                forge_provider_api::lifecycle::ObservationFailureKind::Overflow
+                | forge_provider_api::lifecycle::ObservationFailureKind::Disconnected => {
                     ProviderFailureKind::Transport
                 }
-                forge_provider_api::ObservationFailure::LifecycleUnavailable => {
+                forge_provider_api::lifecycle::ObservationFailureKind::LifecycleUnavailable => {
                     ProviderFailureKind::Runtime
                 }
             },
@@ -48,6 +47,11 @@ pub(super) async fn invalidate_background_observer(
             forge_provider_api::ProviderPhase::Observation,
             forge_provider_api::FailureDisposition::Invalidated,
         ),
+    };
+    let observation = if observation.causes().next().is_none() {
+        observation.with_cause("Codex background observation could not continue", error.clone())
+    } else {
+        observation
     };
     session.sink.unavailable_because(failure, observation).await;
     error
@@ -146,11 +150,24 @@ pub(super) async fn start_background_reader(
                     }
                 }
                 Ok(None) => {}
-                Err(_error) => {
+                Err(error) => {
+                    let diagnostic = crate::events::normalization::safe_diagnostic(&error)
+                        .unwrap_or("Codex background event could not be normalized");
+                    let error = Arc::new(error);
                     return Err(invalidate_background_observer(
                         &retained,
-                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                        forge_provider_api::ObservationFailure::Protocol,
+                        ProviderError::from_failure(
+                            ProviderFailure::new(
+                                ProviderOperation::TurnStart,
+                                ProviderFailureKind::Protocol,
+                            ),
+                            Some(diagnostic.to_owned()),
+                        )
+                        .with_source(Arc::clone(&error)),
+                        forge_provider_api::ObservationFailure::Protocol.with_cause(
+                            diagnostic,
+                            error,
+                        ),
                     )
                     .await);
                 }

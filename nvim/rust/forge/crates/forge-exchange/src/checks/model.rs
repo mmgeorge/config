@@ -660,10 +660,10 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
 }
 impl CommandCheck {
     /// Visit source snapshots referenced by this command's structured evidence.
-    pub fn visit_retained_checkpoints(
+    pub fn visit_retained_checkpoints<E>(
         &self,
-        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> crate::error::Result<()>,
-    ) -> crate::error::Result<()> {
+        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<(), E> {
         if let Some(evidence) = &self.evidence {
             visit(&evidence.checkpoint)?;
         }
@@ -695,10 +695,10 @@ impl CheckRun {
     }
 
     /// Visit the checkpoint records embedded in retained check evidence.
-    pub fn visit_retained_checkpoints(
+    pub fn visit_retained_checkpoints<E>(
         &self,
-        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> crate::error::Result<()>,
-    ) -> crate::error::Result<()> {
+        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> crate::error::Result<(), E>,
+    ) -> crate::error::Result<(), E> {
         if let Some(checkpoint) = &self.cancelled_inputs {
             visit(checkpoint)?;
         }

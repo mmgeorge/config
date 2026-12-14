@@ -17,7 +17,7 @@ fn definitions(names: &[String]) -> Result<Vec<u8>> {
     let checks = names
         .iter()
         .map(|name| Definition::build(name, vec![name.clone()]))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(serde_json::to_vec(&CheckFile { checks })?)
 }
 

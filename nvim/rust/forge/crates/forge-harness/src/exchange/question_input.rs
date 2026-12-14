@@ -178,7 +178,7 @@ pub(super) fn pending_reply(
             TurnKind::QuestionResponse { response } => (response, &[][..]),
             TurnKind::QuestionBatch { responses } => responses
                 .split_first()
-                .ok_or_else(|| crate::error::HarnessError::Rejected(format!("pending question reply batch is empty")))?,
+                .ok_or_else(|| crate::error::HarnessError::Rejected("pending question reply batch is empty".to_owned()))?,
             _ => crate::error::bail!("pending question reply has a different provider input kind"),
         };
         let task = services.tasks.current()?;
@@ -379,15 +379,15 @@ pub(super) fn pending_continuation(
     let resident = services
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+        .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
         .resident_exchange(&exchange)
         .filter(|source| source.session_id == session_id)
         .map(|source| source.prompt.clone());
     let original = match resident {
         Some(prompt) => prompt,
         None => crate::storage::HistoryReader::current(&services.root)
-            .and_then(|reader| reader.exchange_opening_prompt(session_id, &exchange))
-            .map_err(QuestionInputError::SourceState)?
+            .and_then(|reader| reader.exchange_opening_prompt(session_id, &exchange).map_err(forge_harness_storage::StorageError::from))
+            .map_err(|error| QuestionInputError::SourceState(error.into()))?
             .ok_or(QuestionInputError::SourceMissing)?,
     };
     let turn = forge_provider_api::forge::TurnInput::new(
@@ -421,7 +421,7 @@ pub(super) fn present_question_change(services: &OwnerServices) -> crate::error:
         let presentation = services
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?;
         let Some(presented) = presentation.unfinished_exchange() else {
             return Ok(());
         };
@@ -431,7 +431,7 @@ pub(super) fn present_question_change(services: &OwnerServices) -> crate::error:
     let mut presentation = services
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+        .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?;
     let Some(presented) = presentation
         .unfinished_exchange()
         .filter(|exchange| exchange.id == exchange_id)
@@ -470,22 +470,8 @@ pub(crate) enum QuestionInputError {
     Publication(#[from] super::publication::PublicationError),
 }
 
-impl QuestionInputError {
-    /// Get the stable diagnostic code without parsing a native or store error message.
-    pub(crate) fn code(&self) -> &'static str {
-        match self {
-            #[cfg(test)]
-            Self::OwnerClosed => "question_input_owner_closed",
-            #[cfg(test)]
-            Self::QueueFull => "question_input_queue_full",
-            #[cfg(test)]
-            Self::ObservationLost => "question_input_observation_lost",
-            Self::QuestionState(_) => "question_state_unavailable",
-            Self::InputState(_) => "question_input_state_unavailable",
-            Self::SourceState(_) => "question_continuation_source_unavailable",
-            Self::SourceMissing => "question_continuation_source_missing",
-            Self::Codec(_) => "question_notification_encoding_failed",
-            Self::Publication(_) => "question_notification_retention_failed",
-        }
+impl From<QuestionInputError> for crate::error::HarnessError {
+    fn from(error: QuestionInputError) -> Self {
+        Self::External(Box::new(error))
     }
 }

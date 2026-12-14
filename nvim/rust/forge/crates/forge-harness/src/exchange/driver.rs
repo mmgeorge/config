@@ -251,6 +251,7 @@ impl ExchangeDriver {
                 return;
             }
             let observed = request.reply.send(result).is_ok();
+            tracing::debug!(session, step, observed, "reconnect request resolved");
             return;
         }
     }
@@ -465,7 +466,7 @@ impl ExchangeDriver {
             services.execution.close();
             self.commands.uncommitted(
                 run.command,
-                CommandJournalError::InputCommit,
+                CommandJournalError::InputFailure(Box::new(error)),
                 session,
                 step,
             );
@@ -550,7 +551,7 @@ impl ExchangeDriver {
             Err(error) => {
                 self.commands.uncommitted(
                     run.command,
-                    CommandJournalError::InputCommit,
+                    CommandJournalError::InputFailure(Box::new(error)),
                     session,
                     step,
                 );
@@ -599,10 +600,9 @@ impl ExchangeDriver {
             .owner_control_view()
             .map_err(InputOfferError::Queue)?;
         for event in view.events {
-            if let Err(error) =
-                retain_publication(event, Some(messages), services, session, step)
-            {
-            }
+                if let Err(error) = retain_publication(event, Some(messages), services, session, step) {
+                    tracing::warn!(session, step, %error, "owner control publication failed");
+                }
         }
         let ready = services
             .observer
@@ -762,25 +762,23 @@ pub(crate) enum ProviderObservationError {
     Commit(#[source] crate::error::HarnessError),
 }
 
+impl From<ProviderObservationError> for crate::error::HarnessError {
+    fn from(error: ProviderObservationError) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
 impl ProviderObservationError {
     /// Get whether no owner remains to receive a final shutdown notification.
     pub(crate) fn owner_closed(&self) -> bool {
         matches!(self, Self::OwnerClosed)
     }
 
-    /// Get the stable diagnostic code for this failure.
-    pub(crate) fn code(&self) -> &'static str {
-        match self {
-            Self::OwnerClosed => "owner_closed",
-            Self::ObservationLost => "observation_lost",
-            Self::Commit(_) => "observation_commit_failed",
-        }
-    }
 }
 
 /// Retry only a native child guard which certifies that configuration performed no mutation.
 fn configuration_waits_for_child(error: &crate::provider::ProviderError) -> bool {
-    match error {
+    match error.outcome() {
         crate::provider::ProviderError::Failure { failure, .. } => {
             failure.operation() == forge_provider_api::ProviderOperation::ThreadConfigure
                 && failure.kind() == forge_provider_api::ProviderFailureKind::ExecutionActive
@@ -977,6 +975,7 @@ fn notify_input_readiness(
     });
     let code = outcome.as_ref().err().map(InputOfferError::code);
     let observed = reply.send(outcome).is_ok();
+    tracing::debug!(session, step, readiness_id = %id.0, revision = ?input.map(|input| input.revision), ?disposition, ?code, observed, "input readiness resolved");
 }
 
 /// Notify readiness completion independently of whether its retained delivery still has a waiter.
@@ -1006,21 +1005,23 @@ fn notify_input_offer(
         }
         #[cfg(test)]
         InputOfferReply::Offered(reply) => {
-            let admitted = outcome.as_ref().ok().copied();
-            let code = outcome.as_ref().err().map(InputOfferError::code);
-            let observed = reply.send(outcome).is_ok();
+            let _ = reply.send(outcome);
         }
     }
 }
 
 /// Publish task state without turning a lost notification into a failed task mutation or native effect.
 async fn publish_task_state(env: &DriverEnv, command: &CommandId, step: u64) {
-    let _ = publish_session_snapshot(env).await;
+    if let Err(error) = publish_session_snapshot(env).await {
+        tracing::warn!(step, command = command.as_str(), %error, "task state publication failed");
+    }
 }
 
 /// Publish task state that native input acceptance committed outside any caller command.
 async fn publish_task_snapshot(env: &DriverEnv, step: u64) {
-    let _ = publish_session_snapshot(env).await;
+    if let Err(error) = publish_session_snapshot(env).await {
+        tracing::warn!(step, %error, "task snapshot publication failed");
+    }
 }
 
 /// Publish the committed session snapshot with any timeline presentation patch it implies.
@@ -1034,7 +1035,7 @@ async fn publish_session_snapshot(env: &DriverEnv) -> Result<()> {
         let patch = services
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))?
             .publish_resident_tasks(
                 &services.observer.admission,
                 snapshot.status.clone(),
@@ -1073,7 +1074,9 @@ fn publish_input_events(
     input: &super::command::InputRevision,
     step: u64,
 ) {
-    let _ = services.publications.publish_batch(events);
+    if let Err(error) = services.publications.publish_batch(events) {
+        tracing::warn!(session, step, revision = input.revision, %error, "input publication failed");
+    }
 }
 
 /// Publish owner-committed receipt progress independently of the producer's response waiter.
@@ -1098,7 +1101,9 @@ fn publish_input_observation(
         )?;
         Ok(())
     })();
-    let _ = published;
+    if let Err(error) = published {
+        tracing::warn!(session, step, %error, "input receipt publication failed");
+    }
 }
 
 /// Re-project an idle status after a committed input change and publish what changed.
@@ -1120,7 +1125,9 @@ pub(super) fn refresh_idle_status(
         }
         Ok(())
     });
-    let _ = published;
+    if let Err(error) = published {
+        tracing::warn!(session, step, source, %error, "idle status publication failed");
+    }
 }
 
 /// Publish owner activity, keeping unavailable status visible even when its journal fails.
@@ -1196,13 +1203,15 @@ fn flush_visual_batch(services: &OwnerServices, session: &str, step: u64) {
     let result = services
         .presentation
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))
+        .map_err(|_| crate::error::HarnessError::Rejected("session presentation lock poisoned".to_owned()))
         .and_then(|mut presentation| {
             services
                 .publications
                 .flush_document(&mut presentation, false)
         });
-    let _ = result;
+    if let Err(error) = result {
+        tracing::warn!(session, step, %error, "document flush failed");
+    }
 }
 
 /// Publish committed control observations without retaining the mutable broker guard.
@@ -1228,7 +1237,9 @@ fn publish_control<'a>(
         services.publications.publish_batch(events)?;
         Ok(())
     })();
-    let _ = published;
+    if let Err(error) = published {
+        tracing::warn!(session, step, command = command.as_str(), %error, "control publication failed");
+    }
 }
 
 struct FailedForeground {
@@ -1343,6 +1354,7 @@ fn retain_publication(
     let Some(publication) = services.publications.publish(event, messages)? else {
         return Ok(());
     };
+    tracing::debug!(session, step, sequence = publication.sequence().get(), state = ?publication.state(), event = %publication.event().event, "retained publication");
     Ok(())
 }
 
@@ -1963,6 +1975,7 @@ impl ActiveTurn {
                 let target = match confirmation.target() {
                     forge_provider_api::submission::DispatchTarget::Input(_) => "input",
                 };
+                tracing::debug!(session, step, target, "native dispatch confirmed");
                 self.handoff = TurnDispatch::Dispatched(Box::new(confirmation));
             }
             Ok(_) => {
@@ -2001,7 +2014,7 @@ impl ActiveTurn {
                 let signal = match result {
                     Some(Ok(result)) => result.unwrap_or_else(ForegroundSignal::EffectFailed),
                     Some(Err(error)) => ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground publication task failed: {error}"))),
-                    None => ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground publication task disappeared"))),
+                    None => ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected("foreground publication task disappeared".to_owned())),
                 };
                 ForegroundInput::Signal(Box::new(signal), true)
             }
@@ -2009,7 +2022,7 @@ impl ActiveTurn {
                 match result {
                     Some(Ok(result)) => ForegroundInput::Signal(Box::new(result.unwrap_or_else(ForegroundSignal::EffectFailed)), false),
                     Some(Err(error)) => ForegroundInput::Signal(Box::new(ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground effect task failed: {error}")))), false),
-                    None => ForegroundInput::Signal(Box::new(ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground effect task disappeared")))), false),
+                    None => ForegroundInput::Signal(Box::new(ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected("foreground effect task disappeared".to_owned()))), false),
                 }
             }
         }
@@ -2391,11 +2404,14 @@ fn notify(
         } => {
             if let Ok(result) = outcome {
                 for event in result.event {
-                    let _ = publications.publish(event, messages.as_ref());
+                    if let Err(error) = publications.publish(event, messages.as_ref()) {
+                        tracing::warn!(session_id, step, %id, %error, "foreground publication failed");
+                    }
                 }
             }
             true
         }
         ForegroundCompletion::Notified => false,
     };
+    tracing::debug!(session_id, step, %id, settled, response_succeeded, observed, "foreground completion delivered");
 }

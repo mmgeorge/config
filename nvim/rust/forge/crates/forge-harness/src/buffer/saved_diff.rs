@@ -30,11 +30,11 @@ pub(crate) async fn capture_indexed(
     let root = data_root.to_owned();
     let (before, after, objects) = reads
         .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-            source.load(&root)
+            Ok(source.load(&root))
         })
         .await?
         .finish()
-        .await?;
+        .await??;
     let text = crate::checkpoint::checkpoint_diff(&objects, reads, diff, &before, &after).await?;
     reads
         .submit_wait(text.len(), move |_| {
@@ -44,7 +44,7 @@ pub(crate) async fn capture_indexed(
         })
         .await?
         .finish()
-        .await
+        .await.map_err(Into::into)
 }
 
 /// Read the structured operations at the selected tool's saved history boundary.
@@ -56,13 +56,11 @@ pub(crate) async fn capture_reported(
     let root = data_root.to_owned();
     reads
         .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-            let text = source.load(&root)?;
-            Ok(capture(&root, None, text))
+            Ok(source.load(&root).map(|text| capture(&root, None, text)))
         })
         .await?
         .finish()
-        .await
-}
+        .await?}
 
 /// Open the exact patch stream used by a saved plan result.
 pub(crate) async fn capture_plan_patch(
@@ -73,13 +71,11 @@ pub(crate) async fn capture_plan_patch(
     let root = data_root.to_owned();
     reads
         .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-            let text = source.load(&root)?;
-            Ok(capture(&root, None, text))
+            Ok(source.load(&root).map(|text| capture(&root, None, text)))
         })
         .await?
         .finish()
-        .await
-}
+        .await?}
 
 fn capture_sources(
     text: Arc<String>,

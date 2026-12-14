@@ -6,12 +6,21 @@ pub const RECORD_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Report why Forge stopped a silent runner while retaining its earlier error.
 pub(super) fn record_execution_failure(recorded: &mut Option<String>, error: &AdapterError) {
-    if let Some(previous) = recorded {
-        if matches!(error, AdapterError::InactivityTimeout) {
-            *previous = format!("{error}\n{previous}");
+    let earlier = recorded.replace(error.to_string());
+    if let Some(message) = earlier {
+        record_message(recorded, message);
+    }
+}
+
+/// Retain each independent event error in the final safe diagnostic.
+pub(super) fn record_message(recorded: &mut Option<String>, message: impl Into<String>) {
+    let message = message.into();
+    match recorded {
+        Some(previous) => {
+            previous.push('\n');
+            previous.push_str(&message);
         }
-    } else {
-        *recorded = Some(error.to_string());
+        None => *recorded = Some(message),
     }
 }
 
@@ -76,7 +85,7 @@ pub(super) fn decode<T: DeserializeOwned>(record: &[u8]) -> Result<T, AdapterErr
         ));
     }
     serde_json::from_slice(record)
-        .map_err(|error| AdapterError::Protocol(format!("invalid event record: {error}")))
+        .map_err(|error| AdapterError::protocol_source("invalid event record", error))
 }
 
 /// Keep the largest valid UTF-8 prefix allowed by the remaining text budget.

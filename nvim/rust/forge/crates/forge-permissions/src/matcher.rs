@@ -32,6 +32,17 @@ pub struct PermissionEvaluation {
 
 pub use forge_provider_api::permissions::CommandAnalysisError;
 
+/// Distinguish invalid invocations from failures interpreting saved rules.
+#[derive(Debug, thiserror::Error)]
+pub enum PermissionEvaluationError {
+    #[error("{0}")]
+    Command(#[from] CommandAnalysisError),
+    #[error("invalid command permission pattern")]
+    Pattern(#[from] forge_shell::command::CommandTokenError),
+    #[error("cannot resolve file permission pattern or target")]
+    Path(#[from] super::directory::ResolvePathError),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Binds one unapproved executable occurrence to its complete original source.
 pub struct PendingCommand {
@@ -88,14 +99,14 @@ pub fn path_starts_with(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
-fn command_pattern_score(pattern: &str, invocation: &CommandInvocation) -> Option<usize> {
+fn command_pattern_score(pattern: &str, invocation: &CommandInvocation) -> Result<Option<usize>, PermissionEvaluationError> {
     if let Some(exact) = pattern.strip_prefix(EXACT_COMMAND_PREFIX) {
-        let tokens = command_token_list(exact).ok()?;
-        return (!tokens.is_empty() && tokens == invocation.token_list)
-            .then_some(tokens.len() * 2 + 1);
+        let tokens = command_token_list(exact)?;
+        return Ok((!tokens.is_empty() && tokens == invocation.token_list)
+            .then_some(tokens.len() * 2 + 1));
     }
-    let pattern_token_list = command_token_list(pattern).ok()?;
-    super::command_adapter::pattern_score(&pattern_token_list, invocation)
+    let pattern_token_list = command_token_list(pattern)?;
+    Ok(super::command_adapter::pattern_score(&pattern_token_list, invocation))
 }
 
 fn qualified_pattern_score(pattern: &str, target: &str) -> Option<usize> {
@@ -108,9 +119,9 @@ fn qualified_pattern_score(pattern: &str, target: &str) -> Option<usize> {
     (pattern == target).then_some(pattern.len() * 2 + 1)
 }
 
-fn path_pattern_score(pattern: &str, target: &str, workspace: &Path) -> Option<usize> {
+fn path_pattern_score(pattern: &str, target: &str, workspace: &Path) -> Result<Option<usize>, PermissionEvaluationError> {
     if pattern == "*" {
-        return Some(0);
+        return Ok(Some(0));
     }
     let pattern = pattern.strip_suffix("/**").unwrap_or(pattern);
     let root = if pattern == "." {
@@ -120,15 +131,15 @@ fn path_pattern_score(pattern: &str, target: &str, workspace: &Path) -> Option<u
     } else {
         workspace.join(pattern.trim_start_matches("./"))
     };
-    let root = normalized_path(&root)?;
-    let target = normalized_path(Path::new(target))?;
+    let root = normalized_path(&root).ok_or(super::directory::ResolvePathError::EscapesFilesystemRoot)?;
+    let target = normalized_path(Path::new(target)).ok_or(super::directory::ResolvePathError::EscapesFilesystemRoot)?;
     let score = root.components().count();
     if path_starts_with(&target, &root) {
-        return Some(score);
+        return Ok(Some(score));
     }
-    let root = super::directory::resolve_path(&root, workspace).ok()?;
-    let target = super::directory::resolve_path(&target, workspace).ok()?;
-    path_starts_with(&target, &root).then_some(score)
+    let root = super::directory::resolve_path(&root, workspace)?;
+    let target = super::directory::resolve_path(&target, workspace)?;
+    Ok(path_starts_with(&target, &root).then_some(score))
 }
 
 fn combine_decision(result_list: &[TargetEvaluation<'_>]) -> PermissionDecision {
@@ -165,30 +176,28 @@ impl CompiledPermissionDocument {
         category: &str,
         target: &str,
         invocation: Option<&CommandInvocation>,
-    ) -> (PermissionDecision, Option<&str>) {
-        self.document
-            .permission
-            .get(category)
-            .into_iter()
-            .flat_map(|rule_map| rule_map.iter())
-            .filter_map(|(pattern, decision)| {
-                let score = if let Some(invocation) = invocation {
-                    command_pattern_score(pattern, invocation)
-                } else if matches!(category, CATEGORY_READ | CATEGORY_EDIT) {
-                    path_pattern_score(pattern, target, workspace)
-                } else {
-                    qualified_pattern_score(pattern, target)
-                }?;
-                Some((*decision, pattern.as_str(), score))
-            })
-            .max_by_key(|(decision, pattern, score)| {
+    ) -> Result<(PermissionDecision, Option<&str>), PermissionEvaluationError> {
+        let mut best = None;
+        for (pattern, decision) in self.document.permission.get(category).into_iter().flatten() {
+            let score = if let Some(invocation) = invocation {
+                command_pattern_score(pattern, invocation)?
+            } else if matches!(category, CATEGORY_READ | CATEGORY_EDIT) {
+                path_pattern_score(pattern, target, workspace)?
+            } else {
+                qualified_pattern_score(pattern, target)
+            };
+            if let Some(score) = score {
                 let explicit_deny = invocation.is_some() && *decision == PermissionDecision::Deny;
                 let exact = invocation.is_some() && pattern.starts_with(EXACT_COMMAND_PREFIX);
-                (*score, explicit_deny, exact)
-            })
-            .map_or((PermissionDecision::Ask, None), |(decision, pattern, _)| {
-                (decision, Some(pattern))
-            })
+                let rank = (score, explicit_deny, exact);
+                if best.as_ref().is_none_or(|(previous, _, _)| rank >= *previous) {
+                    best = Some((rank, *decision, pattern.as_str()));
+                }
+            }
+        }
+        Ok(best.map_or((PermissionDecision::Ask, None), |(_, decision, pattern)| {
+            (decision, Some(pattern))
+        }))
     }
 
     /// Match one reported file path under the execution workspace's saved rules.
@@ -197,7 +206,7 @@ impl CompiledPermissionDocument {
         workspace: &Path,
         operation: DirectoryOperation,
         path: &str,
-    ) -> (PermissionDecision, Option<&str>) {
+    ) -> Result<(PermissionDecision, Option<&str>), PermissionEvaluationError> {
         let category = match operation {
             DirectoryOperation::Read => CATEGORY_READ,
             DirectoryOperation::Write => CATEGORY_EDIT,
@@ -210,7 +219,7 @@ impl CompiledPermissionDocument {
         command: &str,
         shell: Option<CommandShell>,
         allow_tui_test: bool,
-    ) -> Result<Vec<TargetEvaluation<'target>>, CommandAnalysisError> {
+    ) -> Result<Vec<TargetEvaluation<'target>>, PermissionEvaluationError> {
         let CommandNormalization {
             invocation_list,
             failure,
@@ -219,9 +228,9 @@ impl CompiledPermissionDocument {
             return Err(CommandAnalysisError {
                 shell: shell.unwrap_or_default(),
                 failure,
-            });
+            }.into());
         }
-        Ok(invocation_list
+        invocation_list
             .iter()
             .map(|invocation| {
                 let (decision, matched_pattern) =
@@ -238,7 +247,7 @@ impl CompiledPermissionDocument {
                             CATEGORY_BASH,
                             command,
                             Some(invocation),
-                        );
+                        )?;
                         (
                             if decision != PermissionDecision::Deny
                                 && (invocation.structural
@@ -252,7 +261,7 @@ impl CompiledPermissionDocument {
                             pattern,
                         )
                     };
-                TargetEvaluation {
+                Ok(TargetEvaluation {
                     target: Cow::Owned(PermissionTarget::Command {
                         command: invocation.source.clone(),
                         shell: Some(invocation.shell),
@@ -269,16 +278,16 @@ impl CompiledPermissionDocument {
                         shell: shell.unwrap_or_default(),
                         source_range: invocation.source_range.clone(),
                     }),
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Evaluate the request under the compiled workspace without a session tui-test grant.
     pub fn evaluate(
         &self,
         request: &PermissionRequest,
-    ) -> Result<PermissionEvaluation, CommandAnalysisError> {
+    ) -> Result<PermissionEvaluation, PermissionEvaluationError> {
         self.evaluate_targets(&self.workspace, &request.target_list, false)
     }
 
@@ -288,7 +297,7 @@ impl CompiledPermissionDocument {
         workspace: &Path,
         targets: &[PermissionTarget],
         allow_tui_test: bool,
-    ) -> Result<PermissionEvaluation, CommandAnalysisError> {
+    ) -> Result<PermissionEvaluation, PermissionEvaluationError> {
         let mut result_list = Vec::new();
         for target in targets {
             let rule = match target {
@@ -307,7 +316,7 @@ impl CompiledPermissionDocument {
                 }
             };
             let (decision, matched_pattern) = if let Some((category, value)) = rule {
-                let (decision, pattern) = self.best_rule(workspace, category, value, None);
+                let (decision, pattern) = self.best_rule(workspace, category, value, None)?;
                 let decision =
                     if matches!(target, PermissionTarget::HostTool { .. }) && pattern.is_none() {
                         PermissionDecision::Allow

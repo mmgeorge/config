@@ -8,6 +8,6 @@ impl SqliteStore {
         session_id: &str,
         now_ms: i64,
     ) -> Result<Vec<ModelPerformance>> {
-        model_performance(&self.connection, session_id, now_ms)
+        model_performance(&self.connection, session_id, now_ms).map_err(crate::HarnessError::from)
     }
 }

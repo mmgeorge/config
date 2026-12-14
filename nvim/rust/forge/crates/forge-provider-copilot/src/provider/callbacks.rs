@@ -11,7 +11,7 @@ use forge_provider_runtime::error::failure;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 pub(super) struct InvocationCallbacks {
     pub(super) scope: forge_provider_api::InvocationScope,
@@ -63,6 +63,7 @@ pub(super) struct CallbackRouter {
     pub(super) running_callbacks: AtomicU64,
     callbacks_changed: tokio::sync::Notify,
     provider_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    callback_failures: Mutex<Vec<ProviderError>>,
 }
 
 #[derive(Default)]
@@ -113,6 +114,17 @@ impl CallbackRouter {
         }
         self.running_callbacks.fetch_add(1, Ordering::AcqRel);
         Ok(NativeCallbackGuard { router: self })
+    }
+
+    async fn record_callback_failure(&self, error: ProviderError) {
+        if error.is_clean_cancellation()
+            || error.primary_failure().is_some_and(|failure| {
+                failure.kind() == ProviderFailureKind::BindingClosed
+            })
+        {
+            return;
+        }
+        self.callback_failures.lock().await.push(error);
     }
 
     /// Revoke native effect admission without waiting for network or callback completion.
@@ -415,7 +427,10 @@ impl ProviderPermissions for CallbackRouter {
                     .await
             }
             Ok(callbacks) => callbacks.permissions.authorize(scope, request).await,
-            Err(_) => PermissionResponse::Cancelled,
+            Err(error) => {
+                self.record_callback_failure(error).await;
+                PermissionResponse::Cancelled
+            }
         }
     }
 
@@ -481,6 +496,10 @@ impl TurnControl for CallbackRouter {
 impl NativeCallbackRouter for CallbackRouter {
     fn shell(&self) -> Option<Arc<crate::tools::shell_session::ShellSession>> {
         self.shell.get().cloned()
+    }
+
+    async fn take_callback_failures(&self) -> Vec<ProviderError> {
+        std::mem::take(&mut *self.callback_failures.lock().await)
     }
 
     /// Wait for the exact observed outer call before admitting a helper-side permission or tool.
@@ -594,8 +613,12 @@ impl NativeCallbackRouter for CallbackRouter {
         call_id: &str,
         mut request: PermissionRequest,
     ) -> PermissionResponse {
-        let Ok(_callback) = self.begin_callback() else {
-            return PermissionResponse::Cancelled;
+        let _callback = match self.begin_callback() {
+            Ok(callback) => callback,
+            Err(error) => {
+                self.record_callback_failure(error).await;
+                return PermissionResponse::Cancelled;
+            }
         };
         if let Some(item_id) = self.native_call_items.read().await.get(call_id) {
             request.subject =
@@ -613,7 +636,10 @@ impl NativeCallbackRouter for CallbackRouter {
         }
         let callbacks = match self.callbacks_for_native_call(call_id).await {
             Ok(callbacks) => callbacks,
-            Err(_) => return PermissionResponse::Cancelled,
+            Err(error) => {
+                self.record_callback_failure(error).await;
+                return PermissionResponse::Cancelled;
+            }
         };
         let response = if callbacks
             .session_directory
@@ -730,6 +756,10 @@ impl NativeCallbackRouter for CallbackRouter {
 
 #[async_trait]
 pub(crate) trait NativeCallbackRouter: Send + Sync {
+    /// Collect internal callback failures returned to the SDK as cancellation.
+    async fn take_callback_failures(&self) -> Vec<ProviderError> {
+        Vec::new()
+    }
     /// Get the binding-owned native shell helper when this is a live binding router.
     fn shell(&self) -> Option<Arc<crate::tools::shell_session::ShellSession>> {
         None

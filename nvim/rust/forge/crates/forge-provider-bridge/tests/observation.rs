@@ -128,12 +128,12 @@ fn closing_the_stream_preserves_the_published_prefix_only() -> Result<(), TestEr
     assert_eq!(state.watermark_progress(first)?, None);
     assert!(matches!(
         state.watermark_progress(missing),
-        Err(ProviderError::Observation(ObservationFailure::Disconnected))
+        Err(ProviderError::Observation(failure)) if failure == ObservationFailure::Disconnected
     ));
     for result in [state.consume(missing), state.reject(missing)] {
         assert!(matches!(
             result,
-            Err(ProviderError::Observation(ObservationFailure::Protocol))
+            Err(ProviderError::Observation(failure)) if failure == ObservationFailure::Protocol
         ));
     }
     assert_eq!(state.watermark_progress(first)?, None);

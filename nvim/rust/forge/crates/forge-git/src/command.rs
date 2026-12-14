@@ -238,7 +238,7 @@ pub(crate) fn blocking_worker<Output>(work: impl FnOnce() -> Output) -> Result<O
 }
 
 fn command_runtime() -> Result<tokio::runtime::Handle> {
-    static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+    static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, Arc<crate::GitError>>> =
         OnceLock::new();
     Ok(RUNTIME
         .get_or_init(|| {
@@ -246,10 +246,14 @@ fn command_runtime() -> Result<tokio::runtime::Handle> {
                 .worker_threads(1)
                 .enable_all()
                 .build()
-                .map_err(|error| error.to_string())
+                .map_err(|error| {
+                    Arc::new(crate::GitError::external("build native command runtime", error))
+                })
         })
         .as_ref()
-        .map_err(|error| crate::error::rejected!("start native command runtime: {error}"))?
+        .map_err(|error| {
+            crate::GitError::external("start native command runtime", Arc::clone(error))
+        })?
         .handle()
         .clone())
 }

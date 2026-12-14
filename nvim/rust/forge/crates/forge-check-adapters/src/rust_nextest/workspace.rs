@@ -74,7 +74,7 @@ impl WorkspaceModel {
         read: &impl Fn(&Path) -> Result<String, std::io::Error>,
     ) -> Result<Self, AdapterError> {
         let metadata: Metadata = serde_json::from_str(json)
-            .map_err(|error| AdapterError::Protocol(format!("Cargo metadata: {error}")))?;
+            .map_err(|error| AdapterError::protocol_source("invalid Cargo metadata", error))?;
         Self::from_metadata(metadata, build, read)
     }
 

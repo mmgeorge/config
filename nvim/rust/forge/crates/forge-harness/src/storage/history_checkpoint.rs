@@ -57,9 +57,9 @@ impl SqliteStore {
                         previous_before,
                         previous_after,
                     }),
-                )
+                ).map_err(forge_harness_storage::StorageError::from)
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 }
 

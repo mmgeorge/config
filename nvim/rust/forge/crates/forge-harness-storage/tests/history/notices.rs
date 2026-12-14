@@ -43,7 +43,7 @@ fn keyed_notice_replays_without_selecting_and_reads_in_display_order() -> Result
     )?;
     let error = current_for_session(&connection, "parent").unwrap_err();
     assert_eq!(
-        error.downcast_ref::<UnknownStateCode>(),
+        error.chain().find_map(|cause| cause.downcast_ref::<UnknownStateCode>()),
         Some(&UnknownStateCode::new("notice kind", 513)),
     );
     Ok(())

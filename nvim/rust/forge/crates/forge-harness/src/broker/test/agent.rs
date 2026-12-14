@@ -162,7 +162,7 @@ async fn child_approval_preserves_native_turn_and_deduplicates_delayed_cancellat
         .complete_managed_agent(
             owner,
             sibling.task.id,
-            Err(crate::error::HarnessError::Rejected(format!("provider failed"))),
+            Err(crate::error::HarnessError::Rejected("provider failed".to_owned())),
             Vec::new(),
             None,
             &mut events,
@@ -303,7 +303,7 @@ async fn late_child_failure_keeps_the_first_result_and_preserves_the_followup() 
         .complete_managed_agent(
             owner.clone(),
             first.task.id.clone(),
-            Err(crate::error::HarnessError::Rejected(format!("provider failed"))),
+            Err(crate::error::HarnessError::Rejected("provider failed".to_owned())),
             Vec::new(),
             None,
             &mut event,
@@ -371,7 +371,7 @@ async fn late_child_failure_keeps_the_first_result_and_preserves_the_followup() 
         .complete_managed_agent(
             owner,
             first.task.id.clone(),
-            Err(crate::error::HarnessError::Rejected(format!("duplicate failure"))),
+            Err(crate::error::HarnessError::Rejected("duplicate failure".to_owned())),
             Vec::new(),
             None,
             &mut event,
@@ -663,7 +663,7 @@ async fn child_with_cleanup_obligation(
         .complete_managed_agent(
             owner,
             admission.task.id.clone(),
-            Err(crate::error::HarnessError::Rejected(format!("provider failed"))),
+            Err(crate::error::HarnessError::Rejected("provider failed".to_owned())),
             Vec::new(),
             Some("native process outlived its turn".into()),
             event,
@@ -1077,7 +1077,7 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
         .complete_managed_agent(
             owner,
             admission.task.id.clone(),
-            Err(crate::error::HarnessError::Rejected(format!("interrupted"))),
+            Err(crate::error::HarnessError::Rejected("interrupted".to_owned())),
             Vec::new(),
             None,
             &mut event,

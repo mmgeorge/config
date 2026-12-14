@@ -125,6 +125,7 @@ impl GithubReviewWriteRemote for Remote {
             assert_eq!(request.parent_node_id.as_deref(), Some("ISSUE_7"));
             self.writes.fetch_add(1, Ordering::SeqCst);
             ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                source: None,
                 kind: RemoteFailureKind::Transport,
                 message: "connection lost after dispatch".into(),
             })

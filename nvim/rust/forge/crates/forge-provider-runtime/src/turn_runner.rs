@@ -86,9 +86,9 @@ impl RetainedTurn {
                     },
                 };
                 publisher
-                    .unavailable(
+                    .unavailable_with_cause(
                         normalized_failure(&original, ProviderPhase::Collection),
-                        original.message(),
+                        &original,
                     )
                     .await;
                 return Err(original);
@@ -99,9 +99,9 @@ impl RetainedTurn {
                     let started = publisher.has_started().await;
                     if started || invalidates_binding(&error) {
                         publisher
-                            .unavailable(
+                            .unavailable_with_cause(
                                 normalized_failure(&error, ProviderPhase::Observation),
-                                error.message(),
+                                &error,
                             )
                             .await;
                     }
@@ -201,7 +201,7 @@ fn invalidates_binding(error: &ProviderError) -> bool {
         ProviderError::Combined { primary, secondary } => {
             invalidates_binding(primary) || secondary.iter().any(invalidates_binding)
         }
-        ProviderError::PreparationFailed(cause) => invalidates_binding(cause),
+        ProviderError::PreparationFailed(cause) | ProviderError::WithSource { error: cause, .. } => invalidates_binding(cause),
         ProviderError::PreparationCleanup { cause, cleanup } => {
             invalidates_binding(cause) || invalidates_binding(cleanup)
         }
@@ -221,6 +221,7 @@ fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFa
     match error.primary_cause() {
         ProviderError::Failure { failure, .. } => *failure,
         ProviderError::Combined { .. }
+        | ProviderError::WithSource { .. }
         | ProviderError::PreparationFailed(_)
         | ProviderError::PreparationCleanup { .. } => {
             unreachable!("primary cause unwraps preparation and combined errors")

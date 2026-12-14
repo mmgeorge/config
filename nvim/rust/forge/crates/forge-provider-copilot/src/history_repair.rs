@@ -37,7 +37,7 @@ pub async fn repair(session: &super::handle::CopilotSession) -> Result<Option<Hi
             super::error::sdk_failure(
                 ProviderOperation::ThreadOpen,
                 ProviderFailureKind::Transport,
-                &error,
+                error,
             )
         })?;
     if result.events_removed == 0 {
@@ -92,7 +92,7 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
                 super::error::sdk_failure(
                     ProviderOperation::ThreadOpen,
                     ProviderFailureKind::Transport,
-                    &error,
+                    error,
                 )
             })?;
         if page.cursor_status != EventsCursorStatus::Ok {

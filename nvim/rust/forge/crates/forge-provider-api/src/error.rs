@@ -1,5 +1,71 @@
 use crate::{events, retry};
 
+/// Opaque typed causes attached to a provider error.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct RetainedSources {
+    primary: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+    secondary: Vec<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+}
+
+impl RetainedSources {
+    fn push(&mut self, source: impl std::error::Error + Send + Sync + 'static) {
+        let source = std::sync::Arc::new(source);
+        if self.primary.is_none() {
+            self.primary = Some(source);
+        } else {
+            self.secondary.push(source);
+        }
+    }
+
+    fn error_source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if self.secondary.is_empty() {
+            self.primary
+                .as_deref()
+                .map(|source| source as &(dyn std::error::Error + 'static))
+        } else {
+            Some(self)
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+        self.primary
+            .iter()
+            .map(|source| source.as_ref() as &(dyn std::error::Error + 'static))
+            .chain(
+                self.secondary
+                    .iter()
+                    .map(|source| source.as_ref() as &(dyn std::error::Error + 'static)),
+            )
+    }
+}
+
+impl std::fmt::Debug for RetainedSources {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RetainedSources")
+            .field(
+                "count",
+                &((if self.primary.is_some() { 1 } else { 0 }) + self.secondary.len()),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Display for RetainedSources {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("provider operation retained multiple typed causes")
+    }
+}
+
+impl std::error::Error for RetainedSources {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.primary
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
+
 /// Identify the normalized operation whose provider boundary failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -435,6 +501,8 @@ pub enum ProviderError {
         failure: ProviderFailure,
         /// Optional explanation for display, preserved verbatim when nonblank.
         message: Option<String>,
+        /// Optional typed native source, excluded from safe display text.
+        source: Option<RetainedSources>,
     },
     /// The requested operation failed together with independently scoped cleanup work.
     Combined {
@@ -481,6 +549,13 @@ pub enum ProviderError {
     Retryable(Box<retry::RetryableFailure>),
     /// Normalized event delivery failed and its typed transport/observation cause is retained.
     Delivery(events::EventDeliveryError),
+    /// Attach additional native sources to a structured failure.
+    WithSource {
+        /// Existing classified or structured failure.
+        error: Box<ProviderError>,
+        /// Additional typed causes, excluded from safe display text.
+        source: RetainedSources,
+    },
 }
 
 impl ProviderError {
@@ -494,10 +569,58 @@ impl ProviderError {
         Self::Failure {
             failure,
             message: message.filter(|text| !text.trim().is_empty()),
+            source: None,
+        }
+    }
+
+    /// Retain a native error source without exposing its display text to users.
+    pub fn with_source(
+        self,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        match self {
+            Self::Failure { failure, message, source: retained } => {
+                let mut retained = retained.unwrap_or_default();
+                retained.push(source);
+                Self::Failure {
+                    failure,
+                    message,
+                    source: Some(retained),
+                }
+            }
+            Self::WithSource { error, source: mut retained } => {
+                retained.push(source);
+                Self::WithSource { error, source: retained }
+            }
+            error => {
+                let mut retained = RetainedSources::default();
+                retained.push(source);
+                Self::WithSource {
+                    error: Box::new(error),
+                    source: retained,
+                }
+            }
+        }
+    }
+
+    /// Get every source attached through [`with_source`](Self::with_source).
+    pub fn attached_sources(&self) -> Vec<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Failure { source: Some(sources), .. }
+            | Self::WithSource { source: sources, .. } => sources.iter().collect(),
+            _ => Vec::new(),
         }
     }
 
     /// Follow the requested operation through combined and preparation errors.
+    /// Inspect the outcome without stripping preparation or cleanup classifications.
+    pub fn outcome(&self) -> &Self {
+        match self {
+            Self::WithSource { error, .. } => error.outcome(),
+            other => other,
+        }
+    }
+
     /// Stop at cleanup reports so callers can classify observation loss independently.
     pub fn primary_cause(&self) -> &Self {
         match self {
@@ -505,6 +628,7 @@ impl ProviderError {
             Self::PreparationFailed(cause) | Self::PreparationCleanup { cause, .. } => {
                 cause.primary_cause()
             }
+            Self::WithSource { error, .. } => error.primary_cause(),
             Self::Contract(_)
             | Self::Failure { .. }
             | Self::Cleanup(_)
@@ -552,6 +676,7 @@ impl ProviderError {
             | Self::Cancelled
             | Self::Interrupted
             | Self::Delivery(_) => None,
+            Self::WithSource { error, .. } => error.message(),
         }
     }
 
@@ -559,9 +684,14 @@ impl ProviderError {
     /// Preserve independent cleanup causes and all non-normalized typed evidence unchanged.
     pub fn for_operation(self, operation: ProviderOperation) -> Self {
         match self {
-            Self::Failure { failure, message } => Self::Failure {
+            Self::Failure {
+                failure,
+                message,
+                source,
+            } => Self::Failure {
                 failure: failure.for_operation(operation),
                 message,
+                source,
             },
             Self::Combined { primary, secondary } => Self::Combined {
                 primary: Box::new(primary.for_operation(operation)),
@@ -573,6 +703,10 @@ impl ProviderError {
             Self::PreparationCleanup { cause, cleanup } => Self::PreparationCleanup {
                 cause: Box::new(cause.for_operation(operation)),
                 cleanup,
+            },
+            Self::WithSource { error, source } => Self::WithSource {
+                error: Box::new(error.for_operation(operation)),
+                source,
             },
             unchanged @ (Self::Contract(_)
             | Self::Cleanup(_)
@@ -610,17 +744,24 @@ impl ProviderError {
             | Self::Interrupted
             | Self::Retryable(_)
             | Self::Delivery(_) => false,
+            Self::WithSource { error, .. } => error.is_clean_cancellation(),
         }
     }
 
     /// Resolve facts and text from the same cause even through nested cleanup reports.
     fn primary_diagnostic(&self) -> &Self {
         let mut cause = self.primary_cause();
-        while let Self::Cleanup(report) = cause {
-            let Some(origin) = report.origin() else {
-                break;
-            };
-            cause = origin.primary_cause();
+        loop {
+            match cause {
+                Self::Cleanup(report) => {
+                    let Some(origin) = report.origin() else {
+                        break;
+                    };
+                    cause = origin.primary_cause();
+                }
+                Self::WithSource { error, .. } => cause = error.primary_diagnostic(),
+                _ => break,
+            }
         }
         cause
     }
@@ -675,6 +816,7 @@ impl std::fmt::Display for ProviderError {
             Self::Interrupted => formatter.write_str("provider execution interrupted"),
             Self::Retryable(error) => std::fmt::Display::fmt(error, formatter),
             Self::Delivery(error) => std::fmt::Display::fmt(error, formatter),
+            Self::WithSource { error, .. } => std::fmt::Display::fmt(error, formatter),
         }
     }
 }
@@ -683,7 +825,12 @@ impl std::error::Error for ProviderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Contract(error) => Some(error),
-            Self::Failure { failure, .. } => Some(failure),
+            Self::Failure {
+                failure, source, ..
+            } => source
+                .as_ref()
+                .and_then(RetainedSources::error_source)
+                .or(Some(failure)),
             Self::Combined { primary, .. } => Some(primary.as_ref()),
             Self::Cleanup(error) => Some(error.as_ref()),
             Self::Unsupported(error) => Some(error),
@@ -694,6 +841,7 @@ impl std::error::Error for ProviderError {
             Self::PreparationCleanup { cause, .. } => Some(cause.as_ref()),
             Self::Retryable(error) => Some(error.as_ref()),
             Self::Delivery(error) => Some(error),
+            Self::WithSource { source, .. } => source.error_source(),
             Self::NotConsumed | Self::MutationUnconfirmed | Self::Cancelled | Self::Interrupted => {
                 None
             }

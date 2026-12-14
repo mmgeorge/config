@@ -58,9 +58,11 @@ pub struct DiffViewRequest {
 }
 
 /// Control failures leave both requested and committed state unchanged.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DiffViewError {
+    #[error("unsupported diff presentation")]
     UnsupportedPresentation,
+    #[error("diff view generation exhausted")]
     GenerationExhausted,
 }
 

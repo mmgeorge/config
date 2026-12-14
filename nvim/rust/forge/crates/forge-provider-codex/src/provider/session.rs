@@ -92,7 +92,9 @@ pub(super) fn resolve_native_model(
         .map(|model| {
             Ok(forge_provider_api::ResolvedModel {
                 model_id: forge_provider_api::ModelId::new(model)
-                    .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?,
+                    .map_err(|source| {
+                        failure(operation, ProviderFailureKind::Protocol).with_source(source)
+                    })?,
                 observed_at_ms: now_ms(),
             })
         })
@@ -107,6 +109,7 @@ pub(super) struct ActiveExecution {
     pub(super) request: Arc<PromptRequest>,
     pub(super) cancel: mpsc::UnboundedSender<()>,
     pub(super) task: Option<Arc<forge_provider_runtime::turn_runner::RetainedTurn>>,
+    pub(super) cleanup_errors: Arc<Mutex<Vec<ProviderError>>>,
 }
 
 pub(super) struct AdmittingInput {

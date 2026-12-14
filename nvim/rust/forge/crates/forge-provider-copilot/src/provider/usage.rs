@@ -51,16 +51,14 @@ impl CopilotProvider {
                 .await?;
                 let metrics = reply
                     .map_err(|error| {
-                        crate::error::sdk_failure(operation, ProviderFailureKind::Runtime, &error)
+                        crate::error::sdk_failure(operation, ProviderFailureKind::Runtime, error)
                     })?
-                    .map_err(|_| native_failure(operation, ProviderFailureKind::Runtime))?;
+                    .map_err(|error| {
+                        native_failure(operation, ProviderFailureKind::Runtime).with_source(error)
+                    })?;
                 let mut breakdown = crate::usage::breakdown(metrics);
-                if include_token_credits {
-                    match crate::usage::token_credits(&client.inner, id).await {
-                        Ok(split) => breakdown.token_credits = split,
-                        Err(_) => {}
-                    }
-                }
+                if include_token_credits
+                    && let Ok(split) = crate::usage::token_credits(&client.inner, id).await { breakdown.token_credits = split }
                 Ok(Some(breakdown))
             },
         )

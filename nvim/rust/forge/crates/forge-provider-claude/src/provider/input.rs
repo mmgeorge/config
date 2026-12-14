@@ -68,7 +68,7 @@ pub(super) async fn deliver_input(
             _ = turn.cancellation.cancelled() => {
                 tokio::time::timeout(INTERRUPT_GRACE, acknowledged)
                     .await
-                    .map_err(|_| unanswered_interrupt())??
+                    .map_err(|error| unanswered_interrupt().with_source(error))??
             }
         };
         if let Some(receipt) = receipt {
@@ -76,14 +76,17 @@ pub(super) async fn deliver_input(
                 .clone()
                 .record_accepted(accepted)
                 .await
-                .map_err(|error| match error {
-                    ProviderError::Failure { failure, message } => ProviderError::from_failure(
-                        failure
-                            .for_operation(operation)
-                            .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain),
-                        message,
-                    ),
-                    error => ProviderError::Combined {
+                .map_err(|error| match &error {
+                    ProviderError::Failure { failure, message, .. } => {
+                        ProviderError::from_failure(
+                            failure
+                                .for_operation(operation)
+                                .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain),
+                            message.clone(),
+                        )
+                        .with_source(error)
+                    }
+                    _ => ProviderError::Combined {
                         primary: Box::new(
                             ProviderFailure::new(operation, ProviderFailureKind::Unknown)
                                 .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain)
@@ -138,8 +141,9 @@ fn checkpoint_token(
         submission: receipt.id().as_str(),
         version: 1,
     })
-    .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
-    forge_provider_api::RecoveryToken::new(bytes).map_err(Into::into)
+    .map_err(|error| failure(operation, ProviderFailureKind::Protocol).with_source(error))?;
+    forge_provider_api::RecoveryToken::new(bytes)
+        .map_err(|error| failure(operation, ProviderFailureKind::Rejected).with_source(error))
 }
 
 fn prompt_input(input: &forge_provider_api::PromptInput) -> String {

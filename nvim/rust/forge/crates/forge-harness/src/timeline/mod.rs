@@ -515,7 +515,7 @@ impl TimelineProjector {
             Self::retired_exchange_ids(interaction_list.iter().chain(&agent_exchange_list));
         let mut interaction_list = interaction_list;
         for exchange in &mut interaction_list {
-            restore_exchange_reports(exchange, plan_file);
+            restore_exchange_reports(exchange, plan_file)?;
         }
 
         planning::attach(
@@ -603,16 +603,31 @@ impl TimelineProjector {
     }
 }
 
-pub(crate) fn restore_exchange_reports(exchange: &mut Exchange, plan_file: &PlanFileStore) {
+pub(crate) fn restore_exchange_reports(
+    exchange: &mut Exchange,
+    plan_file: &PlanFileStore,
+) -> Result<()> {
+    let mut failure: Option<crate::error::HarnessError> = None;
     exchange.node_list.visit_mut(|node| {
         if let crate::exchange::ExchangeNode::ImplementationReport {
             reference, report, ..
         } = node
         {
-            // The reference remains renderable if historical report storage is unavailable.
-            *report = plan_file.implementation_report(reference).ok();
+            match plan_file.implementation_report(reference) {
+                Ok(loaded) => *report = Some(loaded),
+                Err(error) => {
+                    failure = Some(match failure.take() {
+                        Some(primary) => primary.with_secondary(error),
+                        None => error,
+                    });
+                }
+            }
         }
     });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Match a catalog run to metadata retained by that run or its independent child session.

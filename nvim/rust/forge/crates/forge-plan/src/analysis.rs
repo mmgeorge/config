@@ -68,7 +68,7 @@ impl SourceProvider for PlanAnalysisCache {
         let version = input
             .version
             .clone()
-            .map_err(|error| SyntaxError::Language(error.to_string()))?;
+            .map_err(SyntaxError::from)?;
         if let Some(runtime) = &self.runtime {
             return runtime.parse_inline(version, language, &budget);
         }
@@ -264,7 +264,7 @@ pub(crate) fn indexed(path: &str, text: &str) -> Result<Arc<Indexed>> {
     let mut timing = DeclarationIndexTiming::default();
     project(path, text, |analysis| analysis.indexed(&mut timing))
         .map(|pair| pair.0)
-        .map_err(|error| crate::error::rejected!("{path}: {error:?}"))
+        .map_err(|error| error.context(format!("index {path}")))
 }
 
 pub fn index(path: &str, text: &str) -> Result<Arc<DeclarationIndex>> {
@@ -281,7 +281,7 @@ pub(crate) fn formatted(path: &str, source: &str, width: usize) -> Result<String
         analysis.formatted(width)
     })
     .map(|pair| (*pair.0).clone())
-    .map_err(|error| crate::error::rejected!("format captured declarations for {path}: {error}"))
+    .map_err(|error| error.context(format!("format captured declarations for {path}")))
 }
 
 pub(crate) fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract>> {
@@ -332,7 +332,7 @@ fn project<T>(
 ) -> Result<(Arc<T>, bool)> {
     let result = DeclarationAnalysis::for_input(path, text).and_then(|analysis| build(&analysis));
     super::resolution_deadline::ResolutionDeadline::check()?;
-    result.map_err(|error| crate::error::rejected!("{error:?}"))
+    result.map_err(Into::into)
 }
 /// Resident plan entries across live session controllers.
 #[derive(Default, serde::Serialize)]

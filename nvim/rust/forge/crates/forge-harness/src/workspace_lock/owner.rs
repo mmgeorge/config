@@ -31,7 +31,7 @@ impl From<RepositoryAccess> for SourceLock {
 
 /// Preserve admission failures independently of their presentation in a tool response.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RepositoryAccessError {
+pub enum RepositoryAccessError {
     #[error("{0}")]
     Journal(#[from] JournalError),
     #[error("repository_busy: workspace check reservation is unavailable for {}; another operation owns access", .0.display())]
@@ -147,7 +147,7 @@ impl RepositoryReservation {
         source_lock: SourceLock,
     ) -> Result<Self, RepositoryAccessError> {
         let state =
-            crate::storage::state::StateLease::open(root).map_err(RepositoryAccessError::State)?;
+            crate::storage::state::StateLease::open(root).map_err(|error| RepositoryAccessError::State(error.into()))?;
         let workspace = Arc::new(canonical_workspace(workspace)?);
         let identity = workspace
             .to_str()
@@ -215,8 +215,8 @@ impl Drop for RepositoryReservation {
             if let Some(level) = state.levels.iter_mut().find(|level| level.id == self.id) {
                 level.live = false;
             }
-            if state.levels.first().is_some_and(|level| !level.live) {
-                if self.core.journal().collecting().is_err() {
+            if state.levels.first().is_some_and(|level| !level.live)
+                && self.core.journal().collecting().is_err() {
                     tracing::error!(
                         target: "forge::record",
                         event_name = "repository.reservation.drop.failed",
@@ -224,7 +224,6 @@ impl Drop for RepositoryReservation {
                         operation_id = %self.id,
                     );
                 }
-            }
             state.collect_retired();
         }
     }
@@ -654,7 +653,7 @@ fn reset_preflight_at(directory: &Path) -> crate::error::Result<Vec<PathBuf>> {
         let key = path
             .file_stem()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| crate::error::HarnessError::Rejected(format!("invalid retired repository identity")))?;
+            .ok_or_else(|| crate::error::HarnessError::Rejected("invalid retired repository identity".to_owned()))?;
         let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
         gate.try_lock().map_err(|error| {
             crate::error::HarnessError::Rejected(format!(
@@ -678,11 +677,11 @@ fn reset_preflight_at(directory: &Path) -> crate::error::Result<Vec<PathBuf>> {
 pub(crate) fn clear_retired(path: &Path) -> crate::error::Result<()> {
     let directory = path
         .parent()
-        .ok_or_else(|| crate::error::HarnessError::Rejected(format!("retired journal has no parent")))?;
+        .ok_or_else(|| crate::error::HarnessError::Rejected("retired journal has no parent".to_owned()))?;
     let key = path
         .file_stem()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| crate::error::HarnessError::Rejected(format!("invalid retired repository identity")))?;
+        .ok_or_else(|| crate::error::HarnessError::Rejected("invalid retired repository identity".to_owned()))?;
     let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
     gate.try_lock()?;
     let source = lock_file(&directory.join(format!("{key}.lock")))?;
@@ -703,7 +702,7 @@ pub(crate) fn clear_version(version: &Path) -> crate::error::Result<RepositoryCl
         let key = path
             .file_stem()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| crate::error::HarnessError::Rejected(format!("invalid repository operation directory")))?;
+            .ok_or_else(|| crate::error::HarnessError::Rejected("invalid repository operation directory".to_owned()))?;
         let gate = lock_file(&shared.join(format!("{key}.admission.lock")))?;
         gate.try_lock()?;
         let source = lock_file(&shared.join(format!("{key}.lock")))?;

@@ -48,7 +48,6 @@ fn live_host_failure(error: &crate::error::HarnessError) -> ProviderError {
 
 pub(crate) struct LiveHostState {
     scope: crate::provider::InvocationScope,
-    call_id: forge_provider_api::control::ToolCallId,
     batch: crate::provider::HostEffectBatch,
     reply: Option<
         tokio::sync::oneshot::Sender<Result<crate::provider::LiveHostCommit, ProviderError>>,
@@ -131,7 +130,6 @@ impl HarnessBroker {
             };
             transaction.live_host = Some(LiveHostState {
                 scope: request.scope,
-                call_id: request.call_id,
                 batch: request.batch,
                 reply: Some(request.reply),
                 committed: true,
@@ -237,7 +235,6 @@ impl HarnessBroker {
             Ok((job, plan, permit, id)) => {
                 transaction.live_host = Some(LiveHostState {
                     scope: request.scope,
-                    call_id: request.call_id,
                     batch: request.batch,
                     reply: Some(request.reply),
                     committed: false,
@@ -326,7 +323,7 @@ impl HarnessBroker {
             let status = self.live_interaction_status(Some(interaction))?;
             self.presentation
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
                 .publish_plan_submission(
                     interaction,
                     projection.source_start,

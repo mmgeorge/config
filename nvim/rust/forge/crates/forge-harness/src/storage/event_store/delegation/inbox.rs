@@ -42,7 +42,7 @@ impl SqliteStore {
         agent: &Agent,
         task_id: &str,
     ) -> Result<()> {
-        inbox::start(&mut self.connection, &agent.id, task_id)
+        inbox::start(&mut self.connection, &agent.id, task_id).map_err(crate::HarnessError::from)
     }
 
     /// Save live evidence alongside admission and retire only an acknowledged input.

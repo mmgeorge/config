@@ -80,7 +80,7 @@ pub(super) async fn execute(
     }
     selection
         .path_replace(path.to_string_lossy().into_owned())
-        .map_err(MutationError::Service)?;
+        .map_err(|error| MutationError::Service(error.into()))?;
     match &mut request {
         Request::Symbol { target, .. } => {
             if let Some(path) = target.path_mut() {

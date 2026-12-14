@@ -109,11 +109,11 @@ impl AcpProvider {
         match acceptance.await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Err(failure(
-                    ProviderOperation::TurnSteer,
-                    ProviderFailureKind::Transport,
-                ));
+            Err(source) => {
+                return Err(
+                    failure(ProviderOperation::TurnSteer, ProviderFailureKind::Transport)
+                        .with_source(source),
+                );
             }
         }
         Ok(match covered {

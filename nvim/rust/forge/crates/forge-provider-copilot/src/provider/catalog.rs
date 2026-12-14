@@ -50,9 +50,11 @@ impl CopilotProvider {
             )
         )
         .await
-        .map_err(|_| native_failure(operation, ProviderFailureKind::Timeout))?
         .map_err(|error| {
-            crate::error::sdk_failure(operation, ProviderFailureKind::Transport, &error)
+            native_failure(operation, ProviderFailureKind::Timeout).with_source(error)
+        })?
+        .map_err(|error| {
+            crate::error::sdk_failure(operation, ProviderFailureKind::Transport, error)
         })?
         .sources;
         Ok(crate::workspace_config::catalog(&workspace, sources))

@@ -5,7 +5,7 @@ pub(crate) fn has_admitted_input(queue: &SessionInputQueue, id: &str) -> Result<
     Ok(queue
         .state
         .lock()
-        .map_err(|_| crate::error::HarnessError::Rejected(format!("input queue lock poisoned")))?
+        .map_err(|_| crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned()))?
         .submitted
         .contains(id))
 }

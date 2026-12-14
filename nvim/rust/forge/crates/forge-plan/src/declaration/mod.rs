@@ -751,7 +751,8 @@ impl DeclarationResolver {
 
     /// Resolve the exact signature token selected in saved declaration coordinates.
     pub fn at(&mut self, path: &str, line: u32, column: u32) -> DeclarationResolution {
-        let result = (|| {
+        
+        (|| {
             let absolute = normalize(&self.workspace.join(path));
             let Some(file) = self.file.get(&absolute).cloned() else {
                 return unverified("this file has no Rust or TypeScript declaration index");
@@ -830,8 +831,7 @@ impl DeclarationResolver {
                 };
             }
             unverified("cursor is not on a declaration type or import")
-        })();
-        result
+        })()
     }
     /// Release redundant original text from indexed declaration snapshots.
     pub fn discard_snapshot_originals(&mut self) {

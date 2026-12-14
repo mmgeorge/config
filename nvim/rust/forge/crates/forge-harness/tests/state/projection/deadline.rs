@@ -22,7 +22,7 @@ async fn submission_handoff_preserves_the_remaining_budget() -> Result<()> {
     ));
     assert!(matches!(
         deadline.remaining().unwrap_err().kind(),
-        forge_harness::HarnessError::ResolutionTimeout(_)
+        forge_plan::PlanError::Timeout(_)
     ));
     Ok(())
 }

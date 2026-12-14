@@ -551,7 +551,7 @@ impl ClaudeConversation {
         self.request::<serde::de::IgnoredAny>(operation, request)
             .await?
             .map(|_| ())
-            .map_err(|_| failure(operation, ProviderFailureKind::Protocol))
+            .map_err(|error| failure(operation, ProviderFailureKind::Protocol).with_source(error))
     }
 
     /// Interrupt the running turn and discard input queued behind it.
@@ -627,7 +627,7 @@ impl ClaudeConversation {
             )),
             result = async {
                 let reply = self.request::<Accounting>(OPERATION, OutboundControl::GetContextUsage {}).await?
-                    .map_err(|_| failure(OPERATION, ProviderFailureKind::Protocol))?;
+                    .map_err(|error| failure(OPERATION, ProviderFailureKind::Protocol).with_source(error))?;
                 decode_context_breakdown(reply, &self.workspace().await)
             } => result,
         }
@@ -886,19 +886,37 @@ async fn launch(
     let initialized = match initialized {
         Ok(initialized) => initialized,
         Err(error) => {
-            let _ = transport.shutdown().await;
+            let cause = initialization_failure(error, frames.startup_refusal());
+            let cleanup = transport.shutdown().await;
             // The reader delivers every frame before it reports the closed output, so a reason
             // the CLI printed before it exited is already recorded. The host log keeps an event's
             // `error` text, and the explanation carries it to the user.
-            return Err(initialization_failure(error, frames.startup_refusal()));
+            return Err(match cleanup {
+                Ok(()) => cause,
+                Err(cleanup) => ProviderError::Combined {
+                    primary: Box::new(cause),
+                    secondary: vec![cleanup],
+                },
+            });
         }
     };
-    let initialized: InitializeResponse = initialized.map_err(|_| {
-        failure(
-            ProviderOperation::ThreadOpen,
-            ProviderFailureKind::Initialization,
-        )
-    })?;
+    let initialized: InitializeResponse = match initialized {
+        Ok(initialized) => initialized,
+        Err(error) => {
+            let cause = failure(
+                ProviderOperation::ThreadOpen,
+                ProviderFailureKind::Initialization,
+            )
+            .with_source(error);
+            return Err(match transport.shutdown().await {
+                Ok(()) => cause,
+                Err(cleanup) => ProviderError::Combined {
+                    primary: Box::new(cause),
+                    secondary: vec![cleanup],
+                },
+            });
+        }
+    };
     if let Err(error) = crate::process::runtime_requirement(launcher.executable())
         .validate(initialized.claude_code_version.as_deref())
     {
@@ -915,11 +933,17 @@ async fn launch(
     // The reader marks the transport closed before it reports the exit, so an exit that raced the
     // line above and went unreported is still visible here.
     if transport.is_closed() {
-        let _ = transport.shutdown().await;
-        return Err(initialization_failure(
+        let cause = initialization_failure(
             TransportFailure::Closed,
             frames.startup_refusal(),
-        ));
+        );
+        return Err(match transport.shutdown().await {
+            Ok(()) => cause,
+            Err(cleanup) => ProviderError::Combined {
+                primary: Box::new(cause),
+                secondary: vec![cleanup],
+            },
+        });
     }
     Ok(LiveProcess {
         usage,
@@ -1342,7 +1366,7 @@ pub(crate) async fn wait_command(
         .wait_for(|state| reached(*state))
         .await
         .map(|state| *state)
-        .map_err(|_| failure(operation, ProviderFailureKind::Transport))
+        .map_err(|error| failure(operation, ProviderFailureKind::Transport).with_source(error))
 }
 
 fn launch_spec(
@@ -1366,13 +1390,13 @@ fn launch_spec(
     let config = serde_json::to_string(&Config {
         mcp_servers: servers,
     })
-    .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
+    .map_err(|error| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol).with_source(error))?;
     // Selected servers can carry credentials; only the built-in host server may stay inline.
     let mcp_config = match &options.plugin_dir {
         Some(profile) => {
             let path = profile.join("forge-mcp-config.json");
-            std::fs::write(&path, config).map_err(|_| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime)
+            std::fs::write(&path, config).map_err(|error| {
+                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime).with_source(error)
             })?;
             McpConfig::File(path)
         }
@@ -1485,8 +1509,8 @@ pub(crate) fn transport_error(
     operation: ProviderOperation,
     error: TransportFailure,
 ) -> ProviderError {
-    let (kind, disposition, message) = match error {
-        TransportFailure::Encode => return failure(operation, ProviderFailureKind::Protocol),
+    let (kind, disposition, message) = match &error {
+        TransportFailure::Encode(_) => (ProviderFailureKind::Protocol, FailureDisposition::Unchanged, None),
         TransportFailure::Rejected { code, message, .. } => (
             match code.as_deref() {
                 Some("not_found") => ProviderFailureKind::SessionMissing,
@@ -1494,14 +1518,17 @@ pub(crate) fn transport_error(
                 _ => ProviderFailureKind::Rejected,
             },
             FailureDisposition::Unchanged,
-            Some(message),
+            Some(message.clone()),
         ),
         TransportFailure::Decode(_) => (
             ProviderFailureKind::Protocol,
             FailureDisposition::Uncertain,
             None,
         ),
-        TransportFailure::Closed | TransportFailure::Write => (
+        TransportFailure::Closed
+        | TransportFailure::Write(_)
+        | TransportFailure::Read(_)
+        | TransportFailure::Waiter(_) => (
             ProviderFailureKind::Transport,
             FailureDisposition::Uncertain,
             None,
@@ -1511,18 +1538,22 @@ pub(crate) fn transport_error(
         ProviderFailure::new(operation, kind).at_phase(ProviderPhase::Observation, disposition),
         message,
     )
+    .with_source(error)
 }
 
 /// Prefer the CLI's startup result over a rejection of the initialize control.
 fn initialization_failure(error: TransportFailure, refusal: Option<String>) -> ProviderError {
-    let (kind, message) = match error {
+    let (kind, message) = match &error {
         TransportFailure::Rejected { message, .. } => {
-            (ProviderFailureKind::Initialization, Some(message))
+            (ProviderFailureKind::Initialization, Some(message.clone()))
         }
-        TransportFailure::Closed | TransportFailure::Write => {
+        TransportFailure::Closed
+        | TransportFailure::Write(_)
+        | TransportFailure::Read(_)
+        | TransportFailure::Waiter(_) => {
             (ProviderFailureKind::Initialization, None)
         }
-        TransportFailure::Decode(_) | TransportFailure::Encode => {
+        TransportFailure::Decode(_) | TransportFailure::Encode(_) => {
             (ProviderFailureKind::Protocol, None)
         }
     };
@@ -1531,7 +1562,7 @@ fn initialization_failure(error: TransportFailure, refusal: Option<String>) -> P
             .at_phase(ProviderPhase::Preparation, FailureDisposition::Unchanged),
         refusal.or(message),
     );
-    cause
+    cause.with_source(error)
 }
 
 #[cfg(test)]
@@ -1546,7 +1577,14 @@ mod startup_diagnostic_tests {
             code: Some("restricted_by_org".into()),
             message: "policy Ω".into(),
         };
-        let startup = initialization_failure(rejection.clone(), Some("startup refusal".into()));
+        let startup = initialization_failure(
+            TransportFailure::Rejected {
+                subtype: "set_model",
+                code: Some("restricted_by_org".into()),
+                message: "policy Ω".into(),
+            },
+            Some("startup refusal".into()),
+        );
         assert_eq!(startup.message(), Some("startup refusal"));
         assert!(failed_initialization(&startup));
         let control = transport_error(ProviderOperation::ThreadConfigure, rejection);
@@ -1556,10 +1594,21 @@ mod startup_diagnostic_tests {
         assert_eq!(failure.disposition(), FailureDisposition::Unchanged);
         let decode = transport_error(
             ProviderOperation::ThreadConfigure,
-            TransportFailure::Decode("payload-marker".into()),
+            TransportFailure::Decode(std::sync::Arc::new(
+                super::super::wire::stdout::FrameDecodeError::NotJson(
+                    serde_json::from_str::<serde_json::Value>("not-json").unwrap_err(),
+                ),
+            )),
         );
         assert_eq!(decode.message(), None);
         assert!(!decode.to_string().contains("payload-marker"));
+        let mut cause = std::error::Error::source(&decode);
+        let mut found_frame_error = false;
+        while let Some(error) = cause {
+            found_frame_error |= error.is::<super::super::wire::stdout::FrameDecodeError>();
+            cause = error.source();
+        }
+        assert!(found_frame_error);
     }
 }
 

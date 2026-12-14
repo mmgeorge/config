@@ -123,7 +123,10 @@ impl AcpProvider {
         }
         context.check_admission(ProviderOperation::ThreadOpen)?;
         let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown))?;
+            .map_err(|source| {
+                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown)
+                    .with_source(source)
+            })?;
         let scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
         };
@@ -180,8 +183,9 @@ impl AcpProvider {
             }
         };
         let session_id: forge_provider_api::ProviderSessionId =
-            conversation.id().to_owned().try_into().map_err(|_| {
+            conversation.id().to_owned().try_into().map_err(|source| {
                 failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
+                    .with_source(source)
             })?;
         let conflict = {
             let mut reservations = self.history_reservations.lock().await;

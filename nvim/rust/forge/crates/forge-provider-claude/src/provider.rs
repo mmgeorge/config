@@ -196,11 +196,16 @@ impl ClaudeBinding {
         }
         match self.state.ensure_admission(operation) {
             Ok(()) => Ok(()),
-            Err(ProviderError::Failure { failure, message }) => Err(ProviderError::from_failure(
-                failure.at_phase(ProviderPhase::Observation, failure.disposition()),
-                message,
-            )),
-            Err(error) => Err(error),
+            Err(error) => match &error {
+                ProviderError::Failure { failure, message, .. } => {
+                    let classified = ProviderError::from_failure(
+                        failure.at_phase(ProviderPhase::Observation, failure.disposition()),
+                        message.clone(),
+                    );
+                    Err(classified.with_source(error))
+                }
+                _ => Err(error),
+            },
         }
     }
 

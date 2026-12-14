@@ -75,7 +75,7 @@ impl InputJournal {
                 }
                 Ok(())
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 
     /// Save authored inputs while keeping the live queue on its session owner.
@@ -196,7 +196,7 @@ impl InputJournal {
                         &self.session_id,
                         id,
                         outcome,
-                    )?);
+                    ).map_err(crate::HarnessError::from)?);
                 }
                 Ok(None)
             },

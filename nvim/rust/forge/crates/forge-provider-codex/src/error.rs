@@ -36,6 +36,8 @@ pub(crate) enum CodexError {
     ReservePort(#[source] std::io::Error),
     #[error("Codex provider launch command is empty")]
     EmptyCommand,
+    #[error("Codex protocol invariant failed: {0}")]
+    ProtocolInvariant(&'static str),
     #[error("owned Codex app-server has no native child")]
     MissingChild,
     #[error("owned Codex app-server has no stderr pipe")]
@@ -56,6 +58,14 @@ pub(crate) enum CodexError {
     ProposalTargets(String),
     #[error(transparent)]
     CommandAnalysis(#[from] forge_provider_api::permissions::CommandAnalysisError),
+    #[error("Codex command approval input is malformed: {classification}")]
+    CommandInput {
+        classification: forge_provider_api::permissions::CommandAnalysisError,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error(transparent)]
+    PermissionInput(#[from] forge_provider_runtime::permission_input::PermissionInputError),
 }
 
 /// Normalize a Codex transport failure at its requested operation boundary.
@@ -63,12 +73,16 @@ pub(crate) enum CodexError {
 /// A connection this side released is the expected end of every binding's reader; its waiters
 /// still fail.
 pub(crate) fn codex(error: CodexConnectionError, operation: ProviderOperation) -> ProviderError {
-    let kind = match error {
-        CodexConnectionError::Overflow => {
-            return ProviderError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::Overflow,
-            );
-        }
+    if matches!(&error, CodexConnectionError::Overflow) {
+        return ProviderError::Observation(
+            forge_provider_api::lifecycle::ObservationFailure::Overflow.with_cause(
+                "Codex native event queue overflowed",
+                error,
+            ),
+        );
+    }
+    let kind = match &error {
+        CodexConnectionError::Overflow => unreachable!("overflow returned above"),
         CodexConnectionError::Encoding(_) => ProviderFailureKind::Protocol,
         CodexConnectionError::Transport { .. }
         | CodexConnectionError::Closed(_)
@@ -78,14 +92,15 @@ pub(crate) fn codex(error: CodexConnectionError, operation: ProviderOperation) -
         forge_provider_api::ProviderPhase::Observation,
         forge_provider_api::FailureDisposition::Uncertain,
     ))
+    .with_source(error)
 }
 
 /// Preserve launch and cancellation evidence when normalizing connection failures.
 pub(crate) fn connection_failure(operation: ProviderOperation, error: CodexError) -> ProviderError {
     match error {
         CodexError::Provider(error) => error.for_operation(operation),
-        CodexError::Connection(_) => failure(operation, ProviderFailureKind::Transport),
-        _ => failure(operation, ProviderFailureKind::Transport),
+        CodexError::Connection(error) => codex(error, operation),
+        error => failure(operation, ProviderFailureKind::Transport).with_source(error),
     }
 }
 
@@ -95,7 +110,7 @@ pub(crate) fn shutdown_runtime_failure(
     operation: ProviderOperation,
     kind: ProviderFailureKind,
 ) -> ProviderError {
-    let reason = match error {
+    let reason = match &error {
         CodexError::TerminateServer(source) => {
             format!("terminate the owned Codex app-server: {}", source.kind())
         }
@@ -116,6 +131,7 @@ pub(crate) fn shutdown_runtime_failure(
             ),
         Some(reason),
     )
+    .with_source(error)
 }
 
 pub(crate) fn combine_errors(mut errors: Vec<ProviderError>) -> Result<(), ProviderError> {

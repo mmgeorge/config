@@ -255,7 +255,7 @@ impl StatusDocument {
         let (current, action) = self
             .action
             .as_ref()
-            .ok_or_else(|| crate::error::HarnessError::Rejected(format!("status is not actionable")))?;
+            .ok_or_else(|| crate::error::HarnessError::Rejected("status is not actionable".to_owned()))?;
         ensure!(current == target, "status action changed");
         Ok(action.clone())
     }

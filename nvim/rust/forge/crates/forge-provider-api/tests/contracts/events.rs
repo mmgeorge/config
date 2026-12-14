@@ -381,10 +381,26 @@ async fn unavailable_preserves_accepted_output_and_first_failure() {
             ..
         }
     ));
-    assert!(matches!(
-        stream.recv().await,
-        Err(EventDeliveryError::Observation(
-            forge_provider_api::ObservationFailure::Disconnected
-        ))
-    ));
+    let Err(EventDeliveryError::Observation(failure)) = stream.recv().await else {
+        panic!("the retained stream failure was not delivered");
+    };
+    assert_eq!(
+        failure.kind(),
+        forge_provider_api::ObservationFailureKind::Disconnected
+    );
+}
+
+/// Preserve the transport source while keeping its diagnostic and debug forms safe.
+#[test]
+fn event_transport_error_retains_source_without_rendering_it() {
+    use std::error::Error;
+
+    let error = EventDeliveryError::transport(std::io::Error::other("private transport detail"));
+    assert_eq!(error.to_string(), "invalid provider event transport data");
+    assert!(!format!("{error:?}").contains("private transport detail"));
+    assert!(error
+        .source()
+        .unwrap()
+        .downcast_ref::<std::io::Error>()
+        .is_some());
 }

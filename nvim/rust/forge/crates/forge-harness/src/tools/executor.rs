@@ -169,7 +169,7 @@ impl ControlToolExecutor {
     /// refusal says what changed and to end the turn. Other authority failures, such as a
     /// cleared task, keep their own error.
     fn name_replacement(&self, error: crate::error::HarnessError) -> crate::error::HarnessError {
-        if error.is::<crate::task::StaleTask>()
+        if matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
             && let (Some(controller), Some(permit)) = (&self.task_controller, &self.task_permit)
             && let Err(replaced) = super::invocation::TaskReplaced::check(controller, permit)
         {
@@ -343,7 +343,7 @@ mod test {
         // scope check after the replacement, so it is refused by the replacement's name.
         assert!(running.is::<crate::task::StaleTask>(), "{running}");
         assert!(
-            queued.is::<crate::tools::invocation::TaskReplaced>(),
+            queued.chain().any(|cause| cause.is::<crate::tools::invocation::TaskReplaced>()),
             "{queued}"
         );
         assert_eq!(
@@ -353,7 +353,7 @@ mod test {
         // A call admitted after it is refused by name, as an ordinary tool answer the turn survives.
         let refused = executor.execute(decoded.clone()).await.unwrap_err();
         assert!(
-            refused.is::<crate::tools::invocation::TaskReplaced>()
+            refused.chain().any(|cause| cause.is::<crate::tools::invocation::TaskReplaced>())
                 && refused.to_string().contains("the goal \"Replacement\""),
             "{refused}"
         );

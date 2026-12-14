@@ -8,6 +8,18 @@ fn compiled(source: &str) -> CompiledPermissionDocument {
     CompiledPermissionDocument::compile(parse_permission_document(source).unwrap(), "D:/repo")
 }
 
+/// An unreadable denial must not fall through to a permissive wildcard.
+#[test]
+fn invalid_permission_pattern_preserves_token_error() {
+    use forge_permissions::matcher::PermissionEvaluationError;
+    use forge_shell::command::CommandTokenError;
+    let rules = compiled(r#"{"permission":{"bash":{"*":"allow","git 'push":"deny"}}}"#);
+    assert!(matches!(
+        rules.evaluate(&command_request("git push", CommandShell::Zsh)),
+        Err(PermissionEvaluationError::Pattern(CommandTokenError::AmbiguousQuoting))
+    ));
+}
+
 /// Constrain exact approvals without changing the meaning of older prefix rules.
 #[test]
 fn exact_shell_rules_match_only_the_full_invocation() {

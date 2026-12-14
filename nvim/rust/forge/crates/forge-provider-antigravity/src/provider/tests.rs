@@ -133,16 +133,23 @@ async fn close_stops_active_prompt_publication_before_waiting_for_queued_prepara
     // A force-collected transport can still leave the active prompt's delivery uncertain.
     settlement
         .complete(Err(ProviderError::Observation(
-            forge_provider_api::ObservationFailure::Disconnected,
+            forge_provider_api::ObservationFailure::new(
+                forge_provider_api::lifecycle::ObservationFailureKind::Disconnected,
+            ),
         )))
         .await;
     drop(pending);
     close.await.unwrap();
     assert!(binding.history_released.load(Ordering::Acquire));
-    assert!(matches!(
-        binding.settlement(&scope).await,
-        Err(ProviderError::Observation(
-            forge_provider_api::ObservationFailure::Disconnected,
-        ))
-    ));
+    let error = binding
+        .settlement(&scope)
+        .await
+        .expect_err("the disconnected binding rejects settlement");
+    let ProviderError::Observation(observation) = error else {
+        panic!("settlement reports observation failure");
+    };
+    assert_eq!(
+        observation.kind(),
+        forge_provider_api::lifecycle::ObservationFailureKind::Disconnected
+    );
 }

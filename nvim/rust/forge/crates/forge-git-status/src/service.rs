@@ -579,7 +579,7 @@ impl StatusService {
         let prepared = document
             .diff_view
             .request_options(view)
-            .map_err(|error| crate::error::rejected!("initial comparison controls failed: {error:?}"))?;
+            .map_err(|error| crate::StatusError::external("prepare initial comparison controls", error))?;
         ensure!(
             document.diff_view.commit(prepared),
             "initial comparison controls were superseded"
@@ -1118,7 +1118,7 @@ impl StatusService {
                         priority: WorkPriority::Visible,
                     })
                     .await
-                    .map_err(|error| crate::error::rejected!("discard analysis unavailable: {error:?}"))?;
+                    .map_err(|error| crate::StatusError::external("analyze discard selection", error))?;
                 captured.insert(id.clone(), analysis);
             }
             document = owner.lock().await;
@@ -1658,7 +1658,7 @@ impl StatusService {
                 WorkPriority::Visible,
             )
             .await
-            .map_err(|error| crate::error::rejected!("diff unavailable: {error:?}"))?;
+            .map_err(|error| crate::StatusError::external("compare Status sources", error))?;
         ensure!(
             projected.is_some() || generation == repository.generation(),
             "status body source generation changed"

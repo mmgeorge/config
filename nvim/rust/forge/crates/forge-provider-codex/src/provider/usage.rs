@@ -39,7 +39,9 @@ impl CodexProvider {
         let Some(connection) = runtime
             .connect_for_usage(&rpc)
             .await
-            .map_err(|_| failure(operation, ProviderFailureKind::Transport))?
+            .map_err(|source| {
+                failure(operation, ProviderFailureKind::Transport).with_source(source)
+            })?
         else {
             return Ok(None);
         };
@@ -61,7 +63,7 @@ impl CodexProvider {
         };
         let estimate = async {
             let Some(connection) = runtime.connect_for_usage(&rpc).await.ok().flatten() else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -82,29 +84,55 @@ impl CodexProvider {
                     .await
             };
             let reply = match estimate_budget {
-                Some(budget) => tokio::time::timeout(budget, read)
-                    .await
-                    .ok()
-                    .and_then(Result::ok),
-                None => read.await.ok(),
+                Some(budget) => match tokio::time::timeout(budget, read).await {
+                    Ok(result) => result.map(Some),
+                    Err(_) => Ok(None),
+                },
+                None => read.await.map(Some),
             };
             let cleanup = estimate_rpc.close().await;
-            match (reply, cleanup) {
-                (Some(MethodReply::Answered(reply)), Ok(())) => {
-                    let usage = reply.ok().map(|reply| reply.thread_usage);
-                    decode_codex_session_usage(usage.as_ref(), thread.as_str(), now_ms() / 1000)
-                }
-                _ => Vec::new(),
+            let amounts = match &reply {
+                Ok(Some(MethodReply::Answered(Ok(reply)))) => decode_codex_session_usage(
+                    Some(&reply.thread_usage),
+                    thread.as_str(),
+                    now_ms() / 1000,
+                ),
+                Ok(_) | Err(_) => Vec::new(),
+            };
+            match cleanup {
+                Ok(()) => Ok(amounts),
+                Err(cleanup) => Err(match reply {
+                    Err(read) => combine_primary(read, cleanup),
+                    Ok(_) => cleanup,
+                }),
             }
         };
         // Legacy rejections can arrive without an ID, so quota and estimates use separate sockets.
         let (usage, amounts) = tokio::join!(usage, estimate);
         let cleanup = inspection.close().await;
-        let mut reading = match (usage, cleanup) {
-            (Ok(reading), Ok(())) => reading,
-            (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
-            (Err(error), Err(cleanup)) => return Err(combine_primary(error, cleanup)),
+        let mut errors = Vec::new();
+        let mut reading = match usage {
+            Ok(reading) => Some(reading),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
         };
+        let amounts = match amounts {
+            Ok(amounts) => amounts,
+            Err(error) => {
+                errors.push(error);
+                Vec::new()
+            }
+        };
+        if let Err(error) = cleanup {
+            errors.push(error);
+        }
+        if !errors.is_empty() {
+            return Err(crate::error::combine_errors(errors)
+                .expect_err("usage failures were collected"));
+        }
+        let mut reading = reading.take().flatten();
         let _admission = session.admission.lock().await;
         crate::operation::check()?;
         session.check_input_admission(operation)?;
@@ -115,7 +143,9 @@ impl CodexProvider {
         if !runtime
             .owns_connection(&rpc)
             .await
-            .map_err(|_| failure(operation, ProviderFailureKind::Transport))?
+            .map_err(|source| {
+                failure(operation, ProviderFailureKind::Transport).with_source(source)
+            })?
         {
             return Ok(None);
         }
@@ -172,7 +202,10 @@ async fn read_codex_quota(
     match reply {
         MethodReply::Answered(reply) => reply
             .map(decode_codex_usage)
-            .map_err(|_| failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol)),
+            .map_err(|source| {
+                failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol)
+                    .with_source(source)
+            }),
         MethodReply::UnknownMethod | MethodReply::UsageUnavailable => Ok(None),
         MethodReply::LegacyUsageParameters | MethodReply::InvalidUsageThread => {
             Err(failure(operation, ProviderFailureKind::Protocol))

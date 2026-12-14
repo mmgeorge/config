@@ -199,7 +199,7 @@ impl CallPresentation {
             return Ok(folding);
         }
         let folding = forge_syntax::syntax::DeclarationFolding::analyze(path, &self.plain)
-            .map_err(|error| crate::error::rejected!("{error:?}"))?;
+            ?;
         Ok(self.folding.get_or_init(|| folding))
     }
 }
@@ -346,7 +346,7 @@ pub fn algorithm_reference(
             algorithm_diff_reference(change, offset as usize, column)
         }
     };
-    let Some(reference) = reference.map_err(|error| crate::error::rejected!("{error:?}"))? else {
+    let Some(reference) = reference? else {
         return Ok(None);
     };
     let functions = crate::analysis::callables(path, declarations)?;
@@ -468,7 +468,7 @@ pub fn present(path: &str, text: &str, calls: &[FunctionBody]) -> Result<Arc<Cal
 
 fn build_presentation(path: &str, text: &str, calls: &[FunctionBody]) -> Result<CallPresentation> {
     let presentation =
-        DeclarationOverview::present(path, text).map_err(|error| crate::error::rejected!("{error:?}"))?;
+        DeclarationOverview::present(path, text)?;
     let mut result = insert(path, &presentation.text, calls, true)?;
     for position in result.declaration.source.iter_mut().flatten() {
         *position = presentation
@@ -657,7 +657,7 @@ pub fn visibility<'source>(
     }
     let modes =
         forge_syntax::syntax::DeclarationVisibility::analyze_modes(path, &presentation.plain)
-            .map_err(|error| crate::error::rejected!("{error:?}"))?;
+            ?;
     let modes = modes.map(|visibility| forge_syntax::syntax::DeclarationVisibility {
         rows: presentation
             .plain_row
@@ -777,7 +777,7 @@ impl CallableDiagnostics<'_> {
 /// `plan_edit` stores text that fails with this error as written, and `plan_submit` reports the
 /// line, so a structure mistake never discards the rest of an edit.
 #[derive(Debug)]
-pub(crate) struct DeclarationStructureError {
+pub struct DeclarationStructureError {
     /// One-based line in the editable text that the agent patches.
     pub line: usize,
     pub message: String,
@@ -848,7 +848,7 @@ fn protected_declaration_lines(
     lines: &[&str],
 ) -> Result<std::collections::BTreeSet<usize>> {
     let regions = DeclarationCalls::protected_regions(path, text)
-        .map_err(|error| crate::error::rejected!("{error:?}"))?;
+        ?;
     if !lines
         .iter()
         .any(|line| matches!(line.trim(), "Algorithm" | "Change"))
@@ -895,7 +895,7 @@ fn protected_declaration_lines(
         declarations.push('\n');
     }
     Ok(DeclarationCalls::protected_regions(path, &declarations)
-        .map_err(|error| crate::error::rejected!("{error:?}"))?
+        ?
         .into_iter()
         .flatten()
         .collect())

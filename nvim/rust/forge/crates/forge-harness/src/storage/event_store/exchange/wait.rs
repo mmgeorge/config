@@ -110,7 +110,7 @@ impl SqliteStore {
                 }
                 Ok(())
             },
-        )
+        ).map_err(crate::HarnessError::from)
     }
 }
 

@@ -82,11 +82,6 @@ pub(crate) struct ForegroundAdmission {
 }
 
 impl ForegroundAdmission {
-    /// Get the operation that currently holds the admission.
-    pub(super) fn phase(&self) -> AdmissionPhase {
-        self.phase
-    }
-
     /// Attach resolved files to this request before admission begins.
     pub(super) fn set_attachments(
         &mut self,
@@ -685,7 +680,9 @@ impl HarnessBroker {
             }
             (None, _) => &[],
         };
-        let selected = selection.resolve(&self.session, catalog)?;
+        let selected = selection
+            .resolve(&self.session, catalog)
+            .map_err(|error| crate::HarnessError::External(Box::new(error)))?;
         let visible_text = if let crate::input::InputPurpose::Question {
             question_id,
             message_kind,
@@ -1107,7 +1104,7 @@ impl HarnessBroker {
             self.data_root.clone(),
             self.permission_store
                 .read()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
+                .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
                 .open()
                 .0,
             policy.clone(),
@@ -1939,7 +1936,7 @@ impl HarnessBroker {
         if let Some(mut prior) = admission.prior_finalization.take()
             && let Err(cleanup) = self.abort_prior_finalization(&mut prior, &error)
         {
-            return error.context(format!("prior finalization cleanup failed: {}", crate::broker::display_error_chain(&cleanup)));
+            return error.with_secondary(cleanup.context("prior finalization cleanup failed"));
         }
         error
     }
@@ -2048,7 +2045,7 @@ impl HarnessBroker {
                 let presentation = self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
+                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
                 let exchange = presentation.latest_executed_root_exchange();
                 (
                     feedback.display(exchange)?,
@@ -2348,7 +2345,6 @@ impl HarnessBroker {
                 request: request.clone(),
                 engine: engine.clone(),
                 sink: provider_event_sink.clone(),
-                trace: self.trace.clone(),
                 store: self.submission_store.clone(),
                 continuation: None,
                 settlement: settlement.clone(),

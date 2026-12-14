@@ -311,7 +311,7 @@ impl ClaudeLauncher for ProcessLauncher {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         let mut child = forge_process::process::spawn_owned(command)
-            .map_err(|_| version_failure(ProviderFailureKind::Runtime))?;
+            .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?;
         // SAFETY: Taking stdout preserves the wrapped child's identity and collection ownership.
         let mut stdout = unsafe { child.try_inner_child_mut() }
             .and_then(|child| child.stdout.take())
@@ -331,21 +331,37 @@ impl ClaudeLauncher for ProcessLauncher {
         };
         let Some((status, output)) = result else {
             let collected = Box::into_pin(child.kill()).await;
-            let _ = reader.await;
-            collected.map_err(|_| version_failure(ProviderFailureKind::Runtime))?;
-            return Err(context.interrupted().await.failure(
+            let mut cleanup = Vec::new();
+            if let Err(error) = collected {
+                cleanup.push(version_failure(ProviderFailureKind::Runtime).with_source(error));
+            }
+            match reader.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => cleanup
+                    .push(version_failure(ProviderFailureKind::Runtime).with_source(error)),
+                Err(error) => cleanup
+                    .push(version_failure(ProviderFailureKind::Runtime).with_source(error)),
+            }
+            let interruption = context.interrupted().await.failure(
                 ProviderOperation::Inspect,
                 ProviderPhase::Observation,
                 FailureDisposition::Unchanged,
-            ));
+            );
+            return Err(if cleanup.is_empty() {
+                interruption
+            } else {
+                ProviderError::Combined {
+                    primary: Box::new(interruption),
+                    secondary: cleanup,
+                }
+            });
         };
         let output = output
-            .map_err(|_| version_failure(ProviderFailureKind::Runtime))?
-            .map_err(|_| version_failure(ProviderFailureKind::Runtime))?;
-        if !status
-            .map_err(|_| version_failure(ProviderFailureKind::Runtime))?
-            .success()
-        {
+            .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?
+            .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?;
+        let status = status
+            .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?;
+        if !status.success() {
             return Err(version_failure(ProviderFailureKind::Runtime));
         }
         parse_version(&output)
@@ -378,7 +394,7 @@ impl ClaudeLauncher for ProcessLauncher {
             Some(owner) => owner.spawn(command),
             None => forge_process::process::spawn_owned(command),
         }
-        .map_err(|_| launch_failure(ProviderFailureKind::Runtime))?;
+        .map_err(|error| launch_failure(ProviderFailureKind::Runtime).with_source(error))?;
         let stdin = process
             .stdin()
             .take()
@@ -398,9 +414,9 @@ impl ClaudeLauncher for ProcessLauncher {
 /// Parse `claude --version` output such as `2.1.317 (Claude Code)`.
 pub(crate) fn parse_version(output: &[u8]) -> Result<String, ProviderError> {
     let malformed = || version_failure(ProviderFailureKind::Protocol);
-    let output = std::str::from_utf8(output).map_err(|_| malformed())?;
+    let output = std::str::from_utf8(output).map_err(|error| malformed().with_source(error))?;
     let version = output.split_whitespace().next().ok_or_else(malformed)?;
-    semver::Version::parse(version).map_err(|_| malformed())?;
+    semver::Version::parse(version).map_err(|error| malformed().with_source(error))?;
     Ok(version.to_owned())
 }
 
@@ -425,5 +441,17 @@ mod tests {
             "2.1.317"
         );
         assert!(parse_version(b"not a version").is_err());
+    }
+
+    #[test]
+    fn malformed_version_retains_the_semver_error_source() {
+        let error = parse_version(b"not a version").unwrap_err();
+        let mut source = std::error::Error::source(&error);
+        let mut retained = false;
+        while let Some(error) = source {
+            retained |= error.is::<semver::Error>();
+            source = error.source();
+        }
+        assert!(retained);
     }
 }

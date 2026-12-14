@@ -26,10 +26,16 @@ impl SqliteStore {
         &self,
         root: &str,
         include_model: bool,
-        add: impl FnMut(UsageTurn<'_>) -> Result<()>,
+        mut add: impl FnMut(UsageTurn<'_>) -> Result<()>,
     ) -> Result<()> {
         self.read_snapshot(|| {
-            forge_harness_storage::usage::usage_turns(&self.connection, root, include_model, add)
+            forge_harness_storage::usage::usage_turns(
+                &self.connection,
+                root,
+                include_model,
+                |turn| add(turn).map_err(forge_harness_storage::StorageError::from),
+            )
+            .map_err(crate::HarnessError::from)
         })
     }
     /// Load the latest visible cumulative baseline once when an owner attaches or rewinds.
@@ -38,7 +44,7 @@ impl SqliteStore {
         session_id: &str,
     ) -> Result<Option<(String, Vec<ThreadUsageBaseline>)>> {
         self.read_snapshot(|| {
-            forge_harness_storage::usage::following_session_metrics(&self.connection, session_id)
+            forge_harness_storage::usage::following_session_metrics(&self.connection, session_id).map_err(crate::HarnessError::from)
         })
     }
     pub(in crate::storage) fn save_event_settled_usage(
@@ -53,6 +59,6 @@ impl SqliteStore {
             owner,
             address,
             report,
-        )
+        ).map_err(crate::HarnessError::from)
     }
 }

@@ -79,7 +79,7 @@ pub struct MessageSender {
     sender: mpsc::Sender<EncodedFrame>,
     control_sender: mpsc::Sender<EncodedFrame>,
     budget: Arc<Mutex<Budget>>,
-    failure: watch::Sender<Option<String>>,
+    failure: watch::Sender<Option<Arc<io::Error>>>,
     capacity: watch::Sender<()>,
     transfer: Arc<tokio::sync::Semaphore>,
     event_sequence: Arc<AtomicU64>,
@@ -89,7 +89,7 @@ pub struct MessageSender {
 pub struct MessageReceiver {
     receiver: mpsc::Receiver<EncodedFrame>,
     control_receiver: mpsc::Receiver<EncodedFrame>,
-    failure: watch::Receiver<Option<String>>,
+    failure: watch::Receiver<Option<Arc<io::Error>>>,
 }
 
 pub struct EncodedFrame {
@@ -117,6 +117,25 @@ pub enum FrameTrace {
 struct LimitedWriter {
     bytes: Vec<u8>,
     limit: usize,
+}
+
+#[derive(Debug)]
+struct SharedIoError(Arc<io::Error>);
+
+impl std::fmt::Display for SharedIoError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for SharedIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn shared_failure(failure: Arc<io::Error>) -> io::Error {
+    io::Error::new(failure.kind(), SharedIoError(failure))
 }
 
 pub fn channel() -> (MessageSender, MessageReceiver) {
@@ -403,10 +422,9 @@ impl MessageSender {
             .reserve_frame_wait(false, timing.as_deref_mut())
             .await?;
         let result = self.encode_and_publish(frame, message, timing, FrameTrace::default());
-        if let Err(error) = &result {
-            self.record_failure(error);
-        }
-        result.map(|_| ())
+        result
+            .map(|_| ())
+            .map_err(|error| self.record_failure(error))
     }
 
     /// Admit one ordinary frame, or return `WouldBlock` without closing the transport.
@@ -464,7 +482,7 @@ impl MessageSender {
         let mut failure = self.failure.subscribe();
         loop {
             if let Some(message) = failure.borrow().clone() {
-                return io::Error::new(io::ErrorKind::BrokenPipe, message);
+                return shared_failure(message);
             }
             if failure.changed().await.is_err() {
                 return io::Error::new(io::ErrorKind::BrokenPipe, "output failure channel closed");
@@ -483,24 +501,25 @@ impl MessageSender {
         terminal: bool,
         trace: FrameTrace,
     ) -> io::Result<()> {
-        let result = self.try_admit(message, control, terminal, trace);
-        if let Err(error) = &result
-            && error.kind() != io::ErrorKind::WouldBlock
-        {
-            self.record_failure(error);
+        match self.try_admit(message, control, terminal, trace) {
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+                Err(self.record_failure(error))
+            }
+            result => result,
         }
-        result
     }
 
     /// Publish a terminal producer failure to waiting senders and the receiver.
-    pub fn record_failure(&self, error: &io::Error) {
-        self.failure.send_if_modified(|failure| {
-            if failure.is_some() {
+    pub fn record_failure(&self, error: io::Error) -> io::Error {
+        let retained = Arc::new(error);
+        self.failure.send_if_modified(|slot| {
+            if slot.is_some() {
                 return false;
             }
-            *failure = Some(error.to_string());
+            *slot = Some(Arc::clone(&retained));
             true
         });
+        shared_failure(retained)
     }
 
     /// Wait for a lane reservation while retaining the single successful encoding.
@@ -523,10 +542,9 @@ impl MessageSender {
     ) -> io::Result<()> {
         let frame = self.reserve_frame_wait(false, None).await?;
         let result = self.encode_and_publish(frame, message, None, trace);
-        if let Err(error) = &result {
-            self.record_failure(error);
-        }
-        result.map(|_| ())
+        result
+            .map(|_| ())
+            .map_err(|error| self.record_failure(error))
     }
 
     /// Wait for a reservation before allocating the frame or running its serializer.
@@ -557,7 +575,7 @@ impl MessageSender {
     /// Reserve one queue entry before allocating its encoded contents.
     fn reserve_frame(&self, control: bool, terminal: bool) -> io::Result<EncodedFrame> {
         if let Some(failure) = self.failure.borrow().clone() {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, failure));
+            return Err(shared_failure(failure));
         }
         let limit = MAX_FRAME_BYTES;
         {
@@ -606,7 +624,7 @@ impl MessageSender {
         };
         sender
             .try_send(frame)
-            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error.to_string()))
+            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))
     }
 
     /// Encode only after queue admission succeeds, and release failed reservations by drop.
@@ -646,7 +664,7 @@ impl MessageSender {
 impl MessageReceiver {
     pub fn check(&self) -> io::Result<()> {
         match self.failure.borrow().clone() {
-            Some(failure) => Err(io::Error::new(io::ErrorKind::BrokenPipe, failure)),
+            Some(failure) => Err(shared_failure(failure)),
             None => Ok(()),
         }
     }
@@ -684,7 +702,7 @@ impl MessageReceiver {
 
     pub async fn recv(&mut self) -> io::Result<Option<EncodedFrame>> {
         if let Some(failure) = self.failure.borrow().clone() {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, failure));
+            return Err(shared_failure(failure));
         }
         if let Ok(frame) = self.control_receiver.try_recv() {
             return Ok(Some(frame));
@@ -763,6 +781,28 @@ mod tests {
     use std::cell::Cell;
     use std::future::{Future, poll_fn};
     use std::task::Poll;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("typed output cause")]
+    struct TypedOutputCause;
+
+    #[test]
+    fn failure_latch_preserves_the_original_io_error_source() {
+        let (sender, receiver) = channel();
+        let returned = sender.record_failure(io::Error::other(TypedOutputCause));
+        let received = receiver.check().unwrap_err();
+
+        for error in [&returned, &received] {
+            let mut source = std::error::Error::source(error);
+            let mut found = false;
+            while let Some(cause) = source {
+                found |= cause.is::<TypedOutputCause>() || cause.downcast_ref::<io::Error>()
+                    .and_then(io::Error::get_ref).is_some_and(|inner| inner.is::<TypedOutputCause>());
+                source = cause.source();
+            }
+            assert!(found, "the original output error source must remain inspectable");
+        }
+    }
 
     /// Simulate reservations at the private budget boundary without filling a real channel.
     #[tokio::test]

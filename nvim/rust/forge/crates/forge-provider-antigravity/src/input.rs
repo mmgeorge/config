@@ -202,13 +202,20 @@ impl AcpConnection {
                     .record_accepted(accepted_checkpoint)
                     .await
                     .map_err(|error| match error {
-                        ProviderError::Failure { failure, message } => ProviderError::from_failure(
-                            failure.for_operation(operation).at_phase(
-                                ProviderPhase::Persistence,
-                                FailureDisposition::Uncertain,
-                            ),
+                        ProviderError::Failure {
+                            failure,
                             message,
-                        ),
+                            source,
+                        } => {
+                            let error = ProviderError::from_failure(
+                                failure.for_operation(operation).at_phase(
+                                    ProviderPhase::Persistence,
+                                    FailureDisposition::Uncertain,
+                                ),
+                                message,
+                            );
+                            source.map_or(error.clone(), |source| error.with_source(source))
+                        }
                         error => ProviderError::Combined {
                             primary: Box::new(
                                 ProviderFailure::new(operation, ProviderFailureKind::Unknown)
@@ -266,7 +273,7 @@ fn checkpoint(
         submission: receipt.id().as_str(),
         version: 2,
     })
-    .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
+    .map_err(|source| failure(operation, ProviderFailureKind::Protocol).with_source(source))?;
     RecoveryToken::new(bytes).map_err(Into::into)
 }
 

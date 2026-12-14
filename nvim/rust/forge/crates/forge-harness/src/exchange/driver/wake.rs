@@ -72,7 +72,14 @@ impl ExchangeDriver {
                 self.failed_foreground_wake(env, state, step, foreground_status, closed, wake)
                     .await
             }
-            DriverWake::InternalCompleted(_) => WakeEnd::Finished,
+            DriverWake::InternalCompleted(completion) => {
+                match completion {
+                    Some(Ok((id, Err(error)))) => tracing::warn!(%id, step, %error, "internal publication failed"),
+                    Some(Err(error)) => tracing::error!(step, %error, "internal publication worker failed"),
+                    Some(Ok((_, Ok(())))) | None => {}
+                }
+                WakeEnd::Finished
+            }
             DriverWake::Event(wake) => {
                 let wake = *wake;
                 self.event_wake(env, state, step, foreground_status, closed, wake)
@@ -166,7 +173,6 @@ impl ExchangeDriver {
         let admission = self.admission(services, state, closed);
         let foreground_status = self.collection_status(state);
         let input_status = self.turn_status(state);
-        let checks_pending = state.checks_pending();
         let DriverState {
             pending,
             foreground,
@@ -297,7 +303,7 @@ impl ExchangeDriver {
                 } => DriverWake::AutomaticUpdate(update),
                 repaired = async {
                     match automatic_repair.as_mut() {
-                        Some(response) => response.await.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected(format!("automatic repair observation was lost")))),
+                        Some(response) => response.await.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected("automatic repair observation was lost".to_owned()))),
                         None => std::future::pending().await,
                     }
                 } => DriverWake::AutomaticRepair(repaired),

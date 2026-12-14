@@ -192,7 +192,7 @@ pub(crate) fn collect(
                             diff,
                         )
                         .map_err(|error| {
-                            crate::error::rejected!("statistics cache publication failed: {error:?}")
+                            crate::GitError::external("publish statistics cache", error)
                         })?;
                     timing.cache_retained += 1;
                     (counts, true)

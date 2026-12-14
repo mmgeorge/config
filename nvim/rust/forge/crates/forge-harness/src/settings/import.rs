@@ -645,15 +645,10 @@ fn document(source: &Path, content: &[u8]) -> Result<NativeDocument> {
         .extension()
         .is_some_and(|extension| extension == "toml")
     {
-        toml::from_str::<NativeDocument>(std::str::from_utf8(content)?).map_err(|error| {
-            crate::error::HarnessError::Rejected(format!(
-                "native MCP TOML is invalid at byte range {:?}",
-                error.span()
-            ))
-        })
+        Ok(toml::from_str::<NativeDocument>(std::str::from_utf8(content)?)
+            .map_err(crate::error::NativeMcpError::Toml)?)
     } else {
-        serde_json::from_slice(content)
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("native MCP source must be JSON or TOML")))
+        Ok(serde_json::from_slice(content).map_err(crate::error::NativeMcpError::Json)?)
     }
 }
 
@@ -662,4 +657,30 @@ fn variable_name(name: &str) -> bool {
         && name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_document_retains_parser_error_without_exposing_native_secrets() {
+        for (name, content) in [
+            ("servers.toml", "token = 'private-value"),
+            ("servers.json", "{\"token\": \"private-value"),
+        ] {
+            let Err(error) = document(Path::new(name), content.as_bytes()) else {
+                panic!("invalid native document was accepted");
+            };
+            assert!(error.chain().any(|cause| if name.ends_with(".toml") {
+                cause.is::<toml::de::Error>()
+            } else {
+                cause.is::<serde_json::Error>()
+            }));
+            for message in [format!("{error:#}"), format!("{error:?}")] {
+                assert!(message.contains("native MCP"));
+                assert!(!message.contains("private-value"));
+            }
+        }
+    }
 }

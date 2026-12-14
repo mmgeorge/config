@@ -499,7 +499,7 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
             .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| node.kind == forge_buffer::node::NodeKind::Thought)
             .map(|node| node.default_display)
-            .ok_or_else(|| forge_harness::HarnessError::Rejected(format!("the commentary has no thought node")))
+            .ok_or_else(|| forge_harness::HarnessError::Rejected("the commentary has no thought node".to_owned()))
     };
     assert_eq!(
         thought_display(&exchange)?,

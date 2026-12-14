@@ -10,5 +10,5 @@ pub(in crate::storage::event_store) fn retain(
         exchange,
         timeout_line,
         timeout_notice_for,
-    )
+    ).map_err(crate::HarnessError::from)
 }

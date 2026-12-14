@@ -459,7 +459,7 @@ impl ShellSession {
             .await
             .map(|_| ())
             .map_err(|error| {
-                crate::error::sdk_failure(operation, ProviderFailureKind::Runtime, &error)
+                crate::error::sdk_failure(operation, ProviderFailureKind::Runtime, error)
             });
         // The inventory is re-read even after a failed stop, so it reports what still runs.
         let refreshed = self.refresh(shell).await;
@@ -555,7 +555,7 @@ impl ShellSession {
                                 task_failures.push(crate::error::sdk_failure(
                                     ProviderOperation::ThreadClose,
                                     ProviderFailureKind::Runtime,
-                                    &error,
+                                    error,
                                 ));
                             }
                         }
@@ -651,7 +651,7 @@ impl ShellSession {
                     Err(error) => failures.push(crate::error::sdk_failure(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Transport,
-                        &error,
+                        error,
                     )),
                 }
             }
@@ -1101,7 +1101,7 @@ impl ShellSession {
             crate::error::sdk_failure(
                 ProviderOperation::TurnStart,
                 ProviderFailureKind::Transport,
-                &error,
+                error,
             )
         })?;
         value.map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
@@ -1117,7 +1117,7 @@ impl ShellSession {
         let tasks_api = shell.session.rpc().tasks();
         let tasks = tokio::select! {
             _ = shutdown.changed() => return Ok(()),
-            result = crate::transport::request::typed("session.tasks.list", tasks_api.list()) => result.map_err(|error| crate::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, &error))?,
+            result = crate::transport::request::typed("session.tasks.list", tasks_api.list()) => result.map_err(|error| crate::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, error))?,
         };
         let native = crate::task::parse_snapshot(tasks.tasks.iter().map(crate::transport::wire::fields))
             .map_err(|error| {
@@ -1188,7 +1188,7 @@ async fn open(
         return Err(crate::error::sdk_failure(
             ProviderOperation::ThreadOpen,
             ProviderFailureKind::Transport,
-            &error,
+            error,
         ));
     }
     let mut config = SessionConfig::default();
@@ -1244,7 +1244,7 @@ async fn open(
                 crate::error::sdk_failure(
                     ProviderOperation::ThreadOpen,
                     ProviderFailureKind::Initialization,
-                    &error,
+                    error,
                 )
             })?,
     );
@@ -1259,7 +1259,7 @@ async fn open(
         crate::error::sdk_failure(
             ProviderOperation::ThreadOpen,
             ProviderFailureKind::Protocol,
-            &error,
+            error,
         )
     });
     let mut subscription = session.subscribe();
@@ -1356,7 +1356,7 @@ async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderEr
             crate::error::sdk_failure(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::Transport,
-                &error,
+                error,
             )
         })?;
     crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::transport::wire::fields)).map_err(
@@ -1448,7 +1448,7 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
             failures.push(crate::error::sdk_failure(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::Runtime,
-                &error,
+                error,
             ));
         }
     }
@@ -1504,7 +1504,7 @@ async fn delete_native_history(
         Err(error) => Err(crate::error::sdk_failure(
             ProviderOperation::ThreadClose,
             ProviderFailureKind::Transport,
-            &error,
+            error,
         )),
     }
 }

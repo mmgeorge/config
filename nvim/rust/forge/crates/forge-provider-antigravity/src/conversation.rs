@@ -41,6 +41,8 @@ pub(super) enum ConfigureError {
     Provider(#[from] ProviderError),
     #[error(transparent)]
     Unsupported(#[from] forge_provider_api::capability::UnsupportedCapability),
+    #[error("ACP configuration response is invalid: {0}")]
+    Json(#[source] serde_json::Error),
     #[error("{0}")]
     InvalidSelection(&'static str),
     #[error("{0}")]
@@ -175,11 +177,10 @@ impl AcpConversation {
                 .map(str::to_owned)
                 .or_else(|| options.session_id.clone())
                 .ok_or(OpenError::MissingIdentity)?;
-            if let Some(expected) = &options.session_id {
-                if &id != expected {
+            if let Some(expected) = &options.session_id
+                && &id != expected {
                     return Err(OpenError::WrongIdentity);
                 }
-            }
             let initial_model = ModelSelection {
                 model: current_model_id(&response.catalog).map(str::to_owned),
                 reasoning: effort_option(&response.catalog)
@@ -217,10 +218,11 @@ impl AcpConversation {
                     OpenError::Connection(source) => {
                         crate::error::acp(source, ProviderOperation::ThreadOpen)
                     }
-                    OpenError::Json(_) => ProviderError::failure(
+                    OpenError::Json(source) => ProviderError::failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::Initialization,
-                    ),
+                    )
+                    .with_source(source),
                     OpenError::MissingIdentity
                     | OpenError::WrongIdentity
                     | OpenError::UnsupportedMcpTransport => ProviderError::from_failure(
@@ -474,9 +476,7 @@ impl AcpConversation {
                 crate::transport::ConfigOptionError::Connection(source) => {
                     ConfigureError::Connection(source)
                 }
-                crate::transport::ConfigOptionError::Json(source) => {
-                    ConfigureError::Protocol(source.to_string())
-                }
+                crate::transport::ConfigOptionError::Json(source) => ConfigureError::Json(source),
                 crate::transport::ConfigOptionError::InvalidOptions => ConfigureError::Protocol(
                     "ACP setter returned invalid configuration options".into(),
                 ),
@@ -662,7 +662,9 @@ pub(super) async fn initialize(
         .request_initialization(wire::Initialize::default())
         .await
         .map_err(|source| crate::error::acp(source, operation))?
-        .map_err(|_| ProviderError::failure(operation, ProviderFailureKind::Protocol))?;
+        .map_err(|source| {
+            ProviderError::failure(operation, ProviderFailureKind::Protocol).with_source(source)
+        })?;
     validate_initialization(requirement, operation, &initialized)?;
     Ok(initialized)
 }
@@ -673,7 +675,7 @@ pub(super) fn launch_failure(
     operation: ProviderOperation,
     error: AcpConnectionError,
 ) -> ProviderError {
-    let AcpConnectionError::Process { source, .. } = error else {
+    let AcpConnectionError::Process { source, .. } = &error else {
         return crate::error::acp(error, operation);
     };
     let failure = match source.kind() {
@@ -685,7 +687,7 @@ pub(super) fn launch_failure(
         provider: requirement.provider().clone(),
         runtime: requirement.runtime().to_owned(),
         failure,
-    }
+    }.with_source(error)
 }
 
 /// Preserve the native read failure alongside the saved-conversation explanation.
@@ -712,6 +714,7 @@ fn resume_failure(error: AcpConnectionError, id: &str) -> OpenError {
             native.message
         )),
     )
+    .with_source(error)
     .into()
 }
 

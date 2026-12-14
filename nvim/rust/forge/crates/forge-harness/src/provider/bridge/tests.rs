@@ -736,9 +736,8 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         let second_owner = second.owner()?;
         assert!(matches!(
             provider.thread_open(second).await,
-            Err(ProviderError::Observation(
-                forge_provider_api::ObservationFailure::OwnershipConflict
-            ))
+            Err(ProviderError::Observation(failure))
+                if failure == forge_provider_api::ObservationFailure::OwnershipConflict
         ));
         assert!(Arc::ptr_eq(
             &original,
@@ -849,7 +848,7 @@ async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> 
     )?;
     let error = bridge.turn_start(request, scope.clone()).await.unwrap_err();
     match rejection {
-        ProviderError::Failure { failure, message } => {
+        ProviderError::Failure { failure, message, .. } => {
             let cause = match error {
                 ProviderError::PreparationFailed(cause) if unconsumed => *cause,
                 error if !unconsumed => error,
@@ -1068,7 +1067,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     effect
         .reply
         .send(Ok(crate::provider::LiveHostCommit::Committed))
-        .map_err(|_| crate::error::HarnessError::Rejected(format!("callback lost its commit waiter")))?;
+        .map_err(|_| crate::error::HarnessError::Rejected("callback lost its commit waiter".to_owned()))?;
     let reply = pending.await?;
     assert_eq!(concurrent.await?.message, reply.message);
     invocation.cancel();

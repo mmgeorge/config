@@ -22,5 +22,5 @@ pub fn open(data_root: &Path) -> Result<ObjectStore> {
 
 /// Acquire the selected version before sharing its directory with checkpoint readers.
 pub fn open_version(data_root: &Path, version: u32) -> Result<ObjectStore> {
-    ObjectStore::with_lease(StateLease::open_version(data_root, version)?)
+    ObjectStore::with_lease(StateLease::open_version(data_root, version)?).map_err(Into::into)
 }

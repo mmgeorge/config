@@ -196,7 +196,7 @@ impl SqliteStore {
         &self,
         child_id: &str,
     ) -> Result<Option<forge_provider_api::forge::Handoff>> {
-        forge_harness_storage::delegation::pending_managed_handoff(&self.connection, child_id)
+        forge_harness_storage::delegation::pending_managed_handoff(&self.connection, child_id).map_err(crate::HarnessError::from)
     }
     /// Read the model controls captured for the exact follow-up at its admission.
     pub fn managed_assignment_selection(
@@ -208,13 +208,13 @@ impl SqliteStore {
             &self.connection,
             child_id,
             exchange_id,
-        )
+        ).map_err(crate::HarnessError::from)
     }
     /// Read captured managed agents and their inboxes for one root in a single snapshot.
     pub(in crate::storage) fn event_list_agents(&self, root: &str) -> Result<Vec<Agent>> {
         self.read_snapshot(|| {
             let mut agents =
-                runtime::managed_agent_headers(&self.connection, root, read_managed_agent_header)?;
+                runtime::managed_agent_headers(&self.connection, root, |root, row| read_managed_agent_header(root, row).map_err(Into::into))?;
             for agent in &mut agents {
                 agent.inbox = inbox::inbox(&self.connection, &agent.id)?;
             }
@@ -278,7 +278,7 @@ impl SqliteStore {
         session_id: &str,
         operation_id: &str,
     ) -> Result<Option<AgentTask>> {
-        self.read_snapshot(|| runtime::task_operation(&self.connection, session_id, operation_id))
+        self.read_snapshot(|| runtime::task_operation(&self.connection, session_id, operation_id).map_err(crate::HarnessError::from))
     }
 
     /// Commit terminal child rows and their prepared reports together.
@@ -309,6 +309,7 @@ impl SqliteStore {
                     &agent.id,
                     &agent.task_path,
                     task,
+                    exchange.finalization_error.as_deref(),
                     parent.map(|parent| parent.stopped),
                 )?
                 else {

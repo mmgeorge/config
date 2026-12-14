@@ -53,10 +53,29 @@ pub enum RemoteFailureKind {
 }
 
 /// Preserves remote diagnostics without interpreting a failed read as an empty page.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct RemoteFailure {
     pub kind: RemoteFailureKind,
     pub message: String,
+    /// Retain local validation and transport errors without serializing private details.
+    #[serde(skip)]
+    pub source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+}
+
+impl RemoteFailure {
+    fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        self.source = Some(std::sync::Arc::new(source));
+        self
+    }
+}
+
+impl std::fmt::Debug for RemoteFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RemoteFailure")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -71,7 +90,11 @@ impl std::fmt::Display for RemoteFailure {
     }
 }
 
-impl std::error::Error for RemoteFailure {}
+impl std::error::Error for RemoteFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// Injectable remote requests. Dropping a returned future cancels its request.
 pub trait GithubRemote: Send + Sync {
@@ -82,6 +105,7 @@ pub trait GithubRemote: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<RemoteActor, RemoteFailure>> + Send + '_>> {
         Box::pin(async {
             Err(RemoteFailure {
+                source: None,
                 kind: RemoteFailureKind::Unauthorized,
                 message: "remote does not provide authenticated actor identity".into(),
             })

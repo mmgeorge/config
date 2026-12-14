@@ -211,7 +211,7 @@ impl InspectionLease {
             .0
             .authority
             .write()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("inspection authority lock poisoned")))? = authority;
+            .map_err(|_| crate::error::HarnessError::Poisoned("inspection authority lock poisoned"))? = authority;
         Ok(())
     }
 }
@@ -281,7 +281,7 @@ impl HarnessInspectionScope {
         if let Some(authority) = self
             .authority
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("inspection authority lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("inspection authority lock poisoned"))?
             .clone()
         {
             authority.validate_scope()?;
@@ -374,7 +374,7 @@ impl HarnessInspectionScope {
             let mut pages = self
                 .pages
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("inspection snapshot lock poisoned")))?;
+                .map_err(|_| crate::error::HarnessError::Poisoned("inspection snapshot lock poisoned"))?;
             let page = pages
                 .get_mut(id)
                 .context("cursor expired or belongs to another interaction")?;
@@ -652,7 +652,7 @@ impl HarnessInspectionScope {
         let mut pages = self
             .pages
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("inspection snapshot lock poisoned")))?;
+            .map_err(|_| crate::error::HarnessError::Poisoned("inspection snapshot lock poisoned"))?;
         self.check(name)?;
         pages.insert(id, page);
         Ok(result)

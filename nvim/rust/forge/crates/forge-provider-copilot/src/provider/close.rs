@@ -1,7 +1,7 @@
 //! Retire bindings and collect their processes and resources.
 
 use forge_provider_api::{
-    SessionHistory, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    SessionHistory, ProviderError, ProviderFailureKind, ProviderOperation,
 };
 use forge_provider_api::session::BindingId;
 use forge_provider_runtime::error::failure;
@@ -22,20 +22,7 @@ impl CopilotProvider {
         }
         let pending_preparation = self.pending_inputs.fence_binding(binding);
         let Some(state) = self.bindings.lock().await.get(binding).cloned() else {
-            return crate::operation::wait(pending_preparation)
-                .await
-                .map_err(|_| {
-                    ProviderError::from(
-                        ProviderFailure::new(
-                            ProviderOperation::ThreadClose,
-                            ProviderFailureKind::Timeout,
-                        )
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::Collection,
-                            forge_provider_api::FailureDisposition::Invalidated,
-                        ),
-                    )
-                });
+            return crate::operation::wait(pending_preparation).await;
         };
         // Revoke authority before waiting for any admitted mutation or native I/O.
         state.closing.store(true, Ordering::Release);
@@ -52,17 +39,8 @@ impl CopilotProvider {
                 .await
                 .as_ref()
                 .is_some_and(|active| !active.task.is_finished()),
-            Err(_) => {
-                failures.push(ProviderError::from(
-                    ProviderFailure::new(
-                        ProviderOperation::ThreadClose,
-                        ProviderFailureKind::Timeout,
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Collection,
-                        forge_provider_api::FailureDisposition::Invalidated,
-                    ),
-                ));
+            Err(error) => {
+                failures.push(error);
                 state
                     .active
                     .lock()
@@ -82,14 +60,10 @@ impl CopilotProvider {
             let terminals = if session.client_collected() {
                 Ok(())
             } else {
-                crate::operation::wait(session.terminate_all())
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(failure(
-                            ProviderOperation::ThreadClose,
-                            ProviderFailureKind::Timeout,
-                        ))
-                    })
+                match crate::operation::wait(session.terminate_all()).await {
+                    Ok(result) => result,
+                    Err(error) => Err(error),
+                }
             };
             match terminals {
                 Ok(()) => state.terminals_collected.store(true, Ordering::Release),
@@ -111,14 +85,11 @@ impl CopilotProvider {
                         crate::error::contextual_failure(
                             ProviderOperation::ThreadClose,
                             ProviderFailureKind::Transport,
-                            &error,
+                            error,
                         )
                     }))
                 }
-                Err(_) => failures.push(failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Timeout,
-                )),
+                Err(error) => failures.push(error),
             }
         }
         if state.native_retired.load(Ordering::Acquire) {
@@ -143,35 +114,17 @@ impl CopilotProvider {
                     Ok(Err(error)) => failures.push(crate::error::sdk_failure(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Transport,
-                        &error,
+                        error,
                     )),
-                    Err(_) => failures.push(ProviderError::from(
-                        ProviderFailure::new(
-                            ProviderOperation::ThreadClose,
-                            ProviderFailureKind::Timeout,
-                        )
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::Close,
-                            forge_provider_api::FailureDisposition::Uncertain,
-                        ),
-                    )),
+                    Err(error) => failures.push(error),
                 }
             }
         }
         // Native retirement precedes this wait so an in-flight preparation RPC cannot form a close cycle.
         let preparations_collected = match crate::operation::wait(pending_preparation).await {
             Ok(()) => true,
-            Err(_) => {
-                failures.push(ProviderError::from(
-                    ProviderFailure::new(
-                        ProviderOperation::ThreadClose,
-                        ProviderFailureKind::Timeout,
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Collection,
-                        forge_provider_api::FailureDisposition::Invalidated,
-                    ),
-                ));
+            Err(error) => {
+                failures.push(error);
                 false
             }
         };
@@ -206,21 +159,17 @@ impl CopilotProvider {
             ));
         }
         if !failures.is_empty() {
-            let first = failures.remove(0);
-            let primary = state
-                .close_failure
-                .lock()
-                .await
-                .get_or_insert(first)
-                .clone();
-            return Err(if failures.is_empty() {
-                primary
-            } else {
-                ProviderError::Combined {
-                    primary: Box::new(primary),
-                    secondary: failures,
-                }
-            });
+            let mut failures = failures.into_iter();
+            let mut primary = failures.next().expect("nonempty close failures");
+            let mut close_failure = state.close_failure.lock().await;
+            if let Some(previous) = close_failure.take() {
+                primary = crate::error::combine(previous, primary);
+            }
+            for failure in failures {
+                primary = crate::error::combine(primary, failure);
+            }
+            *close_failure = Some(primary.clone());
+            return Err(primary);
         }
         if !self.generation_only {
             state.runtime.shutdown().await?;
@@ -274,7 +223,7 @@ impl CopilotProvider {
                     crate::error::contextual_failure(
                         ProviderOperation::ThreadClose,
                         ProviderFailureKind::Transport,
-                        &error,
+                        error,
                     )
                 })?;
                 self.sessions.clear_retired_temporary_slot(thread).await;

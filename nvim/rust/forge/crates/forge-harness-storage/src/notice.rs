@@ -7,7 +7,7 @@ use crate::{
     stored_state,
 };
 use crate::{Context, Result};
-use crate::ensure;\nuse crate::bail;
+use crate::{ensure, bail};
 pub use plan::{PlanReviewDetail, read_plan_review, record_amendment_row, record_plan_row};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};

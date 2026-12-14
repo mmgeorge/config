@@ -42,13 +42,12 @@ impl SessionHistory<'_> {
                 root.as_os_str().len() + preview.session_id.len(),
                 move |cancellation| {
                     cancellation.check()?;
-                    let snapshot = preview.read(&root)?;
-                    Ok(Response::success(request_id, snapshot)?)
+                    Ok(preview.read(&root).and_then(|snapshot| Ok(Response::success(request_id, snapshot)?)))
                 },
             )
             .await?
             .finish()
-            .await
+            .await?
     }
 
     /// Encode the transcript or detail on the blocking worker that holds its read snapshot.

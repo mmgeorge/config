@@ -183,9 +183,7 @@ impl HarnessBroker {
                     })();
                     self.finish_initial_checkpoint(&mut runtime, &mut staged.exchange, checkpoint)
                 } else {
-                    Err(crate::error::HarnessError::Rejected(format!(
-                        "initial checkpoint owner changed before commit"
-                    )))
+                    Err(crate::error::HarnessError::Rejected("initial checkpoint owner changed before commit".to_string()))
                 };
                 self.exchange_runtime = Some(runtime);
                 result

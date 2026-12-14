@@ -801,7 +801,7 @@ async fn pins(
             .context("model pin request requires provider")?;
         let mut store = crate::storage::model_pin::ModelPinStore::open(&data_root)?;
         if method == RuntimeMethod::ProviderModelPinList {
-            store.load(provider)
+            Ok(store.load(provider)?)
         } else {
             #[derive(Deserialize)]
             struct Pin<'a> {
@@ -809,7 +809,7 @@ async fn pins(
                 pinned: bool,
             }
             let Pin { model, pinned } = Pin::deserialize(&parameter)?;
-            store.set(provider, model, pinned)
+            Ok(store.set(provider, model, pinned)?)
         }
     })
     .await
@@ -915,14 +915,14 @@ async fn permissions(
                 .runtime
                 .permission_store
                 .write()
-                .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
+                .map_err(|_| crate::error::HarnessError::Poisoned("permission store lock poisoned"))?
                 .save(source)?;
         }
         let (path, source) = registry
             .runtime
             .permission_store
             .read()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("permission store lock poisoned"))?
             .open();
         crate::protocol::settings::PermissionDocument {
             path: path.into(),
@@ -1000,9 +1000,7 @@ async fn require_idle_source(
         return Ok(None);
     };
     let permit = controller.coordinator.execution.try_acquire().map_err(|_| {
-        crate::error::HarnessError::Rejected(format!(
-            "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
-        ))
+        crate::error::HarnessError::Rejected("cannot fork to another provider while the chat is working; wait for it to finish or stop it".to_string())
     })?;
     ensure!(
         !controller.coordinator.submissions.has_pending()?.1,

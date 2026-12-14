@@ -1,4 +1,4 @@
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, NotificationDocumentError, Result, ensure};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     block::{BufferBlock, TargetRange, TextPosition, TextRange},
@@ -387,7 +387,7 @@ impl NotificationDocumentService {
                             .lock()
                             .expect("notification document")
                             .admission
-                            .check()?;
+                            .check().map_err(NotificationDocumentError::from)?;
                         self.github
                             .review_mutation(
                                 remote,
@@ -396,7 +396,7 @@ impl NotificationDocumentService {
                                     resource: RecoveryResource {
                                         repository: record.repository.clone(),
                                         kind: RecoveryResourceKind::Notification,
-                                        number: record.id.parse()?,
+                                        number: record.id.parse().map_err(NotificationDocumentError::ParseInt)?,
                                     },
                                     operation_id: uuid::Uuid::new_v4().to_string(),
                                     actor_node_id: actor.node_id,

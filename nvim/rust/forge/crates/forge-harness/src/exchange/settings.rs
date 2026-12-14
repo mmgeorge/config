@@ -164,7 +164,7 @@ impl SettingsRun {
                                         forge_provider_api::ProviderOperation::ModelList;
                                     let cause = crate::provider::lifecycle_error::classify_source(
                                         operation,
-                                        error.as_ref(),
+                                        &error,
                                     );
                                     let rejection =
                                         ConfigurationRejection::provider(operation, &cause);

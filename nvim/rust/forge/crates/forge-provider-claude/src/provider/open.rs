@@ -71,11 +71,12 @@ impl ClaudeProvider {
                 .probe_failed(forge_provider_api::version::RuntimeProbeFailure::Unavailable)
                 .into());
         }
-        let version = self.launcher.version(context).await.map_err(|_| {
+        let version = self.launcher.version(context).await.map_err(|error| {
             ProviderError::from(
                 requirement
                     .probe_failed(forge_provider_api::version::RuntimeProbeFailure::Unavailable),
             )
+            .with_source(error)
         })?;
         requirement.validate(Some(&version))?;
         Ok(())
@@ -184,7 +185,7 @@ impl ClaudeProvider {
         let provider_session_id: forge_provider_api::ProviderSessionId = session_id
             .clone()
             .try_into()
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
+            .map_err(|error| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol).with_source(error))?;
         {
             let mut reservations = self.history_reservations.lock().await;
             let entries = reservations.entry(provider_session_id.clone()).or_default();
@@ -200,7 +201,7 @@ impl ClaudeProvider {
         }
         context.check_admission(ProviderOperation::ThreadOpen)?;
         let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown))?;
+            .map_err(|error| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown).with_source(error))?;
         let scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
         };

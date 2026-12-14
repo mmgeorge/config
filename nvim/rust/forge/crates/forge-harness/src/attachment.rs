@@ -24,7 +24,7 @@ pub(crate) fn resolve_selections(
 ) -> Result<Vec<InputAttachment>> {
     selections
         .iter()
-        .map(|path| InputAttachment::select(workspace, path))
+        .map(|path| InputAttachment::select(workspace, path).map_err(Into::into))
         .collect()
 }
 

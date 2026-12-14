@@ -35,3 +35,26 @@ async fn abandoned_waiter_keeps_work_until_collection() -> Result<(), TestError>
     ledger.collect().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn worker_join_failure_keeps_typed_source_and_safe_display() {
+    let ledger = CleanupLedger::<ProviderError>::default();
+    let _receiver = ledger
+        .start(CleanupWorkKind::OwnerFence, async move {
+            panic!("private panic payload")
+        })
+        .expect("cleanup admission succeeds");
+    let error = ledger.collect().await.expect_err("worker panic is collected");
+    let join = error
+        .failures()
+        .next()
+        .and_then(|failure| match failure {
+            forge_provider_bridge::cleanup::CleanupError::Join { failure, .. } => Some(failure),
+            _ => None,
+        })
+        .and_then(std::error::Error::source)
+        .and_then(|source| source.downcast_ref::<tokio::task::JoinError>());
+    assert!(join.is_some());
+    assert!(error.to_string().contains("cleanup worker panicked"));
+    assert!(!error.to_string().contains("private panic payload"));
+}

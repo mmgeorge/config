@@ -106,7 +106,7 @@ pub(super) fn authorize(
         }
     }
     let resolved = crate::permissions::directory::resolve_path(&absolute, &scope.workspace)
-        .map_err(MutationError::Service)?;
+        .map_err(|error| MutationError::Service(error.into()))?;
     if write
         && scope
             .protected_path
@@ -162,7 +162,7 @@ impl Transaction {
                 let path = authorize(scope, policy, path, true)?;
                 let workspace =
                     crate::permissions::directory::resolve_path(&scope.workspace, &scope.workspace)
-                        .map_err(MutationError::Service)?;
+                        .map_err(|error| MutationError::Service(error.into()))?;
                 if workspace.starts_with(&path) {
                     return Err(MutationError::UnsupportedPath(path));
                 }
@@ -506,7 +506,7 @@ fn absolute_destination(scope: &LspScope, path: &str) -> Result<PathBuf> {
         .parent()
         .ok_or(MutationError::InvalidEdit("destination has no parent"))?;
     let parent = crate::permissions::directory::resolve_path(parent, &scope.workspace)
-        .map_err(MutationError::Service)?;
+        .map_err(|error| MutationError::Service(error.into()))?;
     Ok(parent.join(
         path.file_name()
             .ok_or(MutationError::InvalidEdit("destination has no name"))?,
@@ -751,7 +751,7 @@ mod tests {
 
     /// Parent revocation prevents a prepared descendant from applying its first disk change.
     #[test]
-    fn revoked_borrow_rejects_commit_without_releasing_uncollected_work() -> crate::error::Result<()> {
+    fn revoked_borrow_rejects_commit_without_releasing_uncollected_work() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use crate::workspace_lock::{RepositoryAccess, RepositoryReservation};
         for revoked in [false, true] {
             let root = tempfile::tempdir()?;
@@ -802,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn subtree_move_then_text_edit_keeps_original_content_for_attribution() -> crate::error::Result<()> {
+    fn subtree_move_then_text_edit_keeps_original_content_for_attribution() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("before/nested"))?;
         fs::write(root.path().join("before/nested/a"), b"old\n")?;

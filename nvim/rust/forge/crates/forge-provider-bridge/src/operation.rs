@@ -6,6 +6,17 @@ use forge_provider_api::{
 use forge_thread_identity::{ScopeOwner, ThreadOwner};
 use std::time::Duration;
 
+#[derive(Debug)]
+struct RegistryLockPoisoned;
+
+impl std::fmt::Display for RegistryLockPoisoned {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("provider operation registry lock is poisoned")
+    }
+}
+
+impl std::error::Error for RegistryLockPoisoned {}
+
 /// Retain exact request identity and generation for operation-scoped native warnings.
 #[derive(Default)]
 pub struct OperationRegistry {
@@ -22,7 +33,7 @@ impl OperationRegistry {
         let mut records = self
             .records
             .lock()
-            .map_err(|_| operation_ownership_failure())?;
+            .map_err(|_| operation_registry_lock_failure())?;
         if let Some(original) = records.get(&id) {
             if original.scope == scope && (original.binding == binding || binding.is_none()) {
                 return Ok(());
@@ -41,7 +52,7 @@ impl OperationRegistry {
         let mut records = self
             .records
             .lock()
-            .map_err(|_| operation_ownership_failure())?;
+            .map_err(|_| operation_registry_lock_failure())?;
         let original = records
             .get_mut(id)
             .ok_or_else(|| operation_ownership_failure())?;
@@ -66,7 +77,7 @@ impl OperationRegistry {
         let records = self
             .records
             .lock()
-            .map_err(|_| operation_warning_conflict())?;
+            .map_err(|_| operation_warning_lock_failure())?;
         let original = records
             .get(id)
             .ok_or_else(|| operation_warning_conflict())?;
@@ -182,4 +193,46 @@ fn operation_warning_conflict() -> forge_provider_api::events::EventDeliveryErro
     forge_provider_api::events::EventDeliveryError::Observation(
         forge_provider_api::ObservationFailure::ownership_conflict(),
     )
+}
+
+fn operation_registry_lock_failure() -> ProviderError {
+    ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+        .with_source(RegistryLockPoisoned)
+}
+
+fn operation_warning_lock_failure() -> forge_provider_api::events::EventDeliveryError {
+    forge_provider_api::events::EventDeliveryError::transport(RegistryLockPoisoned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_poisoning_keeps_a_distinct_runtime_cause() {
+        let registry = std::sync::Arc::new(OperationRegistry::default());
+        let poisoned = std::sync::Arc::clone(&registry);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.records.lock().expect("registry starts unpoisoned");
+            panic!("registry lock holder failed");
+        })
+        .join();
+
+        let error = registry
+            .register(
+                OperationId::new("op-1".to_owned()).expect("operation identity is valid"),
+                forge_provider_api::EventScope::Binding {
+                    thread_id: forge_provider_api::ThreadId::new("thread-1").unwrap(),
+                },
+                None,
+            )
+            .expect_err("poisoned registry rejects registration");
+        assert!(
+            std::iter::successors(Some(&error as &(dyn std::error::Error + 'static)), |error| {
+                (*error).source()
+            })
+            .any(|cause| cause.downcast_ref::<RegistryLockPoisoned>().is_some())
+        );
+        assert_eq!(error.primary_failure().unwrap().kind(), ProviderFailureKind::Runtime);
+    }
 }

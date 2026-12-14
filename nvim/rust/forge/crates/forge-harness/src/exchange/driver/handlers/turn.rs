@@ -47,8 +47,7 @@ impl ExchangeDriver {
                     TurnDispatch::NotStarted | TurnDispatch::InFlight { .. } => {}
                 }
             }
-        } else {
-        }
+        } 
         WakeEnd::Finished
     }
 
@@ -85,9 +84,9 @@ impl ExchangeDriver {
             ForegroundInput::Update(update) => {
                 // Committed output stays publishable even when its runtime already left the
                 // driver, for example to failure collection after owner storage failed.
-                let (work_id, messages) = match foreground.as_ref() {
-                    Some(runtime) => (Some(runtime.id), runtime.messages.as_ref()),
-                    None => (None, command_messages.as_ref()),
+                let messages = match foreground.as_ref() {
+                    Some(runtime) => runtime.messages.as_ref(),
+                    None => command_messages.as_ref(),
                 };
                 publish_updates(
                     deferred_publications,
@@ -285,17 +284,21 @@ impl ExchangeDriver {
                     stopped_settlement,
                     collected_children,
                 } = collected;
+                let mut finalization = Vec::new();
                 if let Some(settlement) = stopped_settlement
                     && let Err(error) = broker
                         .lock()
                         .await
                         .release_failed_host_settlement(&settlement)
                 {
+                    finalization.push(error.context("release stopped host settlement"));
                 }
                 if !collected_children.is_empty() {
                     let mut broker = broker.lock().await;
                     for (owner, task) in collected_children {
-                        let _ = broker.owner_release_stopped_child(&owner, &task);
+                        if let Err(error) = broker.owner_release_stopped_child(&owner, &task) {
+                            finalization.push(error.context(format!("release stopped child task {task}")));
+                        }
                     }
                 }
                 if stop.is_some() && broker.lock().await.stopped_close_pending() {
@@ -306,11 +309,10 @@ impl ExchangeDriver {
                         Err(error) => Some(Err(error)),
                     };
                     let result = broker.lock().await.finish_stopped_close(captured);
-                    match result {
-                        Ok(events) => {
-                            let _ = services.publications.publish_batch(events);
-                        }
-                        Err(_) => {}
+                    if let Err(error) = result.and_then(|events| {
+                        services.publications.publish_batch(events).map_err(Into::into)
+                    }) {
+                        finalization.push(error.context("finish stopped exchange"));
                     }
                 }
                 publish_updates(
@@ -350,9 +352,9 @@ impl ExchangeDriver {
                         )
                         .expect("provider diagnostic is serializable"),
                     };
-                    let _ = services
-                        .publications
-                        .publish(event, command_messages.as_ref());
+                    if let Err(error) = services.publications.publish(event, command_messages.as_ref()) {
+                        finalization.push(crate::HarnessError::from(error).context("publish stopped cleanup result"));
+                    }
                 }
                 if stop.is_some()
                     && let Some(runtime) = &mut runtime
@@ -361,14 +363,21 @@ impl ExchangeDriver {
                         .lock()
                         .await
                         .observe_stopped_steers(&mut runtime.transaction);
-                    if let Ok(events) = recovered {
-                        let _ = services.publications.publish_batch(events);
+                    if let Err(error) = recovered.and_then(|events| {
+                        services.publications.publish_batch(events).map_err(Into::into)
+                    }) {
+                        finalization.push(error.context("recover stopped steering"));
                     }
                 }
-                let error = match cleanup {
+                let mut error = match cleanup {
                     Ok(()) => original,
-                    Err(error) => original.context(error),
+                    Err(error) => original.with_secondary(error),
                 };
+                for failure in finalization {
+                    // Stop may have already acknowledged the caller before collection.
+                    tracing::error!(session_id, step, error = %format_args!("{failure:#}"), "stopped work finalization failed");
+                    error = error.with_secondary(failure);
+                }
                 let failed = if let Some(mut runtime) = runtime {
                     let completion =
                         std::mem::replace(&mut runtime.completion, ForegroundCompletion::Notified);
@@ -427,7 +436,8 @@ impl ExchangeDriver {
                 }
             }
             // The collection task ended without its result, so the provider state is unknown.
-            Some(Err(_)) => {
+            Some(Err(error)) => {
+                tracing::error!(session_id, step, %error, "foreground collection worker failed");
                 self.restart_after_failure(env, state, step, FailedWork::Unknown, "turn_lost");
             }
             None => {}

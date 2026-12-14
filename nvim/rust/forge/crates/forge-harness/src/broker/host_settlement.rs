@@ -42,7 +42,7 @@ impl HarnessBroker {
         Ok(self
             .presentation
             .lock()
-            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
             .resident_exchange(exchange_id)
             .cloned())
     }

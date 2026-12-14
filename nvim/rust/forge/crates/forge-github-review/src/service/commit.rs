@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, ops::Range, path::PathBuf, sync::Arc, time::Instant};
 
-use crate::error::{Context, Result, ensure};
+use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, Decoration, TextPosition, TextRange},
     document::BufferDocument,
@@ -281,7 +281,7 @@ impl ReviewService {
             }
         };
         let acquired = if head.mode == 0o160000 || index.mode == 0o160000 {
-            Err(ReviewDocumentError::Invalid(format!("Submodule commit IDs")))
+            Err(ReviewDocumentError::Invalid("Submodule commit IDs".to_owned()))
         } else {
             let started = Instant::now();
             let [old, new] = pinned::blobs(

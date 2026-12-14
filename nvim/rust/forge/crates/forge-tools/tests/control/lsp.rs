@@ -12,7 +12,7 @@ fn rename(
     input: impl Serialize,
 ) -> Result<lsp::rename::Request, lsp::rename::RenameError> {
     let call = super::tool_call(name, input);
-    Ok(forge_tools::ToolRequest::from(call).decode_rename()?)
+    forge_tools::ToolRequest::from(call).decode_rename()
 }
 
 #[derive(Serialize, Clone, Copy)]

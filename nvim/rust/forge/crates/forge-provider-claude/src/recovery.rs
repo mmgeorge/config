@@ -319,11 +319,10 @@ fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> Result<RepairStat
         } else if entry.kind == "user" && intent.inputs.contains(&id) {
             candidate.get_or_insert((id, retained_precedes_cut && intent.retained != Some(id)));
             last_input = Some(id);
-        } else if entry.kind == "user" && !interrupt_marker(entry) {
-            if candidate.is_some() {
+        } else if entry.kind == "user" && !interrupt_marker(entry)
+            && candidate.is_some() {
                 return Err(RecoveryError::LaterInput);
             }
-        }
     }
     if !retained_precedes_cut {
         return Err(RecoveryError::MissingRetainedBoundary);
@@ -368,8 +367,9 @@ fn interrupt_marker(entry: &Entry) -> bool {
 pub(super) fn failure(operation: ProviderOperation, error: RecoveryError) -> ProviderError {
     ProviderError::from_failure(
         ProviderFailure::new(operation, ProviderFailureKind::HistoryConflict),
-        Some(error.to_string()),
+        Some("Claude stopped-input recovery failed".to_owned()),
     )
+    .with_source(error)
 }
 
 #[cfg(test)]

@@ -108,17 +108,19 @@ impl<Activity> OpenPresentation<Activity> {
         Ok(self.transcript.views.close(view) && self.transcript.views.profile().is_some())
     }
 
-    pub fn status_action<T>(
+    pub fn status_action<T, E: From<crate::SessionViewError>>(
         &mut self,
         view: &ViewId,
         sequence: InputSequence,
-        resolve: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
+        resolve: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let previous = self
             .input
             .get_mut(view)
             .context("unknown status action view")?;
-        ensure!(sequence > *previous, "stale status action sequence");
+        if sequence <= *previous {
+            return Err(crate::SessionViewError::Rejected("stale status action sequence".into()).into());
+        }
         let action = resolve()?;
         *previous = sequence;
         Ok(action)

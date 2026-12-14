@@ -148,18 +148,7 @@ fn storage_sqlite_error(
 /// Render an error chain without repeating a cause that an outer layer already displays.
 /// Several typed wrappers both print and expose their cause, so `{:#}` alone renders it twice.
 pub fn distinct_cause_message(error: &crate::HarnessError) -> String {
-    let mut message = String::new();
-    for cause in error.chain() {
-        let text = cause.to_string();
-        if message.contains(&text) {
-            continue;
-        }
-        if !message.is_empty() {
-            message.push_str(": ");
-        }
-        message.push_str(&text);
-    }
-    message
+    error.diagnostic().0
 }
 
 /// Saved conversation and its picker metadata.
@@ -275,14 +264,12 @@ impl SqliteStore {
         {
             Ok(probe) => probe,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(crate::HarnessError::Rejected(format!("open session runtime lock: {error}"))),
+            Err(error) => return Err(error.into()),
         };
         match probe.try_lock() {
             Ok(()) => Ok(false),
             Err(fs::TryLockError::WouldBlock) => Ok(true),
-            Err(fs::TryLockError::Error(error)) => {
-                Err(crate::HarnessError::Rejected(format!("probe session runtime ownership: {error}")))
-            }
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
         }
     }
 
@@ -306,11 +293,7 @@ impl SqliteStore {
                 }
                 .into());
             }
-            Err(error) => {
-                return Err(crate::HarnessError::Rejected(format!(
-                    "acquire session runtime ownership: {error}"
-                )));
-            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         Ok(owner)
     }
@@ -353,7 +336,7 @@ impl SqliteStore {
         workspace: &str,
         provider: &str,
     ) -> Result<Option<HarnessPreference>> {
-        preferences::load_preference(&self.connection, workspace, provider)
+        preferences::load_preference(&self.connection, workspace, provider).map_err(Into::into)
     }
 
     /// Persist the last model controls selected for one provider and workspace.
@@ -363,7 +346,7 @@ impl SqliteStore {
         provider: &str,
         preference: &HarnessPreference,
     ) -> Result<()> {
-        preferences::save_preference(&self.data_root, workspace, provider, preference)
+        preferences::save_preference(&self.data_root, workspace, provider, preference).map_err(Into::into)
     }
 
     /// Acquires durable session ownership while holding its process lock.
@@ -680,7 +663,7 @@ impl SqliteStore {
             &self.connection,
             session_id,
             owner.thread_id().as_str(),
-        )
+        ).map_err(Into::into)
     }
 
     /// Read only the waiting question fields used by an execution snapshot.
@@ -693,7 +676,7 @@ impl SqliteStore {
 
     /// Confirm an approval's exchange belongs to the primary session timeline.
     pub(crate) fn is_root_exchange(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
-        forge_harness_storage::exchange::is_root_exchange(&self.connection, session_id, exchange_id)
+        forge_harness_storage::exchange::is_root_exchange(&self.connection, session_id, exchange_id).map_err(Into::into)
     }
 
     /// Load one accepted-plan execution by stable identifier.
@@ -798,7 +781,7 @@ impl SqliteStore {
 
     /// Resolve the checkpoint identity the active store will save for this capture.
     pub(crate) fn checkpoint_identity(&self, checkpoint: &CheckpointRecord) -> Result<String> {
-        event_store::checkpoint_identity(checkpoint)
+        event_store::checkpoint_identity(checkpoint).map_err(Into::into)
     }
 
     /// Open the exchange's exact checkpoint boundary under its own session and worktree.
@@ -821,7 +804,7 @@ impl SqliteStore {
                     exchange,
                     role,
                     id,
-                )
+                ).map_err(Into::into)
             })
         }
     }

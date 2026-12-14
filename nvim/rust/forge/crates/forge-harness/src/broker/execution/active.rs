@@ -161,7 +161,7 @@ impl ActiveExchange {
         outcome: ExchangeOutcome,
         now_ms: i64,
     ) -> crate::error::Result<()> {
-        self.record.begin_finalization(outcome, now_ms)
+        Ok(self.record.begin_finalization(outcome, now_ms)?)
     }
 
     pub(crate) fn settle_running_turns(
@@ -169,7 +169,7 @@ impl ActiveExchange {
         outcome: ExchangeOutcome,
         now_ms: i64,
     ) -> crate::error::Result<()> {
-        self.record.settle_running_turns(outcome, now_ms)
+        Ok(self.record.settle_running_turns(outcome, now_ms)?)
     }
 
     pub(crate) fn append_content_node(&mut self, node: ExchangeNode) {
