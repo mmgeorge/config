@@ -114,6 +114,7 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeHarnessYoloIndicator", { fg = palette.red, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessUltrafast", { link = "ForgeHarnessYoloIndicator" })
   vim.api.nvim_set_hl(0, "ForgeHarnessCommentary", { italic = true })
+  vim.api.nvim_set_hl(0, "ForgeHarnessFooterThought", { link = "ForgeHarnessCommentary", default = true })
   for step = 0, progress_steps do
     local gray = 128 + math.floor(127 * step / progress_steps)
     vim.api.nvim_set_hl(0, "ForgeHarnessProgress" .. step, { fg = gray * 0x010101 })

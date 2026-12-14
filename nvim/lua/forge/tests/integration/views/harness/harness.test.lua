@@ -826,6 +826,11 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   eq(applied, true)
   eq(status.content.lines[1]:find("  Working · 18s · 2/4 checks finished", 1, true), 1)
   eq(status.content.lines[1]:find("<C-c> cancel · oe answer questions │ ", 1, true) ~= nil, true)
+  local thought = vim.iter(status.content.highlights):find(function(highlight)
+    return highlight.capture == "ForgeHarnessFooterThought"
+  end)
+  eq(thought.row, 0)
+  eq(status.content.lines[1]:sub(thought.column + 1, thought.column + 13), "Reviewing the")
   eq(status.content.lines[#status.content.lines], "└ Should this apply to all sessions?")
   eq(vim.api.nvim_get_current_win(), composer_window)
   eq(vim.api.nvim_buf_line_count(composer_buffer) > 0, true)
@@ -872,10 +877,15 @@ T["status_agents_branch_coexists_with_question_branch"] = function()
   eq(lines[5], "│   └ nested-reviewer · 󱐌 gpt-6-luna")
   eq(lines[6], "│     ◐  #1 43s ·   0/0")
   eq(lines[#lines], "└ Should this apply to all sessions?")
-  local thought = vim.iter(status.content.highlights):find(function(highlight)
-    return highlight.capture == "ForgeHarnessAgentThought"
-  end)
-  eq(lines[thought.row + 1]:sub(thought.column + 1, thought.end_column), "Tracing reservation admission")
+  local thought_text = vim.iter(status.content.highlights):filter(function(highlight)
+    return highlight.capture == "ForgeHarnessFooterThought"
+  end):map(function(highlight)
+    return lines[highlight.row + 1]:sub(highlight.column + 1, highlight.end_column)
+  end):totable()
+  eq(thought_text, { "Waiting on the explorers.", "Tracing reservation admission" })
+  eq(vim.iter(status.content.highlights):any(function(highlight)
+    return highlight.capture == "@markup.strong.markdown_inline"
+  end), false)
   local marks = vim.api.nvim_buf_get_extmarks(status.buffer, status.animation_namespace, 0, -1, { details = true })
   local spinner_rows = {}
   for _, mark in ipairs(marks) do
@@ -914,13 +924,15 @@ T["status_keeps_two_agent_previews_and_spinners_on_one_row"] = function()
     return highlight.row == 1 and highlight.column == nil
   end)
   eq(row_highlight.capture, "ForgeStatusHint")
-  local styled_ranges = 0
-  for _, highlight in ipairs(content.highlights) do
-    if highlight.capture == "ForgeMarkdownEmphasis" and highlight.row == 1 then
-      styled_ranges = styled_ranges + 1
-    end
-  end
-  eq(styled_ranges, 2)
+  local thought_text = vim.iter(content.highlights):filter(function(highlight)
+    return highlight.capture == "ForgeHarnessFooterThought" and highlight.row == 1
+  end):map(function(highlight)
+    return row:sub(highlight.column + 1, highlight.end_column)
+  end):totable()
+  eq(thought_text, { "First thought", "Second thought" })
+  eq(vim.iter(content.highlights):any(function(highlight)
+    return highlight.capture == "ForgeMarkdownEmphasis"
+  end), false)
 end
 
 T["status_animation_keeps_phase_and_agent_marks_distinct"] = function()
@@ -3262,6 +3274,34 @@ T["switching_active_session_updates_both_winbars"] = function()
   vim.api.nvim_set_current_tabpage(second_tab)
   keymap.invoke("oa", { window = second_composer })
   eq(vim.api.nvim_get_current_win(), first.composer_win)
+end
+
+T["active_session_footer_pulses_beside_the_model_while_working"] = function()
+  local session = require("forge.session")
+  local status = { kind = "working", running_tool = "Read", reasoning_summary = "**Planning**" }
+  local state = { status = status, status_thoughts = true }
+  local now = 0
+  stub(vim.uv, "now", function() return now end)
+  session.activate_session("footer", "Model 50%")
+  stub(session.harness_by_id, "footer", state)
+  stub(package.loaded, "noice", { api = { status = { message = {} } } })
+  local render
+  stub(package.loaded, "lualine", { setup = function(options) render = options.sections.lualine_x[1] end })
+  require("forge.infra.highlights").setup()
+  require("plugins.lualine")[1].config()
+  local component = { get_default_hl = function() return "%#StatusLine#" end }
+
+  local dim = vim.api.nvim_eval_statusline(render(component), { highlights = true })
+  now = 800
+  local bright = vim.api.nvim_eval_statusline(render(component), { highlights = true })
+  eq(dim.str, "◉ Model 50%")
+  eq(bright.str, dim.str)
+  eq(dim.highlights[1].group, "ForgeHarnessProgress0")
+  eq(bright.highlights[1].group, require("forge.infra.highlights").progress_marker(now))
+  eq(bright.highlights[1].group ~= dim.highlights[1].group, true)
+  eq(bright.highlights[2].group, "StatusLine")
+  status.kind = "idle"
+  eq(vim.api.nvim_eval_statusline(render(component), {}).str, "Model 50%")
 end
 
 T["active_session_reopens_after_its_tab_closes"] = function()

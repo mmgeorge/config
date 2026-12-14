@@ -870,13 +870,13 @@ The root and category summaries count distinct definition IDs using each definit
 combines it with optional `CheckActivity`. Rust renders the first readable
 sentence or standalone heading of the newest reasoning summary and publishes
 its `thought` byte range and inline styles. Lua appends the root thought
-after the primary phase and local key hints, separated by `│`. It clips the
-text and style ranges to the remaining columns. Rust derives elapsed labels
-from its own start timestamp.
+after the primary phase and local key hints, separated by `│`, and clips it
+to the remaining columns. The timeline uses the footer thought highlight
+across each preview. Rust derives elapsed labels from its own start timestamp.
 
 `CheckActivity` captures every selected command in execution order, including queued and terminal states, from the existing run records. The renderer reconstructs this activity for presentation. The check tree shows structured progress and latest output for running commands, the result for successful commands, and the reported cause for unsuccessful commands. Completed timestamps freeze command durations. During preparation between commands, the timeline retains the preceding tree for the same run until its successor starts. The renderer adds the completed count to the primary status heading. It uses `Working` and the run clock when checks are the only activity, including task verification. Check commands are direct children of the primary row in every phase. Lua appends pending questions as sibling branches and preserves the connecting stems.
 
-`TimelineEntry::Status.agents` lists every unfinished managed child exchange as a `StatusAgent`. `timeline::running_agents` builds the list from the timeline's `AgentLifecycle` entries in delegation order, once per child exchange. It runs at the observation snapshot and after every `TimelineStream::update_live` replacement. A reasoning message updates the existing status row of the owning child. A single active child gets one compact row. Multiple children share headings by profile, model, and speed. The Rust renderer aligns elapsed times, agent numbers, and tool counts in two columns with a four-cell gutter. It clips each thought and its inline styles separately, hides previews as space runs out, then uses one column if both fixed portions cannot fit. Lua animates each spinner independently. Check rows shorten the filter before dropping it or shortening the target and output. Error and warning icons carry nonzero counts.
+`TimelineEntry::Status.agents` lists every unfinished managed child exchange as a `StatusAgent`. `timeline::running_agents` builds the list from the timeline's `AgentLifecycle` entries in delegation order, once per child exchange. It runs at the observation snapshot and after every `TimelineStream::update_live` replacement. A reasoning message updates the existing status row of the owning child. A single active child gets one compact row. Multiple children share headings by profile, model, and speed. The Rust renderer aligns elapsed times, agent numbers, and tool counts in two columns with a four-cell gutter. It clips each thought separately, hides previews as space runs out, then uses one column if both fixed portions cannot fit. Lua applies the shared thought highlight and animates each spinner independently. Check rows shorten the filter before dropping it or shortening the target and output. Error and warning icons carry nonzero counts.
 
 Test preparation keeps the current phase message on the same row as its phase, such as `Building · Built forge-diff`. A known test inventory does not replace the Building label before execution starts. Once cases run, the status displays finished and failed test counts, even for a single selected case. Check results retain individual case identities and output.
 
@@ -1116,10 +1116,9 @@ A tab label stores no session name. `views/harness/tabline.lua` resolves each ta
 Only the transcript window owns the winbar. A trailing `*` marks a model, thinking, or speed change waiting for current work to stop. Configured defaults and requested overrides remain separate from a turn's confirmed model. The turn starts with no confirmed identity and updates it only on `Turn.ModelResolved`; absent native confirmation stays unavailable. The host translates that original turn's metadata into editor notifications without exposing native provider events to Lua.
 
 The global statusline follows the explicitly active session, including while
-its timeline is closed. It uses the root session's working phase for the latest
-provider thinking summary and the most recently started tool that is still
-running. The latter includes a count of overlapping calls. The editor fits
-both previews beside the model and drops them when the working phase ends.
+its timeline is closed. During the root session's working phase, lualine draws
+a dot beside the model indicator. Its existing refresh cycle samples the same
+white-to-gray pulse as the timeline's live commentary marker.
 
 `views/picker/` owns every compact Harness decision surface: one state and layout model, a renderer, and a float anchored to the bottom of the transcript and composer. Structured rows use stable field IDs. The picker hides the terminal cursor through a paired global `guicursor` transition and restores it afterward. Window-local highlighting cannot hide a focused terminal cursor, so keep this transition. Because `guicursor` and Insert mode are both global, the picker shows the cursor again when the user leaves its tab, and when its tab is entered with the picker focused it leaves Insert mode and hides the cursor: otherwise returning from a composer that was typing put the picker into Insert mode, and its hotkeys edited the unmodifiable list and raised E21.
 

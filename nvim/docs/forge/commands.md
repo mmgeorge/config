@@ -39,10 +39,12 @@ TOML. Worktrees can share discovery roots without sharing exclusions.
 
 Run `/activate` in a Harness composer to select that session across the current
 Neovim instance. The bottom bar shows the speed icon for fast and ultrafast tiers,
-then the model and thinking level. While that session works, its current thinking
-summary and running tool appear to the left of the model. The Harness **Status
-thoughts** setting controls the thinking summary. Navigating to another session
-or project, or closing the session's tab, keeps the selection.
+then the model and thinking level. A pulsing dot appears to the left of the
+model indicator while that session works. Navigating to another session or
+project, or closing the session's tab, keeps the selection.
+The Harness **Status thoughts** setting controls thought visibility in the
+timeline status area. Thoughts there use the `ForgeHarnessFooterThought`
+highlight group, which links to italic `ForgeHarnessCommentary` by default.
 In a timeline, press `oa` to make its session active, or press it again to deactivate
 it. The active session's timeline winbar displays `active`. From the composer or
 an ordinary buffer, `oa` still focuses or reopens the active session. With none

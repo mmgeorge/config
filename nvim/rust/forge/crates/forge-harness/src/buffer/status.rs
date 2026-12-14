@@ -667,10 +667,16 @@ fn check_status_row(width: &WidthProfile, row: CheckStatusRow<'_>) -> Result<Str
     }
 
     let separator_cells = display_cells(" · ")?;
-    let target_separator = if target
-        .is_some() { separator_cells } else { Default::default() };
-    let output_separator = if output
-        .is_some() { separator_cells } else { Default::default() };
+    let target_separator = if target.is_some() {
+        separator_cells
+    } else {
+        Default::default()
+    };
+    let output_separator = if output.is_some() {
+        separator_cells
+    } else {
+        Default::default()
+    };
     let flexible_cells = width
         .columns
         .saturating_sub(fixed_cells + target_separator + output_separator);
@@ -999,7 +1005,7 @@ fn append_agents(
                         "{}:agent:{}:thought",
                         block.id.0, agent.exchange_id
                     )),
-                    summary,
+                    reasoning_preview_source(summary),
                     width,
                 )
             })
@@ -1296,7 +1302,7 @@ fn append_reasoning_preview(
 ) -> Result<()> {
     let Some(thought) = MarkdownRenderer::styled_sentence(
         BlockId(format!("{}:thought", block.id.0)),
-        summary,
+        reasoning_preview_source(summary),
         width,
     )?
     else {
@@ -1347,6 +1353,17 @@ fn append_reasoning_preview(
         "ForgeHarnessCommentary",
     );
     Ok(())
+}
+
+fn reasoning_preview_source(summary: &str) -> &str {
+    // Markdown treats an unfinished bold heading as literal text until its closing marker arrives.
+    if let Some(heading) = summary.trim_start().strip_prefix("**") {
+        let text = heading.strip_suffix('*').unwrap_or(heading);
+        if !text.contains(['*', '\r', '\n']) {
+            return text;
+        }
+    }
+    summary
 }
 
 fn place_thought(
@@ -1428,7 +1445,7 @@ mod tests {
             started_at_ms: Some(0),
             duration_ms: 0,
             activity: WorkflowActivity::Working,
-            reasoning_summary: Some("Thinking through the problem".into()),
+            reasoning_summary: Some("**Thinking through the problem*".into()),
             running_tool: None,
             execution: None,
         };

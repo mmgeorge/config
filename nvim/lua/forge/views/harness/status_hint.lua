@@ -15,42 +15,26 @@ local display_text = require("forge.render.display_text")
 ---@field queue_pause_hint? string
 
 local function clip_thought(text, available)
-  if display_text.take_prefix(text, available).remainder == "" then return text, #text end
+  if display_text.take_prefix(text, available).remainder == "" then return text end
   local ellipsis_width = vim.fn.strdisplaywidth("…")
-  if available < ellipsis_width then return "", 0 end
+  if available < ellipsis_width then return "" end
   local prefix = display_text.take_prefix(text, available - ellipsis_width).prefix
-  return prefix .. "…", #prefix
+  return prefix .. "…"
 end
 
-local function place_thought(content, row, prefix, text, available, range, decoration, capture)
-  local visible, bytes = clip_thought(text, available)
-  if visible == "" then return end
-  local previous = content.lines[row + 1]
-  local column = #previous + #prefix
-  content.lines[row + 1] = previous .. prefix .. visible
-  content.highlights[#content.highlights + 1] = {
-    row = row, column = #previous, end_column = #content.lines[row + 1], capture = capture, priority = 105,
-  }
-  for _, style in ipairs(decoration or {}) do
-    local first, last = style.range.start, style.range["end"]
-    if first.row == range.start.row and last.row == first.row
-      and style.capture ~= capture and last.column > range.start.column then
-      local start = math.max(0, first.column - range.start.column)
-      local finish = math.min(bytes, last.column - range.start.column)
-      if start < finish then
-        content.highlights[#content.highlights + 1] = { row = row, column = column + start,
-          end_column = column + finish, capture = style.capture, priority = style.priority }
-      end
-    end
-  end
-end
-
-local function highlight_thought(content, row, column, text, capture)
+local function highlight_thought(content, row, column, text)
   if text == "" then return end
-  local finish = column + #text
   content.highlights[#content.highlights + 1] = {
-    row = row, column = column, end_column = finish, capture = capture, priority = 105,
+    row = row, column = column, end_column = column + #text, capture = "ForgeHarnessFooterThought", priority = 105,
   }
+end
+
+local function inside_thought(first, last, thoughts)
+  for _, thought in ipairs(thoughts) do
+    if first.row == thought.start.row and first.column >= thought.start.column
+      and last.column <= thought["end"].column then return true end
+  end
+  return false
 end
 
 ---Compose complete status text without mutating the native snapshot.
@@ -116,12 +100,12 @@ function M.compose(snapshot, context, commands, width)
     local rendered_rows = {}
     local column_shift = {}
     local root_thought
-    local agent_thoughts = {}
+    local inline_thoughts = {}
     for _, thought in ipairs(metadata.thought or {}) do
       if thought.start.column == 0 then
         root_thought = thought
       else
-        agent_thoughts[#agent_thoughts + 1] = thought
+        inline_thoughts[#inline_thoughts + 1] = thought
       end
     end
     for index, line in ipairs(block.text) do
@@ -149,11 +133,12 @@ function M.compose(snapshot, context, commands, width)
           if suffix ~= "" then content.lines[row + 1] = content.lines[row + 1] .. " · " .. suffix end
           if root_thought then
             local preview = block.text[root_thought.start.row + 1]:sub(1, root_thought["end"].column)
-            local prefix = " │ "
-            local available = (width or vim.o.columns) - vim.fn.strdisplaywidth(content.lines[row + 1] .. prefix)
-            if available > 0 then
-              place_thought(content, row, prefix, preview, available, root_thought,
-                metadata.decoration, "ForgeHarnessCommentary")
+            local label = content.lines[row + 1] .. " │ "
+            local available = (width or vim.o.columns) - vim.fn.strdisplaywidth(label)
+            local visible = clip_thought(preview, available)
+            if visible ~= "" then
+              content.lines[row + 1] = label .. visible
+              highlight_thought(content, row, #label, visible)
             end
           end
         end
@@ -177,13 +162,13 @@ function M.compose(snapshot, context, commands, width)
       end
       append_questions()
     end
-    for _, thought in ipairs(agent_thoughts) do
+    for _, thought in ipairs(inline_thoughts) do
       local index = thought.start.row + 1
       local row = rendered_rows[index]
       if row then
         local column = thought.start.column + column_shift[row]
         local text = block.text[index]:sub(thought.start.column + 1, thought["end"].column)
-        highlight_thought(content, row, column, text, "ForgeHarnessAgentThought")
+        highlight_thought(content, row, column, text)
       end
     end
     for _, decoration in ipairs(metadata.decoration or {}) do
@@ -195,11 +180,10 @@ function M.compose(snapshot, context, commands, width)
         end
       end
       local first, last = decoration.range.start, decoration.range["end"]
-      if decoration.capture ~= "ForgeTimelineStatusSpinner"
-        and decoration.capture ~= "ForgeHarnessAgentThought" then
+      if decoration.capture ~= "ForgeTimelineStatusSpinner" then
         if first.row == last.row and last.column > first.column then
           local rendered_row = rendered_rows[first.row + 1]
-          if rendered_row then
+          if rendered_row and not inside_thought(first, last, inline_thoughts) then
             content.highlights[#content.highlights + 1] = {
               row = rendered_row, column = first.column + column_shift[rendered_row],
               end_column = last.column + column_shift[rendered_row], capture = decoration.capture,
