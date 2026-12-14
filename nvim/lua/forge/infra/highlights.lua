@@ -6,12 +6,13 @@ local M = {}
 
 local progress_steps = 20
 
----Fade the live commentary marker from white to gray and back in two seconds.
----@param now integer Monotonic milliseconds
----@return string
-function M.progress_marker(now)
-  local brightness = (1 + math.cos(math.pi * now / 1000)) / 2
-  return "ForgeHarnessProgress" .. math.floor(brightness * progress_steps + 0.5)
+---Fade the commentary marker from gray to white and back over 1.6 seconds.
+---@param elapsed integer Milliseconds since the animation started
+---@return string capture
+function M.progress_marker(elapsed)
+  local brightness = (1 - math.cos(math.pi * elapsed / 800)) / 2
+  local step = math.floor(brightness * progress_steps + 0.5)
+  return "ForgeHarnessProgress" .. step
 end
 
 function M.setup()
@@ -116,7 +117,7 @@ function M.setup()
     local gray = 128 + math.floor(127 * step / progress_steps)
     vim.api.nvim_set_hl(0, "ForgeHarnessProgress" .. step, { fg = gray * 0x010101 })
   end
-  vim.api.nvim_set_hl(0, "ForgeHarnessProgress", { link = M.progress_marker(0) })
+  vim.api.nvim_set_hl(0, "ForgeHarnessProgress", { link = "ForgeHarnessProgress" .. progress_steps })
   vim.api.nvim_set_hl(0, "ForgeHarnessAgentThought", { link = "ForgeHarnessCommentary" })
   vim.api.nvim_set_hl(0, "ForgeStatusError", { link = "DiagnosticError" })
   vim.api.nvim_set_hl(0, "ForgeStatusWarning", { link = "DiagnosticWarn" })

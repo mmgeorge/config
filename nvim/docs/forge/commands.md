@@ -1355,8 +1355,8 @@ tool output stays behind each tool's own expansion control while its exchange
 is resident. In a standalone output window, press `E` to export its snapshot to
 a temporary file. Closing the output window removes the file.
 Expand a failed Copilot tool to see the error it reported, even when it returned no other output.
-**Thinking** stays closed unless you open it. Below **Checks**, a dot fades
-between white and gray beside the latest commentary. Expand **Tools** or
+**Thinking** stays closed unless you open it. Below **Checks**, a dot pulses
+inside a ring beside the latest commentary. Expand **Tools** or
 **Edits** underneath it to inspect that update. The first visible answer text
 replaces the update and returns its activity to **Thinking**. The
 "Considering initial steps" group can appear once before the first commentary.

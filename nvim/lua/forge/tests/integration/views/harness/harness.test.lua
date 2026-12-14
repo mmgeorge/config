@@ -2128,10 +2128,11 @@ T["transcript_screen_rows_stay_stable_through_content_and_status_shrinkage"] = f
   eq(grown.focused, true)
 end
 
-T["commentary_marker_breathes_until_the_answer_replaces_it"] = function()
+T["only_the_commentary_marker_pulses_until_the_answer_arrives"] = function()
+  vim.api.nvim__inspect_cell(1, 0, 0)
   local draw, stopped
-  stub(require("forge.infra.render_loop"), "every", function(_, callback)
-    draw = callback
+  stub(require("forge.infra.render_loop"), "every", function(_, callback, start)
+    draw = function(elapsed) callback(start + elapsed) end
     return function() stopped = true end
   end)
   require("forge.infra.highlights").setup()
@@ -2140,26 +2141,37 @@ T["commentary_marker_breathes_until_the_answer_replaces_it"] = function()
   local window = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(window, transcript.buffer)
   local function show(revision, capture, text)
+    local thinking = { id = "thinking", text = { "Thinking" }, metadata = {
+      target = {}, decoration = {}, editable_region = {},
+      layout = { indent = 2, marker = { text = "▸", capture = "ForgeHarnessThinking" } },
+      node = { id = "thinking", kind = "exchange", display = "heading", default_display = "heading",
+        lifecycle = "live", generation = 1, content_revision = 1,
+        loaded_rows = 1, loaded_bytes = 8, order = 0, more = false },
+    } }
     local block = { id = text, text = { text }, metadata = {
       target = {}, decoration = {}, editable_region = {},
       layout = { indent = 2, marker = { text = "●", capture = capture } },
     } }
     eq(replica.apply_snapshot(transcript, {
-      document = transcript.document, revision = revision, block = { block },
+      document = transcript.document, revision = revision, block = { thinking, block },
     }).kind, "Applied")
   end
   show(0, "ForgeHarnessProgress", "Editing")
   require("forge.input").open(transcript, window, { fold_markers = true })
-  local function color(now)
+  local function colors(now)
     draw(now)
     vim.cmd("redraw!")
     local row = vim.fn.screenpos(window, 1, 1).row - 1
     local cell = vim.api.nvim__inspect_cell(1, row, 0)
-    eq(cell[1], "●")
-    return cell[2].foreground
+    local message = vim.api.nvim__inspect_cell(1, row + 1, 0)
+    eq({ cell[1], message[1] }, { "▸", "◉" })
+    return { cell[2].foreground, message[2].foreground }
   end
-  eq({ color(0), color(1000), color(2000) }, { 0xffffff, 0x808080, 0xffffff })
-  show(1, "ForgeHarnessResponse", "Finished")
+  local thinking = vim.api.nvim_get_hl(0, { name = "ForgeHarnessThinking", link = false }).fg
+  eq(colors(0), { thinking, 0x808080 })
+  eq(colors(800), { thinking, 0xffffff })
+  eq(colors(1600), { thinking, 0x808080 })
+  show(1, "ForgeHarnessResponse", "Answer")
   eq(stopped, true)
 end
 

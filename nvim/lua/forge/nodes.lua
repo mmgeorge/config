@@ -92,17 +92,19 @@ local function update_progress(window, view)
   if not session.progress_marker then return stop_progress(view) end
   if view.stop_progress then return end
   local highlights = require("forge.infra.highlights")
+  local start = vim.uv.now()
+  view.progress_capture = highlights.progress_marker(0)
   view.stop_progress = require("forge.infra.render_loop").every(50, function(now)
     local id = session.progress_marker
     if not id or not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= session.buffer then
       return stop_progress(view)
     end
-    local capture = highlights.progress_marker(now)
+    local capture = highlights.progress_marker(now - start)
     if session.applying or capture == view.progress_capture or not session.sequence.node[id] then return end
     view.progress_capture = capture
     local _, row = session.sequence:position(id)
     vim.api.nvim__redraw({ win = window, range = { row, row + 1 }, valid = false, flush = false })
-  end)
+  end, start)
 end
 
 ---@param session table
@@ -289,7 +291,8 @@ function M.sign()
     if marker then
       local view = window_state[window]
       local progress = node.id == session.progress_marker and view and view.progress_capture
-      return "%#" .. (selected and "Visual" or progress or marker.capture) .. "#" .. marker.text .. " %*"
+      local icon = node.id == session.progress_marker and "◉" or marker.text
+      return "%#" .. (selected and "Visual" or progress or marker.capture) .. "#" .. icon .. " %*"
     end
   end
   if not guides_enabled(buffer) then return blank end
