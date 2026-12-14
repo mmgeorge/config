@@ -295,13 +295,17 @@ new-side rows are contiguous in one live file, the discussion also sends them
 as a `Selected source:` linked fence, so a suggestion can target those lines.
 Press Enter on a suggestion preview in a card to apply it to the worktree buffer
 after `Replace code? [y/N]`. Expanded cards show
-the discussion's live Harness status while it is working. An interrupted exchange
+the discussion's elapsed time, successful and total tool calls, and the current
+thought when enabled, as in `Working · 2s · 1/2 tools · Thinking through the problem`.
+An interrupted exchange
 without an answer keeps its prompt and shows **Interrupted**. Staging or unstaging
 an intact hunk preserves its card. A changed base or rewritten hunk leaves the
 discussion accessible in the Harness session picker.
 
-Press `Enter` or `.` on a question or answer to jump to it in the discussion's
-timeline. Forge reuses an open tab and resumes the discussion if it needs to
+Press `Enter` or `.` on a question or answer to jump to that exact message in
+the discussion's timeline. On a working row, the same keys jump to that
+exchange's activity heading. If the exchange is still queued and has no
+heading yet, Forge focuses its prompt. Forge reuses an open tab and resumes the discussion if it needs to
 open the session. If another editor holds the lease, Forge shows the saved
 transcript. Jump again after the lease is released to resume in the same tab.
 Use the timeline's jump-back command (`,` by default) to return to the source message.

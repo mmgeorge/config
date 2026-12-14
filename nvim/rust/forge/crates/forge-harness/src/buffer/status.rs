@@ -37,57 +37,23 @@ impl StatusProjection {
         width: &WidthProfile,
         now_ms: i64,
     ) -> Result<Self> {
-        let crate::timeline::TimelineEntry::Status {
-            id,
-            status,
-            agents,
-            status_thoughts,
-            checks,
-            ..
-        } = entry
-        else {
+        let Some(view) = StatusView::from_entry(entry) else {
             return Ok(Self::Unchanged);
         };
         Ok(Self::Replace {
-            source: id.clone(),
-            rendered: Box::new(
-                StatusView {
-                    id,
-                    status,
-                    agents,
-                    status_thoughts: *status_thoughts,
-                    checks: checks.as_ref(),
-                }
-                .render(width, now_ms)?,
-            ),
+            source: view.id.to_owned(),
+            rendered: Box::new(view.render(width, now_ms)?),
         })
     }
-}
 
-impl StatusProjection {
     /// Record when a running label of a status entry next shows a new value.
     pub fn label_due(
         entry: &crate::timeline::TimelineEntry,
         now_ms: i64,
         due: &mut super::duration::LabelDue,
     ) {
-        if let crate::timeline::TimelineEntry::Status {
-            id,
-            status,
-            agents,
-            status_thoughts,
-            checks,
-            ..
-        } = entry
-        {
-            StatusView {
-                id,
-                status,
-                agents,
-                status_thoughts: *status_thoughts,
-                checks: checks.as_ref(),
-            }
-            .label_due(now_ms, due);
+        if let Some(view) = StatusView::from_entry(entry) {
+            view.label_due(now_ms, due);
         }
     }
 }
@@ -274,9 +240,40 @@ pub(super) struct StatusView<'source> {
     pub checks: Option<&'source CheckStatus>,
 }
 
-impl StatusView<'_> {
+impl<'source> StatusView<'source> {
+    pub(super) fn from_entry(entry: &'source crate::timeline::TimelineEntry) -> Option<Self> {
+        let crate::timeline::TimelineEntry::Status {
+            id,
+            status,
+            agents,
+            status_thoughts,
+            checks,
+            ..
+        } = entry
+        else {
+            return None;
+        };
+        Some(Self {
+            id,
+            status,
+            agents,
+            status_thoughts: *status_thoughts,
+            checks: checks.as_ref(),
+        })
+    }
+
     /// Render status and side activity in one block so timers and layout commit atomically.
     pub fn render(&self, width: &WidthProfile, now_ms: i64) -> Result<RenderedStatus> {
+        self.render_rows(width, now_ms, None)
+    }
+
+    /// An inline discussion has no separate timeline heading for the exchange's tools.
+    pub(super) fn render_rows(
+        &self,
+        width: &WidthProfile,
+        now_ms: i64,
+        inline_tools: Option<forge_transcript::heading::ToolTally>,
+    ) -> Result<RenderedStatus> {
         let Self {
             id,
             status,
@@ -305,6 +302,14 @@ impl StatusView<'_> {
         } else {
             primary_text(status, now_ms)
         };
+        if let Some(tools) = inline_tools
+            && matches!(status, SessionPhase::Working { .. })
+        {
+            text.push_str(" · ");
+            text.push_str(&forge_transcript::heading::tool_tally_label(
+                tools, None, " tools",
+            ));
+        }
         if let Some((finished, total)) = checks
             .map(CheckStatus::counts)
             .filter(|(_, total)| *total > 0)
@@ -368,7 +373,7 @@ impl StatusView<'_> {
                 ..
             } = status
         {
-            append_reasoning_preview(&mut block, summary, width)?;
+            append_reasoning_preview(&mut block, summary, width, inline_tools.is_some())?;
         }
         Ok(RenderedStatus {
             block: Some(block),
@@ -1128,7 +1133,7 @@ fn append_agents(
         };
         let row_number = rows.len();
         if let (Some((thought, source)), Some(column)) = (agent.thought.take(), thought_column) {
-            let preview = append_agent_thought(
+            let preview = append_inline_thought(
                 block,
                 row_number,
                 column,
@@ -1194,7 +1199,7 @@ fn append_agents(
                         && let Some((thought, source)) = agent.thought.take()
                     {
                         row.push_str(" · ");
-                        let preview = append_agent_thought(
+                        let preview = append_inline_thought(
                             block,
                             row_number,
                             row.len(),
@@ -1229,7 +1234,7 @@ fn append_agents(
     Ok(())
 }
 
-fn append_agent_thought(
+fn append_inline_thought(
     block: &mut BufferBlock,
     row: usize,
     column: usize,
@@ -1287,6 +1292,7 @@ fn append_reasoning_preview(
     block: &mut BufferBlock,
     summary: &str,
     width: &WidthProfile,
+    inline: bool,
 ) -> Result<()> {
     let Some(thought) = MarkdownRenderer::styled_sentence(
         BlockId(format!("{}:thought", block.id.0)),
@@ -1302,6 +1308,33 @@ fn append_reasoning_preview(
         .text
         .row(0)
         .expect("styled sentence has one row");
+    if inline {
+        let mut label = block
+            .text
+            .row(0)
+            .expect("status has a primary row")
+            .to_owned();
+        label.push_str(" · ");
+        let remaining = width.columns.saturating_sub(width.cells(&label, 0)?);
+        if remaining == 0 {
+            return Ok(());
+        }
+        let source = preview.to_owned();
+        let clipped = append_inline_thought(
+            block,
+            0,
+            label.len(),
+            thought.block,
+            &source,
+            remaining,
+            width,
+        )?;
+        label.push_str(&clipped);
+        let mut rows = block.text.wire_rows();
+        rows[0] = &label;
+        block.text = BufferText::from_rows(rows)?;
+        return Ok(());
+    }
     let end = preview.len();
     let mut rows = block.text.wire_rows();
     rows.push(preview);
@@ -1388,6 +1421,57 @@ mod tests {
         events::{TestEvent, TestEventSink, TestPhase},
     };
     use std::path::Path;
+
+    #[test]
+    fn discussion_progress_keeps_tools_and_thought_on_the_working_row() -> Result<()> {
+        let status = SessionPhase::Working {
+            started_at_ms: Some(0),
+            duration_ms: 0,
+            activity: WorkflowActivity::Working,
+            reasoning_summary: Some("Thinking through the problem".into()),
+            running_tool: None,
+            execution: None,
+        };
+        let view = StatusView {
+            id: "discussion:status",
+            status: &status,
+            agents: &[],
+            status_thoughts: true,
+            checks: None,
+        };
+        let tools = forge_transcript::heading::ToolTally {
+            successful: 1,
+            total: 2,
+            denied: 0,
+        };
+        let width = WidthProfile {
+            columns: 80,
+            ..WidthProfile::default()
+        };
+        let block = view.render_rows(&width, 2_000, Some(tools))?.block.unwrap();
+        assert_eq!(
+            block.text.wire_rows(),
+            ["Working · 2s · 1/2 tools · Thinking through the problem"]
+        );
+        assert_eq!(
+            block.metadata.thought[0].start.column,
+            "Working · 2s · 1/2 tools · ".len()
+        );
+        forge_test_support::protocol::assert_matches_recording("discussion-progress.json", &block);
+        let narrow = WidthProfile {
+            columns: 32,
+            ..width
+        };
+        let clipped = view
+            .render_rows(&narrow, 2_000, Some(tools))?
+            .block
+            .unwrap();
+        assert_eq!(
+            clipped.text.wire_rows(),
+            ["Working · 2s · 1/2 tools · Thin…"]
+        );
+        Ok(())
+    }
 
     // These recordings need exact render times and private child clocks. A live service
     // cannot reproduce the same elapsed labels and byte offsets across runs.

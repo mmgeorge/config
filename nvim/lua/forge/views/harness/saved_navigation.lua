@@ -146,27 +146,25 @@ function M.open_message(address, source_window)
     end
     local function show()
       local opened = get_destination()
-      if not opened then return end
+      if not opened or presentation.timeline_key ~= "main" or state.selected_agent_run_id then return end
       local row = target_row(presentation.transcript, block_id)
       if row then focus_row(opened.window, row) else failed(missing) end
     end
-    if presentation.ready and presentation.timeline_key == "main"
-      and target_row(presentation.transcript, block_id) then
-      show()
-      return
+    local function reveal()
+      if not get_destination() then return end
+      if presentation.timeline_key ~= "main" or state.selected_agent_run_id then
+        -- Return both the composer and the transcript to Main before locating the exchange.
+        local controller = require("forge.views.harness.controller")
+        controller.with_state(state, function() controller.select_agent("main") end)
+      elseif message_row(presentation.transcript, exchange_block or block_id) then
+        show()
+        return
+      end
+      presentation.sync(show)
     end
+    if presentation.ready then reveal() return end
     presentation.when_rendered(function(rendered)
-      if not rendered then return end
-      vim.schedule(function()
-        if not get_destination() then return end
-        if presentation.timeline_key == "main" and target_row(presentation.transcript, block_id) then
-          show()
-        else
-          presentation.select_agent(nil, function(failure, superseded)
-            if not failure and not superseded and get_destination() then presentation.sync(show) end
-          end, nil, address.exchange_id)
-        end
-      end)
+      if rendered then vim.schedule(reveal) end
     end)
   end
   local function show_saved(result)

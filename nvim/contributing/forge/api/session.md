@@ -1471,7 +1471,10 @@ Render the resident Harness status for the unfinished exchange in the fork
 named by the envelope. Supply the card's interior `width` profile. The result
 contains `exchange_id` and the rendered `block` with text and decorations, or
 null when no live status is available. The host reads its in-memory presentation
-and uses the same renderer as the session status split.
+and uses the same renderer as the session status split. In a discussion
+the working row includes successful and total tool counts and the current
+thought when enabled. Its decorations use UTF-8 byte offsets after clipping
+to the card width.
 
 ## `thread.archive`
 

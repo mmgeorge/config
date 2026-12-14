@@ -104,6 +104,7 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 | `status-semantic.json` | `forge-git-status` `linked_status_diff_controls_publish_matching_bodies_and_protocol_fixture` | `integration/views/status/status.test.lua` |
 | `standalone-thread-link.json` | `forge-harness-service` `standalone_discussion_reuses_the_read_only_reservation` | `integration/views/status/status.test.lua` |
 | `initial-model.json` | `forge-harness-service` `defaults_configured_before_opening_apply_to_the_first_session` | `integration/views/status/status.test.lua` |
+| `discussion-progress.json` | `forge-harness` `discussion_progress_keeps_tools_and_thought_on_the_working_row` | `integration/views/status/status.test.lua` |
 | `saved-diff-controls.json` | `forge-source-view` `saved_diff_controls_preserve_unclassified_patch_and_independent_options` | `integration/buffer/buffer.test.lua` |
 | `buffer-row-append.json` | `forge-transcript` `row_append_patch_matches_editor_recording` | `integration/buffer/buffer.test.lua` |
 | `review-semantic.json` | `forge-github-review` `file_diff_controls_share_visibility_and_preserve_lazy_source_actions` | `integration/review_document/review_document.test.lua` |

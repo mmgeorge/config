@@ -1,0 +1,24 @@
+{
+  "id": "discussion:status",
+  "text": ["Working · 2s · 1/2 tools · Thinking through the problem"],
+  "metadata": {
+    "thought": [
+      { "start": { "row": 0, "column": 30 }, "end": { "row": 0, "column": 58 } }
+    ],
+    "status": { "row": 0, "animated": true, "hint": "working" },
+    "target": [
+      {
+        "id": "discussion:status:working",
+        "range": { "start": { "row": 0, "column": 0 }, "end": { "row": 1, "column": 0 } }
+      }
+    ],
+    "decoration": [
+      {
+        "range": { "start": { "row": 0, "column": 30 }, "end": { "row": 0, "column": 58 } },
+        "capture": "ForgeHarnessAgentThought",
+        "priority": 105
+      }
+    ],
+    "editable_region": []
+  }
+}

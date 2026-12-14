@@ -2514,7 +2514,7 @@ impl SessionPresentation {
             })
     }
 
-    /// Render the same resident status rows as the session status split at the card's width.
+    /// Include the resident exchange's tool totals alongside its working status.
     pub(crate) fn inline_thread_status(
         &self,
         width: &WidthProfile,
@@ -2527,11 +2527,14 @@ impl SessionPresentation {
         let Some(entry) = self.timeline.entry(&id) else {
             return Ok(None);
         };
-        let super::status::StatusProjection::Replace { rendered, .. } =
-            super::status::StatusProjection::render(entry, width, self.clock.now_ms())?
-        else {
+        let Some(view) = super::status::StatusView::from_entry(entry) else {
             return Ok(None);
         };
+        let rendered = view.render_rows(
+            width,
+            self.clock.now_ms(),
+            Some(exchange.tool_counter.into()),
+        )?;
         Ok(rendered.block.map(|block| InlineThreadStatus {
             exchange_id: exchange.id.clone(),
             block,

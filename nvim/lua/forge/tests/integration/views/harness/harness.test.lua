@@ -3806,6 +3806,7 @@ T["discussion jumps focus the exact prompt and its working heading on resume and
     wait_until(function()
       local state = tabs.session.harness_by_id.thread
       return state and vim.api.nvim_get_current_win() == state.transcript_win
+        and vim.api.nvim_win_get_cursor(state.transcript_win)[1] == row
     end, "thread navigation did not focus the transcript")
     tabs.failures:assert_none()
     eq(vim.api.nvim_win_get_cursor(0)[1], row)
@@ -3813,6 +3814,12 @@ T["discussion jumps focus the exact prompt and its working heading on resume and
   jump(card.replies[1].message, 3)
   jump(card.replies[2].message, 4)
   jump(card.message, 1)
+  local state = tabs.session.harness_by_id.thread
+  state.presentation.timeline_key = "worker-1"
+  state.selected_agent_run_id = "worker-1"
+  jump(card.replies[2].message, 4)
+  eq(state.selected_agent_run_id, nil)
+  eq(state.presentation.timeline_key, "main")
   tabs.host:expect_no_request(rpc.session.transcript_get)
 end
 

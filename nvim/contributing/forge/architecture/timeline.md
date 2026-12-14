@@ -79,7 +79,9 @@ The inline discussion read uses the fork's opening input to bound its saved exch
 
 While the card is expanded, the editor samples the fork's resident status on
 status notifications and clock ticks. The shared status renderer uses the
-card's interior width. The editor matches the block to its exchange before
+card's interior width. It adds the exchange's resident tool counts to the
+working row and clips the styled thought to the remaining display cells.
+The editor matches the block to its exchange before
 redrawing and reloads saved history when the exchange settles. A detached
 exchange uses the same outcome projection as the saved timeline. Without a
 saved answer, an interrupted or cancelled exchange shows **Interrupted**.
@@ -89,9 +91,11 @@ same query includes that exchange's admitted prompt and shows progress until
 the saved summary owns the response. If settlement wins that race, the query
 returns the saved response in the same row.
 
-Enter or `.` on an inline message resolves its exchange and text stream to a
-timeline block in one saved snapshot. The editor reuses an open live timeline
-for the fork, synchronizing it if the block has yet to render. Otherwise it
+Enter or `.` on an inline prompt or progress row uses the exchange's stable
+`:prompt` or `:summary` block in the live transcript. A queued exchange may
+have only its prompt. Answers resolve their stream in a saved snapshot.
+The editor reuses an open live timeline for the fork, returning to Main and
+synchronizing if the block has yet to render. Otherwise it
 tries to resume the fork through the same session opening path as the session
 picker. A lease conflict opens or refreshes a saved timeline at the addressed
 block. If a later jump acquires the lease, the editor adds the composer in

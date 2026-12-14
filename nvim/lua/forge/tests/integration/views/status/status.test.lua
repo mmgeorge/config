@@ -787,6 +787,37 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   eq(address, { session_id = discussion_id, exchange_id = "42", stream_id = "answer" })
 end
 
+T["discussion progress and prompt rows address distinct parts of the same exchange"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local replica, questions = discussion_status(host)
+  local links = mock_client.recording("standalone-thread-link.json")
+  local block = mock_client.recording("discussion-progress.json")
+  host:respond(rpc.thread_list, links)
+  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.thread_exchange_list, {
+    { exchange_id = "41", prompt = "Earlier question", prompt_stream_id = "first", response = "Earlier answer" },
+    { exchange_id = "42", prompt = "Current question", prompt_stream_id = "second", active_state = "running" },
+  })
+  host:respond(rpc.thread_status_get, { exchange_id = "42", block = block })
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
+  local comments = require("forge.draft_comments")
+  comments.toggle_thread_fold(replica.buffer, window)
+  wait_until(function() return buffer.find_row(replica.buffer, block.text[1]) ~= nil end, "missing working row")
+  local function address(label)
+    vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, label)), 0 })
+    return comments.message_at_cursor(window)
+  end
+  eq(address("Current question"), {
+    session_id = links[1].fork_session_id, exchange_id = "42", stream_id = "second", target = "prompt",
+  })
+  eq(address(block.text[1]), {
+    session_id = links[1].fork_session_id, exchange_id = "42", stream_id = "second", target = "summary",
+  })
+end
+
 T["archive from an answer targets its fork and waits for confirmation"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
