@@ -6,6 +6,8 @@ local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 local eq = MiniTest.expect.equality
@@ -2433,6 +2435,66 @@ local function review_status(section, lines)
     vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(state.replica.buffer, text)), column or 0 })
   end
   return state, take, go, host
+end
+
+local function linked_status_worktree()
+  local seed = git_repository.create({ files = { ["README.md"] = { "committed" } } })
+  local root = temp.directory("worktrees")
+  seed.run({ "clone", "--bare", "--quiet", ".", root .. "/.bare" })
+  vim.fn.writefile({ "gitdir: ./.bare" }, root .. "/.git")
+  git_repository.run(root, { "worktree", "add", "--quiet", "main", "main" })
+  return root
+end
+
+-- requires-forge-host
+T["worktree commands preserve the original editor without Nushell or setup"] = function()
+  local root = linked_status_worktree()
+  local started = dofile("nvim/lua/forge/tests/support/host.lua").start({ config = true })
+  local previous_path = vim.env.PATH
+  MiniTest.finally(function() vim.env.PATH = previous_path end)
+  vim.env.PATH = vim.fs.dirname(vim.fn.exepath("git"))
+  eq(vim.fn.executable("nu"), 0)
+  require("forge").setup({ harness = { config_dir = started.config }, about_auto_generate = false,
+    pr_lookup_mode = "mock-delay" })
+  local opened = {}
+  stub(package.loaded, "forge.views.status.worktree_terminal", {
+    check = function() end,
+    preflight = function(done) done() end,
+    open = function(_, checkout, done)
+      opened[#opened + 1] = vim.fs.normalize(checkout.path)
+      done()
+    end,
+  })
+  local original, directory = vim.api.nvim_get_current_buf(), vim.fn.getcwd()
+  buffer.set(original, "unsaved edit")
+  vim.cmd("tabnew")
+  local status = require("forge.status")
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  local guard = { errors = errors, timeout_ms = 2500 }
+  local state = status.open({ workspace = root .. "/main" })
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.ready end, "Status did not open", guard)
+  local picker = require("forge.views.picker")
+  keymap.invoke("wn")
+  wait_until(picker.is_open, "no base picker", guard)
+  keymap.invoke("<CR>")
+  eq(vim.bo.filetype, "ForgeBranchPrompt")
+  buffer.set(0, "team/topic")
+  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = 0 })
+  local footer = vim.api.nvim_win_get_config(0).footer
+  eq(footer[1][1]:find("team/topic", 1, true) ~= nil, true)
+  keymap.invoke("<CR>")
+  wait_until(function() return #opened == 1 end, "new checkout did not open", guard)
+  keymap.invoke("wo")
+  wait_until(picker.is_open, "no checkout picker", guard)
+  keymap.invoke("<Down>")
+  keymap.invoke("<CR>")
+  wait_until(function() return #opened == 2 end, "checkout did not reopen", guard)
+  eq(opened, { root .. "/team/topic", root .. "/team/topic" })
+  eq(buffer.text(original), "unsaved edit")
+  eq(vim.bo[original].modified, true)
+  eq(vim.fn.getcwd(), directory)
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
 end
 
 -- requires-forge-host

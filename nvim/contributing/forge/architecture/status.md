@@ -86,6 +86,34 @@ Repository invalidation during content acquisition or cached-analysis validation
 
 Display grouping merges adjacent hunks whose scopes are equal or nested and whose padded windows are at most six lines apart. Each group keeps the union of its raw hunk identities, so actions on bridge context stage exactly those edits. The `expand_gap` request carries a body location and a gap ID, direction and remaining count. Status validates the body generation and sequence, then publishes the prepared file body. A control has no Git or discussion target. Visual selections skip the control, and expanding context leaves the raw edits unchanged.
 
+## Linked worktrees
+
+The Status command handlers capture the context workspace and branch prefix
+before requesting choices. `views/status/worktree.lua` checks for a local
+WezTerm UI, opens the shared picker and passes the selected ref and object
+ID through the branch prompt unchanged. The prompt previews the destination.
+Only the branch name determines the relative path. Closing either prompt
+before submission has no Git or terminal effect.
+
+The [Git backend](git-repositories.md#linked-checkouts) owns repository identity,
+creation and verification. Lua matches the canonical root to trusted
+`worktree.repositories` options and starts setup directly with `vim.system`.
+The checkout's project settings may supply the ordinary branch prefix only.
+A failed setup retains the checkout. Retry verifies it before rerunning setup,
+and successful setup verifies it again before launch. Opening an existing
+checkout goes straight from verification to launch.
+
+`worktree_terminal.lua` runs `wezterm cli --no-auto-start` asynchronously.
+It checks the invoking pane before creation and lists panes again at launch.
+The CLI exposes working directories and titles. Forge checks the checkout
+path before trusting a workspace name and recognizes editor titles. It also
+remembers the pane and process IDs of editors it started in this session.
+The new Neovim process confirms startup in a private temporary file, which
+the caller removes on completion or timeout. A pending launch reserves its
+checkout until confirmation. Only new workspaces receive the configured
+tabs and splits. Pane selection stays inside the destination workspace.
+The user switches the visible workspace manually.
+
 ## Diff questions
 
 Status routes the shared Harness effort commands to the session activated for

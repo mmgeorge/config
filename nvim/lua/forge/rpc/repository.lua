@@ -292,12 +292,19 @@ local M = {}
 ---| {success:boolean, patch?:ForgeRepoStatusDelta}
 ---| {closed:boolean}
 
+---@alias ForgeWorktreeBase {reference:string, commit:string}
+---@alias ForgeCheckout {path:string, branch?:string, commit:string}
+---@alias ForgeWorktreeList {root:string, source:string, bases:ForgeWorktreeBase[], checkouts:ForgeCheckout[]}
+
 ---@alias ForgeRepoContextRequest
+---| {operation:"worktree_list", workspace:string}
+---| {operation:"worktree_create", workspace:string, root:string, source:string, base:ForgeWorktreeBase, branch:string}
+---| {operation:"worktree_verify", workspace:string, root:string, source:string, checkout:ForgeCheckout}
 ---| {operation:"action", input:ForgeRepoStatusInput}
 ---| {operation:"issues", input:ForgeRepoStatusInput, text:string}
 ---| {operation:"commit_message", document:string, workspace:string, oid:string}
 ---| {operation:"about_message", document:string, text:string}
----@alias ForgeRepoContextResult {kind:"commit", oid:string}|{kind:"pull_request"|"about"}|{kind:"issues", text:string}|ForgeRepoWriteReceipt|ForgeRepoSourceOpen
+---@alias ForgeRepoContextResult {kind:"commit", oid:string}|{kind:"pull_request"|"about"}|{kind:"issues", text:string}|ForgeRepoWriteReceipt|ForgeRepoSourceOpen|ForgeWorktreeList|ForgeCheckout
 ---@alias ForgeRepoNavigation {input:ForgeRepoStatusInput, forward:boolean}
 ---@alias ForgeRepoNavigationEffect {document:string, revision:integer, view:string, sequence:integer, id:string, kind:string, location:ForgeRepoLocation}
 ---@alias ForgeRepoNavigationResult {effect?:ForgeRepoNavigationEffect, body?:ForgeRepoBody, more:boolean}

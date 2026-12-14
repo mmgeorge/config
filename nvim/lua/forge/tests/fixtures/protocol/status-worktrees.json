@@ -1,0 +1,25 @@
+{
+  "root": "/ferrous",
+  "source": "/ferrous/team/previous",
+  "bases": [
+    {
+      "reference": "refs/heads/main",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "reference": "refs/remotes/origin/main",
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "checkouts": [
+    {
+      "path": "/ferrous/main",
+      "branch": "main",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "path": "/ferrous/team/previous",
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

@@ -257,6 +257,75 @@ editor exits. Requests still waiting in the editor are not accepted writes.
 Check the previous editor's `startup-<pid>.jsonl` for `status.detached.settled`
 and its `success` and `exit_code` fields. An explicit host stop is not a handoff.
 
+### Worktrees in WezTerm
+
+Use these Normal-mode commands in `:ForgeStatus` from a local WezTerm pane.
+Forge calls the WezTerm CLI directly. **Switch workspaces manually** when
+you’re ready to move to the checkout. No WezTerm configuration is needed.
+The repository root must have a `.git` file pointing to `./.bare`, with linked
+checkouts underneath it. For example, `D:/code/ferrous/main` and
+`D:/code/ferrous/mmgeorge/topic` share `D:/code/ferrous/.bare`.
+
+Press `wn` to choose a local or remote base branch. The picker preselects
+local `main`, then local `master` if there is no `main`. Edit the new branch
+name and press Enter. The bottom border previews the checkout path as you type.
+Slashes in the branch name create subdirectories under the repository root.
+Cancel the picker or dismiss the name prompt in Normal mode to leave Git unchanged.
+
+Press `wo` to choose an existing checkout by branch and path. Detached checkouts
+show `[detached]`. Forge selects the checkout's Neovim pane, opens an editor
+tab if needed, or creates a workspace named `repo:branch`. Detached workspaces
+use the checkout path. Both commands keep the original editor, unsaved buffers
+and working directory intact. Neither command requires Nushell.
+
+Set defaults in your Neovim configuration. Each entry applies to every checkout
+of that exact repository. All settings are optional.
+
+```lua
+require("forge").setup({
+  worktree = {
+    repositories = {
+      ["D:/code/ferrous"] = {
+        default_branch = "main",
+        branch_prefix = "mmgeorge/",
+        setup = { "python", "~/Developer/tools/setup-ferrous.py" },
+        layout = {
+          { title = "main", panes = { { direction = "Bottom", size = 0.25 } } },
+          { title = "tools" },
+        },
+      },
+    },
+  },
+})
+```
+
+`default_branch` accepts a branch name or a full ref such as
+`refs/remotes/origin/main`. If a configured name is missing or ambiguous,
+choose a base explicitly. Without `branch_prefix`, the prompt uses the same
+repository prefix as `bc`.
+
+`layout` describes tabs for a newly opened workspace. The first tab runs
+Neovim. Extra tabs and splits start `cmd.exe` on Windows or `/bin/sh` on
+macOS. With no layout, Forge opens just Neovim. Existing workspaces keep
+their tabs and splits.
+
+Only `wn` runs `setup`, once after Git succeeds and before opening the editor.
+Forge runs the argument list directly in the new checkout. It expands leading
+`~/` in roots and arguments and inherits the editor environment. Project
+settings cannot supply a setup command. Unconfigured repositories skip setup.
+The command receives these additional variables.
+
+| Variable | Value |
+| --- | --- |
+| `FORGE_REPOSITORY_ROOT` | Canonical directory containing `.bare` |
+| `FORGE_SOURCE_WORKTREE` | Checkout shown in Status |
+| `FORGE_WORKTREE_PATH` | Absolute path of the new checkout |
+| `FORGE_WORKTREE_BRANCH` | Local branch name without `refs/heads/` |
+
+If setup fails, inspect the diagnostic and confirm the retry to run just
+that command again. If opening fails, use `wo` to retry. Forge leaves the
+branch and checkout in place. It never prunes stale registrations.
+
 ### Stashes
 
 The **Stashes** section appears when the repository has a saved Git stash and

@@ -49,6 +49,8 @@ M.specs = {
   { id = "pull", label = "pull", desc = "Pull", modes = "n", pinned = true, views = { status = true } },
   { id = "pr", label = "pr", desc = "Open pull request", modes = "n", pinned = true, views = { status = true } },
   { id = "branch_create", label = "branch", desc = "Create a branch", modes = "n", pinned = false, views = { status = true } },
+  { id = "worktree_new", label = "new worktree", desc = "Create a branch and open its worktree in WezTerm", modes = "n", views = { status = true } },
+  { id = "worktree_open", label = "open worktree", desc = "Open an existing worktree in WezTerm", modes = "n", views = { status = true } },
   { id = "walkthrough", label = "walkthrough", desc = "Review walkthrough", modes = "n", pinned = false, views = { status = true } },
   { id = "review", label = "review", desc = "Start PR review", modes = "n", pinned = true, views = { status = true, pr = true } },
   { id = "browse", label = "browse", desc = "Browse pull request", modes = { "n", "x" }, visual = true, pinned = true, views = { pr = true, review = true } },

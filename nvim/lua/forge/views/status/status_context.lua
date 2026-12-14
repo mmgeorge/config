@@ -145,6 +145,12 @@ function M.producer_handlers(options)
       end
     end)
   end
+  local function worktree(action)
+    if not options.is_alive() then return end
+    local info = type(options.context_info) == "function" and options.context_info() or options.context_info
+    if not info then notifications.error("Repository context is still loading") return end
+    require("forge.views.status.worktree").pick(action, info, window(), options.is_alive)
+  end
   local function start_commit(amend)
     if not options.is_alive() then return end
     if not amend then
@@ -173,6 +179,8 @@ function M.producer_handlers(options)
     pull = function() remote("pull") end,
     pr = function() open_pull_request(false) end,
     review = function() open_pull_request(true) end,
+    worktree_new = function() worktree("new") end,
+    worktree_open = function() worktree("open") end,
     branch_create = function()
       if not options.is_alive() then return end
       local info = type(options.context_info) == "function" and options.context_info() or options.context_info

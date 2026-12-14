@@ -296,6 +296,40 @@ Select `operation = "close"`. The native declaration is in [SourceRequest](../..
 
 Producer: [nvim/lua/forge/source_document.lua:23](../../../../nvim/lua/forge/source_document.lua).
 
+## repository.status.context / StatusContextRequest / worktree_list
+
+[Status](../../../lua/forge/views/status/worktree.lua) captures the checkout before opening the picker.
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"worktree_list"` | Required discriminator |
+| `workspace` | `PathBuf` | Required |
+
+## repository.status.context / StatusContextRequest / worktree_create
+
+The [Git backend](../../../rust/forge/crates/forge-git/src/worktree.rs) derives the destination from the captured root and branch.
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"worktree_create"` | Required discriminator |
+| `workspace` | `PathBuf` | Required |
+| `root` | `PathBuf` | Required |
+| `source` | `PathBuf` | Required |
+| `base` | Object with `reference` and `commit` strings | Required |
+| `branch` | `String` | Required |
+
+## repository.status.context / StatusContextRequest / worktree_verify
+
+Send the selected checkout from the list or creation response.
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"worktree_verify"` | Required discriminator |
+| `workspace` | `PathBuf` | Required |
+| `root` | `PathBuf` | Required |
+| `source` | `PathBuf` | Required |
+| `checkout` | Object with `path`, `commit` and optional `branch` strings | Required |
+
 ## repository.status.context / StatusContextRequest / action
 
 Select `operation = "action"`. The native declaration is in [StatusContextRequest](../../../rust/forge/src/router.rs).

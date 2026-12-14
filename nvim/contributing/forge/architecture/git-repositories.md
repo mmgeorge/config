@@ -46,6 +46,22 @@ LFS display sources carry `Representation::DisplayOnly`, so their analysis ident
 
 Statistics compare only changed sides with the pinned `gix-imara-diff` histogram algorithm, and counts and display hunks come from the same comparison. Each repository keeps a count cache of at most 8,192 entries and 4 MiB, keyed by object IDs, modes, and worktree metadata, so an edit that preserves time and size can leave stale counts. `RepositoryStore` and `DiffEngine` share one `AnalysisStore` of at most 4,096 entries, 128 MiB of sources, and 64 MiB of results. Explicit analysis may exceed those budgets and returns a live handle without caching. Cache entries never authorize a mutation.
 
+## Linked checkouts
+
+`forge_git::worktree` recognizes a linked checkout beneath a root whose
+`.git` file points to its shared `.bare` store. The read pool lists full
+branch refs with their object IDs and live checkouts by canonical path.
+The source checkout and shared parent travel with the selection. Verification
+rediscovers the source and compares the selected registration, branch and HEAD.
+
+The Git writer reserves shared refs for creation. At execution it checks the
+captured layout and base ref, validates the branch and rejects overlapping
+registrations, existing destinations and unsafe ancestors. Git adds a linked
+checkout at the pinned commit with a new branch. It never switches the source.
+The host verifies the resulting registration before returning it to
+[Status](status.md#linked-worktrees). Git hooks and setup can leave files on
+failure, so the workflow reports errors without attempting destructive rollback.
+
 ## Revision completion
 
 `RepositoryState::refresh_revisions` enumerates local and remote branches and keeps the complete list. Two equal enumerations fence detected ref changes, and a failed refresh keeps the accepted snapshot. `repository.revision.list` returns that snapshot in pages of at most 128 KiB, and later pages read the same snapshot without re-enumerating.

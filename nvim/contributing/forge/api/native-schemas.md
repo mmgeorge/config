@@ -591,6 +591,16 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusContextRequest {
+    WorktreeList {
+        workspace: PathBuf,
+    },
+    WorktreeCreate(worktree::Create),
+    WorktreeVerify {
+        workspace: PathBuf,
+        root: PathBuf,
+        source: PathBuf,
+        checkout: worktree::Checkout,
+    },
     Action {
         input: forge_git_status::StatusInput,
     },

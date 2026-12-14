@@ -6,7 +6,7 @@ use crate::runtime::repository_write::receipt;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_buffer::edit::RegionEdit;
 use forge_buffer::identity::DocumentId;
-use forge_git::{completion::RevisionCandidates, repository::RepositoryState};
+use forge_git::{completion::RevisionCandidates, repository::RepositoryState, worktree};
 use forge_github::{
     comment::{CommentOperation, CommentTarget},
     issue_store::IssueStore,
@@ -388,6 +388,16 @@ enum SourceRequest {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusContextRequest {
+    WorktreeList {
+        workspace: PathBuf,
+    },
+    WorktreeCreate(worktree::Create),
+    WorktreeVerify {
+        workspace: PathBuf,
+        root: PathBuf,
+        source: PathBuf,
+        checkout: worktree::Checkout,
+    },
     Action {
         input: forge_git_status::StatusInput,
     },
@@ -737,6 +747,32 @@ impl HostRouter {
             RoutedMethod::RepositoryStatusContext => {
                 let params: StatusContextRequest = request.take_params()?;
                 let response = match params {
+                    StatusContextRequest::WorktreeList { workspace } => Response::success(
+                        request.id,
+                        worktree::list(&self.host.repositories, workspace).await?,
+                    )?,
+                    StatusContextRequest::WorktreeCreate(create) => Response::success(
+                        request.id,
+                        create
+                            .run(&self.host.repositories, &self.host.writes.writer)
+                            .await?,
+                    )?,
+                    StatusContextRequest::WorktreeVerify {
+                        workspace,
+                        root,
+                        source,
+                        checkout,
+                    } => Response::success(
+                        request.id,
+                        worktree::verify(
+                            &self.host.repositories,
+                            workspace,
+                            root,
+                            source,
+                            checkout,
+                        )
+                        .await?,
+                    )?,
                     StatusContextRequest::Action { input } => Response::success(
                         request.id,
                         self.host.status.context_action(input).await?,

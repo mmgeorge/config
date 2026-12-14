@@ -1,4 +1,5 @@
 mod context;
+mod worktree;
 
 use std::{sync::Arc, time::Duration};
 

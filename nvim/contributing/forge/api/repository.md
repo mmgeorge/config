@@ -86,9 +86,9 @@ No provider prompt, repository write, network request, or request-progress strea
 Resolve or act on context from a status document.
 
 - **Context:** Repository resource; no session envelope.
-- **Input:** A StatusContextRequest with the captured StatusInput and operation-specific arguments.
+- **Input** uses the captured Status input or workspace with operation-specific arguments.
 - **Result and effects:** Returns context choices, results, or the requested action outcome.
-- **Boundary:** The captured document/view/revision determines which action is valid.
+- **Boundary** depends on the captured document and view revision for row actions or the repository and checkout identity for worktrees.
 - **Inspected source:** [`nvim/rust/forge/src/router.rs`](../../../rust/forge/src/router.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
@@ -97,9 +97,15 @@ Resolve or act on context from a status document.
 
 ### Contract
 
-The four operations are [StatusContextRequest](native-schemas.md#statuscontextrequest). `action` requires a captured [StatusInput](repository-schemas.md#statusinput) and returns the resolved context action. `issues` requires that input plus `text` (string), finishes the resulting Git write ticket, and returns the [write outcome](#repositorywrite). `commit_message` requires a destination `document` ID, local `workspace` path, and commit `oid` string. It returns [SourceOpen](repository-schemas.md#sourceopen) containing the committed message. `about_message` requires destination `document` and `text` strings and returns SourceOpen for that immutable text.
+[StatusContextRequest](native-schemas.md#statuscontextrequest) selects the operation. `action` requires a captured [StatusInput](repository-schemas.md#statusinput) and returns the resolved context action. `issues` requires that input plus `text` (string), finishes the resulting Git write ticket, and returns the [write outcome](#repositorywrite). `commit_message` requires a destination `document` ID, local `workspace` path, and commit `oid` string. It returns [SourceOpen](repository-schemas.md#sourceopen) containing the committed message. `about_message` requires destination `document` and `text` strings and returns SourceOpen for that immutable text.
 
-Target resolution checks the captured status identity and freshness. Unknown context roles, changed targets, unavailable commits, and Git/write failures fail explicitly. Source results belong to their new document and must be closed through the source-document API. These operations do not generate text with a provider or emit request progress. Only the explicit issue-text action writes repository state.
+`worktree_list` returns the canonical repository `root`, `source` checkout,
+`bases` with full ref and commit, and live `checkouts`. `worktree_create`
+adds a new branch at the selected commit and returns the verified checkout.
+`worktree_verify` returns the selected checkout if its registration, branch and
+commit still match. Only `issues` and `worktree_create` write repository state.
+
+Target resolution checks the captured status identity and freshness. Unknown context roles, changed targets, unavailable commits, and Git/write failures fail explicitly. Source results belong to their new document and must be closed through the source-document API. These operations do not generate text with a provider or emit request progress.
 
 ## `repository.status.document`
 

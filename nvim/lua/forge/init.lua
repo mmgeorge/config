@@ -95,7 +95,8 @@
 ---   status:  close=q  refresh=R  toggle=<Tab>  collapse_parent=N
 ---            visual_line_with_gutter=W  stage=S  unstage=U  discard=j
 ---            open={o,<CR>,.}  commit=cc  push=opp  pull=opP  pr=ogp
----            branch_create=bc  browse=b  walkthrough=ow  review=or  help=?
+---            branch_create=bc  worktree_new=wn  worktree_open=wo
+---            browse=b  walkthrough=ow  review=or  help=?
 ---   review:  viewed=S  unviewed=U  comment=C  delete=J  next_comment=y
 ---            prev_comment=z  sync=<C-s>  submit=cc
 ---

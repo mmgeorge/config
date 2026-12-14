@@ -77,6 +77,7 @@ enum GroupPatchDirection {
 }
 
 enum SingleWrite<'action> {
+    CreateWorktree(&'action crate::worktree::Create),
     Stash(&'action crate::stash::StashWrite),
     DiscardStaged(&'action PatchTarget),
     DiscardCombined {
@@ -113,6 +114,7 @@ impl SingleWrite<'_> {
             }
             Self::UpdateRepositoryConfig { .. } => Some(RepositoryPath::project_config()),
             Self::CreateBranch { .. }
+            | Self::CreateWorktree(_)
             | Self::Stash(_)
             | Self::Commit { .. }
             | Self::CommitWithEditor { .. }
@@ -201,6 +203,8 @@ pub struct PatchTarget {
 
 #[derive(Clone, Debug)]
 pub enum GitWriteAction {
+    /// Create a new branch and linked checkout without switching the source worktree.
+    CreateWorktree(Box<crate::worktree::Create>),
     /// A stash operation with explicit source and stack identities.
     Stash(Box<crate::stash::StashWrite>),
     Batch {
@@ -791,6 +795,7 @@ impl GitWriteAction {
             Self::Patch { .. } => "patch",
             Self::DiscardCombined { .. } => "discard_combined",
             Self::CreateBranch { .. } => "create_branch",
+            Self::CreateWorktree(_) => "create_worktree",
             Self::Commit { .. } => "commit",
             Self::CommitWithEditor { amend: true, .. } => "amend",
             Self::CommitWithEditor { .. } => "commit_editor",
@@ -841,6 +846,7 @@ impl GitWriteAction {
         let mut groups = Vec::new();
         while let Some(action) = pending.pop() {
             let single = match action {
+                Self::CreateWorktree(create) => SingleWrite::CreateWorktree(create),
                 Self::Stash(action) => SingleWrite::Stash(action),
                 Self::Batch { action } => {
                     pending.extend(action.iter().rev());
@@ -1049,6 +1055,7 @@ impl GitWriteAction {
                 })
                 .sum(),
             Self::CreateBranch { name } => name.capacity(),
+            Self::CreateWorktree(create) => create.retained_bytes(),
             Self::Stash(action) => action.retained_bytes(),
             Self::PublishBranch {
                 name,
@@ -1100,6 +1107,7 @@ impl GitWriteAction {
         matches!(
             self,
             Self::CreateBranch { .. }
+                | Self::CreateWorktree(_)
                 | Self::Stash(_)
                 | Self::Commit { .. }
                 | Self::CommitWithEditor { .. }
@@ -1243,6 +1251,9 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         let path: Vec<_> = chunk.iter().flatten().cloned().collect();
         let validating = Instant::now();
         let validated = match &group {
+            WriteGroup::Single(SingleWrite::CreateWorktree(create)) => {
+                create.validate(&intent.repository.identity, &mut check)
+            }
             WriteGroup::Bulk { .. } | WriteGroup::Patch { .. } => intent
                 .precondition()
                 .validate_targets(&intent.repository, &path, &mut check),
@@ -1656,6 +1667,12 @@ fn run_single_write(
         }
         SingleWrite::CreateBranch { name } => {
             command.args(["switch", "-c", name]);
+        }
+        SingleWrite::CreateWorktree(create) => {
+            command
+                .args(["worktree", "add", "--no-track", "-b", &create.branch, "--"])
+                .arg(create.root.join(&create.branch))
+                .arg(&create.base.commit);
         }
         SingleWrite::Commit { message } => {
             command

@@ -27,9 +27,21 @@
 ---@field background_provider? string Provider for Background generation until `/config` saves another; nil uses the registry default.
 ---@field walkthrough_inventory "sem"|false compute inventory with Sem or disable it
 ---@field branch_prefix string default prefix for branches created with `bc`; a repo's .forge.json may override it
+---@field worktree {repositories: table<string, ForgeWorktreeConfig>}
 ---@field harness ForgeHarnessConfig
 ---@field picker ForgePickerConfig
 ---@field keymaps ForgeKeymapConfig
+
+---Trusted editor options keyed by the repository directory containing .bare.
+---@class ForgeWorktreeConfig
+---@field default_branch? string Base branch name or full ref to preselect.
+---@field branch_prefix? string Initial text for a new worktree branch.
+---@field setup? string[] Program and arguments to run in a newly created checkout.
+---@field layout? ForgeWorktreeTab[] Tabs for new workspaces. The first holds Neovim.
+
+---@class ForgeWorktreeTab
+---@field title? string
+---@field panes? {direction: "Left"|"Right"|"Top"|"Bottom", size: number}[]
 
 --- Per-repository config read from `<repo root>/.forge.json`.
 ---@class ForgeRepoConfig
@@ -70,6 +82,8 @@
 ---@field pull ForgeKeymap
 ---@field pr ForgeKeymap
 ---@field branch_create ForgeKeymap
+---@field worktree_new ForgeKeymap
+---@field worktree_open ForgeKeymap
 ---@field browse ForgeKeymap
 ---@field walkthrough ForgeKeymap
 ---@field review ForgeKeymap
@@ -282,6 +296,7 @@ M.defaults = {
   commit_generation = {},
   walkthrough_inventory = "sem",
   branch_prefix = "matt9222/",
+  worktree = { repositories = {} },
   harness = {
     provider = nil,
     model = "default",
@@ -335,6 +350,8 @@ M.defaults = {
       pull = "opP",
       pr = "ogp",
       branch_create = "bc",
+      worktree_new = "wn",
+      worktree_open = "wo",
       browse = "b",
       walkthrough = "ow",
       review = "or",
@@ -461,6 +478,52 @@ M.defaults = {
 ---@type ForgeConfig
 M.options = vim.deepcopy(M.defaults)
 
+local function validate_worktree(worktree)
+  if type(worktree) ~= "table" or type(worktree.repositories) ~= "table" then
+    error("worktree.repositories must map repository roots to options")
+  end
+  for root, repository in pairs(worktree.repositories) do
+    if type(root) ~= "string" or not (root:match("^~/") or root:match("^/") or root:match("^%a:[/\\]")
+        or root:match("^\\\\")) or type(repository) ~= "table" then
+      error("worktree.repositories requires an absolute path or ~/ path for each repository")
+    end
+    for _, name in ipairs({ "branch_prefix", "default_branch" }) do
+      local value = repository[name]
+      if value ~= nil and (type(value) ~= "string" or value:find("%c")) then
+        error(("worktree %s for %s must be a single line of text"):format(name, root))
+      end
+    end
+    if repository.layout ~= nil then
+      if type(repository.layout) ~= "table" or not vim.islist(repository.layout) then
+        error("worktree layout for " .. root .. " must be a list of tabs")
+      end
+      for _, tab in ipairs(repository.layout) do
+        if type(tab) ~= "table" or tab.title ~= nil and type(tab.title) ~= "string"
+          or tab.panes ~= nil and (type(tab.panes) ~= "table" or not vim.islist(tab.panes)) then
+          error("invalid worktree tab for " .. root)
+        end
+        for _, pane in ipairs(tab.panes or {}) do
+          if type(pane) ~= "table" or not vim.tbl_contains({ "Left", "Right", "Top", "Bottom" }, pane.direction)
+            or type(pane.size) ~= "number" or pane.size <= 0 or pane.size >= 1 then
+            error("worktree split for " .. root .. " requires a direction and a fractional size")
+          end
+        end
+      end
+    end
+    local command = repository.setup
+    if command ~= nil then
+      if type(command) ~= "table" or not vim.islist(command) or #command == 0 or command[1] == "" then
+        error("worktree setup for " .. root .. " requires a program and optional arguments")
+      end
+      for _, argument in ipairs(command) do
+        if type(argument) ~= "string" or argument:find("%z") then
+          error("worktree setup for " .. root .. " requires string arguments without NUL bytes")
+        end
+      end
+    end
+  end
+end
+
 ---@param opts? ForgeConfig
 ---@return ForgeConfig
 function M.setup(opts)
@@ -486,6 +549,7 @@ function M.setup(opts)
     return result
   end
   local options = (opts == nil or vim.tbl_isempty(opts)) and vim.deepcopy(M.defaults) or merge(M.defaults, opts)
+  validate_worktree(options.worktree)
   if not vim.tbl_contains({ "none", "error", "warn", "info", "trace" }, options.log_level) then
     error("log_level must be none, error, warn, info, or trace")
   end
