@@ -622,8 +622,18 @@ local function render()
   end
   local opening_session_id, opening_generation = state.session.id, client.host_get_generation()
   local opening_epoch = state.runtime_epoch
+  local function displays_session()
+    return state.session ~= nil and state.session.id == opening_session_id
+  end
+  local function presentation_epoch()
+    -- /clear reuses this view for another session. Its epoch says nothing about whether the
+    -- original session still holds the document, including while its close waits to dispatch.
+    local view = displays_session() and state or session.harness_by_id[opening_session_id]
+    if view and view.session and view.session.id == opening_session_id then return view.runtime_epoch end
+    return opening_epoch
+  end
   local function owns_presentation()
-    return not state.switching_provider and state.session and state.session.id == opening_session_id
+    return not state.switching_provider and displays_session()
       and client.host_get_generation() == opening_generation
       and (opening_epoch == nil or state.runtime_epoch == opening_epoch)
   end
@@ -631,11 +641,12 @@ local function render()
     show_exchange_timestamps = state.show_exchange_timestamps,
     startup_trace = state.startup_trace,
     capability = function() return state.capability end,
-    runtime_epoch = function() return state.runtime_epoch end,
+    runtime_epoch = presentation_epoch,
     session_id = state.session.id, transcript_buffer = state.transcript_buf, composer_buffer = state.composer_buf,
     -- A presentation rebuilt behind the view binds the composer once the retired one releases it.
     transcript_window = state.transcript_win, composer_window = not state.pending_rebuild and state.composer_win or nil,
-    is_alive = function() return vim.api.nvim_buf_is_valid(state.transcript_buf) and vim.api.nvim_buf_is_valid(state.composer_buf) end,
+    is_alive = function() return displays_session()
+      and vim.api.nvim_buf_is_valid(state.transcript_buf) and vim.api.nvim_buf_is_valid(state.composer_buf) end,
     notice = function(message) if owns_presentation() then notifications.error(message, "ForgeHarness") end end,
     status_context = function() return status_context(state), state.command_set or M.command_set() end,
     on_update = function(speed_changed)

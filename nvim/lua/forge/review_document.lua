@@ -194,6 +194,50 @@ local function load_initial_sections(state)
   end)
 end
 
+---@param state table
+---@param window integer
+local function mount_review(state, window)
+  local review_buffer = state.replica.buffer
+  if vim.api.nvim_win_get_buf(window) ~= review_buffer then
+    local created_tab
+    if vim.wo[window].winfixbuf then
+      if state.created_tab and vim.api.nvim_win_is_valid(state.window)
+        and vim.api.nvim_win_get_tabpage(state.window) == state.created_tab
+        and vim.api.nvim_win_get_buf(state.window) == review_buffer then
+        vim.api.nvim_set_current_win(state.window)
+        return
+      end
+      window = vim.api.nvim_win_call(window, function()
+        vim.cmd.tabnew()
+        return vim.api.nvim_get_current_win()
+      end)
+      vim.api.nvim_set_current_win(window)
+      vim.wo[window].winfixbuf = false
+      created_tab = vim.api.nvim_win_get_tabpage(window)
+    end
+    state.origin = vim.api.nvim_win_get_buf(window)
+    state.created_tab = created_tab
+    state.window = window
+    vim.api.nvim_win_set_buf(window, review_buffer)
+  else
+    state.window = window
+  end
+end
+
+---@param state table
+local function unmount_review(state)
+  local window, tab = state.window, state.created_tab
+  state.created_tab = nil
+  if state.unloading or not vim.api.nvim_win_is_valid(window)
+    or vim.api.nvim_win_get_buf(window) ~= state.replica.buffer then return end
+  if tab == vim.api.nvim_win_get_tabpage(window) and #vim.api.nvim_tabpage_list_wins(tab) == 1
+    and #vim.api.nvim_list_tabpages() > 1 then
+    vim.api.nvim_win_close(window, true)
+  elseif vim.api.nvim_buf_is_valid(state.origin) then
+    vim.api.nvim_win_set_buf(window, state.origin)
+  end
+end
+
 finish_close = function(state, dispose)
   if not dispose and state.replica and vim.api.nvim_buf_is_loaded(state.replica.buffer)
     and (state.cache_key and retained[state.cache_key] == state
@@ -205,8 +249,7 @@ finish_close = function(state, dispose)
     if state.view then state.closed_view = state.view input.close(state.view) state.view = nil end
     for _, view in pairs(state.window_view or {}) do input.close(view) end
     state.window_view = nil
-    if vim.api.nvim_win_is_valid(state.window) and vim.api.nvim_win_get_buf(state.window) == state.replica.buffer
-      and vim.api.nvim_buf_is_valid(state.origin) then vim.api.nvim_win_set_buf(state.window, state.origin) end
+    unmount_review(state)
     return
   end
   if state.cache_key and retained[state.cache_key] == state then retained[state.cache_key] = nil end
@@ -223,9 +266,8 @@ finish_close = function(state, dispose)
   state.window_view = nil
   if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
   if state.replica then
+    unmount_review(state)
     buffer.close(state.replica, { preserve_buffer = state.unloading })
-    if vim.api.nvim_win_is_valid(state.window) and vim.api.nvim_win_get_buf(state.window) == state.replica.buffer
-      and vim.api.nvim_buf_is_valid(state.origin) then vim.api.nvim_win_set_buf(state.window, state.origin) end
     if not state.unloading and vim.api.nvim_buf_is_valid(state.replica.buffer) then pcall(vim.api.nvim_buf_delete, state.replica.buffer, { force = true }) end
   end
   if state.document then request(state, rpc.github.review_document_close, { document = state.document }, function(_, failure)
@@ -493,13 +535,15 @@ function M.refresh(state, callback)
     end
     if applied.kind == "Applied" and delivery.diff_view then state.diff_view = delivery.diff_view if state.commands then state.commands.refresh() end end
     if not state.shown and applied.kind == "Applied" then
+      if not state.is_current() then
+        finish_refresh(state, false)
+        finish_close(state)
+        return
+      end
       vim.bo[state.replica.buffer].buftype = "acwrite"
+      mount_review(state, state.window)
       state.shown = true
       retain(state)
-      if vim.api.nvim_win_is_valid(state.window) and (vim.api.nvim_win_get_buf(state.window) == state.origin
-        or vim.api.nvim_win_get_buf(state.window) == state.replica.buffer) then
-        vim.api.nvim_win_set_buf(state.window, state.replica.buffer)
-      end
       state.view = input.open(state.replica, state.window, { margin = 0, virtualedit = "", conceal = { level = 2, cursor = "" } })
       M.attach_fold_window(state, state.window)
       M.resize(state)
@@ -1803,13 +1847,12 @@ function M.open(options)
   local cached = cache_key and retained[cache_key]
   if cached and cached.active and cached.replica.status ~= "Closed" and vim.api.nvim_buf_is_loaded(cached.replica.buffer) then
     if options.overview then cached.overview_requested = true end
-    cached.window = window
-    if origin ~= cached.replica.buffer then cached.origin = origin end
     cached.load_started, cached.load_id = started, tostring(started)
     cached.hidden, cached.closing = false, false
     cached.on_open = options.on_open
     if options.on_error then cached.notice = options.on_error end
-    vim.api.nvim_win_set_buf(window, cached.replica.buffer)
+    mount_review(cached, window)
+    window = cached.window
     if cached.host_lost or cached.generation ~= require("forge.client").host_get_generation() then
       M.rebind(cached, function(reopened)
         if reopened.overview_requested then M.refresh(reopened) end

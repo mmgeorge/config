@@ -533,7 +533,10 @@ sign the editor gets is the resumed snapshot's new `runtime_epoch`, which
 host generation, and the runtime epoch its view held when it opened (`owner.runtime_epoch` in
 `presentation.lua`). `host_owner_current` treats a differing epoch as it treats a new host
 generation: the presentation stops reading and refuses the composer's prompt, and its close sends
-nothing to the owner that never held the document. `session_navigation.activate` rebuilds a view
+nothing to the owner that never held the document. Epochs are compared within one session.
+When `/clear` reuses the panes for a different session, the old presentation stops updating the
+panes but still sends its document close to the original session. Otherwise the host would
+refuse to open that transcript again from `/sessions`. `session_navigation.activate` rebuilds a view
 whose presentation names another epoch than the activated snapshot behind its panes, as it does
 for a view returning on a new host, and `render` in `controller.lua` replaces such a presentation
 when a state read is what reports the new epoch. A view that compared only the session and the

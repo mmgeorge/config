@@ -3849,6 +3849,7 @@ local function session_tabs(transcript_blocks)
   local workspace_path = vim.fn.getcwd()
   local deleted_by_id = {}
   local document_request_by_session = {}
+  local open_document_by_session = {}
   local termination = { requests = {}, fail_next = false }
   local failures = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
 
@@ -3857,6 +3858,10 @@ local function session_tabs(transcript_blocks)
   local function session_record(session_id)
     return { id = session_id, name = session_id .. " name", provider = "mock", model = "mock",
       approval_mode = "ask", workspace = workspace_path, created_at_ms = 1 }
+  end
+
+  local function session_snapshot(session_id)
+    return { session = session_record(session_id), runtime_epoch = session_id .. "-owner" }
   end
 
   ---Build a native document response for the production presentation adapter.
@@ -3899,10 +3904,10 @@ local function session_tabs(transcript_blocks)
     reply(request, { deleted = session_id })
   end)
   host:handle(rpc.session.resume, function(request)
-    reply(request, { session = session_record(request.spec.params.session_id) })
+    reply(request, session_snapshot(request.spec.params.session_id))
   end)
   host:handle(rpc.active.state_get, function(request)
-    reply(request, { session = session_record(request.spec.session_id) })
+    reply(request, session_snapshot(request.spec.session_id))
   end)
   host:handle(rpc.active.terminate, function(request)
     termination.requests[#termination.requests + 1] = request.spec
@@ -3910,7 +3915,9 @@ local function session_tabs(transcript_blocks)
       termination.fail_next = false
       request:fail("mock termination failure", { code = "shutdown_failed" })
     else
-      reply(request, { stopped = request.spec.session_id, runtime_epoch = "retired" })
+      local session_id = request.spec.session_id
+      open_document_by_session[session_id] = nil
+      reply(request, { stopped = session_id, runtime_epoch = session_snapshot(session_id).runtime_epoch })
     end
   end)
   host:handle(rpc.text_initialize, function(request)
@@ -3925,6 +3932,12 @@ local function session_tabs(transcript_blocks)
       -- The host reports a deleted session's documents with its generic request failure code.
       vim.schedule(function() request:fail("session not found", { code = "request_failed" }) end)
     elseif params.operation == "open" then
+      if open_document_by_session[session_id] and open_document_by_session[session_id] ~= params.document then
+        vim.schedule(function() request:fail("session presentation is already owned by another document lifetime",
+          { code = "request_failed" }) end)
+        return
+      end
+      open_document_by_session[session_id] = params.document
       local transcript = document_snapshot(params.document, session_id .. " transcript")
       if transcript_blocks then transcript.block = vim.deepcopy(transcript_blocks) end
       reply(request, { transcript = transcript,
@@ -3934,6 +3947,7 @@ local function session_tabs(transcript_blocks)
     elseif params.operation == "sync" then
       reply(request, { patch = {}, status = document_snapshot(params.document .. ":status", "Waiting") })
     elseif params.operation == "close" then
+      if open_document_by_session[session_id] == params.document then open_document_by_session[session_id] = nil end
       reply(request, { closed = true })
     else
       reply(request, { patch = {} })
@@ -3953,7 +3967,7 @@ local function session_tabs(transcript_blocks)
     local pending = navigation.begin_new(session_id)
     local state = pending.state
     state.ready = true
-    navigation.complete_pending(pending, { session = session_record(session_id) })
+    navigation.complete_pending(pending, session_snapshot(session_id))
     settled(state)
     listed_id_list[#listed_id_list + 1] = session_id
     return state
@@ -3977,7 +3991,7 @@ local function session_tabs(transcript_blocks)
   return {
     create = create_session, action = picker_action, registry = navigation._registry_for_test(),
     deleted = deleted_by_id, requests = document_request_by_session, failures = failures,
-    termination = termination,
+    termination = termination, snapshot = session_snapshot,
     controller = controller, session = session, picker = picker, host = host,
   }
 end
@@ -4101,6 +4115,31 @@ T["retained_session_replaces_current_tab_with_draft_intact"] = function()
     "the retained session lost its draft")
   assert(tabs.session.harness == delta, "the current tab did not select the chosen session")
   tabs.failures:assert_none()
+end
+
+T["shift_enter_reopens_the_original_transcript_after_clear"] = function()
+  local tabs = session_tabs()
+  local rpc = require("forge.rpc")
+  local original = tabs.create("original")
+  local tab = original.timeline_tab
+  tabs.host:respond(rpc.active.prompt_history_record, {})
+  tabs.host:respond(rpc.session.new, tabs.snapshot("fresh"))
+  buffer.set(original.composer_buf, { "/clear" })
+  tabs.controller.submit()
+  wait_until(function()
+    local fresh = tabs.registry.fresh
+    return fresh and fresh.presentation and fresh.presentation.ready
+  end, "/clear did not open the new chat", { errors = tabs.failures })
+  tabs.action(tabs.registry.fresh, "original", "<S-CR>")
+  wait_until(function()
+    local owner = tabs.registry.original and tabs.registry.original.presentation
+    return owner and (owner.ready or owner.sync_failure)
+  end, "Shift+Enter did not open the original transcript", { errors = tabs.failures })
+  local reopened = tabs.registry.original
+  eq(reopened.presentation.sync_failure, nil)
+  eq(buffer.line(reopened.transcript_buf, 1), "original transcript")
+  eq(vim.api.nvim_get_current_tabpage(), reopened.timeline_tab)
+  assert(reopened.timeline_tab ~= tab and tabs.registry.fresh.timeline_tab == tab)
 end
 
 T["session_hidden_by_tabclose_reopens_in_place"] = function()

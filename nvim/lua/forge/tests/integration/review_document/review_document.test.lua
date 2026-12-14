@@ -78,7 +78,7 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
 end
 
 --- Opens a PR from a fixture and leaves its normal buffer mappings active.
-local function open_review(presentation, configure)
+local function open_review(presentation, configure, repository)
   stub(require("forge.text.service"), "initialize", function() end)
   local markdown = require("forge.description_markdown")
   stub(markdown, "attach", function(options) return { options = options, active = true } end)
@@ -106,13 +106,44 @@ local function open_review(presentation, configure)
   configure(host, github.review_document_input_apply)
   local errors = {}
   state = require("forge.review_document").open({
-    directory = vim.fn.getcwd(), target = { number = 7 },
+    directory = vim.fn.getcwd(), repository = repository,
+    target = not repository and { number = 7 } or nil, number = 7,
     on_error = function(message) errors[#errors + 1] = message end,
   })
   wait_until(function()
     return state.view_ready and state.initial_sections_complete and not state.rendering
   end, "review did not open", { errors = errors })
   return state, errors, host
+end
+
+T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
+  local cache = require("github.repo_cache")
+  stub(cache, "enable_user_completion", function() end)
+  stub(cache, "ensure_metadata", function() end)
+  stub(require("github.issue_index"), "ensure_repo", function() end)
+  local window, origin = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  vim.wo[window].winfixbuf = true
+  local repository = { hostname = cache.hostname(), owner = "owner", name = "project" }
+  local fixture = mock_client.recording("review-semantic.json")
+  local state, errors = open_review(function() return fixture.initial end, function() end, repository)
+  local review = require("forge.review_document")
+  local function expect_open()
+    eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+    eq(vim.api.nvim_win_get_buf(window), origin)
+    eq(vim.wo[window].winfixbuf, true)
+    eq(#vim.api.nvim_list_tabpages(), 2)
+  end
+  expect_open()
+  keymap.invoke("q", { buffer = state.replica.buffer })
+  eq(vim.api.nvim_get_current_win(), window)
+  eq(#vim.api.nvim_list_tabpages(), 1)
+  local options = { directory = vim.fn.getcwd(), repository = repository, number = 7 }
+  eq(review.open(options), state)
+  expect_open()
+  vim.api.nvim_set_current_win(window)
+  eq(review.open(options), state)
+  expect_open()
+  wait_until(function() return state.view_ready and not state.revalidating end, "retained review did not reopen", { errors = errors })
 end
 
 local function replay_diff_controls(recording, expanded_text, commit)

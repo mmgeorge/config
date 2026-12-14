@@ -483,6 +483,9 @@ deleted from the worktree `Deleted`.
 
 Press `ogp` in ForgeStatus to open PR Overview. Press `or` from any row in Overview,
 including editable fields, to switch the same buffer to Review and resume any existing draft.
+Use `:GithubReview` to pick a PR that requests your review. From a pinned window,
+such as the Harness composer, Forge opens the PR in a new tab and leaves the
+pinned buffer in place.
 
 Press `A` in the editable PR description to open a line below and start typing.
 
