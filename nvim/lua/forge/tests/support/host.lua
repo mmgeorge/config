@@ -1,4 +1,4 @@
--- Only provider_smoke.test.lua launches Forge. Redirect `stdpath("data")` and optionally
+-- Host integration cases launch Forge. Redirect `stdpath("data")` and optionally
 -- `stdpath("config")` to temporary directories, make `forge.builder` hand out the pinned executable
 -- lease, launch through `vim.system`, and stop the host and wait until its process is collected.
 --

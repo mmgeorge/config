@@ -1966,7 +1966,54 @@ local function review_status(section, lines)
   local function go(text, column)
     vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(state.replica.buffer, text)), column or 0 })
   end
-  return state, take, go
+  return state, take, go, host
+end
+
+-- requires-forge-host
+T["external worktree and index writes reach the focused Status buffer"] = function()
+  local host = dofile("nvim/lua/forge/tests/support/host.lua")
+  local repository = dofile("nvim/lua/forge/tests/support/git_repository.lua").create()
+  local started = host.start({ config = true })
+  local original = vim.fn.getcwd()
+  MiniTest.finally(function() pcall(vim.fn.chdir, original) end)
+  vim.fn.chdir(repository.path)
+  require("forge").setup({ harness = { config_dir = started.config } })
+  local status = require("forge.status")
+  local state = status.open({ workspace = repository.path })
+  MiniTest.finally(function() pcall(status.close, state) end)
+  wait_until(function() return state.ready and state.refresh_epoch and not state.refresh_active end,
+    "watcher did not attach", 2500)
+  local function section()
+    for _, file in pairs(state.replica.file) do
+      if file.record.path == "outside.txt" then return file.record.section end
+    end
+  end
+  vim.fn.writefile({ "external edit" }, vim.fs.joinpath(repository.path, "outside.txt"))
+  wait_until(function() return section() == "untracked" end, "external edit did not appear")
+  repository.run({ "add", "outside.txt" })
+  wait_until(function() return section() == "staged" end, "external stage did not appear")
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+end
+
+T["worktree events refresh the open status and coalesce during a refresh"] = function()
+  local state, take, _, host = review_status("unstaged")
+  local function changed()
+    host:publish_document(state.document, "status.changed", {})
+  end
+  changed()
+  local dispatched = false
+  vim.schedule(function() dispatched = true end)
+  wait_until(function() return dispatched end, "worktree event did not dispatch")
+  eq(state.refresh_active, true)
+  local first = take("refresh")
+  changed()
+  changed()
+  first:reply(nil)
+  local second = take("refresh")
+  second:reply(nil)
+  wait_until(function() return not state.refresh_active and not state.request_active end, "refresh did not finish")
+  eq(state.refresh_epoch, 2)
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
 end
 
 local function accepted_edit(state, item, lines)

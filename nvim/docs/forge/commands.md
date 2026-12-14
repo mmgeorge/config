@@ -211,6 +211,12 @@ When invoked from a saved file on a changed line, it opens the matching diff row
 and keeps it as close as possible to the original row on the screen. Unstaged
 changes take priority over staged changes. If no exact row is available, Status
 opens normally or keeps its previous position.
+
+Status refreshes automatically when another program edits the worktree,
+stages files, or changes the current branch. Git ignore rules keep untracked
+build output out of the watch. Tracked files still trigger updates even if
+they match an ignore rule. Press `R` for an immediate refresh.
+
 When Status refreshes or you return to its tab, it keeps the same source line
 or discussion message on the same screen row where possible. If an edit removes
 the line, Status keeps the preceding row still and moves to the replacement or

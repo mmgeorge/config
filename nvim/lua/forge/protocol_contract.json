@@ -402,6 +402,10 @@
       "route": "transport",
       "required": {}
     },
+    "status.changed": {
+      "route": "handle",
+      "required": {}
+    },
     "status.update": {
       "route": "handle",
       "required": {}

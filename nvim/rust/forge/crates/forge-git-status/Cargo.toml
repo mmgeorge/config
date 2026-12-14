@@ -12,7 +12,8 @@ forge-diff = { workspace = true }
 forge-diff-view = { workspace = true }
 forge-git = { workspace = true }
 forge-syntax = { workspace = true }
-gix = { workspace = true, features = ["sha1", "sha256"] }
+gix = { workspace = true, features = ["sha1", "sha256", "attributes"] }
+notify = { workspace = true }
 jsonc-parser = { workspace = true, features = ["cst"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }

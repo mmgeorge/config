@@ -14,6 +14,7 @@ mod selection;
 mod service;
 mod source;
 pub mod stash;
+mod watcher;
 
 pub use forge_buffer::delivery::BodyState;
 pub use service::{

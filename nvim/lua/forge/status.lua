@@ -87,6 +87,7 @@ end
 ---@field ready? boolean
 ---@field refresh_epoch? integer
 ---@field refresh_active? boolean
+---@field worktree_changed? boolean
 ---@field refresh_recover? boolean
 ---@field refresh_callback? table<integer, fun(success: boolean, failure?: string)>
 ---@field unsubscribe_document? fun()
@@ -104,6 +105,17 @@ local function host_current(state)
   if runner_for_test or not state.host_generation then return true end
   local client = require("forge.client")
   return state.host_generation == client.host_get_generation() and client.host_is_accepting()
+end
+
+-- Refreshing while a write owns the index can return no delta. Keep the
+-- notification until settlement publishes the last pending operation.
+local function flush_worktree(state)
+  if not state.worktree_changed or not state.active or not state.ready
+    or state.request_active or state.refresh_active or state.replacement
+    or not host_current(state) or next(state.replica.inventory.pending or {}) then return false end
+  state.worktree_changed = false
+  M.refresh(state)
+  return true
 end
 
 local function accepted_visible(state, operation)
@@ -152,7 +164,7 @@ local function request(state, params, callback, operation, prepare)
         local next_request = table.remove(state.request_queue, 1)
         if next_request then next_request()
         elseif state.active then
-          if not M.flush_diff_controls(state) then
+          if not flush_worktree(state) and not M.flush_diff_controls(state) then
             if state.navigation then M.navigate_step(state) else M.demand(state) end
           end
         end
@@ -335,6 +347,7 @@ local function publish_updates(state, usable, dispatched)
   require("forge.startup_log").watch_redraw(state.replica.buffer, state.document, started,
     "status.update.redraw", { operation = last.operation_id, phase = last.phase })
   if state.commands then state.commands.refresh() end
+  flush_worktree(state)
   M.demand(state)
 end
 
@@ -739,6 +752,7 @@ function M.refresh(state, callback)
       end
       record("complete", { status = failure and "failed" or "ok" })
       for _, complete in ipairs(callbacks) do complete(not failure, failure) end
+      flush_worktree(state)
     end
     local function finish(result, failure, snapshot, bodies, candidates)
       local apply_started = perf.now()
@@ -1329,7 +1343,11 @@ function M.open(options)
       local dispatched = vim.uv.hrtime()
       vim.schedule(function()
         if not state.active or (state.host_generation and generation ~= state.host_generation) then return end
-        if event == "status.resync" then recover(state)
+        if event == "status.changed" then
+          for _, diagnostic in ipairs(update.diagnostic or {}) do notice(diagnostic) end
+          state.worktree_changed = true
+          flush_worktree(state)
+        elseif event == "status.resync" then recover(state)
         elseif event == "status.update" then M.apply_update(state, update, dispatched) end
       end)
     end)
@@ -1680,6 +1698,7 @@ function M.open(options)
       elapsed_ms = math.floor((vim.uv.hrtime() - open_started) / 1e6) })
     state.finish_open()
     state.ready = true
+    flush_worktree(state)
     if options.bind ~= false then
       require("forge.startup_log").watch_redraw(state.replica.buffer, document, open_started)
       vim.cmd.redraw()

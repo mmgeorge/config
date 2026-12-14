@@ -206,6 +206,10 @@ Register `function(event, payload, session_id)` and return a no-argument unsubsc
 
 Register `function(event, update, generation)` for the supplied document identity and return an unsubscribe function. Registration does not initialize the host. The view validates document revision and generation before applying delayed updates, then unsubscribes when disposed.
 
+For an open Status document, `status.changed` requests an ordinary refresh.
+Its payload is an empty object or a `diagnostic` array in an object when the
+watcher reports an error. It carries no revision or mutation acknowledgement.
+
 ## Background generation
 
 ### `generation_get_config(selection)`

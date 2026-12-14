@@ -43,7 +43,7 @@ The runner starts each Forge case in a fresh headless Neovim. Do not launch anot
 
 ## Suites
 
-The `lua-test` and `lua-host-test` adapters accept discovered test IDs or affected repository paths. Run editor integration cases with `lua-test`, including cases using mocks, recordings or real Git. Use `lua-host-test` for the provider smoke cases after `rust-build`.
+The `lua-test` and `lua-host-test` adapters accept discovered test IDs or affected repository paths. Run editor integration cases with `lua-test`, including cases using mocks, recordings or real Git. Use `lua-host-test` after `rust-build` for provider smoke cases and the Status case that checks external worktree and index writes while the view stays focused.
 
 Keep the smoke cases in `integration/views/harness/provider_smoke.test.lua` relative to the Forge test directory. The cases are `smoke_codex`, `smoke_claude`, `smoke_copilot` and `smoke_antigravity`. When adding a selectable provider, add one smoke case with `-- requires-forge-host` immediately above its top-level declaration. The marker assigns the case to the host partition during discovery and execution.
 

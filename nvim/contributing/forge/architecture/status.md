@@ -194,6 +194,20 @@ animation clock replaces only the spinner glyph with an overlay on the owning
 row. This leaves the buffer text, sidebar projection and expanded diffs intact.
 The next context publication clears the overlays before replacing the rows.
 
+Open Status documents share a Rust filesystem watcher per worktree. The
+watcher registers individual directories, pruning ignored trees with Git's
+exclude stack and retaining ancestors of tracked paths. It also monitors
+the worktree index and HEAD, common refs and repository ignore files.
+The last document to close releases the watcher. Immutable comparisons
+have no subscription.
+
+The host groups filesystem events into 150 ms batches and publishes
+`status.changed` to each affected document. An initial notification covers
+changes made while registration ran. Lua routes notifications through its
+existing request queue and keeps one pending refresh during an active one.
+Only refresh results advance the document. A watcher failure leaves manual
+and focus refresh available.
+
 An external refresh observes the whole inventory because Forge does not know which paths changed. A known write instead reconciles the staged and unstaged sides of its affected paths. Both send changed records, retired handles, and section edits. Adding one file to Staged sends its handle and insertion offset, not the other staged handles. The host still maintains a sorted vector, so an insertion can shift handles in memory without reading those files or serializing their rows.
 
 The editor applies section edits against the base revision. It uses the row index to skip consecutive runs of unchanged files, including their loaded bodies. For example, removing the last unstaged file changes the physical position of every staged file but does not require text or metadata edits for any of them. A matching settlement advances the inventory revision and pending operations without rewriting buffer text.

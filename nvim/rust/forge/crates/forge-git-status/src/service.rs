@@ -183,6 +183,7 @@ pub struct StatusService {
     pub(crate) syntax: Arc<SourceAnalysis>,
     pub(crate) writer: Arc<GitWriteService>,
     context: Arc<crate::context::StatusContextService>,
+    watches: Arc<crate::watcher::WorktreeStore>,
     pub(crate) document: Arc<Mutex<HashMap<DocumentId, Arc<tokio::sync::Mutex<StatusDocument>>>>>,
     pub(crate) admitted: Arc<DocumentAdmissionStore>,
     pub(crate) closed: Arc<AtomicBool>,
@@ -213,6 +214,7 @@ impl StatusService {
             diff,
             syntax,
             writer,
+            watches: Arc::default(),
             document: Arc::new(Mutex::new(HashMap::new())),
             admitted: Arc::new(DocumentAdmissionStore::default()),
             closed: Arc::new(AtomicBool::new(false)),
@@ -355,6 +357,24 @@ impl StatusService {
                 file_count,
             },
         ))
+    }
+
+    /// Keep the subscription alive only while this Status document is open.
+    pub async fn watch_worktree<F>(
+        &self,
+        id: &DocumentId,
+        publish: impl Fn(Option<String>) -> F + Send + 'static,
+    ) -> Result<()>
+    where
+        F: Future<Output = bool> + Send,
+    {
+        let owner = self.get(id)?;
+        let mut document = owner.lock().await;
+        document.watch = Some(
+            self.watches
+                .subscribe(&document.repository.identity, publish)?,
+        );
+        Ok(())
     }
 
     pub async fn snapshot(&self, id: &DocumentId) -> Result<StatusSnapshot> {

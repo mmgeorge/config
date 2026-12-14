@@ -38,6 +38,7 @@ pub(crate) struct StatusDocument {
     pub stash: Option<(forge_git::stash::StashTarget, forge_git::stash::StashSide)>,
     pub local_path: Option<forge_git::RepositoryPath>,
     pub _admission: DocumentAdmission,
+    pub watch: Option<crate::watcher::Subscription>,
     pub history: std::collections::VecDeque<crate::mutation::SelectionVersion>,
     pub pending: Vec<u64>,
 }
@@ -397,6 +398,7 @@ impl StatusDocument {
             stash: None,
             local_path,
             _admission: admission,
+            watch: None,
             history: Default::default(),
             pending: Vec::new(),
         })

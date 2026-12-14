@@ -927,6 +927,27 @@ impl HostRouter {
                             .status
                             .open_with_timing(document, workspace)
                             .await?;
+                        let target = snapshot.document.clone();
+                        let delivery = sink.clone();
+                        self.host
+                            .status
+                            .watch_worktree(&snapshot.document, move |failure| {
+                                let sink = delivery.clone();
+                                let document = target.0.clone();
+                                async move {
+                                    let Ok(event) = DocumentEvent::new(
+                                        document,
+                                        DocumentEventName::StatusChanged,
+                                        reply::Resync {
+                                            diagnostic: failure.into_iter().collect(),
+                                        },
+                                    ) else {
+                                        return false;
+                                    };
+                                    sink.send_wait(Message::DocumentEvent(event)).await.is_ok()
+                                }
+                            })
+                            .await?;
                         let serialization_started = std::time::Instant::now();
                         let result = Response::success(request.id, snapshot)?;
                         sink.send_progress(Message::RequestEvent(RequestEvent::new(
