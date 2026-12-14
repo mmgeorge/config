@@ -1208,6 +1208,15 @@ T["an expanded change request follows its active exchange through live and saved
   host:take(rpc.thread_status_get):reply({ exchange_id = "41", block = block, response = reply })
   eq(buffer.find_row(replica.buffer, reply.text), nil)
   host:publish("document_changed", { status = { kind = "working" } }, "origin")
+  host:take(rpc.thread_status_get):reply({ exchange_id = "42", block = block })
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, block.text[1])), 0 })
+  eq(comments.message_at_cursor(window).target, "summary")
+  host:publish("document_changed", { status = { kind = "working" } }, "origin")
+  host:take(rpc.thread_status_get):reply({ exchange_id = "42", block = block,
+    response = { stream_id = reply.stream_id, text = " \n" } })
+  eq(buffer.find_row(replica.buffer, "Answer"), nil)
+  eq(vim.fn.line("."), buffer.find_row(replica.buffer, block.text[1]))
+  host:publish("document_changed", { status = { kind = "working" } }, "origin")
   local stream = host:take(rpc.thread_status_get)
   local view = require("forge.buffer")
   assert(view.set_expansion(replica, "file:1", false))
@@ -1217,8 +1226,7 @@ T["an expanded change request follows its active exchange through live and saved
   eq(buffer.find_row(replica.buffer, reply.text), nil)
   assert(view.set_expansion(replica, "file:1", true))
   eq(attached_text(replica, "request"), "new content")
-  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, block.text[1])), 0 })
-  eq(comments.message_at_cursor(window).target, "summary")
+  eq(buffer.find_row(replica.buffer, block.text[1]), nil)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, reply.text)), 0 })
   eq(comments.message_at_cursor(window), { session_id = "origin", exchange_id = "42", stream_id = reply.stream_id })
   host:publish("document_changed", { status = { kind = "idle" } }, "origin")
@@ -1389,6 +1397,15 @@ T["discussion progress and prompt rows address distinct parts of the same exchan
   eq(address(block.text[1]), {
     session_id = links[1].fork_session_id, exchange_id = "42", stream_id = "second", target = "summary",
   })
+  local reply = mock_client.recording("discussion-response.json")
+  local fork = links[1].fork_session_id
+  host:defer(rpc.thread_status_get)
+  host:publish("document_changed", { status = { kind = "working" } }, fork)
+  host:take(rpc.thread_status_get):reply({ exchange_id = "42", block = block, response = reply })
+  eq(buffer.find_row(replica.buffer, block.text[1]), nil)
+  eq(vim.fn.line("."), buffer.find_row(replica.buffer, reply.text))
+  eq(comments.message_at_cursor(window), { session_id = fork, exchange_id = "42", stream_id = reply.stream_id })
+  eq(type(buffer.find_row(replica.buffer, "Earlier answer")), "number")
 end
 
 T["archive from an answer targets its fork and waits for confirmation"] = function()

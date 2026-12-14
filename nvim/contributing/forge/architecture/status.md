@@ -153,7 +153,8 @@ handoff to another session. A request within the fork already appears in its
 conversation. Standalone changes use the same reader with `change_input_id`
 to isolate the receiving session's exchange. Folding or retiring the card
 stops its readers. The shared presenter matches live status and answer text
-by exchange ID, then replaces the live answer with the saved stream.
+by exchange ID. The first nonblank answer replaces that exchange's progress
+in the same redraw. The saved stream then replaces the live answer.
 
 Status queries discussion links by worktree and base when either changes. The
 shared comment projection starts restored cards collapsed and loads saved

@@ -276,8 +276,15 @@ function M.present(annotation, exchanges, session_id, walkthrough, headings)
           message = address(exchange, exchange.prompt_stream_id, "prompt") }
       end
     end
-    local answered = type(exchange.response) == "string"
-    if exchange.progress or exchange.active_state or not answered and (exchange.interrupted or type(exchange.diagnostic) == "string") then
+    if type(exchange.response) == "string" and exchange.response:find("%S") then
+      local suggestion
+      if not exchange.active_state and M.has_suggestion(exchange.response) and type(exchange.prompt) == "string" then
+        suggestion = { request = exchange.prompt, opening = opening_context(exchanges) }
+      end
+      replies[#replies + 1] = { heading = "Answer", body_lines = vim.split(exchange.response, "\n", { plain = true }),
+        message = address(exchange, exchange.response_stream_id), suggestion = suggestion,
+        literal = exchange.active_state and true or nil }
+    elseif exchange.progress or exchange.active_state or exchange.interrupted or type(exchange.diagnostic) == "string" then
       local reply = { heading = "Discussion", message = address(exchange, exchange.prompt_stream_id, "summary") }
       if exchange.interrupted then
         reply.status = { { text = "Interrupted", group = "ForgeStatusHint" } }
@@ -291,15 +298,6 @@ function M.present(annotation, exchanges, session_id, walkthrough, headings)
         reply.status = { { text = label, group = "ForgeStatusHint" } }
       end
       replies[#replies + 1] = reply
-    end
-    if answered then
-      local suggestion
-      if not exchange.active_state and M.has_suggestion(exchange.response) and type(exchange.prompt) == "string" then
-        suggestion = { request = exchange.prompt, opening = opening_context(exchanges) }
-      end
-      replies[#replies + 1] = { heading = "Answer", body_lines = vim.split(exchange.response, "\n", { plain = true }),
-        message = address(exchange, exchange.response_stream_id), suggestion = suggestion,
-        literal = exchange.active_state and true or nil }
     end
   end
   annotation.replies = replies
