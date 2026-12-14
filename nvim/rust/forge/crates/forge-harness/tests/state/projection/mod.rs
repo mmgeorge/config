@@ -222,7 +222,7 @@ fn agents_summary_names_a_child_run_twice_once() -> forge_harness::error::Result
         child.tool_counter.total = 3;
         child_exchange.push(child);
     }
-    let mut run = child_agent("child-0", "explorer");
+    let mut run = child_agent("child-0", "explorer-1");
     run.selection = Some(forge_harness::agent::AgentSelection {
         profile: "code-explorer".into(),
         instructions: String::new(),
@@ -263,10 +263,12 @@ fn agents_summary_names_a_child_run_twice_once() -> forge_harness::error::Result
             .any(|row| row.starts_with("Agents · 1/1 completed")),
         "{rows:#?}"
     );
-    assert!(
-        rows.iter().any(|row| row.starts_with("◇ Resumed explorer")),
-        "{rows:#?}"
-    );
+    for action in ["Spawned", "Resumed"] {
+        assert!(
+            rows.contains(&format!("◇ {action} explorer #1 · 󱐌 gpt-6-luna")),
+            "{rows:#?}"
+        );
+    }
     let leaves = rows
         .iter()
         .filter(|row| row.starts_with("✓ "))

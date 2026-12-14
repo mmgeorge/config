@@ -25,7 +25,7 @@ use super::transcript::TranscriptRenderer;
 
 mod checks;
 mod compaction;
-use forge_transcript::agent::{AgentModel, AgentResult, observed_heading_text, spawned_label};
+use forge_transcript::agent::{AgentModel, AgentResult, agent_reference_label, observed_heading_text};
 use forge_transcript::event::session_event_text;
 pub(crate) use forge_transcript::event::turn_stop_notice;
 use forge_transcript::heading;
@@ -1471,15 +1471,11 @@ impl<'profile> TimelineRenderer<'profile> {
         run: Option<&crate::agent::Agent>,
         resumed: bool,
     ) -> Result<()> {
-        let label = match run {
-            Some(run) => spawned_label(run.label(), run.selection.as_ref()),
-            None => "◇ Spawned agent".into(),
-        };
-        let text = if resumed {
-            label.replacen("◇ Spawned", "◇ Resumed", 1)
-        } else {
-            label
-        };
+        let text = agent_reference_label(
+            run.map_or("agent", |run| run.label()),
+            run.and_then(|run| run.selection.as_ref()).map(AgentModel::Live),
+            resumed,
+        );
         self.literal(
             &delegation.id,
             &text,

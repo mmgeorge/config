@@ -19,23 +19,19 @@ pub fn observed_heading_text(
 
 /// Format a child's resolved speed icon before its model.
 pub fn agent_model_label(selection: &AgentSelection) -> String {
-    let speed = match selection.service_tier {
-        ServiceTier::Standard => "",
-        ServiceTier::Fast => "󱐌 ",
-        ServiceTier::Ultrafast => "󱐋 ",
-    };
-    format!("{speed}{}", selection.model)
+    AgentModel::Live(selection).label()
 }
 
-/// Include the resolved provider and model once the child has a selection.
-pub fn spawned_label(name: &str, selection: Option<&AgentSelection>) -> String {
-    let mut label = format!("◇ Spawned {name}");
-    if let Some(selection) = selection {
-        label.push_str(&format!(
-            " · {} · {}",
-            selection.provider.as_str(),
-            agent_model_label(selection)
-        ));
+/// Format a live or saved assignment with the child's display number and model.
+pub fn agent_reference_label(name: &str, model: Option<AgentModel<'_>>, resumed: bool) -> String {
+    let action = if resumed { "Resumed" } else { "Spawned" };
+    let mut label = match numbered_name(name) {
+        Some((profile, number)) => format!("◇ {action} {profile} #{number}"),
+        None => format!("◇ {action} {name}"),
+    };
+    if let Some(model) = model {
+        label.push_str(" · ");
+        label.push_str(&model.label());
     }
     label
 }
@@ -214,6 +210,22 @@ pub enum AgentModel<'a> {
     Saved { model: &'a str, tier: ServiceTier },
 }
 
+impl AgentModel<'_> {
+    /// Format the selected model with its speed icon.
+    fn label(self) -> String {
+        let (model, tier) = match self {
+            Self::Live(selection) => (selection.model.as_str(), selection.service_tier),
+            Self::Saved { model, tier } => (model, tier),
+        };
+        let speed = match tier {
+            ServiceTier::Standard => "",
+            ServiceTier::Fast => "󱐌 ",
+            ServiceTier::Ultrafast => "󱐋 ",
+        };
+        format!("{speed}{model}")
+    }
+}
+
 /// Facts recorded for a child result, independent of the parent's display preferences.
 pub struct AgentResult<'a> {
     pub state: ExchangeState,
@@ -231,20 +243,9 @@ impl AgentResult<'_> {
         measurements: &HeadingMeasurements,
         display: HeadingDisplay,
     ) -> AgentResultRow {
-        let model = match self.model {
-            Some(AgentModel::Live(selection)) => Some(agent_model_label(selection)),
-            Some(AgentModel::Saved { model, tier }) => {
-                let speed = match tier {
-                    ServiceTier::Standard => "",
-                    ServiceTier::Fast => "󱐌 ",
-                    ServiceTier::Ultrafast => "󱐋 ",
-                };
-                Some(format!("{speed}{model}"))
-            }
-            None => None,
-        };
+        let model = self.model.map(AgentModel::label);
         let elapsed = measurements.elapsed_ms.map(crate::duration::duration_label);
-        let (number, name) = agent_identity(self.name, self.number);
+        let (name, number) = numbered_name(self.name).unwrap_or((self.name, self.number));
         let speed = crate::heading::response_speed(
             measurements.output_tokens,
             measurements.estimated_model_active_ms,
@@ -280,24 +281,18 @@ impl AgentResult<'_> {
             marker: agent_result_marker(self.state),
             elapsed,
             number: format!("#{number}"),
-            name,
+            name: name.to_owned(),
             model,
             metrics,
         }
     }
 }
 
-fn agent_identity(name: &str, fallback_number: usize) -> (usize, String) {
-    let Some((prefix, suffix)) = name.rsplit_once('-') else {
-        return (fallback_number, name.to_owned());
-    };
-    let Ok(number) = suffix.parse::<usize>() else {
-        return (fallback_number, name.to_owned());
-    };
-    if prefix.is_empty() || number == 0 {
-        return (fallback_number, name.to_owned());
-    }
-    (number, prefix.to_owned())
+/// Split the generated ordinal while preserving hyphens within profile names.
+fn numbered_name(name: &str) -> Option<(&str, usize)> {
+    let (prefix, suffix) = name.rsplit_once('-')?;
+    let number = suffix.parse().ok()?;
+    (!prefix.is_empty() && number > 0).then_some((prefix, number))
 }
 
 fn agent_result_marker(state: ExchangeState) -> &'static str {

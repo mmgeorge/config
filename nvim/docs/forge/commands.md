@@ -933,7 +933,12 @@ Open a skill or instruction row to visit its source. Consecutive skill reads, in
 
 The live check status shows test progress as counts, including for a single test. Test names and IDs appear in check details.
 
-Select an assignment in the Thought fold to visit the child's transcript. Forge shows a single running agent on one status line. Multiple agents share headings by profile, model, and speed, with up to two previews per row. The status area grows to 16 rows. On narrow windows, Forge shortens the previews first.
+Select an assignment in the Thought fold to visit the child's transcript.
+The first assignment reads `◇ Spawned worker #1 · gpt-6.3-astra` for a worker
+using that model. Follow-ups use `Resumed`. The child's address remains
+`/root/worker-1`.
+
+Forge shows a single running agent on one status line. Multiple agents share headings by profile, model, and speed, with up to two previews per row. The status area grows to 16 rows. On narrow windows, Forge shortens the previews first.
 
 When a child finishes, the **Agents** fold starts closed. Its heading summarizes the latest assignment per agent, including the elapsed span, tool totals, optional token usage, and distinct changed files when available. Older exchanges may show a plain **Agents** heading. Expand the fold to see individual outcomes. Enter opens the selected child's transcript. Automatic child reports no longer appear as user messages.
 

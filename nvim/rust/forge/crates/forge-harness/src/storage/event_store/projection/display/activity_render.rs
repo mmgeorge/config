@@ -15,9 +15,11 @@ use crate::storage::event_store::activity::{
     Activity, ActivityRow, Compaction, ToolCall, ToolOutcome,
 };
 use crate::turn::ToolState;
-use forge_provider_api::ServiceTier;
 use forge_transcript::{
-    compaction::compaction_heading_label, identity::DisplayId, transcript::TranscriptRenderer,
+    agent::{AgentModel, agent_reference_label},
+    compaction::compaction_heading_label,
+    identity::DisplayId,
+    transcript::TranscriptRenderer,
 };
 
 use super::super::{Body, DocumentTextRole, retain_indexed_summary, retained_text};
@@ -123,15 +125,13 @@ pub(super) fn render_agent_reference(
     } else {
         &reference.name
     };
-    let speed = match reference.service_tier {
-        ServiceTier::Standard => "",
-        ServiceTier::Fast => "󱐌 ",
-        ServiceTier::Ultrafast => "󱐋 ",
-    };
-    let action = if resumed { "Resumed" } else { "Spawned" };
-    let label = format!(
-        "◇ {action} {name} · {} · {speed}{}",
-        reference.provider, reference.model_id
+    let label = agent_reference_label(
+        name,
+        Some(AgentModel::Saved {
+            model: &reference.model_id,
+            tier: reference.service_tier,
+        }),
+        resumed,
     );
     let delegation = reference.display(exchange_id);
     let id = BlockId(format!(
