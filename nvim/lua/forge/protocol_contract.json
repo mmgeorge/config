@@ -1056,6 +1056,13 @@
       "admission": "ordinary",
       "recovery": "none"
     },
+    "thread.archive": {
+      "session_context": "required",
+      "ownership": "none",
+      "readiness": "runtime",
+      "admission": "ordinary",
+      "recovery": "none"
+    },
     "status.change.list": {
       "session_context": "none",
       "ownership": "none",

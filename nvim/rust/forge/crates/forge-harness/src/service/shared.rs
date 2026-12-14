@@ -1,6 +1,6 @@
 use super::*;
 use crate::broker::observation::saved;
-use crate::protocol::thread::{GetThreadStatus, OpenThread, OpenedThread};
+use crate::protocol::thread::{ArchiveThread, GetThreadStatus, OpenThread, OpenedThread};
 use forge_provider_api::capability::CapabilityId;
 
 use crate::protocol::session::{
@@ -30,6 +30,7 @@ pub(super) fn handles(method: RuntimeMethod) -> bool {
             method,
             RuntimeMethod::ThreadOpen
                 | RuntimeMethod::ThreadStatusGet
+                | RuntimeMethod::ThreadArchive
                 | RuntimeMethod::SettingsGet
                 | RuntimeMethod::SettingsProviderGet
                 | RuntimeMethod::SettingsProviderSet
@@ -69,6 +70,14 @@ pub(super) async fn dispatch(
     let method = RuntimeMethod::decode(&request.method)?;
     if method == RuntimeMethod::ThreadOpen {
         return Box::pin(open_thread(registry, session_id, request, message_sink)).await;
+    }
+    if method == RuntimeMethod::ThreadArchive {
+        let id = session_id.context("thread archive requires a session ID")?;
+        let result = archive_thread(&registry, id, request.decode_params()?, message_sink).await?;
+        message_sink
+            .send_response(Response::success(request.id, result)?)
+            .await?;
+        return Ok(());
     }
     if method == RuntimeMethod::ThreadStatusGet {
         let params: GetThreadStatus = request.decode_params()?;
@@ -269,6 +278,39 @@ pub(super) async fn dispatch(
         }
         _ => crate::error::bail!("request is not owned by shared services"),
     }
+}
+
+/// Archive an existing card without opening its session or following a link to another owner.
+async fn archive_thread(
+    registry: &SessionControllerRegistry,
+    id: String,
+    target: ArchiveThread,
+    messages: &MessageSender,
+) -> Result<SessionArchive> {
+    use crate::storage::preferences::SessionListPreference;
+
+    let root = PathBuf::from(&registry.initialize.data_root);
+    let input = match target {
+        ArchiveThread::Discussion {} => None,
+        ArchiveThread::ChangeRequest { input_id } => Some(input_id),
+    };
+    let controller = registry.controller_by_id.read().await.get(&id).cloned();
+    let foreground = match &controller {
+        Some(controller) => cancellation::thread_foreground(controller, input.as_deref())?,
+        None => None,
+    };
+    let (root, id) = tokio::task::spawn_blocking(move || {
+        crate::storage::HistoryReader::current(&root)?
+            .validate_thread_archive(&id, input.as_deref())?;
+        Ok::<_, crate::HarnessError>((root, id))
+    })
+    .await??;
+    if let (Some(controller), Some(foreground)) = (controller, foreground) {
+        cancellation::stop_thread(&controller, foreground, messages).await?;
+    }
+    tokio::task::spawn_blocking(move || SessionListPreference::Archived.set(&root, &id, true))
+        .await??;
+    Ok(SessionArchive { archived: true })
 }
 
 /// Reserve a discussion or reopen the owner of the matching persisted reservation.

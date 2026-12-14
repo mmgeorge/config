@@ -437,6 +437,10 @@ M.thread_exchange_list = bind("thread.exchange.list")
 ---@type fun(session_id: string, params: ForgeRepoThreadStatusRequest, callback: fun(result: ForgeRepoThreadStatus?, failure: string?, detail: ForgeRpcError?), progress?: function):integer?
 M.thread_status_get = bind("thread.status.get")
 
+---@alias ForgeThreadArchive {kind:"discussion"}|{kind:"change_request", input_id:string}
+---@type fun(session_id:string, params:ForgeThreadArchive, callback:fun(result:{archived:boolean}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+M.thread_archive = bind("thread.archive")
+
 ---@type fun(params: ForgeRepoThreadScope, callback: fun(result: ForgeRepoStatusChange[]?, failure: string?, detail: ForgeRpcError?), progress?: function):integer?
 M.status_change_list = bind("status.change.list")
 

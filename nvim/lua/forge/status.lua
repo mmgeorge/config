@@ -877,9 +877,11 @@ end
 ---@param visual? boolean
 function M.stash_action(state, action, visual)
   if not host_current(state) then notice(host_unavailable_message) return end
+  local window = vim.api.nvim_get_current_win()
+  if action == "stash_drop" and not visual and state.diff_questions
+    and state.diff_questions.archive_at_cursor(window) then return end
   local controller = state.stashes
   if not controller then return end
-  local window = vim.api.nvim_get_current_win()
   if action == "stash_new" then controller.new(window) return end
   if action == "stash_drop" then
     if not drop_stashes(state, window, visual) then notice("Select one or more stash headings") end

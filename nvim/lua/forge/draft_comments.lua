@@ -1353,6 +1353,16 @@ function M.toggle_thread_fold(buf, win)
   return true
 end
 
+---Get the annotation that owns the header, body or reply under the cursor.
+---@param window integer
+---@return ForgeDraftComment?
+function M.annotation_at_cursor(window)
+  local state = state_by_buf[vim.api.nvim_win_get_buf(window)]
+  if not state then return end
+  local annotation = annotation_at_row(state, vim.api.nvim_win_get_cursor(window)[1] - 1)
+  return annotation
+end
+
 ---@param buf integer
 function M.delete_at_cursor(buf)
   local state = state_by_buf[buf]

@@ -553,6 +553,61 @@ impl PortableSettings {
     }
 }
 
+/// Describe the model controls a new conversation inherits before the provider opens.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct InitialModel {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
+    pub effort: String,
+    pub service_tier: crate::provider::ServiceTier,
+}
+
+impl InitialModel {
+    /// Start with the host configuration or the workspace's last selection.
+    pub(crate) fn inherit(
+        model: String,
+        effort: String,
+        preference: Option<&crate::session::HarnessPreference>,
+    ) -> Self {
+        let Some(saved) = preference else {
+            return Self {
+                model,
+                model_label: None,
+                effort,
+                service_tier: Default::default(),
+            };
+        };
+        Self {
+            model: saved.model.clone(),
+            model_label: saved
+                .model_setting
+                .get(&saved.model)
+                .and_then(|setting| setting.label.clone()),
+            effort: saved.effort.clone(),
+            service_tier: saved.service_tier,
+        }
+    }
+
+    fn apply(&mut self, defaults: &ProviderPreferences) -> Result<()> {
+        if let Some(Some(model)) = &defaults.model {
+            ensure!(!model.trim().is_empty(), "saved model cannot be empty");
+            if self.model != *model {
+                self.model_label = None;
+                self.model.clone_from(model);
+            }
+        }
+        if let Some(Some(effort)) = &defaults.effort {
+            ensure!(!effort.trim().is_empty(), "saved effort cannot be empty");
+            self.effort.clone_from(effort);
+        }
+        if let Some(tier) = defaults.service_tier {
+            self.service_tier = tier.context("saved service tier cannot be null")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// Carries optimistic concurrency across windows, processes, and providers.
 pub struct SettingsSnapshot {
@@ -597,35 +652,37 @@ impl SettingsSnapshot {
         session: &mut crate::session::HarnessSession,
         preference: Option<&crate::session::HarnessPreference>,
     ) -> Result<()> {
-        if self.workspace_choice_is_newer(preference) {
-            return Ok(());
-        }
-        let Some(defaults) = self.provider.clone() else {
+        let Some(defaults) = self.applicable_defaults(preference) else {
             return Ok(());
         };
-        if let Some(Some(model)) = defaults.model {
-            ensure!(!model.trim().is_empty(), "saved model cannot be empty");
-            // Saved configuration does not confirm the model used by a native turn, and a
-            // label learned for a different model no longer names this one.
-            let model_label = (session.model == model)
-                .then(|| session.model_label.clone())
-                .flatten();
-            session.select_model(model, model_label);
+        let mut selection = InitialModel {
+            model: session.model.clone(),
+            model_label: session.model_label.clone(),
+            effort: session.effort.clone(),
+            service_tier: session.service_tier,
+        };
+        selection.apply(defaults)?;
+        if matches!(defaults.model, Some(Some(_))) {
+            session.select_model(selection.model, selection.model_label);
         }
-        if let Some(Some(effort)) = defaults.effort {
-            ensure!(!effort.trim().is_empty(), "saved effort cannot be empty");
-            session.effort = effort;
+        session.effort = selection.effort;
+        session.service_tier = selection.service_tier;
+        if let Some(window) = &defaults.context_window {
+            session.context_window.clone_from(window);
         }
-        if let Some(tier) = defaults.service_tier {
-            session.service_tier = tier.context("saved service tier cannot be null")?;
-        }
-        if let Some(window) = defaults.context_window {
-            session.context_window = window;
-        }
-        if let Some(executor) = defaults.plan_executor {
+        if let Some(executor) = defaults.plan_executor.clone() {
             session.plan_executor = executor.context("saved plan executor cannot be null")?;
         }
         Ok(())
+    }
+
+    fn applicable_defaults(
+        &self,
+        preference: Option<&crate::session::HarnessPreference>,
+    ) -> Option<&ProviderPreferences> {
+        self.provider
+            .as_ref()
+            .filter(|_| !self.workspace_choice_is_newer(preference))
     }
 }
 
@@ -984,6 +1041,24 @@ impl SettingsStore {
             provider,
             provider_revision,
         })
+    }
+
+    /// Resolve the same inherited controls as startup without reserving a session.
+    pub(crate) fn initial_model(
+        &self,
+        workspace: &str,
+        provider: &str,
+        model: String,
+        effort: String,
+    ) -> Result<InitialModel> {
+        let saved =
+            crate::storage::preferences::load_preference(&self.connection, workspace, provider)?;
+        let mut selection = InitialModel::inherit(model, effort, saved.as_ref());
+        let settings = self.get(workspace, "", provider)?;
+        if let Some(defaults) = settings.applicable_defaults(saved.as_ref()) {
+            selection.apply(defaults)?;
+        }
+        Ok(selection)
     }
 
     /// Replace one complete layer atomically, rejecting stale revisions without effects.

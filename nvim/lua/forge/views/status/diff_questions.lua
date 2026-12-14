@@ -269,6 +269,7 @@ function M.attach(replica)
   ---@class ForgeStatusDiffQuestions : ForgeCommentComposerState
   ---@field open fun(visual: boolean, action: "ask"|"request_changes")
   ---@field close fun()
+  ---@field archive_at_cursor fun(window: integer): boolean
   ---@field demand fun(done: table<integer|string, boolean>): integer|string?
   ---@field sync fun(window: integer, ready: fun())
   local owner = {}
@@ -276,6 +277,7 @@ function M.attach(replica)
   local threads = require("forge.shared.thread_view").attach(function(message)
     notifications.error(message, "Forge discussion")
   end, function(card) present_discussion(card) end)
+  owner.archive_at_cursor = threads.archive_at_cursor
   ---@type table<string, ForgeStatusQuestionCard>
   local cards = threads.cards
   local source = {}
@@ -435,6 +437,7 @@ function M.attach(replica)
   end
 
   local function attach_change(change, scope, collapsed)
+    if threads.archived[change.session_id] or threads.archived[change.source.discussion_session_id] then return end
     pending_change[change.input_id] = not change.exchange_id and change or nil
     local parent_id = change.source.discussion_session_id
     local parent = parent_id and cards[parent_id]
@@ -471,6 +474,31 @@ function M.attach(replica)
     card.annotation.message = change_address(change)
   end
 
+  local function prune_changes(scope, keep)
+    local changed = false
+    for index = #state.annotation_list, 1, -1 do
+      local annotation = state.annotation_list[index]
+      local card = cards[annotation.id]
+      if card and (not scope or vim.deep_equal(card.anchor.scope, scope)) then
+        if card.handoffs then
+          local count = #card.handoffs
+          card.handoffs = vim.tbl_filter(keep, card.handoffs)
+          if #card.handoffs ~= count then
+            present_discussion(card)
+            changed = true
+          end
+        end
+        if threads.archived[annotation.id] or card.change and not keep(card.change) then
+          threads.remove(annotation.id)
+          state.folded_thread[annotation.id] = nil
+          table.remove(state.annotation_list, index)
+          changed = true
+        end
+      end
+    end
+    return changed
+  end
+
   local change_revision = 0
   local function read_changes(scope, generation, window, ready)
     change_revision = change_revision + 1
@@ -485,26 +513,11 @@ function M.attach(replica)
           retained[change.input_id] = true
           attach_change(change, scope, true)
         end
-        for index = #state.annotation_list, 1, -1 do
-          local annotation = state.annotation_list[index]
-          local card = cards[annotation.id]
-          if card and vim.deep_equal(card.anchor.scope, scope) then
-            if card.change and not retained[card.change.input_id] then
-              pending_change[card.change.input_id] = nil
-              threads.remove(annotation.id)
-              state.folded_thread[annotation.id] = nil
-              table.remove(state.annotation_list, index)
-            elseif card.handoffs then
-              local count = #card.handoffs
-              card.handoffs = vim.tbl_filter(function(change)
-                if retained[change.input_id] then return true end
-                pending_change[change.input_id] = nil
-                return false
-              end, card.handoffs)
-              if #card.handoffs ~= count then present_discussion(card) end
-            end
-          end
-        end
+        prune_changes(scope, function(change)
+          if retained[change.input_id] then return true end
+          pending_change[change.input_id] = nil
+          return false
+        end)
         comments.redraw(state)
         if ready then ready() end
       end)
@@ -571,17 +584,35 @@ function M.attach(replica)
       if #links == 0 then read_changes(scope, generation, window, ready) return end
       if not state and not mount(window) then return end
       for _, link in ipairs(links) do
-        local anchor = link.source_anchor
-        local discussion = discussions.capture({ scope = source_scope, anchor = anchor, label = anchor.path },
-          link.origin_session_id, link)
-        local card = add_discussion(discussion, { path = anchor.path, fingerprint = anchor.fingerprint,
-          line_range = anchor.line_range, scope = scope }, true)
-        if not state.folded_thread[card.annotation.id] then watch_discussion(card, false) end
+        if not threads.archived[link.fork_session_id] then
+          local anchor = link.source_anchor
+          local discussion = discussions.capture({ scope = source_scope, anchor = anchor, label = anchor.path },
+            link.origin_session_id, link)
+          local card = add_discussion(discussion, { path = anchor.path, fingerprint = anchor.fingerprint,
+            line_range = anchor.line_range, scope = scope }, true)
+          if not state.folded_thread[card.annotation.id] then watch_discussion(card, false) end
+        end
       end
       comments.redraw(state)
       if ready then ready() end
       read_changes(scope, generation, window, ready)
     end)
+  end
+
+  function threads.archive_changed(id, archived)
+    if not archived then
+      scope_key = nil
+      local window = vim.fn.win_findbuf(buf)[1]
+      if window and current_scope then owner.sync(window) end
+      return
+    end
+    if not state then return end
+    local changed = prune_changes(nil, function(change)
+      if change.session_id ~= id and change.source.discussion_session_id ~= id then return true end
+      pending_change[change.input_id] = nil
+      return false
+    end)
+    if changed then comments.redraw(state) end
   end
 
   function owner.open(visual, action)
@@ -634,7 +665,7 @@ function M.attach(replica)
         discussion_quote = parent and visual_lines or nil,
         is_current = function() return not closed end,
         discussion_sent = function(sent)
-          if closed then return end
+          if closed or threads.archived[discussion.link.fork_session_id] then return end
           local accepted = add_discussion(discussion, parent and parent.anchor or anchor, false, sent and sent.text)
           if context then accepted.context, accepted.excerpt = context, excerpt end
           target.follow(accepted.annotation)

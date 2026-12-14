@@ -3,7 +3,7 @@
 use super::*;
 use crate::exchange::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
-    CommandOutcome, CommandRequest, InputControl, StopForeground,
+    CommandOutcome, CommandRequest, CommandResult, ExecuteCommandError, InputControl, StopForeground,
 };
 
 /// Recognize supported root cancellation aliases at the transport boundary.
@@ -88,21 +88,7 @@ pub(super) async fn apply(
     } else {
         StopForeground::Absent
     };
-    let result = controller
-        .exchange_owner
-        .execute_identified(
-            CommandRequest {
-                id,
-                command: Command::CancelExchange(CancelExchangeRequest {
-                    input,
-                    foreground,
-                    steering: Vec::new(),
-                }),
-                input_control: InputControl::default(),
-            },
-            messages.clone(),
-        )
-        .await;
+    let result = execute_stop(controller, id, input, foreground, messages).await;
     let response = match result {
         Ok(result) => {
             let input = controller.coordinator.submissions.snapshot()?;
@@ -143,6 +129,74 @@ pub(super) async fn apply(
     };
     messages.send_control_response(response).await?;
     Ok(())
+}
+
+/// Capture the foreground before validating the saved card so Stop cannot select a successor.
+pub(super) fn thread_foreground(
+    controller: &SessionController,
+    change_input: Option<&str>,
+) -> Result<Option<uuid::Uuid>> {
+    let foreground = controller
+        .observer
+        .activity
+        .read()
+        .map_err(|_| crate::HarnessError::Poisoned("session activity lock poisoned"))?
+        .foreground_id;
+    if let (Some(_), Some(input)) = (foreground, change_input) {
+        let presentation = controller
+            .presentation
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+        if !presentation.unfinished_exchange().is_some_and(|exchange| {
+            exchange.input_message_id.as_deref() == Some(input)
+                && exchange.state() == crate::exchange::ExchangeState::Running
+        }) {
+            return Ok(None);
+        }
+    }
+    Ok(foreground)
+}
+
+/// Stop the captured work while retaining the accepted input in the archived session.
+pub(super) async fn stop_thread(
+    controller: &SessionController,
+    foreground: uuid::Uuid,
+    messages: &MessageSender,
+) -> Result<()> {
+    execute_stop(
+        controller,
+        CommandId::new(uuid::Uuid::new_v4().to_string())?,
+        CancelledInputPolicy::Retain,
+        StopForeground::Exact(foreground),
+        messages,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Commit a standard Stop through the exchange owner, including its foreground check.
+async fn execute_stop(
+    controller: &SessionController,
+    id: CommandId,
+    input: CancelledInputPolicy,
+    foreground: StopForeground,
+    messages: &MessageSender,
+) -> std::result::Result<CommandResult, ExecuteCommandError> {
+    controller
+        .exchange_owner
+        .execute_identified(
+            CommandRequest {
+                id,
+                command: Command::CancelExchange(CancelExchangeRequest {
+                    input,
+                    foreground,
+                    steering: Vec::new(),
+                }),
+                input_control: InputControl::default(),
+            },
+            messages.clone(),
+        )
+        .await
 }
 
 /// Interrupt the root invocation active when the owner handles pending user steering.

@@ -348,23 +348,22 @@ local function root_model_status(state)
   local configured_model = active_session.model or config.options.harness.model
   local confirmed_model = type(active_session.resolved_model) == "string" and active_session.resolved_model or nil
   local model_catalog = state.model_provider == active_session.provider and state.model_list or nil
-  local model_options = require("forge.views.harness.model_options")
   local displayed_model = confirmed_model or configured_model
   local saved_label = displayed_model == active_session.model and type(active_session.model_label) == "string"
     and active_session.model_label or nil
-  local model = model_options.label(model_catalog, displayed_model, saved_label)
   local selected = selected_settings(state)
-  if selected.model ~= configured_model then model = model_options.label(model_catalog, selected.model) end
+  if selected.model ~= configured_model then displayed_model, saved_label = selected.model, nil end
   -- The thinking field names the level the provider uses, the name the model picker gives it.
   local thinking_model = selected.model == "default" and configured_model == "default" and confirmed_model or selected.model
-  local effort = model_options.thinking(model_options.find(model_catalog, thinking_model), selected.effort)
+  local description = require("forge.render.harness.model_status").describe(
+    model_catalog, displayed_model, selected.effort, saved_label, thinking_model)
   local tier = selected.service_tier
   -- Selected values that differ from the applied ones and wait for existing work carry the marker;
   -- an idle change shows its value at once, while the host validates and applies it.
   local waiting = selected.waiting and (selected.model ~= configured_model
     or selected.effort ~= applied_setting(state, "effort")
     or tier ~= applied_setting(state, "service_tier"))
-  return ("%s %s%s"):format(model, effort, waiting and "*" or ""), tier
+  return description .. (waiting and "*" or ""), tier
 end
 
 ---Format the session's selected model, including pending effort changes.

@@ -4,8 +4,8 @@ use forge_harness::protocol::session::{
     DeleteSession, ForkSession, ForkTurn, ListForkTurns, ResumeSession,
 };
 use forge_harness::protocol::thread::{
-    GetThreadStatus, ListStatusChanges, ListThreadExchanges, ListThreads, OpenThread, Reservation,
-    SourceAnchor, SourceScope,
+    ArchiveThread, GetThreadStatus, ListStatusChanges, ListThreadExchanges, ListThreads, OpenThread,
+    Reservation, SourceAnchor, SourceScope,
 };
 use forge_harness::session::{ProviderForkState, SessionPurpose, WriteScope};
 use forge_harness::{
@@ -323,13 +323,33 @@ async fn discussion_status_tracks_the_live_followup_and_hides_context_by_default
 }
 
 #[tokio::test]
-async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Result<()> {
+async fn thread_archive_stops_the_discussion_and_leaves_its_origin_running() -> Result<()> {
     let InlineDiscussion {
         mut test,
         hold,
         id,
         scope,
     } = inline_discussion().await?;
+    test.client.hold_turn(&id).await?;
+    let archived = test
+        .client
+        .rpc(Some(&id), ArchiveThread::Discussion {})
+        .await?;
+    assert!(archived.archived);
+    assert!(test.client.rpc(None, ListThreads(scope)).await?.is_empty());
+    assert_eq!(
+        test.store.list_exchange(&id)?[1].state(),
+        ExchangeState::Cancelled
+    );
+    test.client.release(&test.session, &hold).await?;
+    assert_eq!(
+        settled(&test.store, &test.session, 2).await?[1].state(),
+        ExchangeState::Complete
+    );
+    test.shutdown().await
+}
+
+fn status_change(test: &Test, discussion_session_id: Option<String>) -> ApplyInput {
     let draft = PromptDraft {
         text: "Make the change.".into(),
         attachments: Vec::new(),
@@ -347,19 +367,108 @@ async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Resul
             location: "source.txt".into(),
             excerpt: vec!["+example".into()],
             quote: None,
-            thread: vec![StatusDiffExchange {
-                request: "Explain this change.".into(),
-                replies: vec!["Explanation".into()],
-            }],
+            thread: discussion_session_id
+                .iter()
+                .map(|_| StatusDiffExchange {
+                    request: "Explain this change.".into(),
+                    replies: vec!["Explanation".into()],
+                })
+                .collect(),
             source: Some(StatusDiffSource {
                 workspace: test.state.path().to_string_lossy().into_owned(),
                 base: "base".into(),
                 path: "source.txt".into(),
                 fingerprint: "raw:new:0".into(),
-                discussion_session_id: Some(id.clone()),
+                discussion_session_id,
             }),
         }),
     });
+    request
+}
+
+#[tokio::test]
+async fn thread_archive_stops_only_the_validated_status_input() -> Result<()> {
+    let mut test = Test::new().await?;
+    let hold = test.client.hold(&test.session).await?;
+    let request = status_change(&test, None);
+    test.client.rpc(Some(&test.session), request).await?;
+    test.client.wait(&test.session, &hold).await?;
+    let archive = |id: &str| ArchiveThread::ChangeRequest {
+        input_id: id.into(),
+    };
+    assert!(
+        test.client
+            .rpc(Some(&test.session), archive("other"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        test.store.list_exchange(&test.session)?[0].state(),
+        ExchangeState::Running
+    );
+    let result = test
+        .client
+        .rpc(Some(&test.session), archive("status-change"))
+        .await?;
+    assert!(result.archived);
+    assert_eq!(
+        test.store.list_exchange(&test.session)?[0].state(),
+        ExchangeState::Cancelled
+    );
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn thread_archive_keeps_a_closed_status_session_unloaded() -> Result<()> {
+    use forge_harness::protocol::session::{ListSessions, StopSession};
+
+    let mut test = Test::new().await?;
+    let request = status_change(&test, None);
+    test.client.rpc(Some(&test.session), request).await?;
+    settled(&test.store, &test.session, 1).await?;
+    test.client.rpc(Some(&test.session), StopSession {}).await?;
+    let archive = ArchiveThread::ChangeRequest {
+        input_id: "status-change".into(),
+    };
+    test.client.rpc(Some(&test.session), archive).await?;
+    let sessions = test.client.rpc(None, ListSessions::all()).await?;
+    let entry = sessions
+        .iter()
+        .find(|entry| entry.listed.session.id == test.session)
+        .context("missing archived session")?;
+    assert!(entry.listed.archived && !entry.active);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn thread_archive_leaves_a_later_unrelated_turn_running() -> Result<()> {
+    let mut test = Test::new().await?;
+    let request = status_change(&test, None);
+    test.client.rpc(Some(&test.session), request).await?;
+    settled(&test.store, &test.session, 1).await?;
+    let hold = test.client.hold_turn(&test.session).await?;
+    let archive = ArchiveThread::ChangeRequest {
+        input_id: "status-change".into(),
+    };
+    let result = test.client.rpc(Some(&test.session), archive).await?;
+    assert!(result.archived);
+    test.client.release(&test.session, &hold).await?;
+    assert_eq!(
+        settled(&test.store, &test.session, 2).await?[1].state(),
+        ExchangeState::Complete
+    );
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Result<()> {
+    let InlineDiscussion {
+        mut test,
+        hold,
+        id,
+        scope,
+    } = inline_discussion().await?;
+    let request = status_change(&test, Some(id.clone()));
     test.client.rpc(Some(&test.session), request).await?;
     let queued = test
         .client

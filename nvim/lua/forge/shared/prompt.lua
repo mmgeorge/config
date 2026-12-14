@@ -67,6 +67,7 @@ local M = {}
 ---@field after_configured? fun()
 ---@field selection? ForgePromptModelSelection
 ---@field model_catalog? table
+---@field model_waiters? (fun(list?: table[], failure?: string))[]
 ---@field skill_catalog? table[]
 
 ---@type table<integer, ForgePrompt>
@@ -135,7 +136,11 @@ end
 function M.selection(editor)
   local target = editor.target
   if editor.selection then return editor.selection end
-  if target.kind == "discussion" then return target.selection or {} end
+  if target.kind == "discussion" then
+    if target.selection then return target.selection end
+    local configured = require("forge.infra.config").options.harness
+    return { model = configured.model, effort = configured.effort, service_tier = "default" }
+  end
   if target.kind == "profile" then
     return vim.tbl_extend("force", { model = "default", effort = "default", service_tier = "default" },
       target.selection or {})
@@ -214,15 +219,37 @@ function M.models(editor, callback)
     return
   end
   if editor.model_catalog then callback(editor.model_catalog.models) return end
+  if editor.model_waiters then
+    editor.model_waiters[#editor.model_waiters + 1] = callback
+    return
+  end
+  editor.model_waiters = { callback }
   local current = M.capture_owner(editor)
-  local client = require("forge.client")
+  local function complete(models, failure)
+    local waiting = editor.model_waiters
+    editor.model_waiters = nil
+    for _, deliver in ipairs(waiting) do deliver(models, failure) end
+  end
   local function receive(result, failure)
-    if not current() then callback({}) return end
-    if failure then callback(nil, failure) return end
+    if not current() then complete({}) return end
+    if failure then complete(nil, failure) return end
     local catalog = result and (result.model_catalog or result)
-    if not catalog then callback(nil, "The provider model catalog is unavailable") return end
-    editor.model_catalog = catalog
-    if target.kind == "profile" and result and result.selected_provider then
+    if type(catalog) ~= "table" or type(catalog.models) ~= "table" then
+      complete(nil, "The provider model catalog is unavailable")
+      return
+    end
+    if target.kind == "discussion" then
+      target.provider = target.provider or result.selected_provider
+      -- The catalog previews a fresh session. A saved thread or a user choice owns its own settings.
+      if not target.selection and not target.selection_changed then
+        local initial = catalog.initial_model
+        if not initial then
+          complete(nil, "The provider catalog is missing its initial model")
+          return
+        end
+        target.selection = { model = initial.model, effort = initial.effort, service_tier = initial.service_tier }
+      end
+    elseif target.kind == "profile" and result.selected_provider then
       target.provider = target.provider or result.selected_provider
       local defaults = type(result.provider) == "table" and result.provider or {}
       target.selection = vim.tbl_extend("force", {
@@ -230,7 +257,8 @@ function M.models(editor, callback)
         context_window = defaults.context_window,
       }, target.selection or {})
     end
-    callback(catalog.models or {})
+    editor.model_catalog = catalog
+    complete(catalog.models)
   end
   if (target.profile or target.child_id) and target.session and target.session.session and target.provider then
     rpc.active.agent_model_list(target.session.session.id, { provider = target.provider }, receive)
@@ -342,11 +370,13 @@ end
 
 local function select_model(editor)
   local target = editor.target
-  if target.kind ~= "profile" and not target.child_id and M.capability(editor).model_selection ~= true then return end
+  if target.kind ~= "profile" and target.kind ~= "discussion" and not target.child_id
+    and M.capability(editor).model_selection ~= true then return end
   local current = M.capture_owner(editor)
   M.models(editor, function(models, failure)
     if not current() or vim.api.nvim_get_current_buf() ~= editor.buffer then return end
     if failure then notifications.error(failure, "Prompt model") return end
+    if target.kind == "discussion" and M.capability(editor).model_selection ~= true then return end
     local window = target.window or vim.fn.bufwinid(editor.buffer)
     if not vim.api.nvim_win_is_valid(window) then return end
     local state = target.session

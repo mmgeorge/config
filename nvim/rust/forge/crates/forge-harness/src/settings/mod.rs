@@ -17,7 +17,7 @@ pub(crate) use provider_features::ProviderFeatures;
 pub(crate) use receipt::SettingsRequest;
 pub(crate) use resources::{SessionResources, select_skills};
 pub use store::{
-    ApplicationState, BackgroundModel, BackgroundPreferences, PortableSettings,
+    ApplicationState, BackgroundModel, BackgroundPreferences, InitialModel, PortableSettings,
     ProviderPreferences, SettingScope, SettingsApplication, SettingsSnapshot, SettingsStore,
 };
 pub(crate) use store::{IntentCommit, SettingTarget};

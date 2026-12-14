@@ -91,7 +91,18 @@ pub(super) async fn catalog(
     let models = result??;
     cleanup??;
     capability.effort_selection &= models.iter().any(|model| !model.reasoning.is_empty());
-    Ok(ModelCatalog { models, capability })
+    let root = Path::new(&registry.initialize.data_root);
+    let initial_model = crate::settings::SettingsStore::read_only(root)?.initial_model(
+        workspace,
+        provider,
+        registry.initialize.model.clone(),
+        registry.initialize.effort.clone(),
+    )?;
+    Ok(ModelCatalog {
+        models,
+        capability,
+        initial_model,
+    })
 }
 
 /// Query available skills for the workspace and provider of an unsent prompt.

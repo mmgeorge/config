@@ -1,9 +1,88 @@
+use forge_exchange::input::{InputDraft, InputIntent, InputMessage, InputPurpose, UserInputContent};
 use forge_harness_storage::Result;
+use forge_harness_storage::preferences::SessionListPreference;
+use forge_harness_storage::thread::{SourceScope, status_change_list, validate_thread_archive};
+use forge_provider_api::PromptInput;
+use forge_provider_api::forge::{
+    StatusDiffAction, StatusDiffContext, StatusDiffSource, TurnInput, TurnKind,
+};
 
 use forge_harness_storage::pending_messages::{
     PendingInboxes, PendingMessage, PendingSource, enqueue, ensure_pending, load_for_recipient,
-    remove,
+    remove, save_view_input,
 };
+
+#[test]
+fn archive_requires_a_status_change_addressed_to_the_recipient() -> Result<()> {
+    let connection = super::database(&["recipient", "other"])?;
+    let input = InputMessage::queued(InputDraft {
+        id: "request".into(),
+        text: "Fix the parser".into(),
+        purpose: InputPurpose::User,
+        attachments: Vec::new(),
+        config: None,
+        intent: InputIntent::Queue,
+    });
+    save_view_input(&connection, "recipient", &input, None, false)?;
+    let validate = |recipient| validate_thread_archive(&connection, recipient, Some("request"));
+    assert!(validate("recipient").is_err());
+    let input = input.with_turn(TurnInput::new(TurnKind::StatusDiff {
+        input: PromptInput::Text("Fix the parser".into()),
+        action: StatusDiffAction::RequestChanges,
+        context: change_context(),
+    }));
+    save_view_input(&connection, "recipient", &input, None, false)?;
+    assert!(validate("other").is_err());
+    validate("recipient")?;
+    Ok(())
+}
+
+#[test]
+fn archived_discussion_or_recipient_hides_the_link_without_retracting_the_exchange() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let connection = super::database(&["recipient", "discussion"])?;
+    let change = UserInputContent::StatusChange {
+        text: "Fix the parser".into(),
+        context: Box::new(change_context()),
+    };
+    connection.execute(
+        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, opening_input_id,
+                               opening_stream_id, opening_text, opening_generated_input_json)
+         VALUES ('recipient', 0, 1, 0, 'request', 'prompt', 'Fix the parser', ?1)",
+        [serde_json::to_string(&change)?],
+    )?;
+    super::deny_event_reads(&connection)?;
+    let scope = SourceScope::Status {
+        workspace: "repository".into(),
+        base: "base".into(),
+    };
+    let links = || status_change_list(&connection, root.path(), scope.clone());
+    let archives = SessionListPreference::Archived;
+    for session in ["discussion", "recipient"] {
+        archives.set(root.path(), session, true)?;
+        assert!(links()?.is_empty());
+        validate_thread_archive(&connection, "recipient", Some("request"))?;
+        archives.set(root.path(), session, false)?;
+        assert_eq!(links()?[0].input_id, "request");
+    }
+    Ok(())
+}
+
+fn change_context() -> StatusDiffContext {
+    StatusDiffContext {
+        location: "parser.rs".into(),
+        excerpt: vec!["+parse()".into()],
+        quote: None,
+        thread: Vec::new(),
+        source: Some(StatusDiffSource {
+            workspace: "repository".into(),
+            base: "base".into(),
+            path: "parser.rs".into(),
+            fingerprint: "raw:new:0".into(),
+            discussion_session_id: Some("discussion".into()),
+        }),
+    }
+}
 
 #[test]
 fn acceptance_deletes_only_the_addressed_pending_message() -> Result<()> {

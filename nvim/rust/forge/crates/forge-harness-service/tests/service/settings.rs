@@ -78,6 +78,13 @@ fn mock_defaults() -> GetSettings {
     }
 }
 
+fn mock_models() -> GetSettings {
+    GetSettings {
+        include_models: true,
+        ..mock_defaults()
+    }
+}
+
 async fn set_defaults(
     client: &mut Client,
     revision: u64,
@@ -103,12 +110,7 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     let host = service();
     host.initialize_services(1, initialize(&fixture)?).await?;
     let mut client = Client::new(&host);
-    let query = GetSettings {
-        include_models: true,
-        ..mock_defaults()
-    };
-    let defaults = client.rpc(None, query).await?.settings()?;
-    assert!(defaults.model_catalog.is_some());
+    let defaults = client.rpc(None, mock_defaults()).await?.settings()?;
     set_defaults(
         &mut client,
         defaults.revision,
@@ -125,6 +127,14 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
         },
     )
     .await?;
+    let preview = client
+        .rpc(None, mock_models())
+        .await?
+        .settings()?
+        .model_catalog
+        .context("missing provider catalog")?
+        .initial_model;
+    forge_test_support::protocol::assert_matches_recording("initial-model.json", &preview);
     let sessions = client.rpc(None, ListSessions::all()).await?;
     assert!(sessions.is_empty());
     let opened = host.open_session(2, initialize(&fixture)?).await?;
@@ -136,6 +146,8 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     assert_eq!(initial.session.approval_mode, ApprovalMode::Deny);
     assert_eq!(initial.session.model, "mock-model");
     assert_eq!(initial.session.effort, "low");
+    assert_eq!(initial.session.model, preview.model);
+    assert_eq!(initial.session.effort, preview.effort);
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
@@ -170,7 +182,9 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
         .rpc(Some(session), NewSessionRequest::default())
         .await?;
     assert_eq!(inherited.session.effort, "high");
-    let global = client.rpc(None, mock_defaults()).await?.settings()?;
+    let global = client.rpc(None, mock_models()).await?.settings()?;
+    let preview = global.model_catalog.context("missing workspace catalog")?;
+    assert_eq!(preview.initial_model.effort, inherited.session.effort);
     assert_eq!(
         global
             .provider
@@ -203,12 +217,19 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
         .await?;
     assert_eq!(resumed.session.approval_mode, ApprovalMode::Deny);
     assert_eq!(resumed.session.effort, "high");
+    let preview = client
+        .rpc(None, mock_models())
+        .await?
+        .settings()?
+        .model_catalog
+        .context("missing updated catalog")?;
     let next = client
         .rpc(Some(session), NewSessionRequest::default())
         .await?;
     assert_eq!(next.subagent_limit, 20);
     assert_eq!(next.session.approval_mode, ApprovalMode::Ask);
     assert_eq!(next.session.effort, "medium");
+    assert_eq!(preview.initial_model.effort, next.session.effort);
     test.shutdown().await
 }
 

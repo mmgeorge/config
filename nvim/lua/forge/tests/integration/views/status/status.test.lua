@@ -505,6 +505,69 @@ T["visual_line_highlights_file_path_and_counts"] = function()
   MiniTest.expect.equality(heading_cells(), normal)
 end
 
+local function standalone_discussion()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:defer(rpc.settings_get)
+  host:defer(rpc.thread_open)
+  dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.text"), "attach", function() end)
+  local workspace = temp.directory("standalone-diff")
+  local discussion = require("forge.shared.inline_thread").capture({
+    scope = { kind = "status", workspace = workspace, base = "abc" },
+    anchor = { kind = "status", path = "source.txt", fingerprint = "raw:new:0" }, label = "source.txt",
+  })
+  require("forge.shared.comment_input").open({
+    window = vim.api.nvim_get_current_win(), state = {},
+    placement = function() return 0, 0, 64 end, expand = function() return false end,
+  }, true, function() end, nil, { discussion = discussion, filetype = "ForgeDiffQuestionInput" })
+  local window = vim.api.nvim_get_current_win()
+  MiniTest.finally(function() pcall(vim.api.nvim_win_close, window, true) end)
+  local editor = assert(require("forge.shared.prompt").get(vim.api.nvim_get_current_buf()))
+  local request = host:take(rpc.settings_get)
+  eq(request.spec.params, { workspace = workspace, include_models = true })
+  eq(request.spec.session_id, nil)
+  return host, editor, request, function()
+    local title = vim.api.nvim_win_get_config(window).title
+    return table.concat(vim.tbl_map(function(chunk) return chunk[1] end, title))
+  end
+end
+
+T["standalone diff discussion displays provider settings without starting a session"] = function()
+  local host, editor, request, title = standalone_discussion()
+  eq(title():find("Resolving model", 1, true), nil)
+  local models = { { id = "mock-model", label = "First", reasoning = { "low", "high" }, default_reasoning = "high" } }
+  local initial = mock_client.recording("initial-model.json")
+  request:reply({ selected_provider = "mock", provider = { model = "different", effort = "high" },
+    model_catalog = { capability = { model_selection = true }, models = models, initial_model = initial } })
+  local timeline = require("forge.views.harness.controller").session_model_status({
+    session = vim.tbl_extend("force", initial, { provider = "mock" }), model_provider = "mock", model_list = models,
+  })
+  eq(vim.endswith(title(), timeline .. " ─"), true)
+  eq(editor.target.selection_changed, nil)
+  eq(editor.target.provider, "mock")
+  host:expect_no_request(require("forge.rpc").thread_open)
+end
+
+T["a delayed discussion catalog labels an explicit model without overriding it"] = function()
+  local _, editor, request, title = standalone_discussion()
+  local prompt = require("forge.shared.prompt")
+  prompt.configure(editor, { model = "other", effort = "high" })
+  request:reply({ selected_provider = "mock", provider = { model = "first", effort = "low" },
+    model_catalog = { capability = {}, models = { { id = "other", label = "Other" } },
+      initial_model = mock_client.recording("initial-model.json") } })
+  eq(vim.endswith(title(), "Other high ─"), true)
+  eq(prompt.selection(editor), { model = "other", effort = "high", service_tier = "default" })
+end
+
+T["a closed discussion ignores a late model catalog"] = function()
+  local _, editor, request = standalone_discussion()
+  keymap.invoke("<C-c>", { buffer = editor.buffer })
+  request:reply({ selected_provider = "mock", provider = { model = "first" },
+    model_catalog = { capability = {}, models = { { id = "first", label = "First" } } } })
+  eq(editor.model_catalog, nil)
+  eq(editor.target.selection, nil)
+end
+
 local function discussion_status(host)
   host:defer(require("forge.rpc").markdown_preview)
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
@@ -632,6 +695,64 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
   stub(require("forge.views.harness.saved_navigation"), "open_message", function(value) address = value end)
   eq(require("forge.shared.inline_thread").jump(vim.api.nvim_get_current_win()), true)
   eq(address, { session_id = discussion_id, exchange_id = "42", stream_id = "answer" })
+end
+
+T["archive from an answer targets its fork and waits for confirmation"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local errors = notify.capture({ notifications = true })
+  local replica, questions = discussion_status(host)
+  local links = mock_client.recording("standalone-thread-link.json")
+  host:respond(rpc.thread_list, links)
+  host:respond(rpc.status_change_list, {})
+  host:respond(rpc.thread_exchange_list, { { exchange_id = "1", prompt = "Why?", response = "Answer text" } })
+  host:defer(rpc.thread_archive)
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
+  vim.api.nvim_win_set_cursor(window, { row, 0 })
+  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  local answer = assert(buffer.find_row(replica.buffer, "Answer text"))
+  vim.api.nvim_win_set_cursor(window, { answer, 0 })
+  local function archive()
+    require("forge.status").stash_action({ diff_questions = questions }, "stash_drop", false)
+    return host:take(rpc.thread_archive)
+  end
+  local request = archive()
+  eq(request.spec.session_id, links[1].fork_session_id)
+  eq(request.spec.params, { kind = "discussion" })
+  request:fail("Archive failed")
+  eq(errors:messages(), { "Archive failed" })
+  eq(buffer.find_row(replica.buffer, "Answer text"), answer)
+  archive():reply({ archived = true })
+  eq(buffer.find_row(replica.buffer, "Answer text"), nil)
+  eq(buffer.find_row(replica.buffer, "new content"), row - 1)
+  require("forge.shared.thread_view").archive_changed(links[1].fork_session_id, false)
+  vim.api.nvim_win_set_cursor(window, { row, 0 })
+  eq(require("forge.draft_comments").annotation_at_cursor(window).id, links[1].fork_session_id)
+end
+
+T["archiving a standalone change request hides its session's other cards"] = function()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  local replica, questions, workspace = discussion_status(host)
+  local source = { path = "source.txt", fingerprint = "raw:new:0", workspace = workspace, base = "abc" }
+  host:respond(rpc.thread_list, {})
+  host:respond(rpc.status_change_list, {
+    { session_id = "chat", input_id = "first", prompt = "Fix it", source = source },
+    { session_id = "chat", input_id = "second", prompt = "Also this", source = source },
+  })
+  host:defer(rpc.thread_archive)
+  local window = vim.api.nvim_get_current_win()
+  local initial = vim.api.nvim_buf_line_count(replica.buffer)
+  questions.sync(window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
+  local id = require("forge.draft_comments").annotation_at_cursor(window).id
+  eq(questions.archive_at_cursor(window), true)
+  local request = host:take(rpc.thread_archive)
+  eq({ request.spec.session_id, request.spec.params }, { "chat", { kind = "change_request", input_id = id } })
+  request:reply({ archived = true })
+  eq(vim.api.nvim_buf_line_count(replica.buffer), initial)
 end
 
 T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_saved_exchange"] = function()

@@ -258,6 +258,26 @@ local function review_fixture(draft)
   return state, host, anchor
 end
 
+T["archiving a PR discussion only removes the agent card"] = function()
+  local rpc = require("forge.rpc")
+  local state, host, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
+  state.repository, state.number = { owner = "owner", name = "repo", hostname = "github.com" }, 7
+  state.comparison = { base_commit = "base", head_commit = anchor.revision }
+  host:respond(rpc.thread_list, { { fork_session_id = "discussion", opening_input_id = "first",
+    source_anchor = { kind = "pull_request", path = anchor.path, side = "head", line = anchor.last_line } } })
+  host:defer(rpc.thread_archive)
+  state.discussion_projection()
+  local buf = state.replica.buffer
+  local row = assert(buffer.find_row(buf, "pub mod assets")) + 1
+  vim.api.nvim_win_set_cursor(state.window, { row, 0 })
+  eq(state.discussion_cards.archive_at_cursor(state.window), true)
+  local request = host:take(rpc.thread_archive)
+  eq(request.spec.session_id, "discussion")
+  request:reply({ archived = true })
+  eq(vim.api.nvim_buf_line_count(buf), row - 1)
+  host:expect_no_request(rpc.github.review_document_batch_draft_apply)
+end
+
 T["review_comments"] = function()
   local review = require("forge.review_document")
   local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")

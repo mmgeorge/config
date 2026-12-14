@@ -237,6 +237,8 @@ pub struct Resource {
 pub struct ModelCatalog {
     pub models: Vec<crate::provider::ProviderModel>,
     pub capability: forge_provider_api::ProviderCapability,
+    /// Identify the workspace's effective starting selection separately from global defaults.
+    pub initial_model: crate::settings::InitialModel,
 }
 
 /// Report both saved and running feature choices.

@@ -497,6 +497,24 @@ T["deleting_last_test_after_rename_queues_feedback_against_latest_revision"] = f
   assert(plan.kept_document(), "subsequent deletion reopened the native document")
 end
 
+T["J archives a folded plan question without changing plan feedback"] = function()
+  local rpc = require("forge.rpc")
+  local plan = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "First", "Next" },
+    discussion_links = { { fork_session_id = "plan-fork", opening_input_id = "ask",
+      source_anchor = { kind = "plan_review", source_line = 1 } } },
+  })
+  plan.client:defer(rpc.thread_archive)
+  local review = plan.open()
+  vim.api.nvim_win_set_cursor(review.win, { 2, 0 })
+  keymap.invoke("J", { buffer = review.buf })
+  local request = plan.client:take(rpc.thread_archive)
+  MiniTest.expect.equality(request.spec.session_id, "plan-fork")
+  request:reply({ archived = true })
+  MiniTest.expect.equality(buffer.lines(review.buf), { "First", "Next" })
+  MiniTest.expect.equality(plan.saves, 0)
+end
+
 T["walkthrough head supports a local discussion and plan feedback"] = function()
   local plan = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
     lines = { "fn setup();", "Walkthrough" },
@@ -517,6 +535,8 @@ T["walkthrough head supports a local discussion and plan feedback"] = function()
   assert(plan.discussion_submission.params.action.message.text:find("Explain setup", 1, true))
   MiniTest.expect.equality(vim.api.nvim_get_current_buf(), review.buf)
   vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Explain setup")), 0 })
+  keymap.invoke("J", { buffer = review.buf })
+  plan.client:expect_no_request(require("forge.rpc").thread_archive)
   keymap.invoke("C", { buffer = review.buf })
   finish_input({ "Clarify the setup." }, "<C-s>")
   MiniTest.expect.equality(#plan.annotation, 1)

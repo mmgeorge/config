@@ -8,6 +8,24 @@ pub use forge_harness_storage::thread::{
     Reservation, SourceAnchor, SourceScope, StatusChangeLink, ThreadExchange, ThreadLink,
 };
 
+/// Archive an inline card's session and stop only the work owned by that card.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArchiveThread {
+    /// Archive the discussion fork, leaving its origin and any handoffs alone.
+    Discussion {},
+    /// Archive the conversation that received this Status request.
+    ChangeRequest {
+        /// Identify the opening input of the exchange eligible for cancellation.
+        input_id: String,
+    },
+}
+
+impl RpcRequest for ArchiveThread {
+    const METHOD: &'static str = "thread.archive";
+    type Response = super::session::SessionArchive;
+}
+
 /// Reserve a discussion, or reopen the identical reservation on retry.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

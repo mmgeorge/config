@@ -188,6 +188,9 @@ pub enum RuntimeMethod {
     /// Render the resident status of a discussion exchange.
     #[serde(rename = "thread.status.get")]
     ThreadStatusGet,
+    /// Archive an inline card's session after stopping its matching foreground.
+    #[serde(rename = "thread.archive")]
+    ThreadArchive,
     /// Restore admitted change requests in one Status comparison.
     #[serde(rename = "status.change.list")]
     StatusChangeList,

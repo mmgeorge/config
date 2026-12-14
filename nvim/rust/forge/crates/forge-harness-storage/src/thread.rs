@@ -1,14 +1,11 @@
-use crate::{Result};
-use crate::ensure;
-use forge_provider_api::forge::StatusDiffSource;
-use rusqlite::{Transaction, params};
-use serde::{Deserialize, Serialize};
-
-use forge_exchange::ExchangeState;
-
 use super::session::SessionParent;
 use super::state_code::StateCode;
-use rusqlite::Connection;
+use crate::preferences::SessionListPreference;
+use crate::{Context, Result, ensure};
+use forge_exchange::ExchangeState;
+use forge_provider_api::forge::StatusDiffSource;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 
 /// Durable source and opening input supplied when starting a discussion.
 #[derive(Clone, Deserialize, Serialize)]
@@ -317,9 +314,70 @@ fn header_path(root: &std::path::Path, fork: &str) -> std::path::PathBuf {
         ))
 }
 
-/// Find requests admitted from this Status comparison without reading the event journal.
+/// Verify the card's durable link before archiving the receiving session.
+pub fn validate_thread_archive(
+    connection: &Connection,
+    session_id: &str,
+    change_input_id: Option<&str>,
+) -> Result<()> {
+    if let Some(input_id) = change_input_id {
+        let linked: bool = connection.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM session WHERE id = ?1 AND deleted = 0 AND (
+                    EXISTS (
+                        SELECT 1 FROM pending_messages
+                        WHERE recipient_session_id = ?1 AND id = ?2
+                          AND CASE WHEN json_valid(CAST(payload AS TEXT))
+                              THEN json_extract(CAST(payload AS TEXT), '$.status_change.message.turn.kind.kind')
+                              END = 'status_diff'
+                          AND json_type(CAST(payload AS TEXT), '$.status_change.message.turn.kind.context.source') = 'object'
+                    ) OR EXISTS (
+                        SELECT 1 FROM exchange
+                        WHERE session_id = ?1 AND opening_input_id = ?2
+                          AND history_disposition = 0 AND retracted_at_ms IS NULL
+                          AND opening_stream_id IS NOT NULL
+                          AND CASE WHEN json_valid(opening_generated_input_json)
+                              THEN json_extract(opening_generated_input_json, '$.kind') END = 'status_change'
+                          AND json_type(opening_generated_input_json, '$.context.source') = 'object'
+                    )
+                )
+            )",
+            params![session_id, input_id],
+            |row| row.get(0),
+        )?;
+        ensure!(linked, "Status change does not belong to this session");
+        return Ok(());
+    }
+
+    let anchor: String = connection
+        .query_row(
+            "SELECT thread.source_anchor FROM thread JOIN session ON session.id = thread.fork_session_id
+             WHERE thread.fork_session_id = ?1 AND session.deleted = 0",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("inline discussion does not exist")?;
+    let walkthrough = match serde_json::from_str::<SourceAnchor>(&anchor)? {
+        SourceAnchor::Status { .. } => None,
+        SourceAnchor::PlanReview { walkthrough, .. }
+        | SourceAnchor::PullRequest { walkthrough, .. } => walkthrough,
+    };
+    ensure!(
+        walkthrough.is_none(),
+        "walkthrough discussions cannot be archived from a card"
+    );
+    ensure!(
+        thread_has_opening(connection, session_id)?,
+        "inline discussion has no confirmed opening"
+    );
+    Ok(())
+}
+
+/// Find visible queued and admitted requests from this Status comparison.
 pub fn status_change_list(
     connection: &Connection,
+    root: &std::path::Path,
     scope: SourceScope,
 ) -> Result<Vec<StatusChangeLink>> {
     let SourceScope::Status { workspace, base } = scope else {
@@ -377,6 +435,16 @@ pub fn status_change_list(
             location: row.get(4)?,
         });
     }
+    let archives = SessionListPreference::Archived.load(root)?;
+    // A request linked to a hidden discussion would otherwise become a standalone card.
+    links.retain(|link| {
+        !archives.contains(&link.session_id)
+            && link
+                .source
+                .discussion_session_id
+                .as_ref()
+                .is_none_or(|id| !archives.contains(id))
+    });
     Ok(links)
 }
 
@@ -437,6 +505,7 @@ pub fn thread_list(
     root: &std::path::Path,
     scope: SourceScope,
 ) -> Result<Vec<ThreadLink>> {
+    let archives = SessionListPreference::Archived.load(root)?;
     let mut statement = connection.prepare_cached(
             "SELECT thread.fork_session_id, child.parent_id, thread.opening_input_id, thread.source_anchor,
                     coalesce(parent.name, child.parent_id), child.provider, child.workspace_path,
@@ -460,6 +529,9 @@ pub fn thread_list(
     let mut links = Vec::new();
     while let Some(row) = rows.next()? {
         let fork_session_id: String = row.get(0)?;
+        if archives.contains(&fork_session_id) {
+            continue;
+        }
         let mut anchor: SourceAnchor = serde_json::from_str(&row.get::<_, String>(3)?)?;
         let path = header_path(root, &fork_session_id);
         let range = std::fs::read(path)

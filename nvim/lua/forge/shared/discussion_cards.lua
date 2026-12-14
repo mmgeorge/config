@@ -17,6 +17,7 @@ local M = {}
 ---@field project fun(scope: table?, state: ForgeDraftCommentState, locate: fun(anchor: table): integer?, ForgeDraftComment?)
 ---@field add fun(discussion: ForgeInlineThread, opening?: string): ForgeDraftComment?
 ---@field find fun(annotation: ForgeDraftComment?): ForgeDiscussionCard?
+---@field archive_at_cursor fun(window: integer): boolean
 ---@field fold_changed fun(annotation: ForgeDraftComment, collapsed: boolean)
 ---@field reposition fun() Reconcile placements before rendering revised source rows.
 ---@field close fun()
@@ -35,6 +36,7 @@ function M.attach(notice)
   local closed = false
 
   local stop = threads.stop
+  owner.archive_at_cursor = threads.archive_at_cursor
 
   local function remove_annotation(card)
     if not card.annotation then return end
@@ -109,6 +111,35 @@ function M.attach(notice)
     return annotation
   end
 
+  local function load(next_scope)
+    rpc.thread_list(next_scope, function(links, failure)
+      if closed or not vim.deep_equal(scope, next_scope) then return end
+      if failure then notice(failure) return end
+      for _, link in ipairs(links or {}) do
+        local id = link.fork_session_id
+        if not cards[id] and not threads.archived[id] then
+          local discussion = discussions.capture({ scope = next_scope, anchor = link.source_anchor,
+            label = "Discussion" }, link.origin_session_id, link)
+          local card = { discussion = discussion }
+          threads.insert(id, card)
+          place(card, true)
+        end
+      end
+      comments.redraw(state)
+    end)
+  end
+
+  function threads.archive_changed(id, archived)
+    if not scope then return end
+    if not archived then load(scope) return end
+    local card = cards[id]
+    if not card then return end
+    threads.remove(id)
+    state.folded_thread[id] = nil
+    remove_annotation(card)
+    comments.redraw(state)
+  end
+
   function owner.project(next_scope, next_state, next_locate)
     local same_scope = vim.deep_equal(scope, next_scope)
     local same_projection = state == next_state
@@ -129,21 +160,7 @@ function M.attach(notice)
       if next(cards) then comments.redraw(state) end
       return
     end
-    rpc.thread_list(next_scope, function(links, failure)
-      if closed or not vim.deep_equal(scope, next_scope) then return end
-      if failure then notice(failure) return end
-      for _, link in ipairs(links or {}) do
-        local id = link.fork_session_id
-        if not cards[id] then
-          local discussion = discussions.capture({ scope = next_scope, anchor = link.source_anchor,
-            label = "Discussion" }, link.origin_session_id, link)
-          local card = { discussion = discussion }
-          threads.insert(id, card)
-          place(card, true)
-        end
-      end
-      comments.redraw(state)
-    end)
+    load(next_scope)
   end
 
   function owner.reposition()
@@ -154,6 +171,7 @@ function M.attach(notice)
   function owner.add(discussion, opening)
     if closed or not state or not vim.deep_equal(scope, discussion.source.scope) then return end
     local id = discussion.link.fork_session_id
+    if threads.archived[id] then return end
     local card = cards[id]
     if not card then
       card = { discussion = discussion, opening = opening }

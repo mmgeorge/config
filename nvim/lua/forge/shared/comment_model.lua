@@ -148,10 +148,11 @@ end
 ---Render the model and live activity in a question card or composer.
 ---@param state ForgeHarnessPresentationState?
 ---@param progress ForgeCommentAnswerProgress?
+---@param catalog? table[]
 ---@return ForgeCommentStatusSegment[]
-function M.status(state, progress)
+function M.status(state, progress, catalog)
   local active = state and state.session
-  local models = active and state.model_provider == active.provider and state.model_list or nil
+  local models = catalog or active and state.model_provider == active.provider and state.model_list or nil
   if not progress then
     if not active then return { { text = "Resolving model…", group = "ForgeStatusHint" } } end
     progress = ask_model.selection(state, models)
@@ -161,9 +162,8 @@ function M.status(state, progress)
   local id = model and model.id or progress.model
   local saved_label = type(progress.model_label) == "string" and progress.model_label
     or active and active.model == id and type(active.model_label) == "string" and active.model_label or nil
-  local label = model_options.label(models, id, saved_label)
-  local effort = model_options.thinking(model, progress.effort ~= "" and progress.effort or nil)
-  local status = model_status.segments(label .. " " .. effort, progress.service_tier)
+  local description = model_status.describe(models, id, progress.effort ~= "" and progress.effort or nil, saved_label)
+  local status = model_status.segments(description, progress.service_tier)
   local function append(text, group)
     if text == "" then return end
     status[#status + 1] = keymaps.winbar_separator
@@ -194,8 +194,16 @@ function M.attach(options)
   local editor, header
   local function render()
     if not vim.api.nvim_win_is_valid(window) then return end
-    local status = (options.discussion or editor.provider) and prompt.current(editor)
-      and M.status(state, prompt.selection(editor)) or nil
+    local catalog = editor.model_catalog
+    local status
+    if (options.discussion or editor.provider) and prompt.current(editor) then
+      local selected = prompt.selection(editor)
+      local initial = catalog and catalog.initial_model
+      if initial and initial.model == selected.model and initial.model_label then
+        selected = vim.tbl_extend("force", selected, { model_label = initial.model_label })
+      end
+      status = M.status(state, selected, catalog and catalog.models)
+    end
     local chunks = border_title(options.title, vim.api.nvim_win_get_width(window), status)
     if vim.deep_equal(header, chunks) then return end
     vim.api.nvim_win_set_config(window, { title = chunks, title_pos = "left" })
@@ -207,9 +215,17 @@ function M.attach(options)
     local settings = link.model and link or session
     editor = prompt.attach(buffer, { kind = "discussion", window = window, parent = options.parent,
       provider = link.provider or session and session.provider,
-      workspace = link.workspace or session and session.workspace,
+      workspace = link.workspace or session and session.workspace or options.discussion.source.scope.workspace,
       selection = settings and { model = settings.model, effort = settings.effort, service_tier = settings.service_tier },
       is_current = options.is_current, resize = options.resize, on_settings_changed = render })
+    if not session and (not link.origin_session_id or link.provider) then
+      local current = prompt.capture_owner(editor)
+      prompt.models(editor, function(_, failure)
+        if not current() then return end
+        if failure then require("forge.infra.notifications").error(failure, "Discussion model") end
+        render()
+      end)
+    end
   else
     editor = prompt.attach(buffer, { kind = options.kind, session = state, window = window, parent = options.parent,
       is_current = options.is_current, resize = options.resize, on_settings_changed = render })

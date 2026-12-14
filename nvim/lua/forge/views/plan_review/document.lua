@@ -999,7 +999,13 @@ function M.attach(options, callback)
       receive({}, nil)
       return true
     end
-    if action == "delete" then comments.delete_at_cursor(options.buffer) receive({}, nil) return true end
+    if action == "delete" then
+      if not cards.archive_at_cursor(window or vim.api.nvim_get_current_win()) and not options.plan.historical_revision then
+        comments.delete_at_cursor(options.buffer)
+      end
+      receive({}, nil)
+      return true
+    end
     if owner.optimistic_source then
       if options.notice then options.notice("Wait for the planned test deletion to finish") end
       return false

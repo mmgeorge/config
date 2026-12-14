@@ -9,9 +9,20 @@ pub(crate) use forge_harness_storage::thread::{
 };
 
 impl SqliteStore {
+    /// Verify that the addressed inline card belongs to the session to archive.
+    pub(crate) fn validate_thread_archive(
+        &self,
+        session_id: &str,
+        change_input_id: Option<&str>,
+    ) -> Result<()> {
+        thread::validate_thread_archive(&self.connection, session_id, change_input_id)
+            .map_err(crate::HarnessError::from)
+    }
+
     /// Find requests admitted from this Status comparison without reading the event journal.
     pub(crate) fn status_change_list(&self, scope: SourceScope) -> Result<Vec<StatusChangeLink>> {
-        thread::status_change_list(&self.connection, scope).map_err(crate::HarnessError::from)
+        thread::status_change_list(&self.connection, &self.data_root, scope)
+            .map_err(crate::HarnessError::from)
     }
     /// Check whether the fork has a confirmed opening queued or in visible history.
     pub(crate) fn thread_has_opening(&self, fork_session_id: &str) -> Result<bool> {

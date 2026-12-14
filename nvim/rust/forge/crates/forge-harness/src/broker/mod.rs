@@ -2778,6 +2778,11 @@ impl HarnessBroker {
                         } else {
                             store.load_preference(&workspace, request.provider.kind.as_str())?
                         };
+                        let selection = crate::settings::InitialModel::inherit(
+                            request.model,
+                            request.effort,
+                            preference.as_ref(),
+                        );
                         let session_id = discussion
                             .as_ref()
                             .map_or_else(Uuid::new_v4, |(id, _)| *id)
@@ -2798,15 +2803,11 @@ impl HarnessBroker {
                             provider_session_id: None,
                             provider_checkpoint_id: None,
                             provider_fork_state: ProviderForkState::Ready,
-                            model: preference
-                                .as_ref()
-                                .map_or(request.model, |value| value.model.clone()),
-                            model_label: None,
+                            model: selection.model,
+                            model_label: selection.model_label,
                             provider_label: provider_descriptor.label.clone(),
                             resolved_model: None,
-                            effort: preference
-                                .as_ref()
-                                .map_or(request.effort, |value| value.effort.clone()),
+                            effort: selection.effort,
                             plan_executor: preference
                                 .as_ref()
                                 .map_or_else(Default::default, |value| value.plan_executor.clone()),
@@ -2816,10 +2817,7 @@ impl HarnessBroker {
                             approval_timeout: Default::default(),
                             tool_timeout: Default::default(),
                             context_window: None,
-                            service_tier: preference
-                                .as_ref()
-                                .map(|value| value.service_tier)
-                                .unwrap_or_default(),
+                            service_tier: selection.service_tier,
                             access: preference
                                 .as_ref()
                                 .map(|value| value.access.clone())
@@ -2844,8 +2842,6 @@ impl HarnessBroker {
                             .and_then(|preference| preference.model_setting.get(&session.model));
                         session.context_window =
                             model_setting.and_then(|setting| setting.context_window.clone());
-                        session.model_label =
-                            model_setting.and_then(|setting| setting.label.clone());
                         session.acquire_lease(&request.client_id)?;
                         session
                     }

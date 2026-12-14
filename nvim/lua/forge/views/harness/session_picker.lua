@@ -195,9 +195,10 @@ local function toggle_archive(instance, entry)
   if not entry or instance.archiving[entry.id] then return end
   instance.archiving[entry.id] = true
   rpc.session.archive_set({ session_id = entry.id, archived = not entry.archived },
-    function(_, failure)
+    function(result, failure)
       instance.archiving[entry.id] = nil
       if failure then notifications.error(failure, "ForgeSessions") return end
+      if result then require("forge.shared.thread_view").archive_changed(entry.id, result.archived) end
       if active == instance and picker.is_open("sessions") then load_session_list(instance) end
     end)
 end
