@@ -59,7 +59,9 @@ local M = {}
 ---@param window integer
 ---@return boolean
 function M.jump(window)
-  local message = require("forge.draft_comments").message_at_cursor(window)
+  local comments = require("forge.draft_comments")
+  if comments.suggestion_at_cursor(window) then return false end
+  local message = comments.message_at_cursor(window)
   if not message then return false end
   require("forge.views.harness.saved_navigation").open_message(message, window)
   return true
@@ -187,8 +189,7 @@ function M.watch(session_id, publish, width, change_input_id)
   refresh = function()
     if history_pending then
       history_pending, reading = false, true
-      rpc.thread_exchange_list(session_id, { change_input_id = change_input_id,
-        include_handoff = needs_opening(exchanges) or nil }, function(snapshot, failure)
+      local function accept(snapshot, failure)
         reading = false
         if closed then return end
         if snapshot then
@@ -210,6 +211,19 @@ function M.watch(session_id, publish, width, change_input_id)
           emit()
         end
         finish(failure)
+      end
+      local include = needs_opening(exchanges)
+      rpc.thread_exchange_list(session_id, { change_input_id = change_input_id,
+        include_handoff = include or nil }, function(snapshot, failure)
+        if closed then return end
+        -- The first read may already contain a completed suggestion. Resolve its
+        -- source before publishing so the card never caches a plain code fence.
+        if not include and not opening_context(exchanges) and needs_opening(snapshot) then
+          rpc.thread_exchange_list(session_id, { change_input_id = change_input_id, include_handoff = true },
+            function(full, reason) accept(full or snapshot, reason) end)
+          return
+        end
+        accept(snapshot, failure)
       end)
       return
     end

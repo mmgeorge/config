@@ -253,6 +253,54 @@ mod tests {
         assert_eq!(next.pages(), 2);
     }
 
+    /// Use the captured Rust source language for the replacement in a Status card.
+    #[tokio::test]
+    async fn suggestion_highlights_the_replacement_in_the_selected_language() {
+        use forge_diff::{cache::CacheLimits, engine::DiffEngine};
+        use forge_syntax::syntax::SourceAnalysis;
+
+        let context = SuggestionContext {
+            pages: 1,
+            base: None,
+            request: "Simplify".into(),
+            opening: Some("Selected source:\n```rust arena.rs#L1-L1\nfn old() {}\n```".into()),
+        };
+        let mut rendered = MarkdownRenderer::render(
+            BlockId("card".into()),
+            "```suggestion 1-1\nfn new() {}\n```",
+            &WidthProfile::default(),
+        )
+        .unwrap();
+        apply_suggestion(&mut rendered, Some(&context), None).unwrap();
+        let diff = DiffEngine::new(CacheLimits::default(), 1);
+        let syntax = SourceAnalysis::new(diff.analysis_pool());
+        markdown_code_decorate(
+            &mut rendered.block,
+            &rendered.code,
+            &syntax,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let row = rendered
+            .block
+            .text
+            .rows()
+            .position(|line| line == "fn new() {}")
+            .unwrap();
+        assert!(rendered.suggestion.unwrap().rows.contains(&row));
+        assert!(
+            rendered
+                .block
+                .metadata
+                .visible_decoration
+                .iter()
+                .any(|span| span.range.start.row == row
+                    && span.capture.starts_with("@")
+                    && span.range.end.column > span.range.start.column)
+        );
+    }
+
     #[test]
     fn preview_with_suggestion_context_returns_edit() {
         let reply = "Rename it.\n\n```suggestion 2-2\nTWO\n```\n";

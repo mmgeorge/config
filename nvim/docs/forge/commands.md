@@ -408,8 +408,10 @@ questions and answers, or `A` to continue the discussion. Select text in a card
 and press `A` to prefill the draft with an editable quote. When the selected
 new-side rows are contiguous in one live file, the discussion also sends them
 as a `Selected source:` linked fence, so a suggestion can target those lines.
-Press Enter on a suggestion preview in a card to apply it to the worktree buffer
-after `Replace code? [y/N]`. Expanded cards show
+Ask and Request Changes use the selected file's language to highlight the
+suggestion diff. Press Enter or `.` on the `suggestion` heading or any diff row to open
+`Replace code? [y/N]`. Press `y` to edit the unsaved worktree buffer or `n` to cancel.
+Expanded cards show
 the discussion's elapsed time, successful and total tool calls, and the current
 thought when enabled, as in `Working · 2s · 1/2 tools · Thinking through the problem`.
 An interrupted exchange
@@ -423,7 +425,7 @@ base commit changes, the discussion remains available in Harness history.
 Forge keeps the reviewed file in its private checkpoint store. Threads on
 identical content share one copy.
 
-Press `Enter` or `.` on a question or answer to jump to that exact message in
+Press `Enter` or `.` outside the suggestion on a question or answer to jump to that exact message in
 the discussion's timeline. On a working row, the same keys jump to that
 exchange's activity heading. If the exchange is still queued and has no
 heading yet, Forge focuses its prompt. Forge reuses an open tab and resumes the discussion if it needs to

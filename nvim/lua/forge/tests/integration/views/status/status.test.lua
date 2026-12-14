@@ -1175,6 +1175,96 @@ T["Ask and Request Changes show the same basename and selected lines"] = functio
   end
 end
 
+T["a saved change suggestion restores its source and asks before applying from the heading"] = function()
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local host, rpc = mock_client.new(), require("forge.rpc")
+  local replica, questions, workspace = discussion_status(host, "arena.rs")
+  local source = { path = "arena.rs", fingerprint = "raw:new:0", workspace = workspace, base = "abc" }
+  local change = { session_id = "origin", input_id = "request", exchange_id = "42", stream_id = "prompt",
+    prompt = "Simplify", source = source }
+  local opening = "```rust arena.rs#L1-L1\nfn old() {}\n```"
+  local response = "```suggestion 1-1\nfn new() {}\n```"
+  host:respond(rpc.thread_list, {})
+  host:respond(rpc.status_change_list, { change })
+  host:handle(rpc.thread_exchange_list, function(request)
+    eq(request.spec.params.change_input_id, "request")
+    request:reply({ { exchange_id = "42", prompt = change.prompt, response = response, response_stream_id = "answer",
+      opening_context = request.spec.params.include_handoff and opening or nil } })
+  end)
+  local preview
+  host:handle(rpc.markdown_preview, function(request)
+    if request.spec.params.source == response then preview = request end
+  end)
+  local window = vim.api.nvim_get_current_win()
+  questions.sync(window)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "new content")) + 1, 0 })
+  require("forge.draft_comments").toggle_thread_fold(replica.buffer, window)
+  wait_until(function() return preview end, "missing suggestion preview")
+  local params = preview.spec.params
+  eq(params.suggestion, { request = change.prompt, opening = opening })
+  local heading = "arena.rs +1 -1"
+  preview:reply({ generation = params.generation, block = { id = params.id,
+    text = { "Simplified version", "suggestion 1-1", heading, "fn old() {}", "fn new() {}", "Explanation" }, metadata = {
+    fold = { { id = "file", heading_marker = true, start = { row = 2, column = 0 },
+      ["end"] = { position = { row = 5, column = 0 } } } },
+    gutter = { { position = { row = 4, column = 0 }, priority = 100,
+      chunk = { { text = " 1 ", capture = "LineNr" }, { text = "+ ", capture = "DiffAdd" } } } },
+    visible_decoration = {
+      { capture = "@keyword.rust", priority = 110,
+        range = { start = { row = 4, column = 0 }, ["end"] = { row = 4, column = 2 } } },
+    } } }, suggestion = { target = "preview", rows = { start = 2, ["end"] = 5 },
+      edit = { path = "arena.rs", first_line = 1, original = { "fn old() {}" },
+        start_line = 1, end_line = 1, replacement = { "fn new() {}" } } } })
+  wait_until(function() return buffer.find_row(replica.buffer, heading) end, "missing preview heading")
+  local row = buffer.find_row(replica.buffer, "fn new() {}") - 1
+  local marks = vim.api.nvim_buf_get_extmarks(replica.buffer, -1, { row, 0 }, { row, -1 }, { details = true })
+  eq(vim.iter(marks):any(function(mark) return mark[4].hl_group == "@keyword.rust" end), true)
+  vim.cmd("redraw")
+  local function displayed(line)
+    local screen = vim.fn.screenpos(window, line, 1).row
+    local cells = {}
+    for column = 1, vim.api.nvim_win_get_width(window) do cells[column] = vim.fn.screenstring(screen, column) end
+    return table.concat(cells)
+  end
+  local border = assert(displayed(row):match("^(.-│ )"))
+  eq(vim.startswith(displayed(row - 1), border .. "▾ " .. heading), true)
+  eq(vim.startswith(displayed(row + 1), border .. " 1 + fn new() {}"), true)
+  eq(buffer.lines(replica.buffer)[row + 1], "fn new() {}")
+  local path = vim.fs.joinpath(workspace, "arena.rs")
+  vim.fn.writefile({ "fn old() {}" }, path)
+  local status = require("forge.status")
+  local commands = require("forge.document_commands").attach(replica, {
+    view = "status", winbar = false,
+    handler = { open = function(visual) status.action({ replica = replica }, "open", visual) end },
+  })
+  MiniTest.finally(function() pcall(commands.close) end)
+  local jumps = {}
+  stub(require("forge.views.harness.saved_navigation"), "open_message", function(address)
+    jumps[#jumps + 1] = address.stream_id
+  end)
+  for _, key in ipairs({ "<CR>", "." }) do
+    jumps = {}
+    for _, line in ipairs({ "Simplified version", "Explanation" }) do
+      vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, line)), 0 })
+      keymap.invoke(key)
+    end
+    eq(jumps, { "answer", "answer" })
+    for _, line in ipairs({ "suggestion 1-1", heading, "fn old() {}", "fn new() {}" }) do
+      vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, line)), 0 })
+      keymap.invoke(key)
+      eq(jumps, { "answer", "answer" })
+      eq(vim.bo.filetype, "ForgeConfirm")
+      keymap.invoke("n")
+    end
+  end
+  eq(vim.fn.bufloaded(path), 0)
+  vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "suggestion 1-1")), 0 })
+  keymap.invoke("<CR>")
+  keymap.invoke("y")
+  eq(buffer.lines(vim.fn.bufnr(path)), { "fn new() {}" })
+  eq(vim.fn.readfile(path), { "fn old() {}" })
+end
+
 T["an expanded change request follows its active exchange through live and saved answers"] = function()
   local host, rpc = mock_client.new(), require("forge.rpc")
   local replica, questions, workspace = discussion_status(host)

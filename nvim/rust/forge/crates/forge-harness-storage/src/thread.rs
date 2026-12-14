@@ -619,7 +619,10 @@ pub fn thread_exchange_list(
                     coalesce(authored.authored_text, entry.opening_text),
                     summary.response_stream_id, response.body, entry.close_diagnostic,
                     summary.exchange_id IS NULL,
-                    CASE WHEN ?3 AND entry.id = boundary.id THEN entry.opening_text END,
+                    CASE WHEN ?3 AND entry.id = boundary.id THEN
+                        CASE WHEN ?5 IS NULL THEN entry.opening_text
+                             ELSE json_extract(entry.opening_generated_input_json, '$.context.excerpt') END
+                    END,
                     {steers}, entry.state, entry.close_intent_json,
                     coalesce(entry.close_cause = 'stopped', 0)
              FROM boundary JOIN exchange AS entry ON entry.session_id = ?1
@@ -673,14 +676,31 @@ pub fn thread_exchange_list(
                 }
                 let prompt: Option<String> = row.get(3)?;
                 let opening_text: Option<String> = row.get(8)?;
-                let opening_context = opening_text.as_deref().zip(prompt.as_deref()).and_then(
-                    |(complete, authored)| {
-                        complete
-                            .strip_prefix(authored)?
-                            .strip_prefix("\n\nSource context\n")
-                            .map(str::to_owned)
-                    },
-                );
+                let opening_context = if change_input_id.is_some() {
+                    opening_text
+                        .as_deref()
+                        .map(|excerpt| {
+                            serde_json::from_str::<Vec<String>>(excerpt)
+                                .map(|lines| lines.join("\n"))
+                                .map_err(|error| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        8,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(error),
+                                    )
+                                })
+                        })
+                        .transpose()?
+                } else {
+                    opening_text.as_deref().zip(prompt.as_deref()).and_then(
+                        |(complete, authored)| {
+                            complete
+                                .strip_prefix(authored)?
+                                .strip_prefix("\n\nSource context\n")
+                                .map(str::to_owned)
+                        },
+                    )
+                };
                 Ok(ThreadExchange {
                     exchange_id,
                     input_id: row.get(1)?,

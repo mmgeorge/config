@@ -173,13 +173,18 @@ any difference between the captured text and the buffer.
 Cards render answers through `markdown.preview`. An answer that contains a
 `suggestion` fence attaches a suggestion context holding that answer's prompt
 and, when known, the discussion's opening context, so the host can resolve the
-target and return a preview. The card keeps the source row for each displayed
-line. Tab on a suggestion heading changes its nested fold while preserving
+target and return a preview. When the first read already contains a suggestion,
+the card requests its opening context before rendering the answer. Ask gets
+that context from the original prompt and Request Changes from the saved
+source excerpt. The linked fence supplies the preview language.
+The card draws its left border and the suggestion's fold marker or line numbers
+as one sequence of virtual text. The buffer keeps the source text and row
+mapping for selection and actions. Tab on a suggestion heading changes its nested fold while preserving
 the parent discussion. Other card surfaces, such as pull request review,
-pass no context. Pressing Enter on a preview row calls
+pass no context. Pressing Enter on the heading or a preview row calls
 `forge.shared.suggestion.confirm_apply` with the Status workspace, which asks
-`Replace code?` and applies only after `y`. Enter on a preview checks that
-suggestion before link handling. A partial suggestion keeps the complete edit. The card
+`Replace code?` and applies only after `y`. The suggestion fence heading and
+diff rows take precedence over thread navigation and links. A partial suggestion keeps the complete edit. The card
 requests another page near its last visible row and releases its preview
 generation when invalidated. The preview stays available after a refused
 apply.

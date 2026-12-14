@@ -370,7 +370,8 @@ end
 ---@field source_record_list { row: integer, source_line: integer, source_index: integer }[]
 ---@field line_meta_list table[]
 ---@field preview_row table<integer, {id: string, source_row: integer}> Zero-based buffer row to its preview block row.
-local function add_preview_marks(projection, row, preview, source_row, prefix)
+---@param frame? table[] Inline chunks starting with the card's left border.
+local function add_preview_marks(projection, row, preview, source_row, prefix, frame)
   if not preview or not preview.block.text[source_row + 1] then return end
   projection.preview_row[row] = { id = preview.block.id, source_row = source_row }
   for _, mark in ipairs(markdown_preview.marks(preview, source_row, row, prefix)) do
@@ -380,7 +381,12 @@ local function add_preview_marks(projection, row, preview, source_row, prefix)
       mark.options.hl_eol = nil
       mark.options.line_hl_group = nil
     end
-    projection.frame_mark[#projection.frame_mark + 1] = { row = row, col = mark.column, options = mark.options }
+    -- Separate inline marks at byte zero can put the gutter outside the card.
+    if frame and preview.suggestion and mark.column == 0 and mark.options.virt_text_pos == "inline" then
+      vim.list_extend(frame, mark.options.virt_text)
+    else
+      projection.frame_mark[#projection.frame_mark + 1] = { row = row, col = mark.column, options = mark.options }
+    end
   end
 end
 
@@ -416,13 +422,14 @@ local function append_card(projection, box, ancestors, continuation)
       end
       projection.line_list[row + 1] = table.concat(body)
       projection.line_meta_list[row + 1] = { ancestor_ids = ancestors }
-      if span then add_preview_marks(projection, row, span.preview, span.source_row, 0) end
+      local frame = { segments[1] }
+      if span then add_preview_marks(projection, row, span.preview, span.source_row, 0, frame) end
       if #headings > 0 then
         marks[#marks + 1] = { row = row, col = 0, options = { virt_lines = headings, virt_lines_above = true } }
         headings = {}
       end
       if (not span or span.starts_body) and row > first_body_row then reply_rows[#reply_rows + 1] = row end
-      marks[#marks + 1] = { row = row, col = 0, options = { virt_text = { segments[1] },
+      marks[#marks + 1] = { row = row, col = 0, options = { virt_text = frame,
         virt_text_pos = "inline", right_gravity = false } }
       marks[#marks + 1] = { row = row, col = body_length, options = { virt_text = { { "│", segments[#segments][2] } },
         virt_text_win_col = 3 + box.inner_width } }
@@ -1660,8 +1667,9 @@ function M.suggestion_at_cursor(window)
   if not preview then return end
   -- The projection records each buffer row's preview source row, so duplicate line text cannot match a wrong row.
   local mapped = state.preview_row and state.preview_row[row]
+  -- The host replaces only the fence body. Its info row sits immediately above the diff.
   if mapped and mapped.id == result.block.id
-    and mapped.source_row >= preview.rows.start and mapped.source_row < preview.rows["end"] then
+    and mapped.source_row >= preview.rows.start - 1 and mapped.source_row < preview.rows["end"] then
     return preview.edit
   end
 end

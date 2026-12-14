@@ -450,7 +450,14 @@ fn status_change(test: &Test, discussion_session_id: Option<String>) -> ApplyInp
         action: StatusDiffAction::RequestChanges,
         context: Box::new(StatusDiffContext {
             location: "source.txt".into(),
-            excerpt: vec!["+example".into()],
+            excerpt: vec![
+                "+example".into(),
+                String::new(),
+                "Selected source:".into(),
+                "```text source.txt#L1-L1".into(),
+                "example".into(),
+                "```".into(),
+            ],
             quote: None,
             thread: discussion_session_id
                 .iter()
@@ -516,6 +523,21 @@ async fn status_request_follows_only_its_exchange_in_the_active_session() -> Res
     let exchange = serde_json::to_value(&saved[0])?;
     assert_eq!(exchange["response"], response.text);
     assert_eq!(exchange["response_stream_id"], stream);
+    assert!(saved[0].opening_context.is_none());
+    let context = test
+        .client
+        .rpc(
+            Some(&test.session),
+            ListThreadExchanges {
+                include_handoff: true,
+                ..requested()
+            },
+        )
+        .await?;
+    assert_eq!(
+        context[0].opening_context.as_deref(),
+        Some("+example\n\nSelected source:\n```text source.txt#L1-L1\nexample\n```")
+    );
     test.shutdown().await
 }
 
