@@ -1183,7 +1183,8 @@ T["a saved change suggestion restores its source and asks before applying from t
   local change = { session_id = "origin", input_id = "request", exchange_id = "42", stream_id = "prompt",
     prompt = "Simplify", source = source }
   local opening = "```rust arena.rs#L1-L1\nfn old() {}\n```"
-  local response = "```suggestion 1-1\nfn new() {}\n```"
+  local replacement = "fn new() {} // " .. ("café 界 "):rep(13) .. "end"
+  local response = "```suggestion 1-1\n" .. replacement .. "\n```"
   host:respond(rpc.thread_list, {})
   host:respond(rpc.status_change_list, { change })
   host:handle(rpc.thread_exchange_list, function(request)
@@ -1204,17 +1205,19 @@ T["a saved change suggestion restores its source and asks before applying from t
   eq(params.suggestion, { request = change.prompt, opening = opening })
   local heading = "arena.rs +1 -1"
   preview:reply({ generation = params.generation, block = { id = params.id,
-    text = { "Simplified version", "suggestion 1-1", heading, "fn old() {}", "fn new() {}", "Explanation" }, metadata = {
+    text = { "Simplified version", "suggestion 1-1", heading, "fn old() {}", replacement, "Explanation" }, metadata = {
     fold = { { id = "file", heading_marker = true, start = { row = 2, column = 0 },
       ["end"] = { position = { row = 5, column = 0 } } } },
     gutter = { { position = { row = 4, column = 0 }, priority = 100,
       chunk = { { text = " 1 ", capture = "LineNr" }, { text = "+ ", capture = "DiffAdd" } } } },
     visible_decoration = {
+      { capture = "@comment.rust", priority = 110,
+        range = { start = { row = 4, column = 12 }, ["end"] = { row = 4, column = #replacement } } },
       { capture = "@keyword.rust", priority = 110,
         range = { start = { row = 4, column = 0 }, ["end"] = { row = 4, column = 2 } } },
     } } }, suggestion = { target = "preview", rows = { start = 2, ["end"] = 5 },
       edit = { path = "arena.rs", first_line = 1, original = { "fn old() {}" },
-        start_line = 1, end_line = 1, replacement = { "fn new() {}" } } } })
+        start_line = 1, end_line = 1, replacement = { replacement } } } })
   wait_until(function() return buffer.find_row(replica.buffer, heading) end, "missing preview heading")
   local row = buffer.find_row(replica.buffer, "fn new() {}") - 1
   local marks = vim.api.nvim_buf_get_extmarks(replica.buffer, -1, { row, 0 }, { row, -1 }, { details = true })
@@ -1229,7 +1232,17 @@ T["a saved change suggestion restores its source and asks before applying from t
   local border = assert(displayed(row):match("^(.-│ )"))
   eq(vim.startswith(displayed(row - 1), border .. "▾ " .. heading), true)
   eq(vim.startswith(displayed(row + 1), border .. " 1 + fn new() {}"), true)
-  eq(buffer.lines(replica.buffer)[row + 1], "fn new() {}")
+  local last = assert(buffer.find_row(replica.buffer, "Explanation")) - 1
+  eq(last > row + 1, true)
+  local lines = buffer.lines(replica.buffer)
+  eq(table.concat(lines, "", row + 1, last), replacement)
+  for index = row + 2, last do
+    eq(vim.startswith(displayed(index), border .. "     " .. lines[index]), true)
+    local continuation = vim.api.nvim_buf_get_extmarks(replica.buffer, -1, { index - 1, 0 }, { index - 1, -1 }, { details = true })
+    eq(vim.iter(continuation):any(function(mark)
+      return mark[4].hl_group == "@comment.rust" and mark[3] == 0 and mark[4].end_col == #lines[index]
+    end), true)
+  end
   local path = vim.fs.joinpath(workspace, "arena.rs")
   vim.fn.writefile({ "fn old() {}" }, path)
   local status = require("forge.status")
@@ -1238,6 +1251,20 @@ T["a saved change suggestion restores its source and asks before applying from t
     handler = { open = function(visual) status.action({ replica = replica }, "open", visual) end },
   })
   MiniTest.finally(function() pcall(commands.close) end)
+  vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
+  vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
+  keymap.feed("Vy")
+  eq(vim.fn.getreg('"', 1, true), { lines[row + 1] })
+  keymap.invoke("W")
+  keymap.feed("j")
+  vim.cmd("redraw!")
+  local selected = require("forge.document_commands").selection_lines(replica)
+  eq(selected, { " 1 + " .. lines[row + 1], "     " .. lines[row + 2] })
+  local screen = vim.fn.screenpos(window, row + 1, 1).row
+  local sign = vim.fn.strdisplaywidth(border) + 3
+  eq(vim.api.nvim__inspect_cell(1, screen - 1, sign)[2].background, 0x123456)
+  keymap.feed("y")
+  eq(vim.fn.getreg('"', 1, true), selected)
   local jumps = {}
   stub(require("forge.views.harness.saved_navigation"), "open_message", function(address)
     jumps[#jumps + 1] = address.stream_id
@@ -1249,7 +1276,7 @@ T["a saved change suggestion restores its source and asks before applying from t
       keymap.invoke(key)
     end
     eq(jumps, { "answer", "answer" })
-    for _, line in ipairs({ "suggestion 1-1", heading, "fn old() {}", "fn new() {}" }) do
+    for _, line in ipairs({ "suggestion 1-1", heading, "fn old() {}", "fn new() {}", lines[last] }) do
       vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, line)), 0 })
       keymap.invoke(key)
       eq(jumps, { "answer", "answer" })
@@ -1258,11 +1285,20 @@ T["a saved change suggestion restores its source and asks before applying from t
     end
   end
   eq(vim.fn.bufloaded(path), 0)
+  local written = {}
+  local autocmd = vim.api.nvim_create_autocmd("BufWritePost", {
+    callback = function(event) written[#written + 1] = event.buf end,
+  })
+  MiniTest.finally(function() pcall(vim.api.nvim_del_autocmd, autocmd) end)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "suggestion 1-1")), 0 })
   keymap.invoke("<CR>")
   keymap.invoke("y")
-  eq(buffer.lines(vim.fn.bufnr(path)), { "fn new() {}" })
-  eq(vim.fn.readfile(path), { "fn old() {}" })
+  local target = vim.fn.bufnr(path)
+  eq(buffer.lines(target), { replacement })
+  eq(vim.fn.readfile(path), { replacement })
+  eq(written, { target })
+  eq(vim.bo[target].modified, false)
+  eq(vim.api.nvim_get_current_buf(), replica.buffer)
 end
 
 T["an expanded change request follows its active exchange through live and saved answers"] = function()

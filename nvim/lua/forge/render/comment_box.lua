@@ -45,7 +45,7 @@ local M = {}
 ---@field inner_width integer
 ---@field reply_start_row? integer
 ---@field reply_start_list? integer[]
----@field body_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean, preview?: ForgeMarkdownPreview, source_row: integer }>
+---@field body_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean, preview?: ForgeMarkdownPreview, source_row: integer, offset?: integer, gutter_width?: integer }>
 ---@field status_rows table<integer, integer> Byte length of each literal status body.
 
 ---@type ForgeCommentBoxStyle
@@ -145,7 +145,7 @@ function M.build_box_lines(desc, win_width, style)
   local inner_width = M.inner_width(tonumber(win_width) or 80)
   local content_width = math.max(1, inner_width - 2)
 
-  ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, gutter_width?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]
+  ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, offset?: integer, gutter_width?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]
   local content = {}
   local function append_body(lines, preview)
     if preview and not preview.suggestion and vim.iter(preview.block.text):any(function(line)
@@ -170,8 +170,25 @@ function M.build_box_lines(desc, win_width, style)
     for index, line in ipairs(wrapped) do
       local row = index - 1
       if row >= hidden_until then
-        content[#content + 1] = { text = line, hl = style.body, source_row = row, preview = preview,
-          gutter_width = width[row] }
+        local gutter = width[row] or 0
+        local available = math.max(1, content_width - gutter)
+        local column = body_column + gutter
+        local offset = 0
+        local rows = preview and preview.suggestion and preview.suggestion.rows
+        if rows and row >= rows.start and row < rows["end"] and vim.fn.strdisplaywidth(line, column) > available then
+          -- Keep the original preview row and byte offsets for highlights and actions.
+          while line ~= "" do
+            local split = display_text.take_prefix(line, available, column)
+            local part = split.prefix ~= "" and split.prefix or vim.fn.strcharpart(line, 0, 1, 1)
+            content[#content + 1] = { text = part, hl = style.body, source_row = row, preview = preview,
+              gutter_width = gutter, offset = offset }
+            offset = offset + #part
+            line = line:sub(#part + 1)
+          end
+        else
+          content[#content + 1] = { text = line, hl = style.body, source_row = row, preview = preview,
+            gutter_width = gutter }
+        end
         local fold = heading[row]
         if fold and fold.closed then hidden_until = fold["end"].position.row end
       end
@@ -222,11 +239,14 @@ function M.build_box_lines(desc, win_width, style)
         { "─┤", style.border },
       }
     else
-      local row_width = vim.fn.strdisplaywidth(row.text, body_column) + (row.gutter_width or 0)
+      local gutter = row.gutter_width or 0
+      local row_width = vim.fn.strdisplaywidth(row.text, body_column + gutter) + gutter
       local fill = (" "):rep(math.max(inner_width - row_width - 2, 0))
       if row.source_row then
         box_lines.body_rows[#box_lines + 1] = {
-          first_col = #body_prefix, end_col = #body_prefix + #row.text, starts_body = row.source_row == 0,
+          first_col = #body_prefix, end_col = #body_prefix + #row.text,
+          starts_body = row.source_row == 0 and (row.offset or 0) == 0,
+          offset = row.offset, gutter_width = gutter,
           preview = row.preview, source_row = row.source_row,
         }
       end

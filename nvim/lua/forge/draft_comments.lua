@@ -86,7 +86,7 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field markdown boolean
 ---@field preview table<string, {source: string, profile: table, result?: ForgeMarkdownPreview, controller?: ForgeDiffController, loading?: boolean, failed?: boolean}>
 ---@field preview_redraw boolean?
----@field preview_row? table<integer, {id: string, source_row: integer}> Rebuilt each render; zero-based buffer row to preview row.
+---@field preview_row? table<integer, ForgeCommentPreviewRow> Rebuilt each render from zero-based buffer rows.
 ---@field sync_editability? fun() Preserve the embedding document's edit and modified state.
 ---@field thread_fold_changed? fun(root: ForgeDraftComment, collapsed: boolean)
 
@@ -360,6 +360,11 @@ end
 ---@field reply_index integer?
 ---@field source_line integer?
 
+---@class ForgeCommentPreviewRow
+---@field id string
+---@field source_row integer
+---@field gutter? {text: string, column: integer}
+
 ---@class ForgeDraftCommentProjection
 ---@field line_list string[]
 ---@field source_row_by_line table<integer, integer>
@@ -369,11 +374,31 @@ end
 ---@field source_highlight_list { row: integer, start_col: integer, end_col: integer, hl: string }[]
 ---@field source_record_list { row: integer, source_line: integer, source_index: integer }[]
 ---@field line_meta_list table[]
----@field preview_row table<integer, {id: string, source_row: integer}> Zero-based buffer row to its preview block row.
+---@field preview_row table<integer, ForgeCommentPreviewRow> Zero-based buffer row to its preview block row.
+
+---Translate preview marks into a wrapped row. Continuations reserve the gutter once.
+local function clip_preview_mark(mark, span, prefix, row)
+  if mark.options.virt_text then return span.offset == 0 end
+  local length = span.end_col - span.first_col
+  mark.column = math.max(prefix, mark.column - span.offset)
+  mark.options.end_col = math.min(prefix + length, mark.options.end_col - span.offset)
+  mark.options.end_row = row
+  return mark.column < mark.options.end_col
+end
+
 ---@param frame? table[] Inline chunks starting with the card's left border.
-local function add_preview_marks(projection, row, preview, source_row, prefix, frame)
+local function add_preview_marks(projection, row, preview, source_row, prefix, frame, span)
   if not preview or not preview.block.text[source_row + 1] then return end
   projection.preview_row[row] = { id = preview.block.id, source_row = source_row }
+  if span and span.offset and span.offset > 0 and span.gutter_width > 0 then
+    local padding = { (" "):rep(span.gutter_width) }
+    if frame then
+      frame[#frame + 1] = padding
+    else
+      projection.frame_mark[#projection.frame_mark + 1] = { row = row, col = prefix,
+        options = { virt_text_pos = "inline", virt_text = { padding } } }
+    end
+  end
   for _, mark in ipairs(markdown_preview.marks(preview, source_row, row, prefix)) do
     if mark.options.hl_eol then
       mark.column = prefix
@@ -381,11 +406,13 @@ local function add_preview_marks(projection, row, preview, source_row, prefix, f
       mark.options.hl_eol = nil
       mark.options.line_hl_group = nil
     end
-    -- Separate inline marks at byte zero can put the gutter outside the card.
-    if frame and preview.suggestion and mark.column == 0 and mark.options.virt_text_pos == "inline" then
-      vim.list_extend(frame, mark.options.virt_text)
-    else
-      projection.frame_mark[#projection.frame_mark + 1] = { row = row, col = mark.column, options = mark.options }
+    if not span or not span.offset or clip_preview_mark(mark, span, prefix, row) then
+      -- Separate inline marks at byte zero can put the gutter outside the card.
+      if frame and preview.suggestion and mark.column == 0 and mark.options.virt_text_pos == "inline" then
+        vim.list_extend(frame, mark.options.virt_text)
+      else
+        projection.frame_mark[#projection.frame_mark + 1] = { row = row, col = mark.column, options = mark.options }
+      end
     end
   end
 end
@@ -423,7 +450,12 @@ local function append_card(projection, box, ancestors, continuation)
       projection.line_list[row + 1] = table.concat(body)
       projection.line_meta_list[row + 1] = { ancestor_ids = ancestors }
       local frame = { segments[1] }
-      if span then add_preview_marks(projection, row, span.preview, span.source_row, 0, frame) end
+      if span then add_preview_marks(projection, row, span.preview, span.source_row, 0, frame, span) end
+      if #frame > 1 then
+        local chunks = {}
+        for index = 2, #frame do chunks[#chunks + 1] = frame[index][1] end
+        projection.preview_row[row].gutter = { text = table.concat(chunks), column = vim.fn.strdisplaywidth(frame[1][1]) }
+      end
       if #headings > 0 then
         marks[#marks + 1] = { row = row, col = 0, options = { virt_lines = headings, virt_lines_above = true } }
         headings = {}
@@ -746,7 +778,7 @@ local function build_projection(state, width, window)
             projection.line_list[row + 1] = text
             local span = box_lines.body_rows[index]
             if span then
-              add_preview_marks(projection, row, span.preview, span.source_row, span.first_col)
+              add_preview_marks(projection, row, span.preview, span.source_row, span.first_col, nil, span)
             end
             projection.line_meta_list[row + 1] = {
               ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}),

@@ -218,9 +218,16 @@ function M.exclude(session, row, namespace, entry, relative, prefix)
   end
 end
 
-function M.highlight(session, window, row, namespace)
+function M.highlight(session, window, row, namespace, preview)
   local selection = session.gutter_selection
   if not selection or selection.window ~= window or row + 1 < selection.first or row + 1 > selection.last then return end
+  if preview then
+    vim.api.nvim_buf_set_extmark(session.buffer, namespace, row, 0, {
+      virt_text = { { preview.text, "Visual" } }, virt_text_win_col = preview.column,
+      priority = 65535, hl_mode = "replace", ephemeral = true,
+    })
+    return
+  end
   vim.api.nvim_buf_set_extmark(session.buffer, namespace, row, 0, {
     end_row = row + 1, end_col = 0, hl_group = "Visual", line_hl_group = "Visual",
     hl_eol = true, priority = 65535, ephemeral = true,

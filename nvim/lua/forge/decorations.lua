@@ -166,6 +166,10 @@ vim.api.nvim_set_decoration_provider(namespace, {
     local location = session.decoration_location and session.decoration_location(row)
       or not session.decoration_location and require("forge.buffer").locate(session, row, 0)
     local node = location and session.sequence.node[location.block]
+    if not location and session.gutter_selection and session.preview_gutter then
+      local preview = session.preview_gutter(row)
+      if preview then gutter.highlight(session, window, row, namespace, preview) end
+    end
     if not location or not node then return end
     local relative = location.position.row
     local in_selection = window == visual_window and row >= visual_first and row <= visual_last

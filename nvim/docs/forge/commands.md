@@ -184,7 +184,7 @@ with a one-line reason.
 
 Start a message with `$suggest` to ask for a suggestion explicitly. The agent
 then explains its recommendation and does not edit files. Press Enter on a
-preview row to open `Replace code?`, then press `y` to replace exactly the
+preview row in the Harness timeline to open `Replace code?`, then press `y` to replace exactly the
 suggested span as one undoable, unsaved edit. Forge first checks that the
 captured lines are still at their position, or that exactly one other exact
 match exists. If the lines changed, several matches exist, or the buffer is
@@ -410,7 +410,11 @@ new-side rows are contiguous in one live file, the discussion also sends them
 as a `Selected source:` linked fence, so a suggestion can target those lines.
 Ask and Request Changes use the selected file's language to highlight the
 suggestion diff. Press Enter or `.` on the `suggestion` heading or any diff row to open
-`Replace code? [y/N]`. Press `y` to edit the unsaved worktree buffer or `n` to cancel.
+`Replace code and save? [y/N]`. Press `y` to save the change and refresh Status
+or `n` to cancel. Status refuses the edit if the target buffer has unsaved changes.
+Wrapped lines in the preview stay intact in the saved file.
+Use `W` inside the preview to select and copy lines with their diff gutter.
+The card border stays out of the copy. `v` and `V` select the text alone.
 Expanded cards show
 the discussion's elapsed time, successful and total tool calls, and the current
 thought when enabled, as in `Working · 2s · 1/2 tools · Thinking through the problem`.

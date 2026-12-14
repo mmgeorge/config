@@ -26,7 +26,7 @@ local function selected_rows(session, first, last)
   local rows = vim.api.nvim_buf_get_lines(session.buffer, first - 1, last, true)
   for index, text in ipairs(rows) do
     local location = session.decoration_location and session.decoration_location(first + index - 2)
-      or session.sequence and buffer.locate(session, first + index - 2, 0)
+      or not session.decoration_location and session.sequence and buffer.locate(session, first + index - 2, 0)
     text = text:sub((location and location.display_indent or 0) + 1)
     rows[index] = text
     local node = location and session.sequence.node[location.block]
@@ -66,6 +66,8 @@ local function selected_rows(session, first, last)
     else
       rows[index] = visible_text(0, #text)
     end
+    local preview = not location and session.preview_gutter and session.preview_gutter(first + index - 2)
+    if preview then rows[index] = preview.text .. rows[index] end
     local content = location and node and location.position.row == 0 and node.entry.metadata.layout
     local marker = content and node and require("forge.content_layout").marker(node.entry)
     if content and marker and marker ~= vim.NIL and content.indent > 2 then

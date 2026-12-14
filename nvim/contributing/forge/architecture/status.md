@@ -176,14 +176,21 @@ and, when known, the discussion's opening context, so the host can resolve the
 target and return a preview. When the first read already contains a suggestion,
 the card requests its opening context before rendering the answer. Ask gets
 that context from the original prompt and Request Changes from the saved
-source excerpt. The linked fence supplies the preview language.
+source excerpt. The linked fence supplies the preview language. The shared
+diff renderer highlights the old and new hunk ranges with the same groups
+as deletion and addition counts.
 The card draws its left border and the suggestion's fold marker or line numbers
-as one sequence of virtual text. The buffer keeps the source text and row
-mapping for selection and actions. Tab on a suggestion heading changes its nested fold while preserving
+as one sequence of virtual text. Long diff lines wrap within the card after
+reserving the gutter. Each fragment retains its preview row and byte offset
+for highlighting and actions. The shared `W` selection reads the displayed
+gutter from that row, including blank padding on continuations, and skips
+the card border. Tab on a suggestion heading changes its nested fold while preserving
 the parent discussion. Other card surfaces, such as pull request review,
 pass no context. Pressing Enter on the heading or a preview row calls
 `forge.shared.suggestion.confirm_apply` with the Status workspace, which asks
-`Replace code?` and applies only after `y`. The suggestion fence heading and
+`Replace code and save?`. Status checks for unsaved changes before opening
+the dialog and again on acceptance. A normal Neovim write triggers the
+existing `BufWritePost` refresh. The suggestion fence heading and
 diff rows take precedence over thread navigation and links. A partial suggestion keeps the complete edit. The card
 requests another page near its last visible row and releases its preview
 generation when invalidated. The preview stays available after a refused

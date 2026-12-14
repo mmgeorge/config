@@ -8,14 +8,15 @@ local M = {}
 --- Avoids breaking multibyte Unicode characters across display boundaries.
 ---@param value string Source text string to split.
 ---@param width integer Maximum allowable display width in columns.
+---@param column? integer Starting display column for tab expansion.
 ---@return ForgeDisplayTextSplit split Structure containing `prefix` and `remainder`.
-function M.take_prefix(value, width)
+function M.take_prefix(value, width, column)
   if width <= 0 or value == "" then return { prefix = "", remainder = value } end
   local prefix = ""
   local character_count = vim.fn.strchars(value)
   for character_index = 0, character_count - 1 do
     local character = vim.fn.strcharpart(value, character_index, 1)
-    if vim.fn.strdisplaywidth(prefix .. character) > width then
+    if vim.fn.strdisplaywidth(prefix .. character, column or 0) > width then
       return { prefix = prefix, remainder = vim.fn.strcharpart(value, character_index) }
     end
     prefix = prefix .. character

@@ -97,17 +97,20 @@ local function locate_original(lines, original, first_line)
 end
 
 ---Replace the proposed span in a live buffer after verifying the captured lines.
----Unsaved edits count: the comparison reads buffer text, never the file on disk.
 ---@param workspace string
 ---@param edit ForgeSuggestionEdit
+---@param options? {save: boolean}
 ---@return boolean applied
 ---@return string? reason Why the edit was not applied.
-function M.apply(workspace, edit)
+function M.apply(workspace, edit, options)
   local path = vim.fs.joinpath(workspace, edit.path)
   local buffer = util.loaded_file_buffer(path)
   if not buffer then
     buffer = vim.fn.bufadd(path)
     vim.fn.bufload(buffer)
+  end
+  if options and options.save and vim.bo[buffer].modified then
+    return false, edit.path .. " has unsaved changes"
   end
   if not vim.bo[buffer].modifiable or vim.bo[buffer].readonly then
     return false, edit.path .. " is read-only"
@@ -123,17 +126,35 @@ function M.apply(workspace, edit)
   local start_row = edit.start_line - 1 + located.shift
   local end_row = edit.end_line + located.shift
   vim.api.nvim_buf_set_lines(buffer, start_row, end_row, true, edit.replacement)
-  require("forge.infra.notifications").info("Replaced lines in " .. edit.path .. " (unsaved)", "Suggested change")
+  if options and options.save then
+    local ok, failure = pcall(vim.api.nvim_buf_call, buffer, function() vim.cmd("silent write") end)
+    if not ok then return false, "Could not save " .. edit.path .. ": " .. tostring(failure) end
+    if vim.api.nvim_buf_is_loaded(buffer) and vim.bo[buffer].modified then
+      return false, edit.path .. " still has unsaved changes after writing"
+    end
+    require("forge.infra.notifications").info("Saved " .. edit.path, "Suggested change")
+  else
+    require("forge.infra.notifications").info("Replaced lines in " .. edit.path .. " (unsaved)", "Suggested change")
+  end
   return true
 end
 
 ---Ask before replacing, then apply the edit to the live buffer as one undoable change.
 ---@param workspace string Absolute workspace root that the edit's path is relative to.
 ---@param edit ForgeSuggestionEdit
-function M.confirm_apply(workspace, edit)
+---@param options? {save: boolean}
+function M.confirm_apply(workspace, edit, options)
+  local save = options and options.save
+  if save then
+    local buffer = util.loaded_file_buffer(vim.fs.joinpath(workspace, edit.path))
+    if buffer and vim.bo[buffer].modified then
+      require("forge.infra.notifications").warn(edit.path .. " has unsaved changes", "Suggested change")
+      return
+    end
+  end
   local label = edit.path .. ":" .. edit.start_line .. "-" .. edit.end_line
-  require("forge.infra.confirm").open({ "Replace code?", label }, function()
-    local applied, reason = M.apply(workspace, edit)
+  require("forge.infra.confirm").open({ save and "Replace code and save?" or "Replace code?", label }, function()
+    local applied, reason = M.apply(workspace, edit, options)
     if not applied then
       require("forge.infra.notifications").warn(reason, "Suggested change")
     end

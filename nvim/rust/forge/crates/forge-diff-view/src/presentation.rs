@@ -334,8 +334,12 @@ impl DiffPresenter {
         group: &DisplayHunk,
         heading: HunkHeading<'_>,
     ) -> Result<BufferBlock, ContractError> {
-        let text = match &heading {
-            HunkHeading::Counts { added, removed } => format!("@@ +{added} -{removed}"),
+        let (first, second, suffix) = match heading {
+            HunkHeading::Counts { added, removed } => (
+                (format!("+{added}"), "ForgeAddRange"),
+                (format!("-{removed}"), "ForgeDeleteRange"),
+                "",
+            ),
             HunkHeading::Ranges => {
                 let range = |lines: &Range<usize>| {
                     format!(
@@ -344,42 +348,43 @@ impl DiffPresenter {
                         lines.len()
                     )
                 };
-                format!(
-                    "@@ -{} +{} @@",
-                    range(&group.old_lines),
-                    range(&group.new_lines)
+                (
+                    (format!("-{}", range(&group.old_lines)), "ForgeDeleteRange"),
+                    (format!("+{}", range(&group.new_lines)), "ForgeAddRange"),
+                    " @@",
                 )
             }
-            HunkHeading::Saved(text) => (*text).to_owned(),
+            HunkHeading::Saved(text) => {
+                return self.heading(
+                    id,
+                    vec![TextChunk {
+                        text: text.to_owned(),
+                        capture: "ForgeHunkHeader".into(),
+                    }],
+                );
+            }
         };
         let mut block = self.heading(
             id,
             vec![TextChunk {
-                text,
+                text: format!("@@ {} {}{suffix}", first.0, second.0),
                 capture: "ForgeHunkHeader".into(),
             }],
         )?;
-        if let HunkHeading::Counts { added, removed } = heading {
-            for (column, text, capture) in [
-                (3, format!("+{added}"), "ForgeAddRange"),
-                (
-                    4 + format!("+{added}").len(),
-                    format!("-{removed}"),
-                    "ForgeDeleteRange",
-                ),
-            ] {
-                block.metadata.decoration.push(Decoration {
-                    range: TextRange {
-                        start: TextPosition { row: 0, column },
-                        end: TextPosition {
-                            row: 0,
-                            column: column + text.len(),
-                        },
+        let mut column = "@@ ".len();
+        for (text, capture) in [first, second] {
+            block.metadata.decoration.push(Decoration {
+                range: TextRange {
+                    start: TextPosition { row: 0, column },
+                    end: TextPosition {
+                        row: 0,
+                        column: column + text.len(),
                     },
-                    capture: capture.into(),
-                    priority: 110,
-                });
-            }
+                },
+                capture: capture.into(),
+                priority: 110,
+            });
+            column += text.len() + 1;
         }
         Ok(block)
     }

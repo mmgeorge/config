@@ -327,6 +327,17 @@ fn suggestion_comment_preserves_context_and_original_target() {
             .any(|row| row.contains("After."))
     );
     let metadata = rendered.block.metadata;
+    for (capture, expected) in [("ForgeDeleteRange", "-5,1"), ("ForgeAddRange", "+5,2")] {
+        let span = metadata
+            .decoration
+            .iter()
+            .find(|mark| mark.range.start.row == first + 1 && mark.capture == capture)
+            .expect("missing suggestion hunk range highlight");
+        assert_eq!(
+            &rows[first + 1][span.range.start.column..span.range.end.column],
+            expected
+        );
+    }
     assert_eq!(metadata.fold.len(), 2);
     assert_eq!(metadata.fold[0].start.row, first + 1);
     assert_eq!(metadata.fold[1].start.row, first);

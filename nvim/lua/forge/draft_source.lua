@@ -50,6 +50,10 @@ function M.attach(replica, comments, source)
     replica.prepare_source()
     return by_row[row]
   end
+  replica.preview_gutter = function(row)
+    local mapped = comments.preview_row and comments.preview_row[row]
+    return mapped and mapped.gutter
+  end
   replica.locate = function(row, column)
     local selected = preceding(row)
     if not selected then return nil end
