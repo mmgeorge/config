@@ -9,7 +9,9 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_github::{
-    issue_store::IssueStore, model::GithubRepositoryId, remote::IssueDetailRequest,
+    issue_store::IssueStore,
+    model::GithubRepositoryId,
+    remote::{ChoiceField, IssueDetailRequest},
 };
 use forge_protocol::message::{Request, Response};
 use serde::Deserialize;
@@ -19,6 +21,10 @@ use crate::runtime::ForgeRuntime;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum IssueRequest {
+    Choices {
+        repository: GithubRepositoryId,
+        field: ChoiceField,
+    },
     Open {
         document: DocumentId,
         database: PathBuf,
@@ -68,6 +74,12 @@ enum IssueRequest {
 
 pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Response> {
     Ok(match request.decode_params()? {
+        IssueRequest::Choices { repository, field } => Response::success(
+            request.id,
+            host.github_remote
+                .header_choices(&repository, field)
+                .await?,
+        )?,
         IssueRequest::Open {
             document,
             database,

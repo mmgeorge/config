@@ -189,13 +189,14 @@ local M = {}
 ---@alias ForgeRepoStatusView {kind:"status"}|{kind:"local", path:string}|{kind:"comparison", title:string, path?:string, worktree:boolean}
 ---@alias ForgeRepoHead {state:string, reference?:string, object?:string}
 ---@alias ForgeRepoCommit {oid:string, reference:string, subject:string}
+---@alias ForgeRepoStatusReference {oid:string, summary:ForgeGithubTextChunk[]}
 ---@class ForgeRepoContext
 ---@field workspace string
 ---@field merge? {message_path:string, subject?:string}
----@field head? ForgeRepoCommit
+---@field head? ForgeRepoStatusReference
 ---@field branch? string
----@field upstream? ForgeRepoCommit
----@field push? ForgeRepoCommit
+---@field upstream? ForgeRepoStatusReference
+---@field push? ForgeRepoStatusReference
 ---@field recent ForgeRepoCommit[]
 ---@field issues integer[]
 ---@field branch_prefix? string

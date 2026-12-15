@@ -267,8 +267,7 @@ build_spec = function(state, host)
   return { owner = "questions", title = "Questions", host = vim.tbl_extend("force", host, { action_list = {} }), page_list = pages,
     page_navigation = "tabs", show_page_counter = has_questions, show_close_hint = true, wrap_pages = true, preserve_input = true,
     input_settle_ms = picker.focus_taking_settle_ms,
-    keymaps = { page_next = { "<Tab>", "<Right>", "]" }, page_previous = { "<S-Tab>", "<Left>", "[" },
-      close = { "<Esc>", "q" }, feedback = false, clear_input = false },
+    keymaps = { close = { "<Esc>", "q" }, feedback = false, clear_input = false },
     resume_state = state.question_picker_resume,
     read_input_draft = function(id)
       local draft = (state.question_drafts or {})[id]
@@ -362,11 +361,7 @@ function M.open_saved(host, saved)
     show_page_counter = true,
     show_close_hint = true,
     wrap_pages = true,
-    keymaps = {
-      page_next = { "<Tab>", "<Right>", "]" },
-      page_previous = { "<S-Tab>", "<Left>", "[" },
-      close = { "<Esc>", "q" },
-    },
+    keymaps = { close = { "<Esc>", "q" } },
   })
 end
 

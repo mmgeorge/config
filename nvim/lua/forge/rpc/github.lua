@@ -447,6 +447,7 @@ local M = {}
 -- Issue documents
 
 ---@alias ForgeGithubIssueDocumentRequest
+---| { operation: 'choices', repository: ForgeGithubRepositoryId, field: 'labels'|'milestone'|'base' }
 ---| { operation: 'open', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer }
 ---| { operation: 'preview', document: string, database: string, repository: ForgeGithubRepositoryId, number: integer, updated_at?: string, width: ForgeGithubWidthProfile }
 ---| { operation: 'snapshot', document: string }
@@ -491,6 +492,7 @@ local M = {}
 ---@field url string
 
 ---@alias ForgeGithubIssueDocumentResult
+---| string[]
 ---| ForgeGithubIssueOpen
 ---| ForgeGithubBufferSnapshot
 ---| ForgeGithubIssueSave
@@ -502,7 +504,8 @@ local M = {}
 -- Notifications
 
 ---@class ForgeGithubNotificationReadRequest
----@field hostname string
+---@field repository ForgeGithubRepositoryId
+---@field archived boolean
 ---@field cursor? integer
 
 ---@class ForgeGithubNotificationPageParams
@@ -513,66 +516,24 @@ local M = {}
 ---@field id string
 ---@field repository ForgeGithubRepositoryId
 ---@field title string
----@field kind string
+---@field kind 'Issue'|'PullRequest'
 ---@field unread boolean
 ---@field reason string
 ---@field updated_at string
----@field subject_endpoint? string
----@field comment_endpoint? string
----@field number? integer
----@field browser_url? string
+---@field number integer
+---@field browser_url string
 
 ---@class ForgeGithubNotificationPage
 ---@field record ForgeGithubNotificationRecord[]
 ---@field next_cursor? integer
 ---@field complete boolean
 
----@alias ForgeGithubNotificationRequest
----| { operation: 'open', document: string, workspace: string, hostname: string }
----| { operation: 'snapshot', document: string }
----| { operation: 'view', document: string, view: string, width: ForgeGithubWidthProfile }
----| { operation: 'close_view', document: string, view: string }
----| { operation: 'act', input: ForgeDocumentInput }
----| { operation: 'close', document: string }
+---@alias ForgeGithubNotificationActionParams
+---| { directory: string, repository: ForgeGithubRepositoryId, id: string, action: 'read'|'done'|'unsubscribe' }
+---| { directory: string, repository: ForgeGithubRepositoryId, id: string, action: 'count', number: integer }
 
----@class ForgeGithubNotificationOpen
----@field snapshot ForgeGithubBufferSnapshot
----@field more boolean
-
----@class ForgeGithubNotificationEffect : ForgeDocumentInput
----@field id string
----@field kind string
----@field repository ForgeGithubRepositoryId
----@field subject_kind string
----@field number? integer
----@field url? string
-
----@class ForgeGithubNotificationResource
----@field repository ForgeGithubRepositoryId
----@field kind ForgeGithubRecoveryResourceKind
----@field number string
-
----@class ForgeGithubNotificationRecovery
----@field version integer
----@field resource ForgeGithubNotificationResource
----@field capture ForgeGithubRecoveryCapture
----@field reserved_bytes integer
----@field state ForgeGithubRecoveryPhase
----@field confirmed_steps ForgeGithubMutationReceipt[]
-
----@class ForgeGithubNotificationUpdate
----@field patch? ForgeGithubBufferPatch
----@field more boolean
----@field effect? ForgeGithubNotificationEffect
----@field recovery? ForgeGithubNotificationRecovery
----@field diagnostic? string
-
----@alias ForgeGithubNotificationDocumentResult
----| ForgeGithubNotificationOpen
----| ForgeGithubBufferSnapshot
----| ForgeGithubNotificationUpdate
----| ForgeGithubBufferPatch
----| { closed: boolean }
+---@class ForgeGithubNotificationActionResult
+---@field comments? integer
 
 -- Pull requests and comments
 
@@ -703,6 +664,7 @@ local M = {}
 ---| 'issue_edit'
 ---| 'notification_read'
 ---| 'notification_done'
+---| 'notification_unsubscribe'
 
 ---@alias ForgeGithubDesiredPullRequestState
 ---| 'OPEN'
@@ -751,7 +713,13 @@ local M = {}
 ---@field reviewer string[]
 ---@field team string[]
 
+---@class ForgeGithubHeaderChange
+---@field field 'title'|'body'|'labels'|'assignees'|'milestone'|'base'|'status'
+---@field baseline string
+---@field text string
+
 ---@alias ForgeGithubReviewMutation
+---| { operation: 'header_edit', edit: { node_id?:string, changes:ForgeGithubHeaderChange[] } }
 ---| { operation: 'pull_request_create', repository_node_id: string, title: string, body: string, base: string, head: string, head_commit: string, draft: boolean }
 ---| { operation: 'pull_request_edit', node_id: string, title?: string, body?: string }
 ---| { operation: 'pull_request_transition', node_id: string, desired: ForgeGithubDesiredPullRequestState }
@@ -779,6 +747,7 @@ local M = {}
 ---| { operation: 'issue_assignee_remove', assignee: string[] }
 ---| { operation: 'notification_read' }
 ---| { operation: 'notification_done' }
+---| { operation: 'notification_unsubscribe' }
 
 ---@class ForgeGithubReviewMutationRequest
 ---@field parent_node_id? string
@@ -890,6 +859,9 @@ local M = {}
 ---@field baseRefName string
 ---@field headRefOid string
 ---@field headRefName string
+---@field author? { login: string }
+---@field labels? { name: string }[]
+---@field assignees? { login: string }[]
 ---@field milestone? { title: string, number: integer }
 ---@field createdAt string
 ---@field updatedAt string
@@ -1391,8 +1363,8 @@ M.issue_document = bind('github.issue.document')
 ---@type fun(params:ForgeGithubNotificationPageParams, callback:fun(result:ForgeGithubNotificationPage?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.notification_list = bind('github.notification.list')
 
----@type fun(params:ForgeGithubNotificationRequest, callback:fun(result:ForgeGithubNotificationDocumentResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.notification_document = bind('github.notification.document')
+---@type fun(params:ForgeGithubNotificationActionParams, callback:fun(result:ForgeGithubNotificationActionResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
+M.notification_action = bind('github.notification.action')
 
 ---@type fun(params:ForgeGithubPullRequestParams, callback:fun(result:ForgeGithubPullRequestResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.pull_request = bind('github.pull_request')

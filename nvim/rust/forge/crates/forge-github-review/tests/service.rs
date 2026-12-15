@@ -7,6 +7,7 @@ use std::time::Duration;
 use forge_buffer::edit::RegionEdit;
 use forge_buffer::identity::{DocumentId, EditSequence, RegionId};
 use forge_github::comment::*;
+use forge_github::header::{HeaderEdit, HeaderValues};
 use forge_github::metadata::RepositoryUsers;
 use forge_github::model::{GithubRepositoryId, IssueDetail};
 use forge_github::pull_request::*;
@@ -127,6 +128,8 @@ struct WalkthroughEntry {
 }
 
 struct TestRemote {
+    header: Mutex<Option<HeaderValues>>,
+    header_writes: Mutex<Vec<HeaderEdit>>,
     section_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     section_page: Mutex<std::collections::VecDeque<forge_github::review_api::ReviewPage>>,
     recovery: tempfile::TempDir,
@@ -147,6 +150,25 @@ struct TestRemote {
 }
 
 impl GithubRemote for TestRemote {
+    fn read_header(
+        &self,
+        _: GithubRepositoryId,
+        _: u64,
+        _: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<HeaderValues, RemoteFailure>> + Send + '_>> {
+        Box::pin(async move {
+            self.header
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| RemoteFailure {
+                    kind: RemoteFailureKind::Transport,
+                    message: "Metadata unavailable".into(),
+                    source: None,
+                })
+        })
+    }
+
     fn read_actor(
         &self,
         _: GithubRepositoryId,
@@ -235,6 +257,8 @@ impl GithubRemote for TestRemote {
 
 fn remote() -> Arc<TestRemote> {
     Arc::new(TestRemote {
+        header: Mutex::new(None),
+        header_writes: Mutex::new(Vec::new()),
         section_barrier: Mutex::new(None),
         section_page: Mutex::new(std::collections::VecDeque::new()),
         recovery: tempfile::tempdir().unwrap(),
@@ -812,7 +836,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
     use forge_diff::visibility::DiffVisibility;
     use forge_diff_view::view::DiffPresentation;
     use forge_github::review_api::ReviewPage;
-    let remote = remote();
+    let remote = remote_with_header();
     let directory = remote.recovery.path().to_path_buf();
     forge_git::test_support::init_repository(&directory);
     let base = commit_file(
@@ -1138,10 +1162,34 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
         region: RegionId("title".into()),
         base: forge_buffer::identity::RegionRevision(0),
         sequence: EditSequence(1),
-        text: "Newer local title\nAdditional title row".into(),
+        text: "Newer local title".into(),
     };
-    let accepted = service.region_edit(edit).await.unwrap();
+    service.region_edit(edit).await.unwrap();
+    let accepted = service
+        .region_edit(RegionEdit {
+            document: document.clone(),
+            region: RegionId("body".into()),
+            base: forge_buffer::identity::RegionRevision(0),
+            sequence: EditSequence(2),
+            text: "Newer local body\nAdditional body row".into(),
+        })
+        .await
+        .unwrap();
     let mut revision = accepted.patch.as_ref().unwrap().next;
+    // The multiline body receives fresh Markdown spans before the file continues.
+    let styled = review_frame(&service, &document).await;
+    if let Some(patch) = styled.patch {
+        assert_eq!(patch.base, revision);
+        assert!(patch.text_edit.is_empty());
+        assert!(patch.block_edit.is_empty());
+        assert!(
+            patch
+                .metadata_edit
+                .iter()
+                .all(|edit| edit.block.0 == "region:body")
+        );
+        revision = patch.next;
+    }
     for sequence in 1..=2 {
         let frame = review_frame(&service, &document).await;
         assert!(frame.patch.is_none());
@@ -1203,6 +1251,7 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
         180
     );
     assert!(rows.contains(&"Newer local title"));
+    assert!(rows.contains(&"Additional body row"));
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
 }
 
@@ -1363,6 +1412,17 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
     > {
         Box::pin(async move {
             use forge_github::review_mutation::{ReviewMutation, ReviewMutationOutcome};
+            if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
+                self.header_writes.lock().unwrap().push(edit.clone());
+                if self.uncertain.load(Ordering::Acquire) {
+                    return ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                        kind: RemoteFailureKind::Transport,
+                        message: "header response lost".into(),
+                        source: None,
+                    });
+                }
+                return ReviewMutationOutcome::Confirmed(ReviewReceipt::Empty);
+            }
             if matches!(request.mutation, ReviewMutation::ReviewerChange { .. }) {
                 self.reviewer_writes
                     .lock()
@@ -2291,6 +2351,7 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
         .await
         .unwrap();
     let reopened = service.open_pr(remote.clone(), target()).await.unwrap();
+    service.show_overview(&reopened.document).await.unwrap();
     change(&service, &reopened.document, "title", "Second title").await;
     service.close_document(&reopened.document).unwrap();
     let saved = store
@@ -2355,6 +2416,158 @@ async fn review_at_head(
         .draft
         .unwrap();
     (service, document, draft)
+}
+
+/// Provide a complete metadata response for editor recordings and field edits.
+fn remote_with_header() -> Arc<TestRemote> {
+    let remote = remote();
+    *remote.header.lock().unwrap() = Some(HeaderValues {
+        title: "Initial title".into(),
+        body: "Initial body".into(),
+        status: "Open".into(),
+        assignees: "@alice".into(),
+        labels: "bug".into(),
+        milestone: "v1".into(),
+        base: "main".into(),
+    });
+    remote
+}
+
+/// Open an editable PR with complete metadata and a known head commit.
+async fn editable_header() -> (Arc<TestRemote>, ReviewService, DocumentId) {
+    let remote = remote_with_header();
+    let service = analysis_service(&remote);
+    let document = service
+        .open_pr(remote.clone(), target())
+        .await
+        .unwrap()
+        .document;
+    read_head(&service, &document, &remote).await;
+    (remote, service, document)
+}
+
+#[tokio::test]
+async fn pr_metadata_projection_keeps_labels_outside_values_and_protects_batched_review() {
+    let (_remote, service, document) = editable_header().await;
+    let frame = review_frame(&service, &document).await;
+    for (region, text) in [
+        ("title", "Initial title"),
+        ("base", "main"),
+        ("labels", "bug"),
+        ("status", "Open"),
+        ("milestone", "v1"),
+        ("assignees", "@alice"),
+    ] {
+        let row = frame
+            .snapshot
+            .block
+            .iter()
+            .find(|block| block.id.0 == format!("region:{region}"))
+            .unwrap();
+        assert_eq!(row.text.wire_rows(), [text]);
+        assert_eq!(row.metadata.editable_region[0].id.0, region);
+        assert!(!row.metadata.gutter.is_empty());
+    }
+    service.begin_batched(&document).await.unwrap();
+    let review = review_frame(&service, &document).await;
+    let editable = review
+        .snapshot
+        .block
+        .iter()
+        .flat_map(|row| &row.metadata.editable_region)
+        .map(|field| field.id.0.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(editable, ["review_summary"]);
+    assert!(service.save(&document, vec![]).await.is_err());
+}
+
+#[tokio::test]
+async fn pr_head_opens_the_full_remote_commit_from_a_short_sha() {
+    let (remote, service, document) = editable_header().await;
+    let frame = review_frame(&service, &document).await;
+    let row = frame
+        .snapshot
+        .block
+        .iter()
+        .find(|block| block.id.0 == "overview:Head")
+        .unwrap();
+    assert_eq!(row.text.wire_rows(), ["bbbbbbb"]);
+    let view = forge_buffer::identity::ViewId("head-action".into());
+    service
+        .view(&document, view.clone(), Default::default())
+        .await
+        .unwrap();
+    let action = service
+        .act(
+            forge_buffer::input::DocumentInput {
+                document,
+                view,
+                revision: frame.snapshot.revision,
+                sequence: forge_buffer::identity::InputSequence(1),
+                action: "open".into(),
+                block: row.id.clone(),
+                position: forge_buffer::block::TextPosition { row: 0, column: 3 },
+                target: Some(row.metadata.target[0].id.clone()),
+            },
+            remote.recovery.path().into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(action.effect.unwrap().oid, Some("b".repeat(40)));
+}
+
+#[tokio::test]
+async fn pr_metadata_save_captures_only_changes_and_preserves_quoted_labels() {
+    let (remote, service, document) = editable_header().await;
+    change(&service, &document, "labels", r#"bug, "docs, examples""#).await;
+    change(&service, &document, "milestone", "").await;
+    change(&service, &document, "assignees", "@ALICE").await;
+    change(&service, &document, "title", "Rename").await;
+    let saved = service.save(&document, vec![]).await.unwrap();
+    assert!(saved.snapshot.field.iter().all(|field| !field.dirty));
+    let mut expected = HeaderEdit::pull_request("PR_test");
+    expected.set("title", "Initial title", "Rename").unwrap();
+    expected
+        .set("labels", "bug", r#"bug, "docs, examples""#)
+        .unwrap();
+    expected.set("milestone", "v1", "").unwrap();
+    assert_eq!(remote.header_writes.lock().unwrap().as_slice(), &[expected]);
+    assert!(remote.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn uncertain_pr_metadata_reconciles_after_reopen_without_reposting() {
+    let (remote, service, document) = editable_header().await;
+    change(&service, &document, "status", "Draft").await;
+    change(&service, &document, "base", "next").await;
+    change(&service, &document, "labels", "docs, bug").await;
+    remote.uncertain.store(true, Ordering::Release);
+    assert!(
+        service
+            .save(&document, vec![])
+            .await
+            .unwrap()
+            .snapshot
+            .uncertain
+    );
+    service.close_document(&document).unwrap();
+    let replacement = analysis_service(&remote);
+    let restored = replacement.open_pr(remote.clone(), target()).await.unwrap();
+    {
+        let mut header = remote.header.lock().unwrap();
+        let observed = header.as_mut().unwrap();
+        observed.status = "Draft".into();
+        observed.labels = "bug, docs, external".into();
+    }
+    let snapshot = replacement.reconcile(&restored.document).await.unwrap();
+    let dirty = snapshot
+        .field
+        .iter()
+        .filter(|field| field.dirty)
+        .map(|field| field.region.0.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(dirty, ["base"]);
+    assert_eq!(remote.header_writes.lock().unwrap().len(), 1);
 }
 
 async fn read_head(service: &ReviewService, document: &DocumentId, remote: &Arc<TestRemote>) {
@@ -3183,7 +3396,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     use forge_github::review_api::ReviewPage;
     use forge_github_review::service::ReviewSectionKind;
     use forge_syntax::syntax::SourceAnalysis;
-    let remote = remote();
+    let remote = remote_with_header();
     let source = |public: &str, private: &str| {
         format!("pub fn visible() {{\n    {public}();\n}}\nfn hidden() {{\n    {private}();\n}}\n")
             .into_bytes()

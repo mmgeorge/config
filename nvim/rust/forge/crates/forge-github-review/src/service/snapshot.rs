@@ -20,6 +20,11 @@ pub struct PullRequestSnapshot {
     id: String,
     title: String,
     body: String,
+    author: Option<forge_github::review_api::ReviewUser>,
+    #[serde(default)]
+    labels: Vec<forge_github::review_api::Label>,
+    #[serde(default)]
+    assignees: Vec<RequestedUser>,
     url: Option<String>,
     state: Option<String>,
     is_draft: Option<bool>,
@@ -107,6 +112,9 @@ pub(super) fn decode(
         number,
         node_id: Some(target.node_id.clone()),
         title: snapshot.title,
+        user: snapshot.author,
+        labels: snapshot.labels,
+        assignees: snapshot.assignees,
         body: Some(snapshot.body),
         html_url: snapshot.url,
         state: snapshot.state,
@@ -125,7 +133,6 @@ pub(super) fn decode(
         created_at: snapshot.created_at,
         updated_at: snapshot.updated_at,
         head_commit,
-        ..Default::default()
     };
     let mut users = Vec::new();
     let mut teams = Vec::new();

@@ -19,7 +19,6 @@ members = [
   "crates/forge-git-status",
   "crates/forge-github",
   "crates/forge-github-issues",
-  "crates/forge-github-notifications",
   "crates/forge-github-review",
   "crates/forge-harness",
   "crates/forge-harness-service",
@@ -83,7 +82,6 @@ forge-git = { path = "crates/forge-git" }
 forge-git-status = { path = "crates/forge-git-status" }
 forge-github = { path = "crates/forge-github" }
 forge-github-issues = { path = "crates/forge-github-issues" }
-forge-github-notifications = { path = "crates/forge-github-notifications" }
 forge-github-review = { path = "crates/forge-github-review" }
 forge-harness = { path = "crates/forge-harness" }
 forge-harness-service = { path = "crates/forge-harness-service" }
@@ -221,7 +219,6 @@ forge-protocol = { workspace = true }
 forge-providers = { workspace = true }
 forge-github-review = { workspace = true }
 forge-github-issues = { workspace = true }
-forge-github-notifications = { workspace = true }
 forge-walkthrough = { workspace = true }
 forge-source-view = { workspace = true }
 forge-syntax = { workspace = true }

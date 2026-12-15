@@ -2,7 +2,7 @@
 
 A remote GitHub write can succeed while its response is lost, and two writers to the same pull request can interleave. Forge therefore gives the shared host sole ownership of remote operations, durable GitHub data, and reconciliation. No GitHub request needs Harness initialization, and GitHub failures never invalidate Harness state.
 
-`ForgeRuntime` gives the issue, notification and [pull request review](pull-request-review.md) services handles to one `GithubService`. Each service owns its documents. All three use `forge-github` directly for remote requests, synchronization, storage, leases and recovery.
+`ForgeRuntime` gives the issue and [pull request review](pull-request-review.md) services handles to one `GithubService`. Each service owns its documents. Both services and the notification picker use `forge-github` for remote requests, synchronization, storage, leases and recovery.
 
 ## GitHub HTTP client
 
@@ -56,7 +56,7 @@ an editor lease or running draft recovery. PRs use the [Overview renderer](pull-
 
 `github.detail` reads one issue through GraphQL, following every label, assignee, project item, and comment page, persists it under the repository lease, and returns a normalized `DetailRecord`. The decoder keeps every comment, label, assignee, and project item, and rejects mismatched repository or issue URLs. Lua shares one pending fetch per issue and may show a cached detail while refreshing.
 
-`github.document_window` mounts issues, PRs, and the inbox in a separate tab when the originating window has `winfixbuf` set. On close it releases that tab if the document still occupies its only window.
+`github.document_window` mounts issues and PRs in a separate tab when the originating window has `winfixbuf` set. On close it releases that tab if the document still occupies its only window.
 
 The issue buffer `Issue:///<document>` uses `acwrite`, so `:write` produces an explicit field capture. Initial rendering marks the buffer modified only for dirty fields or restored edits. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
 
@@ -64,7 +64,11 @@ The issue document applies the host's Markdown spans to the authored description
 
 The native issue editor uses the host's fence language and source byte ranges to update language buffers for the editable description. Completion edits and diagnostics map back to the description using those ranges. A change to the source invalidates the previous mapping before the new ranges arrive. Saving still captures the authored description and its edit sequence.
 
-The issue's `p` command opens a selectable description preview beside the editable issue. The preview uses the latest local description and its own window width. It refreshes when the local source or layout changes, including when text has yet to be saved.
+The issue preview command opens a selectable description beside the editable issue. The preview uses the latest local description and its own window width. It refreshes when the local source or layout changes, including when text has yet to be saved.
+
+`github.field_editor` binds the same value rows in issues and PR Overview. The header renderer puts labels in the gutter. A field's region ID selects its input shape. The editor checks destructive selections, keeps streamed paste outside the document until the last chunk, and constrains insertion to the original region. `github.field_completion` caches repository choices for an editor and checks the document, window, changedtick and cursor before returning matches.
+
+The host checks submitted fields against a fresh GitHub observation. It merges label and assignee changes by identity, rejects conflicting scalar changes and resolves milestone and branch names before dispatch. The remote queue retains the captured baseline and desired value for reconciliation. A confirmed issue write invalidates its in-memory detail and requests a fresh repository list.
 
 The issue layout owner stages one open, close, or resize while it prepares a reflow at the oldest live view's width. It checks that the source still matches before publishing the reflow and adopting the view change.
 
@@ -72,11 +76,11 @@ The issue layout owner stages one open, close, or resize while it prepares a ref
 
 Responses larger than one transport frame use request-correlated segmented delivery. Frame size bounds each chunk, never the total response.
 
-## Notification documents
+## Repository notifications
 
-`forge-github-notifications` groups records by Saved, Done and Unread precedence. Each row carries a target tied to the notification identity. The service checks the document revision, view, input sequence and target position before dispatching an action. Opening a subject sends the captured input back to Lua so the editor can discard the effect if the cursor moved.
+`github.notifications` opens the shared tabbed picker for the current repository. `github.notification.list` pages participating threads, selecting the inbox or Done with GitHub's `is_done` filter. The host filters unsupported subjects after computing the next cursor. Lua keys rows by the decimal thread ID and uses the subject number only for previews, opening documents and counting comments. Only visible rows request counts. Selection uses the same issue and PR previews as the other GitHub pickers. Background opens mount the ready document in a new tab without entering it.
 
-Save and Done update the host's local grouping before asking `forge-github` to mark the notification read or done. An uncertain write keeps the local grouping and returns the recovery record. The document serializes the notification number as a decimal string so Lua preserves the full identity.
+`github.notification.action` routes explicit Read, Done and Unsubscribe requests through the GitHub mutation queue. The picker waits for confirmation before updating the row. Previewing and opening never send a read mutation. Local pin and unread markers use separate files keyed by host, repository and thread ID. These markers are independent of the issue and PR pickers' local archives.
 
 ## Remote mutations
 

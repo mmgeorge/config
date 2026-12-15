@@ -10,6 +10,7 @@ use forge_buffer::{
 };
 use forge_github::{
     draft::{IssueDraft, IssueDraftField, IssueDraftSave},
+    header::{HeaderEdit, labels_text, parse_assignees, parse_labels},
     model::{GithubRepositoryId, IssueDetail},
     review_mutation::ReviewMutation,
 };
@@ -24,7 +25,15 @@ mod refresh;
 mod view;
 pub use view::IssueEffect;
 
-const ISSUE_FIELD: [&str; 3] = ["title", "assignees", "body"];
+/// Editable issue fields in their physical document order.
+pub(crate) const ISSUE_FIELD: [&str; 6] = [
+    "title",
+    "status",
+    "assignees",
+    "labels",
+    "milestone",
+    "body",
+];
 
 /// Accepted issue fields and generated metadata share one document revision owner.
 /// Captured saves retain their own text while subsequent edits remain independently dirty.
@@ -114,28 +123,16 @@ impl IssueDocument {
         width: WidthProfile,
     ) -> Result<Self> {
         validate_detail(&repository, &node_id, &detail)?;
-        let mut edits =
-            EditStore::new(id.clone(), EditLimits { pending_saves: 3 }, budget.clone())?;
-        edits.insert(
-            RegionId("title".into()),
-            RegionRevision(0),
-            detail.title.clone(),
+        let mut edits = EditStore::new(
+            id.clone(),
+            EditLimits {
+                pending_saves: ISSUE_FIELD.len(),
+            },
+            budget.clone(),
         )?;
-        edits.insert(
-            RegionId("assignees".into()),
-            RegionRevision(0),
-            detail
-                .assignees
-                .iter()
-                .map(|login| format!("@{login}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        )?;
-        edits.insert(
-            RegionId("body".into()),
-            RegionRevision(0),
-            detail.body.clone(),
-        )?;
+        for (region, value) in observed(&detail)? {
+            edits.insert(region, RegionRevision(0), value)?;
+        }
         let fields = ISSUE_FIELD
             .into_iter()
             .map(|name| field_block(&edits, name))
@@ -274,7 +271,15 @@ impl IssueDocument {
             "issue draft belongs to another resource"
         );
         ensure!(
-            draft.version == 2 && draft.node_id == self.node_id && draft.field.len() == 3,
+            draft.version == 2
+                && draft.node_id == self.node_id
+                && draft
+                    .field
+                    .keys()
+                    .all(|name| ISSUE_FIELD.contains(&name.as_str()))
+                && ["title", "assignees", "body"]
+                    .iter()
+                    .all(|name| draft.field.contains_key(*name)),
             "issue draft identity or schema changed"
         );
         ensure!(
@@ -300,19 +305,25 @@ impl IssueDocument {
         let id = self.edits.document_id().clone();
         let mut edits = EditStore::new(
             id.clone(),
-            EditLimits { pending_saves: 3 },
+            EditLimits {
+                pending_saves: ISSUE_FIELD.len(),
+            },
             self.budget.clone(),
         )?;
         let mut pending = Vec::new();
         for name in ISSUE_FIELD {
-            let field = draft.field.get(name).context("issue draft field missing")?;
+            let region = RegionId(name.into());
+            let observed = self.edits.snapshot(&region)?.text.to_owned();
+            // Older drafts only carried title, assignees and body.
+            let Some(field) = draft.field.get(name) else {
+                edits.insert(region, RegionRevision(0), observed)?;
+                continue;
+            };
             ensure!(
                 field.sequence <= forge_buffer::MAX_COUNTER
                     && (name == "body" || !field.text.contains(['\n', '\r'])),
                 "invalid issue draft field"
             );
-            let region = RegionId(name.into());
-            let observed = self.edits.snapshot(&region)?.text.to_owned();
             ensure!(
                 field.pending.is_none() || draft.operation_id.is_some(),
                 "pending issue draft lacks operation identity"
@@ -339,7 +350,8 @@ impl IssueDocument {
                 pending.push(submission);
             }
             if field.pending.is_none() {
-                edits.merge(&region, observed)?;
+                let value = preserve_spelling(name, edits.snapshot(&region)?, observed)?;
+                edits.merge(&region, value)?;
             }
         }
         let mut replacement = Vec::new();
@@ -350,7 +362,11 @@ impl IssueDocument {
                 .context("issue field block missing")?;
             replacement.push(forge_buffer::sequence::SequenceEdit {
                 range: index..index + 1,
-                block: vec![field_block(&edits, name)?],
+                block: vec![captured_block(
+                    RegionId(name.into()),
+                    edits.snapshot(&RegionId(name.into()))?,
+                    &self.width,
+                )?],
             });
         }
         self.buffer.edit_many(replacement)?;
@@ -419,15 +435,24 @@ impl IssueDocument {
                 );
             }
         }
+        let changed: Vec<_> = capture.iter().map(|edit| edit.region.clone()).collect();
         let captured = self.edits.prepare_capture(capture, &[])?;
-        let title = captured.snapshot(&RegionId("title".into()))?;
-        ensure!(!title.text.trim().is_empty(), "invalid issue title");
-        assignee_logins(captured.snapshot(&RegionId("assignees".into()))?.text)?;
-        let changes = ISSUE_FIELD
+        let mut edit = HeaderEdit::issue();
+        for name in ISSUE_FIELD {
+            let field = captured.snapshot(&RegionId(name.into()))?;
+            ensure!(
+                field.remote.is_none(),
+                "issue field {name} has conflicting remote edits"
+            );
+            if field.dirty {
+                edit.set(name, field.baseline, field.text)?;
+            }
+        }
+        let changes = changed
             .iter()
-            .map(|name| {
-                let region = RegionId((*name).into());
-                let block = field_snapshot_block(region.clone(), captured.snapshot(&region)?)?;
+            .map(|region| {
+                let block =
+                    captured_block(region.clone(), captured.snapshot(region)?, &self.width)?;
                 let index = self
                     .buffer
                     .block_index(&block.id)
@@ -491,7 +516,7 @@ impl IssueDocument {
         })
     }
 
-    /// Captures dirty fields and an assignee delta without replacing unrelated remote assignments.
+    /// Submit one header capture with baseline values for stale checks and membership deltas.
     pub fn begin_save(&mut self) -> Result<Option<ReviewMutation>> {
         ensure!(
             !self.fresh_required,
@@ -501,44 +526,28 @@ impl IssueDocument {
             self.pending.is_empty(),
             "issue save is pending or requires reconciliation"
         );
-        let title = self.edits.snapshot(&RegionId("title".into()))?;
-        let body = self.edits.snapshot(&RegionId("body".into()))?;
-        let assignees = self.edits.snapshot(&RegionId("assignees".into()))?;
-        if !title.dirty && !body.dirty && !assignees.dirty {
-            return Ok(None);
-        }
-        ensure!(!title.text.trim().is_empty(), "invalid issue title");
-        let current = assignee_logins(assignees.text)?;
-        let baseline = assignee_logins(assignees.baseline)?;
-        let add_assignees = current
-            .iter()
-            .filter(|name| !baseline.iter().any(|old| old.eq_ignore_ascii_case(name)))
-            .cloned()
-            .collect();
-        let remove_assignees = baseline
-            .iter()
-            .filter(|name| !current.iter().any(|new| new.eq_ignore_ascii_case(name)))
-            .cloned()
-            .collect();
-        let mutation = ReviewMutation::IssueEdit {
-            title: title.dirty.then(|| title.text.to_owned()),
-            body: body.dirty.then(|| body.text.to_owned()),
-            add_assignees,
-            remove_assignees,
-        };
-        if let ReviewMutation::IssueEdit {
-            title: None,
-            body: None,
-            add_assignees,
-            remove_assignees,
-        } = &mutation
-            && add_assignees.is_empty()
-            && remove_assignees.is_empty()
-        {
-            if let Some(submission) = self.edits.begin_save(&RegionId("assignees".into()))? {
-                self.edits
-                    .complete_save(&submission, SaveOutcome::Confirmed)?;
+        let mut edit = HeaderEdit::issue();
+        let mut unchanged = Vec::new();
+        for name in ISSUE_FIELD {
+            let region = RegionId(name.into());
+            let field = self.edits.snapshot(&region)?;
+            ensure!(
+                field.remote.is_none(),
+                "issue field {name} has conflicting remote edits"
+            );
+            if !field.dirty {
+                continue;
             }
+            if equivalent(name, field.baseline, field.text)? {
+                unchanged.push((region, field.text.to_owned()));
+                continue;
+            }
+            edit.set(name, field.baseline, field.text)?;
+        }
+        for (region, text) in unchanged {
+            self.edits.restore_confirmed_baseline(&region, text)?;
+        }
+        if edit.is_empty() {
             return Ok(None);
         }
         for field in ISSUE_FIELD {
@@ -555,7 +564,7 @@ impl IssueDocument {
             }
         }
         self.pending_operation = Some(uuid::Uuid::new_v4().to_string());
-        Ok(Some(mutation))
+        Ok(Some(ReviewMutation::HeaderEdit { edit }))
     }
 
     pub fn complete_save(&mut self, outcome: SaveOutcome) -> Result<()> {
@@ -599,6 +608,20 @@ fn field_block(edits: &EditStore, name: &str) -> Result<BufferBlock> {
     let field = edits.snapshot(&region)?;
     field_snapshot_block(region, field)
 }
+/// Rebuild only the authored block in response to an explicit capture or draft restore.
+fn captured_block(
+    region: RegionId,
+    field: forge_buffer::edit::FieldSnapshot<'_>,
+    width: &WidthProfile,
+) -> Result<BufferBlock> {
+    let description = region.0 == "body";
+    let mut block = field_snapshot_block(region, field)?;
+    if description {
+        crate::issue_presentation::description(&mut block, width)?;
+    }
+    Ok(block)
+}
+
 fn field_snapshot_block(
     region: RegionId,
     field: forge_buffer::edit::FieldSnapshot<'_>,
@@ -615,40 +638,89 @@ fn field_snapshot_block(
             column: text.row(row).context("issue field row unavailable")?.len(),
         },
     };
-    Ok(BufferBlock {
+    let mut block = BufferBlock {
         id: BlockId(format!("region:{}", region.0)),
         text,
         metadata: BlockMetadata {
             editable_region: vec![EditableRegion {
-                id: region,
+                id: region.clone(),
                 revision: field.revision,
                 sequence: field.sequence,
                 range,
             }],
             ..BlockMetadata::default()
         },
-    })
+    };
+    if region.0 != "body" {
+        crate::issue_presentation::scalar(&mut block, &region.0)?;
+    }
+    Ok(block)
 }
 
-fn assignee_logins(text: &str) -> Result<Vec<String>> {
-    let mut login: Vec<String> = Vec::new();
-    for token in text
-        .split(|character: char| character.is_whitespace() || character == ',')
-        .filter(|token| !token.is_empty())
-    {
-        let token = token.strip_prefix('@').unwrap_or(token);
-        ensure!(
-            !token.is_empty()
-                && token.bytes().all(|byte| byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'-' | b'_' | b'[' | b']')),
-            "invalid issue assignee login"
-        );
-        if !login
-            .iter()
-            .any(|previous| previous.eq_ignore_ascii_case(token))
-        {
-            login.push(token.to_owned());
+/// Present the same wire values on initial open, metadata refresh and draft restoration.
+fn observed(detail: &IssueDetail) -> Result<Vec<(RegionId, String)>> {
+    let status = if detail.state.eq_ignore_ascii_case("open") {
+        "Open"
+    } else if detail.state.eq_ignore_ascii_case("closed") {
+        "Closed"
+    } else {
+        crate::error::bail!("unknown issue state {}", detail.state)
+    };
+    Ok(vec![
+        (RegionId("title".into()), detail.title.clone()),
+        (RegionId("status".into()), status.to_owned()),
+        (
+            RegionId("assignees".into()),
+            detail
+                .assignees
+                .iter()
+                .map(|login| format!("@{login}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        (RegionId("labels".into()), labels_text(&detail.labels)),
+        (RegionId("milestone".into()), detail.milestone.clone()),
+        (RegionId("body".into()), detail.body.clone()),
+    ])
+}
+
+/// Preserve authored order and case for semantically identical remote values.
+fn preserve_spelling(
+    name: &str,
+    field: forge_buffer::edit::FieldSnapshot<'_>,
+    observed: String,
+) -> Result<String> {
+    if equivalent(name, field.baseline, &observed)? {
+        return Ok(field.baseline.to_owned());
+    }
+    if field.dirty {
+        if equivalent(name, field.text, &observed).unwrap_or(false) {
+            return Ok(field.text.to_owned());
+        }
+        // Preserve the user's membership delta until the write planner merges it with a fresh read.
+        if matches!(name, "assignees" | "labels") {
+            return Ok(field.baseline.to_owned());
         }
     }
-    Ok(login)
+    Ok(observed)
+}
+
+/// Compare memberships independent of order and spelling, retaining exact authored prose.
+fn equivalent(name: &str, left: &str, right: &str) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    let (left, right) = match name {
+        "status" => return Ok(left.eq_ignore_ascii_case(right)),
+        "assignees" => (parse_assignees(left)?, parse_assignees(right)?),
+        "labels" => (parse_labels(left)?, parse_labels(right)?),
+        _ => return Ok(false),
+    };
+    let members = |names: Vec<String>| {
+        names
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    Ok(members(left) == members(right))
 }

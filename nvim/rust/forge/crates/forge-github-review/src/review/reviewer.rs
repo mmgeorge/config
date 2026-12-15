@@ -79,7 +79,7 @@ fn reviewer_text(detail: &[(String, String)], owner: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(", ")
 }
 
 /// Computes additions and removals while preserving unchanged names regardless of casing.

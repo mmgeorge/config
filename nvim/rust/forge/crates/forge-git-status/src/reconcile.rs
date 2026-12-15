@@ -1,7 +1,7 @@
 use crate::StatusSection;
 use crate::document::{FileTarget, StatusDocument, context_cost, inventory};
-use crate::protocol::*;
 use crate::error::{Result, ensure};
+use crate::protocol::*;
 use forge_git::snapshot::PathState;
 use std::collections::HashSet;
 

@@ -3,14 +3,15 @@ use std::collections::HashMap;
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::{
-        BlockAnchor, BlockMetadata, BufferBlock, Decoration, FoldRange, Gutter, TargetRange,
-        TextChunk, TextPosition, TextRange,
+        BlockAnchor, BlockMetadata, BufferBlock, Decoration, FoldRange, TargetRange, TextPosition,
+        TextRange,
     },
     identity::{BlockId, FoldId, TargetId},
     text::BufferText,
     width::WidthProfile,
 };
 use forge_github::model::IssueDetail;
+use forge_github_review::header;
 use forge_markdown::markdown::{MarkdownLinkKind, MarkdownRenderer};
 
 pub struct IssueProjection {
@@ -25,8 +26,8 @@ pub fn project(
 ) -> Result<IssueProjection> {
     width.validate()?;
     ensure!(
-        fields.len() == 3,
-        "issue projection requires three canonical fields"
+        fields.len() == crate::issue::ISSUE_FIELD.len(),
+        "issue projection requires every canonical field"
     );
     let mut field: HashMap<_, _> = fields
         .into_iter()
@@ -34,23 +35,29 @@ pub fn project(
         .collect();
     let mut block = Vec::new();
     let mut target = HashMap::new();
-    let mut title = field
-        .remove(&BlockId("region:title".into()))
-        .context("missing issue title")?;
-    field_label(&mut title, "Title:  ");
-    source_target(&mut title, "issue:browse", &detail.url, &mut target);
-    block.push(title);
-    let state = detail
-        .state
-        .split('_')
-        .map(|word| {
-            let mut letters = word.chars();
-            letters.next().map_or_else(String::new, |first| {
-                first.to_uppercase().collect::<String>() + &letters.as_str().to_lowercase()
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut take = |name: &str| {
+        field
+            .remove(&BlockId(format!("region:{name}")))
+            .with_context(|| format!("missing issue field {name}"))
+    };
+    block.push(take("title")?);
+    let mut repository = metadata(
+        "issue:metadata",
+        "Repo",
+        &format!("{} #{}", detail.repo, detail.number),
+        "ForgeStatusRemote",
+    )?;
+    source_target(&mut repository, "issue:browse", &detail.url, &mut target);
+    block.push(repository);
+    let author = if detail.author.is_empty() {
+        String::new()
+    } else {
+        format!("@{}", detail.author.trim_start_matches('@'))
+    };
+    block.push(metadata("issue:author", "Author", &author, "Normal")?);
+    for name in ["status", "assignees", "labels", "milestone"] {
+        block.push(take(name)?);
+    }
     let activity =
         forge_buffer::presentation_time::latest_activity(
             [&detail.updated_at, &detail.created_at]
@@ -60,55 +67,16 @@ pub fn project(
                     [comment.updated_at.as_str(), comment.created_at.as_str()]
                 })),
         );
-    let release = if detail.milestone.is_empty() {
-        String::new()
-    } else {
-        format!("◆ {}", detail.milestone)
-    };
-    let mut metadata = readonly("issue:metadata", "")?;
-    let mut rows = Vec::new();
-    for (name, value, capture) in [
-        ("Author", detail.author.as_str(), "Normal"),
-        (
-            "State",
-            state.as_str(),
-            if state == "Open" {
-                "ForgeStatusOpen"
-            } else if state == "Closed" {
-                "ForgeStatusClosed"
-            } else {
-                "Normal"
-            },
-        ),
-        ("Activity", activity.as_str(), "ForgeStatusDate"),
-        ("Release", release.as_str(), "Normal"),
-        ("Projects", &detail.projects.join(", "), "Normal"),
-        ("Subscription", detail.subscription.as_str(), "Normal"),
-        ("Labels", &detail.labels.join(", "), "Normal"),
-    ] {
-        if value.is_empty() {
-            continue;
-        }
-        let row = rows.len();
-        let text = format!("{:<14}{value}", format!("{name}:"));
-        decorate(&mut metadata, row, 14, text.len(), capture);
-        rows.push(text);
-    }
-    metadata.text = BufferText::from_rows(rows)?;
-    block.push(metadata);
-    let mut assignees = field
-        .remove(&BlockId("region:assignees".into()))
-        .context("missing issue assignees")?;
-    field_label(&mut assignees, "Assignees:    ");
-    block.push(assignees);
+    block.push(metadata(
+        "issue:activity",
+        "Activity",
+        &activity,
+        "ForgeStatusDate",
+    )?);
     block.push(readonly("issue:body-gap", "")?);
     block.push(label("issue:body-label", "Description:")?);
-    let mut body = field
-        .remove(&BlockId("region:body".into()))
-        .context("missing issue body")?;
-    let source = body.text.wire_rows().join("\n");
-    let source_style = MarkdownRenderer::source(body.id.clone(), &source, width)?;
-    body.metadata.decoration = source_style.block.metadata.decoration;
+    let mut body = take("body")?;
+    description(&mut body, width)?;
     block.push(body);
     block.push(readonly("issue:comments-gap", "")?);
     let mut comments = label(
@@ -233,6 +201,40 @@ pub fn project(
     Ok(IssueProjection { block, target })
 }
 
+/// Format a scalar's label on initial load, capture and draft restoration.
+pub(crate) fn scalar(block: &mut BufferBlock, name: &str) -> Result<()> {
+    let (label, capture) = match name {
+        "title" => ("Title", "ForgeStatusPath"),
+        "status" => (
+            "Status",
+            if block
+                .text
+                .row(0)
+                .is_some_and(|value| value.eq_ignore_ascii_case("open"))
+            {
+                "ForgeStatusOpen"
+            } else {
+                "ForgeStatusClosed"
+            },
+        ),
+        "labels" => ("Labels", "Normal"),
+        "assignees" => ("Assignees", "Normal"),
+        "milestone" => ("Milestone", "ForgeStatusBranch"),
+        _ => crate::error::bail!("unknown issue scalar {name}"),
+    };
+    header::label(block, label);
+    decorate_rows(block, capture);
+    Ok(())
+}
+
+/// Reapply source decorations to a description whose authored text changed.
+pub(crate) fn description(block: &mut BufferBlock, width: &WidthProfile) -> Result<()> {
+    let source = block.text.wire_rows().join("\n");
+    let source_style = MarkdownRenderer::source(block.id.clone(), &source, width)?;
+    block.metadata.decoration = source_style.block.metadata.decoration;
+    Ok(())
+}
+
 fn readonly(id: &str, text: &str) -> Result<BufferBlock> {
     Ok(BufferBlock {
         id: BlockId(id.into()),
@@ -241,30 +243,12 @@ fn readonly(id: &str, text: &str) -> Result<BufferBlock> {
     })
 }
 
-fn field_label(block: &mut BufferBlock, label: &str) {
-    block.metadata.gutter.push(Gutter {
-        placement: Default::default(),
-        position: TextPosition { row: 0, column: 0 },
-        chunk: vec![TextChunk {
-            text: label.into(),
-            capture: "Normal".into(),
-        }],
-        priority: 110,
-    });
-}
-
-fn decorate(block: &mut BufferBlock, row: usize, start: usize, end: usize, capture: &str) {
-    if start >= end {
-        return;
-    }
-    block.metadata.decoration.push(Decoration {
-        range: TextRange {
-            start: TextPosition { row, column: start },
-            end: TextPosition { row, column: end },
-        },
-        capture: capture.into(),
-        priority: 110,
-    });
+/// Draw a generated header value with the same alignment as editable fields.
+fn metadata(id: &str, name: &str, value: &str, capture: &str) -> Result<BufferBlock> {
+    let mut block = readonly(id, value)?;
+    header::label(&mut block, name);
+    decorate_rows(&mut block, capture);
+    Ok(block)
 }
 
 fn decorate_rows(block: &mut BufferBlock, capture: &str) {

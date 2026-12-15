@@ -117,6 +117,75 @@ local function open_review(presentation, configure, repository)
   return state, errors, host
 end
 
+T["PR description appends on the current line"] = function()
+  local fixture = mock_client.recording("review-semantic.json")
+  local state = open_review(function() return fixture.initial end, function() end)
+  local row = state.replica.editable.native.anchor.body.start.row + 1
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.replica.buffer })
+  local before = buffer.line(0, row)
+  keymap.feed("A appended<Esc>")
+  eq(buffer.line(0, row), before .. " appended")
+end
+
+T["PR reviewer confirmation names the removed user and requested team"] = function()
+  local initial = mock_client.recording("review-semantic.json").initial
+  for _, field in ipairs(initial.field) do
+    if field.region == "assignees" then field.region = "reviewers" end
+  end
+  for _, block in ipairs(initial.snapshot.block) do
+    if block.id == "region:assignees" then
+      block.id = "region:reviewers"
+      block.metadata.editable_region[1].id = "reviewers"
+      block.metadata.gutter[1].chunk[1].text = "Reviewers:   "
+    end
+  end
+  local save = require("forge.rpc").github.review_document_save
+  local state, _, host = open_review(function() return initial end, function(client) client:defer(save) end)
+  local row = state.replica.editable.native.anchor.reviewers.start.row + 1
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.replica.buffer })
+  keymap.feed("0C@acme/ui<Esc><C-s>")
+  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing reviewer confirmation")
+  assert(buffer.find_row(0, "Request review from @acme/ui"))
+  assert(buffer.find_row(0, "Remove review request for @alice"))
+  keymap.invoke("y")
+  local capture = host:take(save).spec.params.capture
+  eq(capture[1].region, "reviewers")
+  eq(capture[1].text, "@acme/ui")
+end
+
+T["PR assignee confirmation keeps the draft on Escape"] = function()
+  local fixture = mock_client.recording("review-semantic.json")
+  local state = open_review(function() return fixture.initial end, function(host)
+    host:defer(require("forge.rpc").github.review_document_save)
+  end)
+  local row = state.replica.editable.native.anchor.assignees.start.row + 1
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.replica.buffer })
+  keymap.feed("A, @sam<Esc><C-s>")
+  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing PR confirmation")
+  assert(buffer.find_row(0, "Assign @sam"))
+  keymap.invoke("<Esc>")
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+  eq(buffer.line(0, row), "@alice, @sam")
+  eq(vim.bo.modified, true)
+end
+
+T["starting Review leaves unsaved PR changes alone on cancel"] = function()
+  local fixture = mock_client.recording("review-semantic.json")
+  local state = open_review(function() return fixture.initial end, function() end)
+  local title = buffer.line(0, 1)
+  keymap.feed("ggA draft<Esc>")
+  keymap.invoke("<localleader>gv")
+  keymap.invoke("c")
+  isolation.drain_scheduled_work()
+  eq(vim.api.nvim_get_current_buf(), state.replica.buffer)
+  eq(buffer.line(0, 1), title .. " draft")
+  eq(vim.bo.modified, true)
+  eq(state.mode, "overview")
+end
+
 T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
   local cache = require("github.repo_cache")
   stub(cache, "enable_user_completion", function() end)
@@ -135,7 +204,7 @@ T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
     eq(#vim.api.nvim_list_tabpages(), 2)
   end
   expect_open()
-  keymap.invoke("q", { buffer = state.replica.buffer })
+  keymap.invoke("<localleader>gq", { buffer = state.replica.buffer })
   eq(vim.api.nvim_get_current_win(), window)
   eq(#vim.api.nvim_list_tabpages(), 1)
   local options = { directory = vim.fn.getcwd(), repository = repository, number = 7 }

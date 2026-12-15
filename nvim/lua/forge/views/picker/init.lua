@@ -403,14 +403,20 @@ end
 ---@field field? ForgePickerField
 ---@field query string
 ---@field preview_height integer Visible host rows above the picker.
+---@field visible_first integer First visible index in the filtered options.
+---@field visible_last integer Last visible index, zero for an empty page.
 
 ---@param instance table
 ---@return ForgePickerSelectionContext
 local function selection_context(instance)
   local bounds = layout.host_bounds(instance.spec.host.window_list)
   local picker_top = vim.api.nvim_win_get_config(instance.win).row
+  local page = picker_state.page(instance.state, instance.spec)
+  local overflow = instance.frame and instance.frame.option_overflow
   return {
-    page = picker_state.page(instance.state, instance.spec),
+    page = page,
+    visible_first = overflow and overflow.first or 1,
+    visible_last = overflow and overflow.last or #page.option_list,
     option = picker_state.selected_option(instance.state, instance.spec),
     field = picker_state.selected_field(instance.state, instance.spec),
     query = picker_state.query(instance.state, instance.spec),
@@ -439,7 +445,9 @@ function Picker._navigation_keys(instance)
   local page = picker_state.page(instance.state, instance.spec)
   local command_list = { "previous", "next", "select", "scroll_previous", "scroll_next", "focus_input", "close", "help" }
   if page.search then command_list[#command_list + 1] = "search" end
-  if not page.field_navigation then command_list[#command_list + 1] = "feedback" end
+  if page.allow_input and not page.read_only and not page.field_navigation then
+    command_list[#command_list + 1] = "feedback"
+  end
   if page.question_input then
     command_list[#command_list + 1] = "comment_answer"
     if page.question_input.allow_ask then command_list[#command_list + 1] = "ask_option" end
@@ -1017,8 +1025,10 @@ install_keymaps = function(instance)
       end)
     end
   end
-  command_set.register(set, "page_previous", function() move_page(instance, -1) end)
-  command_set.register(set, "page_next", function() move_page(instance, 1) end)
+  if #instance.spec.page_list > 1 then
+    command_set.register(set, "page_previous", function() move_page(instance, -1) end)
+    command_set.register(set, "page_next", function() move_page(instance, 1) end)
+  end
   command_set.register(set, "scroll_previous", function() Picker.scroll_content(-1) end)
   command_set.register(set, "scroll_next", function() Picker.scroll_content(1) end)
   if not page.read_only then
@@ -1036,7 +1046,7 @@ install_keymaps = function(instance)
     command_set.register(set, "next_value", function() field_action(instance, "change", 1) end)
     command_set.register(set, "toggle_field", function() field_action(instance, "toggle") end)
   end
-  local navigation_keys = instance.spec.page_navigation and Picker._navigation_keys(instance) or instance.spec.keymaps
+  local navigation_keys = #instance.spec.page_list > 1 and Picker._navigation_keys(instance) or instance.spec.keymaps
   for _, command_id in ipairs(set.order) do
     for _, key in ipairs(keymaps.view_keys_for("picker", command_id, navigation_keys)) do
       preserve_mapping(instance, instance.buf, key)
@@ -1047,7 +1057,7 @@ install_keymaps = function(instance)
   for _, key in ipairs(picker_keys(instance, "help")) do
     instance.page_key_set[vim.api.nvim_replace_termcodes(key, true, true, true)] = true
   end
-  if navigation_keys then
+  if #instance.spec.page_list > 1 then
     for _, command in ipairs({ "page_previous", "page_next" }) do
       local keys = keymaps.view_keys_for("picker", command, navigation_keys)
       for _, key in ipairs(keys) do
@@ -1090,6 +1100,19 @@ local function install_search_keymaps(instance)
   end
   install_option_keymaps(instance, buf, false)
   install_action_keymaps(instance, buf, false)
+  if instance.spec.page_navigation == "tabs" and #instance.spec.page_list > 1 then
+    local navigation_keys = Picker._navigation_keys(instance)
+    for _, entry in ipairs({ { "page_previous", -1 }, { "page_next", 1 } }) do
+      local command, direction = entry[1], entry[2]
+      for _, key in ipairs(navigation_keys[command]) do
+        local encoded = vim.keycode(key)
+        if encoded == vim.keycode("<Tab>") or encoded == vim.keycode("<S-Tab>") then
+          vim.keymap.set({ "n", "i" }, key, function() move_page(instance, direction) end,
+            { buffer = buf, silent = true, nowait = true, desc = command_specs.view_spec_by_id.picker[command].desc })
+        end
+      end
+    end
+  end
 end
 
 ---@param instance table

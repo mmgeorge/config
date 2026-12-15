@@ -9,7 +9,11 @@ pub enum IssueDocumentError {
     IntegerRange(#[from] std::num::TryFromIntError),
     /// Reports the operation where the cause arose.
     #[error("{message}: {source}")]
-    Context { message: String, #[source] source: Box<Self> },
+    Context {
+        message: String,
+        #[source]
+        source: Box<Self>,
+    },
     /// Reports a rejected document state or input.
     #[error("{0}")]
     Invalid(String),
@@ -49,14 +53,21 @@ impl From<IssueDocumentError> for forge_github::error::GithubError {
 }
 
 impl From<String> for IssueDocumentError {
-    fn from(message: String) -> Self { Self::Invalid(message) }
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
 }
 impl From<&str> for IssueDocumentError {
-    fn from(message: &str) -> Self { Self::Invalid(message.to_owned()) }
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_owned())
+    }
 }
 impl IssueDocumentError {
     fn context(self, message: impl Into<String>) -> Self {
-        Self::Context { message: message.into(), source: Box::new(self) }
+        Self::Context {
+            message: message.into(),
+            source: Box::new(self),
+        }
     }
 }
 

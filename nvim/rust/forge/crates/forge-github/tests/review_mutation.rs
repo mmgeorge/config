@@ -1,6 +1,11 @@
 use forge_github::error::{Context, Result};
+use forge_github::header::{HeaderEdit, HeaderValues, labels_text};
 use forge_github::metadata::RepositoryUsers;
 use forge_github::model::{GithubRepositoryId, IssueDetail};
+use forge_github::notification::{
+    GithubNotificationRemote, NotificationAction, NotificationActionParams, NotificationPage,
+    NotificationReadRequest,
+};
 use forge_github::pull_request::{
     PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
 };
@@ -87,6 +92,24 @@ impl GithubRemote for Remote {
     }
 }
 
+impl GithubNotificationRemote for Remote {
+    fn notification_count(
+        &self,
+        _: GithubRepositoryId,
+        number: std::num::NonZeroU64,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteFailure>> + Send + '_>> {
+        assert_eq!(number.get(), 7);
+        Box::pin(async { Ok(42) })
+    }
+
+    fn notification_page(
+        &self,
+        _: NotificationReadRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteFailure>> + Send + '_>> {
+        unreachable!()
+    }
+}
+
 impl GithubReviewWriteRemote for Remote {
     fn plan_review_write(
         &self,
@@ -146,6 +169,24 @@ impl GithubReviewWriteRemote for Remote {
             assert!(matches!(record.state, RecoveryPhase::DispatchPossible));
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let captured = record.capture.submitted.mutation;
+            if request.resource.kind == RecoveryResourceKind::Notification {
+                assert_eq!(request.resource.number, 9_007_199_254_740_993);
+                assert_eq!(request.mutation, captured);
+                if self.uncertain {
+                    return ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                        source: None,
+                        kind: RemoteFailureKind::Transport,
+                        message: "unknown notification response".into(),
+                    });
+                }
+                let expected = [
+                    ReviewMutation::NotificationRead,
+                    ReviewMutation::NotificationUnsubscribe,
+                    ReviewMutation::NotificationDone,
+                ];
+                assert_eq!(request.mutation, expected[call]);
+                return ReviewMutationOutcome::Confirmed(ReviewReceipt::Empty);
+            }
             let grouped = matches!(captured, ReviewMutation::ReviewerChange { .. });
             let milestone = matches!(captured, ReviewMutation::MilestoneCreateAndAssign { .. });
             if milestone {
@@ -161,6 +202,12 @@ impl GithubReviewWriteRemote for Remote {
                         }
                     ));
                 }
+            } else if matches!(captured, ReviewMutation::HeaderEdit { .. }) {
+                return ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                    source: None,
+                    kind: RemoteFailureKind::Transport,
+                    message: "lost header reply".into(),
+                });
             } else if grouped {
                 assert_eq!(record.confirmed_steps.len(), call);
                 if call == 1 {
@@ -187,6 +234,153 @@ impl GithubReviewWriteRemote for Remote {
             }
         })
     }
+}
+
+fn notification(action: NotificationAction) -> NotificationActionParams {
+    NotificationActionParams {
+        directory: std::path::PathBuf::from("workspace"),
+        repository: GithubRepositoryId::new("github.com", "owner", "repo").unwrap(),
+        id: "9007199254740993".to_owned(),
+        action,
+        number: None,
+    }
+}
+
+#[tokio::test]
+async fn notification_count_is_read_only_and_confirmed_actions_release_the_thread() -> Result<()> {
+    let (_directory, service, remote) = setup(false, false);
+    let mut count = notification(NotificationAction::Count);
+    count.number = std::num::NonZeroU64::new(7);
+    assert_eq!(
+        service
+            .notification_action(remote.clone(), count)
+            .await?
+            .comments,
+        Some(42)
+    );
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
+    for action in [
+        NotificationAction::Read,
+        NotificationAction::Unsubscribe,
+        NotificationAction::Done,
+    ] {
+        service
+            .notification_action(remote.clone(), notification(action))
+            .await?;
+    }
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn notification_uncertainty_blocks_a_second_action_on_the_same_thread() -> Result<()> {
+    let (_directory, service, remote) = setup(false, true);
+    let request = notification(NotificationAction::Unsubscribe);
+    let resource = RecoveryResource {
+        repository: request.repository.clone(),
+        kind: RecoveryResourceKind::Notification,
+        number: 9_007_199_254_740_993,
+    };
+    let failure = service
+        .notification_action(remote.clone(), request)
+        .await
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("unknown notification response")
+    );
+    let record = service.recovery_inspect(resource).await?.unwrap();
+    assert!(matches!(record.state, RecoveryPhase::OutcomeUnknown { .. }));
+    assert_eq!(
+        record.capture.submitted.mutation,
+        ReviewMutation::NotificationUnsubscribe
+    );
+    assert!(
+        service
+            .notification_action(remote.clone(), notification(NotificationAction::Done))
+            .await
+            .is_err()
+    );
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+fn observed_header() -> HeaderValues {
+    HeaderValues {
+        title: "Fix documentation".into(),
+        body: String::new(),
+        base: "main".into(),
+        status: "Open".into(),
+        milestone: String::new(),
+        assignees: "@ben, @dee".into(),
+        labels: labels_text(&["docs, examples".into(), "remote".into()]),
+    }
+}
+
+#[test]
+fn header_preserves_remote_members_and_quotes_literal_label_delimiters() -> Result<()> {
+    let mut edit = HeaderEdit::pull_request("PR_node");
+    edit.set(
+        "labels",
+        r#""docs, examples", stale"#,
+        r#""docs, examples", "say ""yes""", bug, Bug"#,
+    )?;
+    edit.set("assignees", "@ann, @ben", "@BEN @cy")?;
+    let observed = observed_header();
+    let mut expected = HeaderEdit::pull_request("PR_node");
+    expected.set(
+        "labels",
+        &observed.labels,
+        r#""docs, examples", remote, "say ""yes""", bug"#,
+    )?;
+    expected.set("assignees", &observed.assignees, "ben, dee, cy")?;
+    assert_eq!(edit.pending(&observed)?, expected);
+    Ok(())
+}
+
+#[test]
+fn retargeting_a_pr_requires_the_captured_base_even_for_a_valid_rename() -> Result<()> {
+    let mut edit = HeaderEdit::pull_request("PR_node");
+    edit.set("title", "Fix documentation", "Fix manual")?;
+    edit.set("base", "release", "develop")?;
+    assert!(
+        edit.pending(&observed_header())
+            .unwrap_err()
+            .to_string()
+            .contains("Base")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_header_recovers_exact_intent_without_resending_concurrent_changes() -> Result<()> {
+    let (_directory, service, remote) = setup(false, false);
+    let mut capture = request();
+    let mut edit = HeaderEdit::pull_request("PR_node");
+    edit.set("labels", "stale", r#""docs, examples""#)?;
+    edit.set("assignees", "@ann", "@ben")?;
+    capture.mutation = ReviewMutation::HeaderEdit { edit };
+    let result = service
+        .review_mutation(remote.clone(), capture.clone())
+        .await?;
+    assert!(matches!(result.state, RecoveryPhase::OutcomeUnknown { .. }));
+    let journal = remote
+        .store
+        .inspect(&result.resource)?
+        .context("missing pending header")?;
+    let ReviewMutation::HeaderEdit { edit } = journal.capture.submitted.mutation else {
+        panic!("lost header")
+    };
+    assert!(edit.pending(&observed_header())?.is_empty());
+    assert!(
+        service
+            .review_mutation(remote.clone(), capture)
+            .await
+            .is_err()
+    );
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[tokio::test]

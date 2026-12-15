@@ -587,18 +587,73 @@ hides the entry in the regular picker list.
 Use `:GithubIssue 123` or `:GithubPR owner/repo 123` to open a document
 directly. Both commands accept an optional repository before the number.
 
-## Pull request editing
+### Repository notifications
 
-Press `ogp` in ForgeStatus to open PR Overview. Press `or` from any row in Overview,
-including editable fields, to switch the same buffer to Review and resume any existing draft.
+Press `onn` or run `:GithubNotifications` for conversations you participate
+in or were mentioned in. Use Tab and Shift+Tab to switch between **Issues** and
+**Pull Requests**, including while searching. The picker remembers each tab's
+search and selection. In the list, the arrow and bracket keys also switch tabs.
+The first column shows unread (`●`) and read (`○`) threads. Moving through
+previews and opening a subject both leave the read state alone.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Close the picker and open the issue or PR |
+| `Shift+Enter` | Open it in a background tab and keep the picker focused |
+| `Space` | Mark read on GitHub or mark unread locally |
+| `p` | Pin or unpin this notification locally |
+| `a` | Mark the thread Done on GitHub |
+| `A` | Switch between the inbox and Done threads |
+| `U` | Unsubscribe from the conversation on GitHub |
+| `b` | Open the subject in the browser |
+| `R` | Refresh the current list |
+
+Unsubscribing leaves the thread in the inbox. Mentions or repository
+watch settings may still generate notifications.
+
+## Editing GitHub issues and pull requests
+
+Press `ogp` in ForgeStatus to open PR Overview. Use `<localleader>gv` to
+switch between Overview and Review. On a protected Overview row, `or` also starts Review.
 Use `:GithubReview` to pick a PR that requests your review. From a pinned window,
-such as the Harness composer, Forge opens PRs, issues, and the notification inbox
+such as the Harness composer, Forge opens PRs and issues
 in a separate tab. Pressing `q` in an issue keeps unsaved edits for reopening.
 PRs and issues appear as `PR://<document>` and `Issue:///<document>` in the buffer
 list. The issue winbar shows `Issue #<number>` when there is room beside the
-command hints. `:GithubNotifications` opens `NotificationInbox://inbox`.
+command hints.
 
-Press `A` in the editable PR description to open a line below and start typing.
+Move to a value and edit it directly. Labels sit outside the text, so `0`
+goes to the start of the value and `yy` copies only the value. Use `A` to
+append and `o` to open a line below in the description. Press Escape to
+leave Insert without saving. Type `:w` or press `<C-s>` to save the edited
+fields together. GitHub checks permissions on write.
+
+Issues and Overview accept Title, Status, Assignees, Labels, Milestone and
+Description. Overview also accepts Base and Reviewers. Author, Repo, Head and
+Activity are read-only. Use Open or Closed for Status, or Draft on an open PR.
+Enter logins such as `@sam, @alex` and use `@owner/team` for team reviewers.
+Separate labels with commas and quote labels containing a comma. Clear an
+optional field by deleting its value. The active Review keeps PR metadata
+protected so saving a draft cannot publish metadata.
+
+Use `<C-l>` for suggestions, `<C-n>` and `<C-p>` to move, Enter to accept
+and `<C-e>` to dismiss. Type team reviewers in full. Changing assignees
+or review requests opens one confirmation on `<C-s>` or `:w`. Check the
+names, then press `y` to save everything or `q`, `n` or Escape to keep
+editing without sending any changes.
+
+The default local leader here is Space. These commands work from a field.
+
+| Keys | Action |
+| --- | --- |
+| `]e`, `[e` | Move to the next or previous editable field |
+| `<localleader>gb` | Browse on GitHub |
+| `<localleader>gp` | Preview the issue description |
+| `<localleader>gr` | Refresh the document |
+| `<localleader>gR` | Resolve an uncertain write |
+| `<localleader>gv` | Change PR view |
+| `<localleader>g?` | Show commands |
+| `<localleader>gq` | Close the document |
 
 The editable PR and issue descriptions render as Markdown: heading markers,
 emphasis delimiters, and fence lines are hidden. The row under the cursor shows
@@ -610,10 +665,9 @@ Press `Tab` to expand or collapse a thread. Press `Enter` on an
 editable GitHub comment to open its inline editor. In a started review, press
 `C` on a pending comment to reopen its composer.
 
-In the PR overview and review buffers, press Backspace in Insert mode
+In GitHub documents, press Backspace in Insert mode
 immediately after a completed `#` issue number or `@` mention to delete it in
-one edit. In Normal mode, `q` deletes the completion when the cursor is on its
-last character. Elsewhere, `q` closes the view.
+one edit. In an editable value, `q` records a macro. On protected rows, `q` closes the view.
 
 ## Pull request review
 

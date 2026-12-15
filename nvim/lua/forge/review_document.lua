@@ -6,7 +6,7 @@ local input = require("forge.input")
 local diff_view = require("forge.shared.diff_view")
 local effects = require("forge.effects")
 local log = require("forge.startup_log")
-local accepted_completion = require("forge.shared.accepted_completion")
+local field_editor = require("github.field_editor")
 local description_markdown = require("forge.description_markdown")
 local document_window = require("github.document_window")
 local runner_for_test
@@ -340,19 +340,6 @@ function M.sync_editing(state)
   if state.commands then state.commands.sync_editing() end
 end
 
-local dirty_namespace = vim.api.nvim_create_namespace("ForgeReviewDirty")
-
----@param replica {buffer: integer, namespace: integer}
----@param row integer
----@return any[]? Extmark identity, position, and presentation details.
-local function heading_mark(replica, row)
-  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(replica.buffer, replica.namespace,
-    { row, 0 }, { row, -1 }, { details = true })) do
-    local chunks = mark[4].virt_text
-    if chunks and #chunks == 1 and chunks[1][1]:match("^.-%*?:%s*$") then return mark end
-  end
-end
-
 ---Keep the PR description's rendered Markdown bound to the current buffer and
 ---editable state, and restyle it when its text changed.
 ---
@@ -384,48 +371,7 @@ end
 function M.sync_dirty(state)
   local replica = state.replica
   if not replica or not replica.editable.native or not state.fields then return end
-  vim.api.nvim_buf_clear_namespace(replica.buffer, dirty_namespace, 0, -1)
-  local modified = state.parked_review_summary ~= nil
-  local fields = vim.list_extend({}, state.fields)
-  for _, comment in pairs(state.comment_by_region or {}) do
-    if not comment.deleted and type(comment.baseline) == "string" then fields[#fields + 1] = comment end
-  end
-  for _, field in ipairs(fields) do
-    local anchor = replica.editable.native.anchor[field.region]
-    if anchor then
-      local text = table.concat(vim.api.nvim_buf_get_text(replica.buffer, anchor.start.row, anchor.start.column,
-        anchor.finish.row, anchor.finish.column, {}), "\n")
-      local submitted = state.pending_operation and state.pending_operation.kind == "save"
-        and state.pending_operation or state.saving
-      local baseline = submitted and submitted.text[field.region] or field.baseline
-      local dirty = text ~= baseline
-      local heading = heading_mark(replica, anchor.start.row)
-      if heading then
-        local details = heading[4]
-        local label = details.virt_text[1][1]:gsub("%*?:%s*$", "")
-        local marked = dirty or state.editing_region == field.region
-        vim.api.nvim_buf_set_extmark(replica.buffer, replica.namespace, heading[2], heading[3], {
-          id = heading[1], virt_text = { { label .. (marked and "*: " or ": "), details.virt_text[1][2] } },
-          virt_text_pos = "inline", hl_mode = "combine", priority = details.priority, right_gravity = false,
-        })
-      end
-      if dirty then
-        modified = true
-        if not heading then
-          local row = field.region == "body" and math.max(0, anchor.start.row - 1) or anchor.start.row
-          local label = vim.api.nvim_buf_get_lines(replica.buffer, row, row + 1, false)[1]
-          local colon = field.region == "body" and label:find(":", 1, true)
-          vim.api.nvim_buf_set_extmark(replica.buffer, dirty_namespace, row, colon and colon - 1 or 0,
-            { virt_text = { { colon and "*" or " *", "DiagnosticWarn" } }, virt_text_pos = colon and "inline" or "eol" })
-        end
-      end
-    end
-  end
-  for region, comment in pairs(state.comment_by_region or {}) do
-    local field = replica.editable.region[region]
-    if field and field.pending and table.concat(field.pending.text, "\n") ~= comment.baseline then modified = true end
-  end
-  vim.bo[replica.buffer].modified = modified
+  vim.bo[replica.buffer].modified = field_editor.dirty(state) or state.parked_review_summary ~= nil
 end
 
 function M.refresh(state, callback)
@@ -504,7 +450,8 @@ function M.refresh(state, callback)
         return
       end
       vim.bo[state.replica.buffer].buftype = "acwrite"
-      document_window.mount(state, state.window)
+      document_window.mount(state, state.window, state.background)
+      state.background = nil
       state.shown = true
       retain(state)
       state.view = input.open(state.replica, state.window, { margin = 0, virtualedit = "", conceal = { level = 2, cursor = "" } })
@@ -976,7 +923,7 @@ dispatch_save = function(state)
     local snapshot = type(result) == "table" and type(result.snapshot) == "table" and result.snapshot
     local remote = type(result) == "table" and type(result.remote) == "table" and result.remote
     if snapshot and snapshot.field then
-      editable.saved_capture(state.replica.editable, capture)
+      editable.saved_capture(state.replica.editable, capture, snapshot.field)
       state.fields = snapshot.field
     end
     if not failure and not snapshot then
@@ -992,6 +939,8 @@ dispatch_save = function(state)
       if not uncertain then failed(state, failure) end
     end
     M.sync_dirty(state)
+    local start_review = state.review_after_save
+    state.review_after_save = nil
     if uncertain then
       state.save_uncertain = true
       M.reconcile_save(state)
@@ -999,7 +948,12 @@ dispatch_save = function(state)
       state.refresh_pending = true
     else
       state.reconciling = true
-      M.refresh(state, function() state.reconciling = false end)
+      M.refresh(state, function(ok)
+        state.reconciling = false
+        if ok and start_review and not failure and not field_editor.dirty(state) then
+          M.begin_batched(state, start_review.callback)
+        end
+      end)
     end
     settled(state)
   end)
@@ -1049,7 +1003,8 @@ end
 
 --- Save PR fields in Overview, or the review summary locally in Review.
 ---@param state table
-function M.save(state)
+---@param confirmed? boolean
+function M.save(state, confirmed)
   if state.mode == "batched" then return M.save_summary(state) end
   if not state.active or not state.replica or not state.replica.editable.native then return end
   for _, field in ipairs(state.fields or {}) do
@@ -1057,15 +1012,19 @@ function M.save(state)
   end
   ---@type ForgeReviewSave
   local submitted = { kind = "save", text = {} }
+  if not field_editor.can_save(state) then return end
+  if not confirmed and field_editor.confirm(state, function() M.save(state, true) end) then return end
+  local selected = {}
   for _, field in ipairs(state.fields or {}) do
     local anchor = state.replica.editable.native.anchor[field.region]
     if anchor then
+      selected[field.region] = true
       submitted.text[field.region] = table.concat(vim.api.nvim_buf_get_text(state.replica.buffer,
         anchor.start.row, anchor.start.column, anchor.finish.row, anchor.finish.column, {}), "\n")
     end
   end
   state.editing_region = nil
-  submitted.capture = editable.capture_draft(state.replica.editable, { title = true, body = true, reviewers = true })
+  submitted.capture = editable.capture_draft(state.replica.editable, selected)
   if not state.saving or not vim.deep_equal(submitted, state.saving) or state.pending_operation then
     queue_operation(state, submitted)
   end
@@ -1129,6 +1088,34 @@ end
 
 function M.begin_batched(state, callback)
   if not state.active or not state.document or state.batched_running or state.overview_requested then return false end
+  if state.mode == "overview" and state.replica and field_editor.dirty(state) then
+    if state.saving or state.pending_operation then
+      failed(state, "Wait for the current write before starting Review")
+      return false
+    end
+    local replica = state.replica
+    require("forge.infra.choice_popup").open({
+      title = "Unsaved PR changes",
+      options = {
+        { key = "s", value = "save", label = "Save and start Review" },
+        { key = "d", value = "discard", label = "Discard local edits and start Review" },
+        { key = "c", value = "cancel", label = "Cancel" },
+      },
+      on_choice = function(choice)
+        if not state.active or state.replica ~= replica or state.mode ~= "overview" then return end
+        if choice == "save" and field_editor.can_save(state) then
+          state.review_after_save = { callback = callback }
+          M.save(state)
+        elseif choice == "discard" and field_editor.discard(state) then
+          M.sync_dirty(state)
+          M.begin_batched(state, callback)
+        else
+          state.pending_reply, state.pending_compose = nil, nil
+        end
+      end,
+    })
+    return true
+  end
   state.batched_running = true
   request(state, rpc.github.review_document_batch_begin, { document = state.document }, function(delivery, failure)
     state.batched_running = false
@@ -1698,6 +1685,7 @@ function M.rebind(state, callback)
             expected_changedtick = vim.api.nvim_buf_get_changedtick(retained_buffer), editable = { notice = state.notice } })
           assert(buffer.apply_snapshot(state.replica, delivery.snapshot).kind == "Applied")
           vim.bo[retained_buffer].buftype = "acwrite"
+          field_editor.attach(state)
           state.replica.editable.sequence = math.max(state.replica.editable.sequence, sequence or 0)
           if state.pending_operation then
             for _, field in ipairs(state.pending_operation.capture or {}) do
@@ -1818,7 +1806,7 @@ local function open_header(state, params, ready, reject)
 end
 
 ---Load the same Overview header and sections as an editor, outside its retained document cache.
----@param item GithubGhItem
+---@param item GithubSubject
 ---@param directory string
 ---@param width ForgeGithubWidthProfile
 ---@param current fun():boolean
@@ -1878,6 +1866,7 @@ function M.open(options)
   local window = options.window or vim.api.nvim_get_current_win()
   local origin = vim.api.nvim_win_get_buf(window)
   local is_current = options.is_current
+  local background = options.background
   local repository = options.repository or (options.target and options.target.repository)
   local cache_key = repository and repository.hostname and repository.owner and repository.name
     and vim.json.encode({ options.directory, repository.hostname, repository.owner, repository.name,
@@ -1893,7 +1882,7 @@ function M.open(options)
     cached.hidden, cached.closing = false, false
     cached.on_open = options.on_open
     if options.on_error then cached.notice = options.on_error end
-    document_window.mount(cached, window)
+    document_window.mount(cached, window, background)
     window = cached.window
     if cached.host_lost or cached.generation ~= require("forge.client").host_get_generation() then
       M.rebind(cached, function(reopened)
@@ -1922,7 +1911,7 @@ function M.open(options)
   end
   if cached then finish_close(cached, true) end
   local state = {
-    active = true, directory = assert(options.directory), window = window,
+    active = true, directory = assert(options.directory), window = window, background = background,
     mode = "overview", number = options.number or (options.target and options.target.number),
     overview_requested = options.overview,
     origin = origin, cache_key = cache_key, load_started = started, load_id = tostring(started),
@@ -1931,7 +1920,7 @@ function M.open(options)
     hostname = repository and repository.hostname or require("github.repo_cache").hostname(),
     explicit_repository = repository ~= nil,
     is_current = function()
-      return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == origin
+      return (background or vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == origin)
         and (not is_current or is_current())
     end,
     on_open = options.on_open,
@@ -1954,7 +1943,6 @@ function M.open(options)
       local repo = repository.owner .. "/" .. repository.name
       local cache = require("github.repo_cache")
       if not repository.hostname or repository.hostname == cache.hostname() then
-        accepted_completion.attach(state.replica.buffer)
         cache.enable_user_completion(state.replica.buffer, repo)
         cache.ensure_metadata(state.directory, repo)
         local issues = require("github.issue_index")
@@ -1986,23 +1974,7 @@ function M.open(options)
         if event.event == "InsertEnter" or event.event == "InsertLeave"
           or event.event == "TextChanged" or event.event == "TextChangedI" then M.sync_dirty(state) end
       end })
-    vim.keymap.set("i", "<CR>", function()
-      local region = M.editable_region(state)
-      return (region == "title" or region == "reviewers") and "" or "<CR>"
-    end, { buffer = state.replica.buffer, expr = true })
-    for _, key in ipairs({ "o", "O", "A" }) do
-      vim.keymap.set("n", key, function()
-        local region = M.editable_region(state)
-        if key == "A" and region ~= "body" then return "A" end
-        if region == "title" or region == "reviewers" then return "" end
-        local open = key == "A" and "o" or key
-        local anchor = region and state.replica.editable.native.anchor[region]
-        if open == "o" and anchor and vim.api.nvim_win_get_cursor(0)[1] - 1 == anchor.finish.row then
-          return "A<CR>"
-        end
-        return open
-      end, { buffer = state.replica.buffer, expr = true })
-    end
+    field_editor.attach(state)
     vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, { group = state.group, callback = function(event)
       local windows = event.event == "WinResized" and vim.v.event.windows
       if not windows or vim.tbl_contains(windows, state.window) then M.resize(state) end
@@ -2047,11 +2019,7 @@ function M.open(options)
       handler = {
         toggle_visibility = function() M.toggle_diff(state, "toggle_visibility") end,
         toggle_presentation = function() M.toggle_diff(state, "toggle_presentation") end,
-        close = function()
-          if state.replica.status == "Applied" and not state.replica.applying and M.editable_region(state)
-            and accepted_completion.delete_at_cursor() then return end
-          M.close(state)
-        end,
+        close = function() M.close(state) end,
         refresh = function() M.refresh(state) end,
         open = function() M.activate(state, "open") end,
         browse = function(visual)
@@ -2078,7 +2046,7 @@ function M.open(options)
     })
     end
     state.bind_commands()
-    vim.keymap.set("n", "gR", function()
+    local function recover()
       for _, region in ipairs(vim.fn.sort(vim.tbl_keys(state.comment_by_region or {}))) do
         local comment = state.comment_by_region[region]
         if comment.uncertain then pick_mutation_recovery(state, comment) return end
@@ -2086,7 +2054,19 @@ function M.open(options)
       if state.save_uncertain or state.fields and vim.iter(state.fields):any(function(field) return field.uncertain end) then
         M.reconcile_save(state)
       else M.reconcile_lifecycle(state) end
-    end, { buffer = state.replica.buffer, desc = "Recover pull request comment, save, or lifecycle" })
+    end
+    state.field_bindings = field_editor.bind(state, {
+      browse = function() if not browse_reference(state) then M.activate(state, "browse") end end,
+      close = function() M.close(state) end,
+      refresh = function() M.refresh(state) end,
+      recover = recover,
+      review = function()
+        if state.mode == "batched" then
+          state.overview_requested = true
+          M.refresh(state)
+        else M.begin_batched(state) end
+      end,
+    })
     vim.keymap.set("n", "gB", function() pick_mutation_recovery(state) end,
       { buffer = state.replica.buffer, desc = "Resolve review submission" })
     M.refresh(state, function(rendered)

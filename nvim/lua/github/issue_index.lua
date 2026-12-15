@@ -1129,6 +1129,18 @@ function M.ensure_repo(cwd, repo, opts)
   M.sync_repo(cwd or vim.fn.getcwd(), repo, opts or {})
 end
 
+---Drop the saved detail and refresh the list even during the usual freshness window.
+---@param cwd string
+---@param repository {hostname:string, owner:string, name:string}
+---@param number integer
+function M.after_save(cwd, repository, number)
+  if repository.hostname ~= require("github.repo_cache").hostname() then return end
+  local repo = normalize_repo(repository.owner .. "/" .. repository.name)
+  if not repo then return end
+  detail_memory_cache[detail_key(repo, number)] = nil
+  M.ensure_repo(cwd, repo, { manual = true })
+end
+
 function M.ensure_for_buffer(buf, repo)
   buf = buf or vim.api.nvim_get_current_buf()
   local repo = normalize_repo(repo) or require("github.repo_cache").completion_repo(buf)

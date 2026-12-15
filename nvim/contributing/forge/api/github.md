@@ -45,8 +45,8 @@ Mutations validate the PR/comment identities and authenticated ownership, serial
 Open or operate on a native issue document.
 
 - **Context:** GitHub issue document; no session envelope.
-- **Input** selects open, preview, snapshot, save, refresh, view, close_view, act, resolve, or close.
-- **Result and effects:** Returns document delivery, save/action/recovery outcome, or collection result.
+- **Input** selects choices, open, preview, snapshot, save, refresh, view, close_view, act, resolve, or close.
+- **Result and effects** include field suggestions, document delivery, save/action/recovery outcome, or collection result.
 - **Boundary:** save/act/resolve can mutate remote or durable draft state and require captured identities.
 - **Inspected source:** [`nvim/rust/forge/src/router/issue_routes.rs`](../../../rust/forge/src/router/issue_routes.rs).
 
@@ -55,6 +55,8 @@ Open or operate on a native issue document.
 **Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
 
 ### Contract
+
+`choices` takes a repository and one field. It reads all pages of [labels](https://docs.github.com/en/rest/issues/labels#list-labels-for-a-repository), [open milestones](https://docs.github.com/en/rest/issues/milestones#list-milestones), or [target branches](https://docs.github.com/en/rest/branches/branches#list-branches). Both editors receive a string array in GitHub's order. The editor handles label quoting. A failed page fails the request. This read requires no document, database, or subsequent `close`.
 
 `preview` takes the same identity fields as `open`, a width profile and an optional `updated_at` timestamp from the issue list. It returns a [BufferSnapshot](repository-schemas.md#buffersnapshot) at that width. A matching timestamp reuses the cached issue. A missing timestamp, cache miss or differing timestamp causes a remote read and cache update. The operation leaves the editable document and its draft alone and requires no subsequent `close`.
 
@@ -122,41 +124,28 @@ Requires `database` and `request` ([SyncRequest](github-schemas.md#syncrequest))
 
 Synchronization reads remote pages, commits local issue/cache state, and publishes the requested completion snapshot. With `progress: true`, request events named `github.issue.sync.progress` carry [SyncProgress](github-schemas.md#syncprogress) and the originating `request_id`. Progress is a latest-state stream, so intermediate updates can coalesce. The terminal response establishes completion even if the final progress update was coalesced. Local ownership, storage/publication, authentication, rate, remote, and decoding failures remain explicit. This does not mutate remote issues.
 
-## `github.notification.document`
+## `github.notification.action`
 
-Open or operate on a native notification document.
+Read a subject's comment count or change one notification thread. This host operation forbids a session ID and uses ordinary admission with service recovery.
 
-- **Context:** GitHub notification document; no session envelope.
-- **Input:** operation selects open, snapshot, view, close_view, act, or close; open includes document, workspace, and hostname.
-- **Result and effects:** Returns document delivery or action/close outcome.
-- **Boundary:** Actions can change remote notification state; snapshots are reads.
-- **Inspected source:** [`nvim/rust/forge/src/router/notification_routes.rs`](../../../rust/forge/src/router/notification_routes.rs).
+Send [NotificationActionParams](github-schemas.md#notificationactionparams) through [the GitHub router](../../../rust/forge/src/router/github_routes.rs). All actions require `directory`, `repository` and the canonical decimal string `id` for the thread. Only `count` takes a positive subject `number`.
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+| Action | Effect | Successful result |
+| --- | --- | --- |
+| `count` | Read the conversation count from the repository issue endpoint for an issue or PR | `{ "comments": integer }` |
+| `read` | Mark the thread read | `{}` |
+| `done` | Move the thread to Done | `{}` |
+| `unsubscribe` | [Delete the thread subscription](https://docs.github.com/en/rest/activity/notifications#delete-a-thread-subscription). Repository watching can still deliver notifications. | `{}` |
 
-**Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
-
-### Contract
-
-Uses the `operation` discriminator and exact [NotificationRequest](operation-schemas.md) fields. `open` supplies document/workspace/hostname and returns [NotificationOpen](review-schemas.md#notificationopen); `snapshot` returns the same shape from retained state. `view` supplies document/view/width and `close_view` supplies document/view; both return an optional buffer patch. `act` supplies [DocumentInput](repository-schemas.md#documentinput) and returns [NotificationUpdate](review-schemas.md#notificationupdate). `close` returns `{ "closed": boolean }` after collection.
-
-Act supports open, browse, save, unread, done, expand, count, more, and refresh. More/refresh fetch remote pages; expand can fetch detail; state actions can mutate the remote notification. Copy the returned effect identity before opening a target. The `more` flag preserves pagination, and diagnostics/recovery preserve partial or uncertain results. Notification recovery serializes `resource.number` as a decimal string. Inputs must match the document/view/target/sequence, and an in-progress action prevents overlapping mutation. Invalid ownership, action, host, remote response, and persistence failures remain explicit. The call emits no request-progress stream.
+The host validates the actor and repository, serializes mutations by thread and records the outcome. Confirmed writes and proven rejections release their journal entries. Rejections and unknown outcomes produce errors. An unknown outcome retains its recovery record and blocks later writes until resolution. Never retry automatically. Pins and manual unread overrides stay local.
 
 ## `github.notification.list`
 
-Read a page of GitHub notifications.
+Read one repository's participating issue and PR notifications. This host operation forbids a session ID and uses ordinary admission with service recovery.
 
-- **Context:** GitHub resource; no session envelope.
-- **Input:** directory and the typed notification read request.
-- **Result and effects:** Returns the requested notification page.
-- **Boundary:** Pagination and remote read errors remain distinct from an empty page.
-- **Inspected source:** [`nvim/rust/forge/src/router/github_routes.rs`](../../../rust/forge/src/router/github_routes.rs).
+Send `directory` and `request` ([NotificationReadRequest](github-schemas.md#notificationreadrequest)). The [GitHub router](../../../rust/forge/src/router/github_routes.rs) returns [NotificationPage](github-schemas.md#notificationpage). Supply a validated repository and `archived` flag. Omit `cursor` for page one. Follow `next_cursor` until `complete`, including when a page contains only unsupported subjects and the returned list is empty.
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
-
-### Contract
-
-Requires `directory` and `request` ([NotificationReadRequest](github-schemas.md#notificationreadrequest)). The request supplies a hostname and an optional positive page cursor. Omission starts at page 1. Returns [NotificationPage](github-schemas.md#notificationpage), including complete [NotificationRecord](github-schemas.md#notificationrecord) values, `next_cursor`, and `complete`. This is a participating-notification read across repositories on the selected hostname, not a repository-filtered issue query. Follow `next_cursor` until `complete` rather than treating one page as the entire collection. It can contact GitHub, changes no remote notification state, and emits no request progress. Invalid hosts/cursors, duplicate identities, malformed records, authentication, and network failures are errors.
+The [repository notification endpoint](https://docs.github.com/en/rest/activity/notifications#list-repository-notifications-for-the-authenticated-user) uses `all=true`, `participating=true`, and `is_done` set to the requested archive flag. Both read and unread subjects appear in the inbox. The list changes no notification state. Invalid routes, repeated thread identities, malformed records and remote failures produce errors.
 
 ## `github.pull_request`
 

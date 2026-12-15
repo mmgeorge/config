@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::error::{Context, Result, ReviewDocumentError, ensure};
 use forge_buffer::block::{
-    BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange, Gutter,
-    TextChunk, TextPosition, TextRange,
+    BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange, TextChunk,
+    TextPosition, TextRange,
 };
 use forge_buffer::document::{BufferDocument, LocalEditPreparation};
 use forge_buffer::editable::{EditAcknowledgement, LocalEdit};
@@ -116,15 +116,18 @@ impl ReviewService {
             );
             let captured = document.capture_draft_state()?;
             let snapshot = document.snapshot()?;
+            let merged = snapshot.field.iter().any(|field| {
+                field.region.0 == "status" && field.baseline.eq_ignore_ascii_case("merged")
+            });
             let mut region: Vec<_> = snapshot
                 .field
                 .into_iter()
                 .map(|field| RegionPresentation {
+                    editable: document.header_editable(&field.region.0, merged),
                     region: field.region,
                     revision: field.revision,
                     sequence: field.sequence,
                     text: field.text,
-                    editable: true,
                 })
                 .collect();
             if let Some(summary) = snapshot.summary {
@@ -144,7 +147,8 @@ impl ReviewService {
                         revision: comment.revision,
                         sequence: comment.sequence,
                         text: comment.text,
-                        editable: comment.viewer_did_author,
+                        editable: document.mode == crate::review::ReviewMode::Overview
+                            && comment.viewer_did_author,
                     });
                 }
             }
@@ -200,7 +204,11 @@ impl ReviewService {
                     })
                     .collect::<Result<BTreeMap<_, _>>>()?,
                 owner_width,
-                document.target.repository.repository_name(),
+                format!(
+                    "{} #{}",
+                    document.target.repository.repository_name(),
+                    document.target.number
+                ),
                 document.mode,
                 document
                     .projected_viewed_progress()
@@ -266,7 +274,8 @@ impl ReviewService {
             let result = (|| {
                 let mut block = Vec::with_capacity(region.len() * 2);
                 let mut description = Vec::new();
-                let mut reviewer_block = None;
+                let mut authored = Vec::new();
+                let mut header = BTreeMap::new();
                 let mut link = std::collections::BTreeMap::new();
                 let mut target = std::collections::BTreeMap::new();
                 let mut published_file = BTreeMap::new();
@@ -290,46 +299,31 @@ impl ReviewService {
                             )?;
                         }
                     }
-                    if region_id == "reviewers" {
-                        reviewer_block = Some(body_block);
+                    if region_id == "reviewers" || crate::review::METADATA.contains(&region_id.as_str()) {
+                        header.insert(region_id, body_block);
                         continue;
                     }
                     let label_block = region_label(&region_id, &body_block)?;
                     if region_id == "body" {
                         description.push(label_block);
                         description.push(body_block);
-                    } else {
-                        if region_id != "title" {
-                            block.push(label_block);
-                        }
+                    } else if region_id == "title" {
                         block.push(body_block);
+                    } else {
+                        authored.push(label_block);
+                        authored.push(body_block);
                     }
                 }
-                block.push(comment_boundary()?);
-                let reviewer = section
-                    .get(&super::ReviewSectionKind::RequestedReviewers)
-                    .into_iter()
-                    .flat_map(|state| &state.item)
-                    .flat_map(|item| &item.detail)
-                    .map(|(_, value)| format!("@{value}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 let reviewer = if section
                     .get(&super::ReviewSectionKind::RequestedReviewers)
                     .is_some_and(|state| state.diagnostic.is_some())
                 {
-                    "Unavailable".to_owned()
-                } else if section
-                    .get(&super::ReviewSectionKind::RequestedReviewers)
-                    .is_some_and(|state| {
-                        !state.complete && state.item.is_empty() && state.diagnostic.is_none()
-                    })
-                {
-                    "Loading...".to_owned()
-                } else if reviewer.is_empty() {
-                    reviewer
+                    if let Some(row) = header.get_mut("reviewers") {
+                        row.metadata.editable_region.clear();
+                    }
+                    "Unavailable"
                 } else {
-                    format!("◷ {}", reviewer.replace(", ", " "))
+                    "Loading..."
                 };
                 let head_commit = section
                     .get(&super::ReviewSectionKind::Overview)
@@ -414,8 +408,7 @@ impl ReviewService {
                     }
                     if kind == super::ReviewSectionKind::Overview {
                         if state.item.is_empty() {
-                            for name in ["Repo", "Head", "Release", "Review", "Status", "Activity"]
-                            {
+                            for (name, region) in HEADER_ROWS {
                                 let value = if name == "Repo" {
                                     repository.as_str()
                                 } else if state.diagnostic.is_some() {
@@ -423,18 +416,18 @@ impl ReviewService {
                                 } else {
                                     "Loading..."
                                 };
-                                block.push(metadata_block(
-                                    format!("overview:{name}"),
-                                    &format!("{name}: {value}"),
-                                )?);
+                                block.push(match header.get(region) {
+                                    Some(field) => field.clone(),
+                                    None => header_row(name, value, "ForgeStatusPR")?,
+                                });
                             }
                         }
                         for item in &state.item {
                             block.extend(overview_blocks(
                                 item,
                                 &repository,
-                                &reviewer,
-                                reviewer_block.as_ref(),
+                                (mode, reviewer),
+                                &header,
                                 head_commit.as_ref(),
                                 &commit_activity,
                                 &mut target,
@@ -452,6 +445,8 @@ impl ReviewService {
                             block.push(title_block("space:description".into(), "")?);
                             block.append(&mut description);
                         }
+                        block.append(&mut authored);
+                        block.push(comment_boundary()?);
                         continue;
                     }
                     if state.complete
@@ -919,7 +914,8 @@ impl ReviewDocument {
                     revision: comment.revision,
                     sequence: comment.sequence,
                     text: comment.text.clone(),
-                    editable: comment.viewer_did_author,
+                    editable: self.mode == crate::review::ReviewMode::Overview
+                        && comment.viewer_did_author,
                 },
                 width,
                 &mut link,
@@ -941,7 +937,8 @@ impl ReviewDocument {
                 revision: comment.revision,
                 sequence: comment.sequence,
                 text: comment.text.clone(),
-                editable: comment.viewer_did_author,
+                editable: self.mode == crate::review::ReviewMode::Overview
+                    && comment.viewer_did_author,
             },
             width,
             &mut link,
@@ -1010,21 +1007,24 @@ fn region_block(
     width: &WidthProfile,
     link: &mut std::collections::BTreeMap<BlockId, Vec<forge_markdown::markdown::MarkdownLink>>,
 ) -> Result<BufferBlock> {
-    if !region.editable {
-        return render_markdown(
-            BlockId(format!("region:{}", region.region.0)),
-            &region.text,
-            width,
-            link,
-        );
-    }
     let identity = BlockId(format!("region:{}", region.region.0));
-    let (text, mut metadata) = if matches!(region.region.0.as_str(), "title" | "reviewers") {
-        link.insert(identity, Vec::new());
-        (
-            BufferText::from_rows(region.text.split('\n'))?,
-            BlockMetadata::default(),
-        )
+    let scalar = match region.region.0.as_str() {
+        "title" => Some(("Title", "ForgeStatusPath")),
+        "reviewers" => Some(("Reviewers", "ForgeReviewPending")),
+        "status" => Some(("Status", status_capture(&region.text))),
+        "assignees" => Some(("Assignees", "Normal")),
+        "labels" => Some(("Labels", "Normal")),
+        "milestone" => Some(("Milestone", "ForgeStatusBranch")),
+        "base" => Some(("Base", "ForgeStatusBranch")),
+        _ => None,
+    };
+    let mut block = if let Some((name, capture)) = scalar {
+        link.insert(identity.clone(), Vec::new());
+        let mut block = header_row(name, &region.text, capture)?;
+        block.id = identity;
+        block
+    } else if !region.editable && region.region.0 != "body" {
+        return render_markdown(identity, &region.text, width, link);
     } else {
         let rendered = forge_markdown::markdown::MarkdownRenderer::source(
             identity.clone(),
@@ -1032,60 +1032,24 @@ fn region_block(
             width,
         )?;
         link.insert(identity, rendered.link);
-        (rendered.block.text, rendered.block.metadata)
+        rendered.block
     };
-    let end_row = text.row_count() - 1;
-    if matches!(region.region.0.as_str(), "title" | "reviewers") {
-        metadata.decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition {
-                    row: 0,
-                    column: text.row(0).expect("title row").len(),
-                },
-            },
-            capture: if region.region.0 == "title" {
-                "ForgeStatusPath"
-            } else {
-                "ForgeReviewPending"
-            }
-            .into(),
-            priority: 100,
-        });
-        metadata.gutter.push(Gutter {
-            placement: Default::default(),
-            position: TextPosition { row: 0, column: 0 },
-            chunk: vec![TextChunk {
-                text: if region.region.0 == "title" {
-                    "Title:  "
-                } else {
-                    "Review: "
-                }
-                .into(),
-                capture: "ForgeStatusLabel".into(),
-            }],
-            priority: 110,
-        });
-    }
     if region.editable {
-        metadata.editable_region.push(EditableRegion {
-            id: region.region.clone(),
+        let end_row = block.text.row_count() - 1;
+        block.metadata.editable_region.push(EditableRegion {
+            id: region.region,
             revision: region.revision,
             sequence: region.sequence,
             range: TextRange {
                 start: TextPosition { row: 0, column: 0 },
                 end: TextPosition {
                     row: end_row,
-                    column: text.row(end_row).expect("last region row").len(),
+                    column: block.text.row(end_row).expect("last region row").len(),
                 },
             },
         });
     }
-    Ok(BufferBlock {
-        id: BlockId(format!("region:{}", region.region.0)),
-        text,
-        metadata,
-    })
+    Ok(block)
 }
 
 fn file_header(
@@ -1732,14 +1696,62 @@ fn action_block(
     })
 }
 
+/// Order the generated values and their optional editable region keys in both loading and ready views.
+const HEADER_ROWS: [(&str, &str); 10] = [
+    ("Repo", "repo"),
+    ("Head", "head"),
+    ("Base", "base"),
+    ("Author", "author"),
+    ("Status", "status"),
+    ("Assignees", "assignees"),
+    ("Reviewers", "reviewers"),
+    ("Labels", "labels"),
+    ("Milestone", "milestone"),
+    ("Activity", "activity"),
+];
+
+/// Apply the lifecycle color without inserting icons into editable text.
+fn status_capture(value: &str) -> &'static str {
+    match value {
+        "Open" => "ForgeStatusOpen",
+        "Closed" | "Merged" => "ForgeStatusClosed",
+        _ => "ForgeStatusFetching",
+    }
+}
+
+/// Keep every scalar on one real row with its label in a presentation gutter.
+fn header_row(name: &str, value: &str, capture: &str) -> Result<BufferBlock> {
+    let mut row = BufferBlock {
+        id: BlockId(format!("overview:{name}")),
+        text: BufferText::from_rows([value])?,
+        metadata: BlockMetadata::default(),
+    };
+    if !value.is_empty() {
+        row.metadata.decoration.push(Decoration {
+            range: TextRange {
+                start: TextPosition { row: 0, column: 0 },
+                end: TextPosition {
+                    row: 0,
+                    column: value.len(),
+                },
+            },
+            capture: capture.into(),
+            priority: 100,
+        });
+    }
+    crate::header::label(&mut row, name);
+    Ok(row)
+}
+
+/// Use complete metadata for edits, retaining the read-only overview while fields load.
 fn overview_blocks(
     item: &super::ReviewSectionItem,
     repository: &str,
-    reviewer: &str,
-    reviewer_block: Option<&BufferBlock>,
+    (mode, reviewer): (crate::review::ReviewMode, &str),
+    header: &BTreeMap<String, BufferBlock>,
     head_commit: Option<&super::ReviewCommitPresentation>,
     commit_activity: &[String],
-    target: &mut std::collections::BTreeMap<TargetId, super::thread_projection::ReviewTarget>,
+    target: &mut BTreeMap<TargetId, super::thread_projection::ReviewTarget>,
 ) -> Result<Vec<BufferBlock>> {
     let detail = |name: &str| {
         item.detail
@@ -1747,18 +1759,12 @@ fn overview_blocks(
             .find_map(|(label, value)| (label == name).then_some(value.as_str()))
             .unwrap_or("")
     };
-    let head_sha = detail("Head commit");
-    let head = head_sha.get(..7).unwrap_or(head_sha);
-    let state = if detail("Draft") == "Yes" {
-        "DRAFT".into()
-    } else {
-        detail("State").to_uppercase()
-    };
-    let milestone = detail("Milestone");
-    let release = if milestone.is_empty() {
-        String::new()
-    } else {
-        format!("◆ {milestone}")
+    let state = match detail("State").to_ascii_lowercase().as_str() {
+        "merged" => "Merged",
+        "closed" => "Closed",
+        "open" if detail("Draft") == "Yes" => "Draft",
+        "open" => "Open",
+        _ => "Unavailable",
     };
     let activity = forge_buffer::presentation_time::latest_activity(
         [detail("Created"), detail("Updated")]
@@ -1766,61 +1772,82 @@ fn overview_blocks(
             .chain(commit_activity.iter().map(String::as_str)),
     );
     let mut block = Vec::new();
-    for (name, value, capture) in [
-        ("Repo", repository, "ForgeStatusRemote"),
-        ("Head", head, "ForgeStatusObjectId"),
-        ("Release", release.as_str(), "ForgeStatusBranch"),
-        ("Review", reviewer, "ForgeReviewPending"),
-        (
-            "Status",
-            state.as_str(),
-            match state.as_str() {
-                "OPEN" => "ForgeStatusOpen",
-                "CLOSED" | "MERGED" => "ForgeStatusClosed",
-                _ => "ForgeStatusFetching",
-            },
-        ),
-        ("Activity", activity.as_str(), "ForgeStatusDate"),
-    ] {
-        if name == "Review"
-            && let Some(reviewer) = reviewer_block
-        {
-            block.push(reviewer.clone());
+    for (name, region) in HEADER_ROWS {
+        if let Some(field) = header.get(region) {
+            block.push(field.clone());
             continue;
         }
-        if name == "Head"
-            && let Some(commit) = head_commit
-        {
-            block.push(head_overview_block(commit, detail("Head"))?);
-            continue;
-        }
-        let text = format!("{name}: {value}");
-        let mut row = metadata_block(format!("overview:{name}"), &text)?;
-        for decoration in &mut row.metadata.decoration {
-            if decoration.priority == 90 {
-                decoration.capture = capture.into();
-                if decoration.range.start.row == 0 {
-                    decoration.range.start.column = 8.max(name.len() + 2);
+        let mut row = match name {
+            "Repo" => header_row(name, repository, "ForgeStatusRemote")?,
+            "Head" => {
+                if let Some(commit) = head_commit {
+                    head_overview_block(commit, detail("Head"))?
+                } else {
+                    let sha = detail("Head commit");
+                    header_row(name, sha.get(..7).unwrap_or(sha), "ForgeStatusObjectId")?
                 }
             }
-        }
+            "Author" => {
+                let login = detail("Author");
+                let author = if login.is_empty() {
+                    "Unavailable".into()
+                } else {
+                    format!("@{login}")
+                };
+                header_row(name, &author, "Normal")?
+            }
+            "Status" => {
+                let mut row = header_row(name, state, status_capture(state))?;
+                if mode == crate::review::ReviewMode::Overview
+                    && state != "Merged"
+                    && state != "Unavailable"
+                {
+                    let identity = TargetId("overview:Status".into());
+                    target.insert(
+                        identity.clone(),
+                        super::thread_projection::ReviewTarget::Lifecycle {
+                            available: available_lifecycle(&item.detail),
+                        },
+                    );
+                    row.metadata.target.push(forge_buffer::block::TargetRange {
+                        id: identity,
+                        range: TextRange {
+                            start: TextPosition { row: 0, column: 0 },
+                            end: TextPosition { row: 1, column: 0 },
+                        },
+                    });
+                }
+                row
+            }
+            "Base" | "Milestone" => header_row(name, detail(name), "ForgeStatusBranch")?,
+            "Reviewers" => header_row(name, reviewer, "ForgeReviewPending")?,
+            "Activity" => header_row(name, &activity, "ForgeStatusDate")?,
+            _ => header_row(name, "Unavailable", "Normal")?,
+        };
         let action = match name {
-            "Status" => Some(super::thread_projection::ReviewTarget::Lifecycle {
-                available: available_lifecycle(&item.detail),
-            }),
+            "Head" => {
+                let oid =
+                    head_commit.map_or_else(|| detail("Head commit"), |commit| commit.sha.as_str());
+                (oid.len() == 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| {
+                    ReviewTarget::CommitMessage {
+                        oid: oid.to_owned(),
+                    }
+                })
+            }
+            "Repo" => item.url.clone().map(|url| ReviewTarget::Browser { url }),
             _ => None,
         };
         if let Some(action) = action {
-            let identity = TargetId(format!("overview:{name}"));
-            target.insert(identity.clone(), action);
+            let id = TargetId(format!("overview:{name}"));
+            ensure!(
+                target.insert(id.clone(), action).is_none(),
+                "review target identity collision"
+            );
             row.metadata.target.push(forge_buffer::block::TargetRange {
-                id: identity,
+                id,
                 range: TextRange {
                     start: TextPosition { row: 0, column: 0 },
-                    end: TextPosition {
-                        row: row.text.row_count(),
-                        column: 0,
-                    },
+                    end: TextPosition { row: 1, column: 0 },
                 },
             });
         }
@@ -1829,94 +1856,45 @@ fn overview_blocks(
     Ok(block)
 }
 
-/// Caps the complete commit summary and maps its highlights onto indented physical rows.
+/// Render the selected pull request's head with the same styled value as Status.
 fn head_overview_block(
     commit: &super::ReviewCommitPresentation,
     branch: &str,
 ) -> Result<BufferBlock> {
-    let sha = commit.sha.get(..7).unwrap_or(&commit.sha);
-    let date = forge_buffer::presentation_time::relative(&commit.committed_at);
-    let mut summary = format!("{sha} {date} {branch} {}", commit.headline);
-    let truncated = summary.chars().count() > 100;
-    if truncated {
-        summary.truncate(summary.char_indices().nth(99).expect("long summary").0);
+    let chunks = forge_diff_view::presentation::CommitSummary {
+        oid: &commit.sha,
+        reference: branch,
+        subject: &commit.headline,
+        role: forge_diff_view::presentation::CommitRole::Head,
     }
-    let content_end = "Head:   ".len() + summary.len();
-    if truncated {
-        summary.push('…');
-    }
-    let text = format!("Head:   {summary}");
-    let sha_start = "Head:   ".len();
-    let date_start = sha_start + sha.len() + 1;
-    let branch_start = date_start + date.len() + 1;
-    let headline_start = branch_start + branch.len() + 1;
-    let mut spans = vec![
-        (0, "Head:".len(), "ForgeStatusLabel", 110),
-        (sha_start, sha_start + sha.len(), "ForgeStatusObjectId", 110),
-        (date_start, date_start + date.len(), "ForgeStatusDate", 110),
-        (
-            branch_start,
-            branch_start + branch.len(),
-            "ForgeStatusBranch",
-            110,
-        ),
-    ];
-    if let Some(type_end) = conventional_type_end(&commit.headline) {
-        spans.push((
-            headline_start,
-            headline_start + type_end,
-            "ForgeStatusCommitType",
-            120,
-        ));
-    }
-    let decoration = spans
-        .into_iter()
-        .filter_map(|(start, end, capture, priority)| {
-            let end = end.min(content_end);
-            (start < end).then(|| Decoration {
-                range: TextRange {
-                    start: TextPosition {
-                        row: 0,
-                        column: start,
-                    },
-                    end: TextPosition {
-                        row: 0,
-                        column: end,
-                    },
+    .chunks(0);
+    let mut text = String::new();
+    let mut metadata = BlockMetadata::default();
+    for chunk in chunks {
+        let start = text.len();
+        text.push_str(&chunk.text);
+        metadata.decoration.push(Decoration {
+            range: TextRange {
+                start: TextPosition {
+                    row: 0,
+                    column: start,
                 },
-                capture: capture.into(),
-                priority,
-            })
-        })
-        .collect();
-    Ok(BufferBlock {
+                end: TextPosition {
+                    row: 0,
+                    column: text.len(),
+                },
+            },
+            capture: chunk.capture,
+            priority: 110,
+        });
+    }
+    let mut block = BufferBlock {
         id: BlockId("overview:Head".into()),
         text: BufferText::from_rows([text])?,
-        metadata: BlockMetadata {
-            decoration,
-            ..Default::default()
-        },
-    })
-}
-
-fn conventional_type_end(subject: &str) -> Option<usize> {
-    let bytes = subject.as_bytes();
-    let type_end = bytes
-        .iter()
-        .position(|byte| !(byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-'))?;
-    if type_end == 0 || !bytes[0].is_ascii_lowercase() {
-        return None;
-    }
-    let suffix = &subject[type_end..];
-    if suffix.starts_with(": ") || suffix.starts_with("!: ") {
-        return Some(type_end);
-    }
-    let scope = suffix.strip_prefix('(')?;
-    let close = scope.find(')')?;
-    if close == 0 || scope[..close].chars().any(char::is_whitespace) {
-        return None;
-    }
-    matches!(&scope[close + 1..], ": " | "!: ").then_some(type_end)
+        metadata,
+    };
+    crate::header::label(&mut block, "Head");
+    Ok(block)
 }
 
 fn available_lifecycle(

@@ -57,7 +57,8 @@ function M.capture_text(state, region, revision, text)
 end
 
 function M.suspend_generated_text(state)
-  return state.suspended or state.native and state.native.rejecting or false
+  return state.suspended or state.native and state.native.rejecting
+    or state.policy and state.policy.pasting or false
 end
 
 function M.recoverable_text(state, region)
@@ -183,11 +184,15 @@ end
 
 ---@param state table
 ---@param captured table[]
-function M.saved_capture(state, captured)
+---@param accepted? table[]
+function M.saved_capture(state, captured, accepted)
+  local revision = {}
+  for _, field in ipairs(accepted or {}) do revision[field.region] = field.revision end
   for _, capture in ipairs(captured) do
     local entry = state.region[capture.region]
     if entry then
-      entry.revision = capture.base + 1
+      entry.revision = revision[capture.region] or capture.base + 1
+      if state.policy then entry.baseline = capture.text end
       if entry.pending and entry.pending.sequence == capture.sequence then entry.pending = nil end
     end
   end
@@ -218,7 +223,8 @@ end
 ---@param finish {row: integer, column: integer}
 local function reject_edit(state, message, start, finish)
   local native = state.native
-  local marks = vim.api.nvim_buf_get_extmarks(native.buffer, -1, 0, -1, { details = true })
+  local marks = vim.api.nvim_buf_get_extmarks(native.buffer, state.policy and state.policy.namespace or -1,
+    0, -1, { details = true })
   native.rejecting = true
   vim.schedule(function()
     if not native.active or state.native ~= native or not vim.api.nvim_buf_is_valid(native.buffer) then return end
@@ -241,7 +247,12 @@ local function reject_edit(state, message, start, finish)
       end
       vim.bo[native.buffer].modifiable = true
       vim.api.nvim_buf_call(native.buffer, function() pcall(vim.api.nvim_cmd, { cmd = "undojoin" }, {}) end)
-      vim.api.nvim_buf_set_lines(native.buffer, 0, -1, false, native.shadow:text())
+      if state.policy then
+        require("forge.buffer").apply_text_edits(native.buffer, { { start_row = 0,
+          removed_rows = vim.api.nvim_buf_line_count(native.buffer), text = native.shadow:text() } })
+      else
+        vim.api.nvim_buf_set_lines(native.buffer, 0, -1, false, native.shadow:text())
+      end
       for _, mark in ipairs(marks) do
         local details = assert(mark[4])
         local namespace = details.ns_id
@@ -387,9 +398,28 @@ function M.attach(state, buffer, region_ranges, options)
           finish, new_finish = text_finish, text_new_finish
         end
       end
+      local policy = state.policy
+      if owner and policy then
+        if policy.lock and owner ~= policy.lock.region then
+          owner, message = nil, "Edit left the active field"
+        elseif policy.single_line(owner) and (new_rows ~= old_rows or
+          vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1]:find("\r", 1, true)) then
+          owner, message = nil, "This field takes one line"
+        end
+      end
       if not owner then
         reject_edit(state, assert(message), start, finish)
         return
+      end
+      local field = state.region[owner]
+      if policy and not field.baseline then
+        local bounds, rows = native.anchor[owner], {}
+        for index = bounds.start.row, bounds.finish.row do
+          rows[#rows + 1] = native.shadow:row(index)
+        end
+        rows[#rows] = rows[#rows]:sub(1, bounds.finish.column)
+        rows[1] = rows[1]:sub(bounds.start.column + 1)
+        field.baseline = table.concat(rows, "\n")
       end
       retain_rows()
       state.suspended = true
@@ -411,6 +441,14 @@ function M.attach(state, buffer, region_ranges, options)
       if not ok then
         native_fault(state, tostring(failure))
         return
+      end
+      if policy and not policy.saving() and table.concat(field.pending.text, "\n") == field.baseline then
+        field.pending = nil
+        state.suspended = false
+        for _, other in pairs(state.region) do
+          if other.pending then state.suspended = true break end
+        end
+        if not state.suspended and native.restored then native.restored() end
       end
     end,
     ---@return boolean? detach

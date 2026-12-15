@@ -8,7 +8,7 @@ local M = {}
 ---@alias GithubPickerPublish fun(snapshot:ForgeGithubBufferSnapshot?, failure?:string, ready?:fun())
 
 ---@class GithubPickerPreview
----@field select fun(item:GithubGhItem?, height:integer)
+---@field select fun(item:GithubSubject?, height:integer)
 ---@field close fun()
 
 local function message_buffer(text)
@@ -145,6 +145,45 @@ function M.new(origin, windows, cwd)
   end
 
   return preview
+end
+
+---Keep list updates and document previews in the picker’s original tab.
+---@param cwd string
+---@return {host: {control_win:integer, window_list:integer[]}, select:fun(item:GithubSubject?,height:integer), update:fun(spec:fun():ForgePickerSpec), close:fun()}
+function M.attach(cwd)
+  local picker = require("forge.views.picker")
+  local origin = vim.api.nvim_get_current_win()
+  local tab = vim.api.nvim_get_current_tabpage()
+  local windows = vim.tbl_filter(function(window)
+    local config = vim.api.nvim_win_get_config(window)
+    return config.relative == "" and not config.external
+  end, vim.api.nvim_tabpage_list_wins(0))
+  local preview = M.new(origin, windows, cwd)
+  local closed, deferred
+  local function refresh(spec)
+    if closed or not vim.api.nvim_win_is_valid(origin) then return end
+    if vim.api.nvim_get_current_tabpage() == tab then
+      picker.update(spec())
+    elseif not deferred then
+      -- A search field can take focus when the picker updates in another tab.
+      deferred = vim.api.nvim_create_autocmd("TabEnter", { callback = function()
+        if vim.api.nvim_get_current_tabpage() ~= tab then return end
+        deferred = nil
+        vim.schedule(function() refresh(spec) end)
+        return true
+      end })
+    end
+  end
+  return {
+    host = { control_win = origin, window_list = windows },
+    select = preview.select,
+    update = refresh,
+    close = function()
+      closed = true
+      if deferred then vim.api.nvim_del_autocmd(deferred) end
+      preview.close()
+    end,
+  }
 end
 
 return M

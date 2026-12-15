@@ -59,7 +59,8 @@ fn validate_pages(pages: Vec<Vec<RepositoryUser>>) -> Result<Vec<RepositoryUser>
     let mut users = Vec::new();
     for page in pages {
         for user in page {
-            validate_user(&user).map_err(|failure| invalid(&failure.to_string()).with_source(failure))?;
+            validate_user(&user)
+                .map_err(|failure| invalid(&failure.to_string()).with_source(failure))?;
             users.push(user);
         }
     }

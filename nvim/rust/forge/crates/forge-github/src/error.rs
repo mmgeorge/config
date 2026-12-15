@@ -196,13 +196,29 @@ impl GithubError {
             Self::Context { source, .. } | Self::NotStarted { source } => {
                 source.request_not_sent_kind()
             }
-            Self::Document(_) | Self::Invalid(_) | Self::Io(_) | Self::Json(_) | Self::Http(_)
-            | Self::HttpMethod(_) | Self::Runtime(_) | Self::WorkerReply(_)
-            | Self::WorkerJoin(_) | Self::Deadline(_) | Self::Clock(_)
-            | Self::IntegerRange(_) | Self::FileLock(_) | Self::Git(_) | Self::Utf8(_)
-            | Self::PathPrefix(_) | Self::Publish(_)
-            | Self::RedbDatabase(_) | Self::RedbTransaction(_) | Self::RedbTable(_)
-            | Self::RedbStorage(_) | Self::RedbCommit(_) | Self::Remote(_) => None,
+            Self::Document(_)
+            | Self::Invalid(_)
+            | Self::Io(_)
+            | Self::Json(_)
+            | Self::Http(_)
+            | Self::HttpMethod(_)
+            | Self::Runtime(_)
+            | Self::WorkerReply(_)
+            | Self::WorkerJoin(_)
+            | Self::Deadline(_)
+            | Self::Clock(_)
+            | Self::IntegerRange(_)
+            | Self::FileLock(_)
+            | Self::Git(_)
+            | Self::Utf8(_)
+            | Self::PathPrefix(_)
+            | Self::Publish(_)
+            | Self::RedbDatabase(_)
+            | Self::RedbTransaction(_)
+            | Self::RedbTable(_)
+            | Self::RedbStorage(_)
+            | Self::RedbCommit(_)
+            | Self::Remote(_) => None,
         }
     }
 }

@@ -2,7 +2,9 @@ use crate::error::{Result, ensure};
 use crate::{BodyState, StatusSection, protocol::*};
 use forge_buffer::{
     admission::DocumentAdmission,
-    block::{BlockMetadata, BufferBlock, Decoration, TargetRange, TextPosition, TextRange},
+    block::{
+        BlockMetadata, BufferBlock, Decoration, TargetRange, TextChunk, TextPosition, TextRange,
+    },
     document::BufferDocument,
     identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId},
     text::BufferText,
@@ -527,11 +529,23 @@ pub(crate) fn context_cost(context: Option<&crate::context::StatusContext>) -> u
             + context
                 .recent
                 .iter()
-                .chain(context.head.iter())
+                .map(|commit| {
+                    commit.oid.len() + commit.reference.len() + commit.subject.len() + 128
+                })
+                .sum::<usize>()
+            + context
+                .head
+                .iter()
                 .chain(context.upstream.iter())
                 .chain(context.push.iter())
                 .map(|commit| {
-                    commit.oid.len() + commit.reference.len() + commit.subject.len() + 128
+                    commit.oid.capacity()
+                        + commit.summary.capacity() * std::mem::size_of::<TextChunk>()
+                        + commit
+                            .summary
+                            .iter()
+                            .map(|part| part.text.capacity() + part.capture.capacity())
+                            .sum::<usize>()
                 })
                 .sum::<usize>()
             + 4096

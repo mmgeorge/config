@@ -23,15 +23,17 @@
 ---@field updated_at string
 ---@field url string
 
----@class GithubGhItem
+---@class GithubSubject
 ---@field kind "issue"|"pr"
 ---@field number integer
 ---@field title string
 ---@field url string
 ---@field repo string
+---@field updated_at string
+
+---@class GithubGhItem : GithubSubject
 ---@field author string
 ---@field comments_count integer
----@field updated_at string
 ---@field state string
 ---@field is_draft boolean
 ---@field labels? string[]

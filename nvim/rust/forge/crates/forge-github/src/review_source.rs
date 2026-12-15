@@ -129,10 +129,7 @@ impl GithubService {
     ) -> Result<ReviewSource> {
         request.validate()?;
         self.run_remote(directory, "review source", move |_| async move {
-            remote
-                .read_source(request)
-                .await
-                .map_err(GithubError::from)
+            remote.read_source(request).await.map_err(GithubError::from)
         })
         .await
     }

@@ -507,10 +507,9 @@ local function install_paste()
     pending = { owner = owner, tick = vim.api.nvim_buf_get_changedtick(owner.buffer), register = register }
     vim.schedule(finish_register_paste)
   end, namespace)
-  local previous = vim.paste
-  -- Neovim exposes this function as the supported override for bracketed paste handling.
-  ---@diagnostic disable-next-line: duplicate-set-field
-  vim.paste = function(lines, phase)
+  require("forge.shared.paste").register("attachment", function(buffer)
+    return owner_by_buffer[buffer] ~= nil
+  end, function(lines, phase, previous)
     if phase == -1 or phase == 1 then
       paste_owner = owner_by_buffer[vim.api.nvim_get_current_buf()]
       if vim.fn.getcmdtype() ~= "" then paste_owner = nil end
@@ -532,7 +531,7 @@ local function install_paste()
       end
     end
     return accepted
-  end
+  end)
 end
 
 ---@param buffer integer?

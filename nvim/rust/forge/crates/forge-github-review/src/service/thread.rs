@@ -179,7 +179,9 @@ impl super::ReviewService {
                                     ReviewRecord::ThreadComment(comment) => {
                                         decode_comment(comment).map(Arc::new)
                                     }
-                                    _ => crate::error::bail!("unexpected record in thread comments"),
+                                    _ => {
+                                        crate::error::bail!("unexpected record in thread comments")
+                                    }
                                 })
                                 .collect::<Result<Vec<_>>>()?,
                         );

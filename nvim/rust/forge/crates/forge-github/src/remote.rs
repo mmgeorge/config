@@ -14,6 +14,18 @@ pub use api::ReviewReceipt;
 pub(crate) use api::rest_prefix;
 pub use api::{CreationContext, GithubClient, PendingReviewExpected, ReviewSubmissionContext};
 
+/// Repository collections available for GitHub field completion.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChoiceField {
+    /// Existing issue and pull request labels.
+    Labels,
+    /// Open milestones available for assignment.
+    Milestone,
+    /// Branches in the target repository.
+    Base,
+}
+
 /// Read-only issue page request. Incremental refresh includes closed issues in either scope.
 #[derive(Clone, Debug)]
 pub struct IssuePageRequest {
@@ -71,7 +83,8 @@ impl RemoteFailure {
 
 impl std::fmt::Debug for RemoteFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("RemoteFailure")
+        formatter
+            .debug_struct("RemoteFailure")
             .field("kind", &self.kind)
             .field("message", &self.message)
             .finish_non_exhaustive()
@@ -92,12 +105,47 @@ impl std::fmt::Display for RemoteFailure {
 
 impl std::error::Error for RemoteFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_deref().map(|error| error as &(dyn std::error::Error + 'static))
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
     }
 }
 
 /// Injectable remote requests. Dropping a returned future cancels its request.
 pub trait GithubRemote: Send + Sync {
+    /// Read complete header fields, requiring a matching node ID for pull requests.
+    fn read_header(
+        &self,
+        _repository: GithubRepositoryId,
+        _number: u64,
+        _node_id: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::header::HeaderValues, RemoteFailure>> + Send + '_>>
+    {
+        Box::pin(async {
+            Err(RemoteFailure {
+                source: None,
+                kind: RemoteFailureKind::InvalidResponse,
+                message: "remote does not provide header metadata".into(),
+            })
+        })
+    }
+
+    /// Check captured fields before dispatching a separate group of writes.
+    fn validate_header(
+        &self,
+        _repository: GithubRepositoryId,
+        _number: u64,
+        edit: crate::header::HeaderEdit,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send + '_>> {
+        Box::pin(async move {
+            edit.validate().map_err(|error| RemoteFailure {
+                source: None,
+                kind: RemoteFailureKind::InvalidResponse,
+                message: error.to_string(),
+            })
+        })
+    }
+
     /// Reads the authenticated account identity used to validate a durable mutation capture.
     fn read_actor(
         &self,

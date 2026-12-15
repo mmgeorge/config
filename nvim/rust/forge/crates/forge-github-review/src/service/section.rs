@@ -122,7 +122,11 @@ impl SectionCharge {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes)
             })
-            .map_err(|_| ReviewDocumentError::Invalid("review section retained-byte accounting overflow".to_owned()))?;
+            .map_err(|_| {
+                ReviewDocumentError::Invalid(
+                    "review section retained-byte accounting overflow".to_owned(),
+                )
+            })?;
         Ok(Arc::new(Self { budget, bytes }))
     }
 }
@@ -362,10 +366,27 @@ impl ReviewService {
                         .section
                         .get(&section)
                         .is_some_and(|state| !state.item.is_empty()));
-            let observed = match initial {
-                Some(page) => Ok(page),
-                None => service.github.review_page(directory, remote, request).await,
-            };
+            let metadata_repository = request.repository.clone();
+            let (observed, metadata) = tokio::join!(
+                async {
+                    match initial {
+                        Some(page) => Ok(page),
+                        None => service.github.review_page(directory, remote, request).await,
+                    }
+                },
+                async {
+                    if section == ReviewSectionKind::Overview {
+                        Some(
+                            owner
+                                .remote
+                                .read_header(metadata_repository, number, Some(parent_node.clone()))
+                                .await,
+                        )
+                    } else {
+                        None
+                    }
+                }
+            );
             let remote_us = remote_started.elapsed().as_micros() as u64;
             let analysis_started = std::time::Instant::now();
             let observed = async {
@@ -478,14 +499,26 @@ impl ReviewService {
                             .collect::<Vec<_>>();
                         document.refresh_reviewers(&detail)?;
                     }
-                    if let Some(fields) = fields {
-                        document.refresh_fields(fields)?;
+                    match metadata {
+                        Some(Ok(values)) if complete => document.refresh_metadata(values)?,
+                        other => {
+                            if let Some(Err(error)) = other {
+                                candidate.diagnostic =
+                                    Some(format!("PR metadata unavailable: {error}"));
+                            }
+                            if let Some(fields) = fields {
+                                document.refresh_fields(fields)?;
+                            }
+                        }
                     }
                     Ok::<_, ReviewDocumentError>(candidate)
                 })();
                 match outcome {
                     Ok(candidate) => {
                         if section == ReviewSectionKind::Overview {
+                            if !candidate.complete || candidate.diagnostic.is_some() {
+                                document.invalidate_metadata();
+                            }
                             document.observe_fresh_head();
                             let comparison = candidate
                                 .item
@@ -510,6 +543,9 @@ impl ReviewService {
                         Ok(candidate)
                     }
                     Err(failure) => {
+                        if section == ReviewSectionKind::Overview {
+                            document.invalidate_metadata();
+                        }
                         let state = document
                             .section
                             .get_mut(&section)

@@ -65,11 +65,12 @@ return {
       vim.keymap.set("n", "onr", "<Cmd>GithubReview<CR>", { desc = "Search GitHub PR review requests" })
       vim.keymap.set("n", "oni", "<Cmd>GithubIssue<CR>", { desc = "Search GitHub issues" })
       vim.keymap.set("n", "onp", "<Cmd>GithubPR<CR>", { desc = "Search my open GitHub PRs" })
+      vim.keymap.set("n", "onn", "<Cmd>GithubNotifications<CR>", { desc = "Open repository notifications" })
 
       vim.api.nvim_create_user_command("GithubNotifications", function()
         require("github.notifications").open()
       end, {
-        desc = "Open GitHub notifications",
+        desc = "Pick GitHub notifications for this repository",
       })
 
       vim.api.nvim_create_user_command("GithubDeleteRepoCache", function()

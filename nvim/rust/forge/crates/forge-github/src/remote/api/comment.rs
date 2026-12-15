@@ -56,7 +56,11 @@ impl GithubCommentRemote for GithubClient {
         &self,
         target: CommentTarget,
     ) -> Pin<
-        Box<dyn Future<Output = crate::error::Result<Option<CommentState>, RemoteFailure>> + Send + '_>,
+        Box<
+            dyn Future<Output = crate::error::Result<Option<CommentState>, RemoteFailure>>
+                + Send
+                + '_,
+        >,
     > {
         Box::pin(self.read_comment_at(target))
     }
@@ -126,7 +130,9 @@ impl GithubClient {
                     .comment_edge
                     .and_then(|edge| edge.node)
                     .ok_or_else(|| invalid("creation omitted its comment"))?;
-                request.validate_state(&state).map_err(|error| invalid(&error).with_source(error))?;
+                request
+                    .validate_state(&state)
+                    .map_err(|error| invalid(&error).with_source(error))?;
                 Ok(Some(state))
             })
             .await;
@@ -137,7 +143,9 @@ impl GithubClient {
         &self,
         target: CommentTarget,
     ) -> Result<Option<CommentState>, RemoteFailure> {
-        target.validate().map_err(|error| invalid(&error).with_source(error))?;
+        target
+            .validate()
+            .map_err(|error| invalid(&error).with_source(error))?;
         let query = format!(
             "query($id:ID!) {{ node(id:$id) {{ ... on IssueComment {{ {FIELDS} }} ... on PullRequestReviewComment {{ {FIELDS} }} }} }}"
         );
@@ -154,7 +162,9 @@ impl GithubClient {
                     let Some(state) = decode_data::<CommentRead>(response)?.node else {
                         return Ok(None);
                     };
-                    state.validate(&target).map_err(|error| invalid(&error).with_source(error))?;
+                    state
+                        .validate(&target)
+                        .map_err(|error| invalid(&error).with_source(error))?;
                     Ok(Some(state))
                 },
             )
@@ -244,7 +254,9 @@ impl GithubClient {
                 let state = mutation
                     .comment
                     .ok_or_else(|| invalid("comment mutation omitted body"))?;
-                state.validate(&target).map_err(|error| invalid(&error).with_source(error))?;
+                state
+                    .validate(&target)
+                    .map_err(|error| invalid(&error).with_source(error))?;
                 Ok(Some(state))
             })
             .await;

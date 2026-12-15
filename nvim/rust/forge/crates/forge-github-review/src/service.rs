@@ -363,8 +363,11 @@ impl ReviewService {
         patch: OwnedDraftPatch,
     ) -> Result<()> {
         self.github
-            .review_draft_update(resource, move |fields| patch.apply(fields).map_err(Into::into))
-            .await.map_err(Into::into)
+            .review_draft_update(resource, move |fields| {
+                patch.apply(fields).map_err(Into::into)
+            })
+            .await
+            .map_err(Into::into)
     }
 
     /// Save the summary, upsert a comment or reply, or delete a draft comment locally.
@@ -1346,7 +1349,19 @@ impl ReviewService {
         };
         let mut dispatch_attempted = false;
         let mut draft_published = false;
+        let metadata = matches!(
+            &mutation,
+            forge_github::review_mutation::ReviewMutation::HeaderEdit { .. }
+        );
         let outcome = async {
+            if let forge_github::review_mutation::ReviewMutation::HeaderEdit { edit } = &mutation {
+                guard
+                    .owner
+                    .remote
+                    .validate_header(target.repository.clone(), target.number, edit.clone())
+                    .await
+                    .map_err(forge_github::error::GithubError::from)?;
+            }
             {
                 let _publication = guard.owner.publication.lock().await;
                 let patch = guard
@@ -1417,6 +1432,24 @@ impl ReviewService {
                 }
                 outcome => outcome,
             };
+            // A later lifecycle rejection can follow a confirmed metadata write.
+            // Retain the capture until reconciliation observes each field independently.
+            if metadata
+                && let Ok(record) = &outcome
+                && matches!(record.state, RecoveryPhase::Rejected { .. })
+                && !record.confirmed_steps.is_empty()
+            {
+                let mut document = guard
+                    .owner
+                    .document
+                    .lock()
+                    .expect("review document poisoned");
+                document.complete_save(None)?;
+                return Ok(ReviewSaveResult {
+                    snapshot: document.snapshot()?,
+                    remote: Some(remote_result),
+                });
+            }
             if let Ok(record) = &outcome
                 && matches!(
                     record.state,
@@ -1480,7 +1513,7 @@ impl ReviewService {
             .try_acquire_owned()
             .context("review job admission is full")?;
         let guard = self.remote_guard(id)?;
-        let (target, operation_id, reviewers) = {
+        let (target, operation_id, reviewers, metadata) = {
             let document = guard
                 .owner
                 .document
@@ -1493,13 +1526,17 @@ impl ReviewService {
             {
                 return Ok(snapshot);
             }
+            let submitted = document.submitted_fields();
             (
                 document.target.clone(),
                 document
                     .pending_operation
                     .clone()
                     .context("uncertain PR capture lacks operation identity")?,
-                document.submitted_fields().contains_key("reviewers"),
+                submitted.contains_key("reviewers"),
+                submitted
+                    .keys()
+                    .any(|name| crate::review::METADATA.contains(&name.as_str())),
             )
         };
         let service = self.clone();
@@ -1554,6 +1591,22 @@ impl ReviewService {
                         .expect("review document poisoned")
                         .observed_reviewers(&detail)?;
                     std::collections::BTreeMap::from([("reviewers".into(), observed)])
+                } else if metadata {
+                    let values = guard
+                        .owner
+                        .remote
+                        .read_header(
+                            target.repository.clone(),
+                            target.number,
+                            Some(target.node_id.clone()),
+                        )
+                        .await?;
+                    guard
+                        .owner
+                        .document
+                        .lock()
+                        .expect("review document poisoned")
+                        .observed_header(values)?
                 } else {
                     let observation = service
                         .github
@@ -1588,7 +1641,7 @@ impl ReviewService {
                         .submitted_fields()
                         .iter()
                         .all(|(region, text)| observed.get(region) == Some(text));
-                    let resolution = if matches && !reviewers {
+                    let resolution = if matches && !reviewers && !metadata {
                         forge_github::review_mutation::RecoveryResolution::Link {
                             remote_id: resource.number,
                         }
@@ -1671,13 +1724,18 @@ impl ReviewService {
             .try_acquire_owned()
             .context("review lifecycle admission is full")?;
         let guard = self.remote_guard(id)?;
-        let target = guard
-            .owner
-            .document
-            .lock()
-            .expect("review document poisoned")
-            .target
-            .clone();
+        let target = {
+            let document = guard
+                .owner
+                .document
+                .lock()
+                .expect("review document poisoned");
+            ensure!(
+                document.mode == ReviewMode::Overview,
+                "change PR status in Overview"
+            );
+            document.target.clone()
+        };
         let resource = lifecycle_resource(&target);
         if let Some(record) = self.github.recovery_inspect(resource.clone()).await? {
             ensure!(

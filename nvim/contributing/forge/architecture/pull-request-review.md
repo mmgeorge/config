@@ -18,6 +18,8 @@ Title and body edits are optional fields of the same route. Omitted fields stay 
 
 ## Review documents
 
+Overview shares the [GitHub field editor](github-and-review.md#issue-details-and-metadata) with issues. The PR adds requested reviewers and the target branch. Head uses the same commit summary formatter as Status and keeps the full commit identity. The active review protects remote metadata and saves the local summary independently. Starting a review with unsaved fields offers save, discard and cancel.
+
 The GitHub review and PR pickers open a temporary review document for the selected row.
 They share the editor's header loader and render Overview at the preview width.
 The first snapshot shows the description while the sections load. Lua closes the

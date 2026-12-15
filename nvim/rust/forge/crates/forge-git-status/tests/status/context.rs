@@ -1,10 +1,52 @@
-use forge_git::test_support::{add_detached_worktree, commit_index, init_repository, set_identity};
+use forge_git::test_support::{
+    add_detached_worktree, commit_index, init_repository, set_config, set_identity, set_reference,
+};
 
-use forge_git_status::error::Result;
 use forge_buffer::identity::TargetId;
 use forge_git::store::RepositoryStore;
 use forge_git_status::context::{ContextAction, MergeContext, StatusContextService};
+use forge_git_status::error::Result;
 use std::sync::Arc;
+
+#[tokio::test]
+async fn head_and_tracking_subjects_align_by_reference_display_width() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init_repository(root);
+    set_identity(root);
+    let oid = commit_index(root, "fix: align");
+    set_config(
+        root,
+        r#"remote "origin""#,
+        "url",
+        "https://example.invalid/repo",
+    );
+    set_config(
+        root,
+        r#"remote "origin""#,
+        "fetch",
+        "+refs/heads/*:refs/remotes/origin/*",
+    );
+    set_config(root, r#"branch "main""#, "remote", "origin");
+    set_config(root, r#"branch "main""#, "merge", "refs/heads/界");
+    set_reference(root, "refs/remotes/origin/界", oid);
+    let service = StatusContextService::new(Arc::new(RepositoryStore::default()));
+    let context = service.collect(root.to_owned()).await?;
+    let head = context.head.unwrap();
+    let upstream = context.upstream.unwrap();
+    let short = &head.oid[..7];
+    let text = |reference: &forge_git_status::context::StatusReference| {
+        reference
+            .summary
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect::<String>()
+    };
+    assert_eq!(text(&head), format!("{short} main      fix: align"));
+    assert_eq!(text(&upstream), format!("{short} origin/界 fix: align"));
+    assert_eq!(upstream.summary[2].capture, "ForgeStatusRemote");
+    Ok(())
+}
 
 #[tokio::test]
 async fn merge_preview_belongs_to_the_linked_worktree_until_merge_head_disappears() -> Result<()> {
@@ -15,7 +57,10 @@ async fn merge_preview_belongs_to_the_linked_worktree_until_merge_head_disappear
     let commit = commit_index(root, "initial");
     let linked = root.join("linked");
     add_detached_worktree(root, &linked, commit);
-    let admin = gix::open(&linked).map_err(forge_git::GitError::from)?.git_dir().to_owned();
+    let admin = gix::open(&linked)
+        .map_err(forge_git::GitError::from)?
+        .git_dir()
+        .to_owned();
     std::fs::write(root.join(".git/MERGE_MSG"), "unrelated main-worktree draft")?;
     std::fs::write(admin.join("MERGE_HEAD"), format!("{commit}\n"))?;
     let service = StatusContextService::new(Arc::new(RepositoryStore::default()));

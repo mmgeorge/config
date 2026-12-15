@@ -190,7 +190,7 @@ pub enum ReviewDraftOperation {
 /// Which owner writes a group of stored draft fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DraftOwner {
-    /// PR title, body, reviewers, their pending captures, and published or conversation comment entries.
+    /// PR fields, their pending captures, and published or conversation comment entries.
     Published,
     /// Review summary, draft inline comments and replies, and the submission capture.
     Authored,

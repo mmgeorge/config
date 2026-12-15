@@ -15,6 +15,7 @@
 ---@field cancel_label? string
 ---@field cancel_keys? string[]
 ---@field min_width? integer
+---@field details? string[] Context shown above the choices.
 
 local M = {}
 
@@ -25,6 +26,10 @@ local popup_window = require("forge.infra.popup_window")
 ---@return integer buf
 function M.open(opts)
   local lines = { "" }
+  if opts.details then
+    for _, detail in ipairs(opts.details) do lines[#lines + 1] = "  " .. detail end
+    lines[#lines + 1] = ""
+  end
   for _, option in ipairs(opts.options or {}) do
     lines[#lines + 1] = ("  [%s]  %s"):format(option.key, option.label)
   end
@@ -38,6 +43,7 @@ function M.open(opts)
 
   local relative = opts.relative or "cursor"
   local buf, win = popup_window.open({
+    origin = popup_window.capture_origin(),
     relative = relative,
     width = width + 2,
     height = #lines,

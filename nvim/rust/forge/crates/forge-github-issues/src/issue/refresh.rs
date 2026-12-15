@@ -41,7 +41,9 @@ impl IssueDocument {
         validate_detail(&self.repository, &self.node_id, detail)?;
         ensure!(detail.node_id == self.node_id, "issue refresh node changed");
         let revision = self.buffer.revision();
-        let merged = self.edits.prepare_merge(observed(detail))?;
+        let merged = self
+            .edits
+            .prepare_merge(refresh_values(&self.edits, detail)?)?;
         let fields = ISSUE_FIELD
             .into_iter()
             .map(|name| {
@@ -72,7 +74,9 @@ impl IssueDocument {
             .context("issue source generation exhausted")?;
         let mut draft = self.draft_state()?;
         draft.fresh_required = false;
-        let merged = self.edits.prepare_merge(observed(&detail))?;
+        let merged = self
+            .edits
+            .prepare_merge(refresh_values(&self.edits, &detail)?)?;
         for name in ISSUE_FIELD {
             let field = merged.snapshot(&RegionId(name.into()))?;
             let saved = draft
@@ -104,20 +108,13 @@ impl IssueDocument {
         })
     }
 }
-fn observed(detail: &IssueDetail) -> Vec<(RegionId, String)> {
-    vec![
-        (RegionId("title".into()), detail.title.clone()),
-        (
-            RegionId("assignees".into()),
-            detail
-                .assignees
-                .iter()
-                .map(|login| format!("@{login}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        (RegionId("body".into()), detail.body.clone()),
-    ]
+/// Match remote set ordering to the local draft before comparing field revisions.
+fn refresh_values(edits: &EditStore, detail: &IssueDetail) -> Result<Vec<(RegionId, String)>> {
+    let mut values = observed(detail)?;
+    for (region, value) in &mut values {
+        *value = preserve_spelling(&region.0, edits.snapshot(region)?, std::mem::take(value))?;
+    }
+    Ok(values)
 }
 
 fn refresh_edits(buffer: &BufferDocument, blocks: Vec<BufferBlock>) -> Result<Vec<SequenceEdit>> {

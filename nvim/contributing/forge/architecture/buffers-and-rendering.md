@@ -222,6 +222,8 @@ Explicit save and submit actions call `capture_draft` for an immutable capture o
 
 The shared guard restores the accepted text when an edit crosses a header, footer, or source boundary, without sending the invalid edit to Rust. `forge/draft_comments.lua` owns local comment creation, deletion, focus, and collapse for plan and PR comments. `forge/draft_source.lua` maps generated source coordinates to physical rows for syntax, folds, navigation, and selections.
 
+The GitHub editor supplies a field policy to the native attachment. It checks inserted line breaks as well as the removed range and blocks capture during paste or repair. Unchanged rows survive generated snapshots to avoid adding redundant changes to Neovim's undo tree.
+
 ## Folds
 
 Forge keeps collapsed descendants out of the Neovim buffer instead of using native folds. `forge.nodes` indexes source ranges and resolves expansion actions, and `forge.node_projection` projects only visible rows and reuses unchanged blocks. Expansion belongs to the document, so every window showing it sees the same rows. Harness applies its Rust-owned projection directly.
@@ -278,9 +280,16 @@ retain prose wrapping, and both forms belong to the option's child row range.
 Its optional `page_navigation = "tabs"` presentation uses the same `page_list`
 and per-page selection state as ordinary pickers. `page_navigation.title`
 places tab labels after the picker name in the top border, separated by middle
-dots. The active label uses `ForgePickerSelected`. Narrow headers keep the
+dots. The active tab and selected row share `ForgePickerSelected` across editor
+and Harness windows. Narrow headers keep the
 selected tab and nearby labels, with arrows for hidden tabs when space allows.
+The shared page commands bind Tab and Shift+Tab alongside the arrow and bracket
+aliases. The picker preserves field and feedback bindings where a page uses
+them. The search field also accepts the Tab bindings for tabbed pages.
 Tabs leave every content row available to the page and its input overlays.
+The selection context includes the first and last visible option indices in
+the filtered page. A source can fetch details for those rows without loading
+the rest of the list.
 
 Configuration uses one row per setting. Its `size_ratio = 0.8` and
 `width_ratio = 1` size the bottom-left window to the host's full width and 80%
@@ -313,8 +322,8 @@ Item counts and keyboard-settling notices appear in the title. The help popup
 opens above the picker and lists its effective buffer bindings,
 including caller overrides and aliases. Closing help preserves selection; closing
 the picker also closes its help window.
-Picker-local `keymaps` overrides keep configuration navigation independent of
-other pickers: Tab and Shift-Tab switch categories, with `[` and `]` as aliases.
+Settings uses the shared Tab and Shift-Tab bindings to switch categories, with
+`[` and `]` as aliases. Left and Right change the focused setting's value.
 Category navigation wraps at either end, while Up and Down stop at the first and
 last settings rows.
 Approval timeout lives under Permissions → Tools and occupies one field. Its ordered choice editor

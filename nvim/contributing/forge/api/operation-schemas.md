@@ -417,6 +417,16 @@ Select `operation = "open_diff"`. The native declaration is in [SessionSourceReq
 
 Producer: [nvim/lua/forge/source_document.lua:185](../../../../nvim/lua/forge/source_document.lua).
 
+## github.issue.document / IssueRequest / choices
+
+Issue and PR editors request field suggestions through [IssueRequest](../../../rust/forge/src/router/issue_routes.rs). The result contains the raw names or titles as a JSON array of strings.
+
+| Field | Native type / JSON value | Presence |
+| --- | --- | --- |
+| `operation` | `"choices"` | Required discriminator |
+| `repository` | `GithubRepositoryId` | Required |
+| `field` | `ChoiceField` accepts `"labels"`, `"milestone"`, or `"base"` | Required |
+
 ## github.issue.document / IssueRequest / open
 
 Select `operation = "open"`. The native declaration is in [IssueRequest](../../../rust/forge/src/router/issue_routes.rs).
@@ -538,77 +548,6 @@ Select `operation = "close"`. The native declaration is in [IssueRequest](../../
 | `document` | `DocumentId` | Required |
 
 Producer: [nvim/lua/github/issue_document.lua:190](../../../../nvim/lua/github/issue_document.lua).
-
-## github.notification.document / NotificationRequest / open
-
-Select `operation = "open"`. The native declaration is in [NotificationRequest](../../../rust/forge/src/router/notification_routes.rs).
-
-| Field | Native type / JSON value | Presence |
-| --- | --- | --- |
-| `operation` | `"open"` | Required discriminator |
-| `document` | `DocumentId` | Required |
-| `workspace` | `PathBuf` | Required |
-| `hostname` | `String` | Required |
-
-Producer: [nvim/lua/forge/notifications.lua:199](../../../../nvim/lua/forge/notifications.lua).
-
-## github.notification.document / NotificationRequest / snapshot
-
-Select `operation = "snapshot"`. The native declaration is in [NotificationRequest](../../../rust/forge/src/router/notification_routes.rs).
-
-| Field | Native type / JSON value | Presence |
-| --- | --- | --- |
-| `operation` | `"snapshot"` | Required discriminator |
-| `document` | `DocumentId` | Required |
-
-Producer: [nvim/lua/forge/notifications.lua:178](../../../../nvim/lua/forge/notifications.lua).
-
-## github.notification.document / NotificationRequest / view
-
-Select `operation = "view"`. The native declaration is in [NotificationRequest](../../../rust/forge/src/router/notification_routes.rs).
-
-| Field | Native type / JSON value | Presence |
-| --- | --- | --- |
-| `operation` | `"view"` | Required discriminator |
-| `document` | `DocumentId` | Required |
-| `view` | `ViewId` | Required |
-| `width` | `WidthProfile` | Required |
-
-Producer: [nvim/lua/forge/notifications.lua:83](../../../../nvim/lua/forge/notifications.lua).
-
-## github.notification.document / NotificationRequest / close_view
-
-Select `operation = "close_view"`. The native declaration is in [NotificationRequest](../../../rust/forge/src/router/notification_routes.rs).
-
-| Field | Native type / JSON value | Presence |
-| --- | --- | --- |
-| `operation` | `"close_view"` | Required discriminator |
-| `document` | `DocumentId` | Required |
-| `view` | `ViewId` | Required |
-
-Producer: [nvim/lua/forge/notifications.lua:95](../../../../nvim/lua/forge/notifications.lua).
-
-## github.notification.document / NotificationRequest / act
-
-Select `operation = "act"`. The native declaration is in [NotificationRequest](../../../rust/forge/src/router/notification_routes.rs).
-
-| Field | Native type / JSON value | Presence |
-| --- | --- | --- |
-| `operation` | `"act"` | Required discriminator |
-| `input` | `DocumentInput` | Required |
-
-Producer: [nvim/lua/forge/notifications.lua:109](../../../../nvim/lua/forge/notifications.lua).
-
-## github.notification.document / NotificationRequest / close
-
-Select `operation = "close"`. The native declaration is in [NotificationRequest](../../../rust/forge/src/router/notification_routes.rs).
-
-| Field | Native type / JSON value | Presence |
-| --- | --- | --- |
-| `operation` | `"close"` | Required discriminator |
-| `document` | `DocumentId` | Required |
-
-Producer: [nvim/lua/forge/notifications.lua:9](../../../../nvim/lua/forge/notifications.lua).
 
 ## repository.walkthrough.document / WalkthroughRequest / open
 

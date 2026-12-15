@@ -12,15 +12,7 @@ local runner_for_test
 local apply_patch
 local retained = {}
 
-local command = {
-  { key = "<Tab>", label = "Toggle fold", hint = "toggle" },
-  { key = "b", label = "Browse source", hint = "browse" },
-  { key = "p", label = "Preview description" },
-  { key = "R", label = "Refresh issue", hint = "refresh" },
-  { key = "<C-s>", label = "Save edits", hint = "sync" },
-  { key = "X", label = "Resolve save recovery" },
-  { key = "q", label = "Close issue", hint = "close" },
-}
+local field_editor = require("github.field_editor")
 
 local function report(state, failure)
   state.failure = tostring(failure)
@@ -175,6 +167,7 @@ local function sync_editing(state)
   local position = { row = cursor[1] - 1, column = math.min(cursor[2], #vim.api.nvim_get_current_line()) }
   vim.bo[replica.buffer].modifiable = not replica.editable.fault
     and editable.guard_region(replica.editable, position, position) ~= nil
+  if replica.editable.policy then vim.bo[replica.buffer].modified = field_editor.dirty(state) end
   sync_code(state)
   update_preview(state)
 end
@@ -263,10 +256,11 @@ local function attach_view(state, window)
   apply_window_options(state, window)
   issue_gutter.refresh(state.replica)
   local hint = {}
-  for _, spec in ipairs(command) do
-    if spec.hint then hint[#hint + 1] = spec.key .. " " .. spec.hint end
+  for _, binding in ipairs(state.bindings.binding) do
+    if vim.tbl_contains({ "sync", "close", "help", "refresh" }, binding.spec.id) then
+      hint[#hint + 1] = binding.keys[1] .. " " .. binding.spec.label
+    end
   end
-  hint[#hint + 1] = "? help"
   local title = "Issue #" .. state.number
   local text = table.concat(hint, " | ")
   if vim.fn.strdisplaywidth(title .. "  " .. text) > vim.api.nvim_win_get_width(window) then title = "" end
@@ -317,17 +311,6 @@ local function close_view(state, window, callback)
   end)
 end
 
-local function show_commands()
-  choice_popup.open({
-    title = "GitHub Issue Commands",
-    options = vim.tbl_map(function(spec)
-      return { key = spec.key, label = spec.label, value = false }
-    end, command),
-    cancel_label = "close help",
-    on_choice = function() end,
-  })
-end
-
 local function finish_close(state)
   description_markdown.detach(state.markdown)
   state.markdown = nil
@@ -369,32 +352,40 @@ end
 
 local function settled(state)
   if state.host_lost then return end
-  if state.save_pending and not state.saving then M.save(state, state.save_pending) return end
+  if state.save_pending and not state.saving then M.save(state, state.save_pending, true) return end
   if state.replica and editable.suspend_generated_text(state.replica.editable) then return end
-  if state.closing then finish_close(state)
-  elseif state.save_pending then M.save(state) end
+  if state.closing then finish_close(state) end
   if state.refresh_pending then M.refresh(state) end
 end
 
-function M.save(state, capture)
+function M.save(state, capture, confirmed)
   if not current(state) or not state.replica then return false end
   if state.fresh_required then
     report(state, "Issue requires a fresh remote observation before saving. Press R to refresh.")
     return false
   end
-  if not capture then
-    capture = editable.capture_draft(state.replica.editable)
-  end
+  if not field_editor.can_save(state) then return false end
+  if not confirmed and field_editor.confirm(state, function() M.save(state, capture, true) end) then return true end
+  if not capture then capture = editable.capture_draft(state.replica.editable) end
+  if state.saving and vim.deep_equal(capture, state.submitted) and not state.save_pending then return true end
   if state.saving or state.host_lost then state.save_pending = capture return true end
   state.save_pending, state.saving = nil, true
+  state.submitted = capture
   for _, field in ipairs(capture) do field.base = state.replica.editable.region[field.region].revision end
   request(state, "save", { document = state.document, capture = capture }, function(result, failure)
-    if result then editable.saved_capture(state.replica.editable, capture) end
-    state.saving = false
+    if type(result) == "table" and result.fields then
+      editable.saved_capture(state.replica.editable, capture, result.fields)
+    end
+    state.submitted, state.saving = nil, false
     if failure or type(result) ~= "table" then
       report(state, failure or "Missing native issue save result")
     else
       adopt_save_state(state, result)
+      if #capture > 0 and not result.fresh_required and not has_dirty_fields(state)
+        and (not result.diagnostic or result.diagnostic == vim.NIL) then
+        state.field_choices = nil
+        require("github.issue_index").after_save(state.directory, state.repository, state.number)
+      end
       if result.diagnostic and result.diagnostic ~= vim.NIL then report(state, result.diagnostic) end
       for _, field in ipairs(result.fields or {}) do
         if field.uncertain then report(state, "Issue save outcome requires reconciliation") break end
@@ -418,6 +409,7 @@ end
 
 function M.refresh(state)
   if not current(state) or not state.replica or state.refreshing then return false end
+  state.field_choices = nil
   if editable.suspend_generated_text(state.replica.editable) then
     state.refresh_pending = true
     return true
@@ -637,28 +629,22 @@ local function attach(state, result)
       end
     end,
   })
-  vim.keymap.set("n", "q", function() M.close(state) end, { buffer = native_buffer, desc = "Close issue" })
-  vim.keymap.set({ "n", "i" }, "<C-s>", function() M.save(state) end, { buffer = native_buffer, desc = "Save issue" })
-  vim.keymap.set("n", "b", function() M.activate(state) end, { buffer = native_buffer, desc = "Browse issue source" })
-  vim.keymap.set("n", "p", function() M.preview(state) end, { buffer = native_buffer, desc = "Preview issue description" })
-  vim.keymap.set("n", "R", function() M.refresh(state) end, { buffer = native_buffer, desc = "Refresh issue" })
-  vim.keymap.set("n", "X", function() M.recover(state) end, { buffer = native_buffer, desc = "Resolve issue save recovery" })
-  vim.keymap.set("n", "<Tab>", function()
-    if vim.api.nvim_get_current_buf() == native_buffer then toggle_fold(state) end
-  end, { buffer = native_buffer, desc = "Toggle issue fold" })
-  vim.keymap.set("n", "?", show_commands, { buffer = native_buffer, desc = "Show issue commands" })
-  vim.keymap.set("i", "<CR>", function()
-    local window = vim.api.nvim_get_current_win()
-    if vim.api.nvim_win_get_buf(window) ~= native_buffer then return "\n" end
-    local cursor = vim.api.nvim_win_get_cursor(window)
-    local location = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
-    if location and (location.block == "region:title" or location.block == "region:assignees") then return "" end
-    return "\n"
-  end, { buffer = native_buffer, expr = true, desc = "Issue title newline guard" })
-  if current(state) and vim.api.nvim_win_is_valid(state.window)
+  field_editor.attach(state)
+  state.bindings = field_editor.bind(state, {
+    close = function() M.close(state) end,
+    sync = function() M.save(state) end,
+    browse = function() M.activate(state) end,
+    preview = function() M.preview(state) end,
+    refresh = function() M.refresh(state) end,
+    recover = function() M.recover(state) end,
+    toggle = function() toggle_fold(state) end,
+  })
+  local original_window = vim.api.nvim_win_is_valid(state.window)
     and (vim.api.nvim_win_get_buf(state.window) == state.origin
-      or vim.api.nvim_win_get_buf(state.window) == state.retained_buffer) then
-    document_window.mount(state, state.window)
+      or vim.api.nvim_win_get_buf(state.window) == state.retained_buffer)
+  if current(state) and (state.background or original_window) then
+    document_window.mount(state, state.window, state.background)
+    state.background = nil
     state.shown = true
     attach_view(state, state.window)
     if state.on_open then state.on_open(state) end
@@ -741,7 +727,7 @@ local function issue_database(repository)
 end
 
 ---Render a detached snapshot without acquiring the editable issue's document lease.
----@param item GithubGhItem
+---@param item GithubSubject
 ---@param width ForgeGithubWidthProfile
 ---@param publish GithubPickerPublish
 function M.picker_preview(item, width, publish)
@@ -777,7 +763,7 @@ function M.open(options)
   if previous and previous.active and vim.api.nvim_buf_is_loaded(previous.replica.buffer) then
     previous.hidden, previous.is_current = false, options.is_current
     previous.on_open = options.on_open
-    document_window.mount(previous, window)
+    document_window.mount(previous, window, options.background)
     if previous.host_lost or previous.generation and previous.generation ~= require("forge.client").host_get_generation() then
       M.rebind(previous)
     elseif options.on_open then options.on_open(previous) end
@@ -792,7 +778,7 @@ function M.open(options)
     active = true, document = "issue:" .. tostring(vim.uv.hrtime()), cache_key = cache_key,
     repository = repository, number = assert(options.number),
     directory = vim.fs.normalize(options.cwd or vim.fn.getcwd()),
-    window = window,
+    window = window, background = options.background,
     origin = vim.api.nvim_win_get_buf(window), is_current = options.is_current,
     on_open = options.on_open, view = {}, columns = columns,
     notice = options.on_error or function(message)

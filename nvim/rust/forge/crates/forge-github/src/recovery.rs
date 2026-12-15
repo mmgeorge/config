@@ -48,6 +48,8 @@ pub enum RecoveryOperation {
     IssueEdit,
     NotificationRead,
     NotificationDone,
+    /// Remove a thread subscription independently of its inbox state.
+    NotificationUnsubscribe,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]

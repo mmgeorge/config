@@ -173,10 +173,7 @@ impl GithubService {
     ) -> Result<ReviewPage> {
         request.validate()?;
         self.run_remote(directory, "review read", move |_| async move {
-            remote
-                .read_review(request)
-                .await
-                .map_err(GithubError::from)
+            remote.read_review(request).await.map_err(GithubError::from)
         })
         .await
     }

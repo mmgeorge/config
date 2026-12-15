@@ -29,7 +29,6 @@ use crate::{host::RoutedRequestEnvelope, runtime::ForgeRuntime};
 
 mod github_routes;
 mod issue_routes;
-mod notification_routes;
 mod walkthrough_routes;
 
 const PAGE_BYTES: usize = 128 * 1024;
@@ -437,7 +436,6 @@ pub(crate) enum RoutedMethod {
     RepositoryStatusContext,
     RepositoryStatusNavigate,
     RepositoryWalkthroughDocument,
-    GithubNotificationDocument,
     RepositorySourceDocument,
     GithubIssueList,
     GithubIssueSync,
@@ -483,6 +481,9 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "text.initialize" => Ok(RoutedMethod::TextInitialize),
         "text.correct" => Ok(RoutedMethod::TextCorrect),
         "github.actor.get" => Ok(RoutedMethod::Github(github_routes::GithubRoute::ActorGet)),
+        "github.notification.action" => Ok(RoutedMethod::Github(
+            github_routes::GithubRoute::NotificationAction,
+        )),
         "github.notification.list" => Ok(RoutedMethod::Github(
             github_routes::GithubRoute::NotificationList,
         )),
@@ -527,7 +528,6 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "repository.status.context" => Ok(RoutedMethod::RepositoryStatusContext),
         "repository.status.navigate" => Ok(RoutedMethod::RepositoryStatusNavigate),
         "repository.walkthrough.document" => Ok(RoutedMethod::RepositoryWalkthroughDocument),
-        "github.notification.document" => Ok(RoutedMethod::GithubNotificationDocument),
         "github.issue.document" => Ok(RoutedMethod::GithubIssueDocument),
         "repository.source.document" => Ok(RoutedMethod::RepositorySourceDocument),
         "github.issue.list" => Ok(RoutedMethod::GithubIssueList),
@@ -894,10 +894,6 @@ impl HostRouter {
                 let result =
                     crate::runtime::commit_message::settings(request.take_params()?).await?;
                 send_completed_result(sink, request.id, result).await?;
-            }
-            RoutedMethod::GithubNotificationDocument => {
-                let result = notification_routes::route(&self.host, request).await?;
-                sink.send_response(result).await?;
             }
             RoutedMethod::GithubIssueDocument => {
                 let result = issue_routes::route(&self.host, request).await?;

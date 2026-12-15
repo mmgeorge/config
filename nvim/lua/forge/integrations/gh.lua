@@ -191,6 +191,9 @@ local timeout_ms = default_timeout_ms
 local pr_json_fields = table.concat({
   "id",
   "number",
+  "author",
+  "assignees",
+  "labels",
   "title",
   "body",
   "url",

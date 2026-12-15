@@ -1067,7 +1067,6 @@ dependencies = [
  "forge-git-status",
  "forge-github",
  "forge-github-issues",
- "forge-github-notifications",
  "forge-github-review",
  "forge-harness",
  "forge-harness-service",
@@ -1266,6 +1265,7 @@ name = "forge-github"
 version = "0.1.0"
 dependencies = [
  "forge-git",
+ "forge-test-support",
  "redb",
  "reqwest",
  "serde",
@@ -1274,6 +1274,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1287,20 +1288,6 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "serde",
- "tempfile",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "forge-github-notifications"
-version = "0.1.0"
-dependencies = [
- "forge-buffer",
- "forge-github",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

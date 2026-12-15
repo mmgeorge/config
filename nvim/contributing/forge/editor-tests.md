@@ -120,7 +120,7 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 | `review-semantic.json` | `forge-github-review` `file_diff_controls_share_visibility_and_preserve_lazy_source_actions` | `integration/review_document/review_document.test.lua`, `integration/views/picker/picker.test.lua` |
 | `plan-review-behavior-signature.json` | `forge-harness-service` `saved_signature_retains_the_baseline_comment_anchor` | `integration/views/plan_review/plan_review.test.lua` |
 | `review-commit-semantic.json` | `forge-github-review` `commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_refresh` | `integration/review_document/review_document.test.lua` |
-| `notification.json` | none | `integration/notifications/notifications.test.lua` |
+| `notification.json` | `forge-github` `repository_notification_page_preserves_thread_identity_and_subject_links` | `integration/notifications/notifications.test.lua` |
 | `cache-usage.json` | `forge` `empty_cache_snapshot_matches_editor_recording` | `integration/views/cache/cache.test.lua` |
 | `check-approval-review.json` | none | `integration/views/harness/harness_approval.test.lua` |
 | `status-layout.json` | `forge-harness` `selected_check_tree_matches_editor_recording` | `integration/views/harness/harness.test.lua` |

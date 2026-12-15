@@ -1,9 +1,9 @@
 use std::{future::Future, pin::Pin};
 
 use super::{GraphQuery, MutationVariables, NodeVariables};
+use crate::error::{GithubError, Result};
 use crate::review_api::RequestedReviewers;
 use crate::review_mutation::{DiffSide, ReviewEvent};
-use crate::error::{GithubError, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{ApiRequest, GithubClient, remote_result, request_not_sent};
@@ -98,6 +98,8 @@ struct ThreadReplyInput<'a> {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(untagged)]
 pub enum ReviewReceipt {
+    /// Retain the complete observation that confirmed a header write.
+    Header(Box<crate::header::HeaderValues>),
     PullRequest(crate::pull_request::PullRequestState),
     Created(Box<CreatedPullRequest>),
     Requested(RequestedReviewers),
@@ -414,10 +416,10 @@ impl GithubClient {
         &self,
         request: ReviewMutationRequest,
     ) -> Result<Vec<ReviewMutation>, RemoteFailure> {
-        use crate::pull_request::{
-            DesiredPullRequestState, PullRequestLifecycle, PullRequestTarget,
-        };
-        use crate::review_mutation::PullRequestAction;
+        use crate::pull_request::PullRequestTarget;
+        if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
+            return self.header_plan(&request, edit).await;
+        }
         if let ReviewMutation::IssueEdit {
             title,
             body,
@@ -483,25 +485,7 @@ impl GithubClient {
                 false,
             )
             .await?;
-        if observed.state == PullRequestLifecycle::Merged {
-            return Err(invalid("merged pull request cannot change lifecycle"));
-        }
-        let mut plan = Vec::new();
-        if *desired == DesiredPullRequestState::Closed {
-            if observed.state != PullRequestLifecycle::Closed {
-                plan.push(PullRequestAction::Close);
-            }
-        } else {
-            if observed.state == PullRequestLifecycle::Closed {
-                plan.push(PullRequestAction::Reopen);
-            }
-            if *desired == DesiredPullRequestState::Draft && !observed.is_draft {
-                plan.push(PullRequestAction::Draft);
-            }
-            if *desired == DesiredPullRequestState::Open && observed.is_draft {
-                plan.push(PullRequestAction::Ready);
-            }
-        }
+        let plan = lifecycle_actions(observed.state, observed.is_draft, *desired)?;
         if plan.is_empty() {
             return Ok(vec![ReviewMutation::PullRequestObserve {
                 node_id: node_id.clone(),
@@ -536,6 +520,12 @@ impl GithubClient {
             }
             validate_confirmation(&value, &request)?;
             return Ok(value);
+        }
+        if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
+            if remote_id != request.resource.number {
+                return Err(invalid("selected header recovery identity changed"));
+            }
+            return self.confirm_header(&request, edit).await;
         }
         if let ReviewMutation::PullRequestEdit { node_id, .. }
         | ReviewMutation::PullRequestTransition { node_id, .. } = &request.mutation
@@ -963,6 +953,10 @@ impl GithubClient {
         request
             .validate()
             .map_err(|error| invalid(error.to_string()).with_source(error))?;
+        if matches!(&request.mutation, ReviewMutation::HeaderEdit { .. }) {
+            // The planner needs the same complete metadata to validate and order lifecycle steps.
+            return Ok(());
+        }
         let prefix = format!("repos/{}", request.resource.repository.repository_name());
         let number = request.resource.number;
         if let ReviewMutation::PullRequestCreate {
@@ -1007,7 +1001,9 @@ impl GithubClient {
         }
         if matches!(
             request.mutation,
-            ReviewMutation::NotificationRead | ReviewMutation::NotificationDone
+            ReviewMutation::NotificationRead
+                | ReviewMutation::NotificationDone
+                | ReviewMutation::NotificationUnsubscribe
         ) {
             let thread: Notification = remote_result(
                 self.review_json_at(
@@ -1188,6 +1184,9 @@ impl GithubClient {
             PullRequestEdit, PullRequestMutation, PullRequestMutationOutcome, PullRequestTarget,
         };
         use crate::review_mutation::PullRequestAction;
+        if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
+            return self.mutate_header(&request, edit).await;
+        }
         if let ReviewMutation::ReviewSubmit {
             commit_id: Some(commit),
             body,
@@ -1281,7 +1280,8 @@ impl GithubClient {
                     draft: *draft,
                 }),
             ),
-            ReviewMutation::PullRequestTransition { .. }
+            ReviewMutation::HeaderEdit { .. }
+            | ReviewMutation::PullRequestTransition { .. }
             | ReviewMutation::ReviewerChange { .. }
             | ReviewMutation::MilestoneCreateAndAssign { .. }
             | ReviewMutation::MilestoneAssignCreated
@@ -1451,6 +1451,11 @@ impl GithubClient {
             ReviewMutation::NotificationDone => {
                 (format!("notifications/threads/{number}"), "DELETE", None)
             }
+            ReviewMutation::NotificationUnsubscribe => (
+                format!("notifications/threads/{number}/subscription"),
+                "DELETE",
+                None,
+            ),
         };
         let response = self.review_json_at(&request, endpoint, method, body).await;
         let not_started = response.as_ref().err().is_some_and(request_not_sent);
@@ -1488,6 +1493,36 @@ impl GithubClient {
             Err(failure) => ReviewMutationOutcome::OutcomeUnknown(failure),
         }
     }
+}
+
+/// Select the steps required to reach the requested PR state.
+pub(super) fn lifecycle_actions(
+    current: crate::pull_request::PullRequestLifecycle,
+    draft: bool,
+    desired: crate::pull_request::DesiredPullRequestState,
+) -> Result<Vec<crate::review_mutation::PullRequestAction>, RemoteFailure> {
+    use crate::pull_request::{DesiredPullRequestState, PullRequestLifecycle};
+    use crate::review_mutation::PullRequestAction;
+    if current == PullRequestLifecycle::Merged {
+        return Err(invalid("merged pull request cannot change lifecycle"));
+    }
+    let mut plan = Vec::new();
+    if desired == DesiredPullRequestState::Closed {
+        if current != PullRequestLifecycle::Closed {
+            plan.push(PullRequestAction::Close);
+        }
+    } else {
+        if current == PullRequestLifecycle::Closed {
+            plan.push(PullRequestAction::Reopen);
+        }
+        if desired == DesiredPullRequestState::Draft && !draft {
+            plan.push(PullRequestAction::Draft);
+        }
+        if desired == DesiredPullRequestState::Open && draft {
+            plan.push(PullRequestAction::Ready);
+        }
+    }
+    Ok(plan)
 }
 
 fn validate_pending_review(
@@ -1846,7 +1881,8 @@ fn confirm_assignees(value: &IssueReceipt, added: &[String], removed: &[String])
             .all(|name| !login.contains(&name.to_ascii_lowercase()))
 }
 
-fn encode_component(value: &str) -> String {
+/// Encode one REST path component without allowing embedded separators.
+pub(super) fn encode_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -1859,7 +1895,8 @@ fn encode_component(value: &str) -> String {
     encoded
 }
 
-fn invalid(message: impl Into<String>) -> RemoteFailure {
+/// Describe invalid input or a mismatched response from the GitHub API.
+pub(super) fn invalid(message: impl Into<String>) -> RemoteFailure {
     RemoteFailure {
         source: None,
         kind: RemoteFailureKind::InvalidResponse,

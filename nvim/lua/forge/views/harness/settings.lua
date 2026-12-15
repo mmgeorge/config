@@ -881,7 +881,6 @@ function M.open(state, host, resume_state, defaults)
         size_ratio = 0.8, max_height = 30, width_ratio = 1, placement = "bottom",
         page_navigation = "tabs", wrap_pages = true, resume_state = resume_state,
         keymaps = {
-          page_previous = { "<S-Tab>", "[" }, page_next = { "<Tab>", "]" },
           previous_field = "<C-Left>", next_field = "<C-Right>",
         },
         page_list = configuration_pages({

@@ -27,11 +27,12 @@ struct Continuation<Node> {
     page: Option<Connection<Node>>,
 }
 
+/// Retain pagination state until every node has been loaded.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Connection<Node> {
+pub(super) struct Connection<Node> {
     page_info: super::GraphPageInfo,
-    nodes: Vec<Node>,
+    pub(super) nodes: Vec<Node>,
 }
 
 #[derive(Deserialize)]
@@ -152,11 +153,19 @@ impl GithubClient {
         hostname: &str,
         issue: &mut DetailResponse,
     ) -> Result<(), RemoteFailure> {
-        self.complete_connection(hostname, &issue.id, "labels", "name", &mut issue.labels)
-            .await?;
         self.complete_connection(
             hostname,
             &issue.id,
+            "Issue",
+            "labels",
+            "name",
+            &mut issue.labels,
+        )
+        .await?;
+        self.complete_connection(
+            hostname,
+            &issue.id,
+            "Issue",
             "assignees",
             "login",
             &mut issue.assignees,
@@ -165,6 +174,7 @@ impl GithubClient {
         self.complete_connection(
             hostname,
             &issue.id,
+            "Issue",
             "projectItems",
             "project{title} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}",
             &mut issue.project_items,
@@ -172,6 +182,7 @@ impl GithubClient {
         self.complete_connection(
             hostname,
             &issue.id,
+            "Issue",
             "comments",
             "body createdAt url author{login}",
             &mut issue.comments,
@@ -180,10 +191,11 @@ impl GithubClient {
     }
 
     /// The GraphQL alias gives every continuation the same envelope while retaining its node type.
-    async fn complete_connection<Node: serde::de::DeserializeOwned>(
+    pub(super) async fn complete_connection<Node: serde::de::DeserializeOwned>(
         &self,
         hostname: &str,
         id: &str,
+        object: &str,
         connection: &str,
         selection: &str,
         collection: &mut Connection<Node>,
@@ -196,7 +208,7 @@ impl GithubClient {
                 .filter(|cursor| !cursor.is_empty())
                 .ok_or_else(|| invalid_response("GitHub incomplete issue page has no cursor"))?;
             let query = format!(
-                "query($id:ID!,$cursor:String){{node(id:$id){{... on Issue{{page:{connection}(first:100,after:$cursor){{pageInfo{{hasNextPage endCursor}} nodes{{{selection}}}}}}}}}}}"
+                "query($id:ID!,$cursor:String){{node(id:$id){{... on {object}{{page:{connection}(first:100,after:$cursor){{pageInfo{{hasNextPage endCursor}} nodes{{{selection}}}}}}}}}}}"
             );
             let payload = super::GraphQuery {
                 query: &query,

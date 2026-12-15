@@ -92,9 +92,9 @@ impl RepositoryLease {
         };
         match outcome {
             Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => {
-                Err(GithubError::Invalid("Busy: repository issue storage is in use".to_owned()))
-            }
+            Err(TryLockError::WouldBlock) => Err(GithubError::Invalid(
+                "Busy: repository issue storage is in use".to_owned(),
+            )),
             Err(TryLockError::Error(failure)) => {
                 Err(failure).context("acquire repository operation lease")
             }

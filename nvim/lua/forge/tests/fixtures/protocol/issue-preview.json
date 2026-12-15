@@ -8,9 +8,9 @@
         "Original title"
       ],
       "metadata": {
-        "target": [
+        "target": [],
+        "decoration": [
           {
-            "id": "issue:browse",
             "range": {
               "start": {
                 "row": 0,
@@ -20,10 +20,11 @@
                 "row": 1,
                 "column": 0
               }
-            }
+            },
+            "capture": "ForgeStatusPath",
+            "priority": 90
           }
         ],
-        "decoration": [],
         "editable_region": [
           {
             "id": "title",
@@ -50,8 +51,8 @@
             },
             "chunk": [
               {
-                "text": "Title:  ",
-                "capture": "Normal"
+                "text": "Title:       ",
+                "capture": "ForgeStatusLabel"
               }
             ],
             "priority": 110
@@ -62,11 +63,63 @@
     {
       "id": "issue:metadata",
       "text": [
-        "Author:       author",
-        "State:        Open",
-        "Activity:     September 8, 2026",
-        "Subscription: subscribed",
-        "Labels:       bug"
+        "owner/repo #7"
+      ],
+      "metadata": {
+        "target": [
+          {
+            "id": "issue:browse",
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            }
+          }
+        ],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeStatusRemote",
+            "priority": 90
+          }
+        ],
+        "editable_region": [],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Repo:        ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:author",
+      "text": [
+        "@author"
       ],
       "metadata": {
         "target": [],
@@ -75,87 +128,62 @@
             "range": {
               "start": {
                 "row": 0,
-                "column": 14
-              },
-              "end": {
-                "row": 0,
-                "column": 20
-              }
-            },
-            "capture": "Normal",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 1,
-                "column": 14
+                "column": 0
               },
               "end": {
                 "row": 1,
-                "column": 18
-              }
-            },
-            "capture": "ForgeStatusOpen",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 2,
-                "column": 14
-              },
-              "end": {
-                "row": 2,
-                "column": 31
-              }
-            },
-            "capture": "ForgeStatusDate",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 3,
-                "column": 14
-              },
-              "end": {
-                "row": 3,
-                "column": 24
+                "column": 0
               }
             },
             "capture": "Normal",
-            "priority": 110
-          },
-          {
-            "range": {
-              "start": {
-                "row": 4,
-                "column": 14
-              },
-              "end": {
-                "row": 4,
-                "column": 17
-              }
-            },
-            "capture": "Normal",
-            "priority": 110
+            "priority": 90
           }
         ],
-        "editable_region": []
+        "editable_region": [],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Author:      ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
       }
     },
     {
-      "id": "region:assignees",
+      "id": "region:status",
       "text": [
-        "@keep @remove"
+        "Open"
       ],
       "metadata": {
         "target": [],
-        "decoration": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeStatusOpen",
+            "priority": 90
+          }
+        ],
         "editable_region": [
           {
-            "id": "assignees",
+            "id": "status",
             "revision": 0,
             "sequence": 0,
             "range": {
@@ -165,7 +193,7 @@
               },
               "end": {
                 "row": 0,
-                "column": 13
+                "column": 4
               }
             }
           }
@@ -179,8 +207,224 @@
             },
             "chunk": [
               {
-                "text": "Assignees:    ",
-                "capture": "Normal"
+                "text": "Status:      ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "region:assignees",
+      "text": [
+        "@keep, @remove"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "Normal",
+            "priority": 90
+          }
+        ],
+        "editable_region": [
+          {
+            "id": "assignees",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 14
+              }
+            }
+          }
+        ],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Assignees:   ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "region:labels",
+      "text": [
+        "bug"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "Normal",
+            "priority": 90
+          }
+        ],
+        "editable_region": [
+          {
+            "id": "labels",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 3
+              }
+            }
+          }
+        ],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Labels:      ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "region:milestone",
+      "text": [
+        ""
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeStatusBranch",
+            "priority": 90
+          }
+        ],
+        "editable_region": [
+          {
+            "id": "milestone",
+            "revision": 0,
+            "sequence": 0,
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 0,
+                "column": 0
+              }
+            }
+          }
+        ],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Milestone:   ",
+                "capture": "ForgeStatusLabel"
+              }
+            ],
+            "priority": 110
+          }
+        ]
+      }
+    },
+    {
+      "id": "issue:activity",
+      "text": [
+        "September 8, 2026"
+      ],
+      "metadata": {
+        "target": [],
+        "decoration": [
+          {
+            "range": {
+              "start": {
+                "row": 0,
+                "column": 0
+              },
+              "end": {
+                "row": 1,
+                "column": 0
+              }
+            },
+            "capture": "ForgeStatusDate",
+            "priority": 90
+          }
+        ],
+        "editable_region": [],
+        "gutter": [
+          {
+            "placement": "inline",
+            "position": {
+              "row": 0,
+              "column": 0
+            },
+            "chunk": [
+              {
+                "text": "Activity:    ",
+                "capture": "ForgeStatusLabel"
               }
             ],
             "priority": 110

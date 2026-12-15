@@ -4221,8 +4221,28 @@
       "branch_prefix": null,
       "head": {
         "oid": "907f658e076f4d6120934f86ccef98042d63148f",
-        "reference": "main",
-        "subject": "semantic baseline"
+        "summary": [
+          {
+            "capture": "ForgeStatusObjectId",
+            "text": "907f658"
+          },
+          {
+            "capture": "ForgeStatusPR",
+            "text": " "
+          },
+          {
+            "capture": "ForgeStatusBranch",
+            "text": "main"
+          },
+          {
+            "capture": "ForgeStatusPR",
+            "text": " "
+          },
+          {
+            "capture": "ForgeStatusPR",
+            "text": "semantic baseline"
+          }
+        ]
       },
       "issues": [],
       "push": null,

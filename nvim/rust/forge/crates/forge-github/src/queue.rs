@@ -167,7 +167,9 @@ impl RemoteQueue {
     ) -> Result<QueuedRemoteOperation> {
         let retained_bytes = retained_bytes
             .checked_add(scope.retained_bytes()?)
-            .ok_or_else(|| GithubError::Invalid("GitHub mutation input size overflow".to_owned()))?;
+            .ok_or_else(|| {
+                GithubError::Invalid("GitHub mutation input size overflow".to_owned())
+            })?;
         let mut state = self.state.lock().expect("GitHub remote queue poisoned");
         ensure!(!state.closed, "GitHub mutation admission is closed");
         ensure!(
@@ -185,15 +187,16 @@ impl RemoteQueue {
                 "GitHub remote resource admission is full"
             );
         }
-        let id = state
-            .next
-            .checked_add(1)
-            .ok_or_else(|| GithubError::Invalid("GitHub operation identity exhausted".to_owned()))?;
+        let id = state.next.checked_add(1).ok_or_else(|| {
+            GithubError::Invalid("GitHub operation identity exhausted".to_owned())
+        })?;
         self.input_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
                 bytes.checked_add(retained_bytes)
             })
-            .map_err(|_| GithubError::Invalid("GitHub mutation input accounting overflow".to_owned()))?;
+            .map_err(|_| {
+                GithubError::Invalid("GitHub mutation input accounting overflow".to_owned())
+            })?;
         state.next = id;
         state.admitted += 1;
         let entry = state.resource.entry(resource.clone()).or_default();
@@ -233,9 +236,9 @@ impl RemoteQueue {
         for entry in state.resource.values_mut() {
             for pending in entry.pending.drain(..) {
                 removed += 1;
-                let _ = pending
-                    .sender
-                    .send(Err(GithubError::Invalid("GitHub mutation admission is closed".to_owned())));
+                let _ = pending.sender.send(Err(GithubError::Invalid(
+                    "GitHub mutation admission is closed".to_owned(),
+                )));
             }
         }
         state.admitted -= removed;
@@ -272,7 +275,9 @@ impl RemoteQueue {
         while let Some(pending) = entry.pending.pop_front() {
             if entry.uncertain.is_some() && pending.intent == RemoteIntent::Mutation {
                 removed += 1;
-                let _ = pending.sender.send(Err(GithubError::Invalid("OutcomeUnknown: preceding mutation requires reconciliation".to_string())));
+                let _ = pending.sender.send(Err(GithubError::Invalid(
+                    "OutcomeUnknown: preceding mutation requires reconciliation".to_string(),
+                )));
             } else if pending.sender.send(Ok(())).is_ok() {
                 entry.active = Some(pending.id);
                 break;
@@ -295,9 +300,9 @@ impl QueuedRemoteOperation {
     /// Transfers the resource lease only after FIFO ownership has been granted.
     pub async fn ready(self) -> Result<RemoteOperation> {
         let Self { lease, receiver } = self;
-        receiver
-            .await
-            .map_err(|_| GithubError::Invalid("GitHub mutation queue ended without admission".to_owned()))??;
+        receiver.await.map_err(|_| {
+            GithubError::Invalid("GitHub mutation queue ended without admission".to_owned())
+        })??;
         Ok(RemoteOperation { lease })
     }
 }

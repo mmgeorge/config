@@ -5,6 +5,7 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_github::{
+    header::{HeaderEdit, HeaderValues},
     issue_store::IssueStore,
     recovery::RecoveryPhase,
     review_mutation::{GithubReviewWriteRemote, ReviewMutation, ReviewMutationRequest},
@@ -339,7 +340,7 @@ fn edit_document(
 }
 
 #[test]
-fn native_issue_save_captures_exact_body_and_only_assignee_delta() {
+fn native_issue_save_captures_exact_body_and_assignee_baseline_for_delta() {
     let mut document = issue_document();
     let initial = document.snapshot();
     assert_eq!(
@@ -356,20 +357,27 @@ fn native_issue_save_captures_exact_body_and_only_assignee_delta() {
     edit_document(&mut document, "assignees", 0, 1, "@keep @added");
     let authored = "**Captured** [link](https://example.com)\r\n";
     edit_document(&mut document, "body", 0, 1, authored);
-    let capture = document.begin_save().unwrap().unwrap();
-    let ReviewMutation::IssueEdit {
-        title,
-        body,
-        add_assignees,
-        remove_assignees,
-    } = capture
-    else {
-        panic!("issue capture")
+    let ReviewMutation::HeaderEdit { edit } = document.begin_save().unwrap().unwrap() else {
+        panic!("expected issue header capture")
     };
-    assert_eq!(title.as_deref(), Some("Captured title"));
-    assert_eq!(body.as_deref(), Some(authored));
-    assert_eq!(add_assignees, vec!["added"]);
-    assert_eq!(remove_assignees, vec!["remove"]);
+    let observed = HeaderValues {
+        title: "Original title".into(),
+        body: "exact\r\nbody\n".into(),
+        status: "Open".into(),
+        assignees: "@keep, @remove, @later".into(),
+        labels: "bug".into(),
+        milestone: String::new(),
+        base: String::new(),
+    };
+    let mut expected = HeaderEdit::issue();
+    expected
+        .set("title", &observed.title, "Captured title")
+        .unwrap();
+    expected
+        .set("assignees", &observed.assignees, "keep, later, added")
+        .unwrap();
+    expected.set("body", &observed.body, authored).unwrap();
+    assert_eq!(edit.pending(&observed).unwrap(), expected);
 }
 
 #[test]
@@ -392,9 +400,16 @@ fn confirming_an_older_save_preserves_newer_typing_and_metadata() {
     edit_document(&mut document, "body", 1, 2, newer);
     document.complete_save(SaveOutcome::Confirmed).unwrap();
     let field = document.fields().unwrap();
-    assert!(field[0].dirty);
-    assert!(!field[1].dirty);
-    assert!(field[2].dirty);
+    let dirty = |name: &str| {
+        field
+            .iter()
+            .find(|item| item.region.0 == name)
+            .unwrap()
+            .dirty
+    };
+    assert!(dirty("title"));
+    assert!(!dirty("assignees"));
+    assert!(dirty("body"));
     let snapshot = document.snapshot();
     assert_eq!(
         snapshot
@@ -414,4 +429,108 @@ fn confirming_an_older_save_preserves_newer_typing_and_metadata() {
             .wire_rows(),
         newer.split('\n').collect::<Vec<_>>()
     );
+}
+
+/// A single invalid scalar must leave every captured revision available for correction.
+#[test]
+fn invalid_issue_status_rejects_the_entire_capture() {
+    let mut document = issue_document();
+    let original = document.snapshot();
+    let id = DocumentId("issue-document".into());
+    let title = RegionEdit {
+        region: RegionId("title".into()),
+        ..edit(&id, 0, 1, "New title")
+    };
+    let status = RegionEdit {
+        region: RegionId("status".into()),
+        ..edit(&id, 0, 2, "Merged")
+    };
+    assert!(document.capture_draft(vec![title, status]).is_err());
+    assert_eq!(document.snapshot(), original);
+    assert!(document.begin_save().unwrap().is_none());
+}
+
+/// A new field missing in a draft takes its remote value, preserving older unsaved work.
+#[test]
+fn three_field_issue_draft_restores_over_current_metadata() {
+    let mut earlier = issue_document();
+    edit_document(&mut earlier, "title", 0, 1, "Unsaved title");
+    let mut payload = earlier.draft_payload().unwrap();
+    payload
+        .issue_document
+        .as_mut()
+        .unwrap()
+        .field
+        .retain(|name, _| matches!(name.as_str(), "title" | "body" | "assignees"));
+
+    let mut current = issue_document();
+    current.restore_draft(&payload).unwrap();
+    let snapshot = current.snapshot();
+    for (id, text) in [
+        ("region:title", "Unsaved title"),
+        ("region:status", "Open"),
+        ("region:labels", "bug"),
+        ("region:milestone", ""),
+    ] {
+        let row = snapshot
+            .block
+            .iter()
+            .find(|block| block.id.0 == id)
+            .unwrap();
+        assert_eq!(row.text.wire_rows(), vec![text]);
+        assert_eq!(row.metadata.gutter.len(), 1);
+        assert_eq!(row.metadata.editable_region.len(), 1);
+    }
+}
+
+/// Keep a newer local label change while settling a captured header after restart.
+#[test]
+fn header_recovery_confirms_only_submitted_versions() {
+    let mut document = issue_document();
+    for (name, text) in [
+        ("title", "Fix"),
+        ("status", "Closed"),
+        ("assignees", ""),
+        ("labels", "\"docs, examples\", bug"),
+        ("milestone", "v1"),
+        ("body", "New body"),
+    ] {
+        edit_document(&mut document, name, 0, 1, text);
+    }
+    assert!(document.begin_save().unwrap().is_some());
+    edit_document(&mut document, "labels", 1, 2, "editor");
+    document.complete_save(SaveOutcome::Uncertain).unwrap();
+
+    let mut reopened = issue_document();
+    reopened
+        .restore_draft(&document.draft_payload().unwrap())
+        .unwrap();
+    assert!(
+        reopened
+            .fields()
+            .unwrap()
+            .iter()
+            .all(|field| field.uncertain)
+    );
+    assert!(reopened.begin_save().is_err());
+    reopened.recover_save(SaveOutcome::Confirmed).unwrap();
+    let mut expected = HeaderEdit::issue();
+    expected
+        .set("labels", "\"docs, examples\", bug", "editor")
+        .unwrap();
+    assert_eq!(
+        reopened.begin_save().unwrap(),
+        Some(ReviewMutation::HeaderEdit { edit: expected })
+    );
+}
+
+/// Reordering a set or changing its spelling must not dispatch a mutation.
+#[test]
+fn equivalent_issue_header_edits_are_clean_after_write() {
+    let mut document = issue_document();
+    edit_document(&mut document, "labels", 0, 1, "BUG");
+    edit_document(&mut document, "assignees", 0, 1, "remove @KEEP");
+    edit_document(&mut document, "status", 0, 1, "open");
+    assert!(document.begin_save().unwrap().is_none());
+    assert!(document.fields().unwrap().iter().all(|field| !field.dirty));
 }

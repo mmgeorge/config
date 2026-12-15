@@ -281,7 +281,9 @@ impl ReviewService {
             }
         };
         let acquired = if head.mode == 0o160000 || index.mode == 0o160000 {
-            Err(ReviewDocumentError::Invalid("Submodule commit IDs".to_owned()))
+            Err(ReviewDocumentError::Invalid(
+                "Submodule commit IDs".to_owned(),
+            ))
         } else {
             let started = Instant::now();
             let [old, new] = pinned::blobs(

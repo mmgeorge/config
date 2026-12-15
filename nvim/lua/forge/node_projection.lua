@@ -2,7 +2,7 @@ local M = {}
 local cooperative = require("forge.cooperative")
 
 -- Source blocks remain outside Neovim. Only this projection contributes buffer rows.
-local function clipped(values, mapping)
+local function clipped(values, mapping, editable)
   local result = {}
   for _, value in ipairs(values or {}) do
     local range = value.range
@@ -11,7 +11,9 @@ local function clipped(values, mapping)
         local first = math.max(range.start.row, span.first)
         local last = math.min(range["end"].row, span.last)
         local last_column = range["end"].row <= span.last and range["end"].column or 0
-        if first < last or first == last and last_column > 0 and first < span.last then
+        -- A blank value still owns its insertion point on a visible row.
+        local insertion = editable and range.start.row == range["end"].row and range.start.column == last_column
+        if first < last or first == last and (last_column > 0 or insertion) and first < span.last then
           local copy = vim.tbl_extend("force", {}, value)
           copy.range = { start = { row = span.offset + first - span.first,
             column = first == range.start.row and range.start.column or 0 },
@@ -199,7 +201,7 @@ local function project(owner)
       end
       local metadata = vim.tbl_extend("force", {}, entry.metadata)
       for _, name in ipairs({ "target", "decoration", "visible_decoration", "source_highlight", "conceal", "source_overlay", "editable_region" }) do
-        metadata[name] = clipped(entry.metadata[name], spans)
+        metadata[name] = clipped(entry.metadata[name], spans, name == "editable_region")
       end
       if entry.metadata.markdown_segment then
         metadata.markdown_segment = {}

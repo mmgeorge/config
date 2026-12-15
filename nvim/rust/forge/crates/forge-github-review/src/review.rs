@@ -34,6 +34,24 @@ use forge_buffer::edit::{
     EditBudget, EditLimits, EditStore, RegionEdit, SaveOutcome, SaveSubmission,
 };
 
+/// Fields supplied by the complete, identity-checked GitHub metadata read.
+pub(crate) const METADATA: [&str; 5] = ["status", "assignees", "labels", "milestone", "base"];
+
+/// Pair each canonical region with its remote display text for refresh and reconciliation.
+pub(crate) fn header_rows(
+    values: forge_github::header::HeaderValues,
+) -> [(&'static str, String); 7] {
+    [
+        ("title", values.title),
+        ("body", values.body),
+        ("status", values.status),
+        ("assignees", values.assignees),
+        ("labels", values.labels),
+        ("milestone", values.milestone),
+        ("base", values.base),
+    ]
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
@@ -138,6 +156,7 @@ pub struct ReviewDocument {
     pub(crate) viewed_comparison: Option<crate::service::ReviewComparisonIdentity>,
     edits: EditStore,
     reviewers_loaded: bool,
+    metadata_loaded: bool,
     pub comments: CommentStore,
     pending: Vec<SaveSubmission>,
     pub(crate) pending_operation: Option<String>,
@@ -288,6 +307,7 @@ impl ReviewDocument {
             viewed_comparison: None,
             edits,
             reviewers_loaded: false,
+            metadata_loaded: false,
             comments,
             pending: Vec::new(),
             pending_operation: None,
@@ -309,7 +329,37 @@ impl ReviewDocument {
         if self.comments.contains_region(&edit.region) {
             return self.comments.accept(&mut self.edits, edit);
         }
+        if edit.region.0 != "review_summary" {
+            self.validate_header_region(&edit)?;
+        }
         Ok(self.edits.accept(edit)?)
+    }
+
+    /// Guard the remote fields independently of editor mappings and rendered permissions.
+    fn validate_header_region(&self, edit: &RegionEdit) -> Result<()> {
+        ensure!(
+            self.mode == ReviewMode::Overview,
+            "edit PR fields in Overview"
+        );
+        let name = edit.region.0.as_str();
+        if METADATA.contains(&name) {
+            ensure!(self.metadata_loaded, "refresh PR metadata before editing");
+            if matches!(name, "status" | "base") {
+                ensure!(
+                    !self
+                        .edits
+                        .snapshot(&RegionId("status".into()))?
+                        .baseline
+                        .eq_ignore_ascii_case("merged"),
+                    "merged pull request status and base are read-only"
+                );
+            }
+        }
+        ensure!(
+            name == "body" || !edit.text.contains(['\n', '\r']),
+            "invalid single-line PR field: {name}"
+        );
+        Ok(())
     }
 
     /// Captures PR fields and published comment edits without projecting typing-time document
@@ -323,11 +373,8 @@ impl ReviewDocument {
                 edit.region.0 != "review_summary",
                 "the review summary is saved through draft operations"
             );
-            if matches!(edit.region.0.as_str(), "title" | "reviewers") {
-                ensure!(
-                    !edit.text.contains(['\n', '\r']),
-                    "invalid PR single-line field"
-                );
+            if !self.comments.contains_region(&edit.region) {
+                self.validate_header_region(edit)?;
             }
         }
         self.comments.accept_capture(&mut self.edits, capture)?;
@@ -340,6 +387,10 @@ impl ReviewDocument {
         operation_id: String,
         reviewers: bool,
     ) -> Result<Option<ReviewMutation>> {
+        ensure!(
+            self.mode == ReviewMode::Overview,
+            "save PR fields in Overview"
+        );
         ensure!(!self.saving, "review save is already running");
         ensure!(
             self.pending.is_empty()
@@ -364,6 +415,28 @@ impl ReviewDocument {
                 return Ok(None);
             };
             (mutation, vec![RegionId("reviewers".into())])
+        } else if self.metadata_dirty()? {
+            ensure!(self.metadata_loaded, "refresh PR metadata before saving");
+            let mut edit =
+                forge_github::header::HeaderEdit::pull_request(self.target.node_id.clone());
+            let mut regions = Vec::new();
+            for name in ["title", "body"].into_iter().chain(METADATA) {
+                let region = RegionId(name.into());
+                let field = self.edits.snapshot(&region)?;
+                if field.dirty {
+                    if crate::header::equivalent(name, field.text, field.baseline) {
+                        self.edits
+                            .restore_confirmed_baseline(&region, field.text.to_owned())?;
+                        continue;
+                    }
+                    edit.set(name, field.baseline, field.text)?;
+                    regions.push(region);
+                }
+            }
+            if edit.is_empty() {
+                return Ok(None);
+            }
+            (ReviewMutation::HeaderEdit { edit }, regions)
         } else {
             let title = self.edits.snapshot(&RegionId("title".into()))?;
             let body = self.edits.snapshot(&RegionId("body".into()))?;
@@ -428,6 +501,83 @@ impl ReviewDocument {
         Ok(())
     }
 
+    /// Preserve submitted spelling if every intended addition and removal is visible.
+    /// Other people's concurrent additions must not become removals in a subsequent save.
+    pub(crate) fn observed_header(
+        &self,
+        values: forge_github::header::HeaderValues,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut observed = BTreeMap::new();
+        for submission in &self.pending {
+            let name = submission.region().0.as_str();
+            if matches!(name, "labels" | "assignees" | "status") {
+                let baseline = self.edits.snapshot(submission.region())?.baseline;
+                let mut edit =
+                    forge_github::header::HeaderEdit::pull_request(self.target.node_id.clone());
+                edit.set(name, baseline, submission.text())?;
+                if edit
+                    .pending(&values)
+                    .is_ok_and(|pending| pending.is_empty())
+                {
+                    observed.insert(name.to_owned(), submission.text().to_owned());
+                }
+            }
+        }
+        for (name, value) in header_rows(values) {
+            observed.entry(name.to_owned()).or_insert(value);
+        }
+        Ok(observed)
+    }
+
+    /// Detect edits that require the metadata-aware mutation.
+    fn metadata_dirty(&self) -> Result<bool> {
+        for name in METADATA {
+            let region = RegionId(name.into());
+            if self.edits.contains(&region) && self.edits.snapshot(&region)?.dirty {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Disable unverified metadata after a failed observation, retaining all drafts.
+    pub(crate) fn invalidate_metadata(&mut self) {
+        self.metadata_loaded = false;
+    }
+
+    /// Identify header fields that can be edited in the current projection.
+    pub(crate) fn header_editable(&self, name: &str, merged: bool) -> bool {
+        self.mode == ReviewMode::Overview
+            && (!METADATA.contains(&name) || self.metadata_loaded)
+            && !(merged && matches!(name, "status" | "base"))
+    }
+
+    /// Install complete metadata without overwriting drafts or pending submissions.
+    pub(crate) fn refresh_metadata(
+        &mut self,
+        values: forge_github::header::HeaderValues,
+    ) -> Result<()> {
+        self.metadata_loaded = false;
+        for (name, value) in header_rows(values) {
+            let region = RegionId(name.into());
+            if !self.edits.contains(&region) {
+                self.edits.insert(region, RegionRevision(0), value)?;
+                continue;
+            }
+            let field = self.edits.snapshot(&region)?;
+            if !field.dirty
+                && !field.uncertain
+                && field.pending_saves == 0
+                && field.remote.is_none()
+                && !crate::header::equivalent(name, field.text, &value)
+            {
+                self.edits.refresh(&region, field.revision, value)?;
+            }
+        }
+        self.metadata_loaded = true;
+        Ok(())
+    }
+
     /// Updates clean PR fields from a remote refresh while retaining local edits and pending saves.
     pub(crate) fn refresh_fields(&mut self, text: PullRequestEdit) -> Result<()> {
         text.validate()?;
@@ -467,7 +617,12 @@ impl ReviewDocument {
         let mut field = Vec::with_capacity(3);
         let names = ["title", "body"]
             .into_iter()
-            .chain(self.reviewers_loaded.then_some("reviewers"));
+            .chain(self.reviewers_loaded.then_some("reviewers"))
+            .chain(
+                METADATA
+                    .into_iter()
+                    .filter(|name| self.edits.contains(&RegionId((*name).into()))),
+            );
         for region in names.map(|name| RegionId(name.into())) {
             let state = self.edits.snapshot(&region)?;
             field.push(ReviewField {

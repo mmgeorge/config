@@ -1,5 +1,6 @@
 local PickerWindow = {}
 
+local highlights = require("forge.infra.highlights")
 local popup_window = require("forge.infra.popup_window")
 local picker_layout = require("forge.views.picker.layout")
 
@@ -26,9 +27,13 @@ end
 ---@param placement? "center"|"bottom"
 ---@return integer, integer
 function PickerWindow.open(host, width, height, title, origin, placement)
+  -- GitHub commands can open a picker before the main Forge plugin loads.
+  if vim.tbl_isempty(vim.api.nvim_get_hl(0, { name = "ForgePickerSelected", create = false })) then
+    highlights.setup()
+  end
   local bounds = picker_layout.host_bounds(host.window_list)
   local anchor = position(bounds, width, height, placement)
-  local buffer, window = popup_window.open({
+  return popup_window.open({
     relative = "editor",
     row = anchor.row,
     col = anchor.col,
@@ -45,18 +50,6 @@ function PickerWindow.open(host, width, height, title, origin, placement)
     wrap = false,
     zindex = 90,
   })
-  for _, host_window in ipairs(host.window_list) do
-    if vim.api.nvim_win_is_valid(host_window) then
-      local filetype = vim.bo[vim.api.nvim_win_get_buf(host_window)].filetype
-      if filetype == "ForgeHarness" or filetype == "ForgeHarnessInput" then
-        vim.api.nvim_win_call(window, function()
-          vim.opt_local.winhighlight:append({ ForgePickerSelected = "ForgeHarnessPickerSelected" })
-        end)
-        break
-      end
-    end
-  end
-  return buffer, window
 end
 
 ---@param win integer

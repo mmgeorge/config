@@ -20,10 +20,12 @@ use crate::pull_request::{
 };
 
 mod actor;
+mod choices;
 mod comment;
 mod creation;
 pub use creation::CreationContext;
 mod detail;
+mod header;
 mod notification;
 mod pull_request;
 mod review;
@@ -456,6 +458,33 @@ fn next_page(headers: &HeaderMap) -> Option<String> {
 }
 
 impl GithubRemote for GithubClient {
+    fn read_header(
+        &self,
+        repository: crate::model::GithubRepositoryId,
+        number: u64,
+        node_id: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<crate::header::HeaderValues, RemoteFailure>> + Send + '_>>
+    {
+        Box::pin(async move {
+            self.read_header_at(&repository, number, node_id.as_deref())
+                .await
+                .map(|header| header.values())
+        })
+    }
+
+    fn validate_header(
+        &self,
+        repository: crate::model::GithubRepositoryId,
+        number: u64,
+        edit: crate::header::HeaderEdit,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send + '_>> {
+        Box::pin(async move {
+            self.prepare_header(&repository, number, &edit, None)
+                .await
+                .map(|_| ())
+        })
+    }
+
     fn read_actor(
         &self,
         repository: crate::model::GithubRepositoryId,
@@ -713,7 +742,8 @@ mod tests {
         let failure = RequestNotSent::new(RemoteFailureKind::Busy, "request queue full".into());
         let remote = remote_result::<()>(Err(failure.into())).unwrap_err();
         assert!(matches!(
-            std::error::Error::source(&remote).and_then(|error| error.downcast_ref::<GithubError>()),
+            std::error::Error::source(&remote)
+                .and_then(|error| error.downcast_ref::<GithubError>()),
             Some(GithubError::RequestNotSent(_))
         ));
         assert_eq!(

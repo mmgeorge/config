@@ -7,6 +7,7 @@ use forge_buffer::{
     node::{NodeDisplay, NodeState},
 };
 use forge_diff_view::file_header::{FileChange, line_count_suffix};
+use forge_diff_view::presentation::{CommitRole, CommitSummary};
 use forge_diff_view::view::suggestion::{SuggestionPages, project};
 use forge_diff_view::view::{
     controller::{DiffView, ExpansionChange, ExpansionState, OpenIntent},
@@ -14,6 +15,22 @@ use forge_diff_view::view::{
 };
 use forge_markdown::markdown::MarkdownRenderer;
 use forge_markdown::{markdown::RenderedMarkdown, suggestion::SuggestionTarget};
+
+#[test]
+fn head_summary_keeps_the_source_branch_and_clips_unicode_subjects() {
+    let subject = "界".repeat(100);
+    let summary = CommitSummary {
+        oid: "ac65289fe0000000000000000000000000000000",
+        reference: "fork/topic",
+        subject: &subject,
+        role: CommitRole::Head,
+    };
+    let chunks = summary.chunks(0);
+    let text: String = chunks.iter().map(|chunk| chunk.text.as_str()).collect();
+    assert_eq!(text, format!("ac65289 fork/topic {}…", "界".repeat(80)));
+    assert_eq!(chunks[0].capture, "ForgeStatusObjectId");
+    assert_eq!(chunks[2].capture, "ForgeStatusBranch");
+}
 
 #[test]
 fn file_header_fits_path_and_counts_in_display_cells() -> Result<(), ContractError> {

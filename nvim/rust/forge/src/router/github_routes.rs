@@ -18,6 +18,7 @@ pub(crate) enum GithubRoute {
     PullRequestCreationPrepare,
     ReviewSubmissionContext,
     NotificationList,
+    NotificationAction,
     ReviewMutate,
     RecoveryInspect,
     RecoveryResolve,
@@ -169,6 +170,14 @@ pub(super) async fn route(
             Response::success(
                 request.id,
                 prepare_pull_request(&host.repositories, params).await?,
+            )?
+        }
+        GithubRoute::NotificationAction => {
+            let params = request.decode_params()?;
+            let remote = std::sync::Arc::clone(&host.github_remote);
+            Response::success(
+                request.id,
+                host.github.notification_action(remote, params).await?,
             )?
         }
         GithubRoute::NotificationList => {

@@ -50,10 +50,12 @@ function M.delete_at_cursor()
 end
 
 ---@param buffer integer
-function M.attach(buffer)
+---@param allowed? fun(): boolean?
+function M.attach(buffer, allowed)
   vim.b[buffer].forge_atomic_completion = true
   vim.keymap.set("i", delete_completion, function() remove_completion(buffer, false) end, { buffer = buffer })
   vim.keymap.set("i", "<BS>", function()
+    if allowed and not allowed() then return "" end
     return completion_at_cursor(buffer, false) and insert_delete_keys or backspace
   end, { buffer = buffer, expr = true, replace_keycodes = false, desc = "Delete an accepted completion or Backspace" })
 end

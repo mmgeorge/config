@@ -28,7 +28,6 @@ pub struct ForgeRuntime {
     pub(crate) status: forge_git_status::StatusService,
     pub(crate) sources: forge_source_view::source_document::SourceDocumentService,
     pub(crate) walkthrough: forge_walkthrough::walkthrough::WalkthroughService,
-    pub(crate) notifications: forge_github_notifications::notification::NotificationDocumentService,
     pub(crate) issues: forge_github_issues::issue_service::IssueDocumentService,
     pub repositories: Arc<RepositoryStore>,
     pub diff: Arc<DiffEngine>,
@@ -78,10 +77,6 @@ impl ForgeRuntime {
         );
         let walkthrough =
             forge_walkthrough::walkthrough::WalkthroughService::new(Arc::clone(&repositories));
-        let notifications =
-            forge_github_notifications::notification::NotificationDocumentService::new(
-                github.clone(),
-            );
         let issues = forge_github_issues::issue_service::IssueDocumentService::new(
             github.clone(),
             forge_buffer::edit::EditBudget::default(),
@@ -98,7 +93,6 @@ impl ForgeRuntime {
             status,
             sources,
             walkthrough,
-            notifications,
             issues,
             repositories,
             diff,
@@ -134,7 +128,6 @@ impl ForgeRuntime {
         };
         self.sources.close_all();
         self.walkthrough.close_all();
-        self.notifications.close_all();
         self.issues.close();
         self.syntax.close();
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;

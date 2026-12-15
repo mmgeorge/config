@@ -641,6 +641,7 @@ end
 local function write_rows(buffer, start_row, finish, text)
   if finish - start_row == 1 and #text == 1 then
     local previous = vim.api.nvim_buf_get_lines(buffer, start_row, finish, true)[1]
+    if previous == text[1] then return end
     vim.api.nvim_buf_set_text(buffer, start_row, 0, start_row, #previous, text)
   else
     vim.api.nvim_buf_set_lines(buffer, start_row, finish, true, text)
@@ -867,6 +868,9 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
         vim.bo[session.buffer].readonly = false
         vim.bo[session.buffer].modifiable = true
         if render_source then render_source()
+        elseif session.editable.policy then
+          M.apply_text_edits(session.buffer, { { start_row = 0, removed_rows = vim.api.nvim_buf_line_count(session.buffer),
+            text = prepared.text } })
         else vim.api.nvim_buf_set_lines(session.buffer, 0, -1, true, prepared.text) end
         vim.bo[session.buffer].modifiable = false
       end

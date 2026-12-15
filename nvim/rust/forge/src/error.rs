@@ -88,8 +88,6 @@ pub enum HostError {
     #[error("{0}")]
     Issue(#[source] Box<forge_github_issues::error::IssueDocumentError>),
     #[error("{0}")]
-    Notification(#[source] Box<forge_github_notifications::error::NotificationDocumentError>),
-    #[error("{0}")]
     Review(#[source] Box<forge_github_review::error::ReviewDocumentError>),
     #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),
@@ -143,12 +141,6 @@ impl From<forge_source_view::SourceViewError> for HostError {
 impl From<forge_github_issues::error::IssueDocumentError> for HostError {
     fn from(source: forge_github_issues::error::IssueDocumentError) -> Self {
         Self::Issue(Box::new(source))
-    }
-}
-
-impl From<forge_github_notifications::error::NotificationDocumentError> for HostError {
-    fn from(source: forge_github_notifications::error::NotificationDocumentError) -> Self {
-        Self::Notification(Box::new(source))
     }
 }
 

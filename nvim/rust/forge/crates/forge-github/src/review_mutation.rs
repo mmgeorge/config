@@ -14,6 +14,10 @@ use crate::service::GithubService;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReviewMutation {
+    /// Apply one captured set of issue or pull request header changes.
+    HeaderEdit {
+        edit: crate::header::HeaderEdit,
+    },
     PullRequestCreate {
         repository_node_id: String,
         title: String,
@@ -129,6 +133,8 @@ pub enum ReviewMutation {
     },
     NotificationRead,
     NotificationDone,
+    /// Delete the thread subscription without marking the notification done.
+    NotificationUnsubscribe,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -390,6 +396,7 @@ impl ReviewMutationRequest {
             "invalid remote body"
         );
         match &self.mutation {
+            ReviewMutation::HeaderEdit { edit } => edit.validate()?,
             ReviewMutation::PullRequestCreate {
                 repository_node_id,
                 title,
@@ -552,10 +559,13 @@ impl ReviewMutationRequest {
             _ => {}
         }
         let kind = match self.mutation {
-            ReviewMutation::PullRequestCreate { .. } => RecoveryResourceKind::Repository,
-            ReviewMutation::NotificationRead | ReviewMutation::NotificationDone => {
-                RecoveryResourceKind::Notification
+            ReviewMutation::HeaderEdit { ref edit } if edit.node_id.is_none() => {
+                RecoveryResourceKind::Issue
             }
+            ReviewMutation::PullRequestCreate { .. } => RecoveryResourceKind::Repository,
+            ReviewMutation::NotificationRead
+            | ReviewMutation::NotificationDone
+            | ReviewMutation::NotificationUnsubscribe => RecoveryResourceKind::Notification,
             ReviewMutation::IssueEdit { .. }
             | ReviewMutation::IssueAssigneeAdd { .. }
             | ReviewMutation::IssueAssigneeRemove { .. } => RecoveryResourceKind::Issue,
@@ -570,6 +580,13 @@ impl ReviewMutationRequest {
 
     fn capture(&self) -> RecoveryCapture {
         let operation = match self.mutation {
+            ReviewMutation::HeaderEdit { ref edit } => {
+                if edit.node_id.is_some() {
+                    RecoveryOperation::PullRequestEdit
+                } else {
+                    RecoveryOperation::IssueEdit
+                }
+            }
             ReviewMutation::PullRequestCreate { .. } => RecoveryOperation::PullRequestCreate,
             ReviewMutation::PullRequestEdit { .. } => RecoveryOperation::PullRequestEdit,
             ReviewMutation::PullRequestTransition { .. }
@@ -600,6 +617,7 @@ impl ReviewMutationRequest {
             | ReviewMutation::IssueAssigneeRemove { .. } => RecoveryOperation::IssueEdit,
             ReviewMutation::NotificationRead => RecoveryOperation::NotificationRead,
             ReviewMutation::NotificationDone => RecoveryOperation::NotificationDone,
+            ReviewMutation::NotificationUnsubscribe => RecoveryOperation::NotificationUnsubscribe,
         };
         RecoveryCapture {
             operation_id: self.operation_id.clone(),

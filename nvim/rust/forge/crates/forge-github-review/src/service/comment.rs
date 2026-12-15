@@ -7,7 +7,6 @@ use forge_github::comment::{CommentKind, CommentOperation, CommentResult, Commen
 use forge_github::recovery::{RecoveryPhase, RecoveryResource, RecoveryResourceKind};
 use forge_github::review_mutation::{RecoveryResolution, ReviewMutation, ReviewMutationRequest};
 
-
 #[derive(Debug, Serialize)]
 pub struct ReviewCommentResult {
     pub snapshot: ReviewCommentSnapshot,
@@ -117,7 +116,9 @@ impl ReviewService {
                         | ReviewMutation::InlineDelete { .. } => {
                             CommentKind::PullRequestReviewComment
                         }
-                        _ => crate::error::bail!("retained operation is not a native comment mutation"),
+                        _ => crate::error::bail!(
+                            "retained operation is not a native comment mutation"
+                        ),
                     };
                     let capture = CommentCapture {
                         parent_node_id: captured.parent_node_id.unwrap_or_default(),
@@ -236,9 +237,7 @@ impl ReviewService {
                                 message: "comment operation has no terminal outcome".into(),
                             }),
                         },
-                        Err(failure)
-                            if !dispatch_attempted || failure.is_not_started() =>
-                        {
+                        Err(failure) if !dispatch_attempted || failure.is_not_started() => {
                             Ok(CommentResult::Rejected {
                                 message: failure.to_string(),
                             })

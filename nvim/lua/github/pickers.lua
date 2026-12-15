@@ -131,30 +131,13 @@ end
 local function open_picker(kind)
   local cwd = vim.fn.getcwd()
   local repository = repo_cache.completion_repo(0, cwd)
-  local origin = vim.api.nvim_get_current_win()
-  local tab = vim.api.nvim_get_current_tabpage()
-  local windows = vim.tbl_filter(function(window)
-    local config = vim.api.nvim_win_get_config(window)
-    return config.relative == "" and not config.external
-  end, vim.api.nvim_tabpage_list_wins(0))
-  local preview = require("github.picker_preview").new(origin, windows, cwd)
+  local view = require("github.picker_preview").attach(cwd)
   local pages = { repo = { entries = {} }, all = { entries = {} } }
   local by_id = {}
   local archived, closed = false, false
-  local spec, deferred
+  local spec
   local function refresh()
-    if closed or not vim.api.nvim_win_is_valid(origin) then return end
-    if vim.api.nvim_get_current_tabpage() == tab then
-      picker.update(spec())
-    elseif not deferred then
-      -- A search field can take focus when the picker updates in another tab.
-      deferred = vim.api.nvim_create_autocmd("TabEnter", { callback = function()
-        if vim.api.nvim_get_current_tabpage() ~= tab then return end
-        deferred = nil
-        vim.schedule(refresh)
-        return true
-      end })
-    end
+    if not closed then view.update(spec) end
   end
 
   local function load(scope)
@@ -253,7 +236,7 @@ local function open_picker(kind)
     end
     return {
       owner = "github-" .. kind, title = titles[kind] .. (archived and " · Archived" or ""),
-      host = { control_win = origin, window_list = windows }, width_ratio = 1, size_ratio = 0.35,
+      host = view.host, width_ratio = 1, size_ratio = 0.35,
       placement = "bottom", page_navigation = "tabs", wrap_pages = true, page_list = page_list,
       keymaps = { feedback = false },
       action_list = {
@@ -276,12 +259,11 @@ local function open_picker(kind)
         local scope = context.page.id
         if not pages[scope].started then vim.schedule(function() load(scope) end) end
         local entry = context.option and by_id[context.option.id]
-        preview.select(entry and entry.item, context.preview_height)
+        view.select(entry and entry.item, context.preview_height)
       end,
       on_dispose = function()
         closed = true
-        if deferred then vim.api.nvim_del_autocmd(deferred) end
-        preview.close()
+        view.close()
       end,
       on_confirm = function(result)
         local item = by_id[result.option.id].item

@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::{Context, Result, ensure};
+use forge_buffer::block::TextChunk;
 use forge_buffer::identity::TargetId;
+use forge_buffer::width::WidthProfile;
+use forge_diff_view::presentation::{CommitRole, CommitSummary};
 use forge_git::read_pool::ReadCancellation;
 use forge_git::store::RepositoryStore;
 use serde::{Deserialize, Serialize};
@@ -90,6 +93,15 @@ pub struct ContextCommit {
     pub subject: String,
 }
 
+/// Status reference with its complete navigation target and aligned display text.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StatusReference {
+    /// Full object identity for commit actions.
+    pub oid: String,
+    /// Highlighted summary shared with pull request headers.
+    pub summary: Vec<TextChunk>,
+}
+
 /// Worktree-local merge state for the Status About preview.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MergeContext {
@@ -106,10 +118,10 @@ pub struct StatusContext {
     /// Pending merge in this worktree, independent of unresolved index entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge: Option<MergeContext>,
-    pub head: Option<ContextCommit>,
+    pub head: Option<StatusReference>,
     pub branch: Option<String>,
-    pub upstream: Option<ContextCommit>,
-    pub push: Option<ContextCommit>,
+    pub upstream: Option<StatusReference>,
+    pub push: Option<StatusReference>,
     pub recent: Vec<ContextCommit>,
     pub issues: Vec<u64>,
     pub branch_prefix: Option<String>,
@@ -309,6 +321,34 @@ fn collect_native(
     let head_id = head.id().map(|id| id.detach());
     let head = head_id
         .map(|id| context_commit(repository, id, branch.as_deref().unwrap_or("(detached)")))
+        .transpose()?;
+    let width = WidthProfile::default();
+    let mut reference_width = 0;
+    for commit in [&head, &upstream, &push].into_iter().flatten() {
+        reference_width = reference_width.max(width.cells(&commit.reference, 0)?);
+    }
+    let render = |commit: ContextCommit, role| -> Result<StatusReference> {
+        let padding = reference_width - width.cells(&commit.reference, 0)?;
+        let summary = CommitSummary {
+            oid: &commit.oid,
+            reference: &commit.reference,
+            subject: &commit.subject,
+            role,
+        }
+        .chunks(padding);
+        Ok(StatusReference {
+            oid: commit.oid,
+            summary,
+        })
+    };
+    let head = head
+        .map(|commit| render(commit, CommitRole::Head))
+        .transpose()?;
+    let upstream = upstream
+        .map(|commit| render(commit, CommitRole::Remote))
+        .transpose()?;
+    let push = push
+        .map(|commit| render(commit, CommitRole::Remote))
         .transpose()?;
     let mut recent = Vec::new();
     let mut next = head_id;

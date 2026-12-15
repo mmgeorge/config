@@ -3,7 +3,11 @@
 pub enum ReviewDocumentError {
     /// Reports the operation where the cause arose.
     #[error("{message}: {source}")]
-    Context { message: String, #[source] source: Box<Self> },
+    Context {
+        message: String,
+        #[source]
+        source: Box<Self>,
+    },
     /// Reports a rejected review state or input.
     #[error("{0}")]
     Invalid(String),
@@ -70,14 +74,21 @@ pub enum ReviewDocumentError {
 }
 
 impl From<String> for ReviewDocumentError {
-    fn from(message: String) -> Self { Self::Invalid(message) }
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
 }
 impl From<&str> for ReviewDocumentError {
-    fn from(message: &str) -> Self { Self::Invalid(message.to_owned()) }
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_owned())
+    }
 }
 impl ReviewDocumentError {
     fn context(self, message: impl Into<String>) -> Self {
-        Self::Context { message: message.into(), source: Box::new(self) }
+        Self::Context {
+            message: message.into(),
+            source: Box::new(self),
+        }
     }
 }
 

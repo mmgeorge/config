@@ -17,6 +17,74 @@ use forge_diff::patch::PatchHunk;
 
 use forge_syntax::syntax::HighlightedSource;
 
+/// Reference highlighting for a commit in Status or a pull request header.
+#[derive(Clone, Copy)]
+pub enum CommitRole {
+    /// Local branch or pull request source branch.
+    Head,
+    /// Fetch or push tracking reference.
+    Remote,
+}
+
+/// Authored commit data for one reference row, independent of the navigation target.
+pub struct CommitSummary<'source> {
+    /// Full object ID retained by the caller for navigation.
+    pub oid: &'source str,
+    /// Display name of the local, remote or pull request branch.
+    pub reference: &'source str,
+    /// First line of the commit message.
+    pub subject: &'source str,
+    /// Role of the reference in its surrounding document.
+    pub role: CommitRole,
+}
+
+impl CommitSummary<'_> {
+    /// Render the Status summary with extra spaces after the reference to align adjacent rows.
+    /// Keep the existing 100-character preview and clip at a UTF-8 boundary.
+    pub fn chunks(&self, padding: usize) -> Vec<TextChunk> {
+        let reference_capture = match self.role {
+            CommitRole::Head => "ForgeStatusBranch",
+            CommitRole::Remote => "ForgeStatusRemote",
+        };
+        let short = self.oid.get(..7).unwrap_or(self.oid);
+        let spacing = " ".repeat(padding.min(100) + 1);
+        let parts = [
+            (short, "ForgeStatusObjectId"),
+            (" ", "ForgeStatusPR"),
+            (self.reference, reference_capture),
+            (spacing.as_str(), "ForgeStatusPR"),
+            (self.subject, "ForgeStatusPR"),
+        ];
+        let truncated = parts
+            .iter()
+            .flat_map(|(text, _)| text.chars())
+            .nth(100)
+            .is_some();
+        let mut remaining = if truncated { 99 } else { 100 };
+        let mut chunks = Vec::with_capacity(parts.len() + usize::from(truncated));
+        for (text, capture) in parts {
+            if remaining == 0 {
+                break;
+            }
+            let prefix = text.chars().take(remaining).collect::<String>();
+            if !prefix.is_empty() {
+                remaining -= prefix.chars().count();
+                chunks.push(TextChunk {
+                    text: prefix,
+                    capture: capture.into(),
+                });
+            }
+        }
+        if truncated {
+            chunks.push(TextChunk {
+                text: "…".into(),
+                capture: "ForgeStatusPR".into(),
+            });
+        }
+        chunks
+    }
+}
+
 /// Render a review heading as a full status-header row, including its trailing cells.
 pub fn title_block(identity: String, title: &str) -> Result<BufferBlock, ContractError> {
     let text = BufferText::from_rows([title])?;

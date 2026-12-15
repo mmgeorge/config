@@ -70,17 +70,13 @@ impl ReviewDocument {
                 && draft.number == Some(self.target.number),
             "stored PR draft belongs to another resource"
         );
-        ensure!(
-            (2..=3).contains(&fields.len()),
-            "stored PR field set is incomplete"
-        );
+        ensure!(fields.len() >= 2, "stored PR field set is incomplete");
         let pending = draft.review.pr_pending.clone().unwrap_or_default();
         let operation = draft
             .review
             .pr_operation
             .as_ref()
             .and_then(Option::as_deref);
-        ensure!(pending.len() <= 2, "stored PR pending field limit exceeded");
         ensure!(
             pending.is_empty()
                 || operation.is_some_and(|operation| !operation.is_empty()
@@ -91,29 +87,36 @@ impl ReviewDocument {
         for mut pending in pending {
             pending.capture.uncertain = true;
             ensure!(
-                matches!(pending.region.0.as_str(), "title" | "body" | "reviewers")
+                (matches!(pending.region.0.as_str(), "title" | "body" | "reviewers")
+                    || METADATA.contains(&pending.region.0.as_str()))
                     && capture.insert(pending.region, pending.capture).is_none(),
                 "stored PR capture region is invalid or duplicated"
             );
         }
         let mut seen = std::collections::BTreeSet::new();
+        ensure!(
+            !capture.contains_key(&RegionId("reviewers".into())) || capture.len() == 1,
+            "stored PR reviewer capture mixes separate write groups"
+        );
         for field in fields.iter().cloned() {
             ensure!(
-                matches!(field.region.0.as_str(), "title" | "body" | "reviewers")
+                (matches!(field.region.0.as_str(), "title" | "body" | "reviewers")
+                    || METADATA.contains(&field.region.0.as_str()))
                     && seen.insert(field.region.clone()),
                 "stored PR field region is invalid or duplicated"
             );
-            let observed = if field.region.0 == "reviewers" {
-                self.edits.insert(
-                    field.region.clone(),
-                    RegionRevision(0),
-                    field.baseline.clone(),
-                )?;
-                self.reviewers_loaded = true;
-                None
-            } else {
-                Some(self.edits.snapshot(&field.region)?.text.to_owned())
-            };
+            let observed =
+                if field.region.0 == "reviewers" || METADATA.contains(&field.region.0.as_str()) {
+                    self.edits.insert(
+                        field.region.clone(),
+                        RegionRevision(0),
+                        field.baseline.clone(),
+                    )?;
+                    self.reviewers_loaded |= field.region.0 == "reviewers";
+                    None
+                } else {
+                    Some(self.edits.snapshot(&field.region)?.text.to_owned())
+                };
             let pending = capture.remove(&field.region);
             ensure!(
                 !field.uncertain || pending.is_some(),

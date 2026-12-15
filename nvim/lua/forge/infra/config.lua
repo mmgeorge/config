@@ -173,6 +173,12 @@
 ---@field add_after ForgeKeymap
 ---@field delete_entry ForgeKeymap
 ---@field toggle_pin ForgeKeymap
+---@field toggle_read ForgeKeymap
+---@field mark_done ForgeKeymap
+---@field show_done ForgeKeymap
+---@field unsubscribe ForgeKeymap
+---@field browse ForgeKeymap
+---@field refresh ForgeKeymap
 ---@field archive_entry ForgeKeymap
 ---@field show_archived ForgeKeymap
 ---@field switch_scope ForgeKeymap
@@ -200,6 +206,7 @@
 ---@field close ForgeKeymap
 
 ---@class ForgeKeymapConfig
+---@field github table<string, string|string[]|false>
 ---@field diff ForgeDiffKeymapConfig
 ---@field form ForgeFormKeymapConfig
 ---@field status ForgeStatusKeymapConfig
@@ -326,6 +333,19 @@ M.defaults = {
     input_height = 3,
   },
   keymaps = {
+    github = {
+      close = "<localleader>gq",
+      browse = "<localleader>gb",
+      preview = "<localleader>gp",
+      refresh = "<localleader>gr",
+      recover = "<localleader>gR",
+      review = "<localleader>gv",
+      help = "<localleader>g?",
+      next_field = "]e",
+      previous_field = "[e",
+      toggle = "<Tab>",
+      sync = "<C-s>",
+    },
     diff = {
       toggle_visibility = "<leader>v",
       toggle_presentation = "<leader>x",
@@ -461,9 +481,15 @@ M.defaults = {
       add_after = "A",
       delete_entry = "J",
       toggle_pin = "p",
+      toggle_read = "<Space>",
+      mark_done = "a",
+      show_done = "A",
+      unsubscribe = "U",
+      browse = "b",
+      refresh = "R",
       archive_entry = "A",
       show_archived = "<C-a>",
-      switch_scope = { "<Tab>", "<C-o>" },
+      switch_scope = "<C-o>",
       help = "?",
       search = "/",
       previous = { "<Up>", "s" },
@@ -474,8 +500,8 @@ M.defaults = {
       comment_answer = "C",
       ask_option = "A",
       return_to_options = "<Esc>",
-      page_previous = { "<Left>", "[" },
-      page_next = { "<Right>", "]" },
+      page_previous = { "<S-Tab>", "<Left>", "[" },
+      page_next = { "<Tab>", "<Right>", "]" },
       scroll_previous = "<PageUp>",
       scroll_next = "<PageDown>",
       previous_value = { "<Left>", "r" },

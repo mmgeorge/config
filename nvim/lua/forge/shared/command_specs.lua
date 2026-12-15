@@ -57,7 +57,7 @@ M.specs = {
   { id = "open", label = "open", desc = "Open an item, follow a file link, or reveal diff context downward", modes = "n" },
   { id = "refresh", label = "refresh", desc = "Refresh Forge", modes = "n", views = { status = true, diff = true, review = true } },
   { id = "close", label = "close", desc = "Close Forge", modes = "n", views = { status = true, diff = true } },
-  { id = "close", label = "close", desc = "Delete a completed reference ending under the cursor or close the view", modes = "n", views = { pr = true, review = true } },
+  { id = "close", label = "close", desc = "Close pull request outside editable fields", modes = "n", views = { pr = true, review = true } },
   { id = "help", label = "help", desc = "Show help", modes = "n" },
   { id = "viewed", label = "viewed", desc = "Mark file, hunk, or selected changes as viewed", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true } },
   { id = "unviewed", label = "unviewed", desc = "Mark file, hunk, or selected changes as unviewed", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true } },
@@ -69,12 +69,25 @@ M.specs = {
   { id = "walkthrough_generate", label = "walkthrough", desc = "Ask the active session to write a review walkthrough", modes = "n", keymap = "review", views = { pr = true, review = true } },
   { id = "walkthrough_next", label = "next walkthrough", desc = "Jump to the next walkthrough comment", modes = "n", keymap = "review", views = { pr = true, review = true } },
   { id = "walkthrough_previous", label = "previous walkthrough", desc = "Jump to the previous walkthrough comment", modes = "n", keymap = "review", views = { pr = true, review = true } },
-  { id = "sync", label = "sync", desc = "Save summary or comment", modes = { "n", "i" }, keymap = "review", views = { pr = true, review = true } },
+  { id = "sync", label = "sync", desc = "Save PR fields, summary or comment", modes = { "n", "i" }, keymap = "review", views = { pr = true, review = true } },
   { id = "submit", label = "submit", desc = "Submit review to GitHub", modes = "n", keymap = "review", views = { review = true } },
 }
 
 ---@type table<string, ForgeStatusCommandSpec[]>
 M.view_specs = {
+  github = {
+    { id = "next_field", label = "next", desc = "Next editable field" },
+    { id = "previous_field", label = "previous", desc = "Previous editable field" },
+    { id = "browse", label = "browse", desc = "Browse on GitHub" },
+    { id = "preview", label = "preview", desc = "Preview description" },
+    { id = "review", label = "review", desc = "Start a review or return to Overview" },
+    { id = "refresh", label = "refresh", desc = "Refresh GitHub document" },
+    { id = "recover", label = "recover", desc = "Resolve save recovery" },
+    { id = "toggle", label = "toggle", desc = "Toggle fold" },
+    { id = "sync", label = "sync", desc = "Save issue", modes = { "n", "i" } },
+    { id = "close", label = "close", desc = "Close document" },
+    { id = "help", label = "help", desc = "Show document commands" },
+  },
   form = {
     { id = "save", label = "save", desc = "Save all form fields", modes = { "n", "i" } },
     { id = "previous_value", label = "previous value", desc = "Select the previous field value", modes = "n" },
@@ -206,6 +219,12 @@ M.view_specs = {
     { id = "add_after", label = "add after", desc = "Add after selected entry", modes = "n" },
     { id = "delete_entry", label = "delete", desc = "Delete selected entry", modes = "n" },
     { id = "toggle_pin", label = "pin", desc = "Pin or unpin selected entry", modes = "n" },
+    { id = "toggle_read", label = "read/unread", desc = "Mark read on GitHub or unread locally", modes = "n" },
+    { id = "mark_done", label = "archive", desc = "Mark done on GitHub", modes = "n" },
+    { id = "show_done", label = "archived", desc = "Switch between inbox and archived notifications", modes = "n" },
+    { id = "unsubscribe", label = "unsubscribe", desc = "Unsubscribe from this conversation", modes = "n" },
+    { id = "browse", label = "browse", desc = "Open selected entry in browser", modes = "n" },
+    { id = "refresh", label = "refresh", desc = "Refresh entries", modes = "n" },
     { id = "archive_entry", label = "archive", desc = "Archive or restore selected entry", modes = "n" },
     { id = "show_archived", label = "archived", desc = "Toggle archived entries", modes = { "n", "i" } },
     { id = "switch_scope", label = "scope", desc = "Switch picker scope", modes = { "n", "i" } },

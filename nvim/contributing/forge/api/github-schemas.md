@@ -446,17 +446,92 @@ pub struct ReviewSubmissionContext {
 }
 ```
 
+## NotificationAction
+
+Source: [notification.rs](../../../rust/forge/crates/forge-github/src/notification.rs).
+
+```rust
+/// An action requested by the user or a visible row's comment count read.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationAction {
+    /// Read the issue conversation count without changing thread state.
+    Count,
+    /// Mark the notification read.
+    Read,
+    /// Move the notification to Done.
+    Done,
+    /// Delete the conversation subscription.
+    Unsubscribe,
+}
+```
+
+## NotificationActionParams
+
+Source: [notification.rs](../../../rust/forge/crates/forge-github/src/notification.rs).
+
+```rust
+/// A notification thread ID is distinct from the issue or pull request number.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationActionParams {
+    /// Workspace for shared request admission.
+    pub directory: PathBuf,
+    /// Target repository checked before every write.
+    pub repository: GithubRepositoryId,
+    /// Canonical decimal thread ID, kept as text across the Lua boundary.
+    pub id: String,
+    /// Requested operation.
+    pub action: NotificationAction,
+    /// Subject number supplied only for the count read.
+    pub number: Option<NonZeroU64>,
+}
+```
+
+## NotificationActionResult
+
+Source: [notification.rs](../../../rust/forge/crates/forge-github/src/notification.rs).
+
+```rust
+/// Successful writes have no additional result fields.
+#[derive(Debug, Serialize)]
+pub struct NotificationActionResult {
+    /// Conversation comment count for a count request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comments: Option<u64>,
+}
+```
+
 ## NotificationReadRequest
 
 Source: [notification.rs](../../../rust/forge/crates/forge-github/src/notification.rs).
 
 ```rust
-/// One participating-notification page across every repository on a selected host.
+/// One page of notifications in the repository inbox or archive.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationReadRequest {
-    pub hostname: String,
-    pub cursor: Option<u32>,
+    /// Selected repository.
+    pub repository: GithubRepositoryId,
+    /// Select Done threads instead of the inbox.
+    pub archived: bool,
+    /// One-based REST page, starting at one when omitted.
+    pub cursor: Option<std::num::NonZeroU32>,
+}
+```
+
+## NotificationKind
+
+Source: [notification.rs](../../../rust/forge/crates/forge-github/src/notification.rs).
+
+```rust
+/// Supported picker tabs, using GitHub's spelling.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub enum NotificationKind {
+    /// A GitHub issue.
+    Issue,
+    /// A GitHub pull request.
+    PullRequest,
 }
 ```
 
@@ -465,20 +540,27 @@ pub struct NotificationReadRequest {
 Source: [notification.rs](../../../rust/forge/crates/forge-github/src/notification.rs).
 
 ```rust
-/// Captured notification identity and subject routes from one validated host response.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// A numbered issue or PR notification from the selected repository.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct NotificationRecord {
+    /// Canonical decimal thread identity.
     pub id: String,
+    /// Subject repository.
     pub repository: GithubRepositoryId,
+    /// Subject title.
     pub title: String,
-    pub kind: String,
+    /// Subject kind for picker tab selection.
+    pub kind: NotificationKind,
+    /// GitHub's read state before local overrides.
     pub unread: bool,
+    /// Reason for the notification.
     pub reason: String,
+    /// Most recent notification timestamp.
     pub updated_at: String,
-    pub subject_endpoint: Option<String>,
-    pub comment_endpoint: Option<String>,
-    pub number: Option<u64>,
-    pub browser_url: Option<String>,
+    /// Issue or PR number.
+    pub number: u64,
+    /// Validated URL for the selected subject.
+    pub browser_url: String,
 }
 ```
 
@@ -487,10 +569,14 @@ pub struct NotificationRecord {
 Source: [notification.rs](../../../rust/forge/crates/forge-github/src/notification.rs).
 
 ```rust
+/// A filtered page may be empty while further pages exist.
 #[derive(Clone, Debug, Serialize)]
 pub struct NotificationPage {
+    /// Supported notifications in remote order.
     pub record: Vec<NotificationRecord>,
+    /// Next page to request.
     pub next_cursor: Option<u32>,
+    /// Whether GitHub supplied a final page.
     pub complete: bool,
 }
 ```
@@ -923,6 +1009,7 @@ pub enum RecoveryOperation {
     IssueEdit,
     NotificationRead,
     NotificationDone,
+    NotificationUnsubscribe,
 }
 ```
 
@@ -997,12 +1084,19 @@ pub struct ReviewMutationRequest {
 
 ## ReviewMutation
 
+The `header_edit` variant carries an optional PR node ID and a list of changes.
+Each change has a field, its baseline, and the proposed text. The field is one
+of `title`, `body`, `status`, `assignees`, `labels`, `milestone`, or `base`.
+An empty value explicitly clears an optional field. The host retains these
+values for conflict detection and reconciliation. See [header.rs](../../../rust/forge/crates/forge-github/src/header.rs).
+
 Source: [review_mutation.rs](../../../rust/forge/crates/forge-github/src/review_mutation.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReviewMutation {
+    HeaderEdit { edit: crate::header::HeaderEdit },
     PullRequestCreate {
         repository_node_id: String,
         title: String,
@@ -1118,6 +1212,7 @@ pub enum ReviewMutation {
     },
     NotificationRead,
     NotificationDone,
+    NotificationUnsubscribe,
 }
 ```
 

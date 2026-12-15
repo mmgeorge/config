@@ -2,8 +2,16 @@ local M = {}
 
 ---@param state table
 ---@param window integer
-function M.mount(state, window)
+---@param background? boolean Open the ready document in a new tab without entering it.
+function M.mount(state, window, background)
   local document_buffer = state.replica.buffer
+  if background then
+    local tab = vim.api.nvim_open_tabpage(document_buffer, false, { after = #vim.api.nvim_list_tabpages() })
+    state.created_tab = tab
+    state.window = vim.api.nvim_tabpage_get_win(tab)
+    vim.wo[state.window].winfixbuf = false
+    return
+  end
   if vim.api.nvim_win_get_buf(window) ~= document_buffer then
     local created_tab
     if vim.wo[window].winfixbuf then

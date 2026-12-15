@@ -459,6 +459,11 @@ impl IssueDocumentService {
         let matching = recovery
             .as_ref()
             .filter(|record| record.capture.operation_id == operation);
+        let diagnostic = diagnostic.or_else(|| match &matching?.state {
+            RecoveryPhase::Rejected { diagnostic }
+            | RecoveryPhase::OutcomeUnknown { diagnostic } => Some(diagnostic.clone()),
+            _ => None,
+        });
         let outcome = matching
             .and_then(|record| terminal_outcome(&record.state))
             .unwrap_or_else(|| {

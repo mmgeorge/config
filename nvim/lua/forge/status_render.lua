@@ -208,23 +208,14 @@ local function context_entry(role, label, values)
   return entry({ text }, { chunk }, { kind = "context", role = role }, "context")
 end
 
-local function commit_chunks(commit, role, reference_width)
-  local padding = math.max(0, reference_width - vim.fn.strdisplaywidth(commit.reference))
-  local chunks = { { commit.oid:sub(1, 7), "ForgeStatusObjectId" }, { " ", "ForgeStatusPR" },
-    { commit.reference, role == "head" and "ForgeStatusBranch" or "ForgeStatusRemote" },
-    { string.rep(" ", padding + 1) .. commit.subject, "ForgeStatusPR" } }
-  local count = 0
-  for _, chunk in ipairs(chunks) do count = count + vim.fn.strchars(chunk[1]) end
-  if count <= 100 then return chunks end
-  local result, remaining = {}, 99
-  for _, chunk in ipairs(chunks) do
-    local text = vim.fn.strcharpart(chunk[1], 0, remaining)
-    if text ~= "" then result[#result + 1] = { text, chunk[2] } end
-    remaining = remaining - vim.fn.strchars(text)
-    if remaining == 0 then break end
+---@param commit ForgeRepoStatusReference
+---@return string[][]
+local function commit_chunks(commit)
+  local chunks = {}
+  for index, part in ipairs(commit.summary) do
+    chunks[index] = { part.text, part.capture }
   end
-  result[#result + 1] = { "…", "ForgeStatusPR" }
-  return result
+  return chunks
 end
 
 local function summary_chunks(summary, failure_text)
@@ -257,20 +248,15 @@ local function context_entries(session, context)
     collection[#collection + 1] = { id = "status:context:" .. role,
       entry = context_entry(role, label, chunks) }
   end
-  local reference_width = 0
-  for _, role in ipairs({ "head", "upstream", "push" }) do
-    local commit = optional(context[role])
-    if commit then reference_width = math.max(reference_width, vim.fn.strdisplaywidth(commit.reference)) end
-  end
   local head = optional(context.head)
-  append(leading, "head", "Head", head and commit_chunks(head, "head", reference_width)
+  append(leading, "head", "Head", head and commit_chunks(head)
     or { { (optional(context.branch) or "(detached)") .. " (no commits)", "ForgeStatusPR" } })
   for _, role in ipairs({ "upstream", "push" }) do
     local commit = optional(context[role])
     local remote = session.presentation.remote_action
     if remote and role == (remote.action == "push" and "push" or "upstream") then
       append(leading, role, role == "upstream" and "Merge" or "Push", { { remote.status, "ForgeStatusFetching" } })
-    elseif commit then append(leading, role, role == "upstream" and "Merge" or "Push", commit_chunks(commit, role, reference_width)) end
+    elseif commit then append(leading, role, role == "upstream" and "Merge" or "Push", commit_chunks(commit)) end
   end
   append(leading, "pr", "PR", M.pr_chunks(session.presentation.pr))
   local about = session.presentation.about

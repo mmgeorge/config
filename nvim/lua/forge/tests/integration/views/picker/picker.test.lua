@@ -865,6 +865,23 @@ local function tab_header(chunks)
   return vim.trim(table.concat(text)), active
 end
 
+T["picker accent matches in editor and Harness windows"] = function()
+  local picker = require("forge.views.picker")
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  local spec = field_spec(function() end)
+  local accent = tonumber(require("theme.palette").salmon:sub(2), 16)
+  for _, filetype in ipairs({ "", "ForgeHarness" }) do
+    vim.bo.filetype = filetype
+    picker.open(spec)
+    local window = picker._state_for_test().win
+    eq(vim.wo[window].winhighlight:match("ForgePickerSelected:([^,]+)"), nil)
+    local highlight = vim.api.nvim_get_hl(0, { name = "ForgePickerSelected", link = false, create = false })
+    eq(highlight.fg, accent)
+    eq(highlight.bold, true)
+    picker.close(true)
+  end
+end
+
 T["tabs_preserve_page_highlights"] = function()
   vim.o.columns, vim.o.lines = 110, 38
   local picker = setup_picker()
@@ -1826,7 +1843,84 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   eq(vim.api.nvim_buf_is_valid(preview), false)
 end
 
-local function issue_picker_editor()
+local function subject_picker(item, preview)
+  local picker = require("forge.views.picker")
+  local directory = vim.fn.getcwd()
+  picker.open({
+    owner = "github-subject-fixture", placement = "bottom", width_ratio = 1, size_ratio = 0.35,
+    page_list = { { id = "subjects", search = { start_in_normal = true },
+      option_list = { { id = "first", label = item.title }, { id = "second", label = "Another notification" } } } },
+    action_list = { { command = "select_tab", callback = function()
+      require("github.subject").open(item, directory, true)
+    end } },
+    on_change = preview and function(context) preview.select(item, context.preview_height) end,
+    on_dispose = preview and preview.close,
+  })
+  return picker
+end
+
+T["GitHub Shift Enter preserves the picker and issue preview while opening a tab"] = function()
+  local host, github, item = github_picker()
+  item.kind, item.url = "issue", "https://github.com/sample/project/issues/7"
+  stub(require("forge.text"), "attach", function() end)
+  host:defer(require("forge.rpc").markdown_source_style)
+  host:defer(github.issue_document)
+  local origin = vim.api.nvim_get_current_win()
+  local picker = subject_picker(item, require("github.picker_preview").new(origin, { origin }, vim.fn.getcwd()))
+  local snapshot = mock_client.recording("issue-preview.json")
+  local preview_request = host:take(github.issue_document)
+  snapshot.document = preview_request.spec.params.document
+  preview_request:reply(vim.deepcopy(snapshot))
+  wait_until(function() return preview_buffer("Original title") end, "issue preview did not render")
+  local window, preview = vim.api.nvim_get_current_win(), preview_buffer("Original title")
+  local navigation = picker.capture_state()
+  keymap.invoke("<S-CR>")
+  local opening = host:take(github.issue_document)
+  eq(opening.spec.params.operation, "open")
+  snapshot.document = opening.spec.params.document
+  opening:reply({ snapshot = snapshot })
+  local view = host:take(github.issue_document)
+  eq(view.spec.params.operation, "view")
+  view:reply(vim.NIL)
+  eq(vim.api.nvim_get_current_win(), window)
+  eq(picker.capture_state(), navigation)
+  eq(preview_buffer("Original title"), preview)
+  local issue = vim.api.nvim_win_get_buf(vim.api.nvim_tabpage_get_win(vim.api.nvim_list_tabpages()[2]))
+  eq(vim.bo[issue].buftype, "acwrite")
+  eq(buffer.line(issue, 1), "Original title")
+end
+
+T["GitHub delayed PR open leaves the next picker selection focused"] = function()
+  local host, github, item = github_picker()
+  stub(require("forge.text"), "attach", function() end)
+  stub(require("github.repo_cache"), "ensure_metadata", function() end)
+  stub(require("github.issue_index"), "ensure_repo", function() end)
+  local delivery = mock_client.recording("review-semantic.json").initial
+  host:respond(github.actor_get, { login = "viewer" })
+  host:respond(github.review_document_open, { document = delivery.snapshot.document, field = delivery.field })
+  host:respond(github.review_document_header_load, {})
+  host:respond(github.review_document_view_set, vim.NIL)
+  host:respond(github.review_document_close, {})
+  host:defer(github.review_document_render)
+  host:defer(github.review_document_load)
+  local picker = subject_picker(item)
+  local window = vim.api.nvim_get_current_win()
+  keymap.invoke("<S-CR>")
+  local rendering = host:take(github.review_document_render)
+  keymap.invoke("<Down>")
+  local navigation = picker.capture_state()
+  eq(navigation.selected_option_id_by_page.subjects, "second")
+  rendering:reply({ snapshot = { document = delivery.snapshot.document, revision = 0,
+    block = { delivery.snapshot.block[1] } } })
+  host:take(github.review_document_load)
+  eq(vim.api.nvim_get_current_win(), window)
+  eq(picker.capture_state(), navigation)
+  local pr = vim.api.nvim_win_get_buf(vim.api.nvim_tabpage_get_win(vim.api.nvim_list_tabpages()[2]))
+  eq(buffer.line(pr, 1), "Initial title")
+  eq(vim.bo[pr].buftype, "acwrite")
+end
+
+local function issue_picker_editor(handle)
   local host, github, item = github_picker()
   item.kind = "issue"
   stub(require("forge.text"), "attach", function() end)
@@ -1839,6 +1933,8 @@ local function issue_picker_editor()
       local snapshot = mock_client.recording("issue-preview.json")
       snapshot.document = params.document
       request:reply(params.operation == "open" and { snapshot = snapshot } or snapshot)
+    elseif handle and (params.operation == "save" or params.operation == "choices") then
+      handle(request)
     elseif params.operation == "close" then
       request:reply({ collected = true })
     else
@@ -1852,6 +1948,127 @@ local function issue_picker_editor()
   return vim.api.nvim_get_current_buf()
 end
 
+T["issue title accepts native paste and word motion"] = function()
+  local issue = issue_picker_editor()
+  vim.fn.setreg("t", " fixed", "v")
+  keymap.feed('gg$"tpb')
+  eq(buffer.line(issue, 1), "Original title fixed")
+  eq(vim.api.nvim_win_get_cursor(0), { 1, 15 })
+end
+
+T["issue title rejects a streamed multiline paste without polluting undo"] = function()
+  local issue = issue_picker_editor()
+  keymap.feed("ggA jump<Esc>")
+  eq(buffer.line(issue, 1), "Original title jump")
+  vim.api.nvim_paste(" on", false, 1)
+  vim.api.nvim_paste("\nrefresh", false, 3)
+  isolation.drain_scheduled_work()
+  eq(buffer.line(issue, 1), "Original title jump")
+  keymap.feed("u")
+  eq(buffer.line(issue, 1), "Original title")
+  keymap.feed("<C-r>")
+  eq(buffer.line(issue, 1), "Original title jump")
+end
+
+T["issue title stays on its own line when inserting and deleting"] = function()
+  local issue = issue_picker_editor()
+  local metadata = buffer.line(issue, 2)
+  keymap.feed("gg0i<BS><Up>New <Down><Esc>")
+  eq(buffer.line(issue, 1), "New Original title")
+  keymap.feed("dd")
+  eq(buffer.line(issue, 1), "")
+  eq(buffer.line(issue, 2), metadata)
+  keymap.feed("iRestored<CR>")
+  eq(buffer.line(issue, 1), "Restored")
+  eq(buffer.line(issue, 2), metadata)
+end
+
+T["issue description accepts boundary lines without changing neighboring blocks"] = function()
+  local issue = issue_picker_editor()
+  local row = assert(buffer.find_row(issue, "Description:"))
+  vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = issue })
+  local before = buffer.line(issue, row + 1)
+  keymap.feed("Ointro<Esc>jotrailer<Esc>")
+  eq(vim.api.nvim_buf_get_lines(issue, row - 1, row + 3, true), { "Description:", "intro", before, "trailer" })
+end
+
+T["cross-field visual deletion preserves the prior title and undo"] = function()
+  local issue = issue_picker_editor()
+  local metadata = buffer.line(issue, 2)
+  keymap.feed("ggA draft<Esc>")
+  keymap.feed("Vjd")
+  eq(buffer.line(issue, 1), "Original title draft")
+  eq(buffer.line(issue, 2), metadata)
+  keymap.feed("u")
+  eq(buffer.line(issue, 1), "Original title")
+end
+
+T["issue assignee confirmation holds the whole write until accepted"] = function()
+  local saves = {}
+  local issue = issue_picker_editor(function(request) saves[#saves + 1] = request end)
+  keymap.feed("ggA updated<Esc>")
+  local row = assert(buffer.find_row(issue, "@keep, @remove"))
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  keymap.feed("0C@keep, @new<Esc><C-s>")
+  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing Ctrl-s confirmation")
+  assert(buffer.find_row(0, "Assign @new"))
+  assert(buffer.find_row(0, "Unassign @remove"))
+  keymap.invoke("q")
+  eq(#saves, 0)
+  eq(vim.api.nvim_get_current_buf(), issue)
+  eq(buffer.line(issue, row), "@keep, @new")
+  vim.cmd.write()
+  wait_until(function() return vim.bo.filetype == "ForgeChoicePopup" end, "missing write confirmation")
+  keymap.invoke("y")
+  wait_until(function() return #saves == 1 end, "confirmed issue was not saved")
+  eq(#saves[1].spec.params.capture, 2)
+end
+
+T["issue write captures several fields and retains newer typing"] = function()
+  local saving
+  local issue = issue_picker_editor(function(request) saving = request end)
+  local row = assert(buffer.find_row(issue, "^bug$", { pattern = true }))
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = issue })
+  keymap.feed('A, "docs, examples"<Esc>')
+  eq(vim.api.nvim_win_get_cursor(0)[1], row)
+  keymap.invoke("]e")
+  eq(vim.api.nvim_win_get_cursor(0)[1], row + 1)
+  keymap.feed("iv2.0<Esc>")
+  eq(buffer.line(issue, row + 1), "v2.0")
+  vim.cmd.write()
+  wait_until(function() return saving end, "issue write was not dispatched")
+  local fields = saving.spec.params.capture
+  eq(#fields, 2)
+  eq({ fields[1].region, fields[1].text }, { "labels", 'bug, "docs, examples"' })
+  eq({ fields[2].region, fields[2].text }, { "milestone", "v2.0" })
+  keymap.feed("A-beta<Esc>")
+  saving:reply({ fields = fields, fresh_required = false })
+  isolation.drain_scheduled_work()
+  eq(buffer.line(issue, row + 1), "v2.0-beta")
+  eq(vim.bo[issue].modified, true)
+end
+
+T["issue label completion quotes commas and drops a stale selection"] = function()
+  local pending
+  local issue = issue_picker_editor(function(request) pending = request end)
+  local row = assert(buffer.find_row(issue, "^bug$", { pattern = true }))
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  local source = require("github.field_completion").new()
+  local context, result = { bufnr = issue }
+  source:get_completions(context, function(value) result = value end)
+  wait_until(function() return pending end, "label completion did not load")
+  pending:reply({ "docs, examples" })
+  wait_until(function() return result end, "missing label choices")
+  eq(result.items[1].textEdit.newText, '"docs, examples"')
+  vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+  local applied = false
+  source:execute(context, result.items[1], function() end, function() applied = true end)
+  eq(applied, false)
+  eq(buffer.line(issue, row + 1), "")
+end
+
 T["issue picker opens and closes a dedicated tab from a pinned window"] = function()
   local window, origin = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
   vim.wo[window].winfixbuf = true
@@ -1859,9 +2076,8 @@ T["issue picker opens and closes a dedicated tab from a pinned window"] = functi
   eq(vim.api.nvim_win_get_buf(window), origin)
   eq(vim.wo[window].winfixbuf, true)
   eq(#vim.api.nvim_list_tabpages(), 2)
-  vim.bo[issue].modifiable = true
-  vim.api.nvim_buf_set_lines(issue, 0, 1, false, { "Local draft" })
-  keymap.invoke("q")
+  keymap.feed("gg0CLocal draft<Esc>")
+  keymap.invoke("<localleader>gq")
   eq(vim.api.nvim_get_current_win(), window)
   eq(#vim.api.nvim_list_tabpages(), 1)
   require("github.pickers").issues("sample/project 7")
@@ -1874,7 +2090,7 @@ T["issue picker buffer round trips through the URI used by Harper"] = function()
   local issue = issue_picker_editor()
   eq(vim.uri_to_bufnr(vim.uri_from_bufnr(issue)), issue)
   eq(vim.bo[issue].modified, false)
-  keymap.invoke("q")
+  keymap.invoke("<localleader>gq")
   wait_until(function() return not vim.api.nvim_buf_is_valid(issue) end, "issue did not close")
 end
 
@@ -1899,7 +2115,7 @@ T["GitHub issue picker rejects a stale document after changing selection"] = fun
   snapshot.document = later.spec.params.document
   later:reply(snapshot)
   earlier:fail("Stale issue document")
-  isolation.drain_scheduled_work()
+  wait_until(function() return preview_buffer("Original title") end, "selected issue preview did not render")
   local preview = preview_buffer("Original title")
   eq(buffer.find_row(preview, "Comments (1):") ~= nil, true)
   eq(buffer.find_row(preview, "reviewer September 8, 2026  See the") ~= nil, true)

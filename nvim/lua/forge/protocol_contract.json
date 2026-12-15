@@ -492,7 +492,7 @@
       "admission": "ordinary",
       "recovery": "service"
     },
-    "github.notification.document": {
+    "github.notification.action": {
       "session_context": "none",
       "readiness": "host",
       "admission": "ordinary",
