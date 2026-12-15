@@ -110,6 +110,8 @@ use a hash of the canonical path. Successful removal clears both markers.
 checkout. The picker opens a non-focusable float immediately and displays a
 loading message until the first snapshot arrives. After delivery the preview
 closes the host document and uses `status_render` with the row's PR presentation.
+The preview renders the Status winbar at the float's width. The picker keeps
+keyboard focus and owns the active mappings.
 It keeps the last completed snapshot visible while preparing the next buffer,
 then swaps buffers in the same float. It skips intermediate selections while a
 read is pending. Empty results and picker disposal clear the preview.

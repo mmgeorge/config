@@ -36,6 +36,11 @@ function M.new(origin, alive)
     replica = nil
   end
 
+  local function resize_status()
+    vim.wo[window].winbar = require("forge.document_commands").status_preview_winbar(geometry.width)
+    render.resize(view.session, window)
+  end
+
   local function replace_buffer(buffer)
     local previous = view
     if previous then input.close(previous) end
@@ -59,6 +64,7 @@ function M.new(origin, alive)
     vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { message })
     vim.bo[buffer].modifiable = false
     replace_buffer(buffer)
+    vim.wo[window].winbar = ""
   end
 
   function preview.close()
@@ -96,7 +102,7 @@ function M.new(origin, alive)
       preview.update_pr(entry)
       replace_buffer(current.buffer)
       view = input.open(current, window, { margin = 0 })
-      render.resize(current, window)
+      resize_status()
     end)
   end
 
@@ -140,7 +146,7 @@ function M.new(origin, alive)
     elseif not vim.deep_equal(geometry, next_geometry) then
       geometry = next_geometry
       vim.api.nvim_win_set_config(window, geometry)
-      if view then render.resize(view.session, window) end
+      if view then resize_status() end
     end
     if selected == entry then return end
     discard_pending()

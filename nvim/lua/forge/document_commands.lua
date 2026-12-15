@@ -246,6 +246,31 @@ function M.attach_selection(session, options)
   return owner
 end
 
+---@param view string
+---@param bindings? ForgeCommandBinding[] Installed bindings, omitted for a read-only preview.
+local function command_hints(view, bindings)
+  local bound = {}
+  for _, binding in ipairs(bindings or {}) do bound[binding.spec.id] = binding.keys[1] end
+  local hints = {}
+  for _, id in ipairs(specs.hint_command_ids_by_view[view] or {}) do
+    local spec = specs.by_id[id]
+    if spec and spec.pinned then
+      local key = bound[id]
+      if not bindings then key = keymaps.view_keys_for(spec.keymap or "status", id)[1] end
+      if key then hints[#hints + 1] = { id = id, key = key, label = spec.label } end
+    end
+  end
+  return hints
+end
+
+---@param width integer
+---@return string
+function M.status_preview_winbar(width)
+  local hints = command_hints("status")
+  if #hints == 0 then return "" end
+  return keymaps.render_hintbar(hints, width, { title = "Status", narrow_title = "Status" })
+end
+
 function M.attach(session, options)
   local normalize_gutter = options.view == "diff" or options.view == "status"
   local handler = vim.tbl_extend("force", {
@@ -350,15 +375,7 @@ function M.attach(session, options)
       end
     end
   end
-  local hint = {}
-  for _, id in ipairs(specs.hint_command_ids_by_view[options.view] or {}) do
-    for _, binding in ipairs(owner.binding) do
-      if binding.spec.id == id and binding.spec.pinned then
-        hint[#hint + 1] = { id = id, key = binding.keys[1], label = binding.spec.label }
-        break
-      end
-    end
-  end
+  local hint = command_hints(options.view, owner.binding)
   function owner.release_window(window)
     local previous = owner.window[window]
     if previous and vim.api.nvim_win_is_valid(window) and vim.wo[window].winbar == previous.value then

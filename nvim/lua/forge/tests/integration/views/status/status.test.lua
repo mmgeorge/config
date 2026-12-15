@@ -37,6 +37,7 @@ T["ok_opens_status_from_an_editor_buffer"] = function()
   eq(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":t"), "Status")
   local winbar = vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true }).str
   eq(winbar:match("^%S+"), "Status")
+  eq(require("forge.document_commands").status_preview_winbar(vim.api.nvim_win_get_width(0)), vim.wo.winbar)
 end
 
 T["open_places_cursor_on_first_staged_or_unstaged_heading"] = function()
@@ -2719,6 +2720,7 @@ T["worktree preview follows selection and releases late Status documents"] = fun
   flow.open()
   local window = assert(worktree_preview_window())
   local loading = vim.api.nvim_win_get_buf(window)
+  eq(vim.wo[window].winbar, "")
   eq(buffer.find_row(loading, "Loading worktree status") ~= nil, true)
   local first = flow.preview()
   eq(first.spec.params.workspace, flow.repository.checkouts[1].path)
@@ -2735,6 +2737,9 @@ T["worktree preview follows selection and releases late Status documents"] = fun
   local preview = vim.api.nvim_win_get_buf(window)
   eq(buffer.find_row(preview, "Unstaged changes (1)") ~= nil, true)
   eq(buffer.find_row(preview, "selected.txt") ~= nil, true)
+  local winbar = vim.api.nvim_eval_statusline(vim.wo[window].winbar, { winid = window, use_winbar = true }).str
+  eq(winbar:match("^%S+"), "Status")
+  eq(winbar:find("help", 1, true) ~= nil, true)
   eq(vim.bo[preview].modifiable, false)
   eq(vim.api.nvim_get_current_win(), flow.active.win)
   eq(vim.api.nvim_win_get_config(window).focusable, false)
