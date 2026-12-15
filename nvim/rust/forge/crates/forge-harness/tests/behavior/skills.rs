@@ -13,6 +13,23 @@ use forge_harness::{
 };
 use std::path::Path;
 
+/// Reject ambiguous targets even when the bundles have distinct directories.
+#[test]
+fn resource_selection_rejects_same_scope_duplicates() -> Result<()> {
+    let harness = Harness::in_memory()
+        .skill_document("first", "---\nname: inspect\n---\nFirst.")
+        .skill_document("second", "---\nname: inspect\n---\nSecond.")
+        .build()?;
+    let catalog = forge_test::provider::catalog();
+    let descriptor = catalog.descriptor(&catalog.select("codex")?)?;
+    let error = harness
+        .session(&descriptor)
+        .err()
+        .context("expected conflict")?;
+    assert!(error.to_string().contains("enabled in both"), "{error}");
+    Ok(())
+}
+
 #[test]
 fn resource_selection_applies_targets_and_disabled_bundles_before_expansion() -> Result<()> {
     let harness = Harness::in_memory()

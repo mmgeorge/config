@@ -54,6 +54,9 @@ pub enum HostEvent {
         binding_id: forge_provider_api::BindingId,
         manifest: forge_provider_api::CapabilityManifest,
         history: Option<forge_provider_api::ProviderSessionId>,
+        /// Carry warnings from the selection this binding actually accepted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skill_overrides: Vec<String>,
     },
     /// Report a host failure independently of native turn completion.
     Failure {

@@ -754,6 +754,24 @@ impl HarnessBroker {
         settings.confirm_application(&self.session.id, operation, revision, effective)
     }
 
+    /// Present a resource selection warning on the root binding.
+    pub(super) fn resource_warning(&self, message: String) -> SessionUpdate {
+        SessionUpdate::Diagnostic {
+            diagnostic: super::publication::DiagnosticView {
+                kind: forge_provider_api::ProviderFailureKind::Unknown,
+                message: forge_provider_api::SanitizedMessage::new(message)
+                    .expect("host diagnostic is nonempty"),
+                severity: super::publication::DiagnosticSeverity::Warning,
+                scope: crate::provider::EventScope::Binding {
+                    thread_id: forge_provider_api::ThreadId::from(
+                        crate::provider::ThreadOwner::root(&self.session.id),
+                    ),
+                },
+                native_scope: forge_provider_api::WarningScope::Provider,
+            },
+        }
+    }
+
     /// Stage diagnostics for unavailable MCP resources in their original order.
     pub(crate) fn prepare_configuration_mcp_notices(
         &mut self,
@@ -764,24 +782,9 @@ impl HarnessBroker {
             if self.mcp_notice.get(id) == Some(message) {
                 continue;
             }
-            deliveries.push(
-                self.prepare_provider_delivery(AppliedProviderEvent::Update(
-                    SessionUpdate::Diagnostic {
-                        diagnostic: super::publication::DiagnosticView {
-                            kind: forge_provider_api::ProviderFailureKind::Unknown,
-                            message: forge_provider_api::SanitizedMessage::new(message.clone())
-                                .expect("host diagnostic is nonempty"),
-                            severity: super::publication::DiagnosticSeverity::Warning,
-                            scope: crate::provider::EventScope::Binding {
-                                thread_id: forge_provider_api::ThreadId::from(
-                                    crate::provider::ThreadOwner::root(&self.session.id),
-                                ),
-                            },
-                            native_scope: forge_provider_api::WarningScope::Provider,
-                        },
-                    },
-                ))?,
-            );
+            deliveries.push(self.prepare_provider_delivery(AppliedProviderEvent::Update(
+                self.resource_warning(message.clone()),
+            ))?);
         }
         Ok(ConfigurationMcpNotices {
             deliveries,

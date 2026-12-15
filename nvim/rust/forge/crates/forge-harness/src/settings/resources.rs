@@ -10,8 +10,10 @@ use std::path::Path;
 /// Resolves one provider's shared catalog while retaining credentials only in launch payloads.
 #[derive(Default)]
 pub(crate) struct SessionResources {
-    /// Contains every applicable skill with its requested enabled state.
+    /// Contains every applicable skill with its effective enabled state.
     pub(crate) skill: Vec<SkillDefinition>,
+    /// Explain which workspace sources displaced enabled global skills.
+    pub(crate) skill_overrides: Vec<String>,
     /// Contains only the canonical sources to bind into a provider profile.
     pub(crate) selected_skill: Vec<SkillResource>,
     /// Contains every applicable server with credential failures isolated to its row.
@@ -63,7 +65,7 @@ impl SessionResources {
         };
         let catalog = store.catalog(scope.workspace, scope.session_id, provider)?;
         let settings = selection.unwrap_or(&catalog.settings.desired);
-        let (skill, selected_skill) = select_skills(catalog.skill, settings, target)?;
+        let skills = select_skills(catalog.skill, settings, target)?;
         let mut mcp = Vec::new();
         let mut launch = Vec::new();
         let mut launch_notice = std::collections::HashMap::new();
@@ -146,42 +148,65 @@ impl SessionResources {
             });
         }
         Ok(Self {
-            skill,
-            selected_skill,
             mcp,
             launch,
             launch_notice,
             copilot_instruction_exclusions,
+            ..skills
         })
     }
 }
 
+/// Resolve each scope independently so an override cannot hide a same-scope conflict.
 pub(crate) fn select_skills(
-    definitions: Vec<SkillResource>,
+    mut definitions: Vec<SkillResource>,
     settings: &super::PortableSettings,
     target: &str,
-) -> Result<(Vec<SkillDefinition>, Vec<SkillResource>)> {
-    let mut selected_skill = Vec::new();
-    let mut skill = Vec::new();
-    let mut selected_name = HashMap::new();
-    for definition in definitions {
-        if !ResourceCatalog::supports_target(&definition.targets, target) {
+) -> Result<SessionResources> {
+    use crate::provider::ResourceScope;
+    definitions.retain(|entry| ResourceCatalog::supports_target(&entry.targets, target));
+    let requested = |entry: &SkillResource| settings.skill.get(&entry.id) != Some(&false);
+    let mut workspace = HashMap::new();
+    let mut global = HashMap::new();
+    for definition in &definitions {
+        if !requested(definition) {
             continue;
         }
-        let enabled = settings.skill.get(&definition.id) != Some(&false);
-        if enabled {
-            if let Some(first) =
-                selected_name.insert(definition.name.clone(), definition.source.clone())
-            {
+        let scope = match definition.scope {
+            Some(ResourceScope::Workspace) => &mut workspace,
+            Some(ResourceScope::Global) | None => &mut global,
+        };
+        if let Some(first) = scope.insert(definition.name.clone(), definition.source.clone()) {
+            return Err(
+                resource_collision("Skill", &definition.name, &first, &definition.source).into(),
+            );
+        }
+    }
+
+    let mut resources = SessionResources::default();
+    for definition in definitions {
+        let mut enabled = requested(&definition);
+        if enabled
+            && definition.scope != Some(ResourceScope::Workspace)
+            && let Some(local) = workspace.get(&definition.name)
+        {
+            if definition.scope.is_none() {
                 return Err(resource_collision(
                     "Skill",
                     &definition.name,
-                    &first,
+                    local,
                     &definition.source,
                 )
                 .into());
             }
-            selected_skill.push(definition.clone());
+            resources.skill_overrides.push(format!(
+                "Workspace skill {:?} at \"{local}\" overrides the global skill at \"{}\".",
+                definition.name, definition.source
+            ));
+            enabled = false;
+        }
+        if enabled {
+            resources.selected_skill.push(definition.clone());
         }
         let source = if definition.id.starts_with("memory:") {
             "memory"
@@ -190,7 +215,7 @@ pub(crate) fn select_skills(
         } else {
             "rulesync"
         };
-        skill.push(SkillDefinition {
+        resources.skill.push(SkillDefinition {
             scope: definition.scope,
             resource_id: Some(definition.id),
             name: definition.name,
@@ -202,7 +227,7 @@ pub(crate) fn select_skills(
             argument_hint: None,
         });
     }
-    Ok((skill, selected_skill))
+    Ok(resources)
 }
 
 /// Explain a conflicting selection without exposing either definition's contents.

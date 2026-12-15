@@ -204,12 +204,15 @@ impl Harness {
             .resource_target
             .as_deref()
             .context("this destination has no shared skill catalog")?;
-        let (skills, selected) = select_skills(self.skills.clone(), &self.settings, target)?;
-        let access =
-            SkillAccess::from_files(self.permissions.workspace(), &selected, self.files.clone())?;
+        let resources = select_skills(self.skills.clone(), &self.settings, target)?;
+        let access = SkillAccess::from_files(
+            self.permissions.workspace(),
+            &resources.selected_skill,
+            self.files.clone(),
+        )?;
         Ok(ResourceSession {
             harness: self,
-            skills,
+            skills: resources.skill,
             access,
             target: target.to_owned(),
         })

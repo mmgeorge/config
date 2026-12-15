@@ -697,8 +697,12 @@ impl ProviderBridge {
                         self.binding_collection.clone(),
                     )
                     .await?;
-                let resources = self.retains_resource_snapshot().then_some(resources);
-                Ok::<_, ProviderError>(self.install_session(&owner, &session, opened, resources))
+                Ok::<_, ProviderError>(self.install_session(
+                    &owner,
+                    &session,
+                    opened,
+                    Some(resources),
+                ))
             })
             .await?;
         if self.binding_collection.ambiguous(&initialized.binding.id) {
@@ -793,6 +797,9 @@ impl ProviderBridge {
                     binding_id: binding.id.clone(),
                     manifest: capabilities,
                     history: binding.provider_session_id.clone(),
+                    skill_overrides: resources
+                        .as_ref()
+                        .map_or_else(Vec::new, |resources| resources.skill_overrides.clone()),
                 },
             })));
         let registrations = events.registrations();
@@ -815,7 +822,7 @@ impl ProviderBridge {
         ));
         BoundSession {
             binding,
-            resources,
+            resources: resources.filter(|_| self.retains_resource_snapshot()),
             rejected_events: None,
             registrations,
             relay: Mutex::new(Some(relay)),
@@ -1754,30 +1761,31 @@ impl ProviderBridge {
             bound.resources.as_ref(),
             descriptor.capability.integration.resource_target.as_deref(),
         ) {
-            (Some(resources), _) => resources.selection(),
-            (None, Some(target)) => crate::settings::SessionResources::load_with_selection(
-                self.providers,
-                &self.root,
-                (&desired).into(),
-                descriptor.kind.as_str(),
-                target,
-                Some(selection),
-            )
-            .map_err(|error| {
-                failure_with_source(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Rejected,
-                    error,
+            (Some(resources), _) => resources.clone(),
+            (None, Some(target)) => Arc::new(
+                crate::settings::SessionResources::load_with_selection(
+                    self.providers,
+                    &self.root,
+                    (&desired).into(),
+                    descriptor.kind.as_str(),
+                    target,
+                    Some(selection),
                 )
-            })?
-            .selection(),
+                .map_err(|error| {
+                    failure_with_source(
+                        ProviderOperation::ThreadConfigure,
+                        ProviderFailureKind::Rejected,
+                        error,
+                    )
+                })?,
+            ),
             (None, None) => Default::default(),
         };
         let configuration = forge_provider_api::SessionConfiguration {
             model: model_selection(&desired),
             access: desired.access.clone(),
             approval: desired.approval_mode,
-            resources,
+            resources: resources.selection(),
         };
         let configured = super::operation::observe(
             &self.core_events,
@@ -1835,6 +1843,7 @@ impl ProviderBridge {
                     binding_id: bound.binding.id.clone(),
                     manifest: configured.capabilities.clone(),
                     history: None,
+                    skill_overrides: resources.skill_overrides.clone(),
                 },
             })))
             .map_err(|error| {

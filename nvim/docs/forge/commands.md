@@ -843,6 +843,12 @@ Type `$` anywhere in the composer to complete an enabled, user-invocable skill.
 Forge sends a `$skill` at the start of the prompt as a structured skill invocation.
 An inline `$skill` travels as prompt text.
 
+When an enabled workspace skill and an enabled global skill share a name,
+Forge uses the workspace skill and warns once per session with both paths.
+Disable the workspace skill in `/skills` to use the global one. Forge leaves
+both files and the global preference unchanged. Two enabled definitions in
+the same scope still block startup for providers that match both definitions.
+
 Use `/report bug [description]` or `/report feat [description]` in the main
 Harness composer to ask the agent to draft a report about Forge. The agent uses
 the current conversation and any description you supply. Its `report_create` call

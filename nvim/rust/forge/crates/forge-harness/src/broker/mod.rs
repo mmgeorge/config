@@ -2492,6 +2492,7 @@ pub struct HarnessBroker {
     child_execution_by_agent:
         HashMap<String, Arc<crate::provider::session_execution::SessionExecutionRegistry>>,
     mcp_notice: HashMap<String, String>,
+    reported_skill_overrides: HashSet<String>,
     resource_selection: configuration::ResourceSelection,
     new_session_model_verified: bool,
     session_tools_enabled: bool,
@@ -3179,6 +3180,7 @@ impl HarnessBroker {
             child_provider_by_agent: HashMap::new(),
             child_execution_by_agent: HashMap::new(),
             mcp_notice: HashMap::new(),
+            reported_skill_overrides: HashSet::new(),
             resource_selection: configuration::ResourceSelection::from(&shared.desired),
             new_session_model_verified,
             session_tools_enabled: shared.desired.session_tools.unwrap_or(true),
@@ -8962,14 +8964,16 @@ impl HarnessBroker {
                     binding_id,
                     manifest,
                     history,
+                    skill_overrides,
                 } => {
-                    self.apply_negotiated_capabilities(
+                    let warning = self.apply_negotiated_capabilities(
                         scope,
                         binding_id,
                         manifest,
                         history.as_ref(),
+                        skill_overrides,
                     )?;
-                    Ok(AppliedProviderEvent::None)
+                    Ok(warning.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update))
                 }
                 HostEvent::DirectoryAccessGranted(grant) => Ok(AppliedProviderEvent::Update(
                     self.apply_directory_access(vec![grant.grant.clone()])?,
@@ -9073,7 +9077,8 @@ impl HarnessBroker {
         binding_id: &forge_provider_api::BindingId,
         manifest: &forge_provider_api::CapabilityManifest,
         history: Option<&forge_provider_api::ProviderSessionId>,
-    ) -> Result<()> {
+        skill_overrides: &[String],
+    ) -> Result<Option<SessionUpdate>> {
         if scope.owner() == crate::provider::ThreadOwner::root(&self.session.id)
             && self
                 .provider
@@ -9089,8 +9094,16 @@ impl HarnessBroker {
             {
                 self.retain_session_identity(&scope.owner(), history)?;
             }
+            let warnings = skill_overrides
+                .iter()
+                .filter(|message| self.reported_skill_overrides.insert((*message).clone()))
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if !warnings.is_empty() {
+                return Ok(Some(self.resource_warning(warnings.join("\n"))));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Apply an ordered negotiated snapshot before later input or configuration admission.
@@ -11883,11 +11896,26 @@ impl HarnessBroker {
                     binding_id,
                     manifest,
                     history,
+                    skill_overrides,
                 },
         } = &observation
         {
-            self.apply_negotiated_capabilities(scope, binding_id, manifest, history.as_ref())?;
-            return Ok(Vec::new());
+            let warning = self.apply_negotiated_capabilities(
+                scope,
+                binding_id,
+                manifest,
+                history.as_ref(),
+                skill_overrides,
+            )?;
+            return warning
+                .into_iter()
+                .map(|update| {
+                    self.event(
+                        forge_protocol::contract::SessionEventName::ProviderEvent,
+                        &update,
+                    )
+                })
+                .collect();
         }
         let now_ms = observation.observed_at_ms(self.clock.now_ms());
         if let HarnessEvent::Native { scope, event, .. } = &observation

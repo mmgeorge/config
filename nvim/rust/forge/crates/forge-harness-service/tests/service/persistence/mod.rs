@@ -62,6 +62,63 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
     test.shutdown().await
 }
 
+/// Bind only the workspace source and report both paths in the startup warning.
+#[tokio::test]
+async fn workspace_skill_overrides_global_at_provider_open() -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Notice {
+        text: String,
+        data: Option<Details>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Details {
+        severity: String,
+    }
+    let catalog = forge_test::provider::catalog();
+    for registration in catalog
+        .descriptors()
+        .into_iter()
+        .filter(|entry| entry.selectable)
+    {
+        let root = tempfile::tempdir()?;
+        let global = root
+            .path()
+            .join("rulesync-global")
+            .join(".rulesync")
+            .join("skills")
+            .join("global");
+        std::fs::create_dir_all(&global)?;
+        std::fs::write(global.join("SKILL.md"), "---\nname: shared\n---\nGlobal")?;
+        let (mut client, _, mut opening) = resource_session(&root, &registration.id).await?;
+        let notice = client
+            .wait_for_event::<Notice>(|name, notice| {
+                name == "provider_event" && notice.text.contains("shared")
+            })
+            .await?;
+        let warning = notice.text;
+        assert_eq!(
+            notice.data.context("missing warning details")?.severity,
+            "warning"
+        );
+        assert!(warning.contains("overrides"), "{warning}");
+        let local = root.path().join(".rulesync").join("skills").join("shared");
+        for path in [global, local] {
+            let path = path.join("SKILL.md");
+            assert!(warning.contains(path.to_str().unwrap()), "{warning}");
+        }
+        let launch = opening.try_recv().context("missing resource selection")?;
+        let mut enabled = launch.skills.iter().filter(|skill| skill.enabled);
+        assert_eq!(enabled.next().unwrap().description, "Shared fixture");
+        assert!(enabled.next().is_none());
+        client
+            .service
+            .sessions
+            .shutdown(Duration::from_secs(2))
+            .await?;
+    }
+    Ok(())
+}
+
 /// The service sends credentials to the adapter while showing only sanitized resource status.
 #[tokio::test]
 async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_private() -> Result<()> {
@@ -73,7 +130,8 @@ async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_priva
         .filter(|entry| entry.selectable)
     {
         let root = tempfile::tempdir()?;
-        let (mut client, session, launch) = resource_session(&root, &registration.id).await?;
+        let (mut client, session, mut opening) = resource_session(&root, &registration.id).await?;
+        let launch = opening.recv().await.context("missing resource selection")?;
         assert!(
             launch
                 .skills
@@ -115,7 +173,8 @@ async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_priva
 async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Result<()> {
     let root = tempfile::tempdir()?;
     let id = forge_test::provider::catalog().select("antigravity")?;
-    let (mut client, session, launch) = resource_session(&root, &id).await?;
+    let (mut client, session, mut opening) = resource_session(&root, &id).await?;
+    let launch = opening.recv().await.context("missing resource selection")?;
     assert!(launch.mcp.iter().any(|server| server.name == "supported"));
     assert!(!launch.mcp.iter().any(|server| server.name == "legacy"));
     // This adapter freezes its resources at open. Rejected edits must not
@@ -237,7 +296,7 @@ async fn resource_session(
 ) -> Result<(
     Client,
     String,
-    forge_provider_api::session::ResourceSelection,
+    tokio::sync::mpsc::UnboundedReceiver<forge_provider_api::session::ResourceSelection>,
 )> {
     use forge_test::provider::EventFixtureProvider;
     let providers = crate::MockProvider::default();
@@ -283,8 +342,9 @@ async fn resource_session(
     std::fs::write(rules.join("mcp.json"), serde_json::to_vec(&config)?)?;
     forge_test::checks::empty_config(root)?;
     let mut options = initialize(root)?;
+    options.config_dir = Some(root.path().to_str().context("invalid config path")?.into());
     options.provider.kind = id.clone();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
     let native = EventFixtureProvider::new(catalog.descriptor(id)?, |_, _, _, _| async {
         Err(forge_provider_api::ProviderError::Cancelled)
     })
@@ -296,11 +356,7 @@ async fn resource_session(
     let host = crate::service_with(&providers);
     let client = Client::new(&host);
     let (session, _) = client.open_with(options).await?;
-    let launch = received
-        .recv()
-        .await
-        .context("missing resource selection")?;
-    Ok((client, session, launch))
+    Ok((client, session, received))
 }
 
 #[tokio::test]

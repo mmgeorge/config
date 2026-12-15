@@ -360,6 +360,14 @@ declares `Restart`:
   configures the binding. Claude declares skill and MCP changes as `Restart`,
   because the CLI restarts to load them.
 
+Harness filters skills by provider target and saved preferences before resolving
+names. Each scope must have at most one enabled source per name. A workspace
+source takes precedence over a global source. Only the winner grants file access
+and enters the provider profile. The catalog retains both rows and shows their
+effective state without writing back the override. The bridge carries override
+warnings with the accepted open or configuration manifest. The broker reports
+each source pair once per live session, ignoring child and retired bindings.
+
 A command waits until the provider starts the turn it dispatched before it can
 stop that turn (`DispatchStage`). Only output of that invocation counts as a
 start: a replayed or continued turn inherits its exchange's earlier output, and
