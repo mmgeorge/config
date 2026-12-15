@@ -160,6 +160,14 @@ name and source line numbers, keeps any existing draft, and leaves the prompt
 unsent. Buffer-local ForgeStatus, timeline, and Plan Review bindings keep their
 own behavior. Activate a session first if none is active.
 
+Drag to select text in an editor buffer or a Harness timeline. Release the mouse
+to show a small menu above the selection, or below it near the top of the screen.
+**Quote** does the same as `A`. **Explain** immediately asks about the selection
+in a new `/btw` aside and leaves the original draft intact. The menu uses the
+timeline's own session or, in an editor buffer, the active session. Explain
+appears only when that session supports forks. Press Escape or click elsewhere
+to dismiss the menu. Keyboard selections keep their usual behavior.
+
 Run `:ForgeInline [request]` to ask the agent to edit the file, or
 `:ForgeAsk [question]` to ask about the code. Omit the argument to type it into
 an input prompt. With a cursor, Forge sends the file path, line, byte column,

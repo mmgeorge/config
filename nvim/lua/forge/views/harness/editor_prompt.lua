@@ -95,6 +95,24 @@ local function selection_fence(buffer, workspace, lines, first_line)
     first_line = first_line, lines = lines })
 end
 
+---Capture editor text and its source before changing focus or leaving Visual mode.
+---@param buffer integer
+---@return string[] lines
+---@return string[] source
+---@return integer? first_line
+function M.selection(buffer)
+  local name = vim.api.nvim_buf_get_name(buffer)
+  local label = name ~= "" and name or ("[Unnamed buffer %d]"):format(buffer)
+  local location, lines, first_line = excerpt(buffer)
+  local source = {
+    (vim.bo[buffer].buftype == "" and name ~= "" and "File: " or "Buffer: ") .. label,
+    "Location: " .. location,
+  }
+  if vim.bo[buffer].modified then source[#source + 1] = "The editor excerpt includes unsaved changes." end
+  source[#source + 1] = ""
+  return lines, source, first_line
+end
+
 ---Append the characterwise or linewise selection to the active session without submitting it.
 function M.prefill()
   local mode = vim.fn.mode()
@@ -108,15 +126,7 @@ function M.prefill()
     notifications.warn("Activate a Harness session before quoting editor text.", "ForgeHarness")
     return
   end
-  local name = vim.api.nvim_buf_get_name(buffer)
-  local label = name ~= "" and name or ("[Unnamed buffer %d]"):format(buffer)
-  local location, lines, first_line = excerpt(buffer)
-  local source = {
-    (vim.bo[buffer].buftype == "" and name ~= "" and "File: " or "Buffer: ") .. label,
-    "Location: " .. location,
-  }
-  if vim.bo[buffer].modified then source[#source + 1] = "The editor excerpt includes unsaved changes." end
-  source[#source + 1] = ""
+  local lines, source, first_line = M.selection(buffer)
   vim.cmd("normal! " .. vim.keycode("<Esc>"))
   require("forge.views.harness").open_active(function(state)
     local composer, window = state.composer_buf, state.composer_win

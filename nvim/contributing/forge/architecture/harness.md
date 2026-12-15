@@ -1006,6 +1006,13 @@ The global `A` launcher captures the editor excerpt before navigating to the
 active session. It shares the timeline's draft append path, which adds a quote
 after the existing composer text without submitting or changing attached paths. Buffer-local view mappings take precedence.
 
+`selection_menu.lua` observes mouse drags and opens a nonfocusable float after
+Neovim finishes the selection. It tracks button clicks by screen position and
+checks the source window, Visual endpoints and destination session again before
+dispatch. Quote shares the editor and transcript `A` handlers. Explain builds
+an independent aside draft from the same editor excerpt or transcript source
+rows and calls `controller.fork_session` without taking the composer draft.
+
 Harness `@` completion walks the prompt's workspace once per Blink completion
 context. The source runs `fd` or `fdfind` asynchronously and reads NUL-separated
 paths through a stdout pipe. It gathers hidden paths and empty directories and

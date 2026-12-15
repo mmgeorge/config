@@ -3837,7 +3837,7 @@ function M.present_held_prompts()
   if #(state.approval or {}) > 0 then vim.schedule(function() M.present_approval(false, state) end) end
 end
 
-local function ask_about_selection()
+function M.quote_selection()
   local state = harness_state()
   local buffer, window = state.composer_buf, state.composer_win
   if vim.api.nvim_get_current_buf() ~= state.transcript_buf then return end
@@ -3859,7 +3859,7 @@ end
 ---@return ForgeViewCommandSet
 function M.command_set(pane)
   local set = command_set.new()
-  command_set.register(set, "ask", ask_about_selection)
+  command_set.register(set, "ask", M.quote_selection)
   command_set.register(set, "visual_line_with_gutter", function()
     local state = harness_state()
     local presentation = state.presentation
