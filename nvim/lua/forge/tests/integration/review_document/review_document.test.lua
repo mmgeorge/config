@@ -5,6 +5,7 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
@@ -144,6 +145,23 @@ T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
   eq(review.open(options), state)
   expect_open()
   wait_until(function() return state.view_ready and not state.revalidating end, "retained review did not reopen", { errors = errors })
+end
+
+T["a replaced host cannot publish a pending PR open"] = function()
+  local github = require("forge.rpc").github
+  local host = mock_client.new()
+  host:defer(github.review_document_open)
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  local origin = vim.api.nvim_get_current_buf()
+  require("forge.review_document").open({ directory = vim.fn.getcwd(), number = 7,
+    repository = { hostname = "github.example", owner = "owner", name = "project" } })
+  host:take(github.review_document_open):reply({ document = "retired-review", field = {} })
+  host:disconnect()
+  host:reconnect()
+  isolation.drain_scheduled_work()
+  eq(vim.api.nvim_get_current_buf(), origin)
+  host:expect_no_request(github.review_document_header_load)
+  eq(#errors, 1)
 end
 
 local function replay_diff_controls(recording, expanded_text, commit)

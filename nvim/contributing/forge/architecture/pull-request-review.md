@@ -31,6 +31,8 @@ Rust uses the shared Markdown renderer for read-only descriptions, conversation 
 
 Opening a PR keeps the current buffer until the title, metadata, and description are ready. If the invoking window pins its buffer, Lua opens or focuses a dedicated review tab without changing the pin or replacing that buffer. Closing the review closes its dedicated tab if no other windows share it. Files, checks, conversation, and commits load concurrently after the first display, and a failed section shows its diagnostic without hiding the others. Lua keeps at most eight PR documents with their buffers. Reopening shows retained text immediately, follows the same window placement rule, and refreshes clean fields while keeping local edits.
 
+A PR open can start the local Forge host without opening a Harness session. If no host was running when Lua requested the document, it captures the serving generation when the transport delivers the reply. Lua still rejects the reply if that generation changes before the editor applies it.
+
 Diff workers prepare owned blocks and transfer them into the canonical document. Each retained file records its published block count and keeps prepared rows when its heading is unavailable. A full reflow captures those rows or reads the published range from the document. This preserves expanded files and their action targets across section or width changes.
 
 After thread placement, both PR modes use the same source-row painter as Status and Plan Review. Diff backgrounds and conceal marks follow visible source rows through reflow.

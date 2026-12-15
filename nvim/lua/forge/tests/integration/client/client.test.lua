@@ -58,6 +58,35 @@ local function mock_host(on_request)
   return host
 end
 
+T["a cold host can open a pull request as its first document"] = function()
+  local rpc = require("forge.rpc")
+  local github = rpc.github
+  local presentation = mock_client.recording("review-semantic.json").initial
+  local document = presentation.snapshot.document
+  local replies = {
+    [rpc.method_name(github.review_document_open)] = { document = document, field = presentation.field },
+    [rpc.method_name(github.review_document_header_load)] = { ready = true },
+    [rpc.method_name(github.review_document_render)] = presentation,
+    [rpc.method_name(github.review_document_load)] = {},
+    [rpc.method_name(github.review_document_view_set)] = vim.NIL,
+    [rpc.method_name(github.review_document_close)] = {},
+    [rpc.method_name(github.actor_get)] = { login = "viewer" },
+    [rpc.method_name(rpc.thread_list)] = {},
+  }
+  local host
+  host = mock_host(function(request)
+    host.emit({ id = request.id, result = assert(replies[request.method], request.method) })
+  end)
+  stub(require("forge.text.service"), "initialize", function() end)
+  stub(require("forge.description_markdown"), "attach", function() return nil end)
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+  require("forge.review_document").open({ directory = vim.fn.getcwd(), number = 7,
+    repository = { hostname = "github.example", owner = "owner", name = "project" } })
+  wait_until(function()
+    return vim.api.nvim_buf_get_name(0) == "forge://pull-request/" .. document
+  end, "PR did not open on the newly started host", { errors = errors })
+end
+
 local function force_mock_host_shutdown(windows)
   local client = require("forge.client")
   local ready = false

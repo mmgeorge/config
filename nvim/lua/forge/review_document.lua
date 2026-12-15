@@ -54,19 +54,25 @@ end
 
 local function request(state, operation, params, callback)
   local method = rpc.method_name(operation)
-  local generation = require("forge.client").host_get_generation()
+  local client = require("forge.client")
+  local dispatch_generation = client.host_get_generation()
+  -- An open on a cold client has no host until transport admission.
+  if operation == rpc.github.review_document_open and not client.host_is_accepting() then
+    dispatch_generation = nil
+  end
   local started = vim.uv.hrtime()
   log.write("pr.request", { load_id = state.load_id, document = state.document, method = method })
   local delivered = false
   local function receive(result, failure)
     if delivered then return end
     delivered = true
+    local generation = dispatch_generation or client.host_get_generation()
     local received = vim.uv.hrtime()
     vim.schedule(function()
       log.write("pr.response", { load_id = state.load_id, document = state.document, method = method,
         elapsed_us = math.floor((received - started) / 1000), schedule_us = math.floor((vim.uv.hrtime() - received) / 1000),
         failed = failure ~= nil, timing = type(result) == "table" and result.timing or nil })
-      if generation ~= require("forge.client").host_get_generation() then
+      if generation ~= client.host_get_generation() then
         if state.generation and state.generation ~= generation then return end
         state.host_lost = true
         callback(nil, "Review host changed before response delivery. Local drafts remain in this buffer.")
