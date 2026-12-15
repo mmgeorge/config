@@ -1520,7 +1520,7 @@ function M.reopen_question(synchronized)
 end
 
 ---@param text string
-begin_request = function(text, from_composer, attachments, captured_prompt, queue_entry)
+begin_request = function(text, from_composer, attachments, captured_prompt, queue_entry, delivery_text)
   local state = harness_state()
   local context
   if from_composer then
@@ -1533,7 +1533,7 @@ begin_request = function(text, from_composer, attachments, captured_prompt, queu
   recap.clear(state)
   if from_composer then dismiss_composer_completion(state.composer_buf) end
   prompt_submission.start(state, {
-    text = text, attachments = attachments, context = context,
+    text = text, attachments = attachments, context = context, delivery_text = delivery_text,
     source = captured_prompt and captured_prompt.source,
     changedtick = captured_prompt and captured_prompt.changedtick,
     queue_entry = queue_entry,
@@ -3006,6 +3006,22 @@ local function submit_composer(intent)
   local shared_prompt = require("forge.shared.prompt")
   local editor = composer and shared_prompt.get(composer)
   if intent == "submit" and editor and editor.target.child_id and shared_prompt.dispatch_command(editor, parsed) then return end
+  if parsed.report then
+    if state.selected_agent_run_id then
+      notifications.warn("Run /report in the main Harness conversation.", "ForgeHarness")
+      return
+    end
+    if not admit_execution(state) then return end
+    local prompt = require("forge.views.harness.report_prompt").build(parsed.report)
+    if intent == "queue" then
+      submit_to_queue(state, draft, text, nil, prompt)
+    else
+      leave_composer_insert(state)
+      if not state.prompt_recall then prompt_history.record(text) end
+      begin_request(text, true, nil, nil, nil, prompt)
+    end
+    return
+  end
   if not command then
     -- Only a turn that is waiting on its questions takes the message as their answer; an optional
     -- question left over from finished work keeps its picker, and the message starts new work.

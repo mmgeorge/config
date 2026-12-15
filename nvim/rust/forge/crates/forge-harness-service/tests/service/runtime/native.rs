@@ -668,6 +668,114 @@ async fn plan_capture_authorizes_the_source_and_keeps_the_edited_proposal() -> R
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
+/// Close one exact proposal, then approve a revised draft with the same name.
+#[tokio::test]
+async fn report_create_waits_for_exact_review_and_preserves_existing_reports() -> Result<()> {
+    use forge_harness::protocol::approval::{ApprovalAnswer, PermissionApprovalRequest, Resolve};
+
+    #[derive(Deserialize)]
+    struct Review {
+        kind: String,
+        data: PermissionApprovalRequest,
+    }
+    #[derive(Serialize)]
+    struct Draft<'text> {
+        kind: &'text str,
+        name: &'text str,
+        content: &'text str,
+    }
+
+    let providers = crate::MockProvider::default();
+    let root = tempfile::tempdir()?;
+    let config = tempfile::tempdir()?;
+    let mut turns = capture(&providers)?;
+    let host = crate::service_with(&providers);
+    let mut client = Client::new(&host);
+    let mut options = initialize(&root)?;
+    options.config_dir = Some(config.path().display().to_string());
+    let (session, _) = client.open_with(options).await?;
+    client
+        .rpc(
+            Some(&session),
+            PermissionCommand::new(PermissionChange::EnableWorkspaceWrites),
+        )
+        .await?;
+    client
+        .rpc(
+            Some(&session),
+            PermissionCommand::new(PermissionChange::SetApproval {
+                mode: forge_provider_api::approval::ApprovalMode::Allow,
+            }),
+        )
+        .await?;
+    client
+        .submit(&session, "file-report", "File a report")
+        .await?;
+    let (turn, _, release) = turns.recv().await.context("no report turn")?;
+    for (kind, initial_choice) in [("bug", "cancel"), ("feat", "deny_once")] {
+        let destination = config.path().join("reports").join(kind).join("example.md");
+        for (content, choice) in [
+            ("# Draft\n", initial_choice),
+            ("# Reviewed\n", "allow_once"),
+        ] {
+            let call = call_tool(
+                &turn,
+                "report_create",
+                Draft {
+                    kind,
+                    name: "example.md",
+                    content,
+                },
+            );
+            tokio::pin!(call);
+            let request = {
+                let review = client
+                    .wait_for_event::<Review>(|_, update| update.kind == "approval_requested");
+                tokio::pin!(review);
+                tokio::select! {
+                    request = &mut review => request?.data,
+                    early = &mut call => forge_harness::bail!("report call completed before review: {early:?}"),
+                }
+            };
+            assert!(!destination.exists());
+            assert_eq!(request.targets[0].detail, content);
+            client
+                .rpc(
+                    Some(&session),
+                    Resolve {
+                        approval_id: request.request_id.into(),
+                        answer_list: vec![ApprovalAnswer {
+                            item_id: request.targets[0].target_id.as_str().into(),
+                            choice_id: choice.into(),
+                        }],
+                    },
+                )
+                .await?;
+            let reply = call.await?;
+            assert!(!reply.is_failure(), "{}", reply.text);
+            if choice == "allow_once" {
+                assert_eq!(std::fs::read_to_string(&destination)?, content);
+            } else {
+                assert!(!destination.exists());
+            }
+        }
+        let duplicate = call_tool(
+            &turn,
+            "report_create",
+            Draft {
+                kind,
+                name: "example.md",
+                content: "# Replacement\n",
+            },
+        )
+        .await?;
+        assert!(duplicate.is_failure());
+        assert_eq!(std::fs::read_to_string(destination)?, "# Reviewed\n");
+    }
+    drop(release);
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
 /// Saved rules and the current write scope apply to actual provider callbacks.
 #[tokio::test]
 async fn native_permissions_enforce_write_scope_and_distinguish_host_tools() -> Result<()> {

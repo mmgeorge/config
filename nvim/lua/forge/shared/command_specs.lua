@@ -248,6 +248,12 @@ M.view_specs = {
     { id = "close", label = "close", desc = "Return to Harness without deciding", modes = "n", pinned = false },
     { id = "help", label = "help", desc = "Show PlanReview help", modes = "n", pinned = true },
   },
+  report_review = {
+    { id = "accept", keymap = "plan_review", label = "submit", desc = "Save the reviewed Forge report", modes = "n", pinned = true },
+    { id = "request_changes", keymap = "plan_review", label = "abort", desc = "Reject this Forge report draft", modes = "n", pinned = true },
+    { id = "close", keymap = "plan_review", label = "close", desc = "Close the review and return to the conversation", modes = "n", pinned = true },
+    { id = "help", keymap = "plan_review", label = "help", desc = "Show report review help", modes = "n", pinned = true },
+  },
   picker = {
     { id = "add_before", label = "add before", desc = "Add before selected entry", modes = "n", pinned = false },
     { id = "add_after", label = "add after", desc = "Add after selected entry", modes = "n", pinned = false },

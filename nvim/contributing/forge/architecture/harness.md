@@ -256,6 +256,14 @@ execution against current session state. A Plan or Goal start carries its
 request and attachment selections in the same operation that installs the
 task and schedules its entry turn. Prompt RPCs carry user content.
 
+`/report bug` and `/report feat` expand to report-specific instructions and
+travel through the ordinary prompt flow. The provider-neutral `report_create`
+tool is available to interactive root turns without a toolset toggle. Its invocation
+scope resolves the destination from the same settings catalog root as
+`harness_config` and waits for an explicit review of the submitted Markdown.
+The approval reply and the exact draft belong to the same invocation. After
+acceptance the host publishes a new file without replacing an existing report.
+
 `session.active.input.apply` accepts a compact action that appends a compaction
 entry to the live queue. The entry waits for the same delivery gates as a
 queued follow-up. Reconnecting to the same owner sees the entry at its

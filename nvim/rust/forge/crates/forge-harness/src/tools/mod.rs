@@ -18,6 +18,7 @@ pub(crate) mod lsp;
 mod origin;
 mod plan;
 mod questions;
+pub(crate) mod report;
 pub mod repository;
 pub(crate) mod session;
 use forge_tools::toolsets;

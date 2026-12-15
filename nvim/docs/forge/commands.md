@@ -767,6 +767,19 @@ Type `$` anywhere in the composer to complete an enabled, user-invocable skill.
 Forge sends a `$skill` at the start of the prompt as a structured skill invocation.
 An inline `$skill` travels as prompt text.
 
+Use `/report bug [description]` or `/report feat [description]` in the main
+Harness composer to ask the agent to draft a report about Forge. The agent uses
+the current conversation and any description you supply. Its `report_create` call
+opens a rendered Markdown review. Press `oY` to save or `oN` to reject the
+draft. Close the review with `q` or close its window to return to the
+conversation without saving. Give the agent feedback there and it can open a
+fresh review with the revised draft.
+
+The tool saves the approved Markdown under `reports/bug/` or `reports/feat/`
+in the configured Forge directory and returns the path. It creates new files
+only. Review is required even in Allow mode, and saved tool or path denials and
+write-off still apply. Review excerpts for private details before saving.
+
 `@` uses `fd` or `fdfind` to find files and directories in the prompt's
 workspace, including hidden paths, ignored files, and empty directories.
 It also works outside Git repositories. The walker skips `.git` and

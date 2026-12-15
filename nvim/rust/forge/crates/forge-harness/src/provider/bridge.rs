@@ -1082,6 +1082,13 @@ impl ProviderBridge {
             .clone()
             .unwrap_or_else(|| crate::tools::ControlTurnContext::inactive(request.mode));
         context.question_invocation = Some(scope.clone());
+        if scope.owner().is_root() && request.mode != super::PromptMode::Background {
+            context.report = Some(Arc::new(crate::tools::report::Scope::new(
+                self.root.clone(),
+                self.permissions.clone(),
+                sink.clone(),
+            )));
+        }
         if let Some(checks) = &context.checks {
             context.checks = Some(
                 checks

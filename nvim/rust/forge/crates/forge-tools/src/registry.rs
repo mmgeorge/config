@@ -33,7 +33,7 @@ pub fn allows_discussion_tool(name: &str) -> bool {
             | "plan_read"
             | "plan_status"
     ) || super::session::is_tool(name)
-        || name == super::config::NAME
+        || matches!(name, super::config::NAME | super::report::CREATE)
         || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
 }
 /// Identify inspections that remain available after a terminal request seals mutations.
@@ -92,7 +92,7 @@ impl Catalog {
             super::lsp::definitions(),
             super::session::definitions(),
             super::origin::definitions(),
-            vec![super::config::definition()],
+            vec![super::config::definition(), super::report::definition()],
         ]
         .into_iter()
         .flatten()

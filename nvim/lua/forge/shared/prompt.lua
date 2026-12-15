@@ -570,6 +570,7 @@ end
 ---@param editor ForgePrompt
 ---@param label string
 function M.supports_command(editor, label)
+  if editor.target.child_id and (label == "/report" or label:match("^/report%s")) then return false end
   if editor.target.composer then return true end
   label = label:match("^(/model)%s") or label:match("^(/effort)%s") or label
   for _, spec in ipairs(require("forge.shared.command_specs").prompt_specs) do

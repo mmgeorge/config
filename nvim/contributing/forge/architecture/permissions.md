@@ -135,6 +135,14 @@ Adapters receive a semantic `PermissionResponse` (`Allow`, `Deny`, or `Cancelled
 
 Harness coordinates decisions and owns the picker types in `forge-harness/src/provider/approval_view.rs`, including `ApprovalRequestView`, `ApprovalItem`, `ApprovalChoice`, and `ApprovalAnswer`. The exchange retains requests, command ranges, resolutions and cancellations in `forge-exchange/src/approval.rs`. These records use `DirectoryGrant` from `forge-permissions` and `InputDeadline` from `forge-protocol::timeout`. Harness applies the deadline and records the resolution source.
 
+Report creation uses the exact-proposal review path. The approved scope is one
+new Markdown file under the configured Forge report directory. The editor
+renders the proposed text and closes the review on a decision. Closing the
+window without a decision cancels that proposal. A new invocation creates a
+fresh review. The host checks write-off and saved denials before showing the
+proposal and again before creating the file. The decision grants no reusable
+permissions and approval mode cannot substitute for review.
+
 ## Check editing
 
 `session.active.check.editing.set` controls the per-session `check_editing` permission, which is off by default. Every `check_definition_edit` call goes through the approval coordinator in Ask mode, regardless of saved allow rules, and write-off still rejects it. The `forge-checks` skill owns the configuration instructions. `check_definition_list` reports the live value as `check_editing`, and the interaction contract points the model there instead of stating the value. The value can change during a turn, after the contract was delivered, so the contract never embeds it. The contract's tool approval, access configuration, and purpose do reach a Codex model at every change: Codex replaces per-turn collaboration-mode instructions with its model catalog's preset, so the adapter injects the contract into thread history before `turn/start` whenever it differs from the last injection, as [Providers](providers.md#sessions) describes.

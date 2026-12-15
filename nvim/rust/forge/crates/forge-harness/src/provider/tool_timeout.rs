@@ -376,11 +376,13 @@ impl ToolWatchdog {
                     title.clone_from(&descriptor.title);
                 }
                 state.tools.entry(address).or_insert_with(|| {
-                    if crate::tools::waits_for_answer(
-                        &descriptor.name,
-                        descriptor.arguments.value(),
-                        self.mode,
-                    ) {
+                    if descriptor.name == forge_tools::report::CREATE
+                        || crate::tools::waits_for_answer(
+                            &descriptor.name,
+                            descriptor.arguments.value(),
+                            self.mode,
+                        )
+                    {
                         ToolDeadline::UserInput
                     } else if descriptor.name == "check_discover" {
                         ToolDeadline::CheckDiscovery

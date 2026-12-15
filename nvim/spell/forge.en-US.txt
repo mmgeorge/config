@@ -140,3 +140,7 @@ clippy
 S
 
 ctx
+
+ofc
+
+xdg

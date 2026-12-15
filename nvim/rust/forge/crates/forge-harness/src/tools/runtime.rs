@@ -58,6 +58,7 @@ pub struct ControlTurnContext {
     pub(crate) repository_process: Option<Arc<dyn forge_process::process::ProcessOwner>>,
     pub repository: Option<Arc<super::repository::RepositoryToolScope>>,
     pub(crate) harness: Option<Arc<super::session::HarnessInspectionScope>>,
+    pub(crate) report: Option<Arc<super::report::Scope>>,
     pub(crate) lsp: Option<Arc<super::lsp::LspScope>>,
     /// Present only in an aside session: names its origin and carries messages there.
     pub(crate) aside: Option<Arc<super::origin::AsideToolScope>>,
@@ -275,6 +276,7 @@ impl ControlTurnContext {
             repository_access: None,
             repository_process: None,
             harness: None,
+            report: None,
             lsp: None,
             aside: None,
             execution: None,
@@ -489,11 +491,12 @@ impl ControlToolRuntime {
                 super::origin::execute(self, invocation, output).await
             }
             super::config::NAME => super::config::execute(self, invocation, output).await,
+            forge_tools::report::CREATE => super::report::execute(self, invocation).await,
             name => crate::tools::error::bail!("unknown Harness control tool: {name}"),
         }
     }
 
-    fn ensure_submission_active(&self) -> Result<()> {
+    pub(super) fn ensure_submission_active(&self) -> Result<()> {
         if self
             .context
             .submission_cancelled

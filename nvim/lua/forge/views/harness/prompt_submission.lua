@@ -17,7 +17,7 @@ function M.without_leading_blank_lines(text)
 end
 
 ---@param state table
----@param prompt {text: string, attachments?: ForgeAttachmentSelection[], placement?: ForgeAttachmentPlacement[], context?: ForgePromptContext, source?: string[], changedtick?: integer, queue_entry?: table, restore?: fun(check_only?: boolean): boolean}
+---@param prompt {text: string, delivery_text?: string, attachments?: ForgeAttachmentSelection[], placement?: ForgeAttachmentPlacement[], context?: ForgePromptContext, source?: string[], changedtick?: integer, queue_entry?: table, restore?: fun(check_only?: boolean): boolean}
 ---@param completed fun(result?: table, failure?: string)
 function M.start(state, prompt, completed)
   local context = prompt.context
@@ -38,7 +38,7 @@ function M.start(state, prompt, completed)
     completed(nil, "Prompt requires text or an attachment")
     return
   end
-  local submitted_text = M.without_leading_blank_lines(text)
+  local submitted_text = prompt.delivery_text or M.without_leading_blank_lines(text)
   local authored = state.prompt_recall and text ~= submitted_text and { text = text, attachments = attachments } or nil
   local restore = prompt.restore or function() return false end
   if context and current and context.is_current() then

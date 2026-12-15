@@ -194,7 +194,7 @@ pub fn apply_invocation(
         name if super::lsp::is_tool(name) => super::lsp::record(invocation, output)?,
         name if super::session::is_tool(name) => super::session::record(invocation, output)?,
         name if super::origin::is_tool(name) => {}
-        super::config::NAME => {}
+        super::config::NAME | forge_tools::report::CREATE => {}
         name => crate::tools::error::bail!("unknown Harness control tool: {name}"),
     }
     Ok(())

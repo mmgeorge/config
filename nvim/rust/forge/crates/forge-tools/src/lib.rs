@@ -12,6 +12,7 @@ pub mod origin;
 pub mod plan;
 pub mod questions;
 mod registry;
+pub mod report;
 pub mod repository;
 mod schema;
 pub mod session;

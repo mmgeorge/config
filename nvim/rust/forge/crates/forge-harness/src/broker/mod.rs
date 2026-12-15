@@ -3319,6 +3319,7 @@ impl HarnessBroker {
                 .as_ref()
                 .map(|runtime| runtime.exchange_id.clone()),
             question_discussion: self.question_discussion,
+            report: None,
             task_controller: Some(self.task_controller.clone()),
             task_start: match &self.input_purpose {
                 crate::input::InputPurpose::TaskEntry { start, .. } => start.clone(),

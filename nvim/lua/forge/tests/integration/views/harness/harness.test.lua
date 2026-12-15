@@ -1420,6 +1420,44 @@ T["stale_snapshot_preserves_pending_approval_and_dismissal"] = function()
   assert(#state.approval == 0 and not state.dismissed_approval_id)
 end
 
+T["report_reviews_render_and_send_only_their_own_decision"] = function()
+  local _, _, mock = harness_controller.open()
+  local rpc = require("forge.rpc")
+  local review = require("forge.views.harness.report_review")
+  MiniTest.finally(function() pcall(review.close) end)
+  mock.host:handle(rpc.markdown_preview, function(request)
+    local input = request.spec.params
+    request:reply({ generation = input.generation,
+      block = { id = input.id, text = { input.source:sub(3) }, metadata = {} } })
+  end)
+  mock.host:defer(rpc.active.approval_resolve)
+  for _, draft in ipairs({ { "first", "close window", "cancel" }, { "next", "close buffer", "cancel" }, { "second", "oN", "deny_once" },
+    { "revised", "oY", "allow_once" } }) do
+    local id, action, choice = unpack(draft)
+    mock.host:publish("provider_event", { kind = "approval_requested", data = {
+      request_id = id, execution_kind = "managed", targets = { { target_id = "proposal",
+        title = "Submit Forge report · reports/bug/example.md", detail = "# " .. id, commands = {}, choices = {} } },
+    } }, "native-controller")
+    wait_until(review.is_open, "report review did not open")
+    local window = vim.api.nvim_get_current_win()
+    local report = vim.api.nvim_get_current_buf()
+    eq(buffer.line(report, 1), id)
+    eq(vim.bo[report].modifiable, false)
+    if action == "close window" then vim.api.nvim_win_close(window, true)
+    elseif action == "close buffer" then vim.api.nvim_buf_delete(report, { force = true })
+    else keymap.invoke(action, { buffer = report }) end
+    wait_until(function() return mock.host.requests[#mock.host.requests].spec.method == "session.active.approval.resolve" end,
+      "report decision did not reach Harness")
+    local decision = mock.host:take(rpc.active.approval_resolve)
+    eq(decision.spec.params.approval_id, id)
+    eq(decision.spec.params.answer_list, { { item_id = "proposal", choice_id = choice } })
+    decision:reply({ resolved = true })
+    mock.host:publish("provider_event", { kind = "approval_resolved", data = { request_id = id } }, "native-controller")
+    isolation.drain_scheduled_work()
+    eq(review.is_open(), false)
+  end
+end
+
 T["pending_questions_move_to_status_until_resolved"] = function()
   local state, controller = harness_controller.open()
   state.questions = { revision = 1, questions = {
@@ -1967,6 +2005,20 @@ T["composer_submit_and_stop_keep_keypress_order"] = function()
   local next_request = mock.input_requests[3]
   eq(next_request.params.action.message.text, "Continue after Stop")
   eq(next_request.params.after_control, stop.params.operation_id)
+end
+
+T["report_command_submits_type_specific_instructions_and_keeps_the_authored_draft"] = function()
+  local state, _, mock = harness_controller.open()
+  state.prompt_recall = true
+  local command = "/report feat Keep frequently used sessions at the top"
+  buffer.set(state.composer_buf, { command })
+  keymap.invoke("<C-s>", { window = state.composer_win })
+  wait_until(function() return mock.submitted ~= nil end, "report prompt did not reach Harness")
+  local message = mock.submitted.action.message
+  eq(message.authored.text, command)
+  eq(message.purpose, { kind = "user" })
+  eq(message.text:find('report_create with kind "feat"', 1, true) ~= nil, true)
+  eq(message.text:match("[^\n]+$"), "Keep frequently used sessions at the top")
 end
 
 T["stop_restores_drafts_and_attachments_before_newer_typing"] = function()

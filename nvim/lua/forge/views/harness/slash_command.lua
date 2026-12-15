@@ -18,6 +18,8 @@ M.completions = {
   { label = "/log trace", detail = "Record verbose diagnostic events" },
   { label = "/log clear", detail = "Clear the current session debug log" },
   { label = "/recap", detail = "Summarize the conversation without changing agent history" },
+  { label = "/report bug", detail = "Draft a Forge bug report for review" },
+  { label = "/report feat", detail = "Draft a Forge feature request for review" },
   { label = "/bg", detail = "List and terminate background terminals" },
   { label = "/agents", detail = "Inspect and manage Main and child-agent timelines" },
   { label = "/agents on", detail = "Enable subagent tools" },
@@ -115,6 +117,7 @@ end
 ---@field label? string Fixed command or normalized command spelling.
 ---@field argument? string Argument text, preserving internal whitespace.
 ---@field failure? string
+---@field report? { kind: 'bug'|'feat', description: string }
 ---@field queues? boolean
 ---@field steers? boolean
 ---@field task? { action: string, text?: string, message?: string, enabled?: boolean }
@@ -172,6 +175,12 @@ function M.parse(text)
     return invalid("Use /task, /task new, /task resume, /task pause, or /task clear.")
   elseif name == "/replan" then
     return invalid("Use the plan controls to revise a saved plan.")
+  elseif name == "/report" then
+    local kind, description = argument:match("^(%S+)%s*(.*)$")
+    if kind ~= "bug" and kind ~= "feat" then return invalid("Use /report bug or /report feat, optionally followed by a description.") end
+    parsed.label = "/report " .. kind
+    parsed.report = { kind = kind, description = description }
+    parsed.queues = true
   elseif permission[words] then
     parsed.permission = vim.deepcopy(permission[words])
   elseif name == "/autocompact" then

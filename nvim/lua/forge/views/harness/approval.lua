@@ -6,6 +6,7 @@ local keymaps = require("forge.shared.keymaps")
 local perf = require("forge.infra.perf")
 local command_detail = require("forge.views.harness.command_detail")
 local check_review = require("forge.views.harness.check_review")
+local report_review = require("forge.views.harness.report_review")
 
 ---@class ForgeApprovalChoice
 ---@field choice_id string
@@ -226,6 +227,12 @@ end
 ---@param host ForgeApprovalHost
 function Approval.open(request, host)
   picker.close(true)
+  local target = request.targets[1]
+  local report_path = #request.targets == 1 and target.title:match("^Submit Forge report · (reports/.+)$")
+  if report_path then
+    report_review.open(request, host, report_path)
+    return
+  end
   local instance = {
     request = request, host = host, selection = {}, page_index = 1, submitting = false, review = {},
   }
@@ -240,11 +247,12 @@ end
 
 ---@return boolean
 function Approval.is_open()
-  return picker.is_open("approval")
+  return report_review.is_open() or picker.is_open("approval")
 end
 
 function Approval.close()
-  picker.close()
+  if report_review.is_open() then report_review.close()
+  else picker.close() end
 end
 
 return Approval

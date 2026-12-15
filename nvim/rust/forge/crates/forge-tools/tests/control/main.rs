@@ -117,6 +117,7 @@ fn root_catalog_preserves_task_and_profile_eligibility() {
             && !names.contains("plan_complete")
     );
     assert!(names.contains("harness_config") && !names.contains("harness_session_list"));
+    assert!(names.contains(forge_tools::report::CREATE));
     let spawn = root.iter().find(|tool| tool.name == "agent_spawn").unwrap();
     #[derive(Deserialize)]
     struct Spawn {
