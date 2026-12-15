@@ -1,6 +1,5 @@
 //! Observe document revisions at deterministic provider boundaries.
 mod transcript;
-use forge_harness::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
@@ -9,11 +8,74 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::buffer::session::PresentationRequest;
+use forge_harness::error::{Context, Result};
 use forge_harness::plan::{PlanAnnotationInput, PlanRecord, ReviewAnnotation};
 use forge_harness::protocol::plan::RequestPlanChanges;
 use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestPromptStep};
 use forge_test::provider::step::barrier;
 pub(super) use transcript::{Transcript, text};
+
+/// Keep live commentary visible when a usage update removes a wrapped heading row.
+#[tokio::test]
+async fn live_heading_shrinks_while_commentary_is_visible() -> Result<()> {
+    use forge_test::provider::step::{commentary, response};
+
+    let mut test = forge_test::Test::new().await?;
+    let width = WidthProfile {
+        columns: 30,
+        ..Default::default()
+    };
+    let transcript = Transcript::open(&test, width).await?;
+    test.provider()
+        .turn([
+            commentary("Editing notes"),
+            input_usage("first", Some(400))?,
+            barrier("wrapped"),
+            input_usage("second", None)?,
+            barrier("short"),
+            response("Done"),
+        ])
+        .await?;
+    let submission = test.submit("Edit notes").await?;
+    test.client.wait(&test.session, "wrapped").await?;
+    while !text(&transcript.snapshot().await?).contains("100%") {
+        tokio::task::yield_now().await;
+    }
+    let before = transcript.reopen().await?.transcript;
+    assert_eq!(prose(&before, "Thinking")?.text.row_count(), 2);
+    test.client.release(&test.session, "wrapped").await?;
+    test.client.wait(&test.session, "short").await?;
+    let after = loop {
+        transcript.sync(before.revision).await?;
+        let frame = transcript.snapshot().await?;
+        if text(&frame).contains("in 800") {
+            break frame;
+        }
+        tokio::task::yield_now().await;
+    };
+    let heading = prose(&after, "Thinking")?;
+    assert_eq!(heading.text.row_count(), 1);
+    assert!(heading.metadata.fold.is_empty());
+    assert!(text(&after).contains("Editing notes"));
+    test.client.release(&test.session, "short").await?;
+    test.settled(&submission).await?;
+    test.shutdown().await
+}
+
+/// Omit the second cache count so the combined label drops its percentage.
+fn input_usage(id: &str, cached_input: Option<u64>) -> Result<TestPromptStep> {
+    use forge_provider_api::{TurnUsageReport, UsageReportId, usage::TokenUsage};
+
+    let usage = TokenUsage {
+        input: Some(400),
+        cached_input,
+        output: None,
+        reasoning: None,
+    };
+    Ok(TestPromptStep::Usage {
+        report: TurnUsageReport::accounting(UsageReportId::new(id)?, 30, Some(usage), None)?,
+    })
+}
 
 /// A role reported for an earlier message must never pin the live output.
 #[tokio::test]

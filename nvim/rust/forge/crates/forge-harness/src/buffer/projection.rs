@@ -2364,7 +2364,20 @@ impl<'profile> TimelineRenderer<'profile> {
     }
 
     fn finish_exchange_activity(&mut self, section: ConversationSection<'_>, fold: Section) {
-        let node = self.finish_section(fold, &format!("{}:exchange", section.id()), true);
+        let id = format!("{}:exchange", section.id());
+        // A live heading can lose wrapped rows on a clock or usage refresh. Without a
+        // child, a fold would retain an endpoint in the heading's previous last row.
+        let node = if !section.is_finished() && self.block.len() == fold.start + 1 {
+            fold_heading(
+                &mut self.block[fold.start],
+                &id,
+                true,
+                NodeKind::Exchange,
+                None,
+            )
+        } else {
+            self.finish_section(fold, &id, true)
+        };
         node.kind = NodeKind::Exchange;
         node.lifecycle = if section.is_finished() {
             NodeLifecycle::Settled

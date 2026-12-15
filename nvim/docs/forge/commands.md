@@ -1671,7 +1671,9 @@ tool output stays behind each tool's own expansion control while its exchange
 is resident. In a standalone output window, press `E` to export its snapshot to
 a temporary file. Closing the output window removes the file.
 Expand a failed Copilot tool to see the error it reported, even when it returned no other output.
-**Thinking** stays closed unless you open it. The latest assistant message
+**Thinking** stays closed unless you open it. When there is no earlier
+activity to fold, the full heading stays visible even if it wraps.
+The latest assistant message
 streams below **Checks** as soon as it has visible text. A pulsing dot marks
 commentary. Expand **Tools** or **Edits** underneath it to inspect that update.
 Instruction loads, skill reads and confirmed steers appear under their
