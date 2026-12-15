@@ -192,6 +192,10 @@ Wire version 67 adds the control request `session.active.stop`. The request enve
 names the target session. The response reports its ID as `stopped` and the
 retired owner's `runtime_epoch` after cleanup releases the lease.
 
+Wire version 83 adds `show_sticky_prompt` to configuration, session snapshots,
+and saved transcripts. Expanded opening blocks supply their folded row as
+`prompt_preview` so windows can pin it without a request while scrolling.
+
 Wire version 82 adds local checkout revisions to `worktree_list` and the
 `worktree_remove` request with confirmation for dirty checkouts.
 

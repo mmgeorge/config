@@ -1177,6 +1177,15 @@ and shows as much as fits. Each quoted block becomes `<quote>`. A fenced block
 shows its filename, such as `<lib.rs>`, or its language, such as `<rust>`.
 An unlabeled fence shows `<code>`. Expand the prompt to read the original
 text and formatting. Response previews show up to three display lines.
+
+**Sticky prompt** is on by default under `/config` → **System** → **Display**.
+Scroll past a prompt to pin its one-line preview beneath the winbar. Each
+split follows the exchange at the top of its own view. Steering messages
+keep the opening prompt pinned. The header overlays the first text row and
+steps aside when the cursor or a selection reaches that row. Scroll back to
+the prompt to see it in place again. Turning the setting off removes the
+header immediately and keeps the usual prompt folds.
+
 Each exchange shows one answer. Earlier answers within that exchange appear as
 commentary, and an empty reply leaves the latest answer visible.
 When the agent replies while waiting for checks it requested, Forge treats that
@@ -2289,7 +2298,7 @@ Both timeout settings show one value, such as `10m`. Enter opens an
 inline editor: Up/Down adjust the duration, Enter saves, and Esc cancels. Values
 step through `15s`, `30s`, `45s`, `60s`, then whole minutes from `2m` to `60m`.
 The endpoints do not wrap.
-**System** contains Thoughts, Token usage, Context growth, Transcript guides, and Exchange timestamps under Display and Logging under Debug.
+**System** contains Thoughts, Token usage, Context growth, Transcript guides, Exchange timestamps, and Sticky prompt under Display and Logging under Debug.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default. It records rate-limited slow UI and queue-edit diagnostics
 locally in `stdpath("cache")/forge/harness-perf.log`. Trace enables detailed

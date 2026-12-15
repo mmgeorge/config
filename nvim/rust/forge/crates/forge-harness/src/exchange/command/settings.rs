@@ -96,8 +96,16 @@ impl ConfigureSession {
         self
     }
 
+    /// Control whether the opening prompt stays visible while scrolling.
+    pub fn show_sticky_prompt(mut self, enabled: bool) -> Self {
+        self.fields.show_sticky_prompt = Some(enabled);
+        self
+    }
+
     /// Validate the complete patch before allowing it to enter the owner's queue.
-    pub(crate) fn into_patch(self) -> crate::error::Result<(Option<String>, SessionConfigurationPatch)> {
+    pub(crate) fn into_patch(
+        self,
+    ) -> crate::error::Result<(Option<String>, SessionConfigurationPatch)> {
         Ok((self.operation_id, self.fields.try_into()?))
     }
 }
@@ -167,6 +175,7 @@ impl SessionConfigurationPatch {
             show_context_growth: _,
             show_transcript_guides: _,
             show_exchange_timestamps: _,
+            show_sticky_prompt: _,
             plan_executor_enabled,
             plan_executor_model,
             plan_executor_effort,
@@ -261,6 +270,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             show_context_growth,
             show_transcript_guides,
             show_exchange_timestamps,
+            show_sticky_prompt,
             plan_executor_enabled,
             plan_executor_model,
             plan_executor_effort,
@@ -291,6 +301,7 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && show_context_growth.is_none()
             && show_transcript_guides.is_none()
             && show_exchange_timestamps.is_none()
+            && show_sticky_prompt.is_none()
             && plan_executor_enabled.is_none()
             && plan_executor_model.is_none()
             && plan_executor_effort.is_none()
@@ -566,6 +577,11 @@ pub(crate) struct SettingsFields {
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
+    pub(crate) show_sticky_prompt: Option<bool>,
+    #[serde(
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) plan_executor_enabled: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
@@ -632,6 +648,7 @@ impl SettingsFields {
         self.show_exchange_timestamps = desired
             .show_exchange_timestamps
             .or(self.show_exchange_timestamps);
+        self.show_sticky_prompt = desired.show_sticky_prompt.or(self.show_sticky_prompt);
     }
 }
 

@@ -433,6 +433,28 @@ fn prompt_preview_replaces_blocks_only_when_folded() -> Result<()> {
 }
 
 #[test]
+fn expanded_opening_keeps_the_folded_prompt_for_scrolling() -> Result<()> {
+    let width = WidthProfile::default();
+    let mut prompt = TranscriptRenderer::new(&width)?.prompt_with_access(
+        BlockId("42:prompt".into()),
+        "Compare [Image #1]\n```rust src/lib.rs#L1-L1\nexample\n```\n> notes",
+        Some("rx"),
+    )?;
+    prompt.metadata.transcript_exchange = Some("42".into());
+    prepare(&mut prompt, &width)?;
+    let node = prompt.metadata.node.as_ref().context("missing prompt")?;
+    let expanded = project(&prompt, node, Some(true))?;
+    expanded.validate()?;
+    assert_eq!(expanded.text, prompt.text);
+    assert_eq!(
+        expanded.metadata.prompt_preview.as_deref(),
+        Some("● Compare [Image #1] <lib.rs> <quote>")
+    );
+    forge_test_support::protocol::assert_matches_recording("expanded-prompt.json", &expanded);
+    Ok(())
+}
+
+#[test]
 fn prompt_preview_measures_the_filename_before_clipping() -> Result<()> {
     let width = WidthProfile {
         columns: 16,

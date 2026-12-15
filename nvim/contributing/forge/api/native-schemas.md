@@ -1191,6 +1191,9 @@ pub struct PortableSettings {
     pub show_transcript_guides: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_exchange_timestamps: Option<bool>,
+    /// Pins the opening prompt while scrolling, enabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_sticky_prompt: Option<bool>,
     #[serde(default)]
     /// Records selection by source identity, independent of provider display names.
     pub skill: BTreeMap<String, bool>,

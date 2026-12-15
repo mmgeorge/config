@@ -1,0 +1,99 @@
+{
+  "id": "42:prompt",
+  "text": [
+    "● Compare [Image #1]",
+    "```rust src/lib.rs#L1-L1",
+    "example",
+    "```",
+    "> notes"
+  ],
+  "metadata": {
+    "prompt_preview": "● Compare [Image #1] <lib.rs> <quote>",
+    "transcript_exchange": "42",
+    "node": {
+      "id": "42:prompt",
+      "parent": null,
+      "kind": "message",
+      "order": 0,
+      "lifecycle": "settled",
+      "default_display": "preview",
+      "expansion": true,
+      "display": "full",
+      "generation": 0,
+      "content_revision": 0,
+      "loaded_rows": 0,
+      "loaded_bytes": 0,
+      "more": false
+    },
+    "layout": {
+      "indent": 2,
+      "marker": {
+        "text": "▸",
+        "capture": "ForgeHarnessPrompt"
+      },
+      "source_indent": 0
+    },
+    "marker_highlight": "ForgeHarnessReadOnlyPrompt",
+    "target": [],
+    "decoration": [
+      {
+        "range": {
+          "start": {
+            "row": 0,
+            "column": 0
+          },
+          "end": {
+            "row": 5,
+            "column": 0
+          }
+        },
+        "capture": "ForgeHarnessReadOnlyPrompt",
+        "priority": 100
+      }
+    ],
+    "conceal": [
+      {
+        "range": {
+          "start": {
+            "row": 0,
+            "column": 0
+          },
+          "end": {
+            "row": 0,
+            "column": 4
+          }
+        },
+        "replacement": "",
+        "line": false,
+        "priority": 100
+      }
+    ],
+    "editable_region": [],
+    "fold": [
+      {
+        "heading_start": {
+          "block": "42:prompt",
+          "position": {
+            "row": 0,
+            "column": 0
+          }
+        },
+        "id": "42:prompt",
+        "start": {
+          "row": 4,
+          "column": 7
+        },
+        "end": {
+          "block": "42:prompt",
+          "position": {
+            "row": 5,
+            "column": 0
+          }
+        },
+        "closed": false,
+        "collapse_children": false,
+        "expand_children": false
+      }
+    ]
+  }
+}

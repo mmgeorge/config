@@ -234,6 +234,7 @@ pub struct BrokerSnapshot {
     /// Effective visibility of top-level transcript gutter guides.
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
+    pub show_sticky_prompt: bool,
     pub check_editing: bool,
     /// Indicates whether reported tui-test commands are automatically approved.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -308,6 +309,7 @@ pub struct SessionPreview {
     pub transcript: forge_buffer::patch::BufferSnapshot,
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
+    pub show_sticky_prompt: bool,
 }
 
 impl forge_protocol::RpcRequest for SessionPreviewRequest {
@@ -344,6 +346,7 @@ impl SessionPreviewRequest {
             transcript,
             show_transcript_guides: settings.desired.show_transcript_guides.unwrap_or(true),
             show_exchange_timestamps: settings.desired.show_exchange_timestamps.unwrap_or(true),
+            show_sticky_prompt: settings.desired.show_sticky_prompt.unwrap_or(true),
         })
     }
 }
@@ -1955,7 +1958,11 @@ impl std::fmt::Display for RuntimeShutdownFailure {
             write!(formatter, "; admission fence: {error}")?;
         }
         if let Some(error) = &self.native {
-            write!(formatter, "; native shutdown: {}", crate::broker::display_error_chain(error))?;
+            write!(
+                formatter,
+                "; native shutdown: {}",
+                crate::broker::display_error_chain(error)
+            )?;
         }
         if let Some(error) = &self.execution {
             write!(formatter, "; execution collection: {error}")?;
@@ -2301,7 +2308,10 @@ pub fn request_failure_code(error: &crate::error::HarnessError) -> &'static str 
         HarnessError::SessionNotFound(_) => "session_not_found",
         HarnessError::SessionOwnerUnavailable(_) => "session_not_active",
         HarnessError::ProviderLifecycleFailure(failure)
-            if matches!(failure.as_ref(), ProviderLifecycleFailure::SessionUnavailable(_)) =>
+            if matches!(
+                failure.as_ref(),
+                ProviderLifecycleFailure::SessionUnavailable(_)
+            ) =>
         {
             "session_unavailable"
         }
@@ -2907,8 +2917,7 @@ impl HarnessBroker {
         permission_coordinator.configure_timeout(&session.id, session.approval_timeout)?;
         startup_timing.settings_applied_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         store.lock_session(&session.id, &request.client_id)?;
-        let submission_store =
-            crate::provider::submission::SubmissionStore::open(&data_root)?;
+        let submission_store = crate::provider::submission::SubmissionStore::open(&data_root)?;
         if let Some((_, reservation)) = discussion {
             store.event_standalone_discussion_create(&session, reservation)?;
         } else if let Some(source) = continuation {
@@ -3044,9 +3053,9 @@ impl HarnessBroker {
             Arc::clone(&presentation),
         )?;
         let mut plan_file = PlanFileStore::new(&data_root, &session.workspace)?;
-        plan_file.analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::new(
-            Some(runtime.diff.source_analysis()),
-        ));
+        plan_file.analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::new(Some(
+            runtime.diff.source_analysis(),
+        )));
         let plan_file = Arc::new(plan_file);
         let questions = Arc::new(crate::question::QuestionController::open_for_workspace(
             runtime.providers,
@@ -3369,23 +3378,29 @@ impl HarnessBroker {
             },
             // A paused task is named as paused in every turn; otherwise Plan, Execute, and Goal
             // turns carry their workflow material as the `<task>` section.
-            task_instructions: if let Some(paused) = task.as_ref().and_then(Self::paused_task_instructions) {
+            task_instructions: if let Some(paused) =
+                task.as_ref().and_then(Self::paused_task_instructions)
+            {
                 Some(paused)
-            } else { match mode {
-                PromptMode::Plan | PromptMode::PlanDiscussion => {
-                    plan.as_ref()
-                        .map(|plan| crate::provider::TaskInstructions::Plan {
-                            request: plan.request.clone(),
-                        })
+            } else {
+                match mode {
+                    PromptMode::Plan | PromptMode::PlanDiscussion => {
+                        plan.as_ref()
+                            .map(|plan| crate::provider::TaskInstructions::Plan {
+                                request: plan.request.clone(),
+                            })
+                    }
+                    PromptMode::ExecutePlan => self.execution_task_instructions()?,
+                    PromptMode::GoalContinuation => self.current_goal()?.map(|goal| {
+                        crate::provider::TaskInstructions::Goal(
+                            forge_provider_api::forge::GoalTask {
+                                objective: goal.objective,
+                            },
+                        )
+                    }),
+                    _ => None,
                 }
-                PromptMode::ExecutePlan => self.execution_task_instructions()?,
-                PromptMode::GoalContinuation => self.current_goal()?.map(|goal| {
-                    crate::provider::TaskInstructions::Goal(forge_provider_api::forge::GoalTask {
-                        objective: goal.objective,
-                    })
-                }),
-                _ => None,
-            }},
+            },
             resolved_question_digest_set: plan
                 .as_ref()
                 .map(|plan| {
@@ -3542,7 +3557,9 @@ impl HarnessBroker {
             self.active_operation_id = None;
         }
         let command = if method == RuntimeMethod::SessionQuestionContinue {
-            Err(crate::error::HarnessError::Rejected("workflow continuation must route through the session coordinator".to_string()))
+            Err(crate::error::HarnessError::Rejected(
+                "workflow continuation must route through the session coordinator".to_string(),
+            ))
         } else {
             crate::task::command::SessionCommand::parse_request(&request)
         };
@@ -4546,15 +4563,14 @@ impl HarnessBroker {
                 } else {
                     None
                 };
-                self.agent_coordinator
-                    .reserve_followup_with_selection(
-                        &request,
-                        target,
-                        message,
-                        &admitted_parent.id,
-                        self.clock.now_ms(),
-                        selection,
-                    )?
+                self.agent_coordinator.reserve_followup_with_selection(
+                    &request,
+                    target,
+                    message,
+                    &admitted_parent.id,
+                    self.clock.now_ms(),
+                    selection,
+                )?
             }
         }
         .with_builtin_assignment(builtin_assignment);
@@ -5010,7 +5026,13 @@ impl HarnessBroker {
     fn begin_managed_agent(
         &mut self,
         mut admission: crate::agent::AgentWork,
-    ) -> Result<Option<(crate::provider::ThreadOwner, String, crate::error::HarnessError)>> {
+    ) -> Result<
+        Option<(
+            crate::provider::ThreadOwner,
+            String,
+            crate::error::HarnessError,
+        )>,
+    > {
         let owner = admission.owner().clone();
         crate::error::ensure!(
             *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str()),
@@ -5313,7 +5335,10 @@ impl HarnessBroker {
                 forge_protocol::contract::SessionEventName::ProviderEvent,
                 ProviderErrorEvent {
                     kind: "error",
-                    text: format!("Agent coordinator failed: {}", crate::broker::display_error_chain(&error)),
+                    text: format!(
+                        "Agent coordinator failed: {}",
+                        crate::broker::display_error_chain(&error)
+                    ),
                 },
             )
             .expect("provider error contains only text"),
@@ -5380,7 +5405,9 @@ impl HarnessBroker {
                 } else if authenticated {
                     self.handle_agent_request(*request, parent, event).await
                 } else {
-                    Err(crate::error::HarnessError::Rejected("agent request has no active authenticated root authority".to_string()))
+                    Err(crate::error::HarnessError::Rejected(
+                        "agent request has no active authenticated root authority".to_string(),
+                    ))
                 };
                 self.agent_coordinator
                     .retain_task_admission(&operation, task_admission);
@@ -5438,7 +5465,9 @@ impl HarnessBroker {
                 && !owner.is_root()
                 && runtime.exchange.id == task_id
         }) else {
-            let _ = ready.send(Err(crate::error::HarnessError::Rejected("background wait has no original child exchange".to_string())));
+            let _ = ready.send(Err(crate::error::HarnessError::Rejected(
+                "background wait has no original child exchange".to_string(),
+            )));
             return;
         };
         if !runtime.exchange.has_running_background_terminals() {
@@ -5448,7 +5477,9 @@ impl HarnessBroker {
             .as_ref()
             .is_some_and(|previous| !previous.is_closed())
         {
-            let _ = ready.send(Err(crate::error::HarnessError::Rejected("child already awaits background terminals".to_string())));
+            let _ = ready.send(Err(crate::error::HarnessError::Rejected(
+                "child already awaits background terminals".to_string(),
+            )));
         } else {
             runtime.background_settled = Some(ready);
         }
@@ -5499,19 +5530,20 @@ impl HarnessBroker {
         // an unapplied completion leaves an execution with no runtime that blocks fork and delete.
         let approvals = self.cancel_agent_approvals(&owner, event).await;
         let completion = async {
-        let (effects, next) = self.apply_managed_agent_completion(
-            owner,
-            task_id,
-            output,
-            host_file_changes,
-            cleanup_error,
-        )?;
-        event.extend(self.prepare_provider_delivery(effects)?.deliver().await?);
-        if let Some(next) = next {
-            Box::pin(self.launch_managed_agent(next, event)).await?;
+            let (effects, next) = self.apply_managed_agent_completion(
+                owner,
+                task_id,
+                output,
+                host_file_changes,
+                cleanup_error,
+            )?;
+            event.extend(self.prepare_provider_delivery(effects)?.deliver().await?);
+            if let Some(next) = next {
+                Box::pin(self.launch_managed_agent(next, event)).await?;
+            }
+            Ok(())
         }
-        Ok(())
-        }.await;
+        .await;
         crate::HarnessError::collect_failures([completion, approvals])
     }
 
@@ -6710,7 +6742,8 @@ impl HarnessBroker {
             let repositories = Arc::clone(&self.repositories);
             let session_id = self.session.id.clone();
             crate::checkpoint::CheckpointTask(tokio::spawn(async move {
-                checkpoint.capture(&objects, &repositories, &session_id, now_ms)
+                checkpoint
+                    .capture(&objects, &repositories, &session_id, now_ms)
                     .await
                     .map_err(
                         |source| crate::checkpoint::CheckpointFailure::SnapshotCapture {
@@ -7551,7 +7584,9 @@ impl HarnessBroker {
             Ok(approvals) => approvals,
             Err(error) => {
                 if let Some((response, _)) = transaction.pending_agent_reply.take() {
-                    let _ = response.send(Err(crate::error::HarnessError::Rejected(crate::broker::display_error_chain(&error))));
+                    let _ = response.send(Err(crate::error::HarnessError::Rejected(
+                        crate::broker::display_error_chain(&error),
+                    )));
                 }
                 return Err(error);
             }
@@ -8027,7 +8062,11 @@ impl HarnessBroker {
             }
             AgentOperation::Message { target, message } => {
                 if message.trim().is_empty() {
-                    let _ = owned.response.send(Err(crate::error::HarnessError::Rejected("informational message must contain nonempty text".to_string())));
+                    let _ = owned
+                        .response
+                        .send(Err(crate::error::HarnessError::Rejected(
+                            "informational message must contain nonempty text".to_string(),
+                        )));
                     return Ok(ForegroundAction::Wait);
                 }
                 let (agent_id, task_id) = match self.agent_coordinator.inbox_owner(target) {
@@ -8279,15 +8318,14 @@ impl HarnessBroker {
                     self.agent_provider_factory
                         .profiles
                         .require_enabled(&agent.definition)?;
-                    self.agent_coordinator
-                        .reserve_followup_with_selection(
-                            &owned.request,
-                            target,
-                            message,
-                            &parent.record().id,
-                            self.clock.now_ms(),
-                            prepared.map(|prepared| prepared.selection),
-                        )?
+                    self.agent_coordinator.reserve_followup_with_selection(
+                        &owned.request,
+                        target,
+                        message,
+                        &parent.record().id,
+                        self.clock.now_ms(),
+                        prepared.map(|prepared| prepared.selection),
+                    )?
                 }
                 _ => crate::error::bail!("child admission has another operation"),
             }
@@ -9320,7 +9358,8 @@ impl HarnessBroker {
         let now_ms = self.clock.now_ms();
         let previous = match update {
             ChildWaitEvent::Started { agent_count } => {
-                let previous = interaction.commit_agent_wait(true, now_ms, |_, _| Ok::<_, crate::HarnessError>(()))?;
+                let previous = interaction
+                    .commit_agent_wait(true, now_ms, |_, _| Ok::<_, crate::HarnessError>(()))?;
                 runtime.active_wait = Some(ActiveWait {
                     exchange_id: interaction.id.clone(),
                     started_at_ms: now_ms,
@@ -9335,7 +9374,8 @@ impl HarnessBroker {
                 None
             }
             ChildWaitEvent::Finished => {
-                let previous = interaction.commit_agent_wait(false, now_ms, |_, _| Ok::<_, crate::HarnessError>(()))?;
+                let previous = interaction
+                    .commit_agent_wait(false, now_ms, |_, _| Ok::<_, crate::HarnessError>(()))?;
                 runtime.active_wait = None;
                 previous
             }
@@ -9710,7 +9750,12 @@ impl HarnessBroker {
                 self.child_exchange_runtime_by_agent.insert(child_id, child);
                 match result {
                     Ok(patch) => return Ok(Some(patch)),
-                    Err(error) if matches!(error.kind(), crate::error::HarnessError::ExistingCompactionOwner(_)) => {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            crate::error::HarnessError::ExistingCompactionOwner(_)
+                        ) =>
+                    {
                         retained_elsewhere = true
                     }
                     Err(error) => return Err(error),
@@ -9739,7 +9784,12 @@ impl HarnessBroker {
                                 .map(Some),
                         };
                     }
-                    Err(error) if matches!(error.kind(), crate::error::HarnessError::ExistingCompactionOwner(_)) => {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            crate::error::HarnessError::ExistingCompactionOwner(_)
+                        ) =>
+                    {
                         retained_elsewhere = true
                     }
                     Err(error) => return Err(error),
@@ -10972,7 +11022,9 @@ impl HarnessBroker {
     }
 
     /// Name the session's task as paused while it is paused, for every turn's `<task>` section.
-    fn paused_task_instructions(task: &crate::task::Task) -> Option<crate::provider::TaskInstructions> {
+    fn paused_task_instructions(
+        task: &crate::task::Task,
+    ) -> Option<crate::provider::TaskInstructions> {
         use forge_provider_api::forge::{PausedTask, PausedTaskKind};
         if task.status() != crate::task::TaskStatus::Paused {
             return None;
@@ -12433,7 +12485,6 @@ impl HarnessBroker {
     pub fn data_root(&self) -> &Path {
         &self.data_root
     }
-
 }
 
 impl Drop for HarnessBroker {
@@ -12454,7 +12505,10 @@ enum QueuedTaskCancellation {
 /// Report every failure of a multi-target operation, keeping a lone failure's original error.
 fn aggregate_failures(failures: Vec<crate::error::HarnessError>) -> Result<()> {
     let count = failures.len();
-    match failures.into_iter().reduce(crate::HarnessError::with_secondary) {
+    match failures
+        .into_iter()
+        .reduce(crate::HarnessError::with_secondary)
+    {
         None => Ok(()),
         Some(error) if count == 1 => Err(error),
         Some(error) => Err(error.context(format!("{count} child operations failed"))),
@@ -12742,7 +12796,9 @@ impl CheckSettlement {
         let checks = match response {
             CommandReply::Snapshot { checks, .. } => checks,
             CommandReply::Prompt(receipt) => &mut receipt.checks,
-            _ => crate::error::bail!("automatic checks require a session snapshot or a prompt receipt"),
+            _ => crate::error::bail!(
+                "automatic checks require a session snapshot or a prompt receipt"
+            ),
         };
         *checks = Some(self);
         Ok(())

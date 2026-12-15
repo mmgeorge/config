@@ -689,6 +689,7 @@ pub fn project(
     let mut node = node.clone();
     node.resolve(expanded);
     let metadata = &source.metadata;
+    let mut prompt_preview = None;
     let (text, end) = match metadata.fold.iter().find(|fold| fold.id == node.id) {
         Some(fold) if node.display != NodeDisplay::Full => {
             let (text, end) = preview_text(source, fold.start)?;
@@ -696,6 +697,19 @@ pub fn project(
             node.loaded_bytes = text.byte_count();
             node.more = true;
             (text, Some(end))
+        }
+        Some(fold)
+            if is_prompt(source)
+                && metadata
+                    .transcript_exchange
+                    .as_ref()
+                    .is_some_and(|exchange| {
+                        source.id.0.strip_suffix(":prompt") == Some(exchange.as_str())
+                    }) =>
+        {
+            let (preview, _) = preview_text(source, fold.start)?;
+            prompt_preview = preview.row(0).map(str::to_owned);
+            (source.text.clone(), None)
         }
         _ => (source.text.clone(), None),
     };
@@ -749,6 +763,7 @@ pub fn project(
                 .collect(),
             thought: metadata.thought.iter().filter_map(clip).collect(),
             prompt_input_id: metadata.prompt_input_id.clone(),
+            prompt_preview,
             change_scope: metadata.change_scope.clone(),
             transcript_exchange: metadata.transcript_exchange.clone(),
             exchange_opened_at_ms: metadata.exchange_opened_at_ms,

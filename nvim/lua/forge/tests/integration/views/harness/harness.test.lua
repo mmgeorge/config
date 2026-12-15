@@ -1148,6 +1148,9 @@ do
     "configuration displayed pending status after an older completion")
   state.session.shell = configured[2].params.shell
   configured[2].completed(true)
+  instance.spec.on_field_action({ field = options["sticky-prompt"].fields[1] }, "toggle", 1)
+  eq(configured[3].params, { show_sticky_prompt = false })
+  configured[3].completed(true)
   assert(not (picker._state_for_test().spec.page_list[1].subtitle or ""):find("Changes pending", 1, true))
   picker.close()
   local requests_before_discovery = #host.requests
@@ -2348,6 +2351,163 @@ T["ask_about_timeline_selection"] = function()
   keymap.feed("VA", "xt!")
   eq(buffer.lines(state.composer_buf), { "> las", "", "> last suffix", "", "" })
   keymap.feed("<Esc>")
+end
+
+local function scrolled_transcript()
+  vim.o.columns, vim.o.lines = 110, 24
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local state, _, mock = harness_controller.open()
+  local document = state.presentation.transcript
+  local function block(exchange, name, text)
+    return { id = exchange .. ":" .. name, text = text, metadata = {
+      target = {}, decoration = {}, editable_region = {}, transcript_exchange = exchange,
+    } }
+  end
+  local function prompt(exchange, text)
+    local opening = block(exchange, "prompt", { "● " .. text })
+    opening.metadata.layout = { indent = 2, marker = { text = "●", capture = "ForgeHarnessPrompt" } }
+    return opening
+  end
+  local rows = vim.tbl_map(tostring, vim.fn.range(1, 60))
+  local steer = prompt("steer", "Follow up")
+  steer.metadata.transcript_exchange = "42"
+  mock.staged_response = { document = document.document, revision = document.revision + 1, block = {
+    mock_client.recording("expanded-prompt.json"), steer, block("42", "tool", rows),
+    prompt("43", "Next exchange"), block("43", "response", rows),
+  } }
+  state.presentation.sync()
+  wait_until(function() return document.block["43:response"] ~= nil end, "missing transcript")
+  local function pan(window, first)
+    vim.api.nvim_win_call(window, function()
+      vim.fn.winrestview({ topline = first, lnum = first + 5, col = 0 })
+    end)
+    vim.api.nvim_exec_autocmds("WinScrolled", { pattern = tostring(window) })
+    vim.cmd("redraw!")
+  end
+  return state, pan, mock
+end
+
+local function pinned_prompt(window)
+  for _, candidate in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local config = vim.api.nvim_win_get_config(candidate)
+    if vim.bo[vim.api.nvim_win_get_buf(candidate)].filetype == "ForgeHarnessPromptHeader"
+      and vim.api.nvim_win_get_position(candidate)[2] == vim.api.nvim_win_get_position(window)[2]
+      and not config.focusable and vim.api.nvim_win_get_height(candidate) == 1 then
+      return buffer.text(vim.api.nvim_win_get_buf(candidate)), candidate
+    end
+  end
+end
+
+T["scrolling_pins_the_opening_preview_and_releases_it_at_the_next_prompt"] = function()
+  local state, pan = scrolled_transcript()
+  local window = state.transcript_win
+  local tick = vim.api.nvim_buf_get_changedtick(state.transcript_buf)
+  pan(window, 3)
+  local preview = "▸ Compare [Image #1] <lib.rs> <quote>"
+  wait_until(function() return pinned_prompt(window) == preview end, "missing expanded prompt preview")
+  local _, header = pinned_prompt(window)
+  vim.cmd("redraw!")
+  eq(vim.api.nvim_win_get_position(header)[1], vim.api.nvim_win_get_position(window)[1] + 1)
+  eq(vim.fn.screenpos(header, 1, 1).row, vim.fn.screenpos(window, 3, 1).row)
+  pan(window, 24)
+  eq(pinned_prompt(window), preview)
+  eq(vim.fn.line("w0", window), 24)
+  eq(vim.api.nvim_win_get_cursor(window), { 29, 0 })
+  pan(window, 67)
+  wait_until(function() return not pinned_prompt(window) end, "duplicated the visible prompt")
+  pan(window, 72)
+  wait_until(function() return pinned_prompt(window) == "● Next exchange" end, "missing next prompt")
+  eq(vim.api.nvim_get_current_win(), state.composer_win)
+  eq(vim.api.nvim_buf_get_changedtick(state.transcript_buf), tick)
+end
+
+T["sticky_prompt_visibility_changes_without_scrolling"] = function()
+  local state, pan = scrolled_transcript()
+  local window = state.transcript_win
+  pan(window, 72)
+  wait_until(function() return pinned_prompt(window) == "● Next exchange" end, "missing prompt")
+  local function toggle(enabled)
+    assert(require("forge.views.harness.snapshot").apply(state, {
+      session = state.session, show_sticky_prompt = enabled,
+    }))
+    eq(vim.fn.line("w0", window), 72)
+  end
+  toggle(false)
+  wait_until(function() return not pinned_prompt(window) end, "prompt still pinned")
+  toggle(true)
+  wait_until(function() return pinned_prompt(window) == "● Next exchange" end, "prompt not restored")
+end
+
+T["pinned_prompts_follow_each_split_without_covering_the_active_cursor"] = function()
+  local state, pan = scrolled_transcript()
+  local first = state.transcript_win
+  local second = vim.api.nvim_open_win(state.transcript_buf, false, { split = "right", win = first })
+  pan(first, 24)
+  pan(second, 72)
+  wait_until(function() return pinned_prompt(first) and pinned_prompt(second) end, "missing split headers")
+  eq(pinned_prompt(first), "▸ Compare [Image #1] <lib.rs> <quote>")
+  eq(pinned_prompt(second), "● Next exchange")
+  local _, header = pinned_prompt(second)
+  vim.api.nvim_win_close(second, true)
+  wait_until(function() return not vim.api.nvim_win_is_valid(header) end, "orphaned split header")
+  vim.api.nvim_set_current_win(first)
+  vim.wo[first].scrolloff = 0
+  vim.api.nvim_win_set_cursor(first, { 24, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.transcript_buf })
+  wait_until(function() return not pinned_prompt(first) end, "header hid the cursor")
+  eq(vim.api.nvim_win_get_cursor(first), { 24, 0 })
+end
+
+T["pinned_prompt_refreshes_on_publication_and_leaves_with_the_transcript"] = function()
+  local state, pan, mock = scrolled_transcript()
+  local window = state.transcript_win
+  pan(window, 24)
+  wait_until(function() return pinned_prompt(window) ~= nil end, "no pinned prompt")
+  local _, header = pinned_prompt(window)
+  local document = state.presentation.transcript
+  local prompt = mock_client.recording("expanded-prompt.json")
+  prompt.text[1] = "● Updated"
+  prompt.metadata.prompt_preview = "● Updated <lib.rs> <quote>"
+  mock.staged_response = { document = document.document, revision = document.revision + 1, block = {
+    prompt, { id = "42:tool", text = vim.tbl_map(tostring, vim.fn.range(1, 60)), metadata = {
+      target = {}, decoration = {}, editable_region = {}, transcript_exchange = "42",
+    } },
+  } }
+  state.presentation.sync()
+  wait_until(function() return pinned_prompt(window) == "▸ Updated <lib.rs> <quote>" end, "stale prompt")
+  vim.wo[window].winfixbuf = false
+  vim.api.nvim_win_set_buf(window, vim.api.nvim_create_buf(false, true))
+  wait_until(function() return not vim.api.nvim_win_is_valid(header) end, "left a header over another buffer")
+end
+
+T["saved_transcript_releases_its_pinned_preview_when_closed"] = function()
+  mock_client.new()
+  local saved = require("forge.views.harness.saved_transcript")
+  local window = vim.api.nvim_get_current_win()
+  local result = {
+    session = { id = "saved", name = "History", provider = "mock", workspace = vim.fn.getcwd() },
+    show_sticky_prompt = false,
+    block = { mock_client.recording("expanded-prompt.json"), {
+      id = "42:response", text = vim.tbl_map(tostring, vim.fn.range(1, 60)),
+      metadata = { target = {}, decoration = {}, editable_region = {}, transcript_exchange = "42" },
+    } },
+  }
+  local view
+  saved.prepare(result, function() return true end, function(ready, failure) view = assert(ready, failure) end)
+  wait_until(function() return view ~= nil end, "saved transcript did not render")
+  MiniTest.finally(function() pcall(saved.release, view) end)
+  saved.attach(view, window, function() end)
+  vim.fn.winrestview({ topline = 12, lnum = 18, col = 0 })
+  vim.cmd("redraw!")
+  local settled = false
+  vim.schedule(function() settled = true end)
+  wait_until(function() return settled end, "saved view did not settle")
+  eq(pinned_prompt(window), nil)
+  result.show_sticky_prompt = true
+  saved.replace(view, result, function() return true end, function(failure) assert(not failure, failure) end)
+  wait_until(function() return pinned_prompt(window) == "▸ Compare [Image #1] <lib.rs> <quote>" end, "missing saved header")
+  saved.release(view, true)
+  eq(pinned_prompt(window), nil)
 end
 
 T["transcript_screen_rows_stay_stable_through_content_and_status_shrinkage"] = function()

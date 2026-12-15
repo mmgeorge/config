@@ -40,7 +40,7 @@ function M.open(host, source)
         provider = provider, workspace = workspace, model = config.options.harness.model or "default",
         effort = config.options.harness.effort or "default", service_tier = "default", approval_mode = "ask",
         status_thoughts = true, show_token_usage = true, show_context_growth = false, show_transcript_guides = true,
-        show_exchange_timestamps = true, session_tools = true,
+        show_exchange_timestamps = true, show_sticky_prompt = true, session_tools = true,
         subagent_tools = false, lsp_tools = false,
         check_editing = false, shell = "system",
         approval_timeout = { amount = 10, unit = "m" }, tool_timeout = { amount = 10, unit = "m" },
@@ -51,7 +51,7 @@ function M.open(host, source)
       local state = { session = selected, capability = catalog and catalog.capability or descriptor.capability or {} }
       local function sync()
         for _, key in ipairs({ "status_thoughts", "show_token_usage", "show_context_growth", "show_transcript_guides", "session_tools", "subagent_tools", "lsp_tools",
-          "show_exchange_timestamps", "check_editing" }) do state[key] = selected[key] end
+          "show_exchange_timestamps", "show_sticky_prompt", "check_editing" }) do state[key] = selected[key] end
         state.ask_model = selected.ask_model or {}
       end
       sync()

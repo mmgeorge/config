@@ -1,8 +1,8 @@
 use crate::protocol::history::{DetailRequest, TranscriptRequest, TranscriptResponse};
 
 use super::{
-    Arc, MessageSender, PathBuf, Request, Response, Result, RuntimeMethod,
-    RwLockReadGuard, SessionControllerRegistry, SessionRuntime,
+    Arc, MessageSender, PathBuf, Request, Response, Result, RuntimeMethod, RwLockReadGuard,
+    SessionControllerRegistry, SessionRuntime,
 };
 use crate::broker::SessionNotFound;
 use crate::session::SessionStore;
@@ -42,7 +42,9 @@ impl SessionHistory<'_> {
                 root.as_os_str().len() + preview.session_id.len(),
                 move |cancellation| {
                     cancellation.check()?;
-                    Ok(preview.read(&root).and_then(|snapshot| Ok(Response::success(request_id, snapshot)?)))
+                    Ok(preview
+                        .read(&root)
+                        .and_then(|snapshot| Ok(Response::success(request_id, snapshot)?)))
                 },
             )
             .await?
@@ -102,6 +104,10 @@ impl SessionHistory<'_> {
                                 show_exchange_timestamps: settings
                                     .desired
                                     .show_exchange_timestamps
+                                    .unwrap_or(true),
+                                show_sticky_prompt: settings
+                                    .desired
+                                    .show_sticky_prompt
                                     .unwrap_or(true),
                                 target,
                                 focus_block,

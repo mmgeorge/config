@@ -22,6 +22,7 @@ local session_open = require("forge.views.harness.session_open")
 ---@field target ForgeSavedTranscriptTarget[]
 ---@field show_transcript_guides boolean
 ---@field show_exchange_timestamps boolean
+---@field show_sticky_prompt boolean
 ---@field focus_block? string
 
 ---@class ForgeSavedTranscriptView
@@ -33,6 +34,8 @@ local session_open = require("forge.views.harness.session_open")
 ---@field input? ForgeInputView
 ---@field commands? ForgeViewCommandSet
 ---@field group? integer
+---@field sticky_prompt? ForgeStickyPrompt
+---@field show_sticky_prompt boolean
 ---@field previous_winbar? string
 ---@field winbar? string
 ---@field quit? fun()
@@ -72,6 +75,7 @@ function M.render(view, block, current, done)
   end
   local function complete(failure)
     view.render_pending = nil
+    if view.sticky_prompt then view.sticky_prompt.refresh() end
     done(failure)
     if not view.render_pending then
       local next_render = table.remove(view.render_queue, 1)
@@ -100,7 +104,8 @@ function M.prepare(result, current, done)
   })
   layout.configure_transcript_buffer(transcript.buffer)
   vim.b[transcript.buffer].forge_transcript_guides = result.show_transcript_guides
-  local view = { session = result.session, transcript = transcript, revision = 0, render_queue = {} }
+  local view = { session = result.session, transcript = transcript, revision = 0, render_queue = {},
+    show_sticky_prompt = result.show_sticky_prompt ~= false }
   ---@cast view ForgeSavedTranscriptView
   view.details = require("forge.views.harness.saved_transcript_details").new(view, result, M.render)
   M.render(view, result.block, current, function(failure)
@@ -123,6 +128,8 @@ function M.replace(view, result, current, done)
     if not current() then return end
     if not failure then
       view.session = result.session
+      view.show_sticky_prompt = result.show_sticky_prompt ~= false
+      if view.sticky_prompt then view.sticky_prompt.set_visible(view.show_sticky_prompt) end
       view.details = require("forge.views.harness.saved_transcript_details").new(view, result, M.render)
       vim.b[view.transcript.buffer].forge_transcript_guides = result.show_transcript_guides
       require("forge.timestamps").set_visible(view.transcript, result.show_exchange_timestamps ~= false)
@@ -247,6 +254,7 @@ function M.attach(view, window, retry)
     end
   end
   view.group = vim.api.nvim_create_augroup("ForgeSavedTranscript" .. buffer, { clear = true })
+  view.sticky_prompt = require("forge.views.harness.sticky_prompt").attach(view.transcript, view.group, view.show_sticky_prompt)
   vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
     group = view.group, buffer = buffer,
     callback = function() vim.cmd.stopinsert() end,
@@ -282,6 +290,7 @@ function M.release(view, preserve_buffer)
   if view.closed then return end
   view.closed = true
   if view.group then vim.api.nvim_del_augroup_by_id(view.group) end
+  if view.sticky_prompt then view.sticky_prompt.close() end
   if view.provider_usage_panel then view.provider_usage_panel.close() end
   local picker = require("forge.views.picker")
   if picker.is_open(view.transcript.document) then picker.close(false) end

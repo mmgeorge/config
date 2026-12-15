@@ -268,6 +268,9 @@ pub struct BlockMetadata {
     /// Submitted message whose local timeline preview this prompt replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_input_id: Option<String>,
+    /// Folded text of an expanded opening prompt, for windows scrolled past its first row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_preview: Option<String>,
     /// Top-level exchange whose transcript contains this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_exchange: Option<String>,
@@ -336,6 +339,7 @@ impl BlockMetadata {
     fn allocated_bytes(&self) -> usize {
         use std::mem::size_of;
         self.prompt_input_id.as_ref().map_or(0, String::capacity)
+            + self.prompt_preview.as_ref().map_or(0, String::capacity)
             + self.marker_highlight.as_ref().map_or(0, String::capacity)
             + self
                 .transcript_exchange

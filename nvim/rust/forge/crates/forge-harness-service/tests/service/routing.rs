@@ -30,6 +30,12 @@ async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
     let opened = host.open_session(1, initialize(&fixture)?).await?;
     let snapshot: SessionSnapshot = opened.decode_result()?.context("session did not open")?;
     let id = snapshot.session.id;
+    Client::new(&host)
+        .rpc(
+            Some(id.as_str()),
+            ConfigureSession::default().show_sticky_prompt(false),
+        )
+        .await?;
     host.sessions.shutdown(Duration::from_secs(2)).await?;
     let reader = service();
     let initialized = reader.initialize_services(2, initialize(&fixture)?).await?;
@@ -39,6 +45,7 @@ async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
     let session = Some(id.as_str());
     let transcript = client.rpc(session, TranscriptRequest::default()).await?;
     assert_eq!(transcript.session.id, id);
+    assert!(!transcript.show_sticky_prompt);
     let usage = client
         .rpc(
             session,
@@ -301,7 +308,10 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
         assert!(test.client.rpc(session, reply).await.is_err());
         Ok::<_, forge_harness::HarnessError>(())
     };
-    let (result, ()) = tokio::try_join!(async { Ok::<_, forge_harness::HarnessError>(query.await?) }, callback)?;
+    let (result, ()) = tokio::try_join!(
+        async { Ok::<_, forge_harness::HarnessError>(query.await?) },
+        callback
+    )?;
     assert!(
         !result.is_failure() && result.text.contains("callback_source"),
         "{}",

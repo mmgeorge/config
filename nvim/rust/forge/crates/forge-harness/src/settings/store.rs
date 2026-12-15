@@ -329,6 +329,9 @@ pub struct PortableSettings {
     /// Shows exchange timestamps, enabled by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_exchange_timestamps: Option<bool>,
+    /// Pins the opening prompt while scrolling, enabled by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_sticky_prompt: Option<bool>,
     #[serde(default)]
     /// Records selection by source identity, independent of provider display names.
     pub skill: BTreeMap<String, bool>,
@@ -407,6 +410,11 @@ impl PortableSettings {
                 self.show_exchange_timestamps.is_some()
                     && self.show_exchange_timestamps != previous.show_exchange_timestamps,
             ),
+            (
+                "show_sticky_prompt",
+                self.show_sticky_prompt.is_some()
+                    && self.show_sticky_prompt != previous.show_sticky_prompt,
+            ),
             ("skill", self.skill != previous.skill),
             ("mcp", self.mcp != previous.mcp),
         ]
@@ -484,6 +492,9 @@ impl PortableSettings {
         }
         if overriding.show_exchange_timestamps.is_some() {
             self.show_exchange_timestamps = overriding.show_exchange_timestamps;
+        }
+        if overriding.show_sticky_prompt.is_some() {
+            self.show_sticky_prompt = overriding.show_sticky_prompt;
         }
         if overriding.approval_timeout.is_some() {
             self.approval_timeout = overriding.approval_timeout;
@@ -865,7 +876,8 @@ impl SettingsStore {
 
     /// Resolve the global Rulesync definition source independently of the active workspace.
     pub fn catalog_root(&self) -> Result<Option<PathBuf>> {
-        crate::storage::preferences::catalog_root(&self.connection).map_err(crate::HarnessError::from)
+        crate::storage::preferences::catalog_root(&self.connection)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Read catalog additions and disabled-by-default selections from one SQLite snapshot.

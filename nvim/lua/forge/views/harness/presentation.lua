@@ -34,6 +34,7 @@ function M.open(options, callback)
   local identity = "harness:" .. options.session_id .. ":" .. tostring(vim.uv.hrtime())
   ---@class HarnessPresentation
   ---@field status_view HarnessStatusView
+  ---@field sticky_prompt ForgeStickyPrompt
   ---@field can_interrupt_steering? boolean
   ---@field runtime_epoch? string Runtime epoch of the host session owner that holds the documents,
   ---  when `options.runtime_epoch` reports one.
@@ -278,6 +279,7 @@ function M.open(options, callback)
   local transcript_tick = vim.api.nvim_buf_get_changedtick(options.transcript_buffer)
   local function reject_open(message)
     owner.closed = true
+    if owner.sticky_prompt then owner.sticky_prompt.close() end
     if owner.status_view then owner.status_view:close() end
     if owner.selection then owner.selection.close() end
     if owner.group then vim.api.nvim_del_augroup_by_id(owner.group) end
@@ -344,6 +346,9 @@ function M.open(options, callback)
   owner.transcript.fold_loading = {}
   owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window)
   owner.views[options.transcript_window] = owner.view
+  owner.group = vim.api.nvim_create_augroup("ForgeHarnessPresentation" .. tostring(vim.uv.hrtime()), { clear = true })
+  owner.sticky_prompt = require("forge.views.harness.sticky_prompt").attach(
+    owner.transcript, owner.group, options.show_sticky_prompt ~= false)
   request_open(function(opened, failure)
     if startup then startup.mark("document.open.received", { error = failure, rust = opened and opened.startup_timing }) end
     if not alive() then
@@ -372,6 +377,7 @@ function M.open(options, callback)
     owner.ready = true
     owner.status_view:schedule_refresh(opened.activity_due_in_ms)
     response_reveal:publish(owner.transcript, owner.views, true)
+    owner.sticky_prompt.refresh()
     owner.exchange_speed = type(opened.exchange_speed) == "string" and opened.exchange_speed or nil
     owner.diff_view = opened.diff_view and opened.diff_view ~= vim.NIL and opened.diff_view or { visibility = "all", presentation = "full" }
     clamp_preview()
@@ -677,6 +683,7 @@ function M.open(options, callback)
         response_reveal:publish(owner.transcript, owner.views,
           exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil,
           owner.status_view:handoff())
+        owner.sticky_prompt.refresh()
         for _, waiter in ipairs(waiters) do waiter() end
         if result.syntax_pending then owner.highlight() end
         if owner.pending then owner.sync() end
@@ -1330,6 +1337,7 @@ function M.open(options, callback)
     owner.transcript.fold_loading = {}
     cancel_refresh_timer()
     if owner.terminals then owner.terminals.close() end
+    owner.sticky_prompt.close()
     if owner.group then vim.api.nvim_del_augroup_by_id(owner.group) end
     for _, output in ipairs(owner.output) do output.close() end
     owner.status_view:close()
@@ -1348,7 +1356,6 @@ function M.open(options, callback)
     end
     return true
   end
-  owner.group = vim.api.nvim_create_augroup("ForgeHarnessPresentation" .. tostring(vim.uv.hrtime()), { clear = true })
   vim.api.nvim_create_autocmd("TextYankPost", {
     group = owner.group, buffer = options.transcript_buffer,
     callback = function()

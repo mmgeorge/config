@@ -31,6 +31,7 @@ local M = {}
 ---@field layout? ForgeContentLayout
 ---@field marker_highlight? string
 ---@field transcript_exchange? string
+---@field prompt_preview? string
 ---@field gutter? table[]
 ---@field gaps? ForgeDiffGap[]
 ---@field source_overlay? table[]

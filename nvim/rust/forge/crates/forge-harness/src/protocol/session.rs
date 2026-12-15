@@ -98,6 +98,7 @@ pub struct SessionSnapshot {
     /// Initial visibility of transcript gutter guides.
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
+    pub show_sticky_prompt: bool,
     /// Visibility of token counts inherited from defaults.
     pub show_token_usage: Option<bool>,
 }

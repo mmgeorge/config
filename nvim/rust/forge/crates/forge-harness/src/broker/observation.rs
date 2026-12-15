@@ -748,7 +748,9 @@ impl BrokerObserver {
                 Ok(self
                     .presentation
                     .lock()
-                    .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?
+                    .map_err(|_| {
+                        crate::HarnessError::Poisoned("session presentation lock poisoned")
+                    })?
                     .resident_exchange(id)
                     .filter(|exchange| {
                         exchange.cancellation_requested
@@ -875,11 +877,9 @@ impl BrokerObserver {
                 && status_exchange.is_some()
                 && source_session.id == self.session_id
             {
-                Some(
-                    self.presentation
-                        .lock()
-                        .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?,
-                )
+                Some(self.presentation.lock().map_err(|_| {
+                    crate::HarnessError::Poisoned("session presentation lock poisoned")
+                })?)
             } else {
                 None
             };
@@ -1127,6 +1127,7 @@ impl BrokerObserver {
             show_context_growth: settings.show_context_growth,
             show_transcript_guides: settings.show_transcript_guides.unwrap_or(true),
             show_exchange_timestamps: settings.show_exchange_timestamps.unwrap_or(true),
+            show_sticky_prompt: settings.show_sticky_prompt.unwrap_or(true),
             check_editing: self.check_editing.load(Ordering::Acquire),
             tui_test: settings.tui_test.unwrap_or(false),
             runtime_epoch: self.runtime_epoch.clone(),

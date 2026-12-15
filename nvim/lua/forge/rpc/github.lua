@@ -382,6 +382,7 @@ local M = {}
 ---@field thought? ForgeGithubTextRange[]
 ---@field change_scope? ForgeGithubChangeScope
 ---@field prompt_input_id? string
+---@field prompt_preview? string
 ---@field transcript_exchange? string
 ---@field diff_question_anchor? string
 ---@field diff_question_file? string

@@ -640,6 +640,7 @@ local function render()
   end
   state.presentation = require("forge.views.harness.presentation").open({
     show_exchange_timestamps = state.show_exchange_timestamps,
+    show_sticky_prompt = state.show_sticky_prompt,
     startup_trace = state.startup_trace,
     capability = function() return state.capability end,
     runtime_epoch = presentation_epoch,

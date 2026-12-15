@@ -118,6 +118,7 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
             approval_mode: Some(ApprovalMode::Deny),
             subagent_limit: Some(NonZeroUsize::try_from(12usize)?.into()),
             show_token_usage: Some(false),
+            show_sticky_prompt: Some(false),
             ..PortableSettings::default()
         },
         ProviderDefaults {
@@ -143,6 +144,7 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
         .context("missing initial snapshot")?;
     assert_eq!(initial.subagent_limit, 12);
     assert_eq!(initial.show_token_usage, Some(false));
+    assert!(!initial.show_sticky_prompt);
     assert_eq!(initial.session.approval_mode, ApprovalMode::Deny);
     assert_eq!(initial.session.model, "mock-model");
     assert_eq!(initial.session.effort, "low");
@@ -271,7 +273,8 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
                 .access(access)
                 .subagent_limit(24)?
                 .show_transcript_guides(false)
-                .show_exchange_timestamps(false),
+                .show_exchange_timestamps(false)
+                .show_sticky_prompt(false),
         )
         .await?;
     let changed = client
@@ -293,6 +296,7 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     assert_eq!(current.subagent_limit, 24);
     assert!(!current.show_transcript_guides);
     assert!(!current.show_exchange_timestamps);
+    assert!(!current.show_sticky_prompt);
     let saved = client
         .rpc(session, GetSettings::default())
         .await?
@@ -304,14 +308,17 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     );
     assert_eq!(layers.session.show_transcript_guides, Some(false));
     assert_eq!(layers.session.show_exchange_timestamps, Some(false));
+    assert_eq!(layers.session.show_sticky_prompt, Some(false));
     assert_eq!(layers.session.approval_timeout, Some(timeout));
     assert!(layers.global.subagent_limit.is_none());
     assert!(layers.global.show_transcript_guides.is_none());
     assert!(layers.global.show_exchange_timestamps.is_none());
+    assert!(layers.global.show_sticky_prompt.is_none());
     assert!(layers.global.approval_timeout.is_none());
     let sibling = client.rpc(session, NewSessionRequest::default()).await?;
     assert!(sibling.show_transcript_guides);
     assert!(sibling.show_exchange_timestamps);
+    assert!(sibling.show_sticky_prompt);
     assert_eq!(sibling.subagent_limit, 8);
     let sibling_id = sibling.session.id.as_str();
     let other = client

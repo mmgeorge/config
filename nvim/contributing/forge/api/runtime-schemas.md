@@ -63,6 +63,7 @@ pub struct BrokerSnapshot {
     /// Effective visibility of top-level transcript gutter guides.
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
+    pub show_sticky_prompt: bool,
     pub check_editing: bool,
     pub runtime_epoch: String,
     pub snapshot_revision: u64,

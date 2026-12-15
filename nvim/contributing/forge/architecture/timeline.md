@@ -1038,6 +1038,19 @@ parts. Each fenced block contributes a filename, language or generic code tag,
 and consecutive quoted lines contribute one quote tag. Expansion uses the
 original block, including its whitespace.
 
+When an opening prompt expands, the message projection also sends its folded
+row as `prompt_preview`. Live and saved transcript windows use `sticky_prompt`
+to pin the opening below the winbar. After scrolling or publication, the
+window resolves the first visible block's `transcript_exchange` through the
+replica and looks up that exchange's `:prompt` block. A collapsed prompt
+already has the display row in the buffer. This lookup needs no host request
+or history scan. A non-focusable float covers the first text row without
+moving the viewport or adding text to the replica. It yields to the active
+cursor and selections and closes when the opening is visible or the window
+leaves the transcript. The host resolves `show_sticky_prompt` from the
+session and global display settings, defaulting to true. A settings
+publication refreshes each visible header even if the viewport stays still.
+
 The host builds pending rows from admitted submit commands and the committed
 input snapshot. Explicit follow-ups go under “Queued follow-up inputs”. A
 prompt directed at the active invocation goes under “Steering active turn”.

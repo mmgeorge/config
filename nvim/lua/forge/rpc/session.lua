@@ -124,6 +124,7 @@ local M = {}
 ---@field show_context_growth? boolean
 ---@field show_transcript_guides boolean
 ---@field show_exchange_timestamps boolean
+---@field show_sticky_prompt boolean
 ---@field check_editing boolean
 ---@field tui_test? boolean
 ---@field checks_running boolean
@@ -151,7 +152,7 @@ local M = {}
 ---@class ForgeSessionRpcBlock
 ---@field id string
 ---@field text string[]
----@field metadata {prompt_input_id?:string, transcript_exchange?:string, exchange_opened_at_ms?:integer, content_node?:string, marker_highlight?:string}
+---@field metadata {prompt_input_id?:string, prompt_preview?:string, transcript_exchange?:string, exchange_opened_at_ms?:integer, content_node?:string, marker_highlight?:string}
 
 ---@class ForgeSessionRpcPreview
 ---@field document string
@@ -159,6 +160,7 @@ local M = {}
 ---@field block ForgeSessionRpcBlock[]
 ---@field show_transcript_guides boolean
 ---@field show_exchange_timestamps boolean
+---@field show_sticky_prompt boolean
 
 ---@alias ForgeSessionRpcOwner {kind:"exchange"|"notice"|"compaction", id:string}
 ---@alias ForgeSessionRpcDetailTarget

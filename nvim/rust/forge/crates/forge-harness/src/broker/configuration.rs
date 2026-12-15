@@ -423,7 +423,8 @@ impl ConfigurationReconcileJob {
             ProviderError::Combined { primary, secondary } => {
                 Self::unchanged_failure(primary) && secondary.iter().all(Self::unchanged_failure)
             }
-            ProviderError::PreparationFailed(cause) | ProviderError::WithSource { error: cause, .. } => Self::unchanged_failure(cause),
+            ProviderError::PreparationFailed(cause)
+            | ProviderError::WithSource { error: cause, .. } => Self::unchanged_failure(cause),
             ProviderError::Unsupported(_) => true,
             ProviderError::Contract(_)
             | ProviderError::Cleanup(_)
@@ -490,7 +491,8 @@ impl ConfigurationReconcileJob {
                     .context(crate::provider::ProviderError::MutationUnconfirmed)
             })?;
         guard.registry.collect_cleanup().await.map_err(|error| {
-            crate::error::HarnessError::from(error).context(crate::provider::ProviderError::MutationUnconfirmed)
+            crate::error::HarnessError::from(error)
+                .context(crate::provider::ProviderError::MutationUnconfirmed)
         })?;
         let receipt = receipt
             .lock()
@@ -1328,6 +1330,7 @@ impl HarnessBroker {
             || candidate.params.tool_timeout.is_some()
             || candidate.params.show_transcript_guides.is_some()
             || candidate.params.show_exchange_timestamps.is_some()
+            || candidate.params.show_sticky_prompt.is_some()
             || candidate.subagent_limit.is_some()
         {
             crate::settings::SettingScope::Session
@@ -1403,6 +1406,10 @@ impl HarnessBroker {
             }
             if let Some(enabled) = candidate.params.show_exchange_timestamps {
                 portable.show_exchange_timestamps = Some(enabled);
+                changed = true;
+            }
+            if let Some(enabled) = candidate.params.show_sticky_prompt {
+                portable.show_sticky_prompt = Some(enabled);
                 changed = true;
             }
         }
