@@ -8,6 +8,10 @@
 local test_path, case_name = arg[1], arg[2]
 assert(test_path, "usage: minitest_shard.lua <test file> [case]")
 
+-- Session visits and other editor state must never reach the user's state directory.
+local stdpath, state_directory = vim.fn.stdpath, vim.fn.tempname()
+vim.fn.stdpath = function(kind) return kind == "state" and state_directory or stdpath(kind) end
+
 local MiniTest = require("mini.test")
 -- An empty script path keeps mini.test from sourcing a project `scripts/minitest.lua` instead.
 MiniTest.setup({ script_path = "", silent = true })

@@ -5,6 +5,7 @@ local layout = require("forge.views.harness.layout")
 local notifications = require("forge.infra.notifications")
 local session = require("forge.session")
 local session_open = require("forge.views.harness.session_open")
+local session_visits = require("forge.views.harness.session_visits")
 local saved_navigation = require("forge.views.harness.saved_navigation")
 local saved_transcript = require("forge.views.harness.saved_transcript")
 
@@ -43,6 +44,9 @@ end
 ---@param state ForgeHarnessPresentationState
 local function activate_state(state)
   session.select_harness(state)
+  if state.session and state.timeline_tab == vim.api.nvim_get_current_tabpage() then
+    session_visits.record(state.session)
+  end
 end
 
 ---@param window integer
@@ -238,6 +242,7 @@ function M.session_deleted(session_id)
   state_by_session_id[session_id] = nil
   session.harness_by_id[session_id] = nil
   for state in pairs(deleted_state_set) do discard_view(state) end
+  session_visits.forget(session_id)
   require("forge.views.harness.tabline").refresh()
 end
 
@@ -259,6 +264,7 @@ function M.history_clear()
   end
   state_by_session_id = {}
   session.harness_by_id = {}
+  session_visits.forget()
   require("forge.views.harness.tabline").refresh()
   session.select_harness(session.new_harness_state())
 end

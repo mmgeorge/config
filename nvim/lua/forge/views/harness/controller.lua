@@ -2402,6 +2402,10 @@ function M.open_session_picker()
   require("forge.views.harness.session_picker").open(picker_host(harness_state()), { manage_sessions = true })
 end
 
+function M.open_last_session()
+  require("forge.views.harness.session_picker").open_last()
+end
+
 function M.open_info_picker()
   local state = harness_state()
   local session_id = state.session and state.session.id
@@ -2808,6 +2812,11 @@ local function dispatch_slash_command(state, parsed)
   if text == "/sessions" or text == "/s" then
     set_composer_text(state.composer_buf, "")
     M.open_session_picker()
+    return
+  end
+  if text == "/last" then
+    set_composer_text(state.composer_buf, "")
+    M.open_last_session()
     return
   end
   if text == "/undo" then
@@ -3922,6 +3931,7 @@ function M.command_set(pane)
   end)
   command_set.register(set, "agent", M.open_agent_picker)
   command_set.register(set, "sessions", M.open_session_picker)
+  command_set.register(set, "last_session", M.open_last_session)
   command_set.register(set, "info", M.open_info_picker)
   command_set.register(set, "background", M.open_background_picker)
   command_set.register(set, "open_timeline", function(context)

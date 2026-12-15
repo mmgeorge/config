@@ -1102,6 +1102,7 @@ do
     { "/config", "open_config" },
     { "/skills", "open_skill_picker" }, { "/mcp", "open_mcp_picker" }, { "/rename", "rename_session" },
     { "/sessions", "open_session_picker" }, { "/s", "open_session_picker" },
+    { "/last", "open_last_session" },
     { "/provider", "select_provider" }, { "/questions", "reopen_question" },
   }
   local routed_method = {}
@@ -2007,6 +2008,7 @@ T["composer_and_transcript_bind_only_their_own_actions"] = function()
   for _, pane in ipairs({ composer, transcript }) do
     eq(keymap.find("<leader>r", pane), nil)
     eq(keymap.get("<leader>s", pane).buffer, 1)
+    eq(keymap.get("<leader>l", pane).buffer, 1)
   end
 end
 
@@ -4158,6 +4160,102 @@ T["discussion jumps focus the exact prompt and its working heading on resume and
   eq(state.selected_agent_run_id, nil)
   eq(state.presentation.timeline_key, "main")
   tabs.host:expect_no_request(rpc.session.transcript_get)
+end
+
+local function submit_last(tabs)
+  tabs.host:respond(require("forge.rpc").active.prompt_history_record, {})
+  buffer.set(tabs.session.harness.composer_buf, { "/last" })
+  tabs.controller.submit()
+end
+
+T["last toggles the two most recently focused sessions without reopening their tabs"] = function()
+  local tabs = session_tabs()
+  local first = tabs.create("first")
+  local other = tabs.create("other")
+  local foo = tabs.create("foo")
+  vim.api.nvim_set_current_win(first.transcript_win)
+  vim.api.nvim_set_current_win(first.composer_win)
+  tabs.controller.with_state(other, tabs.controller.refresh_winbar)
+  buffer.set(foo.composer_buf, { "unsent" })
+  submit_last(tabs)
+  eq(vim.api.nvim_get_current_win(), foo.composer_win)
+  eq(buffer.text(foo.composer_buf), "unsent")
+  submit_last(tabs)
+  eq(vim.api.nvim_get_current_win(), first.composer_win)
+  eq(buffer.text(first.composer_buf), "")
+  tabs.host:expect_no_request(require("forge.rpc").session.resume)
+  tabs.failures:assert_none()
+end
+
+T["last session shortcut preserves drafts and links the destination transcript back"] = function()
+  local tabs = session_tabs()
+  local first = tabs.create("first")
+  local foo = tabs.create("foo")
+  buffer.set(foo.composer_buf, { "work in progress" })
+  keymap.invoke("<leader>l")
+  eq(vim.api.nvim_get_current_win(), first.composer_win)
+  vim.api.nvim_set_current_win(first.transcript_win)
+  keymap.invoke(",")
+  eq(vim.api.nvim_get_current_win(), foo.composer_win)
+  eq(buffer.text(foo.composer_buf), "work in progress")
+  vim.api.nvim_set_current_win(foo.transcript_win)
+  keymap.invoke("<leader>l")
+  eq(vim.api.nvim_get_current_win(), first.composer_win)
+  tabs.failures:assert_none()
+end
+
+T["last restores a saved visit in the startup tab and toggles back"] = function()
+  local visits = require("forge.views.harness.session_visits")
+  local workspace = vim.fn.getcwd()
+  visits.record({ id = "older", workspace = workspace })
+  visits.record({ id = "visited", workspace = workspace })
+  package.loaded["forge.views.harness.session_visits"] = nil
+  local tabs = session_tabs()
+  local startup = tabs.create("startup")
+  local tab = startup.timeline_tab
+  local rpc = require("forge.rpc")
+  tabs.host:respond(rpc.session.list, {
+    tabs.snapshot("older").session, tabs.snapshot("startup").session, tabs.snapshot("visited").session,
+  })
+  submit_last(tabs)
+  wait_until(function() return tabs.session.selected_harness().session.id == "visited" end,
+    "the saved visit did not replace the startup session", { errors = tabs.failures })
+  eq(vim.api.nvim_get_current_tabpage(), tab)
+  submit_last(tabs)
+  wait_until(function() return tabs.session.selected_harness() == startup end,
+    "the startup session did not reopen", { errors = tabs.failures })
+  eq(vim.api.nvim_get_current_win(), startup.composer_win)
+  tabs.failures:assert_none()
+end
+
+T["last ignores a late catalog reply after another tab takes focus"] = function()
+  local tabs = session_tabs()
+  local rpc = require("forge.rpc")
+  local first = tabs.create("first")
+  local second = tabs.create("second")
+  vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(first.timeline_tab))
+  tabs.host:defer(rpc.session.list)
+  keymap.invoke("<leader>l", { window = second.composer_win })
+  local pending = tabs.host:take(rpc.session.list)
+  local foo = tabs.create("foo")
+  pending:reply({ tabs.snapshot("first").session })
+  tabs.host:expect_no_request(rpc.session.resume)
+  eq(vim.api.nvim_get_current_win(), foo.composer_win)
+  tabs.failures:assert_none()
+end
+
+T["last forgets a missing destination without opening an unrelated chat"] = function()
+  local tabs = session_tabs()
+  local rpc = require("forge.rpc")
+  local first = tabs.create("first")
+  local second = tabs.create("second")
+  vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(first.timeline_tab))
+  tabs.host:respond(rpc.session.list, { tabs.snapshot("other").session })
+  keymap.invoke("<leader>l", { window = second.composer_win })
+  eq(require("forge.views.harness.session_visits").previous(second.session), nil)
+  eq(vim.api.nvim_get_current_win(), second.composer_win)
+  tabs.host:expect_no_request(rpc.session.resume)
+  tabs.failures:assert_none()
 end
 
 T["session_picker_tabs"] = function()

@@ -132,6 +132,7 @@
 ---@field status_details ForgeKeymap
 ---@field agent ForgeKeymap
 ---@field sessions ForgeKeymap
+---@field last_session ForgeKeymap
 ---@field open_timeline ForgeKeymap
 ---@field timeline_back ForgeKeymap
 ---@field reopen_question ForgeKeymap
@@ -405,6 +406,7 @@ M.defaults = {
       status_details = false,
       agent = "<leader>g",
       sessions = "<leader>s",
+      last_session = "<leader>l",
       background = false,
       open_timeline = { "<CR>", "." },
       timeline_back = ",",

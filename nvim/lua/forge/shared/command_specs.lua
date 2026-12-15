@@ -192,6 +192,7 @@ M.view_specs = {
       prompt_slash = "/agents", prompt_picker = "open_agent_picker" },
     { id = "sessions", label = "sessions", desc = "Search and preview durable Harness sessions", modes = "n", pinned = false,
       prompt_slash = "/sessions", prompt_picker = "open_session_picker" },
+    { id = "last_session", label = "last session", desc = "Return to the previous Harness session in this workspace", modes = "n", pinned = false },
     { id = "info", label = "info", desc = "Show information about the current Harness session", modes = "n", pinned = false,
       prompt_slash = "/info", prompt_picker = "open_info_picker" },
     { id = "background", label = "terminals", desc = "Open running background terminals", modes = "n", pinned = false },

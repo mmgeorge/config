@@ -10,6 +10,7 @@ local session = require("forge.session")
 local session_preview = require("forge.views.harness.session_preview")
 local perf = require("forge.infra.perf")
 local session_navigation = require("forge.views.harness.session_navigation")
+local session_visits = require("forge.views.harness.session_visits")
 
 local active = nil
 ---@type table<string, boolean>
@@ -117,14 +118,14 @@ local function dismiss(instance, preserve_focus, origin_mode)
   if origin then popup_window.restore_origin(origin) end
 end
 
----@param instance table
+---@param workspace string
 ---@param entry table
----@param selection ForgeHarnessSessionSelection
-local function resume_session(instance, entry, selection)
-  local open_mode = selection.open_mode
+---@param open_mode "current"|"tab"
+---@param close? fun()
+local function resume_session(workspace, entry, open_mode, close)
   local current_session = session.harness.session or {}
   local already_open = session_navigation.is_open(entry.id)
-  if not already_open and not session_navigation.same_workspace(entry.workspace, instance.workspace) then
+  if not already_open and not session_navigation.same_workspace(entry.workspace, workspace) then
     notifications.warn("Cross-worktree sessions are history-only. Open Harness from that worktree to resume.", "ForgeSessions")
     return
   end
@@ -132,19 +133,51 @@ local function resume_session(instance, entry, selection)
     -- Keep the picker open until the destination session has loaded.
     local started = require("forge.views.harness").switch_provider(entry.provider, {
       kind = "resume", session_id = entry.id, persist_default = false, open_mode = open_mode,
-      on_settled = open_mode == "current" and selection.close or nil,
+      on_settled = open_mode == "current" and close or nil,
     })
-    if started and open_mode == "tab" then selection.close() end
+    if started and open_mode == "tab" and close then close() end
     return
   end
-  local activation = { open_mode = open_mode }
-  if open_mode == "tab" then
-    selection.close()
-  else
-    -- Keep the preview on screen until the new session replaces the panes beneath it.
-    activation.on_settled = selection.close
+  -- Keep the preview on screen until the new session replaces the panes beneath it.
+  if open_mode == "tab" and close then close() end
+  session_navigation.resume(entry.id, { open_mode = open_mode, on_settled = open_mode == "current" and close or nil })
+end
+
+---Focus an open session immediately. Resolve a saved ID through the same catalog as /sessions.
+function SessionPicker.open_last()
+  local state = session.harness
+  local record = state.session
+  if not record or not record.workspace then return end
+  local id = session_visits.previous(record)
+  if not id then
+    vim.api.nvim_echo({ { "No previous Harness session in this workspace." } }, false, {})
+    return
   end
-  session_navigation.resume(entry.id, activation)
+  if session_navigation.is_open(id) then
+    local jump = require("forge.infra.jump")
+    local origin = jump.push(vim.api.nvim_get_current_win())
+    session_navigation.resume(id, { open_mode = "current" })
+    local target = session.harness_by_id[id]
+    local window = target and target.timeline_tab == vim.api.nvim_get_current_tabpage()
+      and target.transcript_win or vim.api.nvim_get_current_win()
+    jump.link(window, origin)
+    return
+  end
+  local selection, generation = session.harness_selection(), client.host_get_generation()
+  rpc.session.list({ scope = "repo", workspace = record.workspace }, function(entries, failure)
+    if selection ~= session.harness_selection() or generation ~= client.host_get_generation()
+      or state.timeline_tab ~= vim.api.nvim_get_current_tabpage()
+      or not state.session or state.session.id ~= record.id then return end
+    if failure then notifications.error(failure, "ForgeSessions") return end
+    for _, entry in ipairs(entries or {}) do
+      if entry.id == id then
+        resume_session(record.workspace, entry, "current")
+        return
+      end
+    end
+    session_visits.forget(id)
+    vim.api.nvim_echo({ { "The previous Harness session is no longer available." } }, false, {})
+  end)
 end
 
 local build_spec
@@ -486,7 +519,7 @@ function SessionPicker.open(host, options)
   }
   instance.on_select = options.on_select or function(entry, selection)
     if selection.action == "fork" then fork_session(instance, entry, selection)
-    else resume_session(instance, entry, selection) end
+    else resume_session(instance.workspace, entry, selection.open_mode, selection.close) end
   end
   active = instance
   load_session_list(instance)

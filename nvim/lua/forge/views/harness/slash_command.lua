@@ -40,6 +40,7 @@ M.completions = {
   { label = "/queue clear", detail = "Remove queued follow-up messages" },
   { label = "/plan cancel", detail = "Cancel the active plan" },
   { label = "/sessions", detail = "Search, preview, resume, stop, or delete a Harness session" },
+  { label = "/last", detail = "Return to the previous Harness session in this workspace" },
   { label = "/info", detail = "Show information about the current Harness session" },
   { label = "/activate", detail = "Use this session for editor AI actions" },
   { label = "/deactivate", detail = "Clear the active session for editor AI actions" },

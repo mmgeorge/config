@@ -1339,6 +1339,16 @@ cannot apply it.
 
 `ForgeHarnessLog` requires an open Harness session. Operation failures remain visible when logging is off.
 
+Run `/last` or press `<leader>l` in Normal mode in the Harness composer or
+transcript to return to the previous session you visited in this workspace.
+Forge focuses its tab if it is open and otherwise resumes it in the current
+tab. Repeat the command to switch back. The shortcut leaves drafts intact.
+
+Forge remembers the two most recent distinct sessions across Neovim restarts.
+If Harness starts on the last one you visited, `/last` opens the one before it.
+Picker previews and background activity leave the order unchanged. If there
+is no previous visit, Forge leaves the current session open.
+
 Inside Harness, `<leader>s` opens the session picker in Normal mode.
 The prompt commands `/sessions` and `/s` open the same picker.
 The picker takes up 35% of the Harness area. `/undo` opens the interaction list directly.
@@ -1368,8 +1378,7 @@ cards stay hidden in comparison views until you unarchive them.
 A list taller than the picker scrolls with the highlighted row, and the
 picker's bottom border then reads, for example, `Rows 1–7 of 16`, as every Forge picker
 does when its rows do not fit. The picker highlights the current session when it appears in the list.
-Choosing a session that another tab already shows moves it into the
-current tab and closes its former tab; the session you left stays under **Active**.
+The session you leave stays under **Active**.
 The transcript area previews the highlighted session in a layer drawn over the transcript,
 below its winbar. You can preview saved timelines before opening a session, including
 from **Select other session** when another editor owns the session. Hovering does not

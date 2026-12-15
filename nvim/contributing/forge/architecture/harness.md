@@ -144,6 +144,16 @@ after a retry. A successful resume owns
 the controller at the host. If its tab closed while waiting, the session list
 still exposes the local owner and its unload action.
 
+For `/last`, Lua records the current and previous distinct session IDs per
+workspace when `session_navigation` selects a foreground Harness tab.
+`session_visits` reads the pair on first use and replaces the file under
+`stdpath("state")/forge/session-visits/` when the pair changes. Temporary
+callback scopes, previews and background placement do not count as visits.
+The command focuses an open tab directly. For a closed destination it checks
+the ID against the workspace catalog and uses the picker's resume path.
+A change of selection or host invalidates a pending lookup. A missing ID
+drops out of the pair without substituting a chat based on activity time.
+
 Uppercase `S` in `/sessions` sends `session.active.terminate` for the highlighted
 session. The host fences new input and child launches for that controller.
 It terminates the selected provider binding and its managed children, then
