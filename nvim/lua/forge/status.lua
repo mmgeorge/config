@@ -1459,7 +1459,6 @@ function M.open(options)
   local title = options.comparison and (options.name or "BranchDiff") or "Status"
   state.commands = require("forge.document_commands").attach(state.replica, {
     view = options.comparison and "diff" or "status", title = title,
-    narrow_title = title,
     expand_gap = function(gap, block, done)
       if not state.active or state.replica.status ~= "Applied" then done(false) return end
       state.navigation = nil
@@ -1470,7 +1469,6 @@ function M.open(options)
       return state.diff_questions and require("forge.draft_comments").toggle_thread_fold(
         state.replica.buffer, vim.api.nvim_get_current_win())
     end,
-    diff_view = function() return state.replica.inventory and state.replica.inventory.diff_view end,
     keymaps = options.keymaps, handler = vim.tbl_extend("force", handler, options.handler or {}), changed = function(identity, closed)
       local source = identity and state.replica.source_entry[identity]
       if source and source.metadata and source.metadata.section and #source.metadata.section > 0 then

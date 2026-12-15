@@ -244,7 +244,7 @@ or discussion message on the same screen row where possible. If an edit removes
 the line, Status keeps the preceding row still and moves to the replacement or
 the next surviving line. When a discussion disappears, the cursor returns to
 its source. If the source disappeared too, the same line and file rules apply.
-Press `?` to see commands sorted by key sequence.
+The winbar shows the help shortcut. Press `?` to see all configured Status commands.
 
 Expand a file with `<Tab>`, select diff lines in Visual mode, and press `S` to
 stage them or `U` to unstage them. Each selected added or deleted row counts as a

@@ -212,7 +212,6 @@ highlights.setup()
 ---@field modes string|string[]
 ---@field keymap? "status"|"review"|"diff"|"harness"
 ---@field visual? boolean
----@field pinned boolean
 ---@field hints? table<string, fun(context: table): string?>
 ---@field views? table<ForgeStatusViewKind, boolean>
 

@@ -26,6 +26,7 @@ T["ok_opens_status_from_an_editor_buffer"] = function()
   stub(package.loaded, "lazy", { load = function() end })
   local plugin = require("plugins.forge")[1]
   plugin.init()
+  require("forge.infra.config").setup({ keymaps = { status = { help = "g?", ignore = false } } })
   local mapping = assert(vim.iter(plugin.keys):find(function(key) return key[1] == "ok" end), "missing Status shortcut")
   vim.keymap.set("n", mapping[1], mapping[2])
 
@@ -35,9 +36,22 @@ T["ok_opens_status_from_an_editor_buffer"] = function()
     "ok did not open Status")
   assert(vim.api.nvim_get_current_tabpage() ~= origin)
   eq(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":t"), "Status")
-  local winbar = vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true }).str
-  eq(winbar:match("^%S+"), "Status")
-  eq(require("forge.document_commands").status_preview_winbar(vim.api.nvim_win_get_width(0)), vim.wo.winbar)
+  local function visible_winbar()
+    local rendered = vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true }).str
+    return vim.trim((rendered:gsub(" +", " ")))
+  end
+  eq(visible_winbar(), "Status g? help")
+  vim.cmd("vsplit")
+  vim.api.nvim_win_set_width(0, 15)
+  vim.cmd("redraw")
+  eq(visible_winbar(), "Status g? help")
+  keymap.feed("g?")
+  eq(vim.bo.filetype, "ForgeHelp")
+  local stage_row = assert(buffer.find_row(0, "Stage hunk, file"))
+  local discard_row = assert(buffer.find_row(0, "Discard changes"))
+  eq(stage_row < discard_row, true)
+  eq(buffer.find_row(0, "Ignore file in Forge only"), nil)
+  eq(buffer.find_row(0, "g?") ~= nil, true)
 end
 
 T["open_places_cursor_on_first_staged_or_unstaged_heading"] = function()
@@ -2767,8 +2781,7 @@ T["worktree preview follows selection and releases late Status documents"] = fun
   eq(buffer.find_row(preview, "Unstaged changes (1)") ~= nil, true)
   eq(buffer.find_row(preview, "selected.txt") ~= nil, true)
   local winbar = vim.api.nvim_eval_statusline(vim.wo[window].winbar, { winid = window, use_winbar = true }).str
-  eq(winbar:match("^%S+"), "Status")
-  eq(winbar:find("help", 1, true) ~= nil, true)
+  eq(vim.trim(winbar), "Status")
   eq(vim.bo[preview].modifiable, false)
   eq(vim.api.nvim_get_current_win(), flow.active.win)
   eq(vim.api.nvim_win_get_config(window).focusable, false)

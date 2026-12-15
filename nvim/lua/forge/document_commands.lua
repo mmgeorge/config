@@ -246,31 +246,6 @@ function M.attach_selection(session, options)
   return owner
 end
 
----@param view string
----@param bindings? ForgeCommandBinding[] Installed bindings, omitted for a read-only preview.
-local function command_hints(view, bindings)
-  local bound = {}
-  for _, binding in ipairs(bindings or {}) do bound[binding.spec.id] = binding.keys[1] end
-  local hints = {}
-  for _, id in ipairs(specs.hint_command_ids_by_view[view] or {}) do
-    local spec = specs.by_id[id]
-    if spec and spec.pinned then
-      local key = bound[id]
-      if not bindings then key = keymaps.view_keys_for(spec.keymap or "status", id)[1] end
-      if key then hints[#hints + 1] = { id = id, key = key, label = spec.label } end
-    end
-  end
-  return hints
-end
-
----@param width integer
----@return string
-function M.status_preview_winbar(width)
-  local hints = command_hints("status")
-  if #hints == 0 then return "" end
-  return keymaps.render_hintbar(hints, width, { title = "Status", narrow_title = "Status" })
-end
-
 function M.attach(session, options)
   local normalize_gutter = options.view == "diff" or options.view == "status"
   local handler = vim.tbl_extend("force", {
@@ -332,7 +307,7 @@ function M.attach(session, options)
   local selection = M.attach_selection(session, { normalize = normalize_gutter })
   handler.visual_line_with_gutter = handler.visual_line_with_gutter or selection.start
   handler.help = handler.help or function()
-    keymaps.show_bindings_help(owner.binding, "Forge Commands", { sort_by_key = options.view == "status" })
+    keymaps.show_bindings_help(owner.binding, "Forge Commands")
   end
   local callbacks = {}
   for _, spec in ipairs(specs.specs) do
@@ -375,7 +350,7 @@ function M.attach(session, options)
       end
     end
   end
-  local hint = command_hints(options.view, owner.binding)
+  local help = vim.iter(owner.binding):find(function(binding) return binding.spec.id == "help" end)
   function owner.release_window(window)
     local previous = owner.window[window]
     if previous and vim.api.nvim_win_is_valid(window) and vim.wo[window].winbar == previous.value then
@@ -385,14 +360,7 @@ function M.attach(session, options)
     if window_owner[window] == owner then window_owner[window] = nil end
   end
   local function update_winbar()
-    if owner.closed or options.winbar == false or #hint == 0 then return end
-    local diff_view = options.diff_view and options.diff_view()
-    if diff_view then
-      for _, entry in ipairs(hint) do
-        if entry.id == "toggle_visibility" then entry.label = diff_view.visibility == "public" and "Public" or "All"
-        elseif entry.id == "toggle_presentation" then entry.label = diff_view.presentation == "semantic" and "Semantic" or "Full" end
-      end
-    end
+    if owner.closed or options.winbar == false then return end
     for window in pairs(owner.window) do
       if not vim.api.nvim_win_is_valid(window) or vim.api.nvim_win_get_buf(window) ~= session.buffer then owner.release_window(window) end
     end
@@ -411,9 +379,11 @@ function M.attach(session, options)
         local title, narrow_title = options.title, options.narrow_title
         if type(title) == "function" then title = title() end
         if type(narrow_title) == "function" then narrow_title = narrow_title() end
-        previous.value = keymaps.render_hintbar(hint, vim.api.nvim_win_get_width(window),
-          { title = title, narrow_title = narrow_title })
-        vim.wo[window].winbar = previous.value
+        local value = keymaps.render_view_winbar(vim.api.nvim_win_get_width(window), title or "", help, nil, nil, narrow_title)
+        if value ~= previous.value then
+          previous.value = value
+          vim.wo[window].winbar = value
+        end
       end
     end
   end

@@ -2023,7 +2023,6 @@ function M.open(options)
       view = batched and "review" or "pr",
       title = function() return titled((batched and "Review #" or "PR #") .. tostring(state.number or "")) end,
       narrow_title = function() return titled("< #" .. tostring(state.number or "")) end,
-      diff_view = function() return state.diff_view end,
       toggle_thread = function()
         return require("forge.draft_comments").toggle_thread_fold(state.replica.buffer, state.window)
       end,

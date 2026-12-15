@@ -113,8 +113,10 @@ checkout. The picker covers the origin with a non-focusable float immediately
 and shows loading text only if the first snapshot still needs time after
 100 ms. After delivery the preview
 closes the host document and uses `status_render` with the row's PR presentation.
-The preview renders the Status winbar at the float's width. The picker keeps
-keyboard focus and owns the active mappings.
+Status and Harness use the same winbar renderer. Status takes the help shortcut
+from the installed document bindings, which also supply the full help popup.
+The non-focusable worktree preview uses the renderer with only the Status title.
+The picker keeps keyboard focus and owns the active mappings.
 It keeps the last completed snapshot visible while preparing the next buffer,
 then swaps buffers in the same float. It skips intermediate selections while a
 read is pending. Empty results and picker disposal clear the preview.

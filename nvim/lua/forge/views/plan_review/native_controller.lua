@@ -152,7 +152,7 @@ local function refresh_winbar(review)
   if count and count > 0 then
     right_status = { { text = ("%d %s requested"):format(count, count == 1 and "change" or "changes"), group = "ForgeStatusHint" } }
   end
-  keymaps.apply_view_winbar(review.win, "PlanReview", "plan_review", review.command_set, detail, nil, right_status)
+  keymaps.apply_view_winbar(review.win, "PlanReview", "plan_review", review.command_set, detail, right_status)
 end
 
 local function adopt_revision(review, result)

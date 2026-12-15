@@ -1,5 +1,6 @@
 local client = require("forge.client")
 local input = require("forge.input")
+local keymaps = require("forge.shared.keymaps")
 local layout = require("forge.views.picker.layout")
 local notifications = require("forge.infra.notifications")
 local render = require("forge.status_render")
@@ -37,7 +38,7 @@ function M.new(origin, alive)
   end
 
   local function resize_status()
-    vim.wo[window].winbar = require("forge.document_commands").status_preview_winbar(geometry.width)
+    vim.wo[window].winbar = keymaps.render_view_winbar(geometry.width, "Status")
     render.resize(view.session, window)
   end
 

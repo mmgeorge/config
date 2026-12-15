@@ -284,7 +284,6 @@ function M.open_change(state)
           if not captured_review then state.notice(failure) done(false) return end
           send_review(captured_review, done)
         end,
-        diff_view = function() return owner.diff_view end,
         changed = function(identity, closed)
           if not identity then
             local cursor = vim.api.nvim_win_get_cursor(0)

@@ -352,7 +352,7 @@ function M.open(options)
     buffer.apply_snapshot(state.replica, opened.snapshot)
     if state.diff_view then
       state.commands = require("forge.document_commands").attach(state.replica, {
-        view = "diff", title = state.title, diff_view = function() return state.diff_view end,
+        view = "diff", title = state.title,
         expand_gap = function(gap, block, done)
           if state.pending or not state.active then done(false) return end
           local captured, failure = input.capture(state.replica, view_for(state, vim.api.nvim_get_current_win()),

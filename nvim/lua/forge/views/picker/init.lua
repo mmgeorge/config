@@ -316,14 +316,12 @@ function Picker._border_footer(instance, page, width)
       end
     end
     add_actions(false)
-    for _, spec in ipairs(command_specs.view_specs.picker) do
-      if spec.pinned then add(picker_keys(instance, spec.id)[1], spec.label, true) end
-    end
+    add(picker_keys(instance, "help")[1], specs.help.label, true)
     if page.search and page.search.show_hint then add(picker_keys(instance, "search")[1], specs.search.label) end
     add_actions(true)
   end
 
-  -- Reserve space for shared pins before deciding which contextual hints fit.
+  -- Reserve space for help before deciding which contextual hints fit.
   local included, segments = {}, {}
   local available = width - 2
   local count = 0

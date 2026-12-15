@@ -137,67 +137,11 @@ function M.setup_view_keymaps(buf, group, command_set, context)
   M.bind_commands(buf, group, specs, handlers, { keymaps = context.keymaps, pass_key = true })
 end
 
----Render the shared Forge command hints, preserving help and close in narrow windows.
----@param hint {id: string, key: string, label: string}[]
----@param width integer
----@param options? {title?: string, narrow_title?: string, inline?: boolean}
----@return string
-function M.render_hintbar(hint, width, options)
-  options = options or {}
-  local title = options.title or ""
-  local total = vim.fn.strdisplaywidth(title) + 2
-  local essential = { help = true, close = true }
-  for index, entry in ipairs(hint) do
-    total = total + vim.fn.strdisplaywidth(entry.key .. " " .. entry.label) + (index > 1 and 3 or 0)
-    if entry.id == "toggle_visibility" or entry.id == "toggle_presentation" then
-      essential[entry.id], essential.close = true, false
-    end
-  end
-  local narrow = total > width and type(options.narrow_title) == "string"
-  if total > width then title = options.narrow_title or "" end
-  local available = width - vim.fn.strdisplaywidth(title) - (title ~= "" and (narrow and 1 or 2) or 0)
-  local reserved = 0
-  local required, required_count = 0, 0
-  for _, entry in ipairs(hint) do
-    if essential[entry.id] then
-      local length = vim.fn.strdisplaywidth(entry.key .. " " .. entry.label)
-      reserved = reserved + length + 3
-      required = required + length + (required_count > 0 and 3 or 0)
-      required_count = required_count + 1
-    end
-  end
-  if required > available then title, narrow, available = "", true, width end
-  local parts = options.inline and {} or { "%#ForgeStatusLabel#", title:gsub("%%", "%%%%"), narrow and "%*" or "%*%<%=" }
-  if not options.inline and narrow and title ~= "" then parts[#parts + 1] = " " end
-  local selected = 0
-  for _, entry in ipairs(hint) do
-    local entry_width = vim.fn.strdisplaywidth(entry.key .. " " .. entry.label)
-    local required_entry = essential[entry.id]
-    if required_entry then reserved = reserved - entry_width - 3 end
-    if required_entry or entry_width + (selected > 0 and 3 or 0) + reserved <= available then
-      if selected > 0 then parts[#parts + 1] = "%#ForgeStatusHint# | %*" available = available - 3 end
-      parts[#parts + 1] = ("%%#ForgeStatusHintKey#%s%%*%%#ForgeStatusHint# %s%%*")
-        :format(entry.key:gsub("%%", "%%%%"), entry.label:gsub("%%", "%%%%"))
-      available, selected = available - entry_width, selected + 1
-    end
-  end
-  return table.concat(parts)
-end
-
----@param group string
----@param command_set ForgeViewCommandSet
----@param context? table
----@return string
-function M.view_hint(group, command_set, context)
-  return table.concat(vim.tbl_map(function(entry) return entry.key .. " " .. entry.label end,
-    M.view_hint_entries(group, command_set, context)), " | ")
-end
-
 ---Resolve hints from the same registered command specifications and configured keys as bindings.
 ---@param group string
 ---@param command_set ForgeViewCommandSet
 ---@param context? table
----@param surface? string
+---@param surface string
 ---@return {id: string, key: string, label: string}[]
 function M.view_hint_entries(group, command_set, context, surface)
   context = context or {}
@@ -206,95 +150,97 @@ function M.view_hint_entries(group, command_set, context, surface)
   for _, command_id in ipairs(command_set.order or {}) do
     local action = command_set.action_by_id[command_id]
     local spec = spec_by_id[command_id]
-    local key = M.view_keys_for(spec and spec.keymap or group, command_id)[1]
-    if action and spec and key and (not action.enabled or action.enabled(context)) then
-      local label
-      if surface then
-        if spec.hints and spec.hints[surface] then label = spec.hints[surface](context) end
-      elseif spec.pinned then label = spec.label end
-      if label and context.diff_view then
-        if command_id == "toggle_visibility" then label = context.diff_view.visibility == "public" and "Public" or "All"
-        elseif command_id == "toggle_presentation" then label = context.diff_view.presentation == "semantic" and "Semantic" or "Full" end
-      end
+    local hint = spec and spec.hints and spec.hints[surface]
+    if action and spec and hint and (not action.enabled or action.enabled(context)) then
+      local key = M.view_keys_for(spec.keymap or group, command_id, context.keymaps)[1]
+      local label = key and hint(context)
       if label then segments[#segments + 1] = { id = command_id, key = key, label = label } end
     end
   end
   return segments
 end
 
---- Write a window's winbar only when its text differs. Assigning an equal value still schedules a
---- redraw of the window's status area, and views refresh their winbar on every host event.
----@param win integer
----@param text string
-local function set_winbar(win, text)
-  if vim.wo[win].winbar ~= text then vim.wo[win].winbar = text end
+---@class ForgeWinbarSegment
+---@field text string
+---@field group string
+
+local function highlight(text, group)
+  if text == "" then return "" end
+  return ("%%#%s#%s%%*"):format(group, (text:gsub("%%", "%%%%")))
+end
+
+---@param segments ForgeWinbarSegment[]
+---@return string, integer
+local function render_segments(segments)
+  local text, rendered = {}, {}
+  for _, segment in ipairs(segments) do
+    text[#text + 1] = segment.text
+    rendered[#rendered + 1] = highlight(segment.text, segment.group)
+  end
+  return table.concat(rendered), vim.fn.strdisplaywidth(table.concat(text))
+end
+
+---Render the title and view status with the configured help shortcut on the right.
+---@param width integer
+---@param title string
+---@param help? ForgeCommandBinding
+---@param status? string|ForgeWinbarSegment[]
+---@param right_status? ForgeWinbarSegment[]
+---@param narrow_title? string
+---@return string
+function M.render_view_winbar(width, title, help, status, right_status, narrow_title)
+  local status_segments = type(status) == "table" and status
+    or { { text = status or "", group = title == "" and "ForgeStatusLabel" or "ForgeStatusHint" } }
+  local rendered_status, status_width = render_segments(status_segments)
+  local right, right_width = render_segments(right_status or {})
+  local key = help and help.keys[1]
+  if key then
+    local label = " " .. help.spec.label
+    if right ~= "" then
+      right = right .. highlight(M.winbar_separator.text, M.winbar_separator.group)
+      right_width = right_width + vim.fn.strdisplaywidth(M.winbar_separator.text)
+    end
+    right = right .. highlight(key, "ForgeStatusHintKey") .. highlight(label, "ForgeStatusHint")
+    right_width = right_width + vim.fn.strdisplaywidth(key .. label)
+  end
+  local title_width = vim.fn.strdisplaywidth(title)
+  local left = title == "" and rendered_status or highlight(title, "ForgeStatusLabel")
+  local center = title == "" and "" or rendered_status
+  if title_width + status_width + right_width + 7 <= width then
+    return left .. "%=" .. center .. "%=" .. right
+  end
+  if narrow_title and title_width + right_width + 1 > width then
+    left = highlight(narrow_title, "ForgeStatusLabel")
+  end
+  if center ~= "" then left = left .. "  " .. center end
+  return "%<" .. left .. (right ~= "" and "%=" .. right or "")
+end
+
+---@param group string
+---@param command_set ForgeViewCommandSet
+---@param command_id string
+---@param context table
+---@return ForgeCommandBinding?
+local function view_binding(group, command_set, command_id, context)
+  local action = command_set.action_by_id[command_id]
+  local spec = (command_specs.view_spec_by_id[group] or {})[command_id]
+  if not action or not spec or (action.enabled and not action.enabled(context)) then return end
+  local keys = M.view_keys_for(spec.keymap or group, command_id, context.keymaps)
+  if #keys > 0 then return { keys = keys, spec = spec } end
 end
 
 ---@param win integer
 ---@param title string
 ---@param group string
 ---@param command_set ForgeViewCommandSet
----@param status? string|{ text: string, group: string }[]
----@param context? table
----@param right_status? { text: string, group: string }[]
-function M.apply_view_winbar(win, title, group, command_set, status, context, right_status)
+---@param status? string|ForgeWinbarSegment[]
+---@param right_status? ForgeWinbarSegment[]
+function M.apply_view_winbar(win, title, group, command_set, status, right_status)
   if not (win and vim.api.nvim_win_is_valid(win)) then return end
-  local separator = ("%%#%s#%s%%*"):format(M.winbar_separator.group, M.winbar_separator.text)
-  local title_text = tostring(title or "")
-  local status_segments = type(status) == "table" and status or nil
-  local status_text = status_segments and table.concat(vim.tbl_map(function(segment) return segment.text end, status_segments))
-    or tostring(status or "")
-  local status_rendered = status_segments and table.concat(vim.tbl_map(function(segment)
-    return ("%%#%s#%s%%*"):format(segment.group, segment.text:gsub("%%", "%%%%"))
-  end, status_segments)) or nil
-  local hint_text = M.view_hint(group, command_set, context)
-  local right_status_text = table.concat(vim.tbl_map(function(segment) return segment.text end, right_status or {}))
-  local right_status_rendered = table.concat(vim.tbl_map(function(segment)
-    return ("%%#%s#%s%%*"):format(segment.group, segment.text:gsub("%%", "%%%%"))
-  end, right_status or {}))
-  local full_width = vim.fn.strdisplaywidth(title_text) + vim.fn.strdisplaywidth(status_text)
-    + vim.fn.strdisplaywidth(right_status_text) + vim.fn.strdisplaywidth(hint_text) + 7
-  local left_text = title_text ~= "" and title_text or status_text
-  local center_text = title_text ~= "" and status_text or ""
-  local left = left_text:gsub("%%", "%%%%")
-  local center = center_text:gsub("%%", "%%%%")
-  if full_width <= vim.api.nvim_win_get_width(win) then
-    local hint = M.render_hintbar(M.view_hint_entries(group, command_set, context),
-      vim.api.nvim_win_get_width(win), { inline = true })
-    if status_rendered then
-      local rendered_left = title_text ~= "" and ("%%#ForgeStatusLabel#%s%%*"):format(left) or status_rendered
-      local rendered_center = title_text ~= "" and status_rendered or ""
-      local rendered_right = right_status_rendered
-      if rendered_right ~= "" and hint ~= "" then rendered_right = rendered_right .. separator end
-      set_winbar(win, ("%s%%=%s%%=%s%%#ForgeStatusHint#%s%%*"):format(rendered_left, rendered_center, rendered_right, hint))
-      return
-    end
-    local rendered_right = right_status_rendered
-    if rendered_right ~= "" and hint ~= "" then rendered_right = rendered_right .. separator end
-    set_winbar(win, ("%%#ForgeStatusLabel#%s%%*%%=%%#ForgeStatusHint#%s%%*%%=%s%%#ForgeStatusHint#%s%%*")
-      :format(left, center, rendered_right, hint))
-    return
-  end
-  local compact_hint = {}
-  for _, entry in ipairs(M.view_hint_entries(group, command_set, context)) do
-    if entry.id == "help" or entry.id == "toggle_visibility" or entry.id == "toggle_presentation" then
-      compact_hint[#compact_hint + 1] = entry
-    end
-  end
-  local help_hint = M.render_hintbar(compact_hint, vim.api.nvim_win_get_width(win), { inline = true })
-  local compact_content = right_status_rendered
-  if help_hint ~= "" then
-    if compact_content ~= "" then compact_content = compact_content .. separator end
-    compact_content = compact_content .. ("%%#ForgeStatusHint#%s%%*"):format(help_hint)
-  end
-  local compact_right = compact_content ~= "" and ("%%=%s"):format(compact_content) or ""
-  if status_rendered then
-    local rendered_left = title_text ~= "" and ("%%#ForgeStatusLabel#%s%%*"):format(left) or status_rendered
-    local rendered_center = title_text ~= "" and status_rendered or ""
-    set_winbar(win, ("%s  %s%s"):format(rendered_left, rendered_center, compact_right))
-    return
-  end
-  set_winbar(win, ("%%#ForgeStatusLabel#%s%%*  %%#ForgeStatusHint#%s%%*%s"):format(left, center, compact_right))
+  local help = view_binding(group, command_set, "help", {})
+  local value = M.render_view_winbar(vim.api.nvim_win_get_width(win), title, help, status, right_status)
+  -- Assigning an equal value still schedules a redraw of the window's status area.
+  if vim.wo[win].winbar ~= value then vim.wo[win].winbar = value end
 end
 
 ---@param group string
@@ -303,15 +249,10 @@ end
 ---@param context? table
 function M.show_view_help(group, command_set, title, context)
   context = context or {}
-  local spec_by_id = command_specs.view_spec_by_id[group] or {}
   local bindings = {}
   for _, command_id in ipairs(command_set.order or {}) do
-    local action = command_set.action_by_id[command_id]
-    local spec = spec_by_id[command_id]
-    local keys = M.view_keys_for(spec and spec.keymap or group, command_id)
-    if action and spec and #keys > 0 and (not action.enabled or action.enabled(context)) then
-      bindings[#bindings + 1] = { keys = keys, spec = spec }
-    end
+    local binding = view_binding(group, command_set, command_id, context)
+    if binding then bindings[#bindings + 1] = binding end
   end
   M.show_bindings_help(bindings, title)
 end
@@ -319,19 +260,10 @@ end
 ---Show registered bindings with the shared Forge help layout.
 ---@param bindings {keys: string[], spec: {desc: string}}[]
 ---@param title string
----@param options? {zindex?: integer, wrap?: boolean, sort_by_key?: boolean}
+---@param options? {zindex?: integer, wrap?: boolean}
 ---@return integer
 function M.show_bindings_help(bindings, title, options)
   options = options or {}
-  if options.sort_by_key then
-    bindings = vim.list_slice(bindings)
-    table.sort(bindings, function(left, right)
-      local left_key, right_key = left.keys[1], right.keys[1]
-      local left_folded, right_folded = vim.fn.tolower(left_key), vim.fn.tolower(right_key)
-      if left_folded == right_folded then return left_key < right_key end
-      return left_folded < right_folded
-    end)
-  end
   local lines, key_width, width = {}, 0, 1
   for _, binding in ipairs(bindings) do
     key_width = math.max(key_width, vim.fn.strdisplaywidth(table.concat(binding.keys, ", ")))

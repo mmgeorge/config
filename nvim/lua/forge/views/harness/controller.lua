@@ -482,8 +482,7 @@ local function write_winbar(state)
   for attached in pairs(state.presentation and state.presentation.views or {}) do window[attached] = true end
   local status = status_text()
   for attached in pairs(window) do
-    keymaps.apply_view_winbar(attached, "", "harness", state.command_set, status,
-      { diff_view = state.presentation and state.presentation.diff_view }, right_status)
+    keymaps.apply_view_winbar(attached, "", "harness", state.command_set, status, right_status)
   end
   if state.composer_win and vim.api.nvim_win_is_valid(state.composer_win) then
     vim.wo[state.composer_win].winbar = ""
