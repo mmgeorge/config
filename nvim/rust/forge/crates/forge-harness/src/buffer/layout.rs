@@ -4,7 +4,6 @@ pub(super) use forge_transcript::layout::{materialize, nest_retained};
 use crate::exchange::{ConversationSection, EntryPart, ExchangeContentView, ExchangeNode};
 use crate::timeline::{SessionEventKind, TimelineEvent};
 use crate::turn::{MessageDelivery, TurnItem};
-use std::collections::HashMap;
 
 use super::question::QuestionHistory;
 
@@ -53,11 +52,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
     /// response's turn ended, such as a revision the user accepted between two turns, is not a
     /// result of that turn and keeps its place after the response.
     /// Question clarifications retain their branch ownership. Missing turn or message references fail.
-    pub fn new(
-        section: ConversationSection<'exchange>,
-        depth: usize,
-        steering_output: &HashMap<String, Option<String>>,
-    ) -> Result<Self> {
+    pub fn new(section: ConversationSection<'exchange>, depth: usize) -> Result<Self> {
         let exchange = section.exchange;
         let nodes = section.nodes().collect::<Vec<_>>();
         let questions = QuestionHistory::scoped(section, &nodes);
@@ -243,7 +238,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
             .and_then(|id| turns.iter().position(|turn| turn.id() == id))
             .map_or(turns.as_slice(), |index| &turns[..=index]);
         let checks = thinking.take_checks(result_turns.iter().copied());
-        let live = output_activity(&mut thinking, output_id, streaming, steering_output);
+        let live = output_activity(&mut thinking, output_id, streaming);
         Ok(Self {
             questions,
             opening,
@@ -263,7 +258,6 @@ fn output_activity<'exchange>(
     content: &mut ExchangeContentView<'exchange>,
     output: Option<&str>,
     streaming: bool,
-    steering_output: &HashMap<String, Option<String>>,
 ) -> Vec<EntryPart<'exchange>> {
     use super::projection::ActivityPart;
 
@@ -300,16 +294,7 @@ fn output_activity<'exchange>(
             )
         })
         .count();
-    // A late receipt can move a steer past newer output in provider order. Keep it
-    // inside Thinking when the assistant has already replaced the original message.
-    content
-        .part
-        .extract_if(start..start + count, |part| {
-            user_steer(part)
-                .and_then(|input| steering_output.get(input))
-                .is_none_or(|previous| previous.as_deref() == Some(id))
-        })
-        .collect()
+    content.part.drain(start..start + count).collect()
 }
 
 /// Get the input identity of a user steer without selecting question replies or host input.

@@ -527,7 +527,6 @@ pub(crate) fn retained_row_action(entry: &mut ProjectedEntry, action: Transcript
 }
 
 struct TimelineRenderer<'profile> {
-    steering_output: &'profile HashMap<String, Option<String>>,
     excerpts: &'profile super::source_excerpt::ExcerptCache,
     workspace_error: Option<String>,
     display: super::identity::DisplayProjection<'profile>,
@@ -863,7 +862,6 @@ pub fn project<'source>(
         width,
         now_ms,
         ProjectionOptions {
-            steering_output: &HashMap::new(),
             excerpts: &Default::default(),
             leading_separator,
             heading_display: HeadingDisplay::default(),
@@ -1243,7 +1241,6 @@ pub(super) fn activity_heading_with_child(
 
 pub(super) struct ProjectionOptions<'a> {
     /// Output shown at submission for steers in the current exchange.
-    pub steering_output: &'a HashMap<String, Option<String>>,
     pub excerpts: &'a super::source_excerpt::ExcerptCache,
     pub leading_separator: bool,
     pub heading_display: HeadingDisplay,
@@ -1259,7 +1256,6 @@ pub(super) fn project_with_options(
     display: &mut crate::buffer::identity::DisplayRegistry,
 ) -> Result<ProjectedEntry> {
     let mut projection = TimelineRenderer {
-        steering_output: options.steering_output,
         excerpts: options.excerpts,
         workspace_error: None,
         display: display.project(entry.id()),
@@ -2155,7 +2151,7 @@ impl<'profile> TimelineRenderer<'profile> {
         if depth == 0 && self.leading_separator {
             self.literal(&format!("{id}:separator"), "", None)?;
         }
-        let mut layout = super::layout::ExchangeLayout::new(section, depth, self.steering_output)?;
+        let mut layout = super::layout::ExchangeLayout::new(section, depth)?;
         self.content_nodes(
             section,
             agents,
@@ -3805,23 +3801,6 @@ pub(crate) fn activity_literal(
     Ok(block)
 }
 
-/// Keep a preview inside the live commentary even when it is the first or last child.
-pub(super) fn preview_fold(heading: &mut BufferBlock, last: Option<&BufferBlock>) -> Result<()> {
-    let id = heading.id.0.clone();
-    heading.metadata.fold.retain(|fold| fold.id.0 != id);
-    if let Some(last) = last {
-        fold_heading(
-            heading,
-            &id,
-            false,
-            NodeKind::Thought,
-            Some(block_end(last)),
-        );
-        mark_progress(heading)?;
-    }
-    Ok(())
-}
-
 pub(super) fn mark_progress(block: &mut BufferBlock) -> Result<()> {
     let marker = block
         .metadata
@@ -4461,7 +4440,6 @@ pub(crate) mod tests {
                     &WidthProfile::default(),
                     6_000,
                     super::ProjectionOptions {
-                        steering_output: &HashMap::new(),
                         excerpts: &Default::default(),
                         leading_separator: false,
                         heading_display: display,

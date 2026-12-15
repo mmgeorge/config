@@ -1044,14 +1044,10 @@ steer there while the exchange is open and the provider has yet to confirm
 consumption. This covers the gap after Ctrl-I when the interrupted invocation
 can no longer echo and the replacement has yet to start.
 
-At document flush, `Staging` appends pending steers in submission order. The
-first preview can open a commentary fold, and later previews extend it.
-With no current commentary the preview stays at the root. Each preview
-uses the input's prompt ID and the unconfirmed
-marker so response navigation waits for consumption. The open view remembers
-which assistant message each preview followed. On confirmation, the exchange
-supplies the prompt with the same ID. A late echo stays inside Thinking if
-new output already replaced the preview. The native anchor never renders.
+Pending steers appear in status in submission order. On consumption, the
+exchange places the prompt at the provider's reported position, under its
+preceding commentary when that commentary owns the activity. The native
+anchor never renders.
 If the exchange settles without consumption evidence, the transcript shows the
 message as unconfirmed. During Ctrl-C collection, an echo correlated with the
 stopped invocation confirms that same transcript row and excludes the steer

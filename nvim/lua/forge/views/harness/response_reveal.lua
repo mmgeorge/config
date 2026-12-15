@@ -79,7 +79,7 @@ function Reveal:publish(document, views, reset, handoff)
     local marker = metadata.layout and metadata.layout ~= vim.NIL and metadata.layout.marker
     if not exchange and not prompt_row and marker and marker ~= vim.NIL
       and marker.capture == "ForgeHarnessPrompt" and follows_output(document, parent) then
-      -- A visible steer can be a child of live commentary. Ignore pending previews.
+      -- A confirmed steer can be a child of live commentary.
       local _, row = document.sequence:position(block.id)
       prompt_row = row
     elseif not parent or parent == vim.NIL then

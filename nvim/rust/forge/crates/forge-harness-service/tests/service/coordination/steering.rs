@@ -59,9 +59,9 @@ async fn steering_reports_keep_one_consumed_input_in_the_original_exchange() -> 
     Ok(())
 }
 
-/// A late consumption report must not repeat a steer under a newer message.
+/// Acknowledge the steer while it remains in status, then place it at the native echo.
 #[tokio::test]
-async fn live_activity_keeps_a_late_steering_echo_in_thinking() -> Result<()> {
+async fn acknowledged_steering_moves_to_the_timeline_on_echo() -> Result<()> {
     use crate::projection::{Transcript, text};
     use forge_buffer::node::NodeKind;
 
@@ -80,19 +80,24 @@ async fn live_activity_keeps_a_late_steering_echo_in_thinking() -> Result<()> {
     started.acquire().await?.forget();
     let prompt = "prefer the short form";
     test.client.submit(&test.session, "steer", prompt).await?;
+    let exchange_id = test.store.list_exchange(&test.session)?.remove(0).id;
+    // The saved steer records acceptance. The gate still holds its native echo.
+    while !test
+        .store
+        .load_exchange(&exchange_id)?
+        .is_some_and(|exchange| exchange.has_input_node("steer"))
+    {
+        tokio::task::yield_now().await;
+    }
     let revision = transcript.snapshot().await?.revision;
-    transcript.sync(revision).await?;
-    assert!(text(&transcript.snapshot().await?).contains(prompt));
+    assert!(text(&transcript.sync(revision).await?.status).contains(prompt));
+    assert!(!text(&transcript.snapshot().await?).contains(prompt));
     advance.add_permits(1);
     while text(&transcript.sync(revision).await?.status).contains(prompt) {
         tokio::task::yield_now().await;
     }
     let frame = transcript.snapshot().await?;
-    assert!(
-        text(&frame).contains("Original answer") && !text(&frame).contains(prompt),
-        "{}",
-        text(&frame)
-    );
+    assert!(text(&frame).contains("Original answer"));
     transcript
         .expand(&frame, 1, |node| node.kind == NodeKind::Exchange)
         .await?;

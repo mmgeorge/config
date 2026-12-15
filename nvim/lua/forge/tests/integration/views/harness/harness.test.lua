@@ -200,39 +200,43 @@ local function timeline_scene()
   return owner, window, input, take, reply
 end
 
-T["the first steer and its withdrawal publish with their matching transcript"] = function()
+T["confirmed steering replaces the status row in one publication"] = function()
   local owner, _, _, take, reply = timeline_scene()
-  local function snapshot(revision, preview)
+  local function snapshot(revision, confirmed)
     local function row(id, text)
       return { id = id, text = { text }, metadata = { target = {}, decoration = {}, editable_region = {} } }
     end
     local blocks = { row("commentary", "Reading files") }
     local status = {}
-    if preview then
+    if confirmed then
       blocks[2] = row("steer:prompt", "Check the notes")
+    else
       status[1] = row("harness:staging", "Check the notes")
     end
     return { document = owner.document, revision = revision, block = blocks },
       { document = owner.document .. ":status", revision = revision, block = status }
   end
-  reply(take("open"), { transcript = snapshot(0, false) })
+  local transcript, status = snapshot(0, false)
+  reply(take("open"), { transcript = transcript, status = status })
   wait_until(function() return owner.ready end, "transcript did not open")
   local observed = {}
   local publish = owner.status_view.publish
   stub(owner.status_view, "publish", function(view, status)
-    observed[#observed + 1] = { status.revision, owner.transcript.revision }
+    observed[#observed + 1] = {
+      owner.status_view.snapshot.block[1].id,
+      owner.transcript.block["steer:prompt"] ~= nil,
+      #status.block,
+    }
     publish(view, status)
   end)
-  for revision = 1, 2 do
-    owner.sync()
-    local transcript, status = snapshot(revision, revision == 1)
-    reply(take("sync"), { snapshot = transcript, status = status })
-    wait_until(function() return not owner.syncing end, "steering update did not finish")
-  end
-  eq(observed, { { 1, 1 }, { 2, 2 } })
+  owner.sync()
+  transcript, status = snapshot(1, true)
+  reply(take("sync"), { snapshot = transcript, status = status })
+  wait_until(function() return not owner.syncing end, "steering update did not finish")
+  eq(observed, { { "harness:staging", true, 0 } })
 end
 
-T["completed response anchors to the visible commentary steer and skips a pending preview"] = function()
+T["completed response anchors to the visible commentary steer and skips unconfirmed steering"] = function()
   local owner, window, input, take, reply = timeline_scene()
   local function row(id, capture, kind, parent)
     return { id = id, text = { id }, metadata = {

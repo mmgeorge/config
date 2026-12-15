@@ -2702,7 +2702,6 @@ impl SessionPresentation {
                 &width,
                 now_ms,
                 ProjectionOptions {
-                    steering_output: &HashMap::new(),
                     excerpts: &Default::default(),
                     leading_separator: visible_entry,
                     heading_display: self.heading_display,
@@ -4449,7 +4448,6 @@ fn reflow(
             &width,
             now_ms,
             ProjectionOptions {
-                steering_output: &open.staging.steering_output,
                 excerpts: &open.excerpts,
                 leading_separator: visible_entry,
                 heading_display,
@@ -4941,7 +4939,6 @@ fn apply_projection<'operation>(
                 &width,
                 now_ms,
                 ProjectionOptions {
-                    steering_output: &open.staging.steering_output,
                     excerpts: &open.excerpts,
                     leading_separator: index > 0
                         || indexed_root
@@ -6668,9 +6665,6 @@ fn flush_open_document(
     session_id: &str,
     now_ms: i64,
 ) -> Result<()> {
-    if open.agent_scope.is_none() {
-        open.staging.sync_steering(timeline, &mut open.view)?;
-    }
     open.view.flush()?;
     if open.status_refresh_pending {
         let status = open
@@ -6997,7 +6991,6 @@ mod tests {
                 &width,
                 55,
                 ProjectionOptions {
-                    steering_output: &HashMap::new(),
                     excerpts: &Default::default(),
                     leading_separator: false,
                     heading_display: HeadingDisplay::default(),
@@ -7731,7 +7724,6 @@ mod tests {
             &WidthProfile::default(),
             3_000,
             ProjectionOptions {
-                steering_output: &HashMap::new(),
                 excerpts: &Default::default(),
                 leading_separator: false,
                 heading_display: HeadingDisplay::default(),

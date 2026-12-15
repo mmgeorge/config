@@ -1560,9 +1560,9 @@ Expand a failed Copilot tool to see the error it reported, even when it returned
 **Thinking** stays closed unless you open it. The latest assistant message
 streams below **Checks** as soon as it has visible text. A pulsing dot marks
 commentary. Expand **Tools** or **Edits** underneath it to inspect that update.
-Instruction loads, skill reads and your steers appear under the current
-commentary as they arrive. Each pending steer also appears in the status
-area until the provider reads it. The next assistant
+Instruction loads, skill reads and confirmed steers appear under their
+commentary. Pending steers appear in the status area until the provider
+reports reading them. The next assistant
 message replaces this whole group when its first visible text arrives. Expand
 **Thinking** to see earlier activity and confirmed steers.
 Reopening a canceled exchange with no completed answer leaves
@@ -1846,9 +1846,8 @@ remove the entry there.
 Pending steering appears above queued follow-ups in the status split, under
 **Steering active turn**, from the moment you send it. Pending steers keep their
 order even if the provider acknowledges them out of order. Each message stays
-there until the provider reports that it joined the running turn. The live
-transcript shows your text immediately. A new assistant message clears the
-preview even if delivery is still pending in the status split.
+there until the provider reports that it joined the running turn. At that
+point, the message moves to the transcript at the provider's reported position.
 If the exchange ends without that report, Forge shows the unconfirmed message
 directly below the folded heading. If Harness restarts the exchange, it carries
 the steer in the replacement request without adding a second row. Stopping the

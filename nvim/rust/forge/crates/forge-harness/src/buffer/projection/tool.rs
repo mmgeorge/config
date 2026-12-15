@@ -53,7 +53,6 @@ pub(in crate::buffer) fn tool_append_blocks(
     let excerpts = crate::buffer::source_excerpt::ExcerptCache::default();
     let profile = heading_width(width, previous);
     let mut renderer = TimelineRenderer {
-        steering_output: &HashMap::new(),
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(owner.to_owned()),
@@ -155,7 +154,6 @@ pub(in crate::buffer) fn first_tool_group(
     }
     let excerpts = crate::buffer::source_excerpt::ExcerptCache::default();
     let mut renderer = TimelineRenderer {
-        steering_output: &HashMap::new(),
         excerpts: &excerpts,
         workspace_error: None,
         display: display.project(owner.to_owned()),

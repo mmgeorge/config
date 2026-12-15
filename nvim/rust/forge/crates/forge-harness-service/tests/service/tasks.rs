@@ -26,9 +26,9 @@ use forge_test::provider::step::{
 };
 use serde::Serialize;
 
-/// Keep submitted steers visible in order while the provider has yet to acknowledge either.
+/// Keep pending steering in status while the provider continues producing output.
 #[tokio::test]
-async fn live_activity_shows_steers_until_the_next_message() -> Result<()> {
+async fn pending_steers_stay_in_status() -> Result<()> {
     let mut test = Test::new().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     test.provider().hold_steer().await?;
@@ -54,26 +54,8 @@ async fn live_activity_shows_steers_until_the_next_message() -> Result<()> {
             "{}",
             text(&sync.status)
         );
-        let snapshot = transcript.snapshot().await?;
-        let visible = text(&snapshot);
-        let node_for = |label: &str| {
-            snapshot
-                .block
-                .iter()
-                .find(|block| block.text.rows().any(|row| row.contains(label)))
-                .and_then(|block| block.metadata.node.as_ref())
-        };
-        let commentary = node_for("Reading files").context("missing live commentary")?;
-        let steer = node_for(prompt).context("missing preview")?;
-        assert_eq!(steer.parent.as_ref(), Some(&commentary.id));
-        assert_eq!(visible.matches(prompt).count(), 1, "{visible}");
-        let (_, after) = visible
-            .split_once("Reading files")
-            .context("lost commentary")?;
-        assert!(
-            after.trim_start().starts_with("● Which files?") && after.ends_with(prompt),
-            "{visible}"
-        );
+        let visible = text(&transcript.snapshot().await?);
+        assert!(!visible.contains(prompt), "{visible}");
     }
     test.client.release(&test.session, "reading").await?;
     test.client.wait(&test.session, "writing").await?;
@@ -81,68 +63,17 @@ async fn live_activity_shows_steers_until_the_next_message() -> Result<()> {
         tokio::task::yield_now().await;
     }
     let frame = transcript.snapshot().await?;
-    transcript.sync(frame.revision).await?;
+    let status = text(&transcript.sync(frame.revision).await?.status);
+    assert!(
+        status.contains("Which files?") && status.contains("Why?"),
+        "{status}"
+    );
     let visible = text(&transcript.snapshot().await?);
     assert!(visible.contains("Writing notes"), "{visible}");
     assert!(
         !visible.contains("Which files?") && !visible.contains("Why?"),
         "{visible}"
     );
-    test.client.stop(&test.session, "stop").await?;
-    test.settled(&opening).await?;
-    test.shutdown().await
-}
-
-#[tokio::test]
-async fn live_activity_appends_a_steer_after_tools_and_edits() -> Result<()> {
-    let mut test = Test::new().await?;
-    test.client
-        .rpc(
-            Some(&test.session),
-            ConfigureSession::default().approval_mode(forge_harness::session::ApprovalMode::Allow),
-        )
-        .await?;
-    let transcript = Transcript::open(&test, Default::default()).await?;
-    let path = test.state.path().join("notes.txt");
-    test.provider().hold_steer().await?;
-    test.provider()
-        .turn([
-            commentary("Editing notes"),
-            read_file(&path),
-            forge_test::provider::step::write_file(&path, "notes"),
-            barrier("editing"),
-        ])
-        .await?;
-    let opening = test.submit("Update notes").await?;
-    test.client.wait(&test.session, "editing").await?;
-    let frame = loop {
-        let frame = transcript.snapshot().await?;
-        if text(&frame).contains("Edits · 1 operation") {
-            break frame;
-        }
-        tokio::task::yield_now().await;
-    };
-    test.client
-        .submit(&test.session, "steer", "Check spelling")
-        .await?;
-    transcript.sync(frame.revision).await?;
-    let frame = transcript.snapshot().await?;
-    let mut children = frame
-        .block
-        .iter()
-        .filter_map(|block| block.metadata.node.as_ref());
-    let parent = children
-        .find(|node| node.kind == NodeKind::Thought)
-        .context("missing commentary")?;
-    let kinds = children
-        .filter(|node| node.parent.as_ref() == Some(&parent.id))
-        .map(|node| node.kind)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        kinds,
-        [NodeKind::ToolGroup, NodeKind::Changes, NodeKind::Message]
-    );
-    assert_eq!(text(&frame).matches("Check spelling").count(), 1);
     test.client.stop(&test.session, "stop").await?;
     test.settled(&opening).await?;
     test.shutdown().await
