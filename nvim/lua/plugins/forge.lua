@@ -124,7 +124,10 @@ return {
           vim.notify("Usage: ForgeHarnessNew [prompt-file] [context]", vim.log.levels.ERROR, { title = "ForgeHarness" })
           return
         end
-        if not prompt_file then forge.new_harness_session() return end
+        if not prompt_file then
+          require("forge.views.harness").new_session(nil, { reuse_empty_tab = true })
+          return
+        end
         local path = vim.fs.abspath(prompt_file)
         local readable, lines = pcall(vim.fn.readfile, path)
         if not readable then

@@ -384,7 +384,7 @@ function M.switch_provider(provider, destination)
 end
 
 ---@param name? string
----@param options? {open_mode?: "current"|"tab", initial_prompt?: string, selection?: ForgeNewSessionSelection}
+---@param options? {open_mode?: "current"|"tab", initial_prompt?: string, selection?: ForgeNewSessionSelection, reuse_empty_tab?: boolean}
 function M.new_session(name, options)
   local source_state = session.harness
   local startup = require("forge.harness_startup_log").begin({ workspace = vim.fn.getcwd(), operation = "new" })
@@ -392,7 +392,8 @@ function M.new_session(name, options)
   local replace_current = options and options.open_mode == "current"
     and source_state.timeline_tab and vim.api.nvim_tabpage_is_valid(source_state.timeline_tab)
     and valid_window(source_state.transcript_win) and valid_window(source_state.composer_win)
-  local pending = not replace_current and session_navigation.begin_new(name, options and options.open_mode) or nil
+  local pending = not replace_current
+    and session_navigation.begin_new(name, options and options.open_mode, options and options.reuse_empty_tab) or nil
   -- `/new` focuses its new tab's composer, whose entry leaves Insert mode. `/clear` keeps the
   -- focused composer, so it leaves Insert mode here, when submitted; the host's later reply keeps
   -- whatever mode the user has entered since.
@@ -408,8 +409,7 @@ function M.new_session(name, options)
       success = request_error == nil })
     if request_error then
       startup.finish("failed")
-      -- The host created no session, so the tab opened for it closes and the refusal is reported
-      -- where the command was typed.
+      -- The host created no session, so remove the pending view and report the refusal.
       if pending then session_navigation.fail_pending(pending, request_error, "ForgeHarness")
       else notifications.error(request_error, "ForgeHarness") end
       return

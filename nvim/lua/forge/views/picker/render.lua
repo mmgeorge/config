@@ -1,6 +1,7 @@
 local PickerRender = {}
 
 local namespace = vim.api.nvim_create_namespace("ForgePicker")
+local spinner = require("forge.render.spinner")
 
 --- Color only page content when category navigation shares the buffer.
 local function highlight_row(buf, frame, line, group, priority)
@@ -19,7 +20,9 @@ end
 
 ---@param buf integer
 ---@param frame table
+---@return fun()? stop_animation
 function PickerRender.apply(buf, frame)
+  local markers = {}
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, frame.lines)
   vim.bo[buf].modifiable = false
@@ -59,9 +62,13 @@ function PickerRender.apply(buf, frame)
       vim.hl.range(buf, namespace, "ForgePickerKey", { range.first - 1, offset + 2 }, { range.first - 1, range.key_end })
     end
     for _, span in ipairs(range.spans or {}) do
-      vim.api.nvim_buf_set_extmark(buf, namespace, range.first - 1, span.first, {
-        end_col = span.last, hl_group = span.group, priority = math.min(65535, 200 + (span.priority or 0)),
-      })
+      if span.group == "ForgeTimelineStatusSpinner" then
+        markers[#markers + 1] = { row = range.first - 1, column = span.first }
+      else
+        vim.api.nvim_buf_set_extmark(buf, namespace, range.first - 1, span.first, {
+          end_col = span.last, hl_group = span.group, priority = math.min(65535, 200 + (span.priority or 0)),
+        })
+      end
     end
     local highlight = frame.option_highlight_by_index and frame.option_highlight_by_index[index]
     if highlight then
@@ -78,6 +85,15 @@ function PickerRender.apply(buf, frame)
       highlight_row(buf, frame, line, "ForgePickerText")
     end
   end
+  if #markers == 0 then return nil end
+  return spinner.watch(function() return vim.api.nvim_buf_is_valid(buf) end, function(glyph)
+    for _, marker in ipairs(markers) do
+      marker.id = vim.api.nvim_buf_set_extmark(buf, namespace, marker.row, marker.column, {
+        id = marker.id, virt_text = { { glyph, "ForgeTimelineStatusSpinner" } }, virt_text_pos = "overlay",
+      })
+    end
+    require("forge.infra.command_line_redraw").request()
+  end)
 end
 
 return PickerRender

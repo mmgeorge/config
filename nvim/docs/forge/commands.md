@@ -48,7 +48,8 @@ highlight group, which links to italic `ForgeHarnessCommentary` by default.
 In a Harness timeline or composer, press `Space a` in Normal mode to make its
 session active, or press it again to deactivate it. The active session's timeline
 winbar displays `active`. Press `oa` to run `:ForgeHarnessNew` and create a
-fresh session.
+fresh session. When the current tab has a single window showing an empty unnamed
+buffer, Harness opens there. Otherwise it opens a new tab.
 
 In those same buffers, `Space f` opens the `/fork-at` exchange picker,
 `Space b` focuses the composer and prefixes its draft with `/btw `, and
@@ -1285,7 +1286,7 @@ turn, so its question runs at once even while the origin is running.
 | Command | Arguments | Behavior |
 | --- | --- | --- |
 | `:ForgeHarness` | None | Focus the open Harness, or open it in a new tab |
-| `:ForgeHarnessNew` | Optional prompt file and optional context | Create a fresh Harness session in a new tab and send the file as its first message |
+| `:ForgeHarnessNew` | Optional prompt file and optional context | Create a fresh Harness session. With a prompt file, open a new tab and send the file as the first message |
 | `:ForgeConfig` | None | Edit the current session from its panes, or global defaults elsewhere without opening a session |
 | `:ForgeHarnessLog` | Optional logging level, `open`, or `clear` | Open the active session's log, select its recording threshold, or clear its files |
 | `:ForgePermissions` | None | Edit the Harness permissions document |
@@ -1363,9 +1364,10 @@ Within each scope, **Active** sessions loaded in this Forge host appear first,
 including sessions whose editor views are closed. Saved sessions that are not loaded
 appear under **Inactive**. Searching keeps this section order. Both scopes hide
 sessions with no exchanges, inherited history, or pending prompts.
-The **Activity** column shows when the latest exchange closed. For a
-session with no closed exchange, it shows when the session was created.
-Within each group, sessions with the most recent activity appear first.
+While a session is working, **Activity** shows a spinner and elapsed time
+in seconds, such as `⠋ Working 12s`. Idle sessions show how long ago the
+latest exchange closed, or when the session was created if none has closed.
+Both scopes sort each group by that timestamp, most recent first.
 Press `p` to pin or unpin the selected session. The cursor moves to the next
 session in the current list, or to the previous session if you were on the last row. Pinned sessions
 show a pin icon in the unlabeled column before **Activity** and appear first

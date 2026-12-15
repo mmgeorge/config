@@ -1127,6 +1127,14 @@ white-to-gray pulse as the timeline's live commentary marker.
 
 `views/picker/` owns every compact Harness decision surface: one state and layout model, a renderer, and a float anchored to the bottom of the transcript and composer. Structured rows use stable field IDs. The picker hides the terminal cursor through a paired global `guicursor` transition and restores it afterward. Window-local highlighting cannot hide a focused terminal cursor, so keep this transition. Because `guicursor` and Insert mode are both global, the picker shows the cursor again when the user leaves its tab, and when its tab is entered with the picker focused it leaves Insert mode and hides the cursor: otherwise returning from a composer that was typing put the picker into Insert mode, and its hotkeys edited the unmodifiable list and raised E21.
 
+The `/sessions` Activity column reads each loaded session's working phase from
+`session.harness_by_id`. It adds the current execution interval to the accumulated
+duration and excludes predicted hand-offs. The shared render loop advances visible
+spinner marks in place. Whole-second changes redraw the options without requesting
+another preview. When work returns to idle, the picker reads `session.list` again
+for the latest exchange closure. That timestamp or the session creation time
+determines the order even while the clock runs.
+
 `/sessions` previews saved history in a read-only float without taking a session lease. The host projects the full collapsed history at the transcript width through the same summary and section renderers that open the live timeline. The snapshot retains block identities, fold metadata, highlights, and exchange boundaries. Lua applies it through the shared buffer renderer and attaches the live transcript's window presentation, so the same gutter draws the guides.
 
 The preview float runs from the first transcript text row beneath the winbar

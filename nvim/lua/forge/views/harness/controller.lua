@@ -589,6 +589,7 @@ end
 
 local function render()
   local state = harness_state()
+  if picker.is_open("sessions") then require("forge.views.harness.session_picker").refresh_activity() end
   if state.initial_snapshot_pending or state.host_error or state.switching_provider then
     M.refresh_winbar()
     return

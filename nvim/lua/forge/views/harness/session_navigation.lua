@@ -208,11 +208,16 @@ end
 ---Close a view whose session no longer exists, or never came to exist, together with its tab,
 ---its buffers and their mappings and autocommands, and forget the view.
 ---@param state ForgeHarnessPresentationState
-local function discard_view(state)
+---@param original_buffer? integer Empty editor buffer displaced by the pending view.
+local function discard_view(state, original_buffer)
   detach_session(state)
   require("forge.views.harness.workspace").release(state)
   local tab = valid_view(state) and state.timeline_tab
-  if tab and #vim.api.nvim_list_tabpages() > 1 then
+  if tab and original_buffer then
+    if vim.api.nvim_buf_is_valid(original_buffer) then
+      vim.api.nvim_win_set_buf(state.transcript_win, original_buffer)
+    end
+  elseif tab and #vim.api.nvim_list_tabpages() > 1 then
     vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(tab))
   end
   if state.transcript_buf and state.composer_buf then layout.detach(state.transcript_buf, state.composer_buf) end
@@ -708,6 +713,7 @@ end
 ---@field state ForgeHarnessPresentationState
 ---@field source_state ForgeHarnessPresentationState The view that issued the request.
 ---@field child_name? string
+---@field original_buffer? integer
 
 ---Open the tab of a fork the host created and return its view. The tab takes focus only while
 ---the view that issued the fork is still selected; a user who moved elsewhere meanwhile stays
@@ -739,16 +745,28 @@ end
 
 ---@param name? string
 ---@param open_mode? "current"|"tab"
+---@param reuse_empty_tab? boolean
 ---@return ForgeHarnessPendingSession
-function M.begin_new(name, open_mode)
+function M.begin_new(name, open_mode, reuse_empty_tab)
   pending_sequence = pending_sequence + 1
   local source_state = session.harness
+  local original_buffer
+  if reuse_empty_tab and #vim.api.nvim_tabpage_list_wins(0) == 1 then
+    local buffer = vim.api.nvim_get_current_buf()
+    local window = vim.api.nvim_get_current_win()
+    if vim.api.nvim_buf_get_name(buffer) == "" and vim.bo[buffer].buftype == ""
+      and not vim.wo[window].winfixbuf and vim.api.nvim_buf_line_count(buffer) == 1
+      and vim.api.nvim_get_current_line() == "" then
+      original_buffer = buffer
+      open_mode = "current"
+    end
+  end
   local state = create_view("new-pending-" .. pending_sequence, open_mode)
   -- The tab and its focused composer are drawn before the host creates the session, which can take
   -- seconds. Keys typed there meanwhile belong to that composer, so it takes the session's
   -- mappings now; a submit before the session exists keeps the draft and says why.
   require("forge.shared.keymaps").setup_view_keymaps(state.composer_buf, "harness", controller().composer_command_set())
-  local pending = { state = state, source_state = source_state, child_name = name }
+  local pending = { state = state, source_state = source_state, child_name = name, original_buffer = original_buffer }
   M.render_pending(pending)
   return pending
 end
@@ -783,8 +801,8 @@ end
 function M.fail_pending(pending, message, title)
   local state, source_state = pending.state, pending.source_state
   local displayed = valid_view(state) and vim.api.nvim_get_current_tabpage() == state.timeline_tab
-  if displayed and source_state and source_state ~= state then focus_state(source_state) end
-  discard_view(state)
+  if displayed and not pending.original_buffer and source_state and source_state ~= state then focus_state(source_state) end
+  discard_view(state, pending.original_buffer)
   require("forge.views.harness.tabline").refresh()
   notifications.error(message, title)
 end

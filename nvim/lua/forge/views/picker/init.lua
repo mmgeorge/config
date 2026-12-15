@@ -553,7 +553,8 @@ render_view = function(instance)
   instance.frame = frame
   picker_window.resize(instance.win, instance.spec.host, width, height, title_chunks(instance, width), border_footer,
     instance.spec.placement or (instance.spec.size_ratio and "center" or nil))
-  render.apply(instance.buf, frame)
+  if instance.stop_animation then instance.stop_animation() end
+  instance.stop_animation = render.apply(instance.buf, frame)
   if instance.field_editor and not field_input.resize(instance.field_editor, instance.win, frame) then
     close_field_editor(instance)
   end
@@ -573,6 +574,14 @@ render_view = function(instance)
     end)
   end
   notify_selection(instance)
+end
+
+---Repaint changed option text without replacing the picker or reissuing its selection.
+---@param owner string
+function Picker.redraw(owner)
+  if not active or not Picker.is_open(owner) then return end
+  active.redraw_pending = vim.api.nvim_win_get_tabpage(active.win) ~= vim.api.nvim_get_current_tabpage()
+  if not active.redraw_pending then render_view(active) end
 end
 
 ---@param pages integer
@@ -1269,9 +1278,10 @@ function Picker.open(spec)
   vim.api.nvim_create_autocmd("TabEnter", {
     group = resize_group,
     callback = function()
-      if active == instance and valid_window(instance.win) and vim.api.nvim_get_current_win() == instance.win then
-        focus_picker(instance)
-      end
+      if active ~= instance or not valid_window(instance.win)
+        or vim.api.nvim_win_get_tabpage(instance.win) ~= vim.api.nvim_get_current_tabpage() then return end
+      if instance.redraw_pending then Picker.redraw(instance.spec.owner) end
+      if vim.api.nvim_get_current_win() == instance.win then focus_picker(instance) end
     end,
     desc = "Give the picker its keys again when its tab is entered",
   })
@@ -1371,6 +1381,7 @@ function Picker.close(notify, reason, origin_mode)
   if not instance then return end
   if origin_mode then instance.origin.mode = origin_mode end
   local resume = Picker.capture_state()
+  if instance.stop_animation then instance.stop_animation() end
   if instance.timer then instance.timer:stop() instance.timer:close() instance.timer = nil end
   if input_settle and input_settle.instance == instance then
     input_settle = nil

@@ -3586,11 +3586,10 @@ end
 
 T["oa_creates_a_fresh_session_from_the_active_timeline"] = function()
   local broker, session = session_broker()
-  local forge = require("forge")
   local open_harness = assert(vim.iter(require("plugins.forge")[1].keys):find(function(mapping)
     return mapping[1] == "oa"
   end))
-  vim.api.nvim_create_user_command("ForgeHarnessNew", function() forge.new_harness_session() end, {})
+  require("plugins.forge")[1].config(nil, { diff_logging = false, harness_logging = false, harness = { provider = "mock" } })
   vim.keymap.set("n", open_harness[1], open_harness[2])
   local first = broker.open()
   keymap.invoke("<leader>a", { window = first.transcript_win })
@@ -3599,6 +3598,25 @@ T["oa_creates_a_fresh_session_from_the_active_timeline"] = function()
     "oa did not open the fresh session")
   eq(broker.session_new_count, 2)
   eq(session.active_session_id(), first.session.id)
+end
+
+T["oa_reuses_an_empty_unnamed_tab"] = function()
+  local _, session = session_broker()
+  local plugin = require("plugins.forge")[1]
+  plugin.config(nil, { diff_logging = false, harness_logging = false, harness = { provider = "mock" } })
+  local mapping = assert(vim.iter(plugin.keys):find(function(key) return key[1] == "oa" end))
+  vim.keymap.set("n", mapping[1], mapping[2])
+  vim.cmd.tabnew()
+  local tab = vim.api.nvim_get_current_tabpage()
+  local window = vim.api.nvim_get_current_win()
+  local tab_count = #vim.api.nvim_list_tabpages()
+  vim.bo.modified = true
+  keymap.feed("oa")
+  wait_until(function() return session.harness.session and session.harness.session.id == "session-2" end,
+    "oa did not open a fresh session")
+  eq(#vim.api.nvim_list_tabpages(), tab_count)
+  eq(session.harness.timeline_tab, tab)
+  eq(session.harness.transcript_win, window)
 end
 
 T["aside_shortcut_preserves_the_draft_as_the_question"] = function()

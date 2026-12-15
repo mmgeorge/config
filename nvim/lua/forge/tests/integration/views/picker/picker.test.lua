@@ -4,6 +4,7 @@ local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
@@ -1548,6 +1549,107 @@ T["prompt_picker_restores_active_draft"] = function()
     eq(picker.is_open(), false)
     eq(vim.api.nvim_buf_is_valid(editor.buffer), false)
   end
+end
+
+local function open_session_list(status)
+  vim.o.columns, vim.o.lines = 120, 46
+  local picker = setup_picker()
+  local session_picker = require("forge.views.harness.session_picker")
+  local session = require("forge.session")
+  local rpc = require("forge.rpc")
+  local clock = { seconds = 1000, ticks = {} }
+  stub(vim.uv, "now", function() return 0 end)
+  stub(vim.uv, "gettimeofday", function() return clock.seconds, 500000 end)
+  stub(require("forge.integrations.datetime"), "now", function() return clock.seconds end)
+  stub(require("forge.infra.render_loop"), "every", function(_, draw)
+    clock.ticks[draw] = true
+    return function() clock.ticks[draw] = nil end
+  end)
+  function clock:tick(frame)
+    for _, draw in ipairs(vim.tbl_keys(self.ticks)) do
+      if self.ticks[draw] then draw(frame) end
+    end
+  end
+  local current = { id = "current", name = "Current", active = true, last_activity_at_ms = 880000 }
+  local other = { id = "other", name = "Other", active = true, last_activity_at_ms = 820000 }
+  session.harness.session = current
+  session.register_harness(current.id, session.harness)
+  local background = session.new_harness_state()
+  session.register_harness(other.id, background)
+  background.status = status
+  local mock = mock_client.new()
+  mock:respond(rpc.session.list, { current, other })
+  mock:defer(rpc.session.preview)
+  local window = vim.api.nvim_get_current_win()
+  session_picker.open({ transcript_win = window, window_list = { window }, control_win = window })
+  MiniTest.finally(function() pcall(session_picker.close) end)
+  local list = assert(picker._state_for_test()).buf
+  local function shows(pattern)
+    return buffer.find_row(list, pattern, { pattern = true }) ~= nil
+  end
+  return { clock = clock, list = list, background = background, other = other, mock = mock, shows = shows }
+end
+
+local function spinner_marker(list)
+  local namespace = vim.api.nvim_get_namespaces().ForgePicker
+  local marks = vim.api.nvim_buf_get_extmarks(list, namespace, 0, -1, { details = true })
+  for _, mark in ipairs(marks) do
+    if mark[4].virt_text then return { mark[2] + 1, mark[4].virt_text[1][1] } end
+  end
+end
+
+T["session_activity_follows_the_working_clock_without_reloading_the_preview"] = function()
+  local view = open_session_list({ kind = "working", duration_ms = 1800, started_at_ms = 990100 })
+  eq(view.shows("2 minutes ago +Current"), true)
+  eq(view.shows("Working 12s +Other"), true)
+  keymap.invoke("<Down>", { buffer = view.list })
+  local selected = vim.api.nvim_win_get_cursor(0)
+  local spinner = require("forge.render.spinner")
+  eq(spinner_marker(view.list), { selected[1], spinner.frame_at(0) })
+  view.clock:tick(spinner.frame_interval_ms)
+  eq(spinner_marker(view.list), { selected[1], spinner.frame_at(spinner.frame_interval_ms) })
+  view.clock.seconds = view.clock.seconds + 1
+  view.clock:tick(1000)
+  eq(view.shows("Working 13s +Other"), true)
+  eq(vim.api.nvim_win_get_cursor(0), selected)
+  eq(#view.mock.requests, 2)
+  require("forge.views.harness.session_picker").close()
+  eq(next(view.clock.ticks), nil)
+end
+
+T["session_activity_starts_with_the_turn_and_returns_to_the_last_closure"] = function()
+  local view = open_session_list({ kind = "working", activity = "handing_off" })
+  local controller = require("forge.views.harness.controller")
+  eq(view.shows("3 minutes ago +Other"), true)
+  eq(next(view.clock.ticks), nil)
+  keymap.invoke("<Tab>", { buffer = view.list })
+  view.background.status = { kind = "working", duration_ms = 7800, started_at_ms = vim.NIL }
+  controller.render()
+  eq(view.shows("Working 7s +Other"), true)
+  view.background.status = { kind = "finalizing" }
+  controller.render()
+  eq(spinner_marker(view.list), nil)
+  eq(next(view.clock.ticks), nil)
+  view.background.status = { kind = "idle" }
+  view.other.last_activity_at_ms = view.clock.seconds * 1000
+  controller.render()
+  eq(view.shows("just now +Other"), true)
+end
+
+T["session_activity_refreshes_on_return_without_focusing_a_background_picker"] = function()
+  local view = open_session_list({ kind = "idle" })
+  local tab = vim.api.nvim_get_current_tabpage()
+  vim.cmd.tabnew()
+  local window = vim.api.nvim_get_current_win()
+  view.background.status = { kind = "working", duration_ms = 0, started_at_ms = 1000500 }
+  require("forge.views.harness.controller").render()
+  eq(vim.api.nvim_get_current_win(), window)
+  vim.api.nvim_set_current_tabpage(tab)
+  eq(view.shows("Working 0s +Other"), true)
+  view.background.host_error = "Session stopped"
+  view.clock:tick(64)
+  eq(view.shows("3 minutes ago +Other"), true)
+  eq(next(view.clock.ticks), nil)
 end
 
 T["late_session_preview_keeps_the_highlighted_transcript"] = function()

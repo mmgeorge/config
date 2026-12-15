@@ -1,16 +1,19 @@
 local rpc = require("forge.rpc")
 local SessionPicker = {}
 
+local activity = require("forge.views.harness.activity")
 local client = require("forge.client")
 local datetime = require("forge.integrations.datetime")
 local notifications = require("forge.infra.notifications")
 local popup_window = require("forge.infra.popup_window")
 local picker = require("forge.views.picker")
+local render_loop = require("forge.infra.render_loop")
 local session = require("forge.session")
 local session_preview = require("forge.views.harness.session_preview")
 local perf = require("forge.infra.perf")
 local session_navigation = require("forge.views.harness.session_navigation")
 local session_visits = require("forge.views.harness.session_visits")
+local spinner = require("forge.render.spinner")
 
 local active = nil
 ---@type table<string, boolean>
@@ -33,34 +36,59 @@ local function last_activity_at_ms(entry)
   return entry.last_activity_at_ms or entry.created_at_ms or 0
 end
 
+---A loaded owner can be idle or applying a command. Only count the exchange's working clock.
+---@param state? ForgeHarnessPresentationState
+---@return integer?
+local function working_seconds(state)
+  if not state or not activity.turn_running(state) or state.status.kind ~= "working" then return nil end
+  local status = state.status
+  local elapsed = status.duration_ms or 0
+  if type(status.started_at_ms) == "number" then
+    local seconds, microseconds = vim.uv.gettimeofday()
+    elapsed = elapsed + math.max(0, seconds * 1000 + math.floor(microseconds / 1000) - status.started_at_ms)
+  end
+  return math.floor(elapsed / 1000)
+end
+
+---@param row table
+---@param seconds? integer
+local function set_activity(row, seconds)
+  row.working_seconds = seconds
+  if seconds then row.awaiting_close = true end
+  local text = seconds and ("  Working %ds"):format(seconds) or datetime.relative_ms(last_activity_at_ms(row.value))
+  row.columns[2] = text
+  row.label = ("%-24s  %s"):format(text, row.columns[3])
+  row.column_spans = seconds and { [2] = { { first = 0, last = 1, group = "ForgeTimelineStatusSpinner" } } } or nil
+end
+
 ---@param entry table
 ---@param scope "repo"|"all"
+---@param owner_session_id? string
 ---@return table
-local function option(entry, scope)
+local function option(entry, scope, owner_session_id)
   local name = type(entry.name) == "string" and vim.trim(entry.name) or ""
   if name == "" then name = "[unnamed]" end
-  local current_session = session.harness.session or {}
-  local label = current_session.id == entry.id and (name .. " (current)") or name
+  local label = owner_session_id == entry.id and (name .. " (current)") or name
   -- An open tab keeps its transcript after host loss, even when storage lists its session as inactive.
-  local shown_state = not entry.active and session.harness_by_id[entry.id]
-  if shown_state and shown_state.host_error and shown_state.transcript_win
+  local shown_state = session.harness_by_id[entry.id]
+  if not entry.active and shown_state and shown_state.host_error and shown_state.transcript_win
     and vim.api.nvim_win_is_valid(shown_state.transcript_win) then
     label = label .. " (open, disconnected)"
   end
   local artifact_count = entry.artifact_count or 0
-  local last_activity = datetime.relative_ms(last_activity_at_ms(entry))
-  local columns = { entry.pinned and "" or "", last_activity, label, entry.provider or "",
+  local columns = { entry.pinned and "" or "", "", label, entry.provider or "",
     artifact_count > 0 and tostring(artifact_count) or "" }
   if scope == "all" then columns[#columns + 1] = entry.workspace or "" end
-  return {
+  local row = {
     id = entry.id,
     section = entry.active and "Active" or "Inactive",
     pinned = entry.pinned,
-    label = ("%-24s  %s"):format(last_activity, label),
     columns = columns,
     search_text = name,
     value = entry,
   }
+  set_activity(row, entry.active and working_seconds(shown_state) or nil)
+  return row
 end
 
 ---Preview `entry`, or invalidate the preview in flight when there is none.
@@ -182,6 +210,41 @@ end
 
 local build_spec
 local load_session_list
+
+---@param instance table
+---@param running boolean
+local function watch_activity(instance, running)
+  if running and not instance.stop_activity then
+    instance.stop_activity = render_loop.every(spinner.frame_interval_ms, SessionPicker.refresh_activity)
+  elseif not running and instance.stop_activity then
+    instance.stop_activity()
+    instance.stop_activity = nil
+  end
+end
+
+---The controller publishes phase changes. Between them only the running clocks advance.
+function SessionPicker.refresh_activity()
+  local instance = active
+  if not instance or not picker.is_open("sessions") then return end
+  local running, changed, settled = false, false, false
+  for _, row in ipairs(instance.active_rows) do
+    local state = session.harness_by_id[row.id]
+    local seconds = working_seconds(state)
+    if seconds then running = true end
+    if seconds ~= row.working_seconds then
+      set_activity(row, seconds)
+      changed = true
+    end
+    if row.awaiting_close and state and not state.host_error and state.status.kind == "idle" then
+      row.awaiting_close = nil
+      settled = true
+    end
+  end
+  watch_activity(instance, running)
+  if changed then picker.redraw("sessions") end
+  -- Only the catalog knows the latest exchange closure, including after finalization.
+  if settled then load_session_list(instance, true) end
+end
 
 ---@param instance table
 ---@param entry? table
@@ -319,6 +382,7 @@ end
 ---@return table
 build_spec = function(instance)
   local page_list = {}
+  local active_rows, running = {}, false
   local row_action_list = {
     { id = "fork", key = "f", desc = "Fork selected session",
       callback = function(context)
@@ -358,7 +422,12 @@ build_spec = function(instance)
         for _, entry in ipairs(entry_list) do
           if (entry.active == true) == is_active and (entry.pinned == true) == is_pinned
             and (entry.archived == true) == instance.show_archived then
-            option_list[#option_list + 1] = option(entry, scope)
+            local row = option(entry, scope, instance.owner_session_id)
+            option_list[#option_list + 1] = row
+            if is_active and scope == instance.scope then
+              active_rows[#active_rows + 1] = row
+              if row.working_seconds then running = true end
+            end
           end
         end
       end
@@ -386,6 +455,8 @@ build_spec = function(instance)
       confirm_description = "Open selected session",
     }
   end
+  instance.active_rows = active_rows
+  watch_activity(instance, running)
   local function switch_scope()
     local spec = build_spec(instance)
     spec.initial_page = instance.scope == "repo" and 2 or 1
@@ -410,6 +481,8 @@ build_spec = function(instance)
     on_change = function(context)
       if instance.scope ~= context.page.id then
         instance.scope = context.page.id
+        instance.active_rows = {}
+        watch_activity(instance, false)
         request_preview(instance, nil, context.preview_height)
         load_session_list(instance)
         return
@@ -421,6 +494,7 @@ build_spec = function(instance)
       return false
     end,
     on_dispose = function()
+      watch_activity(instance, false)
       if instance.deferred_list_update then
         vim.api.nvim_del_autocmd(instance.deferred_list_update)
         instance.deferred_list_update = nil
@@ -506,6 +580,7 @@ function SessionPicker.open(host, options)
     scope = "repo",
     show_archived = false,
     entry_list_by_scope = {},
+    active_rows = {},
     -- Sessions whose deletion the host has not answered yet; their rows are already removed.
     deleting = {},
     pinning = {},
