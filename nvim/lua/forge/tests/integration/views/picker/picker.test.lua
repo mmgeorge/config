@@ -117,8 +117,9 @@ T["viewport_preserves_highlight_spans_and_clears_previous_selection"] = function
   local styled_page = { column_headers = { "Location", "Caller" }, option_list = styled_rows,
     highlight_selected_line = true, highlight_selected_text = false }
   local styled_frame = layout.build(styled_page, 20, 100)
-  eq(styled_frame.lines[1]:find("Location", 1, true), 3, { fail_reason = "unkeyed columns must align with the title inset" })
-  eq(styled_frame.lines[2]:find("foo.rs", 1, true), 3, { fail_reason = "unkeyed values must align with their headings" })
+  eq(styled_frame.lines[1], "")
+  eq(styled_frame.lines[2]:find("Location", 1, true), 3, { fail_reason = "unkeyed columns must align with the title inset" })
+  eq(styled_frame.lines[3]:find("foo.rs", 1, true), 3, { fail_reason = "unkeyed values must align with their headings" })
   eq(#styled_frame.lines, styled_frame.body_end + 1, { fail_reason = "The footer gap should sit outside the results" })
   eq(styled_frame.lines[#styled_frame.lines], "")
   styled_frame = layout.viewport(styled_frame, 8)
@@ -171,9 +172,9 @@ T["flexible_column_recovers_source_text_after_resize"] = function()
         { first = 0, last = 3, group = "@keyword.modifier", priority = 120 },
         { first = 11, last = 29, group = "@type", priority = 100 } } } } } }
   local text_frame = layout.build(text_page, 1, 58)
-  assert(text_frame.lines[2]:find("src/arena.rs:30", 1, true) ~= nil and text_frame.lines[2]:find("RoundPlugin::new", 1, true) ~= nil,
+  assert(text_frame.lines[3]:find("src/arena.rs:30", 1, true) ~= nil and text_frame.lines[3]:find("RoundPlugin::new", 1, true) ~= nil,
     "long code must clip before its location and caller")
-  assert(text_frame.lines[2]:find("…", 1, true) ~= nil, "long text did not clip its end")
+  assert(text_frame.lines[3]:find("…", 1, true) ~= nil, "long text did not clip its end")
   local text_buf = buffer.scratch()
   require("forge.views.picker.render").apply(text_buf, text_frame)
   local priority_by_capture = {}
@@ -183,7 +184,7 @@ T["flexible_column_recovers_source_text_after_resize"] = function()
   assert(priority_by_capture["@keyword.modifier"] > priority_by_capture["@keyword"],
     "overlapping text captures lost their query priorities")
   local widened = layout.build(text_page, 1, 140)
-  assert(widened.lines[2]:find(text_page.option_list[1].columns[3], 1, true) ~= nil,
+  assert(widened.lines[3]:find(text_page.option_list[1].columns[3], 1, true) ~= nil,
     "resizing did not restore the full source line")
   vim.api.nvim_buf_delete(text_buf, { force = true })
 end
@@ -876,7 +877,8 @@ T["tabs_preserve_page_highlights"] = function()
   local instance = picker._state_for_test()
   local parent = vim.api.nvim_win_get_config(instance.win)
   eq({ tab_header(parent.title) }, { "Configuration · 模型 · Tools", "模型" })
-  eq(buffer.line(instance.buf, 1), "  Models")
+  eq(buffer.line(instance.buf, 1), "")
+  eq(buffer.line(instance.buf, 2), "  Models")
   local logical = layout.build(page, 1, parent.width, { input_visible = true, search_visible = true })
   local visible = layout.viewport(logical, parent.height)
   for _, module in ipairs({ "input", "search_input" }) do

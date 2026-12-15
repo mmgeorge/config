@@ -220,7 +220,7 @@ function PickerLayout.build(page, selected_index, width, options)
       page.option_list[index] = option
     end
   end
-  local lines = {}
+  local lines = { "" }
   local option_range = {}
   local primary_range = {}
   local child_range = {}

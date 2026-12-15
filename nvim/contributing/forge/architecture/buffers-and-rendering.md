@@ -246,6 +246,7 @@ The decoration provider draws the band per window. Ordinary selections
 skip it, while explicit gutter selection copies the displayed control once.
 
 The shared picker owns its modal buffer, mappings, input overlays, and cleanup.
+It reserves an empty body row directly below the top border.
 It renders the pin in the first cell inside the border, followed by one space.
 Unpinned rows and headings reserve the same two cells so their columns align.
 It gives the picker 12 content rows or more when the host can fit them, with
