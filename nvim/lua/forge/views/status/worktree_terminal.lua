@@ -140,8 +140,27 @@ local function wait_for_editor(receipt, pane, target, callback)
   poll()
 end
 
+-- Only the originating pane can redeem this one-use request. Without the
+-- optional WezTerm handler the editor stays ready for a manual switch.
+local function switch_workspace(pane)
+  if not vim.api.nvim_ui_send then return end
+  local directory = vim.fs.joinpath(assert(vim.uv.os_homedir()), ".cache", "wezterm", "forge")
+  vim.fn.mkdir(directory, "p", 448)
+  local request = pane .. "-" .. vim.text.hexencode(assert(vim.uv.random(16)))
+  local path = vim.fs.joinpath(directory, vim.env.WEZTERM_PANE .. "-" .. request)
+  local file = assert(vim.uv.fs_open(path, "wx", 384))
+  vim.uv.fs_close(file)
+  vim.defer_fn(function() vim.uv.fs_unlink(path) end, 5000)
+  vim.api.nvim_ui_send("\027]1337;SetUserVar=FORGE_WORKTREE=" .. vim.base64.encode(request) .. "\007")
+end
+
 local function activate(pane, callback)
-  command({ "activate-pane", "--pane-id", tostring(pane) }, function(_, failure) callback(failure) end)
+  command({ "activate-pane", "--pane-id", tostring(pane) }, function(_, failure)
+    if failure then callback(failure) return end
+    local sent, reason = pcall(switch_workspace, pane)
+    if not sent then callback("Could not request a workspace switch: " .. tostring(reason)) return end
+    callback()
+  end)
 end
 
 ---Build only the configured pane geometry. Every extra pane gets a native shell.
@@ -150,7 +169,6 @@ local function layout(tabs, path, editor, callback)
   local shell = windows and "cmd.exe" or "/bin/sh"
   local function create_tab(index, pane)
     local tab = tabs[index]
-    if not tab then activate(editor, callback) return end
     local function split(position)
       local spec = (tab.panes or {})[position]
       if spec then
@@ -211,7 +229,8 @@ function M.open(root, checkout, callback, tabs)
       local pane = tonumber(output)
       if not pane then finish("Invalid WezTerm pane ID: " .. output) return end
       wait_for_editor(receipt, pane, target, function(startup_error)
-        if startup_error or window or not tabs or #tabs == 0 then finish(startup_error) return end
+        if startup_error then finish(startup_error) return end
+        if window or not tabs or #tabs == 0 then activate(pane, finish) return end
         layout(tabs, path, pane, finish)
       end)
     end)

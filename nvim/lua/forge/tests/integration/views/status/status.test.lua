@@ -2637,6 +2637,50 @@ local function linked_status_worktree()
   return root
 end
 
+T["the WezTerm handler switches to the selected editor once from the originating pane"] = function()
+  local home = temp.directory("wezterm")
+  local checkout = { path = home .. "/topic", branch = "topic" }
+  local workspace = vim.fs.basename(home) .. ":previous"
+  local panes = {
+    { pane_id = 12, window_id = 3, workspace = "main" },
+    { pane_id = 23, window_id = 4, workspace = workspace, title = "nvim", cwd = vim.uri_from_fname(checkout.path) },
+  }
+  stub(vim, "env", { WEZTERM_PANE = "12" })
+  stub(vim.uv, "os_homedir", function() return home end)
+  stub(vim.fn, "executable", function() return 1 end)
+  stub(vim, "system", function(arguments, _, done)
+    done({ code = 0, signal = 0, stdout = arguments[4] == "list" and vim.json.encode(panes) or "" })
+  end)
+  local sequence, handler
+  stub(vim.api, "nvim_ui_send", function(bytes) sequence = bytes end)
+  stub(vim, "defer_fn", function() end)
+  local actions = {}
+  local destination = {
+    get_workspace = function() return workspace end,
+    gui_window = function() return { focus = function() table.insert(actions, "focus") end } end,
+  }
+  stub(package.loaded, "wezterm", {
+    home_dir = home,
+    on = function(event, callback) if event == "user-var-changed" then handler = callback end end,
+    mux = { get_pane = function(id)
+      eq(id, 23)
+      return { window = function() return destination end }
+    end },
+    action = { SwitchToWorkspace = function(options) return options.name end },
+  })
+  dofile("wezterm/forge_worktree.lua")
+  local result
+  require("forge.views.status.worktree_terminal").open(home, checkout, function(failure) result = failure or true end)
+  isolation.drain_scheduled_work()
+  eq(result, true)
+  local name, encoded = sequence:match("^\027%]1337;SetUserVar=(%w+_%w+)=(.+)\007$")
+  local window = { perform_action = function(_, action) table.insert(actions, action) end }
+  for _, source in ipairs({ 7, 12, 12 }) do
+    handler(window, { pane_id = function() return source end }, name, vim.base64.decode(encoded))
+    eq(actions, source == 7 and {} or { workspace, "focus" })
+  end
+end
+
 -- requires-forge-host
 T["worktree commands copy selected paths and preserve the editor without Nushell or setup scripts"] = function()
   local root = linked_status_worktree()

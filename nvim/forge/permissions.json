@@ -23,6 +23,7 @@
       "= wezterm cli --help": "allow",
       "= wezterm cli activate-pane --help": "allow",
       "= wezterm cli spawn --help": "allow",
+      "= wezterm start --help": "allow",
       "Compare-Object": "allow",
       "Compare-Object *": "allow",
       "ConvertFrom-Csv": "allow",

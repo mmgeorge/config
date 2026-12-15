@@ -1,14 +1,22 @@
 local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 local eq = MiniTest.expect.equality
 
 local function session()
   local root = vim.fn.has("win32") == 1 and "D:/code/team project" or "/code/team project"
   local checkout = { path = root .. "/team/topic", branch = "team/topic" }
-  local state = { panes = {}, commands = {}, launches = 0, now = 0 }
+  local state = { panes = {}, commands = {}, launches = 0, now = 0, switches = {} }
   local terminal = require("forge.views.status.worktree_terminal")
+  local home = temp.directory("worktree-home")
+  stub(vim.uv, "os_homedir", function() return home end)
+  stub(vim.api, "nvim_ui_send", function(sequence)
+    local request = vim.base64.decode(assert(sequence:match("^\027%]1337;SetUserVar=FORGE_WORKTREE=(.+)\007$")))
+    state.request = vim.fs.joinpath(home, ".cache", "wezterm", "forge", "12-" .. request)
+    table.insert(state.switches, tonumber(request:match("^(%d+)%-%x+$")))
+  end)
   local receipt = vim.fn.tempname()
   MiniTest.finally(function() pcall(vim.uv.fs_unlink, receipt) end)
   stub(vim.fn, "tempname", function() return receipt end)
@@ -38,7 +46,7 @@ local function session()
         vim.env = source
       end
     end
-    local failure = command[1] == "spawn" and state.failure or nil
+    local failure = command[1] == "spawn" and state.failure or command[1] == "activate-pane" and state.activation_error
     done({ code = failure and 1 or 0, signal = 0, stdout = output, stderr = failure })
   end)
   function state.pane(id, workspace, title, path)
@@ -58,7 +66,7 @@ local function session()
   return state
 end
 
-T["starts Neovim in a new background workspace and passes only editor paths"] = function()
+T["requests a switch after editor startup and expires an unused request"] = function()
   local state = session()
   eq(state.open(), { done = true })
   eq(state.commands[1], { "list", "--format", "json" })
@@ -67,7 +75,11 @@ T["starts Neovim in a new background workspace and passes only editor paths"] = 
   })
   eq(state.editor, { WEZTERM_PANE = "21", PATH = "bin", NVIM_APPNAME = "custom" })
   eq(vim.fn.filereadable(state.receipt), 0)
-  eq(#state.commands, 2)
+  eq(state.commands[3], { "activate-pane", "--pane-id", "21" })
+  eq(state.switches, { 21 })
+  eq(vim.fn.filereadable(state.request), 1)
+  state.poll()
+  eq(vim.fn.filereadable(state.request), 0)
 end
 
 T["reuses a live editor after its pane title changes"] = function()
@@ -75,7 +87,8 @@ T["reuses a live editor after its pane title changes"] = function()
   eq(state.open(), { done = true })
   state.pane(21, "team project:team/topic", "README.md", nil)
   eq(state.open(), { done = true })
-  eq(state.commands[4], { "activate-pane", "--pane-id", "21" })
+  eq(state.commands[5], { "activate-pane", "--pane-id", "21" })
+  eq(state.switches, { 21, 21 })
   eq(state.launches, 1)
 end
 
@@ -85,6 +98,7 @@ T["uses a verified editor path even after detaching"] = function()
   state.pane(5, "team project:previous", "README - NVIM", state.target.path)
   eq(state.open(), { done = true })
   eq(state.commands[2], { "activate-pane", "--pane-id", "5" })
+  eq(state.switches, { 5 })
   eq(state.launches, 0)
 end
 
@@ -96,7 +110,15 @@ T["adds only an editor tab to a verified shell workspace"] = function()
   eq(vim.list_slice(state.commands[2], 1, 7), {
     "spawn", "--cwd", state.target.path, "--window-id", "7", "--", vim.v.progpath,
   })
-  eq(#state.commands, 2)
+  eq(state.commands[3], { "activate-pane", "--pane-id", "21" })
+  eq(state.switches, { 21 })
+end
+
+T["failed pane activation leaves the visible workspace alone"] = function()
+  local state = session()
+  state.activation_error = "pane closed"
+  eq(state.open().failure:find("pane closed", 1, true) ~= nil, true)
+  eq(state.switches, {})
 end
 
 T["rejects an unrelated checkout in a same-named workspace"] = function()
@@ -138,6 +160,7 @@ T["a pane id alone cannot complete launch or allow duplicate spawns"] = function
   state.now = 5000
   state.poll()
   eq(first.failure, "WezTerm created a pane but Neovim did not confirm startup.")
+  eq(state.switches, {})
   eq(vim.fn.filereadable(state.receipt), 0)
 end
 
@@ -152,6 +175,7 @@ T["creates a detached workspace with native shell splits and selects the editor"
     state.target.path, "--", vim.fn.has("win32") == 1 and "cmd.exe" or "/bin/sh" })
   eq(state.commands[6], { "set-tab-title", "--pane-id", "22", "--", "tools" })
   eq(state.commands[7], { "activate-pane", "--pane-id", "21" })
+  eq(state.switches, { 21 })
 end
 
 return T

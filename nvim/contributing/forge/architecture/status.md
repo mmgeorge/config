@@ -115,8 +115,14 @@ remembers the pane and process IDs of editors it started in this session.
 The new Neovim process confirms startup in a private temporary file, which
 the caller removes on completion or timeout. A pending launch reserves its
 checkout until confirmation. Only new workspaces receive the configured
-tabs and splits. Pane selection stays inside the destination workspace.
-The user switches the visible workspace manually.
+tabs and splits. After startup and layout, Forge activates the editor pane
+through the CLI, just as it does for a reused editor. On success it sends
+`FORGE_WORKTREE` through Neovim's terminal UI with the pane ID and a random
+token. The optional [WezTerm handler](../../../../wezterm/forge_worktree.lua)
+consumes a one-use file under `~/.cache/wezterm/forge` matching the source pane,
+destination pane and token before switching to the pane's actual workspace.
+Forge removes unclaimed requests after five seconds. Without the handler,
+the editor stays available for manual switching.
 
 ## Diff questions
 

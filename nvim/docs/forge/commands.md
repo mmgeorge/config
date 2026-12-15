@@ -265,14 +265,12 @@ and its `success` and `exit_code` fields. An explicit host stop is not a handoff
 
 ### Worktrees in WezTerm
 
-Use these Normal-mode commands in `:ForgeStatus` from a local WezTerm pane.
-Forge calls the WezTerm CLI directly. **Switch workspaces manually** when
-you’re ready to move to the checkout. No WezTerm configuration is needed.
+Run Forge from a local WezTerm pane with the WezTerm CLI on your path.
 The repository root must have a `.git` file pointing to `./.bare`, with linked
 checkouts underneath it. For example, `D:/code/ferrous/main` and
 `D:/code/ferrous/mmgeorge/topic` share `D:/code/ferrous/.bare`.
 
-Press `wn` to choose a local or remote base branch. The picker preselects
+Press `wn` in `:ForgeStatus` to choose a local or remote base branch. The picker preselects
 local `main`, then local `master` if there is no `main`. Edit the new branch
 name and press Enter. The bottom border previews the checkout path as you type.
 Slashes in the branch name create subdirectories under the repository root.
@@ -285,6 +283,27 @@ Forge selects the checkout's Neovim pane, opens an editor
 tab if needed, or creates a workspace named `repo:branch`. Detached workspaces
 use the checkout path. Both commands keep the original editor, unsaved buffers
 and working directory intact. Neither command requires Nushell.
+
+To switch directly to the checkout after opening or creating it, paste this
+[handler](../../../wezterm/forge_worktree.lua) into `wezterm.lua` before
+`return config` and reload WezTerm. This repository already loads it.
+Without the handler, switch workspaces manually.
+
+```lua
+local wezterm = require 'wezterm'
+
+wezterm.on('user-var-changed', function(window, pane, name, value)
+  if name ~= 'FORGE_WORKTREE' then return end
+  local id = value:match('^(%d+)%-%x+$')
+  if not id then return end
+  local path = ('%s/.cache/wezterm/forge/%d-%s'):format(wezterm.home_dir, pane:pane_id(), value)
+  if not os.remove(path) then return end
+  local destination = wezterm.mux.get_pane(tonumber(id)):window()
+  window:perform_action(wezterm.action.SwitchToWorkspace { name = destination:get_workspace() }, pane)
+  local gui = destination:gui_window()
+  if gui then gui:focus() end
+end)
+```
 
 Set defaults in your Neovim configuration. Each entry applies to every checkout
 of that exact repository. All settings are optional.
