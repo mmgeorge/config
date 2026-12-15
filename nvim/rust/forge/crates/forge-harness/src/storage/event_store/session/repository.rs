@@ -318,6 +318,7 @@ impl SqliteStore {
         client_id: &str,
         name: &str,
         expected_name: Option<&str>,
+        opening_exchange_id: Option<&str>,
         now_ms: i64,
     ) -> Result<HarnessSession> {
         let owner = self.session_owner(id, client_id)?;
@@ -336,7 +337,7 @@ impl SqliteStore {
                         expected_name.is_none_or(|expected| expected == row.name),
                         "Session name changed during generation"
                     );
-                    session::rename(transaction, id, name, now_ms)?;
+                    session::rename(transaction, id, name, opening_exchange_id, now_ms)?;
                     row.name = name.to_owned();
                     row.updated_at_ms = row.updated_at_ms.max(now_ms);
                     project(transaction, row, Some(client_id.to_owned())).map_err(forge_harness_storage::StorageError::from)
@@ -345,24 +346,27 @@ impl SqliteStore {
             ).map_err(crate::HarnessError::from)
     }
 
-    /// Update an automatically derived name only while its previous value is still eligible.
-    pub(crate) fn change_automatic_session_name(
+    /// Clear the retracted exchange's automatic title while preserving explicit renames.
+    pub(crate) fn release_automatic_session_name(
         &self,
         id: &str,
         client_id: &str,
-        expected_name: &str,
-        name: &str,
+        opening_exchange_id: &str,
         now_ms: i64,
-    ) -> Result<(String, i64)> {
+    ) -> Result<Option<i64>> {
         let owner = self.session_owner(id, client_id)?;
         self.connection
             .writer(&self.data_root)?
             .commit_borrowed_then(
                 Some(crate::storage::writer::WriteScope::Session(id.to_owned())),
                 |transaction| {
-                    record::change_automatic_name(transaction, id, expected_name, name, now_ms)
+                    record::release_automatic_name(transaction, id, opening_exchange_id, now_ms)
                 },
-                |(stored_name, _)| owner.publish_name(stored_name),
+                |updated| {
+                    if updated.is_some() {
+                        owner.publish_name("");
+                    }
+                },
             ).map_err(crate::HarnessError::from)
     }
 

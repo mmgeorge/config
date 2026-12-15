@@ -493,13 +493,6 @@ impl HarnessBroker {
         let now_ms = self.clock.now_ms();
         let admitted_prompt = admission.map(|value| value.prompt.as_str()).unwrap_or(text);
         let automatic_repair = admission.is_some_and(|value| value.automatic_owner.is_some());
-        let opening = user_opening
-            .as_ref()
-            .or_else(|| admission.map(|value| &value.opening));
-        let session_title = match opening {
-            Some(crate::exchange::ExchangeOpening::TaskStarted { start }) => start.title.as_str(),
-            _ => admitted_prompt,
-        };
         let delivers_result = matches!(
             input.turn().kind(),
             forge_provider_api::forge::TurnKind::CheckResult { .. }
@@ -516,7 +509,6 @@ impl HarnessBroker {
         } else {
             self.stage_interaction_for_turn(
                 admitted_prompt,
-                session_title,
                 admission.is_some() && !automatic_repair,
                 now_ms,
                 selected,

@@ -1,11 +1,11 @@
-//! Own repository generation runtimes for the lifetime of the host.
+//! Own Utility generation runtimes for the lifetime of the host.
 
 use super::TextGenerationConfig;
+use crate::error::{Context, Result, ensure};
 use crate::{
     permissions::store::PermissionStore,
     provider::{self, TextGeneration, text_generation::PreparedGeneration},
 };
-use crate::error::{Context, Result, ensure};
 use forge_trace::TraceStore;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
@@ -106,19 +106,53 @@ impl GenerationRuntimes {
                     return;
                 }
                 let mut state = self.state.lock().await;
-                if !state.closed && state.active.as_ref() == Some(&selection) && state.spare.is_none()
-                    && let Ok(spare) = runtime.prepare(&selection) { state.spare = Some(spare) }
+                if !state.closed
+                    && state.active.as_ref() == Some(&selection)
+                    && state.spare.is_none()
+                    && let Ok(spare) = runtime.prepare(&selection)
+                {
+                    state.spare = Some(spare)
+                }
             };
             let (result, ()) = tokio::join!(
                 prepared.submit(purpose.input(input), Some(cancellation.clone())),
                 refill,
             );
-            
+
             result.with_context(|| {
-                format!("{} {} generation failed", runtime.provider.descriptor().label, purpose.name())
+                format!(
+                    "{} {} generation failed",
+                    runtime.provider.descriptor().label,
+                    purpose.name()
+                )
             })
         }
         .await
+    }
+
+    /// Open one naming conversation without consuming or replacing the repository draft spare.
+    pub(super) async fn session_name(
+        &self,
+        config: &TextGenerationConfig,
+        workspace: &str,
+        outline: &str,
+    ) -> Result<String> {
+        let selection = GenerationSelection::new(config, workspace, TextGeneration::SessionName)?;
+        let runtime = self
+            .state
+            .lock()
+            .await
+            .runtime(self.providers.clone(), &selection.runtime)?;
+        runtime
+            .prepare(&selection)?
+            .submit(selection.purpose.input(outline), None)
+            .await
+            .with_context(|| {
+                format!(
+                    "{} session naming failed",
+                    runtime.provider.descriptor().label
+                )
+            })
     }
 
     /// Close admission and collect each runtime and its retained jobs.
@@ -188,20 +222,25 @@ impl GenerationState {
         providers: forge_provider_api::registry::ProviderSource,
         selection: &GenerationSelection,
     ) -> Result<Arc<GenerationRuntime>> {
-        ensure!(!self.closed, "repository generation is shutting down");
-        let key = &selection.runtime;
-        let runtime = match self.runtimes.get(key) {
-            Some(runtime) => runtime.clone(),
-            None => {
-                let runtime = Arc::new(GenerationRuntime::new(providers, key)?);
-                self.runtimes.insert(key.clone(), runtime.clone());
-                runtime
-            }
-        };
+        let runtime = self.runtime(providers, &selection.runtime)?;
         if self.active.as_ref() != Some(selection) {
             self.spare.take();
             self.active = Some(selection.clone());
         }
+        Ok(runtime)
+    }
+
+    fn runtime(
+        &mut self,
+        providers: forge_provider_api::registry::ProviderSource,
+        key: &GenerationKey,
+    ) -> Result<Arc<GenerationRuntime>> {
+        ensure!(!self.closed, "Utility generation is shutting down");
+        if let Some(runtime) = self.runtimes.get(key) {
+            return Ok(runtime.clone());
+        }
+        let runtime = Arc::new(GenerationRuntime::new(providers, key)?);
+        self.runtimes.insert(key.clone(), runtime.clone());
         Ok(runtime)
     }
 }

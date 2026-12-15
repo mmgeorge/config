@@ -1,11 +1,11 @@
 //! Read continuation and child history from visible entity rows in a single snapshot.
+use crate::Result;
 use crate::{
     activity::TextKind,
     artifact::record::ArtifactId,
     fork_lineage,
     state_code::{OpeningKind, StateCode},
 };
-use crate::Result;
 use forge_provider_api::forge::{HandoffEntry, HandoffExchange, HandoffOpening};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeSet, path::Path};
@@ -20,6 +20,13 @@ pub struct ContinuationSource {
     pub from_provider: String,
     /// Model the source chat last used at the fork boundary.
     pub from_model: String,
+}
+
+/// Select the exchange details the receiving model sees.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageScope {
+    Handoff,
+    Conversation,
 }
 
 /// An entry with the time it was recorded, before the exchange sorts them into display order.
@@ -236,69 +243,8 @@ pub fn read_exchange(
     session_id: &str,
     exchange_id: i64,
 ) -> Result<HandoffExchange> {
-    let (opened_at_ms, opening_text, prompt_id): (i64, Option<String>, Option<i64>) = connection
-        .query_row(
-            "SELECT opened_at_ms, opening_text, opening_prompt_id FROM exchange WHERE id = ?1",
-            [exchange_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-    let mut timed = Vec::new();
-    if let Some(text) = opening_text.filter(|text| !text.is_empty()) {
-        let attachments = match prompt_id {
-            Some(prompt_id) => attachment_names(connection, prompt_id)?,
-            None => Vec::new(),
-        };
-        timed.push(Timed {
-            at_ms: opened_at_ms,
-            entry: HandoffEntry::Prompt { text, attachments },
-        });
-    }
-
-    let steers: Vec<(i64, Option<String>)> = connection
-        .prepare_cached(
-            "SELECT steer.display_at_ms, prompt.authored_text FROM steer
-             JOIN prompt ON prompt.id = steer.prompt_id
-             WHERE steer.session_id = ?1 AND steer.exchange_id = ?2
-             ORDER BY steer.display_at_ms, steer.id",
-        )?
-        .query_map(params![session_id, exchange_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    for (at_ms, text) in steers {
-        if let Some(text) = text {
-            timed.push(Timed {
-                at_ms,
-                entry: HandoffEntry::Steer { text },
-            });
-        }
-    }
-
-    let texts: Vec<TextRow> = connection
-        .prepare_cached(
-            "SELECT display_at_ms, kind, state, body FROM exchange_text
-             WHERE exchange_id = ?1 ORDER BY display_at_ms, id",
-        )?
-        .query_map([exchange_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    for (at_ms, kind, state, body) in texts {
-        // Text state: 0 streaming, 1 completed, 2 interrupted. Unfinished text is never read.
-        let (Some(text), true) = (body, state != 0) else {
-            continue;
-        };
-        let entry = match (kind.map(|kind| kind.0), state) {
-            (Some(TextKind::Commentary), 1) => HandoffEntry::Commentary { text },
-            (Some(TextKind::EarlierAnswer), _) => HandoffEntry::Response {
-                text,
-                interrupted: state == 2,
-            },
-            (None, 1) => HandoffEntry::Unclassified { text },
-            _ => continue,
-        };
-        timed.push(Timed { at_ms, entry });
-    }
+    let (opened_at_ms, mut timed) =
+        read_messages(connection, session_id, exchange_id, MessageScope::Handoff)?;
 
     let questions: Vec<QuestionRow> = connection
         .prepare_cached(
@@ -472,6 +418,124 @@ pub fn read_exchange(
         entries: timed.into_iter().map(|item| item.entry).collect(),
         changed_files,
     })
+}
+
+/// Read the conversation portion of a handoff without loading operational records.
+pub(crate) fn conversation_lines(
+    connection: &Connection,
+    session_id: &str,
+    exchange_id: i64,
+    append: &mut impl FnMut(crate::transcript::Role, &str),
+) -> Result<()> {
+    use crate::transcript::Role;
+
+    let opening = opening(connection, exchange_id)?;
+    let (_, mut timed) = read_messages(
+        connection,
+        session_id,
+        exchange_id,
+        MessageScope::Conversation,
+    )?;
+    if let HandoffOpening::TaskStarted { title } = &opening {
+        append(Role::User, title);
+    }
+    timed.sort_by_key(|item| item.at_ms);
+    for item in timed {
+        match item.entry {
+            HandoffEntry::Prompt { text, .. } if opening == HandoffOpening::User => {
+                append(Role::User, &text);
+            }
+            HandoffEntry::Steer { text } => append(Role::User, &text),
+            HandoffEntry::Response { text, .. } | HandoffEntry::Unclassified { text } => {
+                append(Role::Assistant, &text);
+            }
+            HandoffEntry::Prompt { .. }
+            | HandoffEntry::Commentary { .. }
+            | HandoffEntry::Question { .. }
+            | HandoffEntry::PlanReview { .. }
+            | HandoffEntry::AgentSpawned { .. }
+            | HandoffEntry::AgentResult { .. }
+            | HandoffEntry::CheckResult { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// Read prompts, steers and provider text with their display times for chronological merging.
+fn read_messages(
+    connection: &Connection,
+    session_id: &str,
+    exchange_id: i64,
+    scope: MessageScope,
+) -> Result<(i64, Vec<Timed>)> {
+    let (opened_at_ms, opening_text, prompt_id): (i64, Option<String>, Option<i64>) = connection
+        .query_row(
+            "SELECT opened_at_ms, opening_text, opening_prompt_id FROM exchange WHERE id = ?1",
+            [exchange_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let mut timed = Vec::new();
+    if let Some(text) = opening_text.filter(|text| !text.is_empty()) {
+        let attachments = match (scope, prompt_id) {
+            (MessageScope::Handoff, Some(id)) => attachment_names(connection, id)?,
+            (MessageScope::Conversation, _) | (MessageScope::Handoff, None) => Vec::new(),
+        };
+        timed.push(Timed {
+            at_ms: opened_at_ms,
+            entry: HandoffEntry::Prompt { text, attachments },
+        });
+    }
+
+    let steers: Vec<(i64, Option<String>)> = connection
+        .prepare_cached(
+            "SELECT steer.display_at_ms, prompt.authored_text FROM steer
+             JOIN prompt ON prompt.id = steer.prompt_id
+             WHERE steer.session_id = ?1 AND steer.exchange_id = ?2
+             ORDER BY steer.display_at_ms, steer.id",
+        )?
+        .query_map(params![session_id, exchange_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (at_ms, text) in steers {
+        if let Some(text) = text {
+            timed.push(Timed {
+                at_ms,
+                entry: HandoffEntry::Steer { text },
+            });
+        }
+    }
+
+    let texts: Vec<TextRow> = connection
+        .prepare_cached(
+            "SELECT display_at_ms, kind, state, body FROM exchange_text
+             WHERE exchange_id = ?1 AND state <> 0 AND (?2 OR kind IS NOT ?3)
+             ORDER BY display_at_ms, id",
+        )?
+        .query_map(
+            params![
+                exchange_id,
+                scope == MessageScope::Handoff,
+                StateCode(TextKind::Commentary)
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    for (at_ms, kind, state, body) in texts {
+        // Text state: 0 streaming, 1 completed, 2 interrupted. Unfinished text is never read.
+        let Some(text) = body else { continue };
+        let entry = match (kind.map(|kind| kind.0), state) {
+            (Some(TextKind::Commentary), 1) => HandoffEntry::Commentary { text },
+            (Some(TextKind::EarlierAnswer), _) => HandoffEntry::Response {
+                text,
+                interrupted: state == 2,
+            },
+            (None, 1) => HandoffEntry::Unclassified { text },
+            _ => continue,
+        };
+        timed.push(Timed { at_ms, entry });
+    }
+    Ok((opened_at_ms, timed))
 }
 
 /// Map an exchange's saved opening kind, task title, and generated input to its handoff opening.

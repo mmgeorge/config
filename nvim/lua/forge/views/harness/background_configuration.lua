@@ -38,7 +38,7 @@ end
 ---@param options ForgeBackgroundConfigurationOptions
 ---@return ForgeBackgroundConfiguration
 function BackgroundConfiguration.new(options)
-  local self = setmetatable({ options = options, pending = false, revision = 0, label = options.purpose == "commit" and "Commit" or "Background",
+  local self = setmetatable({ options = options, pending = false, revision = 0, label = options.purpose == "commit" and "Utility" or "Background",
     store = require(options.purpose == "commit" and "forge.integrations.commit_settings" or "forge.integrations.background_settings"),
   }, BackgroundConfiguration)
   self.store.request(nil, nil, function(snapshot, failure)

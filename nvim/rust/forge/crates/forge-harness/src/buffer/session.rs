@@ -226,7 +226,8 @@ pub enum PresentationRequest {
         model: String,
     },
     SessionName {
-        model: String,
+        generation: Box<crate::generation::TextGenerationConfig>,
+        opening_exchange_id: Option<String>,
     },
     TerminateTerminal {
         id: String,

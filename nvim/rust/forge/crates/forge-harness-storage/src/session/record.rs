@@ -35,32 +35,25 @@ pub enum ForkRecord {
     },
 }
 
-/// Update a derived name and return the row's current name for the resident owner.
-pub fn change_automatic_name(
+/// Withdraw a title only when the discarded exchange still owns it.
+pub fn release_automatic_name(
     connection: &Connection,
     id: &str,
-    expected_name: &str,
-    name: &str,
+    opening_exchange_id: &str,
     now_ms: i64,
-) -> Result<(String, i64)> {
+) -> Result<Option<i64>> {
     connection
         .query_row(
-            "UPDATE session SET
-             name = CASE WHEN name = ?2 AND session_type <> ?5 THEN ?3 ELSE name END,
-             updated_at_ms = CASE WHEN name = ?2 AND session_type <> ?5
-                                  THEN max(updated_at_ms, ?4) ELSE updated_at_ms END
-         WHERE id = ?1 AND deleted = 0 RETURNING name, updated_at_ms",
-            params![
-                id,
-                expected_name,
-                name,
-                now_ms,
-                StateCode(SessionType::Subagent)
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "UPDATE session SET name = '', updated_at_ms = max(updated_at_ms, ?3),
+                 settings = json_remove(settings, '$.automatic_name_exchange_id')
+             WHERE id = ?1 AND deleted = 0
+               AND json_extract(settings, '$.automatic_name_exchange_id') = ?2
+             RETURNING updated_at_ms",
+            params![id, crate::identity::row_id(opening_exchange_id)?, now_ms],
+            |row| row.get(0),
         )
-        .optional()?
-        .context("session is unavailable")
+        .optional()
+        .context("release automatic session name")
 }
 
 impl ForkRecord {

@@ -801,7 +801,8 @@ Select `operation = "session_name"`. The native declaration is in [PresentationR
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"session_name"` | Required discriminator |
-| `model` | `String` | Required |
+| `generation` | [TextGenerationConfig](native-schemas.md#textgenerationconfig) | Required Utility selection |
+| `opening_exchange_id` | `String` | Only for automatic naming from the first prompt |
 
 Producer: [nvim/lua/forge/views/harness/session_name.lua:50](../../../../nvim/lua/forge/views/harness/session_name.lua).
 

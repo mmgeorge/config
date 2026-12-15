@@ -115,6 +115,9 @@ pub struct RenameSession {
     /// Reject stale generated titles after a manual rename.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_name: Option<String>,
+    /// Opening exchange that owns an automatic title until undo or an explicit rename.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_exchange_id: Option<String>,
 }
 
 impl RenameSession {
@@ -124,6 +127,7 @@ impl RenameSession {
             session_id: session_id.into(),
             name: name.into(),
             expected_name: None,
+            opening_exchange_id: None,
         }
     }
 }

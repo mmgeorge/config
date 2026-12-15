@@ -5,7 +5,7 @@ use forge_harness::{
     exchange::{ExchangeState, HistoryDisposition},
     protocol::{
         input::GetInput,
-        session::{ForkSession, ListSessions, ResumeSession, SessionSnapshot},
+        session::{ForkSession, ListSessions, RenameSession, ResumeSession, SessionSnapshot},
     },
     session::SessionStore,
 };
@@ -98,19 +98,33 @@ async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()
             .submit(session, &format!("input-{index}"), prompt)
             .await?;
         let exchanges = settled(store, session, index + 1).await?;
-        assert_eq!(name()?, prompt);
+        let exchange = &exchanges[index].id;
+        assert!(name()?.is_empty());
+        let mut generated = RenameSession::new(session, "FirstTopic");
+        generated.opening_exchange_id = Some(exchange.clone());
+        client.rpc(Some(session), generated).await?;
+        assert_eq!(name()?, "FirstTopic");
         if index == 1 {
             client
-                .rpc(
-                    Some(session),
-                    forge_harness::protocol::session::RenameSession::new(session, "Chosen name"),
-                )
+                .rpc(Some(session), RenameSession::new(session, "FirstTopic"))
                 .await?;
         }
-        let exchange = &exchanges[index].id;
         undo(client, session, exchange, exchange).await?;
-        assert_eq!(name()?, if index == 0 { "" } else { "Chosen name" });
+        assert_eq!(name()?, if index == 0 { "" } else { "FirstTopic" });
     }
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn a_late_title_cannot_name_a_replacement_opening() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let first = test.chat("First prompt").await?;
+    undo(&mut test.client, &test.session, &first.id, &first.id).await?;
+    test.chat("Different prompt").await?;
+    let mut stale = RenameSession::new(&test.session, "FirstTopic");
+    stale.opening_exchange_id = Some(first.id);
+    assert!(test.client.rpc(Some(&test.session), stale).await.is_err());
+    assert!(test.client.state(&test.session).await?.session.name.is_empty());
     test.shutdown().await
 }
 

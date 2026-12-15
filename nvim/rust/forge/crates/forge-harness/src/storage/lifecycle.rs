@@ -26,6 +26,7 @@ impl SessionMetadataWriter {
         &self,
         name: &str,
         expected_name: Option<&str>,
+        opening_exchange_id: Option<&str>,
         now_ms: i64,
     ) -> Result<HarnessSession> {
         let owner = self
@@ -39,7 +40,14 @@ impl SessionMetadataWriter {
         let mut store = SqliteStore::open(&self.data_root)?;
         let client_id = owner.client_id.clone();
         store.session_lock.insert(self.session_id.clone(), owner);
-        store.rename_owned_session(&self.session_id, &client_id, name, expected_name, now_ms)
+        store.event_session_rename(
+            &self.session_id,
+            &client_id,
+            name,
+            expected_name,
+            opening_exchange_id,
+            now_ms,
+        )
     }
 }
 
@@ -129,17 +137,5 @@ impl SqliteStore {
         }));
         drop(owners);
         result
-    }
-
-    /// Commit and publish the name under current owner and expected-name checks.
-    pub(crate) fn rename_owned_session(
-        &mut self,
-        session_id: &str,
-        client_id: &str,
-        name: &str,
-        expected_name: Option<&str>,
-        now_ms: i64,
-    ) -> Result<HarnessSession> {
-        self.event_session_rename(session_id, client_id, name, expected_name, now_ms)
     }
 }

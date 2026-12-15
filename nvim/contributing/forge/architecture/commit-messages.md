@@ -71,7 +71,7 @@ the index it sees at execution. Aborting an unsubmitted draft never starts Git.
 
 `HarnessService.generate_text` runs commit and PR text generation through the shared temporary-generation lifecycle. Each request captures worktree identity, branch, HEAD, and recent reachable commit messages, then supplies the prepared evidence to a fresh provider conversation. It never resumes or appends to the interactive conversation.
 
-The Commit model settings store the independently selected provider, model, reasoning, and service tier. Existing Background preferences seed an initial Commit selection; saving that selection stores it independently. Temporary generation does not use a persistent `BackgroundManager` conversation or its compaction policy. The Background timeline describes retained Background work, not these temporary requests.
+Utility model settings select the provider, model, reasoning and service tier for commit drafts and session naming. The existing `commit` preference key preserves saved choices. Background preferences seed an initial selection. Temporary generation runs outside the persistent `BackgroundManager` and its compaction policy.
 
 The shared helper resolves model choices against the temporary binding's catalog. It supplies no host tools or selected resources, denies permission callbacks, disables writes, and requests native read-only sandboxing where supported. Adapters use their native controls to suppress tools, inherited resources, and hooks. See [Providers](providers.md) for the adapter contract and minimum CLI versions.
 

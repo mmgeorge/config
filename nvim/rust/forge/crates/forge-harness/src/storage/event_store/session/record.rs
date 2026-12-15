@@ -9,7 +9,7 @@ pub(in crate::storage) use forge_harness_storage::session::SessionParent;
 
 use super::SessionSettings;
 pub(in crate::storage::event_store) use forge_harness_storage::session::record::{
-    change_automatic_name, session_parent, subagent_root,
+    release_automatic_name, session_parent, subagent_root,
 };
 
 /// Resolve the inherited runtime context separately from the session's creation type.

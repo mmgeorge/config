@@ -303,7 +303,8 @@ local M = {}
 ---| {operation:"status_action", document:string, status:string, revision:integer, view:string, sequence:integer, target:string}
 ---| {operation:"node", document:string, view:string, sequence:integer, node:string, generation:integer, action:"set_expansion"|"load_more"|"retry_loading", expanded?:boolean, rows:integer, width:ForgeSessionRpcWidth}
 ---| {operation:"background_terminals"}
----| {operation:"recap"|"session_name", model:string}
+---| {operation:"recap", model:string}
+---| {operation:"session_name", generation:ForgeTextGenerationConfig, opening_exchange_id?:string}
 ---| {operation:"terminate_terminal", id:string}
 ---| {operation:"highlight"|"plan_close"|"snapshot"|"close"|"tool_export", document:string}
 ---| {operation:"plan_open", document:string, view:string, width:ForgeSessionRpcWidth, plan_id:string, digest:string, revision?:integer, saved_source_digest?:string, focused_annotation?:string, expanded_files?:string[]}
@@ -390,7 +391,7 @@ local M = {}
 ---| {scripted:boolean}
 ---| {configured:boolean}
 ---| {checkpoints:string[]}
----@alias ForgeActiveRename {session_id:string, name:string, expected_name?:string}
+---@alias ForgeActiveRename {session_id:string, name:string, expected_name?:string, opening_exchange_id?:string}
 ---@alias ForgeActiveHealth {session_id:string, responsive:boolean}
 ---@alias ForgeActiveStopped {stopped:string, runtime_epoch:string}
 ---@alias ForgeActiveTerminated ForgeActiveStopped

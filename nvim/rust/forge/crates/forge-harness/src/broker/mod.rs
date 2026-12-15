@@ -10,18 +10,6 @@ mod rollback_effect;
 pub(crate) use rollback_effect::RollbackEffectResult;
 mod acceptance;
 pub(crate) use acceptance::{PlanExecutionPreparation, ValidatedPlanExecution};
-/// Derive the name an unnamed session takes from its first exchange's title.
-///
-/// A leading slash command is dropped so `/plan Add caching` names the session "Add caching".
-pub(crate) fn automatic_session_name(session_title: &str) -> String {
-    let words = session_title.split_whitespace().collect::<Vec<_>>();
-    let words = if words.first().is_some_and(|word| word.starts_with('/')) {
-        &words[1..]
-    } else {
-        &words[..]
-    };
-    words.join(" ").chars().take(30).collect()
-}
 
 mod checkpoint_settlement;
 pub(crate) use checkpoint_settlement::FinalCheckpointCommit;
@@ -10625,7 +10613,7 @@ impl HarnessBroker {
         now_ms: i64,
     ) -> Result<(Exchange, bool, Vec<SessionEvent>)> {
         let (mut interaction, admitted, mut events, effects) =
-            self.stage_interaction_for_turn(text, text, admit_exchange, now_ms, None)?;
+            self.stage_interaction_for_turn(text, admit_exchange, now_ms, None)?;
         if admitted {
             self.store
                 .save_allocated_exchange_opening(&mut interaction, None, None)?;
@@ -10649,10 +10637,6 @@ impl HarnessBroker {
         }
     }
 
-    /// Admit a turn and stage any previous-exchange presentation work without delivery.
-    ///
-    /// `session_title` names an unnamed session on its first exchange. Task starts pass their
-    /// title rather than the internal instruction that becomes the exchange prompt.
     /// Close an open exchange that no continuation will resume, keeping checkpoint capture owned.
     ///
     /// A Harness-authored continuation in which the model produced nothing is removed instead:
@@ -10746,10 +10730,10 @@ impl HarnessBroker {
         Ok(())
     }
 
+    /// Admit a turn and stage any previous-exchange presentation work without delivery.
     fn stage_interaction_for_turn(
         &mut self,
         text: &str,
-        session_title: &str,
         admit_exchange: bool,
         now_ms: i64,
         selected: Option<&crate::provider::ExchangeId>,
@@ -10773,17 +10757,6 @@ impl HarnessBroker {
             !self.exchange_waits_for_deliverables()?,
             "the current exchange is waiting for check results"
         );
-        // The resident exchange and committed predecessor exclude rolled-back history.
-        if self.session.name.trim().is_empty()
-            && resident.is_none()
-            && self.following_usage.is_none()
-            && !self.observer.admission.has_open_exchange(None)?
-        {
-            let title = automatic_session_name(session_title);
-            if !title.is_empty() {
-                self.change_automatic_session_name(&title, now_ms)?;
-            }
-        }
         let event = Vec::new();
         let mut effects = Vec::new();
         let mut metrics = self.following_usage.as_ref().map_or_else(
@@ -12374,30 +12347,21 @@ impl HarnessBroker {
         {
             return Ok(());
         }
-        self.release_automatic_session_name(&removed.prompt)
+        self.release_automatic_session_name(&removed.id)
     }
 
     /// Clear a derived name after the owner establishes that the conversation is empty.
-    fn release_automatic_session_name(&mut self, removed_prompt: &str) -> Result<()> {
-        if self.session.name.is_empty()
-            || self.session.name != automatic_session_name(removed_prompt)
-        {
-            return Ok(());
-        }
-        self.change_automatic_session_name("", self.clock.now_ms())
-    }
-
-    fn change_automatic_session_name(&mut self, name: &str, now_ms: i64) -> Result<()> {
-        let (name, updated_at_ms) = self.store.change_automatic_session_name(
+    fn release_automatic_session_name(&mut self, opening_exchange_id: &str) -> Result<()> {
+        if let Some(updated_at_ms) = self.store.release_automatic_session_name(
             &self.session.id,
             &self.client_id,
-            &self.session.name,
-            name,
-            now_ms,
-        )?;
-        self.session.name = name;
-        self.session.updated_at_ms = updated_at_ms;
-        self.observer.publish_thread_name(None);
+            opening_exchange_id,
+            self.clock.now_ms(),
+        )? {
+            self.session.name.clear();
+            self.session.updated_at_ms = updated_at_ms;
+            self.observer.publish_thread_name(None);
+        }
         Ok(())
     }
 

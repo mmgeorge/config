@@ -1644,6 +1644,81 @@ T["session_name_stays_in_tab_and_sandbox_status_in_winbar"] = function()
   assert(tab_title:find("ai:é123456789012345 ", 1, true), "tab must show only the first 16 session-name characters")
 end
 
+local function naming_session()
+  local state, controller, mock = harness_controller.open()
+  local client, rpc = require("forge.client"), require("forge.rpc")
+  local host, pending = mock.host, {}
+  stub(client, "provider_map", function() return { mock = {}, utility = {} } end)
+  stub(client, "generation_config", function(callback, selection)
+    callback(client.generation_get_config(selection))
+  end)
+  host:handle(rpc.background_settings, function(request)
+    eq(request.spec.params.purpose, "commit")
+    request:reply({ revision = 1, settings = { provider = "utility", models = {
+      utility = { model = "small", thinking = "low", service_tier = "fast" },
+    } } })
+  end)
+  local document = host.routes[rpc.method_name(rpc.active.document)]
+  host:handle(rpc.active.document, function(request)
+    if request.spec.params.operation ~= "session_name" then return document(request) end
+    pending[#pending + 1] = request
+  end)
+  host:handle(rpc.active.rename, function(request)
+    local params = request.spec.params
+    request:reply({ name = params.name })
+  end)
+  local function start(id)
+    host:publish("provider_event", { kind = "turn_started", data = { scope = { exchange_id = id } } }, state.session.id)
+  end
+  return state, controller, start, pending, host
+end
+
+local function expect_session_tab(name)
+  local tabs = vim.api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true, maxwidth = 200 }).str
+  eq(tabs:find("ai:" .. name, 1, true) ~= nil, true, { fail_reason = tabs })
+end
+
+T["session_name_uses_utility_for_opening_then_full_conversation"] = function()
+  local state, controller, start, pending = naming_session()
+  start("12")
+  start("12")
+  start("13")
+  eq(#pending, 1)
+  eq(pending[1].spec.params.opening_exchange_id, "12")
+  expect_session_tab("[new]")
+  pending[1]:reply({ text = "OpeningTopic" })
+  expect_session_tab("OpeningTopic")
+  buffer.set(state.composer_buf, { "/rename" })
+  controller.submit()
+  eq(pending[2].spec.params.opening_exchange_id, nil)
+  local generation = pending[2].spec.params.generation
+  eq(generation, pending[1].spec.params.generation)
+  eq({ generation.provider.kind, generation.model, generation.reasoning_effort, generation.service_tier },
+    { "utility", "small", "low", "fast" })
+  pending[2]:reply({ text = "CurrentTopic" })
+  expect_session_tab("CurrentTopic")
+end
+
+T["session_name_manual_title_wins_over_late_automatic_result"] = function()
+  local state, controller, start, pending = naming_session()
+  start("12")
+  buffer.set(state.composer_buf, { "/r Chosen name" })
+  controller.submit()
+  pending[1]:reply({ text = "LateTitle" })
+  expect_session_tab("Chosen name")
+end
+
+T["session_name_undo_replaces_the_pending_opening"] = function()
+  local state, _, start, pending, host = naming_session()
+  start("12")
+  host:publish("interaction_rolled_back", { id = "12" }, state.session.id)
+  start("13")
+  pending[1]:reply({ text = "RemovedTopic" })
+  expect_session_tab("[new]")
+  pending[2]:reply({ text = "NewTopic" })
+  expect_session_tab("NewTopic")
+end
+
 T["queue_updates_preserve_composer_and_transcript_view"] = function()
   local state, _, mock = harness_controller.open()
   local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")

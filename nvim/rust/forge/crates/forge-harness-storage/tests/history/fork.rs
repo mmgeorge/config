@@ -33,11 +33,11 @@ fn settings_can_replace_only_a_provisional_native_conversation() -> Result<()> {
         row::get::<(), Settings>(&connection, "source")?.context("session should be active")?;
     assert_eq!(row.provider_thread_id.as_deref(), Some("native"));
     assert_eq!(row.updated_at_ms, 6);
-    row::rename(&connection, "source", "Renamed", 7)?;
+    row::rename(&connection, "source", "Renamed", None, 7)?;
     assert!(row::mark_deleted(&connection, "source", 8)?);
     assert!(!row::mark_deleted(&connection, "source", 9)?);
     assert!(row::get::<(), Settings>(&connection, "source")?.is_none());
-    assert!(row::rename(&connection, "source", "Stale name", 10).is_err());
+    assert!(row::rename(&connection, "source", "Stale name", None, 10).is_err());
     Ok(())
 }
 
@@ -258,6 +258,35 @@ fn handoff_preserves_post_fork_rollback_and_pinned_model() -> Result<()> {
 
     connection.execute("UPDATE exchange SET retracted_at_ms = 202 WHERE id = 4", [])?;
     assert!(!has_started_turn(&connection, "child")?);
+    Ok(())
+}
+
+#[test]
+fn session_name_includes_inherited_steering_and_answers_before_local_prompts() -> Result<()> {
+    use forge_harness_storage::transcript::{Role, session_name_lines};
+
+    let (connection, _directory, _objects) = continued()?;
+    add_handoff_evidence(&connection)?;
+    connection.execute(
+        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, opening_text)
+         VALUES ('child', 1, 101, 0, 'a new task')",
+        [],
+    )?;
+    super::deny_event_reads(&connection)?;
+    let mut lines = Vec::new();
+    session_name_lines(&connection, "child", |role, text| {
+        lines.push((matches!(role, Role::User), text.to_owned()));
+    })?;
+    assert_eq!(
+        lines,
+        [
+            (true, "first prompt".to_owned()),
+            (true, "also check the docs".to_owned()),
+            (false, "stopped answer".to_owned()),
+            (false, "no role".to_owned()),
+            (true, "a new task".to_owned()),
+        ]
+    );
     Ok(())
 }
 

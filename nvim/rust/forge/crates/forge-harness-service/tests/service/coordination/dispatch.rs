@@ -149,7 +149,7 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
     let (native, _) = recording_provider(descriptor());
     providers.session(crate::with_models(native.clone())?);
     let mut test = Test::new().provider(providers).await?;
-    test.chat("First prompt").await?;
+    let opening = test.chat("First prompt").await?;
     use forge_harness::protocol::session::RenameSession;
     test.client
         .rpc(
@@ -160,6 +160,9 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
     let mut stale = RenameSession::new(&test.session, "Generated");
     stale.expected_name = Some(String::new());
     assert!(test.client.rpc(Some(&test.session), stale).await.is_err());
+    let mut automatic = RenameSession::new(&test.session, "Automatic");
+    automatic.opening_exchange_id = Some(opening.id);
+    assert!(test.client.rpc(Some(&test.session), automatic).await.is_err());
     assert_eq!(
         test.store
             .load_session(&test.session)?
@@ -172,7 +175,10 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
         names.last().context("native conversation name missing")?.1,
         "Manual"
     );
-    assert!(!names.iter().any(|(_, name)| name == "Generated"));
+    assert!(!names.iter().any(|(_, name)| matches!(
+        name.as_str(),
+        "Generated" | "Automatic" | "First prompt"
+    )));
     test.shutdown().await
 }
 

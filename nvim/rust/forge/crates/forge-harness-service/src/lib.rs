@@ -10,7 +10,6 @@ use forge_harness::{
     buffer::session::PresentationRequest,
     markdown_math::MarkdownMath,
     protocol::RuntimeMethod,
-    provider::TextGeneration,
     service::{self, InitializationMode, SessionHandle, SessionQuestion, SessionRuntime},
 };
 use forge_protocol::{
@@ -127,11 +126,14 @@ impl HarnessService {
         }
         Ok(match request {
             PresentationRequest::Recap { model } => DocumentReply::Generated {
-                text: document.generate(TextGeneration::Recap, model).await?,
+                text: document.generate_recap(model).await?,
             },
-            PresentationRequest::SessionName { model } => DocumentReply::Generated {
+            PresentationRequest::SessionName {
+                generation,
+                opening_exchange_id,
+            } => DocumentReply::Generated {
                 text: document
-                    .generate(TextGeneration::SessionName, model)
+                    .generate_session_name(*generation, opening_exchange_id)
                     .await?,
             },
             PresentationRequest::TerminateTerminal { id } => {

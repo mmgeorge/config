@@ -429,6 +429,7 @@ impl BrokerObserver {
         let session = self.session_metadata.rename(
             request.name.trim(),
             request.expected_name.as_deref(),
+            request.opening_exchange_id.as_deref(),
             SystemClock.now_ms(),
         )?;
         self.publish_thread_name(None);

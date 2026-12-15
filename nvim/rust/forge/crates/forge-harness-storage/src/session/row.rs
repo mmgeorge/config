@@ -224,13 +224,37 @@ pub fn list<Task: DeserializeOwned, Settings: DeserializeOwned>(
     rows.map(|row| with_fork(connection, row?)).collect()
 }
 
-/// Rename an active session under the caller's current owner authority.
-pub fn rename(connection: &Connection, id: &str, name: &str, now_ms: i64) -> Result<()> {
+/// Save an automatic name only for the still-current opening of an unnamed session.
+/// An explicit rename releases the opening's claim even when the text stays the same.
+pub fn rename(
+    connection: &Connection,
+    id: &str,
+    name: &str,
+    opening_exchange_id: Option<&str>,
+    now_ms: i64,
+) -> Result<()> {
+    let opening = opening_exchange_id.map(crate::identity::row_id).transpose()?;
     let updated = connection.execute(
-        "UPDATE session SET name = ?2, updated_at_ms = max(updated_at_ms, ?3)
-         WHERE id = ?1 AND deleted = 0",
-        params![id, name, now_ms],
+        "UPDATE session SET name = ?2, updated_at_ms = max(updated_at_ms, ?3),
+            settings = CASE WHEN ?4 IS NULL THEN json_remove(settings, '$.automatic_name_exchange_id')
+                            ELSE json_set(settings, '$.automatic_name_exchange_id', ?4) END
+         WHERE id = ?1 AND deleted = 0 AND (?4 IS NULL OR (name = '' AND ?4 = (
+             SELECT id FROM exchange WHERE session_id = ?1 AND assigning_exchange_id IS NULL
+               AND history_disposition = ?5 AND retracted_at_ms IS NULL
+             ORDER BY opened_at_ms, id LIMIT 1
+         )))",
+        params![
+            id,
+            name,
+            now_ms,
+            opening,
+            crate::state_code::StateCode(forge_exchange::HistoryDisposition::Current),
+        ],
     )?;
+    ensure!(
+        opening.is_none() || updated == 1,
+        "Session name or opening exchange changed during generation"
+    );
     ensure!(updated == 1, "session {id} is unavailable");
     Ok(())
 }

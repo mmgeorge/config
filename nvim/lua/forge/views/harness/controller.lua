@@ -187,6 +187,10 @@ local function cancel_exchange(state, reserved)
     if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
       or state.stop_request_id ~= operation_id then return end
     state.stop_request_id = nil
+    local outcome = result and result.outcome
+    if outcome and outcome.outcome == "cancelled" and outcome.result.disposition == "retracted" then
+      require("forge.views.harness.session_name").forget_opening(state, outcome.result.exchange)
+    end
     if result and type(result.restored_drafts) == "table" and type(result.restored_draft_ids) == "table" then
       restore_positions(result.restored_drafts, result.restored_draft_ids)
     end
@@ -911,7 +915,10 @@ local function on_event(event, payload)
   -- Rollback discards the provider context that produced the retained usage figure.
   -- Snapshot adoption keeps prior usage whenever a snapshot omits it, so the stale
   -- figure must be dropped here or it would outlive the rollback.
-  if event == "interaction_rolled_back" and state.session then state.session.context_usage = nil end
+  if event == "interaction_rolled_back" and state.session then
+    state.session.context_usage = nil
+    require("forge.views.harness.session_name").forget_opening(state, payload.id)
+  end
   -- A `document_changed` patch does not invalidate a state read: the read's `timeline_revision`
   -- comparison already rejects a snapshot older than the patch. Counting it would discard and
   -- reissue every read that overlaps a streamed patch.
@@ -1014,6 +1021,11 @@ local function on_event(event, payload)
       notifications.error((payload.data or {}).error or "Fix the project check configuration", "Harness checks")
     elseif payload.kind == "turn_started" then
       recap.clear(state)
+      local scope = payload.data and payload.data.scope
+      if scope and type(scope.exchange_id) == "string" and state.session and (state.session.name or "") == ""
+        and not state.rename_request then
+        M.rename_session("", scope.exchange_id)
+      end
     elseif payload.kind == "prompt_submission" then
       schedule_render()
     elseif payload.kind == "approval_requested" then
@@ -1616,10 +1628,10 @@ end
 
 
 ---@param name string
-function M.rename_session(name)
+---@param opening_exchange_id? string
+function M.rename_session(name, opening_exchange_id)
   local state = harness_state()
-  local model = selected_setting(state, "model")
-  require("forge.views.harness.session_name").rename(state, name, model, function()
+  require("forge.views.harness.session_name").rename(state, name, opening_exchange_id, function()
     M.with_state(state, M.refresh_winbar)
   end)
 end

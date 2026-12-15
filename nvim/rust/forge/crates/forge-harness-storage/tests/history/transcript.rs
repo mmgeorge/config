@@ -34,26 +34,38 @@ fn recap_uses_only_main_prompts_and_responses() -> Result<()> {
 }
 
 #[test]
-fn session_name_uses_only_saved_exchange_summaries() -> Result<()> {
+fn session_name_uses_full_messages_and_an_open_prompt_without_retracted_text() -> Result<()> {
     let connection = summarized_conversation()?;
     let mut lines = Vec::new();
-    transcript::session_name_lines(&connection, "session", |role, bytes| {
-        if let Some(bytes) = bytes {
-            lines.push((matches!(role, Role::User), String::from_utf8(bytes)?));
-        }
-        Ok(())
+    transcript::session_name_lines(&connection, "session", |_, text| {
+        lines.push(text.to_owned())
     })?;
     assert_eq!(
         lines,
         [
-            (true, "Main prompt".to_owned()),
-            (false, "Final answer".to_owned()),
-            (true, "Next subject".to_owned())
-        ],
+            "Main prompt plus extra text",
+            "Earlier answer",
+            "Final answer plus extra text",
+            "Next subject",
+            "Open prompt",
+        ]
     );
-    transcript::session_name_lines(&connection, "other", |_, _| {
-        forge_harness_storage::bail!("unrelated session produced a name")
-    })?;
+    Ok(())
+}
+
+#[test]
+fn initial_name_rejects_a_retracted_prompt_and_ignores_replies() -> Result<()> {
+    let connection = summarized_conversation()?;
+    assert_eq!(
+        transcript::opening_prompt(&connection, "session", "1")?,
+        "Main prompt plus extra text"
+    );
+    connection.execute("UPDATE exchange SET retracted_at_ms = 5 WHERE id = 1", [])?;
+    assert!(transcript::opening_prompt(&connection, "session", "1").is_err());
+    assert_eq!(
+        transcript::opening_prompt(&connection, "session", "3")?,
+        "Next subject"
+    );
     Ok(())
 }
 

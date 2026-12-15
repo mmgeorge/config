@@ -388,6 +388,71 @@ fn generation_config(root: &tempfile::TempDir, effort: Option<&str>) -> TextGene
     }
 }
 
+/// Observe naming separately from the interactive session, including its selected effort.
+fn naming_provider(
+    providers: &crate::MockProvider,
+) -> Result<mpsc::UnboundedReceiver<PromptRequest>> {
+    let (submitted, prompts) = mpsc::unbounded_channel();
+    let native = EventFixtureProvider::new(descriptor(), move |request, sink, start, _| {
+        let submitted = submitted.clone();
+        async move {
+            start.observed(1).await?;
+            let _ = submitted.send(request.clone());
+            for event in message(
+                &address(&request.scope),
+                "title",
+                Some(TestMessageContent::Response),
+                "TabLabels",
+            ) {
+                sink.send_wait(activity(event)?).await?;
+            }
+            Ok(native_result(
+                &request,
+                TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
+                },
+            ))
+        }
+    });
+    providers.generation(crate::with_models(native)?);
+    Ok(prompts)
+}
+
+#[tokio::test]
+async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() -> Result<()> {
+    use forge_harness::{buffer::session::PresentationRequest, service::DocumentReply};
+    let mut test = forge_test::Test::new().await?;
+    let mut prompts = naming_provider(&test.providers)?;
+    test.provider().respond("Earlier response").await?;
+    let first = test.chat("Review the parser").await?;
+    test.provider().respond("Latest response").await?;
+    test.chat("Fix tab labels").await?;
+    for opening_exchange_id in [Some(first.id), None] {
+        let full_history = opening_exchange_id.is_none();
+        let request = PresentationRequest::SessionName {
+            generation: Box::new(generation_config(&test.state, Some("low"))),
+            opening_exchange_id,
+        };
+        let reply = test
+            .client
+            .service
+            .document(Some(test.session.clone()), request, &test.client.sink)
+            .await?;
+        assert!(matches!(reply, DocumentReply::Generated { text } if text == "TabLabels"));
+        let prompt = prompts.try_recv().context("missing Utility request")?;
+        assert!(
+            matches!(prompt.configuration.model.reasoning, forge_provider_api::generation::ReasoningSelection::Level(level) if level == "low")
+        );
+        assert!(prompt.tools.is_empty() && prompt.tool_endpoint.is_none());
+        let outline = prompt.input.label();
+        assert!(outline.contains("Review the parser"));
+        for text in ["Earlier response", "Fix tab labels", "Latest response"] {
+            assert_eq!(outline.contains(text), full_history, "{outline}");
+        }
+    }
+    test.shutdown().await
+}
+
 struct GenerationProbe {
     opens: mpsc::UnboundedReceiver<()>,
     prompts: mpsc::UnboundedReceiver<(forge_provider_api::session::ModelSelection, bool, bool)>,

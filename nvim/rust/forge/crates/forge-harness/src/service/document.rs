@@ -161,11 +161,42 @@ impl SessionDocument<'_> {
         .await
     }
 
-    /// Generate a name or recap from indexed history with the requested model.
-    pub async fn generate(self, purpose: TextGeneration, model: String) -> Result<String> {
+    /// Name the captured opening or the current conversation using the Utility provider.
+    pub async fn generate_session_name(
+        self,
+        generation: TextGenerationConfig,
+        opening_exchange_id: Option<String>,
+    ) -> Result<String> {
+        let data_root = self.controller.data_root.clone();
+        let session_id = self.session_id;
+        let outline = tokio::task::spawn_blocking(move || {
+            let store = crate::storage::HistoryReader::current(&data_root)?;
+            match opening_exchange_id {
+                Some(id) => store.opening_name_outline(&session_id, &id),
+                None => store.session_name_outline(&session_id),
+            }
+        })
+        .await
+        .context("read the session naming outline")??;
+        let workspace = self
+            .controller
+            .catalog_request
+            .read()
+            .await
+            .workspace
+            .clone();
+        self.runtime
+            .generation
+            .session_name(&generation, &workspace, &outline)
+            .await
+    }
+
+    /// Generate a recap from indexed history with the requested model.
+    pub async fn generate_recap(self, model: String) -> Result<String> {
+        let purpose = TextGeneration::Recap;
         let history = {
             let store = crate::storage::HistoryReader::current(&self.controller.data_root)?;
-            crate::provider::text_generation::indexed_history(purpose, &store, &self.session_id)?
+            crate::provider::text_generation::indexed_recap(&store, &self.session_id)?
         };
         let request = self.controller.catalog_request.read().await.clone();
         let text = self

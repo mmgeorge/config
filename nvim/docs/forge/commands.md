@@ -736,9 +736,10 @@ are disabled where supported. It creates no saved Harness conversation and never
 resumes a background thread. Each request includes the current diff and the last ten complete
 Git commit messages as style examples.
 
-`/config` and `:ForgeConfig` provide a **Commit model** section in **Models** with provider,
-model, thinking, and speed choices, independent of Main, Ask, and Background. Existing
-Background preferences seed the initial selection. Saving a Commit choice stores it independently. Closing the last
+`/config` and `:ForgeConfig` provide a **Utility model** section in **Models** for
+one-shot tasks such as generating commit messages and session names. It keeps your
+existing Commit provider, model, thinking, and speed choices. Background preferences
+seed the initial selection if you have never saved one. Closing the last
 consumer cancels unfinished commit generation.
 
 The **Background model** settings and service remain available for future persistent
@@ -1434,8 +1435,15 @@ composer takes your keys at once, and a submit before the session exists keeps t
 and reports that Harness is still initializing. A creation the host refuses closes the new
 tab and reports the refusal in the tab where you typed the command.
 
-`/rename` or `/r` asks the model for a PascalCase session name of at most 16
-characters so it fits in the tab. Add a name after
+When the first turn starts in an unnamed session, Forge sends the opening prompt
+to the **Utility model** in a separate one-shot request. The tab shows `ai:[new]`
+until the name arrives. You can keep working or set a name yourself while it runs.
+
+`/rename` or `/r` sends the Utility provider the conversation outline, including
+inherited prompts, follow-up messages, and responses. Forge leaves out tool output
+and progress commentary. The model names the most recent substantive task, ignoring
+brief tangents, in one or two PascalCase words of at most 16 characters total.
+Add a name after
 either command to set it directly, as in `/r Release notes`. In the Harness
 timeline or composer, `<leader>g` opens a one-line rename popup. Press Enter or Ctrl-S
 to use the typed name or generate one if the field is blank. The session picker
@@ -1576,9 +1584,8 @@ row of the rolled-back interactions, including task rows such as `Goal completed
 the artifact count and the artifact picker, whatever phase it reached. A completed rollback returns the rolled-back prompt to the composer, a
 `/goal <objective>` or `/plan <request>` command as typed, only when you have not typed there since confirming
 it, and it does not move focus out of another window. Rolling back every interaction of a
-session that took its name from its first prompt leaves the session unnamed again, so the tab
-title no longer shows that prompt, and the next prompt you send names it again; a name you
-chose with `/rename` stays.
+session with an automatically generated title clears that title. The next opening
+prompt starts naming again. A name you chose with `/rename` stays.
 
 Live status occupies a non-focusable split immediately above the composer. It stays visible
 while the transcript scrolls through history. When no work, pending message, or local
@@ -2153,10 +2160,10 @@ of the **Compact** switch and threshold under **Models**. When a saved choice
 differs from the running provider configuration, a red reminder appears below the
 tabs. Restart the Forge host to apply the change, or toggle back to undo it.
 
-**Models** contains Main, Ask, Commit, and Background model sections. Commit selects a
+**Models** contains Main, Ask, Utility, and Background model sections. Utility selects a
 provider from the full provider list and offers Model, Thinking, and Speed controls. Its
 choices are global and do not reconfigure the current chat. Speed choices follow the
-selected provider and model; Main and Commit keep Speed visible when only the default
+selected provider and model. Main and Utility keep Speed visible when only the default
 tier is available. Main and Background each start with a **Provider** field that decides
 which models the section lists. Activating
 Main's Provider opens the same picker as `/provider`. From an empty chat, selecting a

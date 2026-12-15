@@ -359,7 +359,8 @@ The `operation` discriminator selects a [PresentationRequest](operation-schemas.
 | `tool_export` | `{ "path": ... }` for the open output document's complete snapshot in an OS temporary file. Closing the output document removes the file. |
 | `highlight` | Empty object after captured syntax analysis is applied if its document generation is still current. |
 | `open_diff` | [SourceDelivery](repository-schemas.md#sourcedelivery) for complete saved diff text. |
-| `recap`, `session_name` | `{ "text": ... }` after generation using the requested model and captured conversation history. This can invoke the provider. |
+| `recap` | `{ "text": ... }` after the session provider summarizes the captured history with the requested model. |
+| `session_name` | `{ "text": ... }` from one Utility request. Supply `generation` and omit `opening_exchange_id` for the full outline. Supplying the current first exchange ID selects only its opening. |
 | `background_terminals` | Provider terminal inventory, or `{ "supported": false, "reason": ..., "terminal": [] }`. |
 | `terminate_terminal` | Empty object after provider termination completes, with an eight-second deadline. |
 | `plan_body` | Returns the file body as a document patch with source anchors and annotations. A cached body returns an empty object. |
@@ -1285,6 +1286,8 @@ the answer route's atomic persistence, retry, publication, and error contracts;
 closing a question dialog does not invoke this route.
 
 ## `session.active.rename`
+
+Only automatic first-prompt naming supplies `opening_exchange_id`. The name must still be empty and the exchange must still be the first visible opening. An explicit rename drops that association, even if the text is unchanged.
 
 Change a session's saved display name.
 

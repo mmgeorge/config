@@ -19,6 +19,8 @@ local function smoke(provider)
   local errors = {}
   stub(require("forge.infra.notifications"), "error", function(message) errors[#errors + 1] = message end)
   stub(controller, "resolve_runtime_model", function() end)
+  -- Only the interactive provider has a scripted peer. Utility may select a different CLI.
+  stub(require("forge.views.harness.session_name"), "rename", function() end)
   vim.fn.chdir(workspace)
   require("forge").setup({ harness = {
     provider = provider, effort = "default", config_dir = started.config,
