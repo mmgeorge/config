@@ -54,7 +54,8 @@ In a Harness timeline or composer, press `Space a` in Normal mode to make its
 session active, or press it again to deactivate it. The active session's timeline
 winbar displays `active`. Press `oa` to run `:ForgeHarnessNew` and create a
 fresh session. When the current tab has a single window showing an empty unnamed
-buffer, Harness opens there. Otherwise it opens a new rightmost tab.
+buffer, Harness opens there. Otherwise it opens a new rightmost tab. The
+transcript appears as `Harness://<session>` in the buffer list.
 
 In those same buffers, `Space f` opens the `/fork-at` exchange picker,
 `Space b` focuses the composer and prefixes its draft with `/btw `, and
@@ -210,7 +211,9 @@ preview in place.
 | `:ForgeBranchDiffFile <file> <revision>` | File, then branch or revision | Open that comparison for one file |
 | `:ForgeFileRevision <file> <commit>` | File, then revision | Open a read-only historical file |
 
-`:ForgeStatus` opens in a new tab, preserving the invoking window and its buffer.
+Press `ok` or run `:ForgeStatus` to open the `Status` buffer in a new tab,
+preserving the invoking window and its buffer. The winbar reads `Status`.
+Branch comparisons open `BranchDiff` or `BranchDiffFile` buffers.
 In a new Status tab, the cursor starts on the first Unstaged or Staged heading
 in display order, or on the first row if neither is present.
 It lists changed paths without waiting for line counts. The `+/-` suffixes fill in
@@ -549,6 +552,9 @@ including editable fields, to switch the same buffer to Review and resume any ex
 Use `:GithubReview` to pick a PR that requests your review. From a pinned window,
 such as the Harness composer, Forge opens the PR in a new tab and leaves the
 pinned buffer in place.
+PRs and issues appear as `PR://<document>` and `Issue://<document>` in the buffer
+list. The issue winbar shows `Issue #<number>` when there is room beside the
+command hints. `:GithubNotifications` opens `NotificationInbox://inbox`.
 
 Press `A` in the editable PR description to open a line below and start typing.
 

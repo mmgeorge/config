@@ -33,7 +33,7 @@ function M.open(session_id, workspace)
       vim.bo[buffer].buftype = "nofile"
       vim.bo[buffer].bufhidden = "wipe"
       vim.bo[buffer].swapfile = false
-      vim.api.nvim_buf_set_name(buffer, "ForgeBackground://" .. session_id)
+      vim.api.nvim_buf_set_name(buffer, "Background://" .. session_id)
       vim.wo[window].winbar = "Background · " .. snapshot.session.model .. " · c config · H history · q close"
       local owner
       ---@type uv.uv_timer_t?

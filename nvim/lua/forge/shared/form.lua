@@ -226,7 +226,7 @@ function Form.open(options)
   self.buffer = vim.api.nvim_create_buf(true, false)
   vim.bo[self.buffer].buftype, vim.bo[self.buffer].bufhidden = "acwrite", "hide"
   vim.bo[self.buffer].swapfile, vim.bo[self.buffer].filetype = false, "ForgeForm"
-  vim.api.nvim_buf_set_name(self.buffer, "forge://form/" .. self.buffer)
+  vim.api.nvim_buf_set_name(self.buffer, "Form://" .. self.buffer)
   vim.cmd("tab sbuffer " .. self.buffer)
   self.tab, self.window = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_win()
   for name, value in pairs({ number = false, relativenumber = false, signcolumn = "no", foldcolumn = "0",

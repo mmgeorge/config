@@ -51,7 +51,7 @@ function M.open(win, workspace, merge, files, submit)
   if #footer > 0 then lines[#lines + 1] = "" end
   local message_end = #lines
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buf, "forge://commit/" .. buf .. "/COMMIT_EDITMSG")
+  vim.api.nvim_buf_set_name(buf, "Commit://" .. buf .. "/COMMIT_EDITMSG")
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.list_extend(lines, footer))
   local footer_mark
   if #footer > 0 then

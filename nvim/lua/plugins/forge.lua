@@ -6,6 +6,7 @@ return {
     keys = {
       { "A", function() require("forge.views.harness.editor_prompt").prefill() end,
         mode = "x", desc = "Quote selected editor text in the active Harness prompt" },
+      { "ok", "<Cmd>ForgeStatus<CR>", desc = "Open Forge Status" },
       { "oa", "<Cmd>ForgeHarnessNew<CR>", desc = "Create a fresh Harness session" },
       { "og", "<Cmd>ForgeWorktreeOpen<CR>", desc = "Open an existing worktree in WezTerm" },
     },

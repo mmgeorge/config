@@ -12,6 +12,33 @@ local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 local eq = MiniTest.expect.equality
 
+T["ok_opens_status_from_an_editor_buffer"] = function()
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local host = mock_client.new()
+  host:handle(require("forge.rpc").repository_status_document, function(request)
+    local params = request.spec.params
+    if params.operation == "open" then
+      request:reply(fixture.snapshot(params.document))
+    else
+      request:reply(nil)
+    end
+  end)
+  stub(package.loaded, "lazy", { load = function() end })
+  local plugin = require("plugins.forge")[1]
+  plugin.init()
+  local mapping = assert(vim.iter(plugin.keys):find(function(key) return key[1] == "ok" end), "missing Status shortcut")
+  vim.keymap.set("n", mapping[1], mapping[2])
+
+  local origin = vim.api.nvim_get_current_tabpage()
+  keymap.feed("ok")
+  wait_until(function() return buffer.find_row(vim.api.nvim_get_current_buf(), "Unstaged changes (1)") end,
+    "ok did not open Status")
+  assert(vim.api.nvim_get_current_tabpage() ~= origin)
+  eq(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":t"), "Status")
+  local winbar = vim.api.nvim_eval_statusline(vim.wo.winbar, { use_winbar = true }).str
+  eq(winbar:match("^%S+"), "Status")
+end
+
 T["open_places_cursor_on_first_staged_or_unstaged_heading"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local rpc = require("forge.rpc")
@@ -1881,7 +1908,7 @@ end
 local function assert_revision_buffer(expected_name, expected_cursor_text)
   local buf = vim.api.nvim_get_current_buf()
   local name = vim.api.nvim_buf_get_name(buf)
-  assert(name:find(expected_name, 1, true) ~= nil, "wrong revision buffer name: " .. name)
+  assert(vim.startswith(name, expected_name), "wrong revision buffer name: " .. name)
   assert(vim.bo[buf].buftype == "nowrite", "revision buffer must be nowrite")
   assert(vim.bo[buf].readonly, "revision buffer must be readonly")
   assert(not vim.bo[buf].modifiable, "revision buffer must not be modifiable")
@@ -1991,10 +2018,10 @@ T["file_revision"] = function()
   local status_buf = open_revision_status()
   open_changed_line(status_buf, "a.txt", "old")
   wait_until(function()
-    return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("ForgeFileRevision", 1, true) ~= nil
+    return vim.startswith(vim.api.nvim_buf_get_name(0), "FileRevision://")
   end, "open on unstaged deleted line did not open a revision buffer",
     { context = function() return table.concat(captured_notifications:messages(), "\n") end })
-  local index_buf = assert_revision_buffer("ForgeFileRevision://a.txt@abc1234", "old a.txt")
+  local index_buf = assert_revision_buffer("FileRevision://a.txt@abc1234", "old a.txt")
   assert(
     vim.wo.winbar:find("a.txt @ abc1234", 1, true) ~= nil,
     "revision winbar header missing: " .. vim.wo.winbar
@@ -2024,7 +2051,7 @@ T["staged_deletion_opens_head_revision"] = function()
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("c.txt@", 1, true) ~= nil
   end, "open on staged deleted line did not open the HEAD revision")
-  assert_revision_buffer("ForgeFileRevision://c.txt@abc1234", "old c.txt")
+  assert_revision_buffer("FileRevision://c.txt@abc1234", "old c.txt")
 end
 
 T["added_line_opens_worktree_and_respects_window_overrides"] = function()
@@ -2037,7 +2064,7 @@ T["added_line_opens_worktree_and_respects_window_overrides"] = function()
   open_changed_line(status_buf, "a.txt", "NEW")
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("a.txt", 1, true) ~= nil
-      and vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("ForgeFileRevision", 1, true) == nil
+      and not vim.startswith(vim.api.nvim_buf_get_name(0), "FileRevision://")
   end, "open on added line did not edit the working-tree file")
   MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { false, true })
 end
@@ -2047,7 +2074,7 @@ T["deletion_without_a_base_opens_worktree"] = function()
   open_changed_line(status_buf, "b.txt", "old")
   wait_until(function()
     local name = vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf())
-    return name:find("b.txt", 1, true) ~= nil and name:find("ForgeFileRevision", 1, true) == nil
+    return name:find("b.txt", 1, true) ~= nil and not vim.startswith(name, "FileRevision://")
   end, "failed base lookup did not fall back to the working-tree file")
   MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { true, true })
 end
@@ -2058,7 +2085,7 @@ T["file_revision_command_resolves_short_sha_and_quits"] = function()
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("@fff5678", 1, true) ~= nil
   end, "open_file_revision did not open the requested revision")
-  assert_revision_buffer("ForgeFileRevision://a.txt@fff5678", "alpha a.txt")
+  assert_revision_buffer("FileRevision://a.txt@fff5678", "alpha a.txt")
   local q_buf = vim.api.nvim_get_current_buf()
   keymap.invoke("q", { buffer = q_buf })
   assert(not vim.api.nvim_buf_is_valid(q_buf), "q did not close the revision buffer")

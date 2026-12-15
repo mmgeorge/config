@@ -28,7 +28,7 @@ end
 ---@return integer
 function M.open()
   local buffer = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buffer, "ForgeCache://" .. buffer)
+  vim.api.nvim_buf_set_name(buffer, "Cache://" .. buffer)
   vim.bo[buffer].bufhidden = "wipe"
   vim.bo[buffer].swapfile = false
   require("forge.window_presentation").attach(buffer, {

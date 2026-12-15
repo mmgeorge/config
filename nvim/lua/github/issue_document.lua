@@ -258,7 +258,7 @@ local function attach_view(state, window)
     if spec.hint then hint[#hint + 1] = spec.key .. " " .. spec.hint end
   end
   hint[#hint + 1] = "? help"
-  local title = "GitHub Issue #" .. state.number
+  local title = "Issue #" .. state.number
   local text = table.concat(hint, " | ")
   if vim.fn.strdisplaywidth(title .. "  " .. text) > vim.api.nvim_win_get_width(window) then title = "" end
   local winbar = title:gsub("%%", "%%%%") .. "%=" .. text:gsub("%%", "%%%%")
@@ -592,7 +592,7 @@ local function attach(state, result)
   })
   vim.bo[native_buffer].buflisted = true
   if vim.api.nvim_buf_get_name(native_buffer) == "" then
-    vim.api.nvim_buf_set_name(native_buffer, "forge://issue/" .. state.document)
+    vim.api.nvim_buf_set_name(native_buffer, "Issue://" .. state.document)
   end
   require("github.repo_cache").enable_user_completion(
     native_buffer,

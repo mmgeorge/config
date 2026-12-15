@@ -168,7 +168,7 @@ function M.open_branch_diff(branch, opts)
       if not path then notify_error(failure or "Path is outside the repository", "ForgeBranchDiff") return end
     end
     require("forge.status").open_comparison({ workspace = root, reference = branch, worktree = true,
-      path = path, name = path and "ForgeBranchDiffFile" or "ForgeBranchDiff", filetype = "ForgeStatus" })
+      path = path, name = path and "BranchDiffFile" or "BranchDiff", filetype = "ForgeStatus" })
   end
 
   if opts.cwd then
@@ -236,7 +236,7 @@ function M.open(started_at)
   local window = vim.api.nvim_get_current_win()
   local opening_buffer = vim.api.nvim_win_get_buf(window)
   local state = native.open({ workspace = workspace, window = window, started_at = command_started,
-    name = config.options.status_buffer_name or "ForgeStatus", filetype = "ForgeStatus", initial_position = true,
+    name = config.options.status_buffer_name or "Status", filetype = "ForgeStatus", initial_position = true,
     on_ready = source and function(opened) native.reveal_line(opened, window, source) end or nil,
     on_error = function()
       if vim.api.nvim_tabpage_is_valid(opening_tab) and vim.api.nvim_win_is_valid(window)

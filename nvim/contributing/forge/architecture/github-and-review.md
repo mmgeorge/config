@@ -40,7 +40,7 @@ A process can die between a page commit and snapshot publication. Every preload 
 
 `github.detail` reads one issue through GraphQL, following every label, assignee, project item, and comment page, persists it under the repository lease, and returns a normalized `DetailRecord`. The decoder keeps every comment, label, assignee, and project item, and rejects mismatched repository or issue URLs. Lua shares one pending fetch per issue and may show a cached detail while refreshing.
 
-The issue buffer `forge://issue/` uses `acwrite`, so `:write` produces an explicit field capture. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
+The issue buffer `Issue://<document>` uses `acwrite`, so `:write` produces an explicit field capture. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
 
 The issue document applies the host's Markdown spans to the authored description and displays rendered comment blocks. `forge.description_markdown` also draws the description as rendered Markdown: it hides heading markers, emphasis delimiters, and fence lines, and draws heading bands, bullets, and fence labels. The row under the cursor shows its source in every mode. The renderer restyles the description through `markdown.source_style` whenever its text changes, and an edited row shows source until its new style arrives. The issue picker asks the host to render the selected item's description and comment excerpts at the preview window's width. A newer item, detail result, or width supersedes the matching preview request. The picker uses its cached GitHub record as the preview input and renders without a Markdown filetype.
 

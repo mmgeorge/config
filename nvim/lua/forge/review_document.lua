@@ -1928,7 +1928,7 @@ function M.open(options)
     })
     vim.bo[state.replica.buffer].buftype = "acwrite"
     vim.bo[state.replica.buffer].buflisted = true
-    vim.api.nvim_buf_set_name(state.replica.buffer, "forge://pull-request/" .. state.document)
+    vim.api.nvim_buf_set_name(state.replica.buffer, "PR://" .. state.document)
     if state.repository then load_actor(state) end
     if repository and repository.owner and repository.name then
       local repo = repository.owner .. "/" .. repository.name

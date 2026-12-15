@@ -3480,6 +3480,7 @@ T["interactive_empty_startup_opens_harness_in_the_first_tab"] = function()
   wait_until(function() return session.harness.session ~= nil end, "Startup did not create a session")
   eq(broker.session_new_count, 1)
   eq(vim.api.nvim_list_tabpages(), { broker.original_tab })
+  eq(vim.api.nvim_buf_get_name(session.harness.transcript_buf), "Harness://" .. session.harness.session.id)
   eq(vim.api.nvim_get_current_win(), session.harness.composer_win)
   eq(vim.api.nvim_buf_is_valid(original_buffer), false)
 end

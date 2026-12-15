@@ -88,7 +88,7 @@ function M.open_change(state)
   vim.cmd("vsplit")
   local source_window = vim.api.nvim_get_current_win()
   vim.api.nvim_set_current_win(window)
-  local owner = { active = true, review = true, window = source_window, annotation_view = {}, annotation_name = "ForgeWalkthroughReview:" .. serial }
+  local owner = { active = true, review = true, window = source_window, annotation_view = {}, annotation_name = "WalkthroughReview:" .. serial }
   state.source[#state.source + 1] = owner
   owner.group = vim.api.nvim_create_augroup("ForgeWalkthroughSource" .. serial, { clear = true })
   function owner.close()
@@ -325,7 +325,7 @@ function M.open(options)
   vim.bo[state.replica.buffer].bufhidden = "hide"
   vim.bo[state.replica.buffer].readonly = true
   vim.bo[state.replica.buffer].filetype = "ForgeWalkthrough"
-  vim.api.nvim_buf_set_name(state.replica.buffer, "ForgeWalkthrough:" .. serial)
+  vim.api.nvim_buf_set_name(state.replica.buffer, "Walkthrough:" .. serial)
   state.group = vim.api.nvim_create_augroup("ForgeWalkthrough" .. serial, { clear = true })
   vim.api.nvim_create_autocmd("BufWipeout", { group = state.group, buffer = state.replica.buffer,
     callback = function() vim.schedule(function() M.close(state) end) end })

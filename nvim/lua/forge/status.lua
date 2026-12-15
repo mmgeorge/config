@@ -1335,7 +1335,7 @@ function M.open(options)
   vim.b[state.replica.buffer].forge_native_document = true
   vim.b[state.replica.buffer].forge_workspace = options.workspace
     or (options.filename and vim.fs.dirname(options.filename)) or vim.fn.getcwd()
-  local name = options.name or ("ForgeStatus://" .. document)
+  local name = options.name or ("Status://" .. document)
   if not pcall(vim.api.nvim_buf_set_name, state.replica.buffer, name) then
     vim.api.nvim_buf_set_name(state.replica.buffer, name .. "#" .. state.replica.buffer)
   end
@@ -1455,10 +1455,10 @@ function M.open(options)
     return require("forge.buffer").set_expansion(state.replica, id, expanded)
   end
   if state.commands then state.commands.close() end
-  local comparison_title = options.comparison and (options.name or "ForgeBranchDiff") or "ForgeStatus"
+  local title = options.comparison and (options.name or "BranchDiff") or "Status"
   state.commands = require("forge.document_commands").attach(state.replica, {
-    view = options.comparison and "diff" or "status", title = comparison_title,
-    narrow_title = comparison_title,
+    view = options.comparison and "diff" or "status", title = title,
+    narrow_title = title,
     expand_gap = function(gap, block, done)
       if not state.active or state.replica.status ~= "Applied" then done(false) return end
       state.navigation = nil

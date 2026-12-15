@@ -185,7 +185,7 @@ function M.open(options)
   vim.bo[state.replica.buffer].buflisted = true
   vim.bo[state.replica.buffer].bufhidden = "hide"
   vim.bo[state.replica.buffer].filetype = "ForgeGithubNotifications"
-  pcall(vim.api.nvim_buf_set_name, state.replica.buffer, "github://notifications")
+  pcall(vim.api.nvim_buf_set_name, state.replica.buffer, "NotificationInbox://inbox")
   state.group = vim.api.nvim_create_augroup("ForgeNotifications" .. serial, { clear = true })
   vim.api.nvim_create_autocmd("BufWipeout", { group = state.group, buffer = state.replica.buffer, callback = function() M.close(state) end })
   vim.api.nvim_create_autocmd("BufWinLeave", { group = state.group, buffer = state.replica.buffer, callback = function() close_view(state, vim.api.nvim_get_current_win()) end })

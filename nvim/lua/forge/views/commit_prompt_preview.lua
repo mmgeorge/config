@@ -31,7 +31,7 @@ function M.open(options)
   end
   local workspace = options.workspace or vim.b.forge_workspace or vim.fn.getcwd()
   local buffer = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buffer, ("ForgeDebugCommitPromptPreview://%s/%d"):format(comparison, buffer))
+  vim.api.nvim_buf_set_name(buffer, ("DebugCommitPromptPreview://%s/%d"):format(comparison, buffer))
   vim.bo[buffer].bufhidden = "wipe"
   vim.bo[buffer].swapfile = false
   vim.bo[buffer].filetype = "diff"

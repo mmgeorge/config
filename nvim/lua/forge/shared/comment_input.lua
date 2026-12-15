@@ -157,7 +157,7 @@ function M.open(target, question, save, harness, options)
   end
   local function cancel() popup.close(win) end
   vim.bo[buf].buftype = "acwrite"
-  vim.api.nvim_buf_set_name(buf, (options.session_model and "forge://diff-question/" or "forge://plan-comment/") .. buf)
+  vim.api.nvim_buf_set_name(buf, (options.session_model and "DiffQuestion://" or "PlanComment://") .. buf)
   vim.api.nvim_create_autocmd("BufWriteCmd", { buffer = buf, callback = function() finish(true) end })
   local confirm_label = options.plain and "Save GitHub review draft" or options.session_model and "Request changes" or "Save plan feedback"
   for _, key in ipairs(require("forge.shared.keymaps").view_keys_for(options.save_view or "plan_review", options.save_action or "save")) do

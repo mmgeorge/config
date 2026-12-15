@@ -83,7 +83,7 @@ T["a cold host can open a pull request as its first document"] = function()
   require("forge.review_document").open({ directory = vim.fn.getcwd(), number = 7,
     repository = { hostname = "github.example", owner = "owner", name = "project" } })
   wait_until(function()
-    return vim.api.nvim_buf_get_name(0) == "forge://pull-request/" .. document
+    return vim.api.nvim_buf_get_name(0) == "PR://" .. document
   end, "PR did not open on the newly started host", { errors = errors })
 end
 

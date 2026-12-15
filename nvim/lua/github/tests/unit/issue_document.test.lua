@@ -196,7 +196,7 @@ T["issue_document"] = function()
   options.repository.name = "changed"
   wait_until(function() return state.shown end, "native issue was not shown")
   assert(vim.bo[state.replica.buffer].modifiable, "issue field remained read-only on entry")
-  assert(vim.api.nvim_buf_get_name(state.replica.buffer):find("forge://issue/", 1, true),
+  assert(vim.startswith(vim.api.nvim_buf_get_name(state.replica.buffer), "Issue://"),
     "issue buffer lacks a name for native write commands")
   assert(captured.repository.name == "other" and captured.repository.hostname == "enterprise.example")
   assert(captured.database:gsub("\\", "/"):find("enterprise.example/repos/owner/other/issues/issues.redb", 1, true))
@@ -205,7 +205,7 @@ T["issue_document"] = function()
   eq(vim.bo[state.replica.buffer].filetype, "ForgeGithubIssue", { fail_reason = "native issue lost the issue filetype" })
   assert(vim.wo[0].wrap and vim.wo[0].linebreak and vim.wo[0].breakindent, "native issue lost wrapped display options")
   assert(vim.wo[0].number and vim.wo[0].statuscolumn == "%l %=%s", "native issue lost inherited editor columns")
-  assert(not vim.wo[0].winbar:find("GitHub Issue #7", 1, true),
+  assert(not vim.wo[0].winbar:find("Issue #7", 1, true),
     "native issue retained its title when the command hints consume the available width")
   assert(vim.wo[0].winbar:find("<C-s> sync", 1, true) and vim.wo[0].winbar:find("q close", 1, true),
     "native issue command bar omitted its save and close actions")
@@ -445,6 +445,7 @@ end
 --- reveal, opens its window with `conceallevel=2` and an empty `concealcursor`,
 --- and releases the attachment on rebind and close.
 T["issue_description_renders_markdown_with_cursor_reveal"] = function()
+  vim.o.columns = 120
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local markdown = require("forge.description_markdown")
   local attached, detached = {}, {}
@@ -474,6 +475,7 @@ T["issue_description_renders_markdown_with_cursor_reveal"] = function()
   local state = adapter.open({ repository = { hostname = "github.com", owner = "a", name = "b" },
     number = 7, on_error = error })
   wait_until(function() return state.shown end, "the issue did not open")
+  assert(vim.startswith(vim.wo[state.window].winbar, "Issue #7%="), "issue winbar did not show the issue title")
   eq(#attached, 1)
   local options = attached[1].options
   eq({ options.buffer, options.region, options.reveal_cursor, options.editable },

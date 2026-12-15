@@ -34,6 +34,7 @@ T["moving_the_cursor_cancels_a_pending_notification_open"] = function()
   })
   local function ready() return not state.pending and #state.queue == 0 end
   wait_until(ready, "notifications did not open")
+  eq(vim.api.nvim_buf_get_name(state.replica.buffer), "NotificationInbox://inbox")
   local _, row = state.replica.sequence:position("notification:9007199254740993")
   vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
   notifications.open_current()
