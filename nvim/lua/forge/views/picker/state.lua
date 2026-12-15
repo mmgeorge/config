@@ -12,6 +12,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field show_close_hint? boolean Include the primary close binding in the list footer.
 ---@field wrap_pages? boolean Wrap category navigation at the first and last pages.
 ---@field size_ratio? number Fixed fraction of host width and height, including borders; centers the popup.
+---@field max_height? integer Maximum total rows for a fixed-ratio picker, including its border and footer. Uses the ratio even below the usual minimum.
 ---@field width_ratio? number Override the fraction of host width, including borders.
 ---@field placement? "center"|"bottom" Override popup placement within its host.
 ---@field keymaps? table<string, string|string[]|boolean> Override command keys for this picker instance.
@@ -28,6 +29,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field header_title? string Window title for this page, independent of its tab label.
 ---@field header_title_suffix? string Preserve this suffix when fitting a page title beside its counter.
 ---@field option_list? table[] Page option rows.
+---@field section_dividers? boolean Show headings only between visible groups.
 ---@field read_only? boolean Present rows as scrollable content without selection or confirmation.
 ---@field right_aligned_columns? table<integer, boolean> Columns aligned to their right edge.
 ---@field fixed_column? {index: integer, width_ratio: number} Column sized as a share of the page width.

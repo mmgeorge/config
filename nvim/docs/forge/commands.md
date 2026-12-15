@@ -298,9 +298,11 @@ The picker shows the branch name or detached path alongside the short HEAD
 revision and commit subject. **Activity**
 uses the HEAD commit time. Only the highlighted checkout needs a status scan.
 Forge fills the PR column in the background using the same lookup and labels
-as Status. It groups checkouts with a matching WezTerm workspace under **Active**
-and the rest under **Inactive**. Forge queries WezTerm once each time the picker
-opens. When a pane has no working directory, Forge uses the exact workspace
+as Status. Checkouts with a matching WezTerm workspace appear first, directly
+below the column headers. When both groups are visible, a blank row and an
+**Inactive** heading separate them. Forge queries WezTerm once each time the picker
+opens and waits up to 100 ms to show the groups together. When a pane has
+no working directory, Forge uses the exact workspace
 name (for example, `ferrous:main`) unless another pane reports a conflicting
 path. Each group shows pins first, then recent commits.
 
@@ -1432,9 +1434,10 @@ artifacts per session in the **Artifacts** column, leaving it blank for sessions
 with none.
 The **Session** column gets 40% of the picker width. Press `/` to search by
 session name or `?` to see all shortcuts.
-Within each scope, **Active** sessions loaded in this Forge host appear first,
-including sessions whose editor views are closed. Saved sessions that are not loaded
-appear under **Inactive**. Searching keeps this section order. Both scopes hide
+Within each scope, sessions loaded in this Forge host appear first, directly
+below the column headers, including sessions whose editor views are closed.
+When both groups are visible, a blank row and an **Inactive** heading precede
+the saved sessions that are not loaded. Searching keeps this order. Both scopes hide
 sessions with no exchanges, inherited history, or pending prompts.
 While a session is working, **Activity** shows a spinner and elapsed time
 in seconds, such as `⠋ Working 12s`. Idle sessions show how long ago the
@@ -1443,8 +1446,7 @@ Both scopes sort each group by that timestamp, most recent first.
 Press `p` to pin or unpin the selected session. The cursor moves to the next
 session in the current list, or to the previous session if you were on the last row. Pinned sessions
 show a pin icon in the unlabeled column before **Activity** and appear first
-within their own section, including in search results. The **Active** and
-**Inactive** headings align with **Activity**.
+within their own section, including in search results.
 Press `A` to archive a session. `Ctrl-A` switches between unarchived sessions and
 **Select Session · Archived** in either scope. Press `A` in the archived view to
 unarchive a session. Archived sessions keep their history and their agent-only
@@ -1452,7 +1454,7 @@ cards stay hidden in comparison views until you unarchive them.
 A list taller than the picker scrolls with the highlighted row, and the
 picker's bottom border then reads, for example, `Rows 1–7 of 16`, as every Forge picker
 does when its rows do not fit. The picker highlights the current session when it appears in the list.
-The session you leave stays under **Active**.
+The session you leave stays active.
 The transcript area previews the highlighted session in a layer drawn over the transcript,
 below its winbar. You can preview saved timelines before opening a session, including
 from **Select other session** when another editor owns the session. Hovering does not
@@ -1483,8 +1485,8 @@ In `/sessions`, press uppercase `S` in Normal mode to terminate the highlighted
 active session. Forge terminates its provider connection, stops its child agents
 and checks, and closes its tab. Other sessions on the same host keep running.
 Termination does not undo file changes. If cleanup fails, the picker reports the
-failure and you can press `S` again. Resume the saved conversation under
-**Inactive**. Queued prompts stay paused until you resume the queue.
+failure and you can press `S` again. Select the inactive session to resume
+the saved conversation. Queued prompts stay paused until you resume the queue.
 A session of another worktree is history-only; open Harness from that worktree to
 resume it. `J` in Normal mode deletes the selected saved session and closes every tab that shows it.
 Its row leaves the list at once and the selection moves to the next row; if Harness
@@ -2091,7 +2093,8 @@ effective values. A running session never follows a change another editor makes 
 defaults; only sessions started afterwards begin from it.
 
 The **Settings** picker groups settings under **Models**, **Workflow**, **Permissions**, **Tools**,
-**Providers**, and **System**. It fills the bottom 80% of the host at full width.
+**Providers**, and **System**. It opens at full width at the bottom of the host,
+using 80% of its height up to 30 rows including the border and footer.
 Tab and Shift-Tab cycle through tabs. Up and Down select settings without wrapping.
 Enter activates a setting, Space also toggles booleans, and Left/Right cycle choices.
 Under **Tools**, the selected **Subagent limit** shows arrow hints. Left decreases it

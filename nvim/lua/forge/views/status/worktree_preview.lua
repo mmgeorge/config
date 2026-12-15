@@ -65,6 +65,7 @@ function M.new(origin, alive)
     vim.bo[buffer].modifiable = false
     replace_buffer(buffer)
     vim.wo[window].winbar = ""
+    return buffer
   end
 
   function preview.close()
@@ -142,7 +143,14 @@ function M.new(origin, alive)
       height = height, style = "minimal", border = "none", focusable = false, mouse = false, zindex = 60 }
     if not window or not vim.api.nvim_win_is_valid(window) then
       geometry = next_geometry
-      show_message("Loading worktree status…")
+      -- Cover the origin immediately. Replacing the preview wipes this buffer.
+      local placeholder = show_message("")
+      vim.defer_fn(function()
+        if not alive() or not vim.api.nvim_buf_is_valid(placeholder) then return end
+        vim.bo[placeholder].modifiable = true
+        vim.api.nvim_buf_set_lines(placeholder, 0, -1, false, { "Loading worktree status…" })
+        vim.bo[placeholder].modifiable = false
+      end, 100)
     elseif not vim.deep_equal(geometry, next_geometry) then
       geometry = next_geometry
       vim.api.nvim_win_set_config(window, geometry)

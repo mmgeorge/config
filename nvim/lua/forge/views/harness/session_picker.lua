@@ -444,6 +444,7 @@ build_spec = function(instance)
       id = scope,
       title = scope == "repo" and "Workspace" or "All",
       column_headers = column_headers,
+      section_dividers = true,
       fixed_column = { index = 2, width_ratio = 0.4 },
       option_list = option_list,
       action_list = row_action_list,

@@ -360,10 +360,10 @@ function PickerLayout.build(page, selected_index, width, options)
   end
   local section_prefix = string.rep(" ", section_indent)
   local header_height = #lines
-  local previous_section = nil
+  local previous_section = page.section_dividers and page.option_list[1] and page.option_list[1].section
   for index, option in ipairs(page.option_list) do
     if option.section and option.section ~= previous_section then
-      if not page.compact_sections and #lines > 0 and lines[#lines] ~= "" then lines[#lines + 1] = "" end
+      if #lines > 0 and lines[#lines] ~= "" then lines[#lines + 1] = "" end
       if option.section ~= "" then
         section_line[#section_line + 1] = #lines + 1
         lines[#lines + 1] = section_prefix .. option.section

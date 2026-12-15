@@ -1616,6 +1616,8 @@ end
 T["session_activity_follows_the_working_clock_without_reloading_the_preview"] = function()
   local view = open_session_list({ kind = "working", duration_ms = 1800, started_at_ms = 990100 })
   eq(view.shows("^  Activity"), true)
+  eq(buffer.find_row(view.list, "Current"), buffer.find_row(view.list, "Activity") + 1)
+  eq(view.shows("^  Inactive$"), false)
   eq(view.shows("^ 2 minutes ago +Current"), true)
   eq(view.shows("Working 12s +Other"), true)
   keymap.invoke("<Down>", { buffer = view.list })
@@ -1705,6 +1707,11 @@ T["late_session_preview_keeps_the_highlighted_transcript"] = function()
   end
 
   local picker_buffer = picker._state_for_test().buf
+  local header = buffer.find_row(picker_buffer, "Activity")
+  eq(buffer.find_row(picker_buffer, "Current session"), header + 1)
+  eq(buffer.line(picker_buffer, header + 2), "")
+  eq(buffer.line(picker_buffer, header + 3), "  Inactive")
+  eq(buffer.find_row(picker_buffer, "First saved session"), header + 4)
   keymap.invoke("<Down>", { buffer = picker_buffer })
   keymap.invoke("<Down>", { buffer = picker_buffer })
   deliver("second", "Latest highlighted transcript")

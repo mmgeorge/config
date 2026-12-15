@@ -2667,6 +2667,7 @@ end
 
 local function worktree_picker()
   vim.o.columns, vim.o.lines = 150, 46
+  local timers = dofile("nvim/lua/forge/tests/support/deferred.lua").install({ 100 })
   local directory = temp.directory("picker-state")
   local stdpath = vim.fn.stdpath
   stub(vim.fn, "stdpath", function(kind) return kind == "state" and directory or stdpath(kind) end)
@@ -2696,12 +2697,17 @@ local function worktree_picker()
   function flow.preview() return host:take(status_document) end
   host:defer(method)
   function flow.request() return host:take(method) end
-  function flow.open()
+  function flow.start()
     require("forge.views.status.worktree").open_current()
     flow.request():reply(flow.repository)
+  end
+  function flow.open()
+    flow.start()
+    timers.fire(100)
     flow.active = assert(picker._state_for_test())
     return flow.active.buf
   end
+  flow.timers = timers
   function flow.close() picker.close(false) end
   MiniTest.finally(function() pcall(flow.close) end)
   return flow
@@ -2721,6 +2727,8 @@ T["worktree preview follows selection and releases late Status documents"] = fun
   local window = assert(worktree_preview_window())
   local loading = vim.api.nvim_win_get_buf(window)
   eq(vim.wo[window].winbar, "")
+  eq(buffer.line(loading, 1), "")
+  eq(flow.timers.fire(100), 1)
   eq(buffer.find_row(loading, "Loading worktree status") ~= nil, true)
   local first = flow.preview()
   eq(first.spec.params.workspace, flow.repository.checkouts[1].path)
@@ -2770,6 +2778,37 @@ T["an empty worktree search clears the preview and leaves the search focused"] =
   eq(vim.api.nvim_get_current_win(), flow.active.search_win)
 end
 
+T["a quick workspace reply groups the first frame before starting the preview"] = function()
+  local picker = require("forge.views.picker")
+  local flow = worktree_picker()
+  flow.start()
+  eq(picker.is_open("worktrees"), false)
+  eq(worktree_preview_window(), nil)
+  flow.workspaces(function(_, checkout) return checkout.branch == nil end)
+  local list = picker._state_for_test().buf
+  eq(buffer.find_row(list, "[detached]"), buffer.find_row(list, "Activity") + 1)
+  local request = flow.preview()
+  eq(request.spec.params.workspace, flow.repository.checkouts[2].path)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  request:reply(fixture.snapshot(request.spec.params.document))
+  local window = worktree_preview_window()
+  wait_until(function() return buffer.find_row(vim.api.nvim_win_get_buf(window), "source.txt") end, "missing preview")
+  flow.timers.fire(100)
+  eq(picker._state_for_test().buf, list)
+  eq(buffer.find_row(vim.api.nvim_win_get_buf(window), "source.txt") ~= nil, true)
+end
+
+T["a delayed worktree picker leaves a new window focused"] = function()
+  local flow = worktree_picker()
+  flow.start()
+  vim.cmd("split")
+  local window = vim.api.nvim_get_current_win()
+  flow.timers.fire(100)
+  flow.workspaces(function() return true end)
+  eq(vim.api.nvim_get_current_win(), window)
+  eq(require("forge.views.picker").is_open("worktrees"), false)
+end
+
 T["three worktrees fit in twelve rows at the tab bottom from a short split"] = function()
   local flow = worktree_picker()
   vim.o.laststatus = 3
@@ -2780,7 +2819,9 @@ T["three worktrees fit in twelve rows at the tab bottom from a short split"] = f
   })
   flow.repository.checkouts[3] = third
   flow.repository.revisions[third.path] = flow.repository.revisions[flow.repository.checkouts[1].path]
-  flow.open()
+  local list = flow.open()
+  eq(buffer.find_row(list, "Checking workspaces"), nil)
+  eq(flow.active.frame.option_range[1].first, buffer.find_row(list, "Activity") + 1)
   eq(vim.api.nvim_win_get_height(origin), 5)
   eq(vim.api.nvim_win_get_config(flow.active.win).relative, "editor")
   eq(vim.api.nvim_win_get_height(flow.active.win), 12)
@@ -2788,6 +2829,7 @@ T["three worktrees fit in twelve rows at the tab bottom from a short split"] = f
   local popup = vim.api.nvim_win_get_config(flow.active.win)
   eq(popup.row + popup.height + 1, bottom)
   flow.workspaces(function(_, checkout) return checkout.path == third.path end)
+  eq(flow.active.frame.option_range[1].first, buffer.find_row(list, "Activity") + 1)
   eq(vim.api.nvim_win_get_config(flow.active.win).row, popup.row)
   eq(vim.api.nvim_win_get_height(flow.active.win), popup.height)
   eq(vim.tbl_count(flow.active.frame.option_range), 3)
@@ -2823,6 +2865,8 @@ T["worktree search and selection survive workspace grouping and the Status PR lo
   eq(buffer.find_row(preview, "Open review") ~= nil, true)
   eq(vim.api.nvim_get_current_win(), flow.active.search_win)
   eq(buffer.find_row(list, "[detached]"), nil)
+  eq(buffer.find_row(list, "Inactive"), nil)
+  eq(buffer.find_row(list, "aaaaaaa"), buffer.find_row(list, "Activity") + 1)
   eq(buffer.text(flow.active.search_buf), "origin/main")
   keymap.invoke("<CR>", { window = flow.active.win })
   eq(flow.request().spec.params.checkout, flow.repository.checkouts[1])
@@ -2842,9 +2886,11 @@ T["worktree picker recognizes a WezTerm workspace when Neovim reports no directo
   local list = flow.open()
   workspaces(flow.workspaces)
   isolation.drain_scheduled_work()
-  eq(buffer.find_row(list, "Active") ~= nil, true)
-  eq(buffer.find_row(list, "aaaaaaa") < buffer.find_row(list, "Inactive"), true)
-  eq(buffer.find_row(list, "Inactive") < buffer.find_row(list, "[detached]"), true)
+  local header = buffer.find_row(list, "Activity")
+  eq(buffer.find_row(list, "aaaaaaa"), header + 1)
+  eq(buffer.line(list, header + 2), "")
+  eq(buffer.line(list, header + 3), "  Inactive")
+  eq(buffer.find_row(list, "[detached]"), header + 4)
 end
 
 T["worktree pins and archives survive reopening and keep the active section first"] = function()
@@ -2865,9 +2911,9 @@ T["worktree pins and archives survive reopening and keep the active section firs
   keymap.invoke("<C-a>")
   flow.workspaces(function(_, checkout) return checkout.branch == "main" end)
   eq(buffer.find_row(list, "^  Activity", { pattern = true }) ~= nil, true)
-  eq(buffer.find_row(list, "^  Active$", { pattern = true }) ~= nil, true)
+  eq(buffer.find_row(list, "^  Active$", { pattern = true }), nil)
   eq(buffer.find_row(list, "^  2 minutes ago", { pattern = true }) ~= nil, true)
-  eq(buffer.find_row(list, "Active") < buffer.find_row(list, "aaaaaaa"), true)
+  eq(buffer.find_row(list, "aaaaaaa"), buffer.find_row(list, "Activity") + 1)
   eq(buffer.find_row(list, "aaaaaaa") < buffer.find_row(list, "Inactive"), true)
   eq(buffer.find_row(list, "Inactive") < buffer.find_row(list, "[detached]"), true)
 end

@@ -100,15 +100,18 @@ before submission has no Git or terminal effect.
 the shared minimum height and a cap based on the tab's regular windows.
 The float anchors to the bottom of the tab.
 The invoking window retains command context.
-One asynchronous pane list groups checkouts using the same matching rules as
-launch. The picker preserves the selection by path during regrouping. It requests PRs one at a
+The picker waits up to 100 ms for the asynchronous WezTerm pane list so a
+quick reply groups checkouts before the first frame. A slower reply regroups
+the visible rows using the same matching rules as launch and preserves the
+selection by path. The picker requests PRs one at a
 time through Status's lookup, cache and renderer and stops scheduling on close.
 Independent pin and archive files under `stdpath("state")/forge/worktrees`
 use a hash of the canonical path. Successful removal clears both markers.
 
 `worktree_preview.lua` requests one Status snapshot at a time for the highlighted
-checkout. The picker opens a non-focusable float immediately and displays a
-loading message until the first snapshot arrives. After delivery the preview
+checkout. The picker covers the origin with a non-focusable float immediately
+and shows loading text only if the first snapshot still needs time after
+100 ms. After delivery the preview
 closes the host document and uses `status_render` with the row's PR presentation.
 The preview renders the Status winbar at the float's width. The picker keeps
 keyboard focus and owns the active mappings.

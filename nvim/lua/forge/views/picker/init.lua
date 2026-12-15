@@ -148,14 +148,18 @@ local function window_width(spec, host_width)
   return spec.size_ratio and fixed_dimension(host_width, spec.size_ratio) or math.max(30, host_width - 2)
 end
 
----@param spec { size_ratio?: number, height_ratio?: number, fit_content?: boolean }
+---@param spec { size_ratio?: number, height_ratio?: number, max_height?: integer, fit_content?: boolean }
 ---@param content_height integer
 ---@param host_height integer
 ---@return integer
 local function window_height(spec, content_height, host_height)
   local available = math.max(1, host_height - 2)
   local minimum = math.min(12, available)
-  if spec.size_ratio then return math.max(minimum, fixed_dimension(host_height, spec.size_ratio)) end
+  if spec.size_ratio then
+    local height = fixed_dimension(host_height, spec.size_ratio)
+    if spec.max_height then return math.min(height, spec.max_height - 2) end
+    return math.max(minimum, height)
+  end
   if spec.height_ratio ~= nil then
     assert(type(spec.height_ratio) == "number" and spec.height_ratio > 0 and spec.height_ratio <= 1,
       "picker height ratio must be greater than zero and at most one")

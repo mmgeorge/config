@@ -257,6 +257,9 @@ The Usage picker shares that lifecycle and stops its reset countdown timer on di
 A picker page with `read_only = true` uses the shared column and section layout
 for scrollable content and leaves row selection and confirmation disabled. An
 empty section heading adds a gap between groups.
+The session and worktree pickers use `section_dividers` to show headings only
+between visible groups. The first result follows the column headers directly.
+When both groups match, one blank row precedes the Inactive heading.
 The layout reserves one blank row above the border footer in its fixed suffix.
 Options can supply structured `child_field_list` entries with `label` and `value`
 strings. The shared layout aligns their value column using display-cell widths,
@@ -271,8 +274,8 @@ selected tab and nearby labels, with arrows for hidden tabs when space allows.
 Tabs leave every content row available to the page and its input overlays.
 
 Configuration uses one row per setting. Its `size_ratio = 0.8` and
-`width_ratio = 1` fix the bordered window to the host's full width and 80% of its
-height, anchored to the bottom-left.
+`width_ratio = 1` size the bottom-left window to the host's full width and 80%
+of its height, capped at 30 rows including the border and footer.
 Short categories pad the list area so switching categories keeps the window fixed.
 Configuration opts into `field_details_pane`. At 104 content columns or more, the
 field grid uses the left 55% and the right pane describes the focused field.

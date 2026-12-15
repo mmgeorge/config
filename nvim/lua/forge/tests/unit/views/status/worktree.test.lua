@@ -39,7 +39,7 @@ local function fixture(settings, key)
   stub(package.loaded, "forge.views.status.status_context", { lookup_pr = function() end })
   stub(package.loaded, "forge.views.status.worktree_terminal", {
     check = function() return flow.unavailable end,
-    workspaces = function() end,
+    workspaces = function(done) done(function() return false end) end,
     preflight = function(done) done(flow.unavailable) end,
     open = function(repository, selection, done)
       table.insert(flow.launches, { repository, selection })

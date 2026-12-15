@@ -77,7 +77,7 @@ local function option(entry, repository)
   local pr = status_render.pr_chunks(entry.pr or { state = "fetching", text = "" })
   local activity = datetime.relative(revision.committed_at)
   local subject = vim.fn.strtrans(revision.subject)
-  local section = entry.workspace_error and "Workspace status unavailable" or "Checking workspaces"
+  local section = entry.workspace_error and "Workspace status unavailable" or nil
   if entry.active ~= nil then section = entry.active and "Active" or "Inactive" end
   return {
     id = checkout.path, value = checkout, pinned = entry.pinned, section = section,
@@ -121,7 +121,7 @@ local function remove(repository, entry, alive, finish, confirmation)
   end)
 end
 
----Open the worktree list immediately and enrich it without replacing the selection.
+---Give a quick WezTerm reply a chance to group rows before the first frame.
 ---@param repository ForgeWorktreeList
 ---@param window integer
 ---@param parent_alive fun():boolean
@@ -182,7 +182,7 @@ function M.open(repository, window, parent_alive, select_checkout)
       placement = "bottom",
       page_list = { {
         id = "checkout", option_list = options, column_headers = { "Activity", "Name", "HEAD", "PR" },
-        compact_sections = true,
+        section_dividers = list[1] and list[1].active ~= nil,
         search = { start_in_normal = true, preserve_sections = true, show_hint = true },
         wrap_selection = false, empty_text = "No matching worktrees", confirm_description = "Open selected worktree",
         action_list = {
@@ -220,17 +220,6 @@ function M.open(repository, window, parent_alive, select_checkout)
   refresh = function()
     if alive() then picker.update(spec()) end
   end
-  picker.open(spec())
-  terminal.workspaces(function(active, failure)
-    if not alive() then return end
-    if not active then notifications.error(failure, "ForgeStatus") end
-    for _, entry in ipairs(list) do
-      if active then entry.active = active(repository.root, entry.checkout)
-      else entry.workspace_error = true end
-    end
-    -- Updating a picker with a search field would take focus from the confirmation.
-    if not removing then refresh() end
-  end)
 
   -- Keep the shared Status lookup off the picker open path and stop scheduling
   -- requests as soon as the picker closes.
@@ -262,7 +251,35 @@ function M.open(repository, window, parent_alive, select_checkout)
       end
     end
   end
-  vim.schedule(next_pr)
+  local origin_buffer = vim.api.nvim_win_get_buf(window)
+  local opened = false
+  local function show()
+    if opened or not alive() then return end
+    if vim.api.nvim_get_current_win() ~= window or vim.api.nvim_win_get_buf(window) ~= origin_buffer then
+      closed = true
+      return
+    end
+    opened = true
+    picker.open(spec())
+    vim.schedule(next_pr)
+  end
+
+  local deadline = vim.defer_fn(show, 100)
+  terminal.workspaces(function(active, failure)
+    if not deadline:is_closing() then deadline:stop() deadline:close() end
+    if not alive() then return end
+    if not active then notifications.error(failure, "ForgeStatus") end
+    for _, entry in ipairs(list) do
+      if active then entry.active = active(repository.root, entry.checkout)
+      else entry.workspace_error = true end
+    end
+    if not opened then
+      show()
+    elseif not removing then
+      -- Updating a picker with a search field would take focus from the confirmation.
+      refresh()
+    end
+  end)
 end
 
 return M

@@ -872,7 +872,8 @@ function M.open(state, host, resume_state, defaults)
         return { category = category, id = id, section = section, label = label, fields = fields }
       end
       return {
-        owner = "harness-config", title = defaults and "Global defaults" or "Settings", host = host, size_ratio = 0.8, width_ratio = 1, placement = "bottom",
+        owner = "harness-config", title = defaults and "Global defaults" or "Settings", host = host,
+        size_ratio = 0.8, max_height = 30, width_ratio = 1, placement = "bottom",
         page_navigation = "tabs", wrap_pages = true, resume_state = resume_state,
         keymaps = {
           page_previous = { "<S-Tab>", "[" }, page_next = { "<Tab>", "]" },
