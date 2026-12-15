@@ -3,6 +3,9 @@ local PickerWindow = {}
 local popup_window = require("forge.infra.popup_window")
 local picker_layout = require("forge.views.picker.layout")
 
+-- Blank border cells preserve the footer and float geometry.
+local picker_border = { "─", "─", "─", " ", " ", " ", " ", " " }
+
 local function position(bounds, width, height, placement)
   if placement == "center" then
     return {
@@ -31,6 +34,7 @@ function PickerWindow.open(host, width, height, title, origin, placement)
     col = anchor.col,
     width = width,
     height = height,
+    border = picker_border,
     title = title,
     title_pos = "left",
     filetype = "ForgePicker",

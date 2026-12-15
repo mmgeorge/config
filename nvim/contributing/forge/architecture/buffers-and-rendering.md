@@ -250,8 +250,9 @@ It reserves an empty body row directly below the top border.
 It renders the pin in the first cell inside the border, followed by one space.
 Unpinned rows and headings reserve the same two cells so their columns align.
 It gives the picker 12 content rows or more when the host can fit them, with
-two additional rows for the border. Bottom placement uses the status line
-for the lower border and leaves the command line clear.
+two additional rows for the straight top border and footer. The side and
+bottom border cells draw no lines. Bottom placement uses the status line
+for the footer and leaves the command line clear.
 The Usage picker shares that lifecycle and stops its reset countdown timer on disposal.
 A picker page with `read_only = true` uses the shared column and section layout
 for scrollable content and leaves row selection and confirmation disabled. An

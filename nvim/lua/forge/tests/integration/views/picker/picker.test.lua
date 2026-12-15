@@ -276,6 +276,8 @@ T["feedback_keeps_the_minimum_height_and_bottom_anchor"] = function()
   eq(vim.api.nvim_win_get_config(active.win).focusable, true, { fail_reason = "presentation picker should accept focus" })
   local bounds = layout.host_bounds(feedback.host.window_list)
   local popup_config = vim.api.nvim_win_get_config(active.win)
+  eq(vim.tbl_map(function(cell) return type(cell) == "table" and cell[1] or cell end, popup_config.border),
+    { "─", "─", "─", " ", " ", " ", " ", " " })
   eq(popup_config.col, bounds.left, { fail_reason = "picker should align with the host left edge" })
   eq(popup_config.row + popup_config.height + 1, bounds.bottom, { fail_reason = "the border should cover the status line" })
   local parent_row = popup_config.row
