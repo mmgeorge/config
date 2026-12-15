@@ -573,8 +573,8 @@ The controls apply to the owning document across its windows.
 
 | Key | Control | Values |
 | --- | --- | --- |
-| `ov` | Declaration visibility | All / Public |
-| `ox` | Diff presentation | Full / Semantic |
+| `<leader>v` | Declaration visibility | All / Public |
+| `<leader>x` | Diff presentation | Full / Semantic |
 
 Configure these keys through `keymaps.diff.toggle_visibility` and
 `keymaps.diff.toggle_presentation`. Harness binds them in the transcript, leaving
@@ -1057,7 +1057,7 @@ key or the arrow keys first. A permission or question popup never opens by itsel
 the editor is in Insert, Replace, or Command-line mode, in any buffer: the request waits as if
 you had closed it with `q`, a notice such as **Approval waiting · oe** says so until the popup opens or the request is
 answered or cancelled, and the popup
-opens when you leave that mode with the session in the current tab, or when you press `oe`.
+opens when you leave that mode with the session in the current tab, or when you press `<leader>e`.
 Answering or closing a popup that waited this way returns you to the window and mode you were
 in when the request arrived, so you continue typing in the composer where you stopped. Once you
 submit the last answer, the question popup closes at once: keys typed right after the submit key
@@ -1138,7 +1138,7 @@ errors from shutting down the child. If shutdown fails twice, the report
 labels the initial attempt and the retry. An interruption can appear alongside
 the failure that preceded it.
 
-The agents picker (`og` or `/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its assignment ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
+The agents picker (`<leader>g` or `/agents`) lists running children, then finished ones, each group in the order of the children's numbers (`-2` before `-10`). A child's duration counts the time its assignment ran, excluding time spent starting and waiting for your approval, so the picker, the status row, the summary row, and the child's heading show the same number, and the picker shows the status row's tool count. A child you ran again with a follow-up also shows the tool count of all its runs, as `… across 2 runs`. `Ctrl-X` interrupts the selected running child at once, even while an earlier command to a child is still waiting: its row reads `Cancelling` until the child has stopped. If the interrupt cannot be carried out, the row says why after `Interrupt failed:`, and a child that finished before the interrupt reached it reads `Finished before the interrupt reached it`. Either note describes the child as it was then, so it leaves the row when the child's state changes, for example when a follow-up starts it again, or after three seconds. `Ctrl-A` interrupts every running child the same way. A parent waiting for its children receives each child you cancelled as a cancelled result and continues, whether you cancelled one child or all of them, so it can report what it has or start new children; only a child the parent's model interrupted itself does not wake it. Each exchange's Agents summary lists every child once, with its latest run in that exchange.
 
 Use `Ctrl-G` to send information without starting a new assignment. The picker shows whether the provider accepted the message, Forge queued it, or delivery remains unconfirmed. Acceptance alone does not tell you whether the child acted on the message. An idle child stays idle. Use `Ctrl-F` to give it another assignment. Forge delivers queued messages and assignments in send order, with timestamps.
 
@@ -1339,8 +1339,9 @@ cannot apply it.
 
 `ForgeHarnessLog` requires an open Harness session. Operation failures remain visible when logging is off.
 
-Inside Harness, `/sessions` (or `/s`) opens durable session search in a picker
-with a fixed height of 35% of the Harness area. `/undo` opens the interaction list directly.
+Inside Harness, `<leader>s` opens the session picker in Normal mode.
+The prompt commands `/sessions` and `/s` open the same picker.
+The picker takes up 35% of the Harness area. `/undo` opens the interaction list directly.
 Session search starts on **Workspace**; switch to **All** with `Tab`, the left/right
 arrow keys, or `Ctrl-O`. Each tab retains its own search query, and **All** includes
 the workspace path for each session. Both scopes show the number of available
@@ -1472,7 +1473,7 @@ storing the command after half a second. Provider delivery can happen later.
 Pending steering and queued messages appear above **Working** and its spinner.
 Check progress and local notices share the status split. Paused queues remain visible.
 Normal window cycling skips status. The split keeps the phase indicator in view when
-the input sections are tall. Use `oS` for a scrollable view of the full status.
+the input sections are tall.
 Delivered messages remain in conversation history.
 Each entry previews only its first line on one display row, with an ellipsis when
 that line exceeds the available width. Editing opens the complete message in the
@@ -1630,11 +1631,10 @@ including the processes the command started, such as `nu -c "sleep 60sec"` under
 Copilot's PowerShell wrapper.
 Steering does not stop it. A command started in the
 background, or one that outlasted its initial wait, keeps running across turns.
-Use `ot` to list or stop running background terminals.
 Thought headers show successful/total tools and append changed-file counts when
 nonzero. Repeated successful edits to one file count once. Individual tool errors
 and compaction details remain available in the expanded timeline.
-Press `oc` in the timeline or submit `/compact` in the composer to compact the
+Press `<leader>c` in the timeline or submit `/compact` in the composer to compact the
 current session. The timeline shortcut keeps the composer draft. Configure or
 disable it through `keymaps.harness.compact`.
 Manual compaction requires provider support, which Antigravity lacks. Forge asks the
@@ -1710,9 +1710,8 @@ Codex and Copilot request concise reasoning summaries when the selected model su
 Claude Code always streams summarized thinking. Antigravity retains provider-defined summary detail
 through its ACP integration.
 Assistant commentary marked with an open circle is separate from the reasoning-summary setting.
-`oS` opens the complete current status in a readable view, including content taller than
-the status split. Press `q` there to return. Configure or disable that binding through
-`keymaps.harness.status_details`.
+To open the complete current status in a scrollable view, set
+`keymaps.harness.status_details` to a key of your choice. Press `q` there to return.
 
 While the turn waits for your answer to its questions, `Ctrl-S` and explicit
 steering answer every pending question with the composer text, as **Other…**
@@ -1891,16 +1890,19 @@ it, even while other checks are running. Queued follow-ups wait for the exchange
 to close after its last check result and follow-up turn.
 The prompt inherits ordinary text-buffer editing and navigation mappings. Harness
 adds submission, queueing, steering, cancellation, mode, and effort controls there.
-Normal mode also supports session commands, including `oe` to reopen a pending
-question or approval, `op` for artifacts, `og` for agents, `Space m` or `om` to select a model, help,
+Use the composer to submit, edit, or retry queued prompts. Use the timeline for
+diff visibility, diff presentation, and context compaction.
+Normal mode also supports session commands, including `<leader>e` to reopen a pending
+question or approval, `<leader>p` for artifacts, `<leader>g` for agents, `Space m` or `om` to select a model, help,
 and closing Harness. Submit `/artifacts` in the composer to browse the current session's
 artifacts, including plans, even while a plan awaits review.
 
 A question popup closed on any of its pages, by its close key or the
-interrupt key, leaves the question pending with its answers, and `oe` reopens it; earlier
+interrupt key, leaves the question pending with its answers, and `<leader>e` reopens it; earlier
 questions that were already answered or withdrawn do not stand in its way. The artifact list
 omits cancelled plans. Their transcript rows still open submitted revisions, and
-`/plan` offers **Reopen draft** when the cancelled plan has saved work. These hotkeys
+`/plan` offers **Reopen draft** when the cancelled plan has saved work. To abort
+the active plan from its PlanReview buffer, press `<leader>r`. These hotkeys
 also work with Read permissions.
 In Insert mode, `Ctrl-J` inserts a newline at the cursor and preserves the draft.
 `Ctrl-C` pressed in Insert mode keeps the composer in Insert mode at the same cursor,
@@ -2119,7 +2121,7 @@ or revised is Required: planning waits for your answer, and the status reads
 with it: the transcript reads `Question lost: <header>`, the plan is paused, and you
 continue by typing the answer as a prompt and running `/task resume`. Cancelling the plan
 with `/plan cancel` ends its questions with it and adds no such row. Open questions with
-`oe` or `/questions`; Tab and Shift-Tab switch questions, including answered drafts.
+`<leader>e` or `/questions`; Tab and Shift-Tab switch questions, including answered drafts.
 The picker title shows the current question and whether it is required or
 optional. The right edge shows its position, such as `2/3`.
 Each answer has a gray description aligned directly below it. A recommended answer appears
@@ -2471,7 +2473,7 @@ Names absent from the plan fall back to exact workspace symbol lookup through
 running project language servers. Removed declarations do not fall back to old
 source definitions.
 
-PlanReview has three independent filters. `ov` switches between All and Public declarations.
+PlanReview has three independent filters. `<leader>v` switches between All and Public declarations.
 `ot` shows or hides the Tests section and Rust test declarations. `oi` shows or hides imports.
 Configure the keys through `keymaps.diff.toggle_visibility`, `keymaps.plan_review.toggle_tests`,
 and `keymaps.plan_review.toggle_imports`.
@@ -2488,7 +2490,7 @@ popups. Configure them through `keymaps.plan_review.entity_info` and
 Inside PlanReview, `oc` opens plan-specific check selection. Space toggles a
 check, with `●` for enabled and `○` for disabled. Visual `j` deletes selected
 planned tests or disables selected checks after confirmation.
-Under Changes, Rust tests follow normal declaration visibility. Use `ov` to see private
+Under Changes, Rust tests follow normal declaration visibility. Use `<leader>v` to see private
 test functions and private `#[cfg(test)]` modules in All. Planned cases also appear in Tests.
 The Tests section groups cases under New, Modified, Deleted, or Unchanged file headings.
 Expand a file to see its test names and descriptions. These rows

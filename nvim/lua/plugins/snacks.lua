@@ -718,14 +718,15 @@ return {
         --   },
         -- },
         layout = {
-          -- Ivy split
+          -- Bottom-anchored Ivy float
           preview = "main",
           layout = {
             box = "vertical",
             backdrop = false,
             width = 0,
             height = 0.4,
-            position = "bottom",
+            position = "float",
+            row = -1,
             border = "top",
             title = " {title} {live} {flags}",
             title_pos = "left",

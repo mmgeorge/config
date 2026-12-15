@@ -81,7 +81,7 @@ only. Embedded Markdown replacements include additional data.
 
 ## Views of a comparison
 
-`DiffViewState` holds independent All/Public visibility and Full/Semantic presentation per document, bound to `ov` and `ox`. Source views start Full/All, and PlanReview is Semantic-only and starts Public. `SourceDiffProjection` keeps one exact comparison with separate Full, semantic-heading, and declaration-body cursors. `SourceComparison` matches declarations and classifies raw edits against them.
+`DiffViewState` holds independent All/Public visibility and Full/Semantic presentation per document, bound to `<leader>v` and `<leader>x`. Source views start Full/All, and PlanReview is Semantic-only and starts Public. `SourceDiffProjection` keeps one exact comparison with separate Full, semantic-heading, and declaration-body cursors. `SourceComparison` matches declarations and classifies raw edits against them.
 
 `SourceDiffProjection` shares completed rows and display group definitions with its successors. Each successor advances its own cursor and detaches retained rows only when it adds a batch or filters a declaration. Switching visibility retains the previous presentation, including its published rows and expansion choices.
 

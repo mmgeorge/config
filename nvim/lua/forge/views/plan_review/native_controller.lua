@@ -497,11 +497,11 @@ local function commands(review)
   command_set.register(set, "accept", function()
     approve(review)
   end)
-  command_set.register(set, "abort_plan", function()
-    if not review.plan.historical_revision and not review.approval_pending then
-      submit(review, rpc.active.plan_cancel, {})
-    end
-  end)
+  if not review.plan.historical_revision and review.plan.state ~= "execution_report" then
+    command_set.register(set, "abort_plan", function()
+      if not review.approval_pending then submit(review, rpc.active.plan_cancel, {}) end
+    end)
+  end
   command_set.register(set, "request_changes", function()
     local view = decision_view(review)
     if not view then return end
@@ -522,7 +522,7 @@ local function commands(review)
   command_set.register(set, "close", function() close_review(review) end)
   command_set.register(set, "help", function() keymaps.show_view_help("plan_review", set, "PlanReview") end)
   if review.plan.state == "execution_report" then
-    for _, name in ipairs({ "accept", "abort_plan", "request_changes", "rename_entity", "delete_tests", "checks" }) do
+    for _, name in ipairs({ "accept", "request_changes", "rename_entity", "delete_tests", "checks" }) do
       command_set.unregister(set, name)
     end
   end

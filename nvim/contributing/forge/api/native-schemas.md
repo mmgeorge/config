@@ -29,8 +29,8 @@ The native document owns both controls across all attached windows. Clients send
 lifecycle. Timeline uses `session.active.document` with `operation = "diff_input"` and
 an `input: DocumentInput` payload. Status uses its existing native `input`
 operation. PR, commit, walkthrough, and saved-source documents use their owning
-review or source input operation. Lua maps visibility to `ov` and presentation
-to `ox` through the shared diff keymap group.
+review or source input operation. Lua maps visibility to `<leader>v` and presentation
+to `<leader>x` through the shared diff keymap group.
 
 Control deliveries publish committed `diff_view` together with the prepared
 body patches. Recovery snapshots carry the same committed options. Clients retain

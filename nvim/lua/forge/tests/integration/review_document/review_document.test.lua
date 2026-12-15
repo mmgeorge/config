@@ -204,7 +204,7 @@ local function replay_diff_controls(recording, expanded_text, commit)
     end, key .. " did not settle", { errors = errors })
   end
   focus_source()
-  press("ox", 1)
+  press("<leader>x", 1)
   assert(buffer.find_row(replica.buffer, "{ … 1 change }"), "semantic summary is missing")
   vim.cmd("vsplit")
   wait_until(function()
@@ -214,11 +214,11 @@ local function replay_diff_controls(recording, expanded_text, commit)
   press("<Tab>", 2)
   assert(vim.api.nvim_get_current_line():find("pub fn visible() {", 1, true),
     "expanding the declaration moved the cursor")
-  press("ov", 3)
+  press("<leader>v", 3)
   eq(#vim.fn.win_findbuf(replica.buffer), 2)
   eq(buffer.find_row(replica.buffer, "hidden"), nil)
-  press("ox", 4)
-  press("ov", 5)
+  press("<leader>x", 4)
+  press("<leader>v", 5)
   return buffer.text(replica.buffer)
 end
 

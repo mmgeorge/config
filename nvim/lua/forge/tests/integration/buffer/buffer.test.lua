@@ -110,15 +110,15 @@ T["saved_diff_controls_preserve_each_split_cursor_during_delivery"] = function()
   vim.api.nvim_win_set_cursor(second, { 4, 0 })
 
   local revision = fixtures.initial.snapshot.revision
-  for index, key in ipairs({ "ox", "ov", "ox", "ov" }) do
+  for index, key in ipairs({ "<leader>x", "<leader>v", "<leader>x", "<leader>v" }) do
     keymap.invoke(key)
     local control, transition = host:take(rpc.repository_source_document), fixtures.transition[index]
     local input = control.spec.params.input
     eq(input.action, transition.action)
     eq(input.revision, revision)
     if index == 1 then
-      keymap.invoke("ov")
-      keymap.invoke("ov")
+      keymap.invoke("<leader>v")
+      keymap.invoke("<leader>v")
       vim.api.nvim_win_set_cursor(second, { 5, 0 })
     end
     local delivery = transition.delivery

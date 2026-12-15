@@ -1761,10 +1761,6 @@ function M.open_timeline_entry()
   end)
 end
 
-function M.abort_plan()
-  M.task_transition({ action = "clear" })
-end
-
 function M.open_replan_picker()
   local state = harness_state()
   task_control.plans(state, picker_host(state), false, M.task_transition)
@@ -3795,8 +3791,10 @@ local function ask_about_selection()
   require("forge.views.harness.composer_draft").append_quote(buffer, window, lines)
 end
 
+---Build the Harness commands. The combined set supplies hints for both panes.
+---@param pane? "transcript"|"composer"
 ---@return ForgeViewCommandSet
-function M.command_set()
+function M.command_set(pane)
   local set = command_set.new()
   command_set.register(set, "ask", ask_about_selection)
   command_set.register(set, "visual_line_with_gutter", function()
@@ -3922,7 +3920,6 @@ function M.command_set()
     local presentation = harness_state().presentation
     if presentation then presentation.status_view:open_details() end
   end)
-  command_set.register(set, "abort_plan", M.abort_plan)
   command_set.register(set, "agent", M.open_agent_picker)
   command_set.register(set, "sessions", M.open_session_picker)
   command_set.register(set, "info", M.open_info_picker)
@@ -3954,6 +3951,16 @@ function M.command_set()
   command_set.register(set, "effort_down", function() M.change_effort(-1) end)
   command_set.register(set, "effort_up", function() M.change_effort(1) end)
   command_set.register(set, "close", close)
+  if pane == "transcript" then
+    for _, id in ipairs({ "submit", "queue", "steer", "retry_input", "edit_queued", "next_queued" }) do
+      command_set.unregister(set, id)
+    end
+  elseif pane == "composer" then
+    for _, id in ipairs({ "ask", "visual_line_with_gutter", "compact", "open_timeline", "timeline_back",
+      "toggle_visibility", "toggle_presentation" }) do
+      command_set.unregister(set, id)
+    end
+  end
   command_set.register(set, "help", function() keymaps.show_view_help("harness", set, "ForgeHarness") end)
   return set
 end
@@ -3966,20 +3973,13 @@ function M.attach_transcript(buf)
     pcall(vim.keymap.del, "n", key, { buffer = buf })
   end
   state.command_set = M.command_set()
-  keymaps.setup_view_keymaps(buf, "harness", state.command_set)
+  keymaps.setup_view_keymaps(buf, "harness", M.command_set("transcript"))
 end
 
 ---Share session commands without overriding native editing with transcript-only actions.
 ---@return ForgeViewCommandSet
 function M.composer_command_set()
-  local set = M.command_set()
-  command_set.unregister(set, "ask")
-  command_set.unregister(set, "visual_line_with_gutter")
-  command_set.unregister(set, "compact")
-  command_set.unregister(set, "open_timeline")
-  command_set.unregister(set, "timeline_back")
-  command_set.unregister(set, "toggle_visibility")
-  command_set.unregister(set, "toggle_presentation")
+  local set = M.command_set("composer")
   command_set.register(set, "history_previous", function()
     if not navigate_composer_completion("select_prev") then prompt_history.previous() end
   end)
@@ -3987,7 +3987,6 @@ function M.composer_command_set()
     if not navigate_composer_completion("select_next") then prompt_history.next() end
   end)
   command_set.register(set, "delete_completed_path", require("forge.shared.prompt").delete_path_or_character)
-  command_set.register(set, "help", function() keymaps.show_view_help("harness", set, "ForgeHarness") end)
   return set
 end
 

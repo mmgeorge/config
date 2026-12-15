@@ -367,6 +367,12 @@ local function test_plan(version)
   return review, plan
 end
 
+T["current_plan_review_binds_abort"] = function()
+  local review = test_plan(1)
+  local mapping = keymap.get("<leader>r", { buffer = review.buf })
+  MiniTest.expect.equality({ mapping.buffer, mapping.desc }, { 1, "Abort this active plan and exit Plan mode" })
+end
+
 T["plan_test_delete"] = function()
   local review, plan = test_plan(1)
   assert(vim.fn.maparg("j", "n", false, true).buffer ~= 1, "normal navigation was replaced")

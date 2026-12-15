@@ -88,7 +88,7 @@ T["failed_answer_reopens_with_a_notice_and_reuses_its_operation_id"] = function(
   last_answer:fail("Answer could not be saved")
   assert(not scene.picker.is_open("questions") and scene.questions.count(scene.state) == 2,
     "a failed final answer reopened the picker or resolved the question")
-  assert(notices:messages()[1]:find("oe", 1, true), "the failure notice did not name the reopen key")
+  assert(notices:messages()[1]:find("<leader>e", 1, true), "the failure notice did not name the reopen key")
   scene.questions.open(scene.state, scene.host)
   local shown = vim.tbl_map(function(item) return item.text end, scene.picker._state_for_test().spec.page_list[1].content_list)
   assert(vim.tbl_contains(shown, "Not saved: Answer could not be saved"), "reopened questions hid the failure")
@@ -931,7 +931,7 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   wait_until(function() return applied ~= nil end, "status snapshot did not apply")
   eq(applied, true)
   eq(status.content.lines[1]:find("  Working · 18s · 2/4 checks finished", 1, true), 1)
-  eq(status.content.lines[1]:find("<C-c> cancel · oe answer questions │ ", 1, true) ~= nil, true)
+  eq(status.content.lines[1]:find("<C-c> cancel · <leader>e answer questions │ ", 1, true) ~= nil, true)
   local thought = vim.iter(status.content.highlights):find(function(highlight)
     return highlight.capture == "ForgeHarnessFooterThought"
   end)
@@ -1990,6 +1990,24 @@ T["cancel_waits_for_owner_idle_event"] = function()
   mock.host:publish("activity_changed", { runtime_epoch = state.runtime_epoch,
     activity = { revision = (state.activity and state.activity.revision or 0) + 1, phase = "idle" } }, "native-controller")
   assert(not require("forge.views.harness.activity").busy(state), "owner idle event did not settle cancellation")
+end
+
+T["composer_and_transcript_bind_only_their_own_actions"] = function()
+  local state = harness_controller.open()
+  local composer = { buffer = state.composer_buf }
+  local transcript = { buffer = state.transcript_buf }
+  for _, key in ipairs({ "<C-s>", "<C-q>", "<M-r>", "<M-s>", "<M-t>" }) do
+    eq(keymap.get(key, composer).buffer, 1)
+    eq(keymap.find(key, transcript), nil)
+  end
+  for _, key in ipairs({ "<leader>c", "<leader>v", "<leader>x" }) do
+    eq(keymap.get(key, transcript).buffer, 1)
+    eq(keymap.find(key, composer), nil)
+  end
+  for _, pane in ipairs({ composer, transcript }) do
+    eq(keymap.find("<leader>r", pane), nil)
+    eq(keymap.get("<leader>s", pane).buffer, 1)
+  end
 end
 
 T["composer_submit_and_stop_keep_keypress_order"] = function()

@@ -130,7 +130,6 @@
 ---@field open_artifact ForgeKeymap
 ---@field compact ForgeKeymap
 ---@field status_details ForgeKeymap
----@field abort_plan ForgeKeymap
 ---@field agent ForgeKeymap
 ---@field sessions ForgeKeymap
 ---@field open_timeline ForgeKeymap
@@ -163,6 +162,7 @@
 ---@field comment ForgeKeymap
 ---@field accept ForgeKeymap
 ---@field request_changes ForgeKeymap
+---@field abort_plan ForgeKeymap
 ---@field close ForgeKeymap
 ---@field help ForgeKeymap
 
@@ -321,8 +321,8 @@ M.defaults = {
   },
   keymaps = {
     diff = {
-      toggle_visibility = "ov",
-      toggle_presentation = "ox",
+      toggle_visibility = "<leader>v",
+      toggle_presentation = "<leader>x",
     },
     status = {
       close = "q",
@@ -400,16 +400,15 @@ M.defaults = {
       fork_at = "<leader>f",
       aside = "<leader>b",
       toggle_activity = "<Tab>",
-      open_artifact = "op",
-      compact = "oc",
-      status_details = "oS",
-      abort_plan = "or",
-      agent = "og",
-      sessions = "os",
-      background = "ot",
+      open_artifact = "<leader>p",
+      compact = "<leader>c",
+      status_details = false,
+      agent = "<leader>g",
+      sessions = "<leader>s",
+      background = false,
       open_timeline = { "<CR>", "." },
       timeline_back = ",",
-      reopen_question = "oe",
+      reopen_question = "<leader>e",
       model = { "<leader>m", "om" },
       effort_down = { "<M-,>", "<C-,>" },
       effort_up = { "<M-.>", "<C-.>" },
@@ -438,7 +437,7 @@ M.defaults = {
       question = "A",
       save = "<C-s>",
       request_changes = "oN",
-      abort_plan = "oX",
+      abort_plan = "<leader>r",
       close = "q",
       help = "?",
     },

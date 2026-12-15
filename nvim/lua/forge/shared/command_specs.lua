@@ -188,8 +188,6 @@ M.view_specs = {
       hints = { review_status = function() return "open plan" end } },
     { id = "compact", label = "compact", desc = "Compact the current session's context", modes = "n", pinned = false },
     { id = "status_details", label = "status", desc = "Read the complete current Harness status", modes = "n", pinned = false },
-    { id = "abort_plan", label = "abort plan", desc = "Abort the current plan and exit Plan mode", modes = "n", pinned = false,
-      hints = { review_status = function() return "abort plan" end } },
     { id = "agent", label = "agents", desc = "Switch or start a child-agent timeline", modes = "n", pinned = false,
       prompt_slash = "/agents", prompt_picker = "open_agent_picker" },
     { id = "sessions", label = "sessions", desc = "Search and preview durable Harness sessions", modes = "n", pinned = false,
