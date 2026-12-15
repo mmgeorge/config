@@ -47,8 +47,9 @@ timeline status area. Thoughts there use the `ForgeHarnessFooterThought`
 highlight group, which links to italic `ForgeHarnessCommentary` by default.
 In a Harness timeline or composer, press `oa` in Normal mode to make its session
 active, or press it again to deactivate it. The active session's timeline winbar
-displays `active`. From an ordinary buffer, `oa` focuses or reopens the active
-session, or opens Harness if no session is active.
+displays `active`. From an ordinary buffer, `oa` runs `:ForgeHarnessNew` when
+no Harness pane is open in any tab. If a Harness pane is open, `oa` focuses or
+reopens the active session, or uses `:ForgeHarness` when no session is active.
 
 Run `/deactivate` from any Harness composer to clear it. Deleting the selected
 session, clearing Harness history, or exiting Neovim also clears the selection.

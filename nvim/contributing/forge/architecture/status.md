@@ -258,13 +258,12 @@ animation clock replaces only the spinner glyph with an overlay on the owning
 row. This leaves the buffer text, sidebar projection and expanded diffs intact.
 The next context publication clears the overlays before replacing the rows.
 
-Open Status documents share a Rust filesystem watcher per worktree. On macOS,
-FSEvents watches the worktree root recursively and adds only the registrations
-needed for Git metadata and ignore files outside that tree. Its path count does
-not grow with the number of worktree directories or refs. Other backends
-register individual directories and prune ignored trees unless they contain
-tracked paths. The last document to close releases the watcher. Immutable
-comparisons have no subscription.
+Open Status documents share a Rust filesystem watcher per worktree. Forge asks
+the platform's `notify` backend to watch the worktree root recursively and adds
+registrations for Git metadata and ignore files outside that tree. The backend
+manages its native registrations. Forge applies Git ignore rules to incoming
+events and preserves events for tracked paths. The last document to close
+releases the watcher. Immutable comparisons have no subscription.
 
 The host groups filesystem events into 150 ms batches. It checks Git ignore
 rules and the index before publishing `status.changed` to affected documents.

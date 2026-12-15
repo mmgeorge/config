@@ -3470,20 +3470,40 @@ T["active_session_reopens_after_its_tab_closes"] = function()
   eq(session.active_session_id(), "session-2")
   assert(session.active_session_status())
   eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count, { fail_reason = "closing Harness timelines should restore the baseline" })
-  local open_active = assert(vim.iter(require("plugins.forge")[1].keys):find(function(mapping)
-    return mapping[1] == "oa"
-  end))[2]
-  open_active()
+  require("forge.views.harness").open_active()
   wait_until(function() return vim.api.nvim_get_current_win() == first.composer_win
-    and not first.initial_snapshot_pending end, "oa did not reopen the active session")
+    and not first.initial_snapshot_pending end, "Harness did not reopen the active session")
   eq(first.session.id, "session-2")
   keymap.invoke("<Tab>", { window = first.composer_win })
   eq(vim.api.nvim_get_current_win(), first.transcript_win)
   keymap.invoke("oa", { window = first.composer_win })
   eq(session.active_session_id(), nil)
-  vim.api.nvim_set_current_win(first.transcript_win)
-  open_active()
+end
+
+T["oa_creates_a_fresh_session_when_no_harness_pane_is_open"] = function()
+  local broker, session = session_broker()
+  local open_harness = assert(vim.iter(require("plugins.forge")[1].keys):find(function(mapping)
+    return mapping[1] == "oa"
+  end))[2]
+  local first = broker.open()
+  vim.api.nvim_set_current_tabpage(broker.original_tab)
+  open_harness()
   eq(vim.api.nvim_get_current_win(), first.composer_win)
+  local first_id = first.session.id
+  keymap.invoke("oa", { window = first.transcript_win })
+  local second = broker.open()
+  vim.api.nvim_set_current_tabpage(broker.original_tab)
+  open_harness()
+  eq(vim.api.nvim_get_current_win(), first.composer_win)
+  broker.close_panes()
+  vim.api.nvim_set_current_win(second.composer_win)
+  broker.close_panes()
+  eq(session.active_session_id(), first_id)
+
+  open_harness()
+  wait_until(function() return session.harness.session and session.harness.session.id == "session-4" end,
+    "oa did not open the fresh session")
+  eq(broker.session_new_count, 3)
 end
 
 T["broker_creates_new_session_after_last_timeline_closes"] = function()

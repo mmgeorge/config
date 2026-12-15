@@ -7,9 +7,17 @@ return {
       { "A", function() require("forge.views.harness.editor_prompt").prefill() end,
         mode = "x", desc = "Quote selected editor text in the active Harness prompt" },
       { "oa", function()
-        local harness = require("forge.views.harness")
-        if not harness.open_active() then harness.open() end
-      end, desc = "Open the active Harness session" },
+        for _, window in ipairs(vim.api.nvim_list_wins()) do
+          local filetype = vim.bo[vim.api.nvim_win_get_buf(window)].filetype
+          if (filetype == "ForgeHarness" or filetype == "ForgeHarnessInput")
+            and vim.api.nvim_win_get_config(window).relative == "" then
+            local harness = require("forge.views.harness")
+            if not harness.open_active() then harness.open() end
+            return
+          end
+        end
+        require("forge").new_harness_session()
+      end, desc = "Focus Harness or start a fresh session" },
     },
     cmd = {
       "ForgeBranchDiff", "ForgeBranchDiffFile", "ForgeFileRevision",
